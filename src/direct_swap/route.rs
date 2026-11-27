@@ -4,7 +4,10 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{network::IsolationId, rotation::near::NearClient};
+use crate::{
+    network::IsolationId,
+    rotation::near::{NearClient, QUOTE_WAITING_TIME_MS, valid_quote_wait},
+};
 
 pub(crate) const ZEC: &str = "nep141:zec.omft.near";
 
@@ -156,7 +159,7 @@ pub(crate) fn request_on(
         "recipientType":"DESTINATION_CHAIN","refundType":"ORIGIN_CHAIN",
         "depositMode":if origin.blockchain == "stellar" { "MEMO" } else { "SIMPLE" },
         "amount":amount,"recipient":recipient,"refundTo":refund,"confidentiality":"public",
-        "slippageTolerance":slippage,"deadline":deadline});
+        "slippageTolerance":slippage,"deadline":deadline,"quoteWaitingTimeMs":QUOTE_WAITING_TIME_MS});
     validate_request(chain, &request)?;
     Ok(request)
 }
@@ -185,8 +188,11 @@ fn validate_request(chain: &zingolib::config::ChainType, request: &Value) -> Res
         "slippageTolerance",
         "deadline",
     ];
+    let wait = object.get("quoteWaitingTimeMs");
     ensure!(
-        object.len() == FIELDS.len() && FIELDS.iter().all(|k| object.contains_key(*k)),
+        object.len() == FIELDS.len() + usize::from(wait.is_some())
+            && FIELDS.iter().all(|k| object.contains_key(*k))
+            && wait.is_none_or(valid_quote_wait),
         "unsupported direct quote fields; destination tags and messages are unsupported"
     );
     for field in ["originAsset", "destinationAsset", "recipient", "refundTo"] {
@@ -267,6 +273,8 @@ fn check_echo(request: &Value, echo: &Value, accepting_quote: bool) -> Result<()
             chrono::DateTime::parse_from_rfc3339(value.as_str().context("missing deadline")?)?
                 .timestamp_millis()
                 == chrono::DateTime::parse_from_rfc3339(text(echo, key)?)?.timestamp_millis()
+        } else if key == "quoteWaitingTimeMs" {
+            !accepting_quote || valid_quote_wait(&echo[key])
         } else {
             object.get(key) == Some(value)
         };
@@ -511,7 +519,10 @@ mod tests {
     fn response(request: &Value) -> Value {
         let mut echo = request.clone();
         echo["insured"] = json!(false);
-        echo["quoteWaitingTimeMs"] = json!(0);
+        echo.as_object_mut()
+            .unwrap()
+            .entry("quoteWaitingTimeMs")
+            .or_insert(json!(0));
         echo["appFees"] = json!([{"recipient":"5880ad2b362620fadf759cbceb1cd5737ce8c6ed7fb8e9942881e6731f9247dd","fee":20}]);
         let mut value = json!({"quoteRequest":echo,"quote":{
             "amountIn":request["amount"],"amountOut":"100000", "minAmountOut":"99000"}});
@@ -532,6 +543,24 @@ mod tests {
         assert_eq!(quote.output, "719790");
         assert_eq!(quote.response["quoteRequest"]["appFees"][0]["fee"], 20);
         assert!(quote.deposit.is_none());
+    }
+
+    #[test]
+    fn quote_wait_is_checked_at_acceptance_and_ignored_at_status() {
+        let request = receive(false);
+        assert_eq!(request["quoteWaitingTimeMs"], 3000);
+        let mut echo = response(&request);
+        echo["quoteRequest"]["quoteWaitingTimeMs"] = json!(3000.0);
+        let quote = validate_quote(request.clone(), echo.clone(), 1000).unwrap();
+        echo["quoteRequest"]["quoteWaitingTimeMs"] = json!(0);
+        assert!(validate_quote(request.clone(), echo.clone(), 1000).is_err());
+        assert!(validate_status(&quote, &json!({"quoteResponse":echo})).is_ok());
+        echo["quoteRequest"]
+            .as_object_mut()
+            .unwrap()
+            .remove("quoteWaitingTimeMs");
+        assert!(validate_quote(request, echo.clone(), 1000).is_err());
+        assert!(validate_status(&quote, &json!({"quoteResponse":echo})).is_ok());
     }
 
     #[test]

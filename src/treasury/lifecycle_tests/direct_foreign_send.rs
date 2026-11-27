@@ -57,6 +57,7 @@ async fn foreign_preview_acceptance_and_native_only_source_recovery_preserve_bou
             {"assetId":"foreign:usd","blockchain":"foreign","decimals":6,"symbol":"USD"}
         ]))}))
         .route("/v0/quote",post(move |Json(request):Json<Value>|{
+            assert_eq!(request["quoteWaitingTimeMs"], 3000);
             let calls=calls.clone();
             async move {
                 calls.fetch_add(1,Ordering::SeqCst);

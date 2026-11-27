@@ -116,6 +116,14 @@ signed-byte journal with managed funding.
 
 ## Funding limits and fees
 
+Managed funding and direct swaps ask 1Click to wait 3,000 ms for market
+maker quotes. The wait gives solvers time to bid on small swaps and matches
+the example in the [1Click quote API](https://docs.near-intents.org/api-reference/oneclick/request-a-swap-quote#body-quote-waiting-time-ms).
+New quotes must echo the requested wait. Saved requests from earlier
+versions can omit the field. Status polling treats the wait as metadata.
+If you customize the network read timeout, allow time for the quote wait and
+the service's response.
+
 Each financial control protects a distinct boundary; there is no daily or
 cumulative ZEC or USDC allocation cap, per-transfer ZEC spending budget, or
 local USD conversion-overhead gate:

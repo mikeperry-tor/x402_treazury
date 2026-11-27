@@ -146,6 +146,7 @@ async fn receive_service_http_actor_and_store_preserve_one_invoice_across_duplic
             ]))
         }))
         .route("/v0/quote", post(move |Json(request): Json<Value>| {
+            assert_eq!(request["quoteWaitingTimeMs"], 3000);
             let calls = calls.clone();
             let entered = entered.clone();
             let release = release.clone();

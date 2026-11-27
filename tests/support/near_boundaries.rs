@@ -87,6 +87,14 @@ async fn status_binds_quote_and_credentials_stay_on_the_original_request() {
         .with_state(state.clone());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     for authenticated in [false, true] {
+        let mut status = json!({"status":"SUCCESS","quoteResponse":response});
+        let echo = status["quoteResponse"]["quoteRequest"].as_object_mut().unwrap();
+        if authenticated {
+            echo.remove("quoteWaitingTimeMs");
+        } else {
+            echo.insert("quoteWaitingTimeMs".into(), json!(0));
+        }
+        state.lock().unwrap().0 = status;
         let client = NearClient::at(
             &url,
             authenticated.then_some("fixture-key"),

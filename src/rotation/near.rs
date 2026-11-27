@@ -13,6 +13,12 @@ impl std::error::Error for HttpStatus {}
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+pub(crate) const QUOTE_WAITING_TIME_MS: u64 = 3000;
+
+pub(crate) fn valid_quote_wait(value: &Value) -> bool {
+    value.as_f64() == Some(QUOTE_WAITING_TIME_MS as f64)
+}
+
 pub const ORIGIN: &str = "https://1click.chaindefuser.com";
 #[derive(Debug)]
 pub(crate) struct QuoteWindowExpired;
@@ -254,11 +260,20 @@ impl NearClient {
                 sizing.output_atomic()? <= limits.max_output,
                 super::error::FundingCondition::AmountLimit
             );
-            let mut expected = sizing.request.clone();
+            let mut expected = sizing.request;
             expected["dry"] = json!(false);
             expected["swapType"] = json!("EXACT_INPUT");
             expected["amount"] = json!(sizing.input.to_string());
             expected["slippageTolerance"] = checked.request["slippageTolerance"].clone();
+            // The quote wait is validated separately from transfer bindings.
+            if let Some(wait) = checked.request.get("quoteWaitingTimeMs") {
+                expected["quoteWaitingTimeMs"] = wait.clone();
+            } else {
+                expected
+                    .as_object_mut()
+                    .expect("validated quote request")
+                    .remove("quoteWaitingTimeMs");
+            }
             ensure!(
                 expected == checked.request,
                 "executable quote differs from sizing preview"
@@ -445,13 +460,14 @@ impl NearClient {
                 .await?,
         )
     }
-    pub async fn quote(&self, request: Value, limits: &Limits, now: u64) -> Result<Quote> {
+    pub async fn quote(&self, mut request: Value, limits: &Limits, now: u64) -> Result<Quote> {
         require_shielded_refund(
             &self.address_network.chain(),
             request["refundTo"]
                 .as_str()
                 .context("missing refund binding")?,
         )?;
+        request["quoteWaitingTimeMs"] = json!(QUOTE_WAITING_TIME_MS);
         let started = std::time::Instant::now();
         let response = self
             .response(
@@ -544,7 +560,7 @@ impl NearClient {
             v["quoteResponse"]["quote"]["depositAddress"].as_str() == Some(deposit),
             "status deposit mismatch"
         );
-        check_echo(&quote.request, &v["quoteResponse"]["quoteRequest"])?;
+        check_echo(&quote.request, &v["quoteResponse"]["quoteRequest"], false)?;
         let status = match v["status"].as_str() {
             Some("PENDING_DEPOSIT") => SwapStatus::PendingDeposit,
             Some("KNOWN_DEPOSIT_TX") => SwapStatus::KnownDeposit,
@@ -650,7 +666,7 @@ fn request_on(
         .context("invalid deadline")?
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     Ok(
-        json!({"dry":dry,"swapType":"EXACT_OUTPUT","originAsset":assets.origin,"destinationAsset":assets.destination,"depositType":"ORIGIN_CHAIN","recipientType":"DESTINATION_CHAIN","refundType":"ORIGIN_CHAIN","depositMode":"SIMPLE","amount":amount,"recipient":recipient,"refundTo":refund,"confidentiality":confidentiality,"slippageTolerance":slippage,"deadline":deadline}),
+        json!({"dry":dry,"swapType":"EXACT_OUTPUT","originAsset":assets.origin,"destinationAsset":assets.destination,"depositType":"ORIGIN_CHAIN","recipientType":"DESTINATION_CHAIN","refundType":"ORIGIN_CHAIN","depositMode":"SIMPLE","amount":amount,"recipient":recipient,"refundTo":refund,"confidentiality":confidentiality,"slippageTolerance":slippage,"deadline":deadline,"quoteWaitingTimeMs":QUOTE_WAITING_TIME_MS}),
     )
 }
 fn atomic(s: &str) -> Result<u64> {
@@ -665,10 +681,12 @@ fn timestamp(v: &Value) -> Result<u64> {
         chrono::DateTime::parse_from_rfc3339(v.as_str().context("missing deadline")?)?.timestamp(),
     )?)
 }
-fn check_echo(request: &Value, echo: &Value) -> Result<()> {
+fn check_echo(request: &Value, echo: &Value, accepting_quote: bool) -> Result<()> {
     for (key, value) in request.as_object().context("invalid request")? {
         let matches = if key == "deadline" {
             timestamp(value)? == timestamp(&echo[key])?
+        } else if key == "quoteWaitingTimeMs" {
+            !accepting_quote || valid_quote_wait(&echo[key])
         } else {
             echo.get(key) == Some(value)
         };
@@ -734,8 +752,17 @@ fn validate_quote_structure(
     if exact_input {
         rebuilt["swapType"] = json!("EXACT_INPUT");
     }
+    if let Some(wait) = request.get("quoteWaitingTimeMs") {
+        ensure!(valid_quote_wait(wait), "invalid quote waiting time");
+        rebuilt["quoteWaitingTimeMs"] = wait.clone();
+    } else {
+        rebuilt
+            .as_object_mut()
+            .expect("rebuilt quote request")
+            .remove("quoteWaitingTimeMs");
+    }
     ensure!(rebuilt == request, "unsupported quote request");
-    check_echo(&request, &response["quoteRequest"])?;
+    check_echo(&request, &response["quoteRequest"], true)?;
     let q = &response["quote"];
     let input = atomic(q["amountIn"].as_str().context("missing input")?)?;
     let amount = atomic(text("amount")?)?;
@@ -1401,6 +1428,37 @@ mod tests {
     }
 
     #[test]
+    fn quote_wait_is_checked_at_acceptance_and_preserves_legacy_saved_quotes() {
+        let client = NearClient::new(None).unwrap();
+        let (mut quote, limits) = input_fixture();
+        let now = 2_000_000_000;
+        quote.response["quoteRequest"]["quoteWaitingTimeMs"] = json!(3000.0);
+        client.validate_saved_quote(&quote, &limits, now).unwrap();
+        quote.response["quoteRequest"]["quoteWaitingTimeMs"] = json!(0);
+        assert!(client.validate_saved_quote(&quote, &limits, now).is_err());
+        assert!(check_echo(&quote.request, &quote.response["quoteRequest"], false).is_ok());
+
+        let preview = quote.sizing_preview.as_mut().unwrap();
+        for (request, response) in [
+            (&mut quote.request, &mut quote.response),
+            (&mut preview.request, &mut preview.response),
+        ] {
+            request
+                .as_object_mut()
+                .unwrap()
+                .remove("quoteWaitingTimeMs");
+            response["quoteRequest"]
+                .as_object_mut()
+                .unwrap()
+                .remove("quoteWaitingTimeMs");
+        }
+        client.validate_saved_quote(&quote, &limits, now).unwrap();
+        quote.request["quoteWaitingTimeMs"] = json!(3000);
+        quote.response["quoteRequest"]["quoteWaitingTimeMs"] = json!(3000.0);
+        client.validate_saved_quote(&quote, &limits, now).unwrap();
+    }
+
+    #[test]
     fn commission_metadata_is_advisory_across_quote_persistence() {
         let client = NearClient::new(None).unwrap();
         for metadata in [
@@ -1562,6 +1620,9 @@ mod tests {
         assert_eq!(quote.sizing_output_atomic().unwrap(), 5000000);
         let requests = seen.lock().unwrap();
         assert_eq!(requests.len(), 2);
+        for request in requests.iter() {
+            assert_eq!(request["quoteWaitingTimeMs"], 3000);
+        }
         assert_eq!(requests[0]["swapType"], "EXACT_OUTPUT");
         assert_eq!(requests[0]["dry"], true);
         assert_eq!(requests[0]["amount"], "5000000");
@@ -1785,7 +1846,7 @@ mod tests {
         };
         let echo = &response["quoteRequest"];
         let deadline = timestamp(&echo["deadline"]).unwrap();
-        let req = request(
+        let mut req = request(
             &assets,
             echo["recipient"].as_str().unwrap(),
             echo["refundTo"].as_str().unwrap(),
@@ -1796,6 +1857,7 @@ mod tests {
             false,
         )
         .unwrap();
+        req.as_object_mut().unwrap().remove("quoteWaitingTimeMs");
         assert!(req.get("appFees").is_none());
         let limits = Limits {
             max_output: u64::MAX,
