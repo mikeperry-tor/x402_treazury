@@ -206,7 +206,10 @@ fn is_damaged_claim_inventory(error: &anyhow::Error) -> bool {
             .is_some_and(|error| matches!(error, rusqlite::Error::InvalidColumnType(..)))
 }
 
-fn obstructed_blocker(condition: Option<FundingCondition>, reason: &str) -> Blocker {
+fn obstructed_blocker(
+    condition: Option<FundingCondition>,
+    reason: bootstrap::StartupObstruction,
+) -> Blocker {
     match condition {
         Some(FundingCondition::InsufficientFunds) => Blocker::IronwoodShortfall,
         Some(FundingCondition::AuthenticationRequired) => Blocker::NearAuthentication,
@@ -214,7 +217,9 @@ fn obstructed_blocker(condition: Option<FundingCondition>, reason: &str) -> Bloc
         Some(FundingCondition::AmountLimit) => Blocker::AmountLimit,
         Some(FundingCondition::Disabled) => Blocker::Paused,
         Some(FundingCondition::QualificationDenied) => Blocker::GroupDisabled,
-        _ if reason == "funding_outcome_requires_review" => Blocker::UnsettledReserve,
+        _ if reason == bootstrap::StartupObstruction::OutcomeRequiresReview => {
+            Blocker::UnsettledReserve
+        }
         _ => Blocker::FundingEvidence,
     }
 }

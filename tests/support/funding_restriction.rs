@@ -207,18 +207,14 @@ fn restriction_does_not_poison_queued_preparation_as_interrupted_work() {
     )
     .unwrap();
     s.deny_new_funding();
-    denied(s.advance_funding(
-        &job.id,
-        funding::FundingPhase::Quoted,
-        funding::FundingPhase::Preparing,
-    ));
+    denied(s.accept_preparation(&job.operation_id, Some(&job.pool_id), 10, None));
     let saved = s
         .funding_jobs()
         .unwrap()
         .into_iter()
         .find(|j| j.id == job.id)
         .unwrap();
-    assert_eq!(saved.phase, funding::FundingPhase::Quoted);
+    assert!(saved.quoted && saved.source_status.is_none());
     assert_eq!(saved.operation_id, job.operation_id);
     assert!(!s.operation_pending(&job.operation_id).unwrap());
 }
@@ -404,10 +400,8 @@ fn permit_hooks_bound_allocation_counts_and_preserve_source_identity() {
     s.require_unstarted_preparation(&job.operation_id).unwrap();
     assert!(s.status().unwrap().treasury_operations.is_empty());
     assert!(!s.status().unwrap().outgoing_pending);
-    assert_eq!(
-        s.funding_job(&job.id).unwrap().unwrap().phase,
-        funding::FundingPhase::Quoted
-    );
+    let job_row = s.funding_job(&job.id).unwrap().unwrap();
+    assert!(job_row.quoted && job_row.source_status.is_none());
     let treasury = s.id().to_owned();
     drop(s);
     s = Store::open(
@@ -465,8 +459,12 @@ fn permit_hooks_bound_allocation_counts_and_preserve_source_identity() {
         "preserve the first proposal observation without enforcing it as authority"
     );
     assert_eq!(
-        s.funding_job(&job.id).unwrap().unwrap().phase,
-        funding::FundingPhase::Preparing
+        s.funding_job(&job.id)
+            .unwrap()
+            .unwrap()
+            .source_status
+            .as_deref(),
+        Some("PREPARING")
     );
     s.prepare(&job.operation_id, 1, b"next", b"signed").unwrap();
     for job in &jobs {

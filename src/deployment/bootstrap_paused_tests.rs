@@ -1,5 +1,4 @@
 use super::*;
-use crate::rotation::store::funding::FundingPhase;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[tokio::test]
@@ -90,7 +89,7 @@ sources=["api"]
             .await
             .unwrap()
             .iter()
-            .all(|job| job.phase == FundingPhase::Allocated)
+            .all(|job| !job.quoted && !job.complete)
     );
     let stop = CancellationToken::new();
     let serving = tokio::spawn(running.serve(stop.clone()));
@@ -129,7 +128,7 @@ sources=["api"]
     assert_eq!(reopened.funding_jobs.len(), before.funding_jobs.len());
     for (original, current) in before.funding_jobs.iter().zip(&reopened.funding_jobs) {
         assert_eq!(current.operation_id, original.operation_id);
-        assert_eq!(current.phase, FundingPhase::Allocated);
+        assert!(!current.quoted && !current.complete);
     }
     assert!(reopened.treasury_operations.is_empty());
 }

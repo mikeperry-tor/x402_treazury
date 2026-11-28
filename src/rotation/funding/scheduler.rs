@@ -526,7 +526,7 @@ enum RetrySchedule {
     At(u64),
 }
 struct Record {
-    reported_phase: Option<FundingPhase>,
+    reported_stage: Option<&'static str>,
     reported_status: Option<(SwapStatus, super::super::near::StatusDetails)>,
     due: u64,
     streak: u32,
@@ -552,7 +552,7 @@ impl TreasuryNotice {
     }
 }
 #[derive(Debug, PartialEq, Eq)]
-enum PhaseReport {
+enum StageReport {
     Initial,
     Changed,
 }
@@ -690,13 +690,13 @@ fn report_observation_failure(
     job: &FundingJob,
     wallet_type: &str,
     kind: Kind,
-    phase: &FundingPhase,
+    step: FundingStep,
     error: &anyhow::Error,
     degraded: bool,
     previous_error: Option<&str>,
     previous_treasury_notice: Option<TreasuryNotice>,
 ) -> String {
-    let category = safe_error(error, phase);
+    let category = safe_error(error, step);
     let category_code = category.split(';').next().unwrap_or(category.as_str());
     let notice = treasury_notice(error, degraded);
     let new_treasury_notice = notice.is_some_and(|n| n.replaces(previous_treasury_notice));
@@ -704,7 +704,7 @@ fn report_observation_failure(
     let new_requirement = previous_error.and_then(|s| s.split("; treasury:").next())
         != category.split("; treasury:").next();
     if error.is::<RecoveryBlocked>() && new_requirement {
-        tracing::warn!(wallet=%job.pool_name,size=wallet_type,observation=?kind,phase=?phase,
+        tracing::warn!(wallet=%job.pool_name,size=wallet_type,observation=?kind,step=?step,
             operation=%job.operation_id,category,
             "Wallet funding requires operator review; existing work and reservations retained; observation checks continue");
     } else if new_requirement
@@ -722,7 +722,7 @@ fn report_observation_failure(
         use super::super::error::TreasuryFunds;
         match TreasuryFunds::from_error(error) {
             TreasuryFunds::Waiting if new_requirement => {
-                tracing::debug!(wallet=%job.pool_name,size=wallet_type,observation=?kind,phase=?phase,category,
+                tracing::debug!(wallet=%job.pool_name,size=wallet_type,observation=?kind,step=?step,category,
                 "Wallet funding is waiting for existing ZEC to become spendable; pending funds may still be insufficient; synchronization and funding retry automatically")
             }
             TreasuryFunds::Shortfall if new_treasury_notice => {
@@ -734,7 +734,7 @@ fn report_observation_failure(
                 "Treasury funds could not be assessed; inspect wallet status --config FILE for saved balances and synchronization progress; synchronization and funding retry automatically")
             }
             TreasuryFunds::Waiting | TreasuryFunds::Shortfall | TreasuryFunds::Unavailable => {
-                tracing::debug!(wallet=%job.pool_name,size=wallet_type,observation=?kind,phase=?phase,
+                tracing::debug!(wallet=%job.pool_name,size=wallet_type,observation=?kind,step=?step,
                     operation=%job.operation_id,category,
                     "Wallet funding observation unavailable; existing work retained and checks will retry");
             }
@@ -746,7 +746,7 @@ fn report_observation_failure(
         tracing::info!(wallet=%job.pool_name,size=wallet_type,category=category_code,reason,
             "Wallet funding deferred until treasury synchronization succeeds");
     } else {
-        tracing::debug!(wallet=%job.pool_name,size=wallet_type,observation=?kind,phase=?phase,
+        tracing::debug!(wallet=%job.pool_name,size=wallet_type,observation=?kind,step=?step,
             operation=%job.operation_id,category,
             "Wallet funding observation unavailable; existing work retained and checks will retry");
     }
@@ -1441,7 +1441,7 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
             let (id, operation) = (job.id.clone(), job.operation_id.clone());
             let settled = self
                 .store
-                .call_retrying(move |s| s.settle_funding_source(&id, &operation, false))
+                .call_retrying(move |s| s.settle_funding_source(&id, &operation))
                 .await;
             let Some(Some(updated)) = read_result(settled, first_error)? else {
                 return Ok(None);
@@ -1631,12 +1631,12 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
                             epoch,
                             started: tokio::time::Instant::now(),
                         };
-                        tracing::debug!(wallet=%job.pool_name,job_id=%job.id,operation=%job.operation_id,phase=?job.phase,
+                        tracing::debug!(wallet=%job.pool_name,job_id=%job.id,operation=%job.operation_id,stage=job.status_label(),
                             "ZEC funding source step started");
                         let result = worker
                             .source_step(&job, &source_clock, preparation_observed)
                             .await;
-                        tracing::debug!(wallet=%job.pool_name,job_id=%job.id,operation=%job.operation_id,phase=?job.phase,
+                        tracing::debug!(wallet=%job.pool_name,job_id=%job.id,operation=%job.operation_id,stage=job.status_label(),
                             elapsed_seconds=source_clock.started.elapsed().as_secs(),successful=result.is_ok(),
                             "ZEC funding source step finished");
                         Completion { job, kind, result }
@@ -1771,7 +1771,7 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
         // reporting. A rollover during publication cannot lose this request's floor.
         let condition = result.as_ref().err().and_then(startup_funding_condition);
         let error = result.as_ref().err().map(|error| {
-            let category = safe_error(error, &FundingPhase::Swapping);
+            let category = safe_error(error, FundingStep::Status);
             tracing::debug!(wallet=%request.pool_name,wallet_id=%request.wallet_id,
                 job_id=%request.id,operation=%request.operation_id,category,
                 "Wallet funding request observation unavailable; the accepted request is retained and checks will retry");
@@ -1897,6 +1897,7 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
             }
             Err(error) => Err(error),
         };
+<<<<<<< HEAD
         if result.as_ref().is_err_and(|error| {
             error.is::<crate::rotation::store::bootstrap::BootstrapFundingPaused>()
         }) {
@@ -1910,12 +1911,12 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
             );
             return Ok(None);
         }
-        let phase = match kind {
-            Kind::Credit if preparing => FundingPhase::Quoted,
-            Kind::Credit => FundingPhase::VerifyingCredit,
-            Kind::Status => FundingPhase::Swapping,
-            Kind::Source => job.phase.clone(),
-            Kind::Quote => FundingPhase::Allocated,
+        let step = match kind {
+            Kind::Credit if preparing => FundingStep::Prepare,
+            Kind::Credit => FundingStep::Credit,
+            Kind::Status => FundingStep::Status,
+            Kind::Source => FundingStep::from_job(&job),
+            Kind::Quote => FundingStep::Quote,
         };
         let result = preserve_contention(result)?;
         let successful = result.is_ok();
@@ -1965,13 +1966,13 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
         let failure = result.err();
         let wait = failure.as_ref().and_then(waiting_reason);
         if let Some(reason) = wait {
-            tracing::debug!(job_id=%job.id,pool_id=%job.pool_id,phase=?phase,reason,"funding awaiting chain confirmation; polling automatically");
+            tracing::debug!(job_id=%job.id,pool_id=%job.pool_id,step=?step,reason,"funding awaiting chain confirmation; polling automatically");
         }
         let condition = failure.as_ref().and_then(startup_funding_condition);
         let (error, notice) = match failure.filter(|_| wait.is_none()) {
             Some(error) => {
                 let (category, notice) = self
-                    .report_observation_problem(lease, &job, kind, &phase, &error)
+                    .report_observation_problem(lease, &job, kind, step, &error)
                     .await?;
                 (Some(category), notice)
             }
@@ -2034,7 +2035,7 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
         lease: &Lease,
         job: &FundingJob,
         kind: Kind,
-        phase: &FundingPhase,
+        step: FundingStep,
         error: &anyhow::Error,
     ) -> Result<(String, Option<TreasuryNotice>)> {
         let id = job.id.clone();
@@ -2079,7 +2080,7 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
             job,
             &wallet_type,
             kind,
-            phase,
+            step,
             error,
             degraded,
             previous_error.as_deref(),
@@ -2105,7 +2106,7 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
             (next, streak, health, condition)
         };
         let (id, operation) = (job.id.clone(), job.operation_id.clone());
-        let phase = self
+        let stage = self
             .store
             .call_retrying(move |s| {
                 if s.funding_current_operation(&id)?.as_deref() != Some(operation.as_str()) {
@@ -2123,28 +2124,28 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
                     None => s.clear_non_source_funding_condition(&id, &operation)?,
                 }
                 let current = s.funding_job(&id)?.context("funding job missing")?;
-                Ok(Some((current.phase, s.funding_wallet_type(&id)?)))
+                Ok(Some((current.status_label(), s.funding_wallet_type(&id)?)))
             })
             .await;
-        if let Some(Some((phase, wallet_type))) = read_result(phase, &mut None)? {
+        if let Some(Some((stage, wallet_type))) = read_result(stage, &mut None)? {
             let report = lease
                 .state
                 .lock()
                 .expect("funding schedule lock")
-                .report_phase(&job.operation_id, &phase);
+                .report_stage(&job.operation_id, stage);
             if let Some(report) = report {
                 // This is a current-state observation, not a database transition.
                 // Sibling reads may have started with older job snapshots.
                 match report {
-                    PhaseReport::Initial => {
-                        tracing::debug!(wallet=%job.pool_name,size=%wallet_type,status=?phase,
-                        "Current saved funding phase; NEAR status is checked separately")
+                    StageReport::Initial => {
+                        tracing::debug!(wallet=%job.pool_name,size=%wallet_type,status=stage,
+                        "Current saved funding status; NEAR status is checked separately")
                     }
-                    PhaseReport::Changed => {
-                        tracing::info!(wallet=%job.pool_name,size=%wallet_type,status=?phase,"Funding progress")
+                    StageReport::Changed => {
+                        tracing::info!(wallet=%job.pool_name,size=%wallet_type,status=stage,"Funding progress")
                     }
                 }
-                tracing::debug!(job_id=%job.id,pool_id=%job.pool_id,kind=?kind,observed_phase=?phase,"Funding progress correlation");
+                tracing::debug!(job_id=%job.id,pool_id=%job.pool_id,kind=?kind,observed_stage=stage,"Funding progress correlation");
             }
         }
         Ok(())
@@ -2219,20 +2220,20 @@ impl State {
             record.due = record.due.min(now);
         }
     }
-    fn report_phase(&mut self, operation: &str, phase: &FundingPhase) -> Option<PhaseReport> {
+    fn report_stage(&mut self, operation: &str, stage: &'static str) -> Option<StageReport> {
         let previous = self
             .records
             .iter()
             .filter(|(key, _)| key.operation == operation)
-            .find_map(|(_, record)| record.reported_phase.as_ref());
+            .find_map(|(_, record)| record.reported_stage);
         let report = match previous {
-            Some(previous) if previous == phase => None,
-            Some(_) => Some(PhaseReport::Changed),
-            None => Some(PhaseReport::Initial),
+            Some(previous) if previous == stage => None,
+            Some(_) => Some(StageReport::Changed),
+            None => Some(StageReport::Initial),
         };
         for (key, record) in &mut self.records {
             if key.operation == operation {
-                record.reported_phase = Some(phase.clone());
+                record.reported_stage = Some(stage);
             }
         }
         report
@@ -2291,7 +2292,7 @@ impl State {
         self.records.insert(
             key.clone(),
             Record {
-                reported_phase: None,
+                reported_stage: None,
                 reported_status: None,
                 due,
                 streak: 0,

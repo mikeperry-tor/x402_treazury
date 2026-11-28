@@ -54,7 +54,10 @@ fn saved_status_explains_zero_balances_and_unavailable_snapshot_amounts() {
             target: "5000000".into(),
             selected_output: Some("4500000".into()),
             accepted_output: Some("4500000".into()),
-            phase: crate::rotation::store::funding::FundingPhase::Swapping,
+            quoted: true,
+            source_status: Some("CONFIRMED".into()),
+            credit_recorded: false,
+            complete: false,
             operation_id: "original".into(),
             attempts: 1,
             started_at: Some(1000),
@@ -110,7 +113,7 @@ fn saved_status_explains_zero_balances_and_unavailable_snapshot_amounts() {
     assert!(text.contains("Saved source status: broadcast; awaiting confirmation"));
     assert!(text.contains("ZEC source transaction original: 0.00050000 ZEC"));
     assert!(text.contains(
-        "Saved swap progress for example (operation original): awaiting settlement; original allocation floor:"
+        "Saved swap progress for example (operation original): deposit: CONFIRMED, swap: REFUNDED, Base credit: pending; original allocation floor:"
     ));
     assert!(text.contains(&usdc("5000000")));
     assert!(text.contains("Selected nominal amount: 4.500000 USDC"));

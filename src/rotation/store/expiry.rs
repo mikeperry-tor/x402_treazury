@@ -501,8 +501,8 @@ impl Store {
             )
             .optional()?;
         if let Some(job) = job {
-            tx.execute("INSERT OR IGNORE INTO funding_recovery(operation_id,job_id,phase,quote,refund,provider_success,provider_failed,provider_refunded,provider_incomplete,provider_observed_at,quote_target,quote_ceiling,accepted_output,accepted_recipient) SELECT j.operation_id,j.job_id,j.phase,j.quote,r.address,j.provider_success,j.provider_failed,j.provider_refunded,j.provider_incomplete,j.provider_observed_at,j.quote_target,j.quote_ceiling,j.accepted_output,j.accepted_recipient FROM funding_progress j LEFT JOIN funding_refunds r ON r.job_id=j.job_id WHERE j.job_id=?1",[&job])?;
-            tx.execute("UPDATE funding_progress SET phase='\"RECOVERY_REQUIRED\"',last_error='funding_attempt_closed; current authority required for another attempt' WHERE job_id=?1",[&job])?;
+            super::funding::archive_funding_progress(&tx, &job, None, true)?;
+            tx.execute("UPDATE funding_progress SET last_error='funding_attempt_closed; current authority required for another attempt' WHERE job_id=?1",[&job])?;
         }
         tx.commit()?;
         self.note_spendability_changed();
@@ -580,11 +580,6 @@ mod tests {
                 &serde_json::json!({"request":{"amount":job.target,"recipient":job.recipient}}),
             )?,
         )?;
-        s.advance_funding(
-            &job.id,
-            funding::FundingPhase::Quoted,
-            funding::FundingPhase::Preparing,
-        )?;
         s.accept_preparation(&job.operation_id, Some(&pool), 100, None)?;
         s.prepare_with_facts(
             &job.operation_id,
@@ -648,7 +643,7 @@ mod tests {
         assert!(!s.operation_pending(&job.operation_id)?);
         let next = s.funding_jobs()?.remove(0);
         assert_eq!(next.operation_id, job.operation_id);
-        assert_eq!(next.phase, funding::FundingPhase::RecoveryRequired);
+        assert_eq!(next.source_status.as_deref(), Some("EXPIRED"));
         assert!(
             s.db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM funding_recovery WHERE job_id=?1 AND operation_id=?2)",

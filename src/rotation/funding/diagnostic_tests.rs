@@ -204,7 +204,8 @@ async fn status_diagnostics_distinguish_responses_publication_and_recovery() {
         assert!(logged.contains("near_status=Unknown"), "{logged}");
         assert!(
             logged.lines().any(|line| line.contains("DEBUG")
-                && line.contains("Current saved funding phase; NEAR status is checked separately")),
+                && line
+                    .contains("Current saved funding status; NEAR status is checked separately")),
             "{logged}"
         );
         assert!(
@@ -321,7 +322,7 @@ async fn retrying_observations_are_debug_and_operator_requirements_warn_without_
         let startup_condition = startup_funding_condition(&error);
         let assessment = TreasuryFunds::from_error(&error);
         let is_recovery_blocked = error.is::<RecoveryBlocked>();
-        let category = safe_error(&error, &job.phase);
+        let category = safe_error(&error, FundingStep::from_job(&job));
 
         let (store, owner) = StoreHandle::spawn(raw);
         let (started, _source_events) = mpsc::unbounded_channel();
@@ -417,7 +418,7 @@ async fn retrying_observations_are_debug_and_operator_requirements_warn_without_
                     &job,
                     "small",
                     Kind::Source,
-                    &job.phase,
+                    FundingStep::from_job(&job),
                     &repeated,
                     false,
                     Some(&category),
@@ -439,7 +440,7 @@ async fn retrying_observations_are_debug_and_operator_requirements_warn_without_
                     &job,
                     "small",
                     Kind::Source,
-                    &job.phase,
+                    FundingStep::from_job(&job),
                     &repeated,
                     false,
                     None,
@@ -460,7 +461,7 @@ async fn retrying_observations_are_debug_and_operator_requirements_warn_without_
         }
         if level != "INFO" && condition != Some(FundingCondition::InsufficientFunds) {
             assert!(
-                logged.contains("observation=Source") && logged.contains("phase=Quoted"),
+                logged.contains("observation=Source") && logged.contains("step=Prepare"),
                 "{logged}"
             );
         }
@@ -484,7 +485,7 @@ async fn retrying_observations_are_debug_and_operator_requirements_warn_without_
                     &job,
                     "small",
                     Kind::Source,
-                    &job.phase,
+                    FundingStep::from_job(&job),
                     &repeated,
                     assessment == TreasuryFunds::Shortfall,
                     Some(&category),
@@ -589,7 +590,7 @@ fn canonical_disagreement_reports_automatic_resolution_once_per_error_episode() 
     )
     .unwrap();
     let job = store.funding_jobs().unwrap().remove(0);
-    let phase = FundingPhase::DepositPending;
+    let step = FundingStep::Reconcile;
     for (automatic_resolution, error) in [
         (
             true,
@@ -624,7 +625,7 @@ fn canonical_disagreement_reports_automatic_resolution_once_per_error_episode() 
                 &job,
                 "small",
                 Kind::Source,
-                &phase,
+                step,
                 &error,
                 false,
                 None,
@@ -634,7 +635,7 @@ fn canonical_disagreement_reports_automatic_resolution_once_per_error_episode() 
                 &job,
                 "small",
                 Kind::Source,
-                &phase,
+                step,
                 &error,
                 false,
                 Some(&category),
@@ -963,7 +964,7 @@ async fn shared_treasury_notices_deduplicate_across_wallets_and_use_short_catego
     assert!(
         after_unavailable
             .lines()
-            .filter(|line| line.contains("Current saved funding phase"))
+            .filter(|line| line.contains("Current saved funding status"))
             .all(|line| line.contains("DEBUG")),
         "{after_unavailable}"
     );

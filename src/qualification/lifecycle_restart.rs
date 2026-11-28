@@ -87,16 +87,24 @@ fn source<'a>(state: &'a Value, job: &Value) -> Result<Option<&'a Value>> {
             found = Some(operation);
         }
     }
-    if matches!(
-        job["phase"].as_str(),
-        Some("PREPARED" | "DEPOSIT_PENDING" | "SWAPPING" | "VERIFYING_CREDIT" | "COMPLETE")
-    ) {
+    let needs_source = if job.get("complete").is_some() {
+        job["complete"] == true
+            || job["source_status"]
+                .as_str()
+                .is_some_and(|status| status != "PREPARING")
+    } else {
+        matches!(
+            job["phase"].as_str(),
+            Some("PREPARED" | "DEPOSIT_PENDING" | "SWAPPING" | "VERIFYING_CREDIT" | "COMPLETE")
+        )
+    };
+    if needs_source {
         ensure!(
             found.is_some(),
             "restart prepared job lacks source operation"
         );
     }
-    if job["phase"] == "COMPLETE" {
+    if job["complete"] == true || job["phase"] == "COMPLETE" {
         ensure!(
             found.is_some_and(|o| o["submission"] == "CONFIRMED"),
             "restart completed refill lacks source confirmation"
@@ -137,12 +145,33 @@ pub fn observed(state: &Value, pool: &str, job: &str, checkpoint: Checkpoint) ->
     let operation = source(state, job)?;
     let submissions = attempts(operation)?;
     match checkpoint {
-        Checkpoint::QueuedRefill => Ok(job["phase"] == "ALLOCATED" && operation.is_none()),
-        Checkpoint::SubmittedDeposit => Ok(job["phase"] == "DEPOSIT_PENDING"
-            && submissions == 1
-            && operation.is_some_and(|o| {
-                matches!(o["submission"].as_str(), Some("BROADCAST" | "CONFIRMED"))
-            })),
+        Checkpoint::QueuedRefill => Ok(if job.get("complete").is_some() {
+            job["complete"] == false
+                && job["quoted"] != true
+                && job["source_status"].is_null()
+                && operation.is_none()
+        } else {
+            job["phase"] == "ALLOCATED" && operation.is_none()
+        }),
+        Checkpoint::SubmittedDeposit => Ok(if job.get("complete").is_some() {
+            job["complete"] == false
+                && matches!(
+                    job["source_status"].as_str(),
+                    Some("BROADCAST" | "CONFIRMED")
+                )
+                && job["provider_outcome"].is_null()
+                && job["credit_recorded"] != true
+                && submissions == 1
+                && operation.is_some_and(|o| {
+                    matches!(o["submission"].as_str(), Some("BROADCAST" | "CONFIRMED"))
+                })
+        } else {
+            job["phase"] == "DEPOSIT_PENDING"
+                && submissions == 1
+                && operation.is_some_and(|o| {
+                    matches!(o["submission"].as_str(), Some("BROADCAST" | "CONFIRMED"))
+                })
+        }),
     }
 }
 

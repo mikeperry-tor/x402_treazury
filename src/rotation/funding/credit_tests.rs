@@ -138,7 +138,7 @@ async fn startup_and_funding_share_credit_after_cancellation_without_losing_new_
         ("SELECT count(*) FROM wallets", 1),
         ("SELECT count(*) FROM funding_jobs", 1),
         (
-            "SELECT count(*) FROM funding_progress WHERE phase!='\"ALLOCATED\"'",
+            "SELECT count(*) FROM funding_progress WHERE quote IS NOT NULL",
             0,
         ),
         ("SELECT count(*) FROM outgoing", 0),

@@ -121,7 +121,8 @@ fn submitted(store: &mut Store, job: &FundingJob) {
         .request_broadcast(&job.operation_id, now().unwrap(), 1, false)
         .unwrap();
     store
-        .reconcile_funding_phase(&job.id, &job.operation_id)
+        .finish_funding_if_proven(&job.id, &job.operation_id)
+        .map(|_| ())
         .unwrap();
 }
 

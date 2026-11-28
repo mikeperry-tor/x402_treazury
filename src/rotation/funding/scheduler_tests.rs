@@ -131,7 +131,10 @@ fn typed_conditions_survive_sibling_success_until_their_own_lane_clears() {
         target: "1".into(),
         selected_output: None,
         accepted_output: None,
-        phase: FundingPhase::Swapping,
+        quoted: true,
+        source_status: Some("CONFIRMED".into()),
+        credit_recorded: false,
+        complete: false,
         operation_id: "operation".into(),
         attempts: 1,
         started_at: None,
@@ -231,7 +234,10 @@ fn saturated_retry_records_preserve_active_work_and_unelapsed_backoff() {
         target: "1".into(),
         selected_output: None,
         accepted_output: None,
-        phase: FundingPhase::Swapping,
+        quoted: true,
+        source_status: Some("CONFIRMED".into()),
+        credit_recorded: false,
+        complete: false,
         operation_id: "operation".into(),
         attempts: 1,
         started_at: None,
@@ -722,7 +728,7 @@ async fn obsolete_completions_cannot_mutate_a_replacement_operation() {
         .call(move |s| {
             let current = s.funding_job(&old.id)?.unwrap();
             assert_eq!(current.operation_id, replacement.operation_id);
-            assert_eq!(current.phase, FundingPhase::Allocated);
+            assert!(!current.quoted && !current.complete);
             assert_eq!(current.next_poll, 0);
             let facts = s.funding_facts(&current.id, &current.operation_id)?;
             assert!(!facts.accepted_quote);
@@ -852,7 +858,7 @@ async fn operation_rollover_after_inventory_capture_keeps_scheduler_and_siblings
                 .call(move |s| {
                     let current = s.funding_job(&old_check.id)?.unwrap();
                     assert_eq!(current.operation_id, expected);
-                    assert_eq!(current.phase, FundingPhase::Quoted);
+                    assert!(current.quoted && current.source_status.is_none());
                     let facts = s.funding_facts(&current.id, &current.operation_id)?;
                     assert!(facts.accepted_quote);
                     assert!(!facts.provider_success && !facts.initial_credit_recorded);
@@ -929,7 +935,8 @@ fn submitted(store: &mut Store, job: &FundingJob) {
         .request_broadcast(&job.operation_id, now().unwrap(), 1, false)
         .unwrap();
     store
-        .reconcile_funding_phase(&job.id, &job.operation_id)
+        .finish_funding_if_proven(&job.id, &job.operation_id)
+        .map(|_| ())
         .unwrap();
 }
 
@@ -1246,7 +1253,8 @@ async fn saturated_inventory_survives_blocked_reads_and_cancelled_waiter() {
                             .iter()
                             .filter(|job| {
                                 job.pool_name.starts_with("pool")
-                                    && job.phase == FundingPhase::Quoted
+                                    && job.quoted
+                                    && job.source_status.is_none()
                                     && if reopened {
                                         // These jobs started Quoted: await actual prepare
                                         // failure, not reporting left by the first pass.
@@ -1864,7 +1872,7 @@ async fn quote_saturation_releases_failed_slot_and_single_pass_drains_all_reads(
                 assert_eq!(facts.provider_success, was_submitted);
                 if failed {
                     let current = s.funding_job(&job.id)?.unwrap();
-                    assert_eq!(current.phase, FundingPhase::Allocated);
+                    assert!(!current.quoted && !current.complete);
                     assert_eq!(current.attempts, 0);
                     assert!(current.error_streak > 0);
                     assert!(current.next_poll > 1000);
@@ -1968,7 +1976,7 @@ async fn cancellation_drains_owned_prerequisite_without_starting_quote_or_next_s
                 assert!(!facts.accepted_quote);
                 assert_eq!(facts.source_attempts, 0);
                 let current = s.funding_job(&job.id)?.unwrap();
-                assert_eq!(current.phase, FundingPhase::Allocated);
+                assert!(!current.quoted && !current.complete);
                 assert_eq!(current.attempts, 0);
                 Ok(())
             })
@@ -2156,7 +2164,7 @@ async fn cancellation_drops_unsigned_quotes_without_accepting_or_retrying_them()
                 assert!(!facts.accepted_quote);
                 assert_eq!(facts.source_attempts, 0);
                 let saved = s.funding_job(&job.id)?.unwrap();
-                assert_eq!(saved.phase, FundingPhase::Allocated);
+                assert!(!saved.quoted && !saved.complete);
                 assert_eq!(saved.attempts, 0);
                 assert_eq!(saved.operation_id, job.operation_id);
                 assert!(!facts.preparation_accepted && !facts.source_pending);
@@ -2323,7 +2331,7 @@ async fn captured_inventory_excludes_new_rows_until_a_continuous_pass() {
 fn sibling_observations_report_current_phase_once_per_operation() {
     let mut state = State::default();
     let record = || Record {
-        reported_phase: None,
+        reported_stage: None,
         reported_status: None,
         due: 0,
         streak: 0,
@@ -2338,8 +2346,8 @@ fn sibling_observations_report_current_phase_once_per_operation() {
         record(),
     );
     assert_eq!(
-        state.report_phase("first", &FundingPhase::Quoted),
-        Some(PhaseReport::Initial)
+        state.report_stage("first", "quoted"),
+        Some(StageReport::Initial)
     );
     // A slower sibling starts/finishes with an old snapshot, but reports the
     // same durable phase; adding its record must not cause a duplicate message.
@@ -2350,12 +2358,12 @@ fn sibling_observations_report_current_phase_once_per_operation() {
         },
         record(),
     );
-    assert_eq!(state.report_phase("first", &FundingPhase::Quoted), None);
+    assert_eq!(state.report_stage("first", "quoted"), None);
     assert_eq!(
-        state.report_phase("first", &FundingPhase::Prepared),
-        Some(PhaseReport::Changed)
+        state.report_stage("first", "prepared"),
+        Some(StageReport::Changed)
     );
-    assert_eq!(state.report_phase("first", &FundingPhase::Prepared), None);
+    assert_eq!(state.report_stage("first", "prepared"), None);
     state.records.insert(
         Key {
             operation: "replacement".into(),
@@ -2364,15 +2372,15 @@ fn sibling_observations_report_current_phase_once_per_operation() {
         record(),
     );
     assert_eq!(
-        state.report_phase("replacement", &FundingPhase::Quoted),
-        Some(PhaseReport::Initial)
+        state.report_stage("replacement", "quoted"),
+        Some(StageReport::Initial)
     );
-    assert_eq!(state.report_phase("first", &FundingPhase::Prepared), None);
+    assert_eq!(state.report_stage("first", "prepared"), None);
     // Real durable recovery changes remain visible; we do not impose a fake
     // monotonic ordering on the funding state machine just to tidy the logs.
     assert_eq!(
-        state.report_phase("first", &FundingPhase::RecoveryRequired),
-        Some(PhaseReport::Changed)
+        state.report_stage("first", "expired"),
+        Some(StageReport::Changed)
     );
 }
 
@@ -2546,10 +2554,7 @@ async fn transient_settlement_failure_leaves_sibling_status_and_retries_local_co
             Some(alloy_primitives::U256::ONE),
         )
         .unwrap();
-    assert_ne!(
-        state.funding_job(&settling.id).unwrap().unwrap().phase,
-        FundingPhase::Complete
-    );
+    assert!(!state.funding_job(&settling.id).unwrap().unwrap().complete);
     submitted(&mut state, &sibling);
     state.fail_next_inventory_read(Read::FundingSettlement, rusqlite::ffi::SQLITE_BUSY);
     let (store, actor) = StoreHandle::spawn(state);
@@ -2586,7 +2591,7 @@ async fn transient_settlement_failure_leaves_sibling_status_and_retries_local_co
         loop {
             let id = completed_id.clone();
             if store
-                .call(move |s| Ok(s.funding_job(&id)?.unwrap().phase == FundingPhase::Complete))
+                .call(move |s| Ok(s.funding_job(&id)?.unwrap().complete))
                 .await
                 .unwrap()
             {
@@ -2913,7 +2918,7 @@ async fn scheduler_replacement_waits_for_retained_source_and_preserves_backoff()
                     kind: Kind::Quote,
                 },
                 Record {
-                    reported_phase: None,
+                    reported_stage: None,
                     reported_status: None,
                     due: u64::MAX,
                     streak: 3,
@@ -3273,7 +3278,8 @@ impl FundingBackend for LocalHandoff {
         self.store
             .call(move |s| {
                 s.request_broadcast(&job.operation_id, now()?, 1, false)?;
-                s.reconcile_funding_phase(&job.id, &job.operation_id)
+                s.finish_funding_if_proven(&job.id, &job.operation_id)
+                    .map(|_| ())
             })
             .await
     }

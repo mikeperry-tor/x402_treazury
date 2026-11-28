@@ -1,9 +1,5 @@
 use super::*;
-use crate::rotation::{
-    config::WalletConfig,
-    store::{Store, funding::FundingPhase},
-    transaction::TransactionFacts,
-};
+use crate::rotation::{config::WalletConfig, store::Store, transaction::TransactionFacts};
 use crate::treasury::actor::{self, ObservedCommand};
 use serde_json::json;
 
@@ -183,10 +179,7 @@ async fn concrete_backend_validates_persisted_bindings_before_command_dispatch()
     let j = other.clone();
     let encoded = serde_json::to_vec(&expired).unwrap();
     store
-        .call(move |s| {
-            s.save_funding_quote(&j.id, &encoded)?;
-            s.advance_funding(&j.id, FundingPhase::Quoted, FundingPhase::Preparing)
-        })
+        .call(move |s| s.save_funding_quote(&j.id, &encoded))
         .await
         .unwrap();
     let error = backend.prepare(&other, &expired).await.unwrap_err();
@@ -217,7 +210,6 @@ async fn concrete_backend_validates_persisted_bindings_before_command_dispatch()
     store
         .call(move |s| {
             s.save_funding_quote(&j.id, &bytes)?;
-            s.advance_funding(&j.id, FundingPhase::Quoted, FundingPhase::Preparing)?;
             s.accept_preparation(&j.operation_id, Some(&j.pool_id), 110000, None)?;
             let revision = s.snapshot()?.0;
             s.prepare_with_facts(
@@ -309,7 +301,7 @@ async fn concrete_backend_validates_persisted_bindings_before_command_dispatch()
     store
         .call(move |s| {
             s.request_broadcast(&operation, now()?, 1, false)?;
-            s.reconcile_funding_phase(&id, &operation)
+            s.finish_funding_if_proven(&id, &operation).map(|_| ())
         })
         .await
         .unwrap();
@@ -474,16 +466,13 @@ async fn concrete_backend_validates_persisted_bindings_before_command_dispatch()
             .await
             .unwrap_err()
             .context("base_credit_unverified");
-        let category = safe_error(&error, &FundingPhase::VerifyingCredit);
+        let category = safe_error(&error, FundingStep::Credit);
         assert!(category.contains(code), "{category}");
         assert!(category.contains("retaining reservations"));
         assert!(!category.contains("secret"));
         let count = requests.load(std::sync::atomic::Ordering::SeqCst);
         let cached = backend.credit(&job).await.unwrap_err();
-        assert_eq!(
-            safe_error(&cached, &FundingPhase::VerifyingCredit),
-            category
-        );
+        assert_eq!(safe_error(&cached, FundingStep::Credit), category);
         assert_eq!(
             requests.load(std::sync::atomic::Ordering::SeqCst),
             count,
@@ -502,7 +491,7 @@ async fn concrete_backend_validates_persisted_bindings_before_command_dispatch()
     db.execute_batch("CREATE TRIGGER reject_credit BEFORE UPDATE OF readiness_requirement ON funding_jobs BEGIN SELECT RAISE(ABORT,'private sqlite path'); END;").unwrap();
     let before = serde_json::to_value(store.call(|s| s.status()).await.unwrap()).unwrap();
     let failure = backend.credit(&job).await.unwrap_err();
-    let category = safe_error(&failure, &FundingPhase::VerifyingCredit);
+    let category = safe_error(&failure, FundingStep::Credit);
     assert!(
         category.contains("local credit state could not be committed"),
         "{category}"
@@ -514,10 +503,7 @@ async fn concrete_backend_validates_persisted_bindings_before_command_dispatch()
     db.execute_batch("DROP TRIGGER reject_credit;").unwrap();
     drop(db);
     let cached = backend.credit(&job).await.unwrap_err();
-    assert_eq!(
-        safe_error(&cached, &FundingPhase::VerifyingCredit),
-        category
-    );
+    assert_eq!(safe_error(&cached, FundingStep::Credit), category);
     assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), count);
     assert_eq!(
         before,
@@ -573,7 +559,7 @@ fn credit_persistence_diagnostics_do_not_misidentify_local_failures_as_rpc_error
                 "funding credit persistence",
             ))
             .context("base_credit_unverified");
-        let public = safe_error(&error, &FundingPhase::VerifyingCredit);
+        let public = safe_error(&error, FundingStep::Credit);
         assert!(public.contains(expected), "{public}");
         assert!(public.contains("retaining reservations"));
         assert!(!public.contains("RPC"));
@@ -607,7 +593,7 @@ fn near_diagnostics_preserve_stage_and_safe_categories_only() {
         ("near_http_503 secret-token", "validation or internal error"),
     ] {
         let error = anyhow::anyhow!(reason).context(NearStage("quote"));
-        let public = safe_error(&error, &FundingPhase::Allocated);
+        let public = safe_error(&error, FundingStep::Quote);
         assert!(
             public.contains(expected) && public.contains("NEAR quote"),
             "{public}"
@@ -616,7 +602,7 @@ fn near_diagnostics_preserve_stage_and_safe_categories_only() {
     }
     let error = anyhow::anyhow!("invalid token catalog").context(NearStage("asset catalog"));
     assert!(
-        safe_error(&error, &FundingPhase::Allocated)
+        safe_error(&error, FundingStep::Quote)
             .contains("NEAR asset catalog: invalid asset catalog")
     );
 }
@@ -625,7 +611,7 @@ fn near_diagnostics_preserve_stage_and_safe_categories_only() {
 fn permit_denial_remains_actionable_without_leaking_registry_errors() {
     let error = anyhow::anyhow!("private registry path and database detail")
         .context(crate::rotation::error::AdmissionError::FundingPermitDenied);
-    let message = super::safe_error(&error, &super::FundingPhase::Quoted);
+    let message = super::safe_error(&error, super::FundingStep::Prepare);
     assert!(message.contains("qualification_funding_denied"));
     assert!(message.contains("inspect qualification registry"));
     assert!(!message.contains("private registry path"));
@@ -840,13 +826,13 @@ fn funding_preparation_diagnostics_distinguish_shortage_from_other_deferrals() {
 
     let shortage = safe_error(
         &anyhow::Error::new(FundingCondition::InsufficientFunds),
-        &FundingPhase::Quoted,
+        FundingStep::Prepare,
     );
     let wrapped_shortage = safe_error(
         &anyhow::Error::new(FundingCondition::InsufficientFunds)
             .context(PreparationDeferred)
             .context("private upstream prose"),
-        &FundingPhase::Quoted,
+        FundingStep::Prepare,
     );
     assert_eq!(shortage, wrapped_shortage);
     assert!(shortage.starts_with("treasury_insufficient_spendable_funds;"));
@@ -865,7 +851,7 @@ fn funding_preparation_diagnostics_distinguish_shortage_from_other_deferrals() {
 
     let deferred = safe_error(
         &anyhow::anyhow!("private proposal or sync failure").context(PreparationDeferred),
-        &FundingPhase::Quoted,
+        FundingStep::Prepare,
     );
     assert!(deferred.starts_with("treasury_preparation_deferred;"));
     assert!(deferred.contains("checks will retry"));

@@ -282,10 +282,8 @@ async fn refund_binding_failure_returns_no_address_and_reopens_original_snapshot
         .store
         .call(move |s| {
             assert!(s.refund_address(&job_id)?.is_none());
-            assert_eq!(
-                s.funding_job(&job_id)?.unwrap().phase,
-                crate::rotation::store::funding::FundingPhase::Allocated
-            );
+            let current = s.funding_job(&job_id)?.unwrap();
+            assert!(!current.quoted && !current.complete);
             Ok(())
         })
         .await

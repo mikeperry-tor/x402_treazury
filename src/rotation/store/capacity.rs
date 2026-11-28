@@ -557,7 +557,7 @@ fn allocate_claim(
     db.execute("INSERT INTO wallets(id,pool_id,sequence,address,key,target,role) VALUES (?1,?2,?3,?4,?5,?6,'ALLOCATED')",params![wallet,pool,sequence,signer.address().to_string(),encrypted,target])?;
     db.execute("INSERT INTO funding_jobs(id,wallet_id,state,target,pool_id,allocation_kind,claim_generation) VALUES (?1,?2,'QUEUED',?3,?4,?5,?6)",params![job,wallet,target,pool,kind.as_str(),generation])?;
     db.execute(
-        "INSERT INTO funding_progress(job_id,operation_id,phase) VALUES (?1,?2,'\"ALLOCATED\"')",
+        "INSERT INTO funding_progress(job_id,operation_id,phase) VALUES (?1,?2,'deprecated')",
         params![job, Uuid::new_v4().to_string()],
     )?;
     Ok(wallet)

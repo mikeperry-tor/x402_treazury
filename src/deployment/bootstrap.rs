@@ -35,7 +35,12 @@ struct StartupProgress {
 enum GroupObstruction {
     Disabled,
     Damaged,
-    Funding(Vec<(String, &'static str)>),
+    Funding(
+        Vec<(
+            String,
+            crate::rotation::store::bootstrap::StartupObstruction,
+        )>,
+    ),
 }
 
 async fn bootstrap_summary(
@@ -470,7 +475,10 @@ fn assess_startup_group(
                             .parse::<alloy_primitives::Address>()
                             .is_err() =>
                 {
-                    blocked.push((job, "destination_support_requires_review"));
+                    blocked.push((
+                        job,
+                        crate::rotation::store::bootstrap::StartupObstruction::DestinationSupportRequiresReview,
+                    ));
                     continue;
                 }
                 _ => viable = true,
@@ -536,8 +544,8 @@ fn log_startup_path(name: &str, path: &StartupPath) {
         } else {
             "initial USDC credit"
         };
-    tracing::info!(wallet=%name,size=%path.wallet_type,status=?path.job.phase,waiting_for,"Bootstrap funding in progress");
-    tracing::debug!(wallet=%name,job_id=%path.job.id,phase=?path.job.phase,disposition=?path.disposition(),source_submission=path.facts.source_submission.as_deref(),"Bootstrap funding observation details");
+    tracing::info!(wallet=%name,size=%path.wallet_type,status=path.job.status_label(),waiting_for,"Bootstrap funding in progress");
+    tracing::debug!(wallet=%name,job_id=%path.job.id,stage=path.job.status_label(),disposition=?path.disposition(),source_submission=path.facts.source_submission.as_deref(),"Bootstrap funding observation details");
 }
 
 #[derive(Debug)]
@@ -570,34 +578,12 @@ impl std::fmt::Display for StartupObstructed {
                 GroupObstruction::Funding(obstructions) => obstructions,
             };
             for (job, reason) in obstructions {
-                let explanation = match *reason {
-                    "treasury_insufficient_spendable_funds" => {
-                        "The treasury has insufficient spendable ZEC. Fund it and allow confirmations before retrying"
-                    }
-                    "funding_disabled" | "funding_group_disabled" => {
-                        "Funding is disabled. Check the deployment funding and wallet settings"
-                    }
-                    "qualification_funding_denied" => {
-                        "This qualification run does not authorize funding"
-                    }
-                    "funding_policy_requires_review" => {
-                        "Funding was blocked by cost, amount, or authentication policy. Review the configured limits and credentials"
-                    }
-                    "funding_evidence_requires_review" | "destination_support_requires_review" => {
-                        "Saved funding evidence is inconsistent and requires operator review"
-                    }
-                    "funding_outcome_requires_review" => {
-                        "The swap failed, was refunded, or has an uncertain outcome. Review the saved swap"
-                    }
-                    "preparation_or_swap_requires_review" => {
-                        "Transaction preparation or swap completion is unresolved. Review the saved operation"
-                    }
-                    "completed_uncredited_reserve_requires_replacement" => {
-                        "A completed reserve has no USDC credit. Start serve to allow automatic reserve replacement"
-                    }
-                    _ => "Funding cannot proceed. Inspect the saved funding state",
-                };
-                write!(f, " {explanation} (job={job}, reason={reason}).")?;
+                write!(
+                    f,
+                    " {} (job={job}, reason={}).",
+                    reason.explanation(),
+                    reason.code()
+                )?;
             }
         }
         write!(
@@ -819,8 +805,14 @@ mod tests {
         let GroupObstruction::Funding(reasons) = &issue.obstructed["web"] else {
             panic!("expected saved funding obstructions");
         };
-        assert!(reasons.contains(&(jobs[0].id.clone(), "treasury_insufficient_spendable_funds")));
-        assert!(reasons.contains(&(jobs[1].id.clone(), "funding_policy_requires_review")));
+        assert!(reasons.contains(&(
+            jobs[0].id.clone(),
+            crate::rotation::store::bootstrap::StartupObstruction::InsufficientSpendableFunds
+        )));
+        assert!(reasons.contains(&(
+            jobs[1].id.clone(),
+            crate::rotation::store::bootstrap::StartupObstruction::PolicyRequiresReview
+        )));
         let message = error.to_string();
         for job in &jobs {
             assert!(message.contains(&job.id));

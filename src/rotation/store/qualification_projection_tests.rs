@@ -46,20 +46,20 @@ fn fixture() -> (tempfile::TempDir, Store) {
     }
     store.db.execute("UPDATE wallets SET low_balance=1,balance_refresh_error='fixture refresh',evidence_repair='fixture repair',block_height=7,block_hash='fixture block' WHERE id=?1", [&wallets[0]]).unwrap();
     let jobs: Vec<String> = store.db.prepare("SELECT f.id FROM funding_jobs f JOIN wallets w ON w.id=f.wallet_id JOIN pools p ON p.id=w.pool_id ORDER BY p.name,w.sequence").unwrap().query_map([], |row| row.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
-    for (job, phase) in jobs.iter().zip([
-        funding::FundingPhase::Complete,
-        funding::FundingPhase::DepositPending,
-        funding::FundingPhase::RecoveryRequired,
-        funding::FundingPhase::RefundPending,
-    ]) {
-        store
-            .db
-            .execute(
-                "UPDATE funding_progress SET phase=?2 WHERE job_id=?1",
-                params![job, serde_json::to_string(&phase).unwrap()],
-            )
-            .unwrap();
-    }
+    store
+        .db
+        .execute(
+            "UPDATE funding_jobs SET state='COMPLETE',completion_outcome='SUCCESS',readiness_requirement='1' WHERE id=?1",
+            [&jobs[0]],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE funding_progress SET provider_refunded=1 WHERE job_id=?1",
+            [&jobs[3]],
+        )
+        .unwrap();
     store.db.execute("INSERT INTO funding_health(job_id,started_at,error_streak,timed_out) VALUES(?1,10,2,1)", [&jobs[1]]).unwrap();
     store.db.execute("INSERT INTO wallet_retirements(wallet_id,pool_id,confirmed_amount,latest_amount,confirmed_height,confirmed_hash,latest_height,latest_hash,accepted_maximum,observed_bound,support,endpoint,reason,recorded_at,disputed) SELECT id,pool_id,'7','11',3,'confirmed',4,'latest','12','11','{}','fixture','automatic',99,'fixture dispute' FROM wallets WHERE id=?1", [&wallets[3]]).unwrap();
     store.db.execute("INSERT INTO payment_attempts(id,pool_id,wallet_id,generation,amount,requirements_hash,state) SELECT 'damaged',pool_id,id,0,'not-an-amount','fixture','POSSIBLY_SUBMITTED' FROM wallets WHERE id=?1", [&wallets[0]]).unwrap();
@@ -99,7 +99,7 @@ fn fixture() -> (tempfile::TempDir, Store) {
 // the new row adapters/serializer/hash stream. Small fixed synthetic states only.
 fn baseline(db: &Connection, status: &Status) -> Value {
     use sha2::{Digest, Sha256};
-    let jobs: Vec<_> = status.funding_jobs.iter().map(|job| json!({"id":job.id,"pool_id":job.pool_id,"pool_name":job.pool_name,"wallet_id":job.wallet_id,"recipient":job.recipient,"target":job.target,"operation_id":job.operation_id,"phase":job.phase})).collect();
+    let jobs: Vec<_> = status.funding_jobs.iter().map(|job| json!({"id":job.id,"pool_id":job.pool_id,"pool_name":job.pool_name,"wallet_id":job.wallet_id,"recipient":job.recipient,"target":job.target,"operation_id":job.operation_id,"quoted":job.quoted,"source_status":job.source_status,"credit_recorded":job.credit_recorded,"complete":job.complete,"provider_outcome":job.provider_outcome})).collect();
     let operations: Vec<_> = status.treasury_operations.iter().map(|operation| {
         let raw: Vec<u8> = db.query_row("SELECT raw FROM outgoing WHERE id=?1", [&operation.operation_id], |row| row.get(0)).unwrap();
         json!({"operation_id":operation.operation_id,"submission":operation.submission,"attempts":operation.attempts,"facts":operation.facts,"prepared_record_sha256":alloy_primitives::hex::encode(Sha256::digest(raw))})
@@ -232,7 +232,11 @@ fn complete_lifecycle_matches_independent_baseline_fields_order_nulls_and_identi
                 "recipient",
                 "target",
                 "operation_id",
-                "phase"
+                "quoted",
+                "source_status",
+                "credit_recorded",
+                "complete",
+                "provider_outcome",
             ])
         );
     }
@@ -311,8 +315,19 @@ fn narrow_lifecycle_ignores_only_unexported_diagnostics_and_keeps_required_healt
         .execute("UPDATE funding_progress SET phase='not-json'", [])
         .unwrap();
     assert!(
+        store.qualification_lifecycle().is_ok(),
+        "deprecated phase column is never read"
+    );
+    store
+        .db
+        .execute(
+            "UPDATE funding_progress SET operation_id=X'00' WHERE rowid=(SELECT MIN(rowid) FROM funding_progress)",
+            [],
+        )
+        .unwrap();
+    assert!(
         store.qualification_lifecycle().is_err(),
-        "required phase cannot disappear with scheduling diagnostics"
+        "required operation identity remains strict"
     );
 }
 
@@ -446,11 +461,8 @@ fn all_collections_use_the_passed_pinned_sql_snapshot_after_another_writer_commi
             .unwrap();
         change
             .execute(
-                "UPDATE funding_progress SET phase=?2 WHERE job_id=?1",
-                params![
-                    job,
-                    serde_json::to_string(&funding::FundingPhase::Swapping).unwrap()
-                ],
+                "UPDATE funding_progress SET provider_refunded=0 WHERE job_id=?1",
+                params![job],
             )
             .unwrap();
         change
@@ -478,8 +490,76 @@ fn all_collections_use_the_passed_pinned_sql_snapshot_after_another_writer_commi
             .unwrap()
             .iter()
             .find(|row| row["id"] == job)
-            .unwrap()["phase"],
-        "SWAPPING"
+            .unwrap()["provider_outcome"],
+        Value::Null
     );
     assert_eq!(after["source_operations"][0]["attempts"], 5);
+}
+
+#[test]
+fn funding_degraded_matches_between_status_and_narrow_lifecycle() {
+    use crate::rotation::near::SwapStatus;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::create(
+        &dir.path().join("state"),
+        &dir.path().join("key"),
+        1,
+        b"fixture",
+    )
+    .unwrap();
+    let pool = crate::rotation::test_capacity::declare_and_allocate!(
+        store,
+        "parity",
+        crate::rotation::test_capacity::small_reserve("5"),
+        Some(alloy_primitives::U256::from(1_000_000)),
+        0
+    )
+    .unwrap();
+    let job = store
+        .funding_jobs()
+        .unwrap()
+        .into_iter()
+        .find(|j| j.pool_id == pool)
+        .unwrap();
+    let check_parity = |store: &Store, expected: bool, label: &str| {
+        let full = store.qualification_state().unwrap()["lifecycle"].clone();
+        let narrow = store.qualification_lifecycle().unwrap();
+        let full_pool = full["pools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == pool)
+            .unwrap();
+        let narrow_pool = narrow["pools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == pool)
+            .unwrap();
+        assert_eq!(full_pool["funding_degraded"], expected, "{label} full");
+        assert_eq!(narrow_pool["funding_degraded"], expected, "{label} narrow");
+    };
+    store
+        .save_funding_quote(
+            &job.id,
+            &serde_json::to_vec(
+                &json!({"request":{"amount":job.target,"recipient":job.recipient}}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    store
+        .accept_preparation(&job.operation_id, Some(&pool), 60, None)
+        .unwrap();
+    check_parity(&store, false, "normal PREPARING is not degraded");
+    store
+        .record_provider_outcome(
+            &job.id,
+            &job.operation_id,
+            &SwapStatus::IncompleteDeposit,
+            5,
+        )
+        .unwrap();
+    check_parity(&store, true, "INCOMPLETE_DEPOSIT is degraded in both");
 }

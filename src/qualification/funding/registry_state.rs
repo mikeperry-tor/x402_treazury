@@ -176,7 +176,7 @@ fn validate_incomplete_jobs(
     // unprepared refill can remain paused in a zero-funding run, or outside the
     // selected pool scope. Its permit stays owned and charged to the old run.
     for (id, job) in jobs {
-        if job["phase"] == "COMPLETE" {
+        if job["complete"] == true || job["phase"] == "COMPLETE" {
             continue;
         }
         let owned: bool = db.query_row(
@@ -268,7 +268,16 @@ fn bootstrap_claims<'a>(
 }
 
 fn retained_unprepared_job(db: &Connection, job: &Value, current: &Value) -> Result<bool> {
-    if !matches!(job["phase"].as_str(), Some("ALLOCATED" | "QUOTED")) {
+    let pre_preparation = if job.get("complete").is_some() {
+        job["complete"] == false
+            && job["source_status"].is_null()
+            && job["credit_recorded"] != true
+            && job["provider_outcome"].is_null()
+            && job["timed_out"] != true
+    } else {
+        matches!(job["phase"].as_str(), Some("ALLOCATED" | "QUOTED"))
+    };
+    if !pre_preparation {
         return Ok(false);
     }
     let known: bool = db.query_row(
@@ -661,6 +670,14 @@ mod tests {
         );
         db.execute("UPDATE runs SET manifest=json_set(manifest,'$.limits.new_funding_jobs',0,'$.limits.total_test_budget_usdc','0') WHERE id!='previous'", []).unwrap();
         guard.validate_state(&state).unwrap();
+        let mut factual = state.clone();
+        factual["treasury_status"]["funding_jobs"][2] = json!({
+            "id": "jc", "pool_id": "p", "pool_name": "pool", "wallet_id": "c",
+            "recipient": "0xc", "quoted": true, "source_status": null,
+            "credit_recorded": false, "complete": false, "provider_outcome": null,
+            "timed_out": false, "last_error": "qualification_funding_denied; paused"
+        });
+        guard.validate_state(&factual).unwrap();
         assert!(
             guard
                 .check_preparation("treasury", "jc")

@@ -304,10 +304,7 @@ async fn managed_refund_receipt_rebuilds_after_restart_and_replaces_without_repl
         .call(move |s| {
             let current = s.funding_job(&saved.id)?.unwrap();
             assert_ne!(current.operation_id, saved.operation_id);
-            assert_eq!(
-                current.phase,
-                crate::rotation::store::funding::FundingPhase::Allocated
-            );
+            assert!(!current.quoted && !current.complete);
             assert_eq!(
                 s.prepared_bytes(&saved.operation_id)?.as_slice(),
                 original_bytes.as_slice()

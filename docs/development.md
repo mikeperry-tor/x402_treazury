@@ -330,7 +330,7 @@ Core severity rules:
   `tools/list` above 500 definitions logs an advisory `WARN` naming the
   endpoint and count and suggesting `discover_on_demand = true`.
 - **Treasury scans, funding, and Base RPC:**
-  - First job phase logs report the saved local phase; later transitions log
+  - First job progress logs report the saved local step; later transitions log
     progress. Validated NEAR enums, confirmation polls, Base RPC attempts,
     failover ordinals, and repeat scan failures log at `DEBUG`; first scan
     failure transitions, observation recovery, terminal NEAR outcomes after

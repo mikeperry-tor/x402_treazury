@@ -221,12 +221,7 @@ async fn complete(
         }
         let done = worker
             .store
-            .call(move |s| {
-                Ok(s.funding_jobs()?
-                    .iter()
-                    .filter(|j| j.phase == crate::rotation::store::funding::FundingPhase::Complete)
-                    .count())
-            })
+            .call(move |s| Ok(s.funding_jobs()?.iter().filter(|j| j.complete).count()))
             .await
             .unwrap();
         if done == count {
@@ -696,9 +691,7 @@ async fn production_preparation_scans_new_deposit_without_a_readiness_balance_ga
 
 #[tokio::test]
 async fn unstarted_sdk_failures_keep_the_original_quote_until_funded() {
-    use crate::rotation::{
-        error::FundingCondition, funding::FundingBackend, store::funding::FundingPhase,
-    };
+    use crate::rotation::{error::FundingCondition, funding::FundingBackend};
     let (_dir, net, owner, endpoint) = funded_fixture_amount(2, 10_000).await;
     let address = owner
         .client
@@ -784,7 +777,7 @@ treasury: handle.clone(), store: store.clone(),
         .call(|s| Ok(s.funding_jobs()?.remove(0)))
         .await
         .unwrap();
-    assert_eq!(original.phase, FundingPhase::Quoted);
+    assert!(original.quoted && original.source_status.is_none());
     let id = original.id.clone();
     let operation = original.operation_id.clone();
     let saved_quote = store
@@ -815,7 +808,7 @@ treasury: handle.clone(), store: store.clone(),
         next_poll = store
             .call(move |s| {
                 let current = s.funding_job(&job.id)?.unwrap();
-                assert_eq!(current.phase, FundingPhase::Quoted);
+                assert!(current.quoted && current.source_status.is_none());
                 assert_eq!(current.operation_id, job.operation_id);
                 assert!(!s.funding_facts(&job.id, &job.operation_id)?.archived);
                 assert_eq!(&*s.funding_quote(&job.id)?, quote.as_slice());
@@ -850,7 +843,7 @@ treasury: handle.clone(), store: store.clone(),
     store
         .call(move |s| {
             let current = s.funding_job(&job.id)?.unwrap();
-            assert_eq!(current.phase, FundingPhase::Prepared);
+            assert_eq!(current.source_status.as_deref(), Some("PREPARED"));
             assert_eq!(current.operation_id, job.operation_id);
             assert!(!s.funding_facts(&job.id, &job.operation_id)?.archived);
             assert!(s.require_unstarted_preparation(&job.operation_id).is_err());

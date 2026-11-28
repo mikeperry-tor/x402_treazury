@@ -135,6 +135,42 @@ impl std::fmt::Display for SourceRecordDamage {
 
 impl std::error::Error for SourceRecordDamage {}
 
+pub(super) struct SourceJournal {
+    pub(super) intent: bool,
+    pub(super) outgoing: bool,
+    pub(super) factual: bool,
+    pub(super) disposition: bool,
+}
+
+impl SourceJournal {
+    pub(super) fn read(db: &Connection, id: &str) -> Result<Self> {
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM operation_network WHERE operation_id=?1 AND preparation IS NOT NULL),
+                    EXISTS(SELECT 1 FROM outgoing WHERE id=?1),
+                    EXISTS(SELECT 1 FROM treasury_operations WHERE id=?1),
+                    EXISTS(SELECT 1 FROM expired_operations WHERE id=?1)
+                       OR EXISTS(SELECT 1 FROM source_disposition_history WHERE id=?1)",
+            [id],
+            |row| {
+                Ok(Self {
+                    intent: row.get(0)?,
+                    outgoing: row.get(1)?,
+                    factual: row.get(2)?,
+                    disposition: row.get(3)?,
+                })
+            },
+        )?)
+    }
+
+    pub(super) fn has_transaction(&self) -> bool {
+        self.outgoing || self.factual || self.disposition
+    }
+
+    pub(super) fn has_any(&self) -> bool {
+        self.intent || self.has_transaction()
+    }
+}
+
 pub(super) fn outgoing_pending(db: &Connection) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM outgoing WHERE state='PREPARED')",
@@ -476,7 +512,7 @@ impl Store {
             )?;
         }
         tx.execute(
-            "UPDATE funding_progress SET phase='\"PREPARING\"',last_error=NULL WHERE operation_id=?1",
+            "UPDATE funding_progress SET last_error=NULL WHERE operation_id=?1",
             [id],
         )?;
         tx.commit()?;

@@ -686,7 +686,6 @@ fn durable_submission_attempts_preserve_ambiguous_exposure_and_exact_bytes() {
 
 #[test]
 fn funding_journal_keeps_quote_identity_and_observation_health_after_restart() {
-    use x402_treazury::rotation::store::funding::FundingPhase;
     let dir = tempfile::tempdir().unwrap();
     let mut s = create(dir.path());
     let id = s.id().to_owned();
@@ -728,11 +727,7 @@ fn funding_journal_keeps_quote_identity_and_observation_health_after_restart() {
         )
         .is_err()
     );
-    assert!(
-        s.advance_funding(&job.id, FundingPhase::Quoted, FundingPhase::Complete)
-            .is_err()
-    );
-    s.advance_funding(&job.id, FundingPhase::Quoted, FundingPhase::Preparing)
+    s.accept_preparation(&job.operation_id, Some(&job.pool_id), 100, None)
         .unwrap();
     s.defer_funding(&job.id, 42, Some("pending"), false)
         .unwrap();
@@ -745,7 +740,8 @@ fn funding_journal_keeps_quote_identity_and_observation_health_after_restart() {
         .find(|j| j.id == job.id)
         .unwrap();
     assert_eq!(restored.operation_id, job.operation_id);
-    assert_eq!(restored.phase, FundingPhase::Preparing);
+    assert!(restored.quoted);
+    assert_eq!(restored.source_status.as_deref(), Some("PREPARING"));
     assert_eq!(
         s.funding_quote(&job.id).unwrap().as_slice(),
         quote_fixture::bound(&job.target, &job.recipient, "sensitive-bound-quote").as_slice()
@@ -814,7 +810,6 @@ fn complete_backup_restores_keys_quotes_and_pending_source_accounting() {
 
 #[test]
 fn unprepared_recovery_changes_operation_but_never_releases_signed_liability() {
-    use x402_treazury::rotation::store::funding::FundingPhase;
     let dir = tempfile::tempdir().unwrap();
     let mut s = create(dir.path());
     let pool = crate::capacity_fixture::declare_and_allocate!(
@@ -837,15 +832,13 @@ fn unprepared_recovery_changes_operation_but_never_releases_signed_liability() {
     let next = s.funding_jobs().unwrap().remove(0);
     assert_ne!(next.operation_id, job.operation_id);
     assert_eq!(next.recipient, job.recipient);
-    assert_eq!(next.phase, FundingPhase::Allocated);
+    assert!(!next.quoted && next.source_status.is_none() && !next.complete);
     assert!(s.funding_quote(&job.id).is_err());
     s.save_funding_quote(
         &job.id,
         &quote_fixture::bound(&job.target, &job.recipient, "new-quote"),
     )
     .unwrap();
-    s.advance_funding(&job.id, FundingPhase::Quoted, FundingPhase::Preparing)
-        .unwrap();
     s.accept_preparation(&next.operation_id, Some(&pool), 100, None)
         .unwrap();
     assert!(s.recover_unprepared_funding(&job.id).is_err());
@@ -860,10 +853,7 @@ fn unprepared_recovery_changes_operation_but_never_releases_signed_liability() {
 fn operation_and_refund_identity_survive_promotion_and_reopen() {
     use x402_treazury::{
         network::IsolationId,
-        rotation::{
-            store::funding::FundingPhase,
-            transaction::{PreparedTransaction, TransactionFacts},
-        },
+        rotation::transaction::{PreparedTransaction, TransactionFacts},
     };
     let dir = tempfile::tempdir().unwrap();
     let mut s = create(dir.path());
@@ -884,8 +874,6 @@ fn operation_and_refund_identity_survive_promotion_and_reopen() {
         &quote_fixture::bound(&job.target, &job.recipient, "immutable quote"),
     )
     .unwrap();
-    s.advance_funding(&job.id, FundingPhase::Quoted, FundingPhase::Preparing)
-        .unwrap();
     s.accept_preparation(&job.operation_id, Some(&pool), 100, None)
         .unwrap();
     s.prepare_with_facts(

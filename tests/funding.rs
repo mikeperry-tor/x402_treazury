@@ -75,19 +75,19 @@ impl FundingObservations for Fake {
     async fn credit(&self, j: FundingJob) -> Result<()> {
         self.credit_calls.fetch_add(1, Ordering::SeqCst);
         let id = j.id.clone();
-        let phase = self
+        let job = self
             .store
             .call(move |s| {
                 Ok(s.funding_jobs()?
                     .into_iter()
                     .find(|job| job.id == id)
-                    .unwrap()
-                    .phase)
+                    .unwrap())
             })
             .await?;
-        if phase != x402_treazury::rotation::store::funding::FundingPhase::VerifyingCredit
-            && !self.external_credit
-        {
+        let verifying_credit = job.provider_outcome.as_deref() == Some("SUCCESS")
+            && !job.credit_recorded
+            && !job.complete;
+        if !verifying_credit && !self.external_credit {
             return Ok(());
         }
         anyhow::ensure!(self.chain_credit, "no independent Base credit");
@@ -304,17 +304,15 @@ async fn ambiguous_submission_never_repeats_and_api_success_cannot_fund_wallet()
     assert_eq!(worker.backend.lock().await.sends, 1);
     let status = store.call(|s| s.status()).await.unwrap();
     assert_eq!(
-        status.funding_jobs[0].phase,
-        x402_treazury::rotation::store::funding::FundingPhase::VerifyingCredit
+        status.funding_jobs[0].provider_outcome.as_deref(),
+        Some("SUCCESS")
     );
+    assert!(!status.funding_jobs[0].credit_recorded && !status.funding_jobs[0].complete);
     assert_eq!(status.pools[0].addresses[0].role, "ALLOCATED");
     assert_eq!(status.treasury_operations[0].attempts, 1);
     worker.backend.lock().await.chain_credit = true;
     worker.tick(now + 9000).await.unwrap();
-    assert_eq!(
-        store.call(|s| s.status()).await.unwrap().funding_jobs[0].phase,
-        x402_treazury::rotation::store::funding::FundingPhase::Complete
-    );
+    assert!(store.call(|s| s.status()).await.unwrap().funding_jobs[0].complete);
     assert_eq!(worker.backend.lock().await.sends, 1);
     let logs = std::fs::read_to_string(log.path()).unwrap();
     assert!(
@@ -356,12 +354,6 @@ async fn base_credit_before_source_confirmation_does_not_strand_the_outbox() {
             &serde_json::json!({"request":{"amount":job.target,"recipient":job.recipient}}),
         )
         .unwrap(),
-    )
-    .unwrap();
-    s.advance_funding(
-        &job.id,
-        x402_treazury::rotation::store::funding::FundingPhase::Quoted,
-        x402_treazury::rotation::store::funding::FundingPhase::Preparing,
     )
     .unwrap();
     s.accept_preparation(&job.operation_id, Some(&pool), 60, None)
@@ -603,10 +595,7 @@ async fn timeout_degrades_pool_but_keeps_reconciling_without_resending() {
     worker.backend.lock().await.chain_credit = true;
     worker.tick(now + 7000).await.unwrap();
     let status = worker.store.call(|s| s.status()).await.unwrap();
-    assert_eq!(
-        status.funding_jobs[0].phase,
-        x402_treazury::rotation::store::funding::FundingPhase::Complete
-    );
+    assert!(status.funding_jobs[0].complete);
     assert!(!status.funding_jobs[0].timed_out);
     assert!(status.funding_jobs[0].last_error.is_none());
     let completed = status.funding_jobs[0].id.clone();
@@ -643,10 +632,7 @@ async fn insufficient_treasury_waits_and_unprepared_quote_refresh_preserves_reco
     // quotes refresh before preparation, independently of available capital.
     worker.tick(now + 100).await.unwrap();
     let status = worker.store.call(|s| s.status()).await.unwrap();
-    assert_eq!(
-        status.funding_jobs[0].phase,
-        x402_treazury::rotation::store::funding::FundingPhase::Quoted
-    );
+    assert!(status.funding_jobs[0].quoted && status.funding_jobs[0].source_status.is_none());
     assert!(
         status.funding_jobs[0]
             .last_error
@@ -668,10 +654,7 @@ async fn insufficient_treasury_waits_and_unprepared_quote_refresh_preserves_reco
     assert_ne!(status.funding_jobs[0].operation_id, original);
     assert_eq!(worker.backend.lock().await.quotes.load(Ordering::SeqCst), 4);
     assert_eq!(worker.backend.lock().await.sends, 0);
-    assert_eq!(
-        status.funding_jobs[0].phase,
-        x402_treazury::rotation::store::funding::FundingPhase::Quoted
-    );
+    assert!(status.funding_jobs[0].quoted && status.funding_jobs[0].source_status.is_none());
     let job = status.funding_jobs[0].id.clone();
     let archived_job = job.clone();
     let archived_operation = original.clone();
@@ -710,7 +693,6 @@ async fn insufficient_treasury_waits_and_unprepared_quote_refresh_preserves_reco
 
 #[tokio::test]
 async fn quote_and_prepared_validity_boundaries_are_exact() {
-    use x402_treazury::rotation::store::funding::FundingPhase;
     for remaining in [0, 1, 299, 300] {
         let (_dir, worker, task) = fixture().await;
         let now = x402_treazury::rotation::base::now().unwrap();
@@ -718,14 +700,16 @@ async fn quote_and_prepared_validity_boundaries_are_exact() {
         worker.tick(now).await.unwrap();
         worker.tick(now + 100).await.unwrap();
         let status = worker.store.call(|s| s.status()).await.unwrap();
-        assert_eq!(
-            status.funding_jobs[0].phase,
-            if remaining > 0 {
-                FundingPhase::Prepared
-            } else {
-                FundingPhase::Allocated
-            }
-        );
+        if remaining > 0 {
+            assert_eq!(
+                status.funding_jobs[0].source_status.as_deref(),
+                Some("PREPARED")
+            );
+        } else {
+            assert!(
+                !status.funding_jobs[0].quoted && status.funding_jobs[0].source_status.is_none()
+            );
+        }
         assert_eq!(status.treasury_operations.len(), usize::from(remaining > 0));
         assert_eq!(worker.backend.lock().await.sends, 0);
         if remaining == 0 {
@@ -735,7 +719,7 @@ async fn quote_and_prepared_validity_boundaries_are_exact() {
             worker.tick(now + 100).await.unwrap();
             let next = worker.store.call(|s| s.status()).await.unwrap();
             assert_eq!(next.funding_jobs[0].operation_id, replacement);
-            assert_eq!(next.funding_jobs[0].phase, FundingPhase::Quoted);
+            assert!(next.funding_jobs[0].quoted && next.funding_jobs[0].source_status.is_none());
             assert_eq!(worker.backend.lock().await.quotes.load(Ordering::SeqCst), 2);
             assert!(next.treasury_operations.is_empty());
         }
@@ -747,14 +731,17 @@ async fn quote_and_prepared_validity_boundaries_are_exact() {
         worker.tick(now + 100).await.unwrap();
         worker.tick(now + 200).await.unwrap();
         let status = worker.store.call(|s| s.status()).await.unwrap();
-        assert_eq!(
-            status.funding_jobs[0].phase,
-            if remaining > 0 {
-                FundingPhase::DepositPending
-            } else {
-                FundingPhase::RecoveryRequired
-            }
-        );
+        if remaining > 0 {
+            assert_eq!(
+                status.funding_jobs[0].source_status.as_deref(),
+                Some("BROADCAST_REQUESTED")
+            );
+        } else {
+            assert_eq!(
+                status.funding_jobs[0].source_status.as_deref(),
+                Some("PREPARED")
+            );
+        }
         if remaining == 0 {
             assert!(
                 status.funding_jobs[0]
@@ -778,34 +765,46 @@ async fn quote_and_prepared_validity_boundaries_are_exact() {
 
 #[tokio::test]
 async fn preparing_recovery_uses_saved_bytes_and_existing_intent_never_resubmits() {
-    use x402_treazury::rotation::store::funding::FundingPhase;
     for saved in [false, true] {
-        let (dir, worker, task) = fixture().await;
+        let (_dir, worker, task) = fixture().await;
         let now = x402_treazury::rotation::base::now().unwrap();
         worker.tick(now).await.unwrap();
         if saved {
             worker.tick(now + 100).await.unwrap();
+        } else {
+            worker
+                .store
+                .call(|s| {
+                    let job = s.funding_jobs()?.remove(0);
+                    s.accept_preparation(&job.operation_id, Some(&job.pool_id), 60, None)
+                })
+                .await
+                .unwrap();
         }
-        // Reproduce an interrupted/legacy phase record while preserving real encrypted bytes.
-        let db = rusqlite::Connection::open(dir.path().join("state/state.sqlite")).unwrap();
-        db.execute("UPDATE funding_progress SET phase='\"PREPARING\"' WHERE job_id=(SELECT id FROM funding_jobs ORDER BY rowid LIMIT 1)",[]).unwrap();
-        drop(db);
         worker.tick(now + 200).await.unwrap();
         let status = worker.store.call(|s| s.status()).await.unwrap();
-        assert_eq!(
-            status.funding_jobs[0].phase,
-            if saved {
-                FundingPhase::DepositPending
-            } else {
-                FundingPhase::RecoveryRequired
-            }
-        );
+        if saved {
+            assert_eq!(
+                status.funding_jobs[0].source_status.as_deref(),
+                Some("BROADCAST_REQUESTED")
+            );
+        } else {
+            assert_eq!(
+                status.funding_jobs[0].source_status.as_deref(),
+                Some("PREPARING")
+            );
+            assert!(!status.funding_jobs[0].complete);
+        }
         assert_eq!(worker.backend.lock().await.sends, usize::from(saved));
         if saved {
             worker.tick(now + 300).await.unwrap();
             assert_eq!(worker.backend.lock().await.sends, 1);
             let after = worker.store.call(|s| s.status()).await.unwrap();
-            assert_eq!(after.funding_jobs[0].phase, FundingPhase::VerifyingCredit);
+            assert_eq!(
+                after.funding_jobs[0].provider_outcome.as_deref(),
+                Some("SUCCESS")
+            );
+            assert!(!after.funding_jobs[0].credit_recorded && !after.funding_jobs[0].complete);
             assert_eq!(after.treasury_operations[0].attempts, 1);
         }
         drop(worker);
@@ -815,7 +814,12 @@ async fn preparing_recovery_uses_saved_bytes_and_existing_intent_never_resubmits
 
 #[tokio::test]
 async fn swap_status_matrix_preserves_quarantine_accounting_and_single_submission() {
-    use x402_treazury::rotation::store::funding::FundingPhase;
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum StartStage {
+        Swapping,
+        VerifyingCredit,
+        RefundPending,
+    }
     let statuses: [fn() -> SwapStatus; 8] = [
         || SwapStatus::PendingDeposit,
         || SwapStatus::KnownDeposit,
@@ -826,10 +830,10 @@ async fn swap_status_matrix_preserves_quarantine_accounting_and_single_submissio
         || SwapStatus::Failed,
         || SwapStatus::IncompleteDeposit,
     ];
-    for phase in [
-        FundingPhase::Swapping,
-        FundingPhase::VerifyingCredit,
-        FundingPhase::RefundPending,
+    for stage in [
+        StartStage::Swapping,
+        StartStage::VerifyingCredit,
+        StartStage::RefundPending,
     ] {
         for status in statuses {
             let (_dir, worker, task) = fixture().await;
@@ -838,24 +842,35 @@ async fn swap_status_matrix_preserves_quarantine_accounting_and_single_submissio
             for i in 0..5 {
                 worker.tick(now + i * 100).await.unwrap();
             }
-            if phase != FundingPhase::Swapping {
-                worker.backend.lock().await.swap_status = if phase == FundingPhase::RefundPending {
+            if stage != StartStage::Swapping {
+                worker.backend.lock().await.swap_status = if stage == StartStage::RefundPending {
                     || SwapStatus::Refunded
                 } else {
                     || SwapStatus::Success
                 };
                 worker.tick(now + 500).await.unwrap();
             }
-            assert_eq!(
-                worker
-                    .store
-                    .call(|s| s.status())
-                    .await
-                    .unwrap()
-                    .funding_jobs[0]
-                    .phase,
-                phase
-            );
+            let current = worker
+                .store
+                .call(|s| s.status())
+                .await
+                .unwrap()
+                .funding_jobs
+                .remove(0);
+            match stage {
+                StartStage::Swapping => {
+                    assert_eq!(current.source_status.as_deref(), Some("CONFIRMED"));
+                    assert!(current.provider_outcome.is_none() && !current.complete);
+                }
+                StartStage::VerifyingCredit => {
+                    assert_eq!(current.provider_outcome.as_deref(), Some("SUCCESS"));
+                    assert!(!current.credit_recorded && !current.complete);
+                }
+                StartStage::RefundPending => {
+                    assert_eq!(current.provider_outcome.as_deref(), Some("REFUNDED"));
+                    assert!(!current.complete);
+                }
+            }
             let calls = worker
                 .backend
                 .lock()
@@ -867,21 +882,37 @@ async fn swap_status_matrix_preserves_quarantine_accounting_and_single_submissio
             worker.tick(now + 600).await.unwrap();
             worker.tick(now + 700).await.unwrap();
             let after = worker.store.call(|s| s.status()).await.unwrap();
-            let expected = match phase {
-                FundingPhase::VerifyingCredit => FundingPhase::Complete,
-                FundingPhase::RefundPending if status() == SwapStatus::Success => {
-                    FundingPhase::Complete
+            let job = &after.funding_jobs[0];
+            match stage {
+                StartStage::VerifyingCredit => assert!(job.complete),
+                StartStage::RefundPending if status() == SwapStatus::Success => {
+                    assert!(job.complete);
                 }
-                FundingPhase::RefundPending => FundingPhase::RefundPending,
-                _ => match status() {
-                    SwapStatus::Success => FundingPhase::Complete,
-                    SwapStatus::Refunded | SwapStatus::Failed => FundingPhase::RefundPending,
-                    SwapStatus::IncompleteDeposit => FundingPhase::RecoveryRequired,
-                    _ => FundingPhase::Swapping,
+                StartStage::RefundPending => {
+                    assert_eq!(job.provider_outcome.as_deref(), Some("REFUNDED"));
+                    assert!(!job.complete);
+                }
+                StartStage::Swapping => match status() {
+                    SwapStatus::Success => assert!(job.complete),
+                    SwapStatus::Refunded => {
+                        assert_eq!(job.provider_outcome.as_deref(), Some("REFUNDED"));
+                        assert!(!job.complete);
+                    }
+                    SwapStatus::Failed => {
+                        assert_eq!(job.provider_outcome.as_deref(), Some("FAILED"));
+                        assert!(!job.complete);
+                    }
+                    SwapStatus::IncompleteDeposit => {
+                        assert_eq!(job.provider_outcome.as_deref(), Some("INCOMPLETE_DEPOSIT"));
+                        assert!(!job.complete);
+                    }
+                    _ => {
+                        assert_eq!(job.source_status.as_deref(), Some("CONFIRMED"));
+                        assert!(job.provider_outcome.is_none() && !job.complete);
+                    }
                 },
-            };
-            assert_eq!(after.funding_jobs[0].phase, expected);
-            if phase != FundingPhase::Swapping {
+            }
+            if stage != StartStage::Swapping {
                 assert_eq!(
                     worker
                         .backend
@@ -890,7 +921,7 @@ async fn swap_status_matrix_preserves_quarantine_accounting_and_single_submissio
                         .status_calls
                         .load(Ordering::SeqCst),
                     calls
-                        + if phase == FundingPhase::VerifyingCredit {
+                        + if stage == StartStage::VerifyingCredit {
                             0
                         } else if status() == SwapStatus::Success {
                             1
@@ -968,7 +999,6 @@ async fn coordinator_prepares_the_committed_bridge_target_without_requoting() {
 
 #[tokio::test]
 async fn pre_preparation_sync_failure_retries_same_quote_without_recovery_or_send() {
-    use x402_treazury::rotation::store::funding::FundingPhase;
     let (_dir, worker, task) = fixture().await;
     let now = x402_treazury::rotation::base::now().unwrap();
     worker.tick(now).await.unwrap();
@@ -982,7 +1012,7 @@ async fn pre_preparation_sync_failure_retries_same_quote_without_recovery_or_sen
         worker.tick(now + i * 10).await.unwrap();
         let status = worker.store.call(|s| s.status()).await.unwrap();
         let job = &status.funding_jobs[0];
-        assert_eq!(job.phase, FundingPhase::Quoted);
+        assert!(job.quoted && job.source_status.is_none());
         assert_eq!(job.operation_id, original.operation_id);
         assert!(
             job.last_error
@@ -1030,7 +1060,6 @@ async fn pre_preparation_sync_failure_retries_same_quote_without_recovery_or_sen
 
 #[tokio::test]
 async fn uncertain_preparation_stays_quarantined_after_observation_clears_diagnostic() {
-    use x402_treazury::rotation::store::funding::FundingPhase;
     let (_dir, worker, task) = fixture().await;
     let now = x402_treazury::rotation::base::now().unwrap();
     worker.tick(now).await.unwrap();
@@ -1038,20 +1067,26 @@ async fn uncertain_preparation_stays_quarantined_after_observation_clears_diagno
         .store
         .call(move |s| {
             let job = s.funding_jobs()?.remove(0);
-            s.advance_funding(&job.id, FundingPhase::Quoted, FundingPhase::Preparing)?;
+            s.accept_preparation(&job.operation_id, Some(&job.pool_id), 60, None)?;
             s.defer_funding(&job.id, now, Some("preparation_fixture_failure"), false)
         })
         .await
         .unwrap();
     worker.tick(now + 10).await.unwrap();
     let status = worker.store.call(|s| s.status()).await.unwrap();
-    assert_eq!(status.funding_jobs[0].phase, FundingPhase::RecoveryRequired);
+    assert_eq!(
+        status.funding_jobs[0].source_status.as_deref(),
+        Some("PREPARING")
+    );
     assert_eq!(status.funding_jobs[0].last_error, None);
     let operation = status.funding_jobs[0].operation_id.clone();
     worker.tick(now + 400).await.unwrap();
     let later = worker.store.call(|s| s.status()).await.unwrap();
     assert_eq!(later.funding_jobs[0].operation_id, operation);
-    assert_eq!(later.funding_jobs[0].phase, FundingPhase::RecoveryRequired);
+    assert_eq!(
+        later.funding_jobs[0].source_status.as_deref(),
+        Some("PREPARING")
+    );
     assert_eq!(
         later.funding_jobs[0].attempts,
         status.funding_jobs[0].attempts
@@ -1180,7 +1215,6 @@ async fn credit_completion_clears_old_errors_and_rejects_late_stale_deferrals() 
 
 #[tokio::test]
 async fn in_flight_credit_completion_cannot_overwrite_reconciled_wallets() {
-    use x402_treazury::rotation::store::funding::FundingPhase;
     for disable_group in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let mut s = Store::create(
@@ -1205,7 +1239,7 @@ async fn in_flight_credit_completion_cannot_overwrite_reconciled_wallets() {
             .funding_jobs()
             .unwrap()
             .into_iter()
-            .find(|j| j.phase == FundingPhase::Complete)
+            .find(|j| j.complete)
             .unwrap();
         let (store, worker) = StoreHandle::spawn(s);
         let (started, ready) = tokio::sync::oneshot::channel();
@@ -1255,10 +1289,10 @@ async fn in_flight_credit_completion_cannot_overwrite_reconciled_wallets() {
         );
         let jobs = store.call(|s| s.funding_jobs()).await.unwrap();
         let completed = jobs.iter().find(|j| j.id == job.id).unwrap();
-        assert_eq!(completed.phase, FundingPhase::Complete);
+        assert!(completed.complete);
         assert!(completed.last_error.is_none());
         // Still-unfunded candidates must not gain readiness from a low balance.
-        if let Some(pending) = jobs.iter().find(|j| j.phase != FundingPhase::Complete) {
+        if let Some(pending) = jobs.iter().find(|j| !j.complete) {
             let wallet = pending.wallet_id.clone();
             rpc_evidence::credit_owned(&store, wallet, "1", 112)
                 .await
@@ -1266,13 +1300,12 @@ async fn in_flight_credit_completion_cannot_overwrite_reconciled_wallets() {
             let pending_id = pending.id.clone();
             assert!(
                 store
-                    .call(move |s| Ok(s
+                    .call(move |s| Ok(!s
                         .funding_jobs()?
                         .into_iter()
                         .find(|job| job.id == pending_id)
                         .unwrap()
-                        .phase
-                        != FundingPhase::Complete))
+                        .complete))
                     .await
                     .unwrap()
             );
@@ -1284,12 +1317,12 @@ async fn in_flight_credit_completion_cannot_overwrite_reconciled_wallets() {
 
 #[tokio::test]
 async fn qualification_pause_preserves_quote_without_starting_new_work() {
-    use x402_treazury::rotation::{base::now, store::funding::FundingPhase};
+    use x402_treazury::rotation::base::now;
     let (_dir, worker, task) = fixture().await;
     let instant = now().unwrap();
     worker.tick(instant).await.unwrap();
     let before = worker.store.call(|s| s.status()).await.unwrap();
-    assert_eq!(before.funding_jobs[0].phase, FundingPhase::Quoted);
+    assert!(before.funding_jobs[0].quoted && before.funding_jobs[0].source_status.is_none());
     worker
         .store
         .call(|s| {
@@ -1300,7 +1333,7 @@ async fn qualification_pause_preserves_quote_without_starting_new_work() {
         .unwrap();
     worker.tick(instant + 2).await.unwrap();
     let after = worker.store.call(|s| s.status()).await.unwrap();
-    assert_eq!(after.funding_jobs[0].phase, FundingPhase::Quoted);
+    assert!(after.funding_jobs[0].quoted && after.funding_jobs[0].source_status.is_none());
     assert_eq!(
         after.funding_jobs[0].operation_id,
         before.funding_jobs[0].operation_id
@@ -1346,10 +1379,7 @@ async fn confirmation_wait_and_retrying_reconciliation_errors_do_not_warn() {
         worker.tick(now + i * 1000).await.unwrap();
         let status = worker.store.call(|s| s.status()).await.unwrap();
         let job = &status.funding_jobs[0];
-        assert_eq!(
-            job.phase,
-            x402_treazury::rotation::store::funding::FundingPhase::DepositPending
-        );
+        assert_eq!(job.source_status.as_deref(), Some("BROADCAST_REQUESTED"));
         assert_eq!(job.error_streak, 0);
         assert!(job.last_error.is_none());
         assert_eq!(worker.backend.lock().await.sends, 1);
@@ -1407,18 +1437,17 @@ async fn confirmation_wait_and_retrying_reconciliation_errors_do_not_warn() {
     assert_eq!(worker.backend.lock().await.sends, 1);
     let status = worker.store.call(|s| s.status()).await.unwrap();
     assert_eq!(
-        status.funding_jobs[0].phase,
-        x402_treazury::rotation::store::funding::FundingPhase::Swapping
+        status.funding_jobs[0].source_status.as_deref(),
+        Some("CONFIRMED")
     );
+    assert!(status.funding_jobs[0].provider_outcome.is_none() && !status.funding_jobs[0].complete);
     drop(worker);
     task.await.unwrap();
 }
 
 #[tokio::test]
 async fn recovery_wait_preserves_signed_operation_without_resubmitting() {
-    use x402_treazury::{
-        rotation::store::funding::FundingPhase, treasury::recovery::RecoveryOutcome,
-    };
+    use x402_treazury::treasury::recovery::RecoveryOutcome;
     let (_dir, worker, task) = fixture().await;
     let now = x402_treazury::rotation::base::now().unwrap();
     worker.backend.lock().await.quote_deadline = now + 200;
@@ -1442,7 +1471,11 @@ async fn recovery_wait_preserves_signed_operation_without_resubmitting() {
     for i in 3..6 {
         worker.tick(now + i * 1000).await.unwrap();
         let status = worker.store.call(|s| s.status()).await.unwrap();
-        assert_eq!(status.funding_jobs[0].phase, FundingPhase::RecoveryRequired);
+        assert_eq!(
+            status.funding_jobs[0].source_status.as_deref(),
+            Some("PREPARED")
+        );
+        assert!(!status.funding_jobs[0].complete);
         assert_eq!(status.treasury_operations[0].submission, "PREPARED");
         assert_eq!(status.treasury_operations[0].attempts, 0);
         assert_eq!(worker.backend.lock().await.sends, 0);
@@ -1490,10 +1523,7 @@ async fn repeated_quote_outages_preserve_original_without_allocating_again() {
         worker.tick(instant).await.unwrap();
         let status = worker.store.call(|s| s.status()).await.unwrap();
         let job = &status.funding_jobs[0];
-        assert_eq!(
-            job.phase,
-            x402_treazury::rotation::store::funding::FundingPhase::Allocated
-        );
+        assert!(!job.quoted && job.source_status.is_none() && !job.complete);
         assert_eq!(job.attempts, 0);
         assert_eq!(job.operation_id, id);
         assert_eq!(status.funding_jobs.len(), initial.funding_jobs.len());
@@ -1503,10 +1533,7 @@ async fn repeated_quote_outages_preserve_original_without_allocating_again() {
     worker.backend.lock().await.quote_outage = false;
     worker.tick(instant).await.unwrap();
     let status = worker.store.call(|s| s.status()).await.unwrap();
-    assert_eq!(
-        status.funding_jobs[0].phase,
-        x402_treazury::rotation::store::funding::FundingPhase::Quoted
-    );
+    assert!(status.funding_jobs[0].quoted && status.funding_jobs[0].source_status.is_none());
     assert_eq!(status.funding_jobs[0].operation_id, id);
     assert_eq!(worker.backend.lock().await.sends, 0);
     worker
@@ -1520,12 +1547,11 @@ async fn repeated_quote_outages_preserve_original_without_allocating_again() {
 
 #[tokio::test]
 async fn disabled_quote_closes_after_explicit_discovery_without_polling_or_new_source_work() {
-    use x402_treazury::rotation::store::funding::FundingPhase;
     let (_dir, worker, task) = fixture().await;
     let now = x402_treazury::rotation::base::now().unwrap();
     worker.tick(now).await.unwrap();
     let before = worker.store.call(|s| s.status()).await.unwrap();
-    assert_eq!(before.funding_jobs[0].phase, FundingPhase::Quoted);
+    assert!(before.funding_jobs[0].quoted && before.funding_jobs[0].source_status.is_none());
     let name = before.funding_jobs[0].pool_name.clone();
     worker
         .store
@@ -1580,7 +1606,7 @@ async fn disabled_quote_closes_after_explicit_discovery_without_polling_or_new_s
     worker.tick(now + 200).await.unwrap();
     assert_eq!(credit_calls.load(Ordering::SeqCst), 0);
     let after = worker.store.call(|s| s.status()).await.unwrap();
-    assert_eq!(after.funding_jobs[0].phase, FundingPhase::Complete);
+    assert!(after.funding_jobs[0].complete);
     assert_eq!(
         after.funding_jobs[0].operation_id,
         before.funding_jobs[0].operation_id
@@ -1645,7 +1671,6 @@ async fn assert_due_source_observations(
     recovery: Option<x402_treazury::treasury::recovery::RecoveryOutcome>,
     ordinary_reconciliations: usize,
 ) {
-    use x402_treazury::rotation::store::funding::FundingPhase;
     let (_dir, worker, task) = fixture().await;
     worker.backend.lock().await.swap_status = || SwapStatus::Processing;
     worker.backend.lock().await.reconcile_error = Some("treasury_confirmation_pending");
@@ -1654,7 +1679,10 @@ async fn assert_due_source_observations(
         worker.tick(now + i * 100).await.unwrap();
     }
     let before = worker.store.call(|s| s.status()).await.unwrap();
-    assert_eq!(before.funding_jobs[0].phase, FundingPhase::DepositPending);
+    assert_eq!(
+        before.funding_jobs[0].source_status.as_deref(),
+        Some("BROADCAST_REQUESTED")
+    );
     let reconciles_before = worker.backend.lock().await.reconcile_calls;
     worker.tick(now + 350).await.unwrap();
     assert_eq!(
@@ -1728,9 +1756,7 @@ async fn recovery_wait_before_source_observation_preserves_ordinary_reconciliati
 
 #[tokio::test]
 async fn confirmation_conflicts_preserve_facts_and_ownership_in_ordinary_and_recovery_paths() {
-    use x402_treazury::{
-        rotation::store::funding::FundingPhase, treasury::recovery::RecoveryOutcome,
-    };
+    use x402_treazury::treasury::recovery::RecoveryOutcome;
     for via_recovery in [false, true] {
         for reason in ["wallet_unconfirmed", "wallet_height_differs"] {
             let (_dir, worker, task) = fixture().await;
@@ -1765,7 +1791,7 @@ async fn confirmation_conflicts_preserve_facts_and_ownership_in_ordinary_and_rec
                 worker.tick(now + i * 1000).await.unwrap();
                 let status = worker.store.call(|s| s.status()).await.unwrap();
                 let job = &status.funding_jobs[0];
-                assert_eq!(job.phase, FundingPhase::DepositPending);
+                assert_eq!(job.source_status.as_deref(), Some("BROADCAST_REQUESTED"));
                 assert_eq!(job.operation_id, before.funding_jobs[0].operation_id);
                 let error = job.last_error.as_deref().unwrap();
                 assert!(error.contains("source_reconciliation_failed"), "{error}");
@@ -1795,7 +1821,13 @@ async fn confirmation_conflicts_preserve_facts_and_ownership_in_ordinary_and_rec
             }
             worker.tick(now + 6000).await.unwrap();
             let after = worker.store.call(|s| s.status()).await.unwrap();
-            assert_eq!(after.funding_jobs[0].phase, FundingPhase::Swapping);
+            assert_eq!(
+                after.funding_jobs[0].source_status.as_deref(),
+                Some("CONFIRMED")
+            );
+            assert!(
+                after.funding_jobs[0].provider_outcome.is_none() && !after.funding_jobs[0].complete
+            );
             assert_eq!(
                 after.funding_jobs[0].last_error.as_deref(),
                 if via_recovery {

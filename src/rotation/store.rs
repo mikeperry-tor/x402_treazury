@@ -1000,9 +1000,6 @@ impl Store {
             "UPDATE operation_network SET preparation=NULL WHERE operation_id=?1",
             [id],
         )?;
-        if !fulfilled {
-            tx.execute("UPDATE funding_progress SET phase='\"PREPARED\"' WHERE operation_id=?1 AND phase='\"PREPARING\"'", [id])?;
-        }
         tx.commit()?;
         self.direct_changes.notify_one();
         Ok(next)
@@ -1330,12 +1327,12 @@ fn read_status(db: &Connection) -> Result<Status> {
             || funding_jobs.iter().any(|j| {
                 j.pool_id == pool.id
                     && !released_jobs.contains(j.id.as_str())
-                    && (j.timed_out
-                        || matches!(
-                            j.phase,
-                            funding::FundingPhase::RecoveryRequired
-                                | funding::FundingPhase::RefundPending
-                        ))
+                    && funding::job_degraded(
+                        j.complete,
+                        j.timed_out,
+                        j.provider_outcome.as_deref(),
+                        j.source_status.as_deref(),
+                    )
             });
     }
     Ok(Status {

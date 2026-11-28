@@ -1,6 +1,5 @@
 //! Coherent, bounded inventory reads retain exact operation provenance.
 use super::*;
-use crate::rotation::store::funding::FundingPhase;
 
 fn fixture() -> (tempfile::TempDir, Store) {
     let dir = tempfile::tempdir().unwrap();
@@ -261,7 +260,7 @@ fn pages_keep_bounds_order_and_matching_facts_without_mutation() {
             assert!(job.id > after);
             assert!(expected.contains(&job.id));
             assert!(seen.insert(job.id.clone()));
-            assert_eq!(job.phase, funding::FundingPhase::Allocated);
+            assert!(!job.quoted && !job.complete);
             assert!(facts.new_funding_allowed);
             assert!(!facts.accepted_quote);
             assert!(!facts.initial_credit_recorded);
@@ -297,7 +296,7 @@ fn captured_phase_and_facts_survive_rollover_and_reopen() {
         .map(|(_, work)| work.unwrap())
         .find(|work| work.job.id == old.id)
         .unwrap();
-    assert_eq!(captured.job.phase, funding::FundingPhase::Quoted);
+    assert!(captured.job.quoted);
     assert!(captured.facts.accepted_quote);
     store
         .close_unprepared_funding_for_operation(&old.id, &old.operation_id)
@@ -326,7 +325,7 @@ fn captured_phase_and_facts_survive_rollover_and_reopen() {
         .find(|work| work.job.id == old.id)
         .unwrap();
     assert_ne!(replacement.job.operation_id, old.operation_id);
-    assert_eq!(replacement.job.phase, funding::FundingPhase::Allocated);
+    assert!(!replacement.job.quoted && !replacement.job.complete);
     assert!(!replacement.facts.accepted_quote);
     assert!(!replacement.facts.archived);
     assert!(replacement.facts.source_submission.is_none());
@@ -470,10 +469,7 @@ fn malformed_phase_routes_recovery_without_releasing_or_replacing_jobs() {
         }
         let first = store.funding_work_page("", through).unwrap();
         assert_eq!(first.len(), PAGE_SIZE);
-        assert!(first.iter().all(|(_, work)| {
-            work.as_ref()
-                .is_ok_and(|work| work.job.phase == FundingPhase::RecoveryRequired)
-        }));
+        assert!(first.iter().all(|(_, work)| work.is_ok()));
         let second = store
             .funding_work_page(&first.last().unwrap().0, through)
             .unwrap();
@@ -642,21 +638,14 @@ fn malformed_health_is_advisory_without_normalizing_values_or_hiding_sql_errors(
                 .1
                 .unwrap();
             assert_eq!(work.job.operation_id, job.operation_id);
-            if field == "phase" {
-                assert_eq!(work.job.phase, FundingPhase::RecoveryRequired);
-                assert!(
-                    store
-                        .refresh_unprepared_quote_for_operation(&job.id, &job.operation_id)
-                        .is_err(),
-                    "routing fallback cannot satisfy stored Quoted CAS"
-                );
-            }
             assert!(store.funding_job(&job.id).unwrap().is_some());
             assert_eq!(store.funding_jobs().unwrap().len(), 2);
-            assert!(
-                crate::rotation::store::funding::read_jobs(&store.db).is_err(),
-                "strict reporting preserves malformed-data visibility"
-            );
+            if field != "phase" {
+                assert!(
+                    crate::rotation::store::funding::read_jobs(&store.db).is_err(),
+                    "strict reporting preserves malformed-data visibility"
+                );
+            }
             assert!(
                 store
                     .request_broadcast(&job.operation_id, 1, 1, false)

@@ -460,7 +460,6 @@ impl Treasury {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rotation::store::funding::FundingPhase;
     struct NoNetwork;
     impl TransactionSubmission for NoNetwork {
         async fn submit(
@@ -578,14 +577,6 @@ mod tests {
         owner
             .store
             .call(move |s| s.accept_preparation(&operation, Some(&pool), 10, None))
-            .await
-            .unwrap();
-        let id = job.id.clone();
-        owner
-            .store
-            .call(move |s| {
-                s.advance_funding(&id, FundingPhase::Preparing, FundingPhase::RecoveryRequired)
-            })
             .await
             .unwrap();
         let stop = CancellationToken::new();
@@ -852,20 +843,16 @@ mod tests {
         assert_eq!(reports[1]["job_id"], healthy.id);
         assert_eq!(reports[1]["outcome"]["status"], "recovered");
 
-        let (preserved, phase, archived): (Vec<u8>, String, bool) = db.query_row(
-            "SELECT n.preparation,j.phase,EXISTS(SELECT 1 FROM funding_recovery r
+        let (preserved, archived): (Vec<u8>, bool) = db.query_row(
+            "SELECT n.preparation,EXISTS(SELECT 1 FROM funding_recovery r
                 WHERE r.job_id=j.job_id OR r.operation_id=j.operation_id)
              FROM funding_jobs f JOIN funding_progress j ON j.job_id=f.id
              JOIN operation_network n ON n.operation_id=j.operation_id
              WHERE f.rowid=?1 AND f.id=X'FACE' AND j.operation_id=CAST(X'FF' AS TEXT)",
             [rowid],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         assert_eq!(preserved, bytes);
-        assert_eq!(
-            serde_json::from_str::<FundingPhase>(&phase)?,
-            FundingPhase::Preparing
-        );
         assert!(!archived);
         assert_eq!(
             db.query_row("SELECT COUNT(*) FROM outgoing", [], |r| r.get::<_, u32>(0))?,
@@ -983,7 +970,8 @@ mod tests {
                     )?;
                     s.request_broadcast(&selected.operation_id, now()?, 2_000_000, false)?;
                     s.confirm_spend(&selected.operation_id)?;
-                    s.reconcile_funding_phase(&selected.id, &selected.operation_id)?;
+                    s.finish_funding_if_proven(&selected.id, &selected.operation_id)
+                        .map(|_| ())?;
                     if let Some(status) = result {
                         s.record_provider_outcome(
                             &selected.id,
@@ -1501,7 +1489,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_ne!(next.operation_id, job.operation_id);
-            assert_eq!(next.phase, FundingPhase::Allocated);
+            assert!(!next.quoted && next.source_status.is_none());
             assert_eq!(recovery_rows(dir.path(), true), financial_before);
             let db = rusqlite::Connection::open(dir.path().join("state/state.sqlite")).unwrap();
             let mut statement = db.prepare("SELECT operation_id FROM funding_recovery WHERE job_id=?1 ORDER BY operation_id").unwrap();

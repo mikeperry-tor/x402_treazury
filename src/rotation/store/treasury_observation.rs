@@ -531,10 +531,10 @@ impl Store {
                 | super::bootstrap::StartupDisposition::Waiting
                 | super::bootstrap::StartupDisposition::Actionable => return Ok(None),
                 super::bootstrap::StartupDisposition::Obstructed(reason) => {
-                    if reason == "treasury_insufficient_spendable_funds" {
-                        obstructed = Some(reason);
+                    if reason == super::bootstrap::StartupObstruction::InsufficientSpendableFunds {
+                        obstructed = Some(reason.code());
                     } else {
-                        obstructed.get_or_insert(reason);
+                        obstructed.get_or_insert(reason.code());
                     }
                 }
             }

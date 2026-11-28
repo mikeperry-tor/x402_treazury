@@ -812,7 +812,10 @@ async fn bootstrap_excludes_a_malformed_unsigned_recipient_while_the_other_slot_
     };
     assert_eq!(
         reasons,
-        &[(jobs[0].id.clone(), "destination_support_requires_review")]
+        &[(
+            jobs[0].id.clone(),
+            crate::rotation::store::bootstrap::StartupObstruction::DestinationSupportRequiresReview
+        )]
     );
     drop(store);
     worker.await?;

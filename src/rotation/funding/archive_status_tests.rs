@@ -465,10 +465,7 @@ async fn held_archived_success_stops_private_replacement_but_preserves_disclosed
                         &current_check.id,
                         &current_check.operation_id
                     )?);
-                    assert_eq!(
-                        s.funding_job(&current_check.id)?.unwrap().phase,
-                        FundingPhase::Complete
-                    );
+                    assert!(s.funding_job(&current_check.id)?.unwrap().complete);
                     assert!(s.operation_pending(&current_check.operation_id)?);
                 }
                 Ok(())
@@ -782,7 +779,6 @@ async fn archived_status_ignores_current_phase_and_health_but_keeps_quote_integr
     .unwrap();
     db.execute("INSERT INTO funding_health(job_id,error_streak) VALUES (?1,'invalid') ON CONFLICT(job_id) DO UPDATE SET error_streak=excluded.error_streak", [&current.id]).unwrap();
     let routed = store.funding_job(&current.id).unwrap().unwrap();
-    assert_eq!(routed.phase, FundingPhase::RecoveryRequired);
     assert_eq!(routed.error_streak, 0);
     assert_eq!(
         db.query_row::<String, _, _>(
@@ -830,10 +826,20 @@ async fn archived_status_ignores_current_phase_and_health_but_keeps_quote_integr
     store
         .record_provider_outcome(&captured.id, &captured.operation_id, &outcome, 2)
         .unwrap();
-    let (phase, success, health): (String, bool, String) = db.query_row("SELECT j.phase,j.provider_success,h.error_streak FROM funding_progress j JOIN funding_health h ON h.job_id=j.job_id WHERE j.job_id=?1", [&current.id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
-    assert_eq!(
-        serde_json::from_str::<FundingPhase>(&phase).unwrap(),
-        FundingPhase::VerifyingCredit
+    let (success, health): (bool, String) = db.query_row("SELECT j.provider_success,h.error_streak FROM funding_progress j JOIN funding_health h ON h.job_id=j.job_id WHERE j.job_id=?1", [&current.id], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+    assert!(
+        store
+            .funding_attempt_facts(&captured.id, &captured.operation_id)
+            .unwrap()
+            .provider_success
+    );
+    assert!(
+        store
+            .funding_job(&current.id)
+            .unwrap()
+            .unwrap()
+            .provider_outcome
+            .is_none()
     );
     assert!(
         !success,

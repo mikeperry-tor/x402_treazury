@@ -9,7 +9,7 @@ use x402_treazury::rotation::{
     near::{Quote, SwapStatus},
     store::{
         SyncObservation, SyncPhase,
-        funding::{FundingJob, FundingPhase},
+        funding::FundingJob,
         preparation::{CalculationInputs, InputPool, OwnedInput},
     },
     transaction::TransactionFacts,
@@ -327,7 +327,7 @@ async fn bootstrap_payment_promotion_pending_refill_restart_and_pool_isolation()
     let replacement = status
         .funding_jobs
         .iter()
-        .find(|j| j.phase == FundingPhase::Prepared)
+        .find(|j| j.source_status.as_deref() == Some("PREPARED"))
         .unwrap()
         .clone();
     let operation = replacement.operation_id.clone();
@@ -381,12 +381,7 @@ async fn bootstrap_payment_promotion_pending_refill_restart_and_pool_isolation()
     for _ in 0..12 {
         tick(&mut worker, &mut instant).await;
         if h.store
-            .call(|s| {
-                Ok(s.status()?
-                    .funding_jobs
-                    .iter()
-                    .all(|j| j.phase == FundingPhase::Complete))
-            })
+            .call(|s| Ok(s.status()?.funding_jobs.iter().all(|j| j.complete)))
             .await
             .unwrap()
         {
@@ -394,12 +389,7 @@ async fn bootstrap_payment_promotion_pending_refill_restart_and_pool_isolation()
         }
     }
     let status = h.store.call(|s| s.status()).await.unwrap();
-    assert!(
-        status
-            .funding_jobs
-            .iter()
-            .all(|j| j.phase == FundingPhase::Complete)
-    );
+    assert!(status.funding_jobs.iter().all(|j| j.complete));
     assert_eq!(sends.lock().unwrap().len(), 6);
     assert!(sends.lock().unwrap().contains(&replacement.operation_id));
     let research = status.pools.iter().find(|p| p.id == h.pool).unwrap();
@@ -489,7 +479,7 @@ async fn failed_swap_retains_original_source_terms_while_another_pool_serves() {
             .funding_jobs
             .iter()
             .filter(|j| j.pool_name == "refund")
-            .all(|j| j.phase == FundingPhase::RefundPending)
+            .all(|j| matches!(j.provider_outcome.as_deref(), Some("FAILED" | "REFUNDED")))
     );
     let db = rusqlite::Connection::open(&h.f.db).unwrap();
     // Accepted source terms are immutable audit data. Provider fulfillment

@@ -270,18 +270,28 @@ fn validate_allocated_consumption(
 }
 
 fn pending(job: &Value) -> bool {
-    matches!(
-        job["phase"].as_str(),
-        Some(
-            "ALLOCATED"
-                | "QUOTED"
-                | "PREPARING"
-                | "PREPARED"
-                | "DEPOSIT_PENDING"
-                | "SWAPPING"
-                | "VERIFYING_CREDIT"
+    if let Some(complete) = job["complete"].as_bool() {
+        !complete
+            && !matches!(
+                job["provider_outcome"].as_str(),
+                Some("FAILED" | "REFUNDED" | "INCOMPLETE_DEPOSIT")
+            )
+            && job["source_status"].as_str() != Some("EXPIRED")
+            && job["timed_out"] != true
+    } else {
+        matches!(
+            job["phase"].as_str(),
+            Some(
+                "ALLOCATED"
+                    | "QUOTED"
+                    | "PREPARING"
+                    | "PREPARED"
+                    | "DEPOSIT_PENDING"
+                    | "SWAPPING"
+                    | "VERIFYING_CREDIT"
+            )
         )
-    )
+    }
 }
 /// A conservative full signed-request interval inside an observed pending job.
 /// A fast completion or missing observation returns None, never manufactured success.
@@ -370,8 +380,21 @@ pub fn refill_service(
         times[1] < times[2],
         "refill signed-request interval has no duration"
     );
+    let stage = |job: &Value| {
+        job.get("source_status")
+            .filter(|v| !v.is_null())
+            .cloned()
+            .or_else(|| job.get("phase").cloned())
+            .unwrap_or_else(|| {
+                if job["quoted"] == true {
+                    json!("QUOTED")
+                } else {
+                    json!("ALLOCATED")
+                }
+            })
+    };
     Ok(Some(
-        json!({"case":payment["case"],"job":job,"pool":old["pool_id"],"payment_pool":payment["pool"],"pending_before":old["phase"],"pending_after":new["phase"],"scope":"verified paid signed-request future through final headers bracketed by same-job pending observations in one application session"}),
+        json!({"case":payment["case"],"job":job,"pool":old["pool_id"],"payment_pool":payment["pool"],"pending_before":stage(old),"pending_after":stage(new),"scope":"verified paid signed-request future through final headers bracketed by same-job pending observations in one application session"}),
     ))
 }
 

@@ -39,37 +39,7 @@ pub enum DirectSendAction {
     NoAutomaticAction,
 }
 
-struct DirectSourceJournal {
-    intent: bool,
-    outgoing: bool,
-    factual: bool,
-    disposition: bool,
-}
-
-impl DirectSourceJournal {
-    fn read(db: &Connection, id: &str) -> Result<Self> {
-        Ok(db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM operation_network WHERE operation_id=?1 AND preparation IS NOT NULL),
-                    EXISTS(SELECT 1 FROM outgoing WHERE id=?1),
-                    EXISTS(SELECT 1 FROM treasury_operations WHERE id=?1),
-                    EXISTS(SELECT 1 FROM expired_operations WHERE id=?1)
-                       OR EXISTS(SELECT 1 FROM source_disposition_history WHERE id=?1)",
-            [id],
-            |row| {
-                Ok(Self {
-                    intent: row.get(0)?,
-                    outgoing: row.get(1)?,
-                    factual: row.get(2)?,
-                    disposition: row.get(3)?,
-                })
-            },
-        )?)
-    }
-
-    fn has_transaction(&self) -> bool {
-        self.outgoing || self.factual || self.disposition
-    }
-}
+use super::super::preparation::SourceJournal as DirectSourceJournal;
 
 pub(crate) struct DirectRefundProbe {
     pub(crate) address: String,

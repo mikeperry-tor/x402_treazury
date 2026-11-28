@@ -446,8 +446,7 @@ impl CatalogDependency {
                 }
                 "funding_outcome_requires_review"
                 | "funding_evidence_requires_review"
-                | "funding_data_requires_review"
-                | "preparation_or_swap_requires_review" => {
+                | "funding_data_requires_review" => {
                     "Paid discovery relay wallet has no funded USDC wallets and an earlier funding attempt requires operator review; inspect 'wallet status --config FILE'"
                 }
                 _ => {

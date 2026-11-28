@@ -41,12 +41,6 @@ fn populated(dir: &Path) -> Store {
             &quote_fixture::bound(&job.target, &job.recipient, &format!("quote-{i}")),
         )
         .unwrap();
-        s.advance_funding(
-            &job.id,
-            funding::FundingPhase::Quoted,
-            funding::FundingPhase::Preparing,
-        )
-        .unwrap();
         s.accept_preparation(&job.operation_id, Some(&pool), 100, None)
             .unwrap();
         let revision = s.snapshot().unwrap().0;
@@ -380,7 +374,6 @@ fn preparation_write_failures_roll_back_through_reopen() {
         "CREATE TRIGGER injected BEFORE INSERT ON outgoing BEGIN SELECT RAISE(ABORT,'injected'); END;",
         "CREATE TRIGGER injected BEFORE INSERT ON treasury_operations BEGIN SELECT RAISE(ABORT,'injected'); END;",
         "CREATE TRIGGER injected BEFORE UPDATE OF preparation ON operation_network BEGIN SELECT RAISE(ABORT,'injected'); END;",
-        "CREATE TRIGGER injected BEFORE UPDATE ON funding_progress BEGIN SELECT RAISE(ABORT,'injected'); END;",
     ] {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("state");
@@ -399,12 +392,6 @@ fn preparation_write_failures_roll_back_through_reopen() {
         s.save_funding_quote(
             &job.id,
             &quote_fixture::bound(&job.target, &job.recipient, "quote"),
-        )
-        .unwrap();
-        s.advance_funding(
-            &job.id,
-            funding::FundingPhase::Quoted,
-            funding::FundingPhase::Preparing,
         )
         .unwrap();
         s.accept_preparation(&job.operation_id, Some(&pool), 90, None)

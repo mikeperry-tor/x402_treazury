@@ -656,10 +656,9 @@ async fn fulfilled_source_work_survives_sdk_reorg_without_confirmation_or_credit
                 facts.credit_needed(),
                 "the existing destination credit lane remains required"
             );
-            assert_eq!(
-                s.funding_job(&job_id)?.unwrap().phase,
-                crate::rotation::store::funding::FundingPhase::VerifyingCredit
-            );
+            let current = s.funding_job(&job_id)?.unwrap();
+            assert_eq!(current.provider_outcome.as_deref(), Some("SUCCESS"));
+            assert!(!current.credit_recorded && !current.complete);
             s.require_preparation_available()?;
             Ok(())
         })

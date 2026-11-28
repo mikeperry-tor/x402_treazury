@@ -27,9 +27,7 @@ pub(super) async fn fill(
                     .funding_jobs
                     .iter()
                     .filter(|j| j.pool_id == pool)
-                    .all(|j| {
-                        j.phase == x402_treazury::rotation::store::funding::FundingPhase::Complete
-                    }))
+                    .all(|j| j.complete))
             })
             .await
             .unwrap();

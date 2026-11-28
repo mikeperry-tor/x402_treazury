@@ -38,6 +38,67 @@ fn timestamp(value: Option<u64>) -> String {
         )
 }
 
+fn format_funding_job(text: &mut String, job: &crate::rotation::store::funding::FundingJob) {
+    let progress = if job.complete {
+        "complete".to_owned()
+    } else {
+        let mut parts = Vec::new();
+        if let Some(source) = &job.source_status {
+            parts.push(format!("deposit: {source}"));
+        } else if job.quoted {
+            parts.push("quoted".to_owned());
+        } else {
+            parts.push("awaiting quote".to_owned());
+        }
+        if let Some(outcome) = &job.provider_outcome {
+            parts.push(format!("swap: {outcome}"));
+        }
+        if job.credit_recorded {
+            parts.push("Base credit: recorded".to_owned());
+        } else if job.source_status.is_some() || job.provider_outcome.is_some() {
+            parts.push("Base credit: pending".to_owned());
+        }
+        parts.join(", ")
+    };
+    writeln!(
+        text,
+        "Saved swap progress for {} (operation {}): {progress}; original allocation floor: {}",
+        job.pool_name,
+        job.operation_id,
+        usdc(&job.target)
+    )
+    .unwrap();
+    if let Some(outcome) = &job.provider_outcome {
+        writeln!(
+            text,
+            "  Saved NEAR outcome: {outcome} (provider report; not proof of a Zcash refund receipt)"
+        )
+        .unwrap();
+    }
+    if let Some(selected) = &job.selected_output {
+        writeln!(text, "  Selected nominal amount: {}", usdc(selected)).unwrap();
+    }
+    if let Some(accepted) = &job.accepted_output {
+        writeln!(text, "  Accepted bridge output: {}", usdc(accepted)).unwrap();
+    }
+    writeln!(
+        text,
+        "  Last validated NEAR response observed: {}",
+        timestamp(job.provider_observed_at)
+    )
+    .unwrap();
+    if job.timed_out {
+        writeln!(
+            text,
+            "  Local wait threshold exceeded; reconciliation continues. This does not establish NEAR's current status or a refund deadline."
+        )
+        .unwrap();
+    }
+    if let Some(error) = &job.last_error {
+        writeln!(text, "  Saved funding diagnostic: {error}").unwrap();
+    }
+}
+
 pub(super) fn status(
     status: &Status,
     balances: Option<&crate::treasury::SnapshotBalances>,
@@ -173,48 +234,7 @@ pub(super) fn status(
         .unwrap();
     }
     for job in &status.funding_jobs {
-        use crate::rotation::store::funding::FundingPhase;
-        let progress = match job.phase {
-            FundingPhase::Allocated => "awaiting quote",
-            FundingPhase::Quoted => "quoted; awaiting deposit preparation",
-            FundingPhase::Preparing => "preparing deposit",
-            FundingPhase::Prepared => "deposit prepared",
-            FundingPhase::DepositPending => "awaiting deposit confirmation",
-            FundingPhase::Swapping => "awaiting settlement",
-            FundingPhase::VerifyingCredit => "awaiting destination credit",
-            FundingPhase::Complete => "complete",
-            FundingPhase::RefundPending => "refund pending",
-            FundingPhase::RecoveryRequired => "reconciling original work",
-        };
-        writeln!(
-            text,
-            "Saved swap progress for {} (operation {}): {progress}; original allocation floor: {}",
-            job.pool_name,
-            job.operation_id,
-            usdc(&job.target)
-        )
-        .unwrap();
-        if let Some(outcome) = &job.provider_outcome {
-            writeln!(text, "  Saved NEAR outcome: {outcome} (provider report; not proof of a Zcash refund receipt)").unwrap();
-        }
-        if let Some(selected) = &job.selected_output {
-            writeln!(text, "  Selected nominal amount: {}", usdc(selected)).unwrap();
-        }
-        if let Some(accepted) = &job.accepted_output {
-            writeln!(text, "  Accepted bridge output: {}", usdc(accepted)).unwrap();
-        }
-        writeln!(
-            text,
-            "  Last validated NEAR response observed: {}",
-            timestamp(job.provider_observed_at)
-        )
-        .unwrap();
-        if job.timed_out {
-            writeln!(text, "  Local wait threshold exceeded; reconciliation continues. This does not establish NEAR's current status or a refund deadline.").unwrap();
-        }
-        if let Some(error) = &job.last_error {
-            writeln!(text, "  Saved funding diagnostic: {error}").unwrap();
-        }
+        format_funding_job(&mut text, job);
     }
     if !status.treasury_operations.is_empty() {
         writeln!(text, "Transaction amounts and pending change describe overlapping funds; do not add them to the balances above.").unwrap();

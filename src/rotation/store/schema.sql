@@ -1,6 +1,10 @@
 -- Current schema23. Unsupported stores are rejected without conversion.
--- Current stores may retain unused payment_anchors and funding_progress.turn.
--- They are never read/written by runtime code; no destructive cleanup is needed.
+-- Current stores may retain unused payment_anchors, funding_progress.turn,
+-- funding_progress.phase, funding_recovery.phase, and funding_jobs readiness
+-- proof columns (readiness_hash, readiness_height, readiness_support,
+-- readiness_latest_hash, readiness_endpoint, readiness_checkpoint_hash).
+-- They are never written by runtime code; phase inserts write 'deprecated'
+-- to satisfy NOT NULL.
 CREATE TABLE instance(id TEXT PRIMARY KEY,version INTEGER NOT NULL CHECK(version=1),birthday INTEGER NOT NULL,network TEXT NOT NULL CHECK(network='mainnet'),account INTEGER NOT NULL CHECK(account=0));
 CREATE TABLE snapshots(revision INTEGER PRIMARY KEY,bytes BLOB NOT NULL);
 CREATE TABLE pools(id TEXT PRIMARY KEY,name TEXT UNIQUE NOT NULL,generation INTEGER NOT NULL DEFAULT 0,enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)), payment_limit TEXT, retirement_tolerance TEXT);
@@ -57,11 +61,6 @@ CREATE INDEX payment_wallet_state ON payment_attempts(wallet_id,state);
 CREATE INDEX admission_confirmed_support ON payment_admission_evidence(block_hash,attempt_id);
 CREATE INDEX admission_latest_support ON payment_admission_evidence(latest_hash,attempt_id);
 CREATE INDEX resolution_anchor_support ON payment_resolutions(hash,attempt_id);
-CREATE INDEX funding_readiness_endpoint ON funding_jobs(readiness_endpoint,id);
-CREATE INDEX funding_readiness_checkpoint ON funding_jobs(readiness_checkpoint_hash,id);
-CREATE INDEX funding_readiness_confirmed ON funding_jobs(readiness_hash,id);
-CREATE INDEX funding_readiness_latest ON funding_jobs(readiness_latest_hash,id);
-CREATE INDEX funding_unfinished_jobs ON funding_jobs(id) WHERE state!='COMPLETE';
 CREATE INDEX retirement_confirmed_support ON wallet_retirements(confirmed_hash,wallet_id);
 CREATE INDEX retirement_latest_support ON wallet_retirements(latest_hash,wallet_id);
 CREATE INDEX retirement_endpoint_support ON wallet_retirements(endpoint,wallet_id);

@@ -399,8 +399,7 @@ async fn bridge_minimum_must_strictly_increase_within_the_authorized_ceiling() {
         );
         if mode == "non_increasing" {
             assert!(
-                safe_error(&error, &FundingPhase::Allocated)
-                    .contains("provider floor did not rise"),
+                safe_error(&error, FundingStep::Quote).contains("provider floor did not rise"),
                 "{mode}: diagnostic lost"
             );
         }
@@ -553,7 +552,7 @@ async fn an_expired_original_deadline_prevents_another_sizing_request() {
         .store
         .call(move |s| {
             let current = s.funding_job(&job.id)?.unwrap();
-            assert_eq!(current.phase, FundingPhase::Allocated);
+            assert!(!current.quoted && !current.complete);
             assert_eq!(current.operation_id, job.operation_id);
             let facts = s.funding_facts(&job.id, &job.operation_id)?;
             assert!(!facts.accepted_quote && !facts.preparation_accepted);

@@ -3,10 +3,7 @@
 use super::{
     base::now,
     near::{Quote, SwapStatus},
-    store::{
-        StoreHandle,
-        funding::{FundingJob, FundingPhase},
-    },
+    store::{StoreHandle, funding::FundingJob},
 };
 use anyhow::{Context, Result, ensure};
 use std::future::Future;
@@ -440,13 +437,13 @@ impl<B: FundingBackend> FundingWorker<B> {
             return Ok(Observation::None);
         }
         let facts = self.facts(job).await?;
-        let mut phase_reconciliation_due = source_observed;
+        let mut source_reconciled = source_observed;
         // An operator disposition can precede source observation (for example,
         // conflicting evidence or qualification). Retain that liability's normal
         // reconciliation; a source already confirmed by recovery needs no repeat.
         if facts.source_reconciliation_needed() && !source_observed {
             match self.backend.lock().await.reconcile(job).await {
-                Ok(_) => phase_reconciliation_due = true,
+                Ok(_) => source_reconciled = true,
                 Err(error) => {
                     if let Some(outcome @ RecoveryOutcome::OperatorRequired(_)) =
                         crate::treasury::recovery::evidence_outcome(&error)
@@ -460,9 +457,7 @@ impl<B: FundingBackend> FundingWorker<B> {
         let (id, operation) = (job.id.clone(), job.operation_id.clone());
         let Some((current, facts)) = self
             .store
-            .call_retrying(move |s| {
-                s.settle_funding_source(&id, &operation, phase_reconciliation_due)
-            })
+            .call_retrying(move |s| s.settle_funding_source(&id, &operation))
             .await?
         else {
             return Ok(Observation::None);
@@ -473,7 +468,7 @@ impl<B: FundingBackend> FundingWorker<B> {
                     || anyhow::anyhow!(RecoveryBlocked(reason)),
                     |error| error.context(RecoveryBlocked(reason)),
                 );
-                let diagnostic = safe_error(&error, &current.phase);
+                let diagnostic = safe_error(&error, FundingStep::from_job(&current));
                 let (id, operation) = (current.id.clone(), current.operation_id.clone());
                 self.store
                     .call_retrying(move |s| {
@@ -490,7 +485,7 @@ impl<B: FundingBackend> FundingWorker<B> {
         if facts.source_pending {
             if facts.new_funding_allowed && new_funding_selected {
                 let error = anyhow::anyhow!("prepared_quote_window_exhausted");
-                let diagnostic = safe_error(&error, &current.phase);
+                let diagnostic = safe_error(&error, FundingStep::from_job(&current));
                 let (id, operation) = (current.id.clone(), current.operation_id.clone());
                 let instant = clock.now();
                 if self
@@ -511,13 +506,13 @@ impl<B: FundingBackend> FundingWorker<B> {
                 let id = current.id.clone();
                 let operation = current.operation_id.clone();
                 self.store
-                    .call_retrying(move |s| s.reconcile_funding_phase(&id, &operation))
+                    .call_retrying(move |s| s.finish_funding_if_proven(&id, &operation).map(|_| ()))
                     .await?;
                 result?;
             }
             return observation_error.map_or(Ok(Observation::None), Err);
         }
-        if !bootstrap_selected && !source_observed && !phase_reconciliation_due {
+        if !bootstrap_selected && !source_observed && !source_reconciled {
             return Err(super::store::bootstrap::BootstrapFundingPaused.into());
         }
         let progress = if !facts.new_funding_allowed || !new_funding_selected {
@@ -1186,9 +1181,31 @@ fn waiting_reason(error: &anyhow::Error) -> Option<&'static str> {
     None
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FundingStep {
+    Quote,
+    Prepare,
+    Submit,
+    Reconcile,
+    Status,
+    Credit,
+}
+
+impl FundingStep {
+    pub(super) fn from_job(job: &FundingJob) -> Self {
+        match job.source_status.as_deref() {
+            Some("PREPARING" | "PREPARED") => Self::Submit,
+            Some("BROADCAST_REQUESTED" | "BROADCAST" | "UNKNOWN") => Self::Reconcile,
+            Some("CONFIRMED" | "EXPIRED") => Self::Status,
+            _ if job.quoted => Self::Prepare,
+            _ => Self::Quote,
+        }
+    }
+}
+
 /// Only fixed categories reach status. Never copy upstream bodies, URLs, keys,
 /// quote addresses or arbitrary error prose into the public journal.
-fn safe_error(error: &anyhow::Error, phase: &FundingPhase) -> String {
+fn safe_error(error: &anyhow::Error, step: FundingStep) -> String {
     if error.downcast_ref::<super::base::evidence::EvidenceFailure>()
         == Some(&super::base::evidence::EvidenceFailure::MalformedSupport)
     {
@@ -1221,7 +1238,7 @@ fn safe_error(error: &anyhow::Error, phase: &FundingPhase) -> String {
             super::base::safe_diagnostic(error)
         );
     }
-    let category = safe_error_category(error, phase);
+    let category = safe_error_category(error, step);
     if let Some(stage) = error.downcast_ref::<NearStage>() {
         return format!("{category}; NEAR {}: {}", stage.0, near_diagnostic(error));
     }
@@ -1230,7 +1247,7 @@ fn safe_error(error: &anyhow::Error, phase: &FundingPhase) -> String {
     }
     category.into()
 }
-fn safe_error_category(error: &anyhow::Error, phase: &FundingPhase) -> &'static str {
+fn safe_error_category(error: &anyhow::Error, step: FundingStep) -> &'static str {
     if error
         .chain()
         .any(|cause| cause.to_string() == "funding_disabled")
@@ -1296,20 +1313,20 @@ fn safe_error_category(error: &anyhow::Error, phase: &FundingPhase) -> &'static 
             _ => {}
         }
     }
-    match phase {
-        FundingPhase::Allocated => {
-            "funding_quote_failed; check route, cost caps and NEAR availability"
-        }
-        FundingPhase::Quoted => {
+    match step {
+        FundingStep::Quote => "funding_quote_failed; check route, cost caps and NEAR availability",
+        FundingStep::Prepare => {
             "funding_prepare_waiting; check treasury sync, funding limits and operation status"
         }
-        FundingPhase::Preparing | FundingPhase::Prepared => {
+        FundingStep::Submit => {
             "funding_submission_unresolved; inspect operation; never issue a replacement deposit"
         }
-        FundingPhase::DepositPending => {
+        FundingStep::Reconcile => {
             "source_reconciliation_failed; automatic reconciliation will retry the existing operation"
         }
-        _ => "funding_status_unavailable; continuing bounded reconciliation of the existing swap",
+        FundingStep::Status | FundingStep::Credit => {
+            "funding_status_unavailable; continuing bounded reconciliation of the existing swap"
+        }
     }
 }
 

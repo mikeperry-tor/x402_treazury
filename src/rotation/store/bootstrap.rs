@@ -89,22 +89,81 @@ pub(crate) struct StartupPath {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StartupObstruction {
+    CompletedUncreditedReserve,
+    OutcomeRequiresReview,
+    FundingDisabled,
+    GroupDisabled,
+    QualificationDenied,
+    PolicyRequiresReview,
+    EvidenceRequiresReview,
+    DestinationSupportRequiresReview,
+    InsufficientSpendableFunds,
+    SourceInputsUnavailable,
+}
+
+impl StartupObstruction {
+    pub(crate) const fn code(self) -> &'static str {
+        match self {
+            Self::CompletedUncreditedReserve => "completed_uncredited_reserve_requires_replacement",
+            Self::OutcomeRequiresReview => "funding_outcome_requires_review",
+            Self::FundingDisabled => "funding_disabled",
+            Self::GroupDisabled => "funding_group_disabled",
+            Self::QualificationDenied => "qualification_funding_denied",
+            Self::PolicyRequiresReview => "funding_policy_requires_review",
+            Self::EvidenceRequiresReview => "funding_evidence_requires_review",
+            Self::DestinationSupportRequiresReview => "destination_support_requires_review",
+            Self::InsufficientSpendableFunds => "treasury_insufficient_spendable_funds",
+            Self::SourceInputsUnavailable => "funding_source_inputs_unavailable",
+        }
+    }
+
+    pub(crate) const fn explanation(self) -> &'static str {
+        match self {
+            Self::InsufficientSpendableFunds => {
+                "The treasury has insufficient spendable ZEC. Fund it and allow confirmations before retrying"
+            }
+            Self::FundingDisabled | Self::GroupDisabled => {
+                "Funding is disabled. Check the deployment funding and wallet settings"
+            }
+            Self::QualificationDenied => "This qualification run does not authorize funding",
+            Self::PolicyRequiresReview => {
+                "Funding was blocked by cost, amount, or authentication policy. Review the configured limits and credentials"
+            }
+            Self::EvidenceRequiresReview | Self::DestinationSupportRequiresReview => {
+                "Saved funding evidence is inconsistent and requires operator review"
+            }
+            Self::OutcomeRequiresReview => {
+                "The swap failed, was refunded, or has an uncertain outcome. Review the saved swap"
+            }
+            Self::CompletedUncreditedReserve => {
+                "A completed reserve has no USDC credit. Start serve to allow automatic reserve replacement"
+            }
+            Self::SourceInputsUnavailable => {
+                "Funding cannot proceed. Inspect the saved funding state"
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StartupDisposition {
     DestinationReady,
     Waiting,
     Actionable,
-    Obstructed(&'static str),
+    Obstructed(StartupObstruction),
 }
 impl StartupPath {
     /// Interpret committed obligations and typed current-process observations;
     /// this does not transition jobs, quote, forecast input cost, or authorize work.
     pub(crate) fn disposition(&self) -> StartupDisposition {
         use StartupDisposition::*;
+        use StartupObstruction as Obs;
         if self.destination_ready {
             return DestinationReady;
         }
         if self.replaceable_completed {
-            return Obstructed("completed_uncredited_reserve_requires_replacement");
+            return Obstructed(Obs::CompletedUncreditedReserve);
         }
         let never_disclosed = self.facts.source_never_disclosed();
         let closed_expired = self.facts.closed_source_expired();
@@ -130,28 +189,28 @@ impl StartupPath {
         let can_recover_original = funding::can_recover_facts(&self.facts);
         let terminal_recovery = closed_expired || provider_terminal && can_recover_original;
         if provider_terminal && !terminal_recovery {
-            return Obstructed("funding_outcome_requires_review");
+            return Obstructed(Obs::OutcomeRequiresReview);
         }
         if !self.facts.new_funding_allowed && !terminal_recovery {
             return Obstructed(match self.condition {
-                Some(super::super::error::FundingCondition::Disabled) => "funding_disabled",
+                Some(super::super::error::FundingCondition::Disabled) => Obs::FundingDisabled,
                 Some(super::super::error::FundingCondition::QualificationDenied) => {
-                    "qualification_funding_denied"
+                    Obs::QualificationDenied
                 }
-                _ => "funding_group_disabled",
+                _ => Obs::GroupDisabled,
             });
         }
         use super::super::error::FundingCondition as Condition;
         let reason = match self.condition {
-            Some(Condition::Disabled) => "funding_disabled",
-            Some(Condition::QualificationDenied) => "qualification_funding_denied",
+            Some(Condition::Disabled) => Obs::FundingDisabled,
+            Some(Condition::QualificationDenied) => Obs::QualificationDenied,
             Some(
                 Condition::CostLimit | Condition::AmountLimit | Condition::AuthenticationRequired,
-            ) => "funding_policy_requires_review",
-            Some(Condition::EvidenceInvalid) => "funding_evidence_requires_review",
-            Some(Condition::InsufficientFunds) => "treasury_insufficient_spendable_funds",
+            ) => Obs::PolicyRequiresReview,
+            Some(Condition::EvidenceInvalid) => Obs::EvidenceRequiresReview,
+            Some(Condition::InsufficientFunds) => Obs::InsufficientSpendableFunds,
             Some(Condition::Confirming) => return Waiting,
-            Some(Condition::SourceFence(_)) => "funding_source_inputs_unavailable",
+            Some(Condition::SourceFence(_)) => Obs::SourceInputsUnavailable,
             _ => {
                 return if !never_disclosed && !closed_expired && self.facts.accepted_quote {
                     Waiting
@@ -382,7 +441,7 @@ impl Store {
             match path.disposition() {
                 StartupDisposition::Obstructed(reason) => {
                     if blocked.len() < 8 {
-                        blocked.push((path.job.id, reason));
+                        blocked.push((path.job.id, reason.code()));
                     }
                 }
                 StartupDisposition::DestinationReady => {}
@@ -555,7 +614,7 @@ mod tests {
             assert_eq!(
                 path.disposition(),
                 if disabled {
-                    StartupDisposition::Obstructed("funding_disabled")
+                    StartupDisposition::Obstructed(StartupObstruction::FundingDisabled)
                 } else {
                     StartupDisposition::Actionable
                 }
@@ -1069,11 +1128,7 @@ mod tests {
                 .iter()
                 .all(|path| path.destination_ready && path.facts.initial_credit_recorded)
         );
-        assert!(
-            paths
-                .iter()
-                .all(|path| path.job.phase != funding::FundingPhase::Complete)
-        );
+        assert!(paths.iter().all(|path| !path.job.complete));
         assert!(
             paths
                 .iter()
@@ -1233,7 +1288,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             insufficient.disposition(),
-            StartupDisposition::Obstructed("treasury_insufficient_spendable_funds")
+            StartupDisposition::Obstructed(StartupObstruction::InsufficientSpendableFunds)
         ));
         store
             .defer_funding(

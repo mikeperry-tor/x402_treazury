@@ -136,19 +136,13 @@ fn balance_maintenance_settles_a_credited_reserve_after_its_source_refund() {
     store
         .finish_balance(&job.pool_id, &job.wallet_id, Some(U256::from(100)))
         .unwrap();
-    assert_ne!(
-        store.funding_job(&job.id).unwrap().unwrap().phase,
-        funding::FundingPhase::Complete
-    );
+    assert!(!store.funding_job(&job.id).unwrap().unwrap().complete);
     let work = store.observation_page(&job.pool_id, -1, true).unwrap();
     assert!(
         work.iter()
             .all(|row| row.work.as_ref().is_none_or(|work| !work.scalar_requested))
     );
-    assert_eq!(
-        store.funding_job(&job.id).unwrap().unwrap().phase,
-        funding::FundingPhase::Complete
-    );
+    assert!(store.funding_job(&job.id).unwrap().unwrap().complete);
 }
 
 #[test]

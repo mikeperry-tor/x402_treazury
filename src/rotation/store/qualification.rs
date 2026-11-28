@@ -128,7 +128,11 @@ struct LifecycleJob {
     recipient: String,
     target: String,
     operation_id: String,
-    phase: funding::FundingPhase,
+    quoted: bool,
+    source_status: Option<String>,
+    credit_recorded: bool,
+    complete: bool,
+    provider_outcome: Option<String>,
     #[serde(skip)]
     timed_out: bool,
 }
@@ -142,50 +146,58 @@ impl From<&funding::FundingJob> for LifecycleJob {
             recipient: job.recipient.clone(),
             target: job.target.clone(),
             operation_id: job.operation_id.clone(),
-            phase: job.phase.clone(),
+            quoted: job.quoted,
+            source_status: job.source_status.clone(),
+            credit_recorded: job.credit_recorded,
+            complete: job.complete,
+            provider_outcome: job.provider_outcome.clone(),
             timed_out: job.timed_out,
         }
     }
 }
 
 fn lifecycle_jobs(db: &Connection) -> Result<Vec<LifecycleJob>> {
-    let mut query = db.prepare("SELECT f.id,w.pool_id,p.name,w.id,w.address,f.target,j.operation_id,j.phase,h.job_id,h.timed_out FROM funding_jobs f LEFT JOIN funding_progress j ON j.job_id=f.id JOIN wallets w ON w.id=f.wallet_id JOIN pools p ON p.id=w.pool_id LEFT JOIN funding_health h ON h.job_id=f.id ORDER BY f.rowid")?;
+    let mut query = db.prepare(
+        "SELECT f.id,w.pool_id,p.name,w.id,w.address,f.target,j.operation_id,\
+         j.quote IS NOT NULL,\
+         CASE WHEN EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=j.operation_id) AND COALESCE(o.submission,'')!='CONFIRMED' THEN 'EXPIRED' \
+              WHEN o.submission IS NOT NULL THEN o.submission \
+              WHEN EXISTS(SELECT 1 FROM operation_network n WHERE n.operation_id=j.operation_id AND n.preparation IS NOT NULL) THEN 'PREPARING' \
+              ELSE NULL END,\
+         f.readiness_requirement IS NOT NULL,\
+         f.completion_outcome IS NOT NULL,\
+         CASE WHEN typeof(j.provider_success)='integer' AND j.provider_success!=0 THEN 'SUCCESS' \
+              WHEN typeof(j.provider_refunded)='integer' AND j.provider_refunded!=0 THEN 'REFUNDED' \
+              WHEN typeof(j.provider_failed)='integer' AND j.provider_failed!=0 THEN 'FAILED' \
+              WHEN typeof(j.provider_incomplete)='integer' AND j.provider_incomplete!=0 THEN 'INCOMPLETE_DEPOSIT' \
+              ELSE NULL END,\
+         COALESCE(h.timed_out,0) \
+         FROM funding_jobs f \
+         LEFT JOIN funding_progress j ON j.job_id=f.id \
+         JOIN wallets w ON w.id=f.wallet_id AND w.pool_id=f.pool_id \
+         JOIN pools p ON p.id=w.pool_id \
+         LEFT JOIN treasury_operations o ON o.id=j.operation_id \
+         LEFT JOIN funding_health h ON h.job_id=f.id \
+         ORDER BY f.rowid",
+    )?;
     let rows = query.query_map([], |row| {
-        let health_present = row.get::<_, Option<String>>(8)?.is_some();
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, String>(4)?,
-            row.get::<_, String>(5)?,
-            row.get::<_, String>(6)?,
-            row.get::<_, String>(7)?,
-            if health_present {
-                row.get::<_, bool>(9)
-            } else {
-                Ok(false)
-            },
-        ))
-    })?;
-    rows.map(|row| {
-        let (id, pool_id, pool_name, wallet_id, recipient, target, operation_id, phase, timed_out) =
-            row.context("missing or invalid funding operation journal")?;
-        let phase = serde_json::from_str(&phase).context(scheduling::FundingDecodeFailure)?;
-        let timed_out = timed_out.context(scheduling::FundingDecodeFailure)?;
         Ok(LifecycleJob {
-            id,
-            pool_id,
-            pool_name,
-            wallet_id,
-            recipient,
-            target,
-            operation_id,
-            phase,
-            timed_out,
+            id: row.get(0)?,
+            pool_id: row.get(1)?,
+            pool_name: row.get(2)?,
+            wallet_id: row.get(3)?,
+            recipient: row.get(4)?,
+            target: row.get(5)?,
+            operation_id: row.get(6)?,
+            quoted: row.get(7)?,
+            source_status: row.get(8)?,
+            credit_recorded: row.get(9)?,
+            complete: row.get(10)?,
+            provider_outcome: row.get(11)?,
+            timed_out: row.get(12)?,
         })
-    })
-    .collect()
+    })?;
+    rows.map(|row| row.map_err(Into::into)).collect()
 }
 
 // Callers supply the SAME connection's existing transaction. Runtime enrichment
@@ -216,12 +228,12 @@ fn read_lifecycle(db: &Connection, runtime: Option<&Store>) -> Result<Value> {
             || jobs.iter().any(|job| {
                 job.pool_id == pool.id
                     && !released_jobs.contains(job.id.as_str())
-                    && (job.timed_out
-                        || matches!(
-                            job.phase,
-                            funding::FundingPhase::RecoveryRequired
-                                | funding::FundingPhase::RefundPending
-                        ))
+                    && funding::job_degraded(
+                        job.complete,
+                        job.timed_out,
+                        job.provider_outcome.as_deref(),
+                        job.source_status.as_deref(),
+                    )
             });
     }
     if let Some(store) = runtime {
@@ -345,9 +357,9 @@ fn read(db: &Connection) -> Result<Value> {
         let raw=raw.map(|bytes|alloy_primitives::hex::encode(Sha256::digest(&bytes)));
         Ok(json!({"operation_id":id,"preparation_sha256":alloy_primitives::hex::encode(Sha256::digest(&bytes)),"prepared_record_sha256":raw,"job_id":binding.as_ref().map(|v|&v.0),"pool_name":binding.as_ref().map(|v|&v.1)}))
     }).collect::<Result<Vec<_>>>()?;
-    let pending = db.prepare("SELECT n.operation_id FROM operation_network n WHERE n.preparation IS NOT NULL AND NOT EXISTS(SELECT 1 FROM funding_recovery r JOIN funding_quote_refreshes q ON q.operation_id=r.operation_id WHERE r.operation_id=n.operation_id AND NOT EXISTS(SELECT 1 FROM funding_progress j WHERE j.operation_id=n.operation_id AND j.job_id!=r.job_id) AND NOT EXISTS(SELECT 1 FROM outgoing WHERE id=n.operation_id) AND NOT EXISTS(SELECT 1 FROM treasury_operations WHERE id=n.operation_id)) UNION ALL SELECT id FROM outgoing WHERE state='PREPARED' ORDER BY 1")?
+    let pending = db.prepare("SELECT n.operation_id FROM operation_network n WHERE n.preparation IS NOT NULL AND NOT EXISTS(SELECT 1 FROM funding_recovery r JOIN funding_quote_refreshes q ON q.operation_id=r.operation_id WHERE r.operation_id=n.operation_id AND NOT EXISTS(SELECT 1 FROM funding_progress j WHERE j.operation_id=n.operation_id AND j.job_id!=r.job_id) AND NOT EXISTS(SELECT 1 FROM outgoing WHERE id=n.operation_id) AND NOT EXISTS(SELECT 1 FROM treasury_operations WHERE id=n.operation_id) AND NOT EXISTS(SELECT 1 FROM expired_operations WHERE id=n.operation_id) AND NOT EXISTS(SELECT 1 FROM source_disposition_history WHERE id=n.operation_id)) UNION ALL SELECT id FROM outgoing WHERE state='PREPARED' ORDER BY 1")?
         .query_map([], |r| r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    let archived = db.prepare("SELECT r.operation_id FROM funding_recovery r WHERE NOT EXISTS(SELECT 1 FROM outgoing o WHERE o.id=r.operation_id) AND NOT EXISTS(SELECT 1 FROM treasury_operations t WHERE t.id=r.operation_id) AND (NOT EXISTS(SELECT 1 FROM operation_network n WHERE n.operation_id=r.operation_id AND n.preparation IS NOT NULL) OR (EXISTS(SELECT 1 FROM funding_quote_refreshes q WHERE q.operation_id=r.operation_id) AND NOT EXISTS(SELECT 1 FROM funding_progress j WHERE j.operation_id=r.operation_id AND j.job_id!=r.job_id))) ORDER BY r.operation_id")?
+    let archived = db.prepare("SELECT r.operation_id FROM funding_recovery r WHERE NOT EXISTS(SELECT 1 FROM outgoing o WHERE o.id=r.operation_id) AND NOT EXISTS(SELECT 1 FROM treasury_operations t WHERE t.id=r.operation_id) AND NOT EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=r.operation_id) AND NOT EXISTS(SELECT 1 FROM source_disposition_history h WHERE h.id=r.operation_id) AND (NOT EXISTS(SELECT 1 FROM operation_network n WHERE n.operation_id=r.operation_id AND n.preparation IS NOT NULL) OR (EXISTS(SELECT 1 FROM funding_quote_refreshes q WHERE q.operation_id=r.operation_id) AND NOT EXISTS(SELECT 1 FROM funding_progress j WHERE j.operation_id=r.operation_id AND j.job_id!=r.job_id))) ORDER BY r.operation_id")?
         .query_map([], |r| r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
     let wallets = db.prepare("SELECT id,pool_id,role,balance FROM wallets ORDER BY id")?
         .query_map([],|r|Ok(json!({"id":r.get::<_,String>(0)?,"pool":r.get::<_,String>(1)?,"role":r.get::<_,String>(2)?,"balance":r.get::<_,String>(3).ok().and_then(|v|amount(&v).ok()).map(|v|v.to_string()),"height":null,"hash":null,"observation_model":"advisory_estimate"})))?

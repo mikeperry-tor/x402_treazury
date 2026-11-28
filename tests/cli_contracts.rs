@@ -17,7 +17,7 @@ mod socks;
 mod zcash_transaction;
 use serde_json::{Value, json};
 use std::{path::Path, process::Output};
-use x402_treazury::rotation::store::{Store, funding::FundingPhase};
+use x402_treazury::rotation::store::Store;
 async fn run(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_x402_treazury"));
     command
@@ -431,9 +431,6 @@ async fn backup_recovery_and_registry_inspection_are_offline_and_non_destructive
             &pending.id,
             &quote_fixture::bound(&pending.target, &pending.recipient, "quote"),
         )
-        .unwrap();
-    store
-        .advance_funding(&pending.id, FundingPhase::Quoted, FundingPhase::Preparing)
         .unwrap();
     store
         .accept_preparation(&pending.operation_id, Some(&pool), 100, None)
@@ -859,13 +856,6 @@ bearer_token_env="UNSET_LISTENER_TOKEN"
     let recovery_job = &jobs[0];
     let projection_only = &jobs[1];
     store.close_unprepared_funding(&recovery_job.id).unwrap();
-    store
-        .advance_funding(
-            &projection_only.id,
-            FundingPhase::Allocated,
-            FundingPhase::RecoveryRequired,
-        )
-        .unwrap();
     store
         .defer_funding(
             &projection_only.id,

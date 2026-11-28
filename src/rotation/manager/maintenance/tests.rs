@@ -850,12 +850,12 @@ async fn accepted_funding_credit_is_observed_after_startup_without_a_funding_wor
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let id = job.id.clone();
-                let phase = f
+                let complete = f
                     .store
-                    .call(move |s| Ok(s.funding_job(&id)?.unwrap().phase))
+                    .call(move |s| Ok(s.funding_job(&id)?.unwrap().complete))
                     .await
                     .unwrap();
-                if phase == crate::rotation::store::funding::FundingPhase::Complete {
+                if complete {
                     break;
                 }
                 tokio::task::yield_now().await;
@@ -942,10 +942,7 @@ async fn completed_success_keeps_polling_a_retired_recipient_without_a_funding_w
             assert_eq!(work.len(), 1);
             let work = work.into_iter().next().unwrap().1.unwrap();
             assert_eq!(work.job.operation_id, original.operation_id);
-            assert_eq!(
-                work.job.phase,
-                crate::rotation::store::funding::FundingPhase::Complete
-            );
+            assert!(work.job.complete);
             assert!(work.facts.credit_needed());
             assert!(!work.facts.new_funding_allowed);
             assert!(!work.facts.source_pending);
@@ -983,10 +980,7 @@ async fn completed_success_keeps_polling_a_retired_recipient_without_a_funding_w
                     .is_empty()
             );
             assert!(!s.funding_facts(&job.id, &job.operation_id)?.credit_needed());
-            assert_eq!(
-                s.funding_job(&job.id)?.unwrap().phase,
-                crate::rotation::store::funding::FundingPhase::Complete
-            );
+            assert!(s.funding_job(&job.id)?.unwrap().complete);
             Ok(())
         })
         .await

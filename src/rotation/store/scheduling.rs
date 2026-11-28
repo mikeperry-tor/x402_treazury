@@ -395,7 +395,7 @@ impl Store {
     }
 
     /// This is a source-owner decision about retained signed bytes, not an
-    /// observation-health callback. Commit its phase and diagnostic together.
+    /// observation-health callback. Record the diagnostic for the expired quote window.
     pub(crate) fn mark_prepared_quote_window_exhausted(
         &mut self,
         job: &str,
@@ -412,7 +412,7 @@ impl Store {
         {
             return Ok(false);
         }
-        let changed = self.db.execute("UPDATE funding_progress SET phase='\"RECOVERY_REQUIRED\"',last_error=?3 WHERE job_id=?1 AND operation_id=?2 AND EXISTS(SELECT 1 FROM outgoing WHERE id=?2 AND state='PREPARED')",params![job,operation,diagnostic])?;
+        let changed = self.db.execute("UPDATE funding_progress SET last_error=?3 WHERE job_id=?1 AND operation_id=?2 AND EXISTS(SELECT 1 FROM outgoing WHERE id=?2 AND state='PREPARED')",params![job,operation,diagnostic])?;
         if changed == 0 {
             return Ok(false);
         }
@@ -427,7 +427,7 @@ impl Store {
         diagnostic: &str,
     ) -> Result<()> {
         self.db.execute(
-            "UPDATE funding_progress SET last_error=?3 WHERE job_id=?1 AND operation_id=?2 AND phase!='\"COMPLETE\"'",
+            "UPDATE funding_progress SET last_error=?3 WHERE job_id=?1 AND operation_id=?2 AND NOT EXISTS(SELECT 1 FROM funding_jobs f WHERE f.id=job_id AND f.completion_outcome IS NOT NULL)",
             params![job, operation, diagnostic],
         )?;
         Ok(())
@@ -488,13 +488,6 @@ mod tests {
         )
         .unwrap();
         let job = store.funding_jobs().unwrap().remove(0);
-        store
-            .advance_funding(
-                &job.id,
-                funding::FundingPhase::Allocated,
-                funding::FundingPhase::RecoveryRequired,
-            )
-            .unwrap();
         store
             .defer_funding(
                 &job.id,
@@ -640,7 +633,7 @@ mod source_disposition_tests {
             .unwrap();
         let current = store.funding_job(&job.id).unwrap().unwrap();
         assert_ne!(current.operation_id, job.operation_id);
-        assert_eq!(current.phase, funding::FundingPhase::Allocated);
+        assert!(!current.quoted && current.source_status.is_none());
         assert!(current.last_error.is_none());
         let archived: String = store
             .db

@@ -443,10 +443,12 @@ groups).
 
 Allocations and operation journals commit atomically. The Store uses exact
 current and archived attempts, canonical confirmations, provider outcomes, and
-recorded Base credit to decide what work can continue. Phase labels summarize
-that work in reports. When opening an older schema-23 store for writing, the
-Store records completed, uncredited jobs so they remain ineligible for a new
-deposit. The original operations remain available for observation.
+recorded Base credit to decide what work can continue and to report funding
+status directly (the legacy schema-23 `funding_progress.phase` and
+`funding_recovery.phase` columns are deprecated and never read). When opening
+an older schema-23 store for writing, the Store records completed, uncredited
+jobs so they remain ineligible for a new deposit. The original operations
+remain available for observation.
 
 ### Source ownership, settlement, and closure
 
@@ -493,7 +495,7 @@ deposit. The original operations remain available for observation.
   liability.
 - **No per-job recovery cutoff:** Replacement requires safe original source
   closure, an unconsumed claim, and enabled funding authority. Malformed
-  advisory counters, unknown phase labels, or unreadable polling timestamps
+  advisory counters, unknown status labels, or unreadable polling timestamps
   route to observe-only recovery without blocking canonical confirmation,
   expiry, or settlement (automatic first submission still requires exact
   `PREPARED` and zero prior attempts).
@@ -511,7 +513,7 @@ deposit. The original operations remain available for observation.
 
 ### Funding diagnostics
 
-- First phase logs report saved local state; later transitions report progress.
+- First status logs report saved local state; later transitions report progress.
 - Validated NEAR enums, confirmation polls, pending Base credit polls, and
   retryable observation errors log at `DEBUG` (entering deposit confirmation
   and observation unavailable and recovered transitions log at `INFO`).
@@ -531,9 +533,8 @@ deposit. The original operations remain available for observation.
 ## Recovery and reconciliation policy
 
 - **Chain and SDK are truth:** Derive monetary state from chain and SDK facts
-  rather than parallel local accounting. Repair derived estimates, outcomes,
-  and workflow phases without altering immutable accepted inputs, signed bytes,
-  or liabilities.
+  rather than parallel local accounting. Repair derived estimates and outcomes
+  without altering immutable accepted inputs, signed bytes, or liabilities.
 - **Reorg protection:** A shorter indexer height alone never overwrites
   retained SDK observations without a proven divergent retained block. A full
   clear after deep divergence or missing checkpoints resets the effective scan
@@ -545,7 +546,7 @@ deposit. The original operations remain available for observation.
   recovery or extend broadcast eligibility. Canonical reconciliation can close
   an intact signed direct transaction even when its separate swap record is
   unreadable. The unreadable record gives no submission permission.
-- **No unnecessary gates:** Stale phases, provider amount differences, fee
+- **No unnecessary gates:** Stale projections, provider amount differences, fee
   deductions, and missing optional corroboration never block authorized work or
   reopen completed outcomes. Never add a financial check without naming the
   authority or liability it protects and confirming reconciliation cannot

@@ -4,7 +4,6 @@ use crate::rotation::{
     base::BaseRpc,
     funding::{Backend, FundingWorker},
     near::{NearClient, Quote},
-    store::funding::FundingPhase,
     transaction::{PreparedTransaction, TransactionFacts},
 };
 use axum::{
@@ -142,7 +141,6 @@ async fn prepared_bootstrap_owner() -> (
     store
         .call(move |s| {
             s.save_funding_quote(&original.id, &original_quote)?;
-            s.advance_funding(&original.id, FundingPhase::Quoted, FundingPhase::Preparing)?;
             s.accept_preparation(
                 &original.operation_id,
                 Some(&original.pool_id),
@@ -165,11 +163,6 @@ async fn prepared_bootstrap_owner() -> (
             )?;
             let attempt = s.request_broadcast(&original.operation_id, instant, 2_000_000, false)?;
             s.broadcast_result(&original.operation_id, attempt, false)?;
-            s.advance_funding(
-                &original.id,
-                FundingPhase::Prepared,
-                FundingPhase::DepositPending,
-            )?;
             s.save_funding_quote(&waiting_id, &waiting_quote)?;
             Ok(())
         })
@@ -256,10 +249,7 @@ async fn occupied_treasury_sync_does_not_block_proven_funding_completion() {
     let pending = second.clone();
     store
         .call(move |s| {
-            assert_eq!(
-                s.funding_job(&original.id)?.unwrap().phase,
-                FundingPhase::Complete
-            );
+            assert!(s.funding_job(&original.id)?.unwrap().complete);
             let operation = s.operation(&original.operation_id)?;
             assert_eq!(operation.attempts, 1);
             assert_eq!(operation.submission, "UNKNOWN");
@@ -269,10 +259,8 @@ async fn occupied_treasury_sync_does_not_block_proven_funding_completion() {
                 s.prepared_bytes(&original.operation_id)?.as_slice(),
                 crate::rotation::store::test_support::transaction_raw(3_000_000).as_slice()
             );
-            assert_eq!(
-                s.funding_job(&pending.id)?.unwrap().phase,
-                FundingPhase::Quoted
-            );
+            let pending_job = s.funding_job(&pending.id)?.unwrap();
+            assert!(pending_job.quoted && pending_job.source_status.is_none());
             s.require_unstarted_preparation(&pending.operation_id)?;
             Ok(())
         })
@@ -307,10 +295,7 @@ async fn occupied_treasury_sync_does_not_block_proven_funding_completion() {
     .unwrap();
     assert!(!reopened.operation_pending(&first.operation_id).unwrap());
     assert!(PreparedTransaction::load(&reopened, &first.operation_id).is_err());
-    assert_eq!(
-        reopened.funding_job(&first.id).unwrap().unwrap().phase,
-        FundingPhase::Complete
-    );
+    assert!(reopened.funding_job(&first.id).unwrap().unwrap().complete);
     assert_eq!(
         reopened
             .prepared_bytes(&first.operation_id)
