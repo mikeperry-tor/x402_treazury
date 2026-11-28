@@ -839,6 +839,99 @@ impl PaidClient {
         )
         .await?
     }
+}
+
+struct ManagedRetryState<'a> {
+    pool: &'a crate::rotation::manager::ManagedPool,
+    through: i64,
+    attempted: Vec<String>,
+    rejected: Vec<String>,
+}
+
+impl PaidClient {
+    async fn fallback_after_insufficient_funds(
+        &self,
+        retry: &mut ManagedRetryState<'_>,
+        failed: String,
+        status: reqwest::StatusCode,
+        cost: alloy_primitives::U256,
+        private: bool,
+    ) -> Result<crate::rotation::manager::PaymentCandidateHandle> {
+        use crate::rotation::store::HealthTrigger;
+        // Retain this rejection only on local exits before the next exchange.
+        let rejected = ResponseFacts {
+            insufficient_funds: true,
+            ..ResponseFacts::provider(status)
+        };
+        retry.rejected.push(failed.clone());
+        let _ = retry.pool.note_insufficient(failed.clone()).await;
+        if private {
+            self.report_funding_outage(retry.rejected.clone(), HealthTrigger::Exhausted)
+                .await;
+            return Err(anyhow::Error::new(PrivatePayerHandoff).context(rejected));
+        }
+        retry.attempted.push(failed);
+        let next = retry
+            .pool
+            .next_candidate(Some(cost), retry.through, &retry.attempted)
+            .await
+            .context(rejected)?;
+        let Some(next) = next else {
+            self.report_funding_outage(retry.rejected.clone(), HealthTrigger::Exhausted)
+                .await;
+            return Err(anyhow::anyhow!(
+                "insufficient_funds: captured eligible wallets exhausted; earlier authorizations may still charge or execute"
+            )
+            .context(rejected));
+        };
+        Ok(next)
+    }
+
+    async fn fallback_after_damaged_signer(
+        &self,
+        retry: &mut ManagedRetryState<'_>,
+        failed_wallet: String,
+        error: anyhow::Error,
+        signer_fallback: bool,
+        observed_price: Option<&crate::output::ObservedPrice>,
+        challenge_facts: ResponseFacts,
+    ) -> Result<crate::rotation::manager::PaymentCandidateHandle> {
+        use crate::rotation::store::HealthTrigger;
+        let Some(reason) = error.downcast_ref::<WalletSignerFailure>() else {
+            return Err(error);
+        };
+        if !signer_fallback {
+            self.report_funding_outage(retry.rejected.clone(), HealthTrigger::DamagedSigner)
+                .await;
+            return Err(error);
+        }
+        retry.attempted.push(failed_wallet.clone());
+        let next = retry
+            .pool
+            .next_candidate(
+                observed_price.map(|price| price.amount),
+                retry.through,
+                &retry.attempted,
+            )
+            .await
+            .context(challenge_facts)?;
+        let Some(next) = next else {
+            self.report_funding_outage(retry.rejected.clone(), HealthTrigger::DamagedSigner)
+                .await;
+            return Err(error);
+        };
+        retry.pool.notify_funding_changes();
+        tracing::debug!(
+            category = "damaged_payment_signer",
+            reason = reason.reason(),
+            wallet_id = %failed_wallet,
+            "Could not load the wallet signer. Trying another eligible wallet"
+        );
+        Ok(next)
+    }
+}
+
+impl PaidClient {
     async fn execute_response_owned(
         &self,
         request: reqwest::Request,
@@ -871,8 +964,16 @@ impl PaidClient {
             Some(pool) if !unsigned_only => pool.inventory_boundary().await?,
             _ => 0,
         };
-        let mut attempted = Vec::new();
-        let mut rejected_wallets = Vec::new();
+        let mut retry_state = self
+            .managed
+            .as_ref()
+            .filter(|_| !unsigned_only)
+            .map(|pool| ManagedRetryState {
+                pool,
+                through,
+                attempted: Vec::new(),
+                rejected: Vec::new(),
+            });
         let mut paid_submission = false;
         let mut extensions_omitted = false;
         // Each new payer must get its own challenge on its own transport.
@@ -985,7 +1086,10 @@ impl PaidClient {
                                 hint: operation.clone().zip(receipt),
                                 promotion: Some((&selected, &transport)),
                                 through,
-                                attempted: &attempted,
+                                attempted: &retry_state
+                                    .as_ref()
+                                    .expect("managed retry state")
+                                    .attempted,
                             },
                         )
                         .await
@@ -1014,36 +1118,16 @@ impl PaidClient {
                                     .expect("managed candidate")
                                     .wallet
                                     .clone();
-                                // Retain this rejection only on local exits before the next exchange.
-                                let rejected = ResponseFacts {
-                                    insufficient_funds: true,
-                                    ..ResponseFacts::provider(status)
-                                };
-                                rejected_wallets.push(failed.clone());
-                                let _ = pool.note_insufficient(failed.clone()).await;
-                                if private {
-                                    self.report_funding_outage(
-                                        rejected_wallets,
-                                        HealthTrigger::Exhausted,
+                                candidate = Some(
+                                    self.fallback_after_insufficient_funds(
+                                        retry_state.as_mut().expect("managed retry state"),
+                                        failed,
+                                        status,
+                                        cost,
+                                        private,
                                     )
-                                    .await;
-                                    return Err(
-                                        anyhow::Error::new(PrivatePayerHandoff).context(rejected)
-                                    );
-                                }
-                                attempted.push(failed);
-                                candidate = pool
-                                    .next_candidate(Some(cost), through, &attempted)
-                                    .await
-                                    .context(rejected)?;
-                                if candidate.is_none() {
-                                    self.report_funding_outage(
-                                        rejected_wallets,
-                                        HealthTrigger::Exhausted,
-                                    )
-                                    .await;
-                                    return Err(anyhow::anyhow!("insufficient_funds: captured eligible wallets exhausted; earlier authorizations may still charge or execute").context(rejected));
-                                }
+                                    .await?,
+                                );
                                 continue;
                             }
                             response = paid;
@@ -1053,13 +1137,17 @@ impl PaidClient {
                                 !private,
                                 anyhow::Error::new(PrivatePayerHandoff).context(challenge_facts)
                             );
-                            attempted.push(
-                                candidate
-                                    .as_ref()
-                                    .expect("managed candidate")
-                                    .wallet
-                                    .clone(),
-                            );
+                            retry_state
+                                .as_mut()
+                                .expect("managed retry state")
+                                .attempted
+                                .push(
+                                    candidate
+                                        .as_ref()
+                                        .expect("managed candidate")
+                                        .wallet
+                                        .clone(),
+                                );
                             candidate = Some(
                                 error
                                     .downcast_ref::<crate::rotation::manager::PayerHandoff>()
@@ -1070,44 +1158,23 @@ impl PaidClient {
                             continue;
                         }
                         Err(error) => {
-                            let Some(reason) = error.downcast_ref::<WalletSignerFailure>() else {
-                                return Err(error);
-                            };
-                            if !signer_fallback {
-                                self.report_funding_outage(
-                                    rejected_wallets,
-                                    HealthTrigger::DamagedSigner,
-                                )
-                                .await;
-                                return Err(error);
-                            }
                             attempt_capacity.clear();
-                            let failed = candidate.as_ref().expect("managed candidate");
-                            attempted.push(failed.wallet.clone());
-                            let next = pool
-                                .next_candidate(
-                                    observed_price.as_ref().map(|price| price.amount),
-                                    through,
-                                    &attempted,
+                            let failed_wallet = candidate
+                                .as_ref()
+                                .expect("managed candidate")
+                                .wallet
+                                .clone();
+                            candidate = Some(
+                                self.fallback_after_damaged_signer(
+                                    retry_state.as_mut().expect("managed retry state"),
+                                    failed_wallet,
+                                    error,
+                                    signer_fallback,
+                                    observed_price.as_ref(),
+                                    challenge_facts,
                                 )
-                                .await
-                                .context(challenge_facts)?;
-                            let Some(next) = next else {
-                                self.report_funding_outage(
-                                    rejected_wallets,
-                                    HealthTrigger::DamagedSigner,
-                                )
-                                .await;
-                                return Err(error);
-                            };
-                            pool.notify_funding_changes();
-                            tracing::debug!(
-                                category = "damaged_payment_signer",
-                                reason = reason.reason(),
-                                wallet_id = %failed.wallet,
-                                "Could not load the wallet signer. Trying another eligible wallet"
+                                .await?,
                             );
-                            candidate = Some(next);
                             continue;
                         }
                     }

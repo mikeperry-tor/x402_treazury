@@ -33,6 +33,45 @@ impl Store {
         self.observation_page_with_reserve_probes(pool, after, observe_credit, false)
     }
 
+    fn observation_credit_pending(
+        &mut self,
+        job: &str,
+        operation: Option<&str>,
+        observe_credit: bool,
+        released: bool,
+    ) -> Result<bool> {
+        let released_credit = if released {
+            self.released_credit_pending(job)?
+        } else {
+            false
+        };
+        let read = match operation.filter(|_| observe_credit || released) {
+            Some(operation) => self.funding_work_facts(job, operation).and_then(|facts| {
+                if facts.credited_source_settlement_due() {
+                    self.finish_funding_if_proven(job, operation)?;
+                }
+                Ok(facts.credit_needed())
+            }),
+            None => self
+                .archived_credit_facts(job, operation)
+                .map(|facts| facts.credit_needed()),
+        };
+        let current_credit = match read {
+            Ok(needed) => needed,
+            Err(error) => {
+                let fault = self.scope_funding_decode_failure(job, error)?;
+                tracing::debug!(
+                    job_id=%fault.id,
+                    operation=%fault.operation,
+                    category="malformed_funding_inventory",
+                    "The saved funding record could not be read while checking Base credit"
+                );
+                false
+            }
+        };
+        Ok(released_credit || (!released && current_credit))
+    }
+
     pub(crate) fn observation_page_with_reserve_probes(
         &mut self,
         pool: &str,
@@ -74,47 +113,21 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut work = Vec::with_capacity(rows.len());
         for (sequence, id, scalar, job, operation, released, role) in rows {
-            let reserve_probe = if ready_needed && role == "READY" {
-                match id.as_deref() {
-                    Some(wallet) => self.reserve_probe_needed(pool, wallet)?,
-                    None => false,
-                }
-            } else {
-                false
-            };
-            let credit = if let Some(job) = job {
-                let released_credit = if released {
-                    self.released_credit_pending(&job)?
-                } else {
-                    false
-                };
-                let read = match operation.as_deref().filter(|_| observe_credit || released) {
-                    Some(operation) => self.funding_work_facts(&job, operation).and_then(|facts| {
-                        if facts.credited_source_settlement_due() {
-                            self.finish_funding_if_proven(&job, operation)?;
-                        }
-                        Ok(facts.credit_needed())
-                    }),
-                    None => self
-                        .archived_credit_facts(&job, operation.as_deref())
-                        .map(|facts| facts.credit_needed()),
-                };
-                let current_credit = match read {
-                    Ok(needed) => needed,
-                    Err(error) => {
-                        let fault = self.scope_funding_decode_failure(&job, error)?;
-                        tracing::debug!(
-                            job_id=%fault.id,
-                            operation=%fault.operation,
-                            category="malformed_funding_inventory",
-                            "The saved funding record could not be read while checking Base credit"
-                        );
-                        false
-                    }
-                };
-                released_credit || (!released && current_credit)
-            } else {
-                false
+            let reserve_probe = ready_needed
+                && role == "READY"
+                && id
+                    .as_deref()
+                    .map(|wallet| self.reserve_probe_needed(pool, wallet))
+                    .transpose()?
+                    .unwrap_or(false);
+            let credit = match job.as_deref() {
+                Some(job) => self.observation_credit_pending(
+                    job,
+                    operation.as_deref(),
+                    observe_credit,
+                    released,
+                )?,
+                None => false,
             };
             let scalar = scalar
                 || credit

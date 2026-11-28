@@ -1739,6 +1739,58 @@ pub fn destination_obligation_pending(db: &Connection, wallet: &str) -> Result<b
     destination_obligation_pending_with_evidence(db, wallet, None)
 }
 
+struct ObligationRow {
+    flags: (bool, bool, bool, bool),
+    quoted: bool,
+    intent_pending: bool,
+    raw_pending: bool,
+    attempts: rusqlite::Result<i64>,
+    confirmed: bool,
+    missing_original: bool,
+    job: String,
+    operation: String,
+}
+
+fn obligation_row_pending(
+    db: &Connection,
+    evidence: Option<&FundingEvidence<'_>>,
+    credited: bool,
+    row: ObligationRow,
+) -> Result<bool> {
+    let ((success, failed, refunded, incomplete), quoted) = match evidence {
+        Some(evidence) => match evidence.read_attempt_request(db, &row.job, &row.operation) {
+            Ok(attempt) => (attempt.flags, attempt.quote.is_some()),
+            Err(error) if error.is::<FundingAttemptEvidenceError>() => return Ok(true),
+            Err(error) => return Err(error),
+        },
+        None => (row.flags, row.quoted),
+    };
+    let reset = non_disclosed_reset(db, &row.job, &row.operation)?;
+    if row.raw_pending || (row.intent_pending && !(quoted && success) && !reset) {
+        return Ok(true);
+    }
+    if !credited
+        && quoted
+        && (success
+            || (failed
+                && !refunded
+                && row.confirmed
+                && archived_source_reconfirmed(db, &row.operation)?))
+    {
+        return Ok(true);
+    }
+    if row.missing_original {
+        if evidence.is_some() {
+            return Ok(true);
+        }
+        anyhow::bail!("destination obligation original treasury operation missing");
+    }
+    if reset || (quoted && (success || failed || refunded)) {
+        return Ok(false);
+    }
+    Ok(row.attempts.unwrap_or(1) > 0 || row.confirmed || incomplete)
+}
+
 fn destination_obligation_pending_with_evidence(
     db: &Connection,
     wallet: &str,
@@ -1776,62 +1828,21 @@ fn destination_obligation_pending_with_evidence(
         FROM operations o LEFT JOIN treasury_operations t ON t.id=o.operation_id")?;
     let mut original = false;
     for obligation in query.query_map([wallet], |r| {
-        Ok((
-            provider_flags(r, 0)?,
-            r.get::<_, bool>(4)?,
-            r.get::<_, bool>(5)?,
-            r.get::<_, bool>(6)?,
-            observation_disclosure(r, 12, 7, r.get(13)?, r.get(14)?).map(|(_, attempts)| attempts),
-            r.get::<_, bool>(8)?,
-            r.get::<_, bool>(9)?,
-            r.get::<_, String>(10)?,
-            r.get::<_, String>(11)?,
-        ))
+        Ok(ObligationRow {
+            flags: provider_flags(r, 0)?,
+            quoted: r.get::<_, bool>(4)?,
+            intent_pending: r.get::<_, bool>(5)?,
+            raw_pending: r.get::<_, bool>(6)?,
+            attempts: observation_disclosure(r, 12, 7, r.get(13)?, r.get(14)?)
+                .map(|(_, attempts)| attempts),
+            confirmed: r.get::<_, bool>(8)?,
+            missing_original: r.get::<_, bool>(9)?,
+            job: r.get::<_, String>(10)?,
+            operation: r.get::<_, String>(11)?,
+        })
     })? {
-        let (
-            (success, failed, refunded, incomplete),
-            quoted,
-            intent_pending,
-            raw_pending,
-            attempts,
-            confirmed,
-            missing_original,
-            job,
-            operation,
-        ) = obligation?;
         original = true;
-        let ((success, failed, refunded, incomplete), quoted) = match evidence {
-            Some(evidence) => match evidence.read_attempt_request(db, &job, &operation) {
-                Ok(attempt) => (attempt.flags, attempt.quote.is_some()),
-                Err(error) if error.is::<FundingAttemptEvidenceError>() => return Ok(true),
-                Err(error) => return Err(error),
-            },
-            None => ((success, failed, refunded, incomplete), quoted),
-        };
-        let reset = non_disclosed_reset(db, &job, &operation)?;
-        if raw_pending || (intent_pending && !(quoted && success) && !reset) {
-            return Ok(true);
-        }
-        if !credited
-            && quoted
-            && (success
-                || (failed
-                    && !refunded
-                    && confirmed
-                    && archived_source_reconfirmed(db, &operation)?))
-        {
-            return Ok(true);
-        }
-        if missing_original {
-            if evidence.is_some() {
-                return Ok(true);
-            }
-            anyhow::bail!("destination obligation original treasury operation missing");
-        }
-        if reset || (quoted && (success || failed || refunded)) {
-            continue;
-        }
-        if attempts.unwrap_or(1) > 0 || confirmed || incomplete {
+        if obligation_row_pending(db, evidence, credited, obligation?)? {
             return Ok(true);
         }
     }

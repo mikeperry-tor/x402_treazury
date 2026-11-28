@@ -1464,6 +1464,130 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
         Ok(Some((job, facts)))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_pending_item(
+        &self,
+        item: Pending,
+        kind: Kind,
+        preparation_observed: bool,
+        flight: &mut InFlight<<B::Observations as FundingObservations>::QuoteRequest>,
+        reader: &B::Observations,
+        lease: &Lease,
+        clock: &TickClock,
+        stop: &CancellationToken,
+    ) {
+        match item {
+            Pending::Status(request) => {
+                flight.status_active += 1;
+                let reader = reader.clone();
+                let store = self.store.clone();
+                let stop = stop.clone();
+                flight.reads.push(
+                    async move {
+                        let (id, operation) = (request.id.clone(), request.operation_id.clone());
+                        let observe = async {
+                            let (quote, retained) = store
+                                .call_retrying(move |s| {
+                                    let (bytes, retained) =
+                                        s.funding_status_request(&id, &operation)?;
+                                    Ok((serde_json::from_slice::<Quote>(&bytes)?, retained))
+                                })
+                                .await?;
+                            if retained {
+                                tracing::debug!(wallet=%request.pool_name,wallet_id=%request.wallet_id,
+                                    job_id=%request.id,operation=%request.operation_id,
+                                    "Checking an earlier funding request that still awaits a final provider outcome; possible late credit keeps wallet retirement deferred");
+                            }
+                            reader
+                                .status_observation(quote)
+                                .instrument(tracing::debug_span!("funding_status", wallet=%request.pool_name,
+                                    job_id=%request.id, operation=%request.operation_id))
+                                .await
+                        };
+                        let result = stop
+                            .run_until_cancelled(observe)
+                            .await
+                            .unwrap_or_else(|| {
+                                Err(anyhow::anyhow!("funding status observation cancelled"))
+                            });
+                        Completed::Status { request, result }
+                    }
+                    .boxed(),
+                );
+            }
+            Pending::Credit(job, preparing) => {
+                flight.credit_active += 1;
+                let reader = reader.clone();
+                let store = self.store.clone();
+                let stop = stop.clone();
+                let scoped = self.allocation_selection.is_some();
+                flight.reads.push(
+                    async move {
+                        let result = async {
+                            if scoped && preparing {
+                                let (id, operation) = (job.id.clone(), job.operation_id.clone());
+                                let observe = store
+                                    .call_retrying(move |s| {
+                                        Ok(s.bootstrap_job_selected(&id)?
+                                            || s.funding_work_facts(&id, &operation)?
+                                                .credit_needed())
+                                    })
+                                    .await?;
+                                if !observe {
+                                    return Err(
+                                        crate::rotation::store::bootstrap::BootstrapFundingPaused
+                                            .into(),
+                                    );
+                                }
+                            }
+                            Ok(reader
+                                .credit_observation_until(job.clone(), preparing, stop)
+                                .await
+                                .map_or(Observation::None, |observed| {
+                                    Observation::Credit(observed, preparing)
+                                }))
+                        }
+                        .await;
+                        Completed::Work(Box::new(Completion { job, kind, result }))
+                    }
+                    .boxed(),
+                );
+            }
+            Pending::Source(job, _) | Pending::QuotePrerequisite(job) => {
+                flight.source_active = true;
+                let worker = self.clone();
+                let lease = lease.clone();
+                let epoch = clock.now();
+                // An accepted mutable step owns the lease even
+                // if an outer scheduler error drops its waiter.
+                let task = tokio::spawn(async move {
+                    let _lease = lease;
+                    let source_clock = TickClock {
+                        epoch,
+                        started: tokio::time::Instant::now(),
+                    };
+                    tracing::debug!(wallet=%job.pool_name,job_id=%job.id,operation=%job.operation_id,stage=job.status_label(),
+                        "ZEC funding source step started");
+                    let result = worker
+                        .source_step(&job, &source_clock, preparation_observed)
+                        .await;
+                    tracing::debug!(wallet=%job.pool_name,job_id=%job.id,operation=%job.operation_id,stage=job.status_label(),
+                        elapsed_seconds=source_clock.started.elapsed().as_secs(),successful=result.is_ok(),
+                        "ZEC funding source step finished");
+                    Completion { job, kind, result }
+                });
+                flight.reads.push(
+                    async move {
+                        Completed::Work(Box::new(
+                            task.await.expect("funding source owner panicked"),
+                        ))
+                    }
+                    .boxed(),
+                );
+            }
+        }
+    }
+
     fn dispatch_pending(
         &self,
         pending: &mut VecDeque<Pending>,
@@ -1549,108 +1673,16 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
                 Admission::Ready => {}
             }
             flight.active.insert(key);
-            match item {
-                Pending::Status(request) => {
-                    flight.status_active += 1;
-                    let reader = reader.clone();
-                    let store = self.store.clone();
-                    let stop = stop.clone();
-                    flight.reads.push(
-                        async move {
-                            let (id, operation) = (request.id.clone(), request.operation_id.clone());
-                            let observe = async {
-                                let (quote, retained) = store
-                                    .call_retrying(move |s| {
-                                        let (bytes, retained) = s.funding_status_request(&id, &operation)?;
-                                        Ok((serde_json::from_slice::<Quote>(&bytes)?, retained))
-                                    })
-                                    .await?;
-                                if retained {
-                                    tracing::debug!(wallet=%request.pool_name,wallet_id=%request.wallet_id,
-                                        job_id=%request.id,operation=%request.operation_id,
-                                        "Checking an earlier funding request that still awaits a final provider outcome; possible late credit keeps wallet retirement deferred");
-                                }
-                                reader.status_observation(quote)
-                                    .instrument(tracing::debug_span!("funding_status", wallet=%request.pool_name,
-                                        job_id=%request.id, operation=%request.operation_id))
-                                    .await
-                            };
-                            let result = stop.run_until_cancelled(observe).await
-                                .unwrap_or_else(|| Err(anyhow::anyhow!("funding status observation cancelled")));
-                            Completed::Status { request, result }
-                        }
-                        .boxed(),
-                    );
-                }
-                Pending::Credit(job, preparing) => {
-                    flight.credit_active += 1;
-                    let reader = reader.clone();
-                    let store = self.store.clone();
-                    let stop = stop.clone();
-                    let scoped = self.allocation_selection.is_some();
-                    flight.reads.push(
-                        async move {
-                            let result = async {
-                                if scoped && preparing {
-                                    let (id, operation) =
-                                        (job.id.clone(), job.operation_id.clone());
-                                    let observe = store
-                                        .call_retrying(move |s| {
-                                            Ok(s.bootstrap_job_selected(&id)?
-                                                || s.funding_work_facts(&id, &operation)?
-                                                    .credit_needed())
-                                        })
-                                        .await?;
-                                    if !observe {
-                                        return Err(crate::rotation::store::bootstrap::BootstrapFundingPaused.into());
-                                    }
-                                }
-                                Ok(reader
-                                    .credit_observation_until(job.clone(), preparing, stop)
-                                    .await
-                                    .map_or(Observation::None, |observed| {
-                                        Observation::Credit(observed, preparing)
-                                    }))
-                            }
-                            .await;
-                            Completed::Work(Box::new(Completion { job, kind, result }))
-                        }
-                        .boxed(),
-                    );
-                }
-                Pending::Source(job, _) | Pending::QuotePrerequisite(job) => {
-                    flight.source_active = true;
-                    let worker = self.clone();
-                    let lease = lease.clone();
-                    let epoch = clock.now();
-                    // An accepted mutable step owns the lease even
-                    // if an outer scheduler error drops its waiter.
-                    let task = tokio::spawn(async move {
-                        let _lease = lease;
-                        let source_clock = TickClock {
-                            epoch,
-                            started: tokio::time::Instant::now(),
-                        };
-                        tracing::debug!(wallet=%job.pool_name,job_id=%job.id,operation=%job.operation_id,stage=job.status_label(),
-                            "ZEC funding source step started");
-                        let result = worker
-                            .source_step(&job, &source_clock, preparation_observed)
-                            .await;
-                        tracing::debug!(wallet=%job.pool_name,job_id=%job.id,operation=%job.operation_id,stage=job.status_label(),
-                            elapsed_seconds=source_clock.started.elapsed().as_secs(),successful=result.is_ok(),
-                            "ZEC funding source step finished");
-                        Completion { job, kind, result }
-                    });
-                    flight.reads.push(
-                        async move {
-                            Completed::Work(Box::new(
-                                task.await.expect("funding source owner panicked"),
-                            ))
-                        }
-                        .boxed(),
-                    );
-                }
-            }
+            self.spawn_pending_item(
+                item,
+                kind,
+                preparation_observed,
+                flight,
+                reader,
+                lease,
+                clock,
+                stop,
+            );
         }
         if capacity_deferred.into_iter().any(|deferred| deferred) || metadata_deferred {
             tracing::debug!(
@@ -1848,19 +1880,19 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
         Ok(())
     }
 
-    async fn publish_observation(
+    async fn normalize_observation(
         &self,
-        lease: &Lease,
-        completion: Completion<<B::Observations as FundingObservations>::QuoteRequest>,
+        job: &FundingJob,
+        result: Result<Observation<<B::Observations as FundingObservations>::QuoteRequest>>,
         clock: &TickClock,
-    ) -> Result<Option<Handoff<<B::Observations as FundingObservations>::QuoteRequest>>> {
-        let instant = clock.now();
-        let Completion { job, kind, result } = completion;
+    ) -> (
+        Result<()>,
+        Option<Handoff<<B::Observations as FundingObservations>::QuoteRequest>>,
+        Option<u64>,
+    ) {
         let mut prerequisite = None;
         let mut credit_due = None;
-        let prepared = matches!(&result, Ok(Observation::Prepared));
-        let preparing = matches!(&result, Ok(Observation::Credit(_, true)));
-        let result = match result {
+        let normalized = match result {
             Ok(Observation::Credit(observation, preparing)) => {
                 // Round the shared monotonic deadline outward once.
                 credit_due = observation.next_due.map(|due| clock.ceil_epoch(due));
@@ -1897,7 +1929,21 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
             }
             Err(error) => Err(error),
         };
-<<<<<<< HEAD
+        (normalized, prerequisite, credit_due)
+    }
+
+    async fn publish_observation(
+        &self,
+        lease: &Lease,
+        completion: Completion<<B::Observations as FundingObservations>::QuoteRequest>,
+        clock: &TickClock,
+    ) -> Result<Option<Handoff<<B::Observations as FundingObservations>::QuoteRequest>>> {
+        let instant = clock.now();
+        let Completion { job, kind, result } = completion;
+        let prepared = matches!(&result, Ok(Observation::Prepared));
+        let preparing = matches!(&result, Ok(Observation::Credit(_, true)));
+        let (result, prerequisite, credit_due) =
+            self.normalize_observation(&job, result, clock).await;
         if result.as_ref().is_err_and(|error| {
             error.is::<crate::rotation::store::bootstrap::BootstrapFundingPaused>()
         }) {
