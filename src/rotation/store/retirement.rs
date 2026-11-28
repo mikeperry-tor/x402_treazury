@@ -34,6 +34,10 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut work = Vec::with_capacity(rows.len());
         for (sequence, id, scalar) in rows {
+            let scalar = scalar
+                || id
+                    .as_ref()
+                    .is_some_and(|wallet| self.deferred_balance_refreshes.contains(wallet));
             let retirement = if let Some(wallet) = &id {
                 self.consider_retirement(pool, wallet)?;
                 self.retirement_due(wallet)

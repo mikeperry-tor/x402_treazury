@@ -266,11 +266,13 @@ impl ManagedPool {
                     if let Err(error)=done.result {
                         if error.is::<RetirementObservation>() {
                             tracing::debug!(pool=%self.pool, wallet=?done.id, category=%super::super::base::safe_diagnostic(&error), "Wallet retirement proof attempt did not complete; financial obligations remain owned");
-                            first_error.get_or_insert(error);
-                            continue;
+                        } else if crate::rotation::store::inventory::transient_read(&error) {
+                            tracing::debug!(category=%super::super::base::safe_diagnostic(&error),"Wallet balance refresh will retry after storage contention");
+                        } else if error.downcast_ref::<rusqlite::Error>().is_some() {
+                            return Err(error);
+                        } else {
+                            tracing::warn!(category=%super::super::base::safe_diagnostic(&error),"advisory balance observation unavailable; independent payment service continues");
                         }
-                        if error.downcast_ref::<rusqlite::Error>().is_some() && !crate::rotation::store::inventory::transient_read(&error) { return Err(error); }
-                        tracing::warn!(category=%super::super::base::safe_diagnostic(&error),"advisory balance observation unavailable; independent payment service continues");
                         first_error.get_or_insert(error);
                     }
                 },

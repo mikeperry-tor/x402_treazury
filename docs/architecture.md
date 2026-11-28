@@ -292,10 +292,11 @@ Method retry boundaries are enforced strictly before any retry or relay:
   signed attempt receives a recognized structured insufficient-funds `402`
   response, selection may visit each remaining eligible wallet in the pool's
   current inventory once, fetching a fresh unsigned challenge through each
-  wallet's own transport while scheduling an asynchronous balance read. Each
-  signed authorization remains potentially chargeable; successful signed
-  responses, signed transport errors, and generic signed errors never trigger
-  another attempt, and selection never creates wallets or waits for funding.
+  wallet's own transport. A failed attempt to queue the asynchronous balance
+  read leaves traversal available. Each signed authorization remains
+  potentially chargeable. Successful signed responses, signed transport errors,
+  and generic signed errors never trigger another attempt, and selection never
+  creates wallets or waits for funding.
 
 ### Shared price-hint cache
 

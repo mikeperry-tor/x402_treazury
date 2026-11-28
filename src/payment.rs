@@ -921,9 +921,7 @@ impl PaidClient {
                                     insufficient_funds: true,
                                     ..ResponseFacts::provider(status)
                                 };
-                                pool.note_insufficient(failed.clone())
-                                    .await
-                                    .context(rejected)?;
+                                let _ = pool.note_insufficient(failed.clone()).await;
                                 ensure!(
                                     !private,
                                     anyhow::Error::new(PrivatePayerHandoff).context(rejected)

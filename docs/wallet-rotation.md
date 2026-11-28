@@ -287,8 +287,8 @@ It draws a lazy delay of 30 seconds to 48 hours when the group has a funded
 `READY` wallet with a usable address and a positive balance estimate, or a
 healthy `ACTIVE` wallet. It draws an urgent delay of 30-120 seconds when the
 group has no such `READY` wallet and its `ACTIVE` wallet is unavailable, has
-crossed its private threshold, or returned a structured insufficient-funds
-response.
+crossed its private threshold, or was flagged after a structured
+insufficient-funds response.
 The signal clears when the payer changes or a usable reserve becomes `READY`.
 Allocation, swap failure or refund, and higher Base balance estimates leave
 the signal in place.
@@ -527,7 +527,7 @@ shortening the cooldown.
 | New initial-funding preparation | SDK proposal first, then one scalar Base check of that destination (reusing recent acquisition) | Positive credit consumes the claim; advisory RPC error does not veto funding |
 | Unfilled enabled reserve claim waiting for ZEC | Shared ZEC scans (60s after completion; 90s, 180s, and 300s backoff) | Stops when no enabled claim can advance and no pending source work remains |
 | Accepted initial funding awaiting Base credit | Shared scalar Base recipient check (60s completion floor) | First positive credit permanently finishes the credit lane |
-| Recognized signed insufficient-funds `402` | Coalesced asynchronous scalar Base refresh per wallet (60s floor) | Success (including zero) finishes the request; errors retain follow-up |
+| Queued refresh after a recognized signed insufficient-funds `402` | Coalesced asynchronous scalar Base refresh per wallet (60s floor) | Success (including zero) finishes the request; errors retain follow-up |
 | Eligible `RETAINED` retirement | Candidate-scoped canonical authorization pages and dual balance proof (60s floor with error backoff) | Retirement or verified `latest` above tolerance finishes demand; unresolved obligations defer checks |
 | Validated pending source transaction | Shared 60s ZEC scans; source checks on `poll_seconds` with jitter | Bound NEAR `SUCCESS`, canonical confirmation, or verified finite expiry closes work |
 | Submitted swap awaiting NEAR outcome (including archived) | Independent per-operation NEAR status (`poll_seconds` with jitter; 60-300s error backoff) | `SUCCESS` stops; current `FAILED` keeps polling; current `REFUNDED` stops after confirmed receiver receipt; archived terminals stay stopped |
@@ -560,13 +560,15 @@ invariants:
   on a signed `402` earn another wallet attempt (`PAYMENT-REQUIRED` with exact
   `error: insufficient_funds` or failed `PAYMENT-RESPONSE` with that exact
   `errorReason`; `PAYMENT-RESPONSE` always governs when present, and duplicate
-  headers earn no retry). The unused error body is dropped immediately, the
-  wallet is marked `low_balance`, an async `balanceOf(..., latest)` read is
-  queued, and traversal visits each remaining eligible wallet once without
-  waiting for reconciliation or funding.
+  headers earn no retry). The client drops the unused error body immediately
+  and marks the wallet for an asynchronous `balanceOf(..., latest)` read. A
+  competing SQLite writer defers persistence to the existing balance observer
+  and preserves refill urgency for the active wallet. Traversal visits each
+  remaining eligible wallet once without waiting for reconciliation or
+  funding.
 - **Manual raw headers:** Nonempty manual `raw_call` headers stay pinned to the
-  initial payer (disabling price handoff and cross-payer insufficient-funds
-  traversal while still queueing balance refresh and keeping liability).
+  initial payer. After a recognized insufficient-funds response, the client
+  attempts the balance refresh and keeps the signed liability.
 - **No top-ups, no replay:** First positive USDC credit consumes the initial
   funding claim forever. Exhausting eligible wallets warns that earlier
   authorizations may still charge; interrupted calls never auto-replay on

@@ -242,9 +242,17 @@ impl ManagedPool {
     }
     pub(crate) async fn note_insufficient(&self, wallet: String) -> Result<()> {
         let pool = self.pool.clone();
+        // The caller handles advisory failure separately from payment admission.
         self.store
-            .call(move |s| s.low_balance(&pool, &wallet))
+            .call(move |s| Ok(s.low_balance(&pool, &wallet)))
             .await
+            .and_then(|result| result)
+            .inspect_err(|_| {
+                tracing::debug!(
+                    category = "payment_balance_refresh_not_queued",
+                    "Could not mark the wallet for balance refresh"
+                );
+            })
     }
     pub async fn candidate(&self) -> Result<PaymentCandidateHandle> {
         let pool = self.pool.clone();

@@ -168,7 +168,10 @@ impl StoreHandle {
                 };
             }
             let (group, id) = (pool.clone(), wallet.clone());
-            let result = match store.call(move |s| s.begin_balance(&group, &id)).await {
+            let result = match store
+                .call_retrying(move |s| s.begin_balance(&group, &id))
+                .await
+            {
                 Ok(address) => base.current_balance(&address).await,
                 Err(error) if error.is::<super::balances::AdvisoryIdentityUnavailable>() => {
                     Err(error)
@@ -176,9 +179,16 @@ impl StoreHandle {
                 Err(error) => Err(error.context(BalanceStoreUnavailable)),
             };
             let value = result.as_ref().ok().copied();
-            let published = store
-                .call(move |s| s.finish_balance(&pool, &wallet, value))
-                .await;
+            let published = if result
+                .as_ref()
+                .is_err_and(|error| error.is::<BalanceStoreUnavailable>())
+            {
+                Ok(())
+            } else {
+                store
+                    .call_retrying(move |s| s.finish_balance(&pool, &wallet, value))
+                    .await
+            };
             observation.failures = if result.is_ok() && published.is_ok() {
                 0
             } else {

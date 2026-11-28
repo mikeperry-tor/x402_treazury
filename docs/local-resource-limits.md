@@ -59,7 +59,7 @@ responses.
 | Outbound HTTP and gRPC transport caches (`src/network.rs`) | 256 entries each per `NetworkContext` | LRU eviction logs `DEBUG` and drops cache ownership only; active handles finish their work. |
 | Dynamic import completed cache | 4 completed entries (`300s` success retention, `1s` failure backoff) | Trims only completed entries on lookup and completion; active coalesced imports never evict. |
 | Funding scheduling metadata | 256 records per observation kind (1,024 max) | Evicts only due inactive records (`DEBUG`); active work and unelapsed backoff stay pinned. |
-| SQLite busy timeout | 5s (Store) and 2s (HTTP disk cache) | Contention failures log `WARN` before replying (retained transaction-publication retries log `DEBUG`); never silently replays a mutation. |
+| SQLite busy timeout | 5s (Store) and 2s (HTTP disk cache) | Terminal contention logs `WARN`. Retryable and advisory contention logs `DEBUG`. |
 | Outgoing snapshot retention | Unbounded (immutable audit evidence) | Unreferenced old snapshots are pruned; snapshots referenced by outgoing operations stay preserved. |
 
 ## Queues, pagination, and concurrency limits

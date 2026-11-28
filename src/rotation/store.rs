@@ -247,6 +247,7 @@ pub struct Store {
     treasury_changes: std::sync::Arc<tokio::sync::Notify>,
     funding_changes: std::sync::Arc<tokio::sync::Notify>,
     active_insufficient_funds: std::collections::BTreeMap<String, String>,
+    deferred_balance_refreshes: std::collections::BTreeSet<String>,
     direct_changes: std::sync::Arc<tokio::sync::Notify>,
     db: Connection,
     // Keep ownership until SQLite has closed (fields drop in declaration order).
@@ -446,6 +447,7 @@ impl Store {
             treasury_changes: Default::default(),
             funding_changes: Default::default(),
             active_insufficient_funds: Default::default(),
+            deferred_balance_refreshes: Default::default(),
             direct_changes: Default::default(),
             db,
             _lock: std::sync::Arc::new(owner),
@@ -514,6 +516,7 @@ impl Store {
             treasury_changes: Default::default(),
             funding_changes: Default::default(),
             active_insufficient_funds: Default::default(),
+            deferred_balance_refreshes: Default::default(),
             direct_changes: Default::default(),
             db,
             _lock: std::sync::Arc::new(owner),
@@ -1357,7 +1360,24 @@ impl StoreHandle {
         &self,
         f: impl FnOnce(&mut Store) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let (work, recv) = Self::work(f, FailureDisposition::Terminal);
+        self.call_with_disposition(FailureDisposition::Terminal, f)
+            .await
+    }
+
+    pub(crate) async fn call_retrying<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Store) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.call_with_disposition(FailureDisposition::Retrying, f)
+            .await
+    }
+
+    async fn call_with_disposition<T: Send + 'static>(
+        &self,
+        disposition: FailureDisposition,
+        f: impl FnOnce(&mut Store) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let (work, recv) = Self::work(f, disposition);
         crate::limits::send_capacity(&self.sender, work, "store_queue_full", 32)
             .await
             .map_err(|_| WorkerStopped)?;
@@ -1380,23 +1400,27 @@ impl StoreHandle {
         let (send, recv) = tokio::sync::oneshot::channel();
         let work = Box::new(move |store: &mut Store| {
             let result = f(store).inspect_err(|error| {
-                    // Report contention even if the accepted command's reply
-                    // waiter disappeared; this never authorizes mutation retry.
-                    if database_busy(error) {
-                        match disposition {
-                            FailureDisposition::Terminal => tracing::warn!(
-                                reason = "store_database_busy", limit_ms = 5000,
-                                setting = "hardcoded_store_busy_timeout", action = "operation_failed",
-                                "Store database contention prevented an operation"
-                            ),
-                            FailureDisposition::Retrying => tracing::debug!(
-                                reason = "store_database_busy", limit_ms = 5000,
-                                setting = "hardcoded_store_busy_timeout", action = "retrying",
-                                "Treasury transaction publication is waiting for database contention to clear; accepted work remains owned"
-                            ),
-                        }
+                // Report contention even if the accepted command's reply
+                // waiter disappeared; this never authorizes mutation retry.
+                if database_busy(error) {
+                    match disposition {
+                        FailureDisposition::Terminal => tracing::warn!(
+                            reason = "store_database_busy",
+                            limit_ms = 5000,
+                            setting = "hardcoded_store_busy_timeout",
+                            action = "operation_failed",
+                            "Store database contention prevented an operation"
+                        ),
+                        FailureDisposition::Retrying => tracing::debug!(
+                            reason = "store_database_busy",
+                            limit_ms = 5000,
+                            setting = "hardcoded_store_busy_timeout",
+                            action = "retrying",
+                            "Wallet storage is busy; accepted work remains recorded and will retry"
+                        ),
                     }
-                });
+                }
+            });
             let _ = send.send(result);
         }) as Work;
         (work, recv)

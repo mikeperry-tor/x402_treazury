@@ -28,6 +28,7 @@ enum Wire {
     V1(LegacyReceipt),
     Verification,
     Settlement,
+    SettlementWithRefreshWriteFailure,
     ChangingSettlement,
     UnsignedAfterSettlement(StatusCode),
     Allowance,
@@ -298,6 +299,7 @@ async fn seller(
             response
         }
         Wire::Settlement
+        | Wire::SettlementWithRefreshWriteFailure
         | Wire::UnsignedAfterSettlement(_)
         | Wire::ChangingSettlement
         | Wire::Allowance
@@ -383,6 +385,16 @@ async fn run_private(
         state
             .record_credit(&job.wallet_id, "5000000", "fixture", 100)
             .unwrap();
+    }
+    if matches!(wire, Wire::SettlementWithRefreshWriteFailure) {
+        let db = rusqlite::Connection::open(dir.path().join("state/state.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_refresh_request
+             BEFORE UPDATE OF low_balance, refresh_pending ON wallets
+             WHEN NEW.low_balance=1 AND NEW.refresh_pending=1
+             BEGIN SELECT RAISE(ABORT, 'fixture refresh write failure'); END;",
+        )
+        .unwrap();
     }
     if matches!(wire, Wire::QualifiedThree) {
         // Seed prior reserve consumption; the retry itself may allocate nothing.
@@ -501,7 +513,12 @@ async fn run_private(
         route.headers.clear();
         let (result, logs) =
             crate::limits::tests::capture(client.execute_manual_raw(route, headers)).await;
-        assert!(logs.contains("Private request headers cannot be sent under another wallet"));
+        let error = result.as_ref().unwrap_err();
+        assert!(error.is::<PrivatePayerHandoff>());
+        assert!(error.is::<PossiblePayment>());
+        if !matches!(wire, Wire::SettlementWithRefreshWriteFailure) {
+            assert!(logs.contains("Private request headers cannot be sent under another wallet"));
+        }
         assert!(!logs.contains("same-logical-call-key"));
         Some(result.map(|_| String::new()))
     } else if matches!(wire, Wire::HeldSuccess) {
@@ -591,7 +608,9 @@ async fn run_private(
             |r| r.get(0),
         )
         .unwrap();
-    if matches!(
+    if matches!(wire, Wire::SettlementWithRefreshWriteFailure) {
+        assert_eq!(low, 0);
+    } else if matches!(
         wire,
         Wire::Verification
             | Wire::V1(
@@ -889,6 +908,21 @@ async fn insufficient_funds_traverses_once_with_original_get_and_post_and_isolat
             }
         }
     }
+}
+#[tokio::test]
+async fn advisory_refresh_write_failure_preserves_insufficient_funds_traversal_and_private_pinning()
+{
+    let wire = Wire::SettlementWithRefreshWriteFailure;
+    let (success, signed, requests, _) = run("GET", wire, 1).await;
+    assert!(success);
+    assert_eq!(signed.len(), 2);
+    assert_ne!(signed[0].0, signed[1].0);
+    assert_eq!(requests.len(), 4);
+
+    let (success, signed, requests, _) = run_private("GET", wire, 1, true).await;
+    assert!(!success);
+    assert_eq!(signed.len(), 1);
+    assert_eq!(requests.len(), 2);
 }
 #[tokio::test]
 async fn unsigned_removal_after_signed_insufficiency_refreshes_without_losing_liability() {

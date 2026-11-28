@@ -22,11 +22,37 @@ impl Store {
         Ok(pools)
     }
     pub(crate) fn low_balance(&mut self, pool: &str, wallet: &str) -> Result<()> {
-        let active: bool = self.db.query_one(
-            "UPDATE wallets SET low_balance=1,refresh_pending=1 WHERE pool_id=?1 AND id=?2 RETURNING role='ACTIVE'",
-            params![pool, wallet],
-            |row| row.get(0),
-        ).optional()?.context("missing payment wallet")?;
+        // A deferred WAL transaction upgrades an existing read. A competing
+        // writer reports BUSY without parking the Store on its busy timeout.
+        let tx = self.db.transaction()?;
+        let active: bool = tx
+            .query_row(
+                "SELECT role='ACTIVE' FROM wallets WHERE pool_id=?1 AND id=?2 AND role!='RETIRED'",
+                params![pool, wallet],
+                |row| row.get(0),
+            )
+            .optional()?
+            .context("missing payment wallet")?;
+        let persisted = tx
+            .execute(
+                "UPDATE wallets SET low_balance=1,refresh_pending=1 WHERE pool_id=?1 AND id=?2",
+                params![pool, wallet],
+            )
+            .and_then(|_| tx.commit());
+        match persisted {
+            Ok(()) => {
+                self.deferred_balance_refreshes.remove(wallet);
+            }
+            Err(ref error)
+                if matches!(
+                    error.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                ) =>
+            {
+                self.deferred_balance_refreshes.insert(wallet.to_owned());
+            }
+            Err(error) => return Err(error.into()),
+        }
         if active {
             self.active_insufficient_funds
                 .insert(pool.into(), wallet.into());
@@ -91,8 +117,10 @@ impl Store {
                 other => other.into(),
             })?;
         let address = address.context(AdvisoryIdentityUnavailable)?;
-        tx.execute("UPDATE wallets SET refresh_pending=0 WHERE id=?1", [wallet])?;
+        let deferred = self.deferred_balance_refreshes.contains(wallet);
+        tx.execute("UPDATE wallets SET refresh_pending=0,low_balance=CASE WHEN ?2 THEN 1 ELSE low_balance END WHERE id=?1", params![wallet, deferred])?;
         tx.commit()?;
+        self.deferred_balance_refreshes.remove(wallet);
         Ok(address)
     }
     pub(crate) fn finish_balance(
@@ -149,6 +177,44 @@ impl Store {
             self.request_retirement_after_scalar(wallet);
         }
         self.notify_capacity_changed(pool);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wal_contention_preserves_refill_urgency_and_balance_demand() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let state = directory.path().join("state");
+        let mut store = Store::create(&state, &directory.path().join("key"), 1, b"snapshot")?;
+        let pool = crate::rotation::test_capacity::declare_and_allocate!(
+            store,
+            "bootstrap",
+            crate::rotation::test_capacity::small_reserve("5"),
+            Some(U256::from(1_000_000u64)),
+            0
+        )?;
+        let current = store.funding_jobs()?.remove(0);
+        let wallet = current.wallet_id;
+        store
+            .db
+            .execute("UPDATE wallets SET role='ACTIVE' WHERE id=?1", [&wallet])?;
+        let competing = Connection::open(state.join("state.sqlite"))?;
+        competing.execute_batch("BEGIN IMMEDIATE")?;
+        store.low_balance(&pool, &wallet)?;
+        assert_eq!(store.active_insufficient_funds.get(&pool), Some(&wallet));
+        assert!(store.pending_balances(&pool, -1)?.is_empty());
+        let work = store.observation_page(&pool, -1)?.remove(0).work.unwrap();
+        assert!(work.scalar_requested);
+        assert!(store.begin_balance(&pool, &wallet).is_err());
+        assert!(store.deferred_balance_refreshes.contains(&wallet));
+        competing.execute_batch("ROLLBACK")?;
+        store.begin_balance(&pool, &wallet)?;
+        assert!(!store.deferred_balance_refreshes.contains(&wallet));
+        assert_eq!(store.pending_balances(&pool, -1)?.len(), 1);
         Ok(())
     }
 }
