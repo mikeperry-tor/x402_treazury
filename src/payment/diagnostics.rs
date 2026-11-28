@@ -94,6 +94,7 @@ struct Observation {
     payment_response: HeaderFacts,
     response_body_kind: Option<&'static str>,
     omitted_extensions: Option<OmittedExtensions>,
+    signer_wallet_id: Option<uuid::Uuid>,
 }
 tokio::task_local! {
     static OBSERVATION: Cell<Observation>;
@@ -112,6 +113,7 @@ pub(crate) async fn scope<T>(work: impl Future<Output = T>) -> T {
                 payment_response: HeaderFacts::default(),
                 response_body_kind: None,
                 omitted_extensions: None,
+                signer_wallet_id: None,
             }),
             work,
         )
@@ -128,6 +130,15 @@ pub(crate) fn stage(stage: &'static str) {
     let _ = OBSERVATION.try_with(|cell| {
         cell.set(Observation {
             stage,
+            ..cell.get()
+        })
+    });
+}
+
+pub(crate) fn signer_wallet(wallet_id: &str) {
+    let _ = OBSERVATION.try_with(|cell| {
+        cell.set(Observation {
+            signer_wallet_id: uuid::Uuid::try_parse(wallet_id).ok(),
             ..cell.get()
         })
     });
@@ -213,9 +224,15 @@ pub(crate) fn finish<T>(result: &Result<T>, progress: &SubmissionProgress, relay
         .as_ref()
         .err()
         .and_then(crate::discovery_relay::RelayFailure::retained);
+    let signer = result
+        .as_ref()
+        .err()
+        .and_then(|error| error.downcast_ref::<super::WalletSignerFailure>())
+        .copied();
     let kind = pin
         .map(super::PinError::code)
         .or_else(|| relay.map(|failure| failure.kind()))
+        .or_else(|| signer.map(|_| "damaged_payment_signer"))
         .unwrap_or_else(|| match result {
             Err(error) if error.is::<super::PrivatePayerHandoff>() => "private_payer_handoff",
             Err(error) if error.is::<super::IncompleteResponse>() => "partial_response",
@@ -240,16 +257,24 @@ pub(crate) fn finish<T>(result: &Result<T>, progress: &SubmissionProgress, relay
         .err()
         .and_then(|error| error.downcast_ref::<super::HttpFailure>());
     let provider_failure = http_failure.and_then(|error| error.provider_failure);
+    let reason = pin
+        .map(super::PinError::reason)
+        .or_else(|| relay.map(|failure| failure.explanation()))
+        .or_else(|| signer.map(super::WalletSignerFailure::reason))
+        .or(reason)
+        .or_else(|| provider_failure.map(ProviderFailure::reason))
+        .or_else(|| {
+            http_failure
+                .filter(|error| error.status == reqwest::StatusCode::PAYMENT_REQUIRED)
+                .map(|_| "The provider rejected payment; the cause and settlement outcome remain unconfirmed")
+        });
     emit(
         result.is_ok(),
         kind,
         transport,
         progress,
         relay_call,
-        pin.map(super::PinError::reason).or_else(|| relay.map(|failure| failure.explanation())).or(reason).or_else(|| provider_failure.map(ProviderFailure::reason)).or_else(|| {
-            http_failure.filter(|error| error.status == reqwest::StatusCode::PAYMENT_REQUIRED)
-                .map(|_| "The provider rejected payment; the cause and settlement outcome remain unconfirmed")
-        }),
+        reason,
         provider_failure.map(ProviderFailure::code),
     );
 }
@@ -331,6 +356,9 @@ fn emit(
     let last_http_status = observation.last_http_status;
     let unsigned_attempt = observation.unsigned_attempt;
     let max_unsigned_attempts = observation.max_unsigned_attempts;
+    let wallet_id = observation
+        .signer_wallet_id
+        .filter(|_| failure_kind == "damaged_payment_signer");
     let transport_reason = transport.map(transport_reason);
     let reason = reason.unwrap_or_else(|| failure_reason(failure_kind, transport_reason));
     let io = transport.and_then(|error| {
@@ -358,6 +386,7 @@ fn emit(
             stage,
             last_http_status,
             failure_kind,
+            wallet_id = wallet_id.map(tracing::field::display),
             provider_failure,
             reason,
             transport_reason,
@@ -380,6 +409,7 @@ fn emit(
             stage,
             last_http_status,
             failure_kind,
+            wallet_id = wallet_id.map(tracing::field::display),
             provider_failure,
             reason,
             transport_reason,

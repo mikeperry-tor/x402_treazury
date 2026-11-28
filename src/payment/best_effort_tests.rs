@@ -23,6 +23,9 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
+
+mod signer_tests;
+
 #[derive(Clone, Copy)]
 enum Wire {
     V1(LegacyReceipt),

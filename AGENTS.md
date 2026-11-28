@@ -95,6 +95,8 @@ before changing estimation, polling, payment, funding, or recovery behavior.
   for method restrictions, drop the unused error body, and treat each signed
   authorization as potentially chargeable. Other uncertainty does not trigger
   automatic replay; never create wallets or wait for funding while retrying.
+  Before journal admission, a wallet-local signer failure lets an unrestricted
+  call try the next eligible payer under the same method and isolation rules.
 - **Journal before disclosure:** Persist exact accepted inputs, signed bytes,
   original identities, and liabilities across cancellation and restart; missing
   results do not prove nothing happened.

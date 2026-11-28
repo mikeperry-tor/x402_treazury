@@ -582,7 +582,14 @@ invariants:
   advisory estimate (saturating at zero); unresolved exposure is never
   subtracted twice. Unrepresentable payment headers fail before journaling or
   dispatch.
-- **Narrow insufficient-funds fallback:** Only the
+- **Damaged payment signers:** If the client cannot open a wallet's key,
+  parse it, or match it to the saved address, no authorization is journaled
+  for that wallet. For unrestricted `GET`, `HEAD`, and x402 `POST`, the
+  client tries another eligible wallet from the captured inventory with a
+  fresh challenge on that wallet's transport. Manual headers and direct calls
+  with a bound payer keep their original payer. The client preserves the
+  damaged wallet and its existing liabilities.
+- **Narrow insufficient-funds fallback:** After signed dispatch, only the
   [pinned x402 insufficient-funds encodings](../tests/fixtures/x402/insufficient-funds.json)
   on a signed `402` earn another wallet attempt (`PAYMENT-REQUIRED` with exact
   `error: insufficient_funds` or failed `PAYMENT-RESPONSE` with that exact

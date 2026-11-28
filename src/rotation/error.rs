@@ -40,6 +40,31 @@ impl std::fmt::Display for AdmissionError {
 }
 impl std::error::Error for AdmissionError {}
 
+/// Damage to a wallet's own key record found before authorization admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WalletSignerFailure {
+    InvalidCiphertextType,
+    Unseal,
+    InvalidKey,
+    AddressMismatch,
+}
+impl WalletSignerFailure {
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::InvalidCiphertextType => "the encrypted wallet key has the wrong storage type",
+            Self::Unseal => "the encrypted wallet key could not be opened",
+            Self::InvalidKey => "the stored wallet key is invalid",
+            Self::AddressMismatch => "the stored wallet key belongs to a different address",
+        }
+    }
+}
+impl std::fmt::Display for WalletSignerFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.reason())
+    }
+}
+impl std::error::Error for WalletSignerFailure {}
+
 /// Current-operation observations used for startup assessment. These are not
 /// durable spending authority and are never reconstructed from diagnostic prose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

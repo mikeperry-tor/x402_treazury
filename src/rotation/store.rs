@@ -1036,17 +1036,41 @@ impl Store {
         self.note_spendability_changed();
         Ok(())
     }
+    fn wallet_key_aad(&self, pool: &str, wallet: &str) -> String {
+        format!("v1:{}:{}:{pool}:evm:{wallet}", self.id, self.network.name())
+    }
+
     pub fn wallet_secret(&self, pool: &str, wallet: &str) -> Result<Zeroizing<Vec<u8>>> {
-        let bytes: Vec<u8> = self.db.query_row(
+        use super::error::WalletSignerFailure;
+
+        let aad = self.wallet_key_aad(pool, wallet);
+        self.db.query_row(
             "SELECT key FROM wallets WHERE id=?1 AND pool_id=?2",
             params![wallet, pool],
-            |r| r.get(0),
+            |row| {
+                let value = row.get_ref(0)?;
+                Ok(value
+                    .as_blob()
+                    .context(WalletSignerFailure::InvalidCiphertextType)
+                    .and_then(|bytes| {
+                        unseal(&self.key, &aad, bytes).context(WalletSignerFailure::Unseal)
+                    }))
+            },
+        )?
+    }
+    #[cfg(test)]
+    pub(crate) fn set_wallet_secret_for_test(
+        &self,
+        pool: &str,
+        wallet: &str,
+        secret: &[u8],
+    ) -> Result<()> {
+        let encrypted = seal(&self.key, &self.wallet_key_aad(pool, wallet), secret)?;
+        self.db.execute(
+            "UPDATE wallets SET key=?3 WHERE pool_id=?1 AND id=?2",
+            params![pool, wallet, encrypted],
         )?;
-        unseal(
-            &self.key,
-            &format!("v1:{}:{}:{pool}:evm:{wallet}", self.id, self.network.name()),
-            &bytes,
-        )
+        Ok(())
     }
     pub fn status(&self) -> Result<Status> {
         reporting::runtime_status(self)

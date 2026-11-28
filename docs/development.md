@@ -315,7 +315,8 @@ Core severity rules:
   `last_http_status`, `authorization_may_charge`, allowlisted x402 error codes,
   and exact `payment_settlement_failed` body classification (internal error
   chains retain unlogged upstream bodies and string `errorReason` and
-  `errorMessage` from a unique receipt header).
+  `errorMessage` from a unique receipt header). A terminal managed signer
+  failure includes the saved wallet ID and a fixed reason.
 - **Tor SOCKS startup and `tools/list`:** Unreachable Tor SOCKS on startup logs
   `ERROR` immediately and repeats at most once every 60 seconds while waiting
   (with endpoint, safe I/O kind, and cadence), then logs `INFO` once reachable

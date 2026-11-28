@@ -1,8 +1,8 @@
-//! Static calls snapshot the payer before HTTP; managed calls lease a signer after
-//! challenge validation and durable admission. Managed insufficient-funds failures
-//! may traverse existing wallets; every authorization remains chargeable.
+//! Static calls snapshot the payer before HTTP. Managed calls load a signer after
+//! validating its challenge and journal each authorization before dispatch.
 use crate::catalog::{RoutedRequest, arg_text};
 use crate::payment::signer::EvmSigner;
+use crate::rotation::error::WalletSignerFailure;
 use alloy_primitives::U256;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -783,8 +783,9 @@ impl PaidClient {
         let mut attempted = Vec::new();
         let mut paid_submission = false;
         let mut extensions_omitted = false;
-        // Only a pre-signing managed identity change can restart this loop.
-        // The new unsigned challenge must use the new identity-bound transport.
+        // Each new payer must get its own challenge on its own transport.
+        let signer_fallback =
+            !private && matches!(request.method().as_str(), "GET" | "HEAD" | "POST");
         let mut candidate = match &self.managed {
             Some(pool) if !unsigned_only => Some(
                 pool.next_candidate(
@@ -956,7 +957,37 @@ impl PaidClient {
                             );
                             continue;
                         }
-                        Err(error) => return Err(error),
+                        Err(error) => {
+                            let Some(reason) = error
+                                .downcast_ref::<WalletSignerFailure>()
+                                .filter(|_| signer_fallback)
+                            else {
+                                return Err(error);
+                            };
+                            attempt_capacity.clear();
+                            let failed = candidate.as_ref().expect("managed candidate");
+                            attempted.push(failed.wallet.clone());
+                            let next = pool
+                                .next_candidate(
+                                    observed_price.as_ref().map(|price| price.amount),
+                                    through,
+                                    &attempted,
+                                )
+                                .await
+                                .context(challenge_facts)?;
+                            let Some(next) = next else {
+                                return Err(error);
+                            };
+                            pool.notify_funding_changes();
+                            tracing::debug!(
+                                category = "damaged_payment_signer",
+                                reason = reason.reason(),
+                                wallet_id = %failed.wallet,
+                                "Could not load the wallet signer. Trying another eligible wallet"
+                            );
+                            candidate = Some(next);
+                            continue;
+                        }
                     }
                 } else {
                     response = static_payment(

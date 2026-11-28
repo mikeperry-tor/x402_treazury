@@ -1,5 +1,5 @@
 //! Shared pool ownership and atomic signed admission after a valid challenge.
-use super::error::AdmissionError;
+use super::error::{AdmissionError, WalletSignerFailure};
 use super::{
     base::{BaseRpc, now},
     store::{Authorization, StoreHandle},
@@ -255,6 +255,9 @@ impl ManagedPool {
                 );
             })
     }
+    pub(crate) fn notify_funding_changes(&self) {
+        self.store.funding_changes().notify_one();
+    }
     pub async fn candidate(&self) -> Result<PaymentCandidateHandle> {
         let pool = self.pool.clone();
         self.store.call(move |s| s.payment_candidate(&pool)).await
@@ -423,6 +426,7 @@ impl ManagedPool {
         #[cfg(test)]
         self.admission_test_stage(AdmissionTestStage::Acquired)
             .await;
+        diagnostics::signer_wallet(&expected.wallet);
         let attempt_id = {
             let pool = self.pool.clone();
             let hash = requirements_hash.clone();
@@ -570,11 +574,10 @@ async fn sign_authorization(
     offer: &Offer,
     challenge: &x402_types::proto::PaymentRequired,
 ) -> Result<(String, Authorization)> {
-    let signer = EvmSigner::from_slice(&prepared.key)
-        .map_err(|_| anyhow::anyhow!("invalid stored signer"))?;
+    let signer = EvmSigner::from_slice(&prepared.key).context(WalletSignerFailure::InvalidKey)?;
     ensure!(
         signer.address().to_string() == prepared.address,
-        "stored signer identity mismatch"
+        WalletSignerFailure::AddressMismatch
     );
     let signer = Arc::new(signer);
     let candidates = if offer.version == 1 {

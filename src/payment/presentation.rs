@@ -163,6 +163,9 @@ fn kind(error: &anyhow::Error, facts: Option<ResponseFacts>) -> &'static str {
     if let Some(problem) = error.downcast_ref::<crate::catalog::diagnostics::Problem>() {
         return problem.0;
     }
+    if let Some(signer) = error.downcast_ref::<super::WalletSignerFailure>() {
+        return signer.reason();
+    }
     if facts.is_some_and(|facts| facts.insufficient_funds) {
         return "insufficient funds";
     }
