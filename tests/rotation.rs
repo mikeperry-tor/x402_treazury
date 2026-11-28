@@ -826,9 +826,10 @@ fn unprepared_recovery_changes_operation_but_never_releases_signed_liability() {
         &quote_fixture::bound(&job.target, &job.recipient, "old-quote"),
     )
     .unwrap();
-    s.recover_unprepared_funding(&job.id).unwrap();
+    s.close_unprepared_funding(&job.id).unwrap();
     assert_eq!(s.funding_jobs().unwrap()[0].operation_id, job.operation_id);
-    s.reauthorize_closed_funding(&job.id).unwrap();
+    s.reauthorize_closed_funding_for_operation(&job.id, &job.operation_id)
+        .unwrap();
     let next = s.funding_jobs().unwrap().remove(0);
     assert_ne!(next.operation_id, job.operation_id);
     assert_eq!(next.recipient, job.recipient);
@@ -841,11 +842,11 @@ fn unprepared_recovery_changes_operation_but_never_releases_signed_liability() {
     .unwrap();
     s.accept_preparation(&next.operation_id, Some(&pool), 100, None)
         .unwrap();
-    assert!(s.recover_unprepared_funding(&job.id).is_err());
+    assert!(s.close_unprepared_funding(&job.id).is_err());
     assert_eq!(s.funding_jobs().unwrap()[0].operation_id, next.operation_id);
     s.prepare(&next.operation_id, 1, b"next-snapshot", b"signed")
         .unwrap();
-    assert!(s.recover_unprepared_funding(&job.id).is_err());
+    assert!(s.close_unprepared_funding(&job.id).is_err());
     assert!(s.operation_pending(&next.operation_id).unwrap());
 }
 

@@ -190,7 +190,7 @@ async fn concrete_backend_validates_persisted_bindings_before_command_dispatch()
         .call(move |s| {
             s.require_unstarted_preparation(&other.operation_id)?;
             s.defer_unstarted_preparation(&other.id)?;
-            s.refresh_unprepared_quote(&other.id)?;
+            s.refresh_unprepared_quote_for_operation(&other.id, &other.operation_id)?;
             assert_eq!(
                 s.funding_status_quote(&other.id, &other.operation_id)?
                     .as_slice(),

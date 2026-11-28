@@ -1991,12 +1991,8 @@ impl Store {
         Ok(())
     }
 
-    /// Operator-requested safe closure. New identity and dispatch require the
-    /// separate profile-aware recovery path and its current authority.
-    pub fn recover_unprepared_funding(&mut self, job: &str) -> Result<()> {
-        self.close_unprepared_funding(job)
-    }
     /// Reauthorize a previously closed operation without rewriting its history.
+    #[cfg(test)]
     pub fn reauthorize_closed_funding(&mut self, job: &str) -> Result<()> {
         let operation: String = self.db.query_row(
             "SELECT operation_id FROM funding_progress WHERE job_id=?1",
@@ -2060,6 +2056,7 @@ impl Store {
         );
         Ok(())
     }
+    #[cfg(test)]
     pub fn refresh_unprepared_quote(&mut self, job: &str) -> Result<()> {
         let operation: String = self.db.query_row(
             "SELECT operation_id FROM funding_progress WHERE job_id=?1",

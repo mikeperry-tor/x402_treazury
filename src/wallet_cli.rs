@@ -687,7 +687,7 @@ async fn run_args(
         tokio::task::spawn_blocking(move || {
             let mut store =
                 crate::rotation::store::Store::open(&state_dir, &key_file, &treasury_id)?;
-            store.recover_unprepared_funding(&job_id)
+            store.close_unprepared_funding(&job_id)
         })
         .await??;
         println!("{}", serde_json::json!({"funding_attempt_closed":true}));

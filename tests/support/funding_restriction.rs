@@ -535,7 +535,7 @@ fn uncertain_preparation_keeps_the_same_operation_and_permit_after_restart() {
     store
         .accept_preparation(&job.operation_id, Some(&pool), 100, None)
         .unwrap();
-    assert!(store.recover_unprepared_funding(&job.id).is_err());
+    assert!(store.close_unprepared_funding(&job.id).is_err());
     let treasury = store.id().to_owned();
     drop(store);
     // No result proves whether proposal work started; the permit stays charged.
@@ -561,7 +561,7 @@ fn uncertain_preparation_keeps_the_same_operation_and_permit_after_restart() {
     store.install_funding_permits(permits.clone()).unwrap();
     let same = store.funding_jobs().unwrap().remove(0);
     assert_eq!(job.operation_id, same.operation_id);
-    assert!(store.recover_unprepared_funding(&job.id).is_err());
+    assert!(store.close_unprepared_funding(&job.id).is_err());
     assert!(
         !permits
             .db
