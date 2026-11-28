@@ -71,6 +71,46 @@ fn binding(store: &Store, job: &FundingJob) -> (Option<String>, i64) {
 }
 
 #[test]
+fn balance_maintenance_settles_a_credited_reserve_after_its_source_refund() {
+    let (_dir, mut store, job) = fixture();
+    store
+        .save_funding_quote(
+            &job.id,
+            &serde_json::to_vec(&serde_json::json!({
+                "request": {"amount": job.target, "recipient": job.recipient},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    prepare(&mut store, &job);
+    store.confirm_spend(&job.operation_id).unwrap();
+    store
+        .record_provider_outcome(
+            &job.id,
+            &job.operation_id,
+            &crate::rotation::near::SwapStatus::Refunded,
+            1,
+        )
+        .unwrap();
+    store
+        .finish_balance(&job.pool_id, &job.wallet_id, Some(U256::from(100)))
+        .unwrap();
+    assert_ne!(
+        store.funding_job(&job.id).unwrap().unwrap().phase,
+        funding::FundingPhase::Complete
+    );
+    let work = store.observation_page(&job.pool_id, -1, true).unwrap();
+    assert!(
+        work.iter()
+            .all(|row| row.work.as_ref().is_none_or(|work| !work.scalar_requested))
+    );
+    assert_eq!(
+        store.funding_job(&job.id).unwrap().unwrap().phase,
+        funding::FundingPhase::Complete
+    );
+}
+
+#[test]
 fn completed_reserve_replacement_preserves_history_and_late_credit_across_restart() {
     let (dir, mut store, job) = fixture();
     complete(&store, &job);
@@ -697,6 +737,13 @@ fn bootstrap_follows_only_abandoned_generations_and_stops_after_credited_success
         job.id
     );
     complete(&store, &job);
+    assert_eq!(
+        store.startup_obstruction("pool", &captured).unwrap(),
+        Some(vec![(
+            job.id.clone(),
+            "completed_uncredited_reserve_requires_replacement"
+        )])
+    );
     store
         .replace_completed_reserve(&job.pool_id, AllocationKind::Small)
         .unwrap();

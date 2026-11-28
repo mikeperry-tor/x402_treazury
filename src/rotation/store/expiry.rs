@@ -96,6 +96,7 @@ impl Store {
     pub(super) fn stale_funding_expiry_pools(
         &self,
         configured: &[String],
+        bootstrap: Option<&crate::rotation::assignment::BootstrapPolicy>,
     ) -> Result<std::collections::BTreeSet<String>> {
         let mut pools = std::collections::BTreeSet::new();
         if configured.is_empty() {
@@ -103,7 +104,7 @@ impl Store {
         }
         let covered = self.funding_expiry_scan_current()?;
         let mut query = self.db.prepare(
-            "SELECT f.id,p.name,e.id FROM expired_operations e
+            "SELECT f.id,p.name,e.id,p.id FROM expired_operations e
              JOIN funding_progress j ON j.operation_id=e.id
              JOIN funding_jobs f ON f.id=j.job_id
              JOIN pools p ON p.id=f.pool_id
@@ -114,11 +115,12 @@ impl Store {
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
             ))
         })?;
         for result in jobs {
-            let (job, pool, operation) = result?;
-            if configured.contains(&pool)
+            let (job, pool, operation, pool_id) = result?;
+            if self.group_funding_active(configured, bootstrap, &pool_id, &pool)?
                 && capacity::funding_claim_present(&self.db, &job)?
                 && !funding::claim_succeeded(&self.db, &operation)?
             {
@@ -335,6 +337,23 @@ mod tests {
             )
             .unwrap()
         );
+        // This proof only needs refreshing when the deferred group can spend.
+        let bootstrap = crate::rotation::assignment::BootstrapPolicy {
+            bootstrap_group: "bootstrap".into(),
+            deferred_groups: vec!["a".into()],
+        };
+        s.set_sync_phase(SyncPhase::Preparing)?;
+        assert!(
+            s.stale_funding_expiry_pools(&["a".into()], Some(&bootstrap))?
+                .is_empty()
+        );
+        assert!(s.activate_bootstrap_demand(&pool)?);
+        assert!(
+            s.stale_funding_expiry_pools(&["a".into()], Some(&bootstrap))?
+                .contains("a")
+        );
+        s.set_sync_phase(SyncPhase::Ready)?;
+
         s.funding_restriction =
             super::super::super::restriction::FundingRestriction::DenyNewFunding;
         assert!(s.reauthorize_closed_funding(&job.id).is_err());

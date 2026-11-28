@@ -843,7 +843,7 @@ async fn serving_defers_new_allocations_but_resumes_jobs_and_bootstrap_is_prompt
 }
 
 #[tokio::test(start_paused = true)]
-async fn explicit_bootstrap_selection_fills_both_slots_and_keeps_previously_allocated_jobs() {
+async fn explicit_bootstrap_selection_funds_only_selected_groups() {
     let dir = tempfile::tempdir().unwrap();
     let mut state = Store::create(
         &dir.path().join("state"),
@@ -867,8 +867,7 @@ async fn explicit_bootstrap_selection_fills_both_slots_and_keeps_previously_allo
             )
             .unwrap();
     }
-    // This durable initial-funding intent predates command selection. It keeps
-    // current-authority quote/preparation progress even before source acceptance.
+    // An allocation predating the command carries no source acceptance.
     state.fill_funding_vacancies("existing").unwrap();
     let original = state.funding_jobs().unwrap().remove(0);
     let (store, actor) = StoreHandle::spawn(state);
@@ -885,14 +884,8 @@ async fn explicit_bootstrap_selection_fills_both_slots_and_keeps_previously_allo
     let stop = CancellationToken::new();
     let started = tokio::time::Instant::now();
     let task = tokio::spawn(worker.run_bootstrap(stop.clone()));
-    let mut selected_requests = 0;
-    let mut existing_requested = false;
-    while selected_requests < 2 || !existing_requested {
-        match local(requests.recv()).await.unwrap().as_str() {
-            "selected" => selected_requests += 1,
-            "existing" => existing_requested = true,
-            other => panic!("unselected allocation reached funding: {other}"),
-        }
+    for _ in 0..2 {
+        assert_eq!(local(requests.recv()).await.unwrap(), "selected");
     }
     assert_eq!(
         tokio::time::Instant::now(),
@@ -927,6 +920,7 @@ async fn explicit_bootstrap_selection_fills_both_slots_and_keeps_previously_allo
     .unwrap();
     stop.cancel();
     local(task).await.unwrap().unwrap();
+    assert!(requests.try_recv().is_err());
     drop(store);
     local(actor).await.unwrap();
 }

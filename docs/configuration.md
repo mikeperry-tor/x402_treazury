@@ -87,19 +87,20 @@ deferred_groups = ["personal", "health", "financial"]
   full multi-group initial inventory bounds offline without activating demand
   or allocating wallets.
 - **First-use activation:** The first validated API call targeting a deferred
-  group (including a free call, cache hit, or cap refusal) records durable
-  UUID-bound demand and wakes the funding owner to arm the group's
+  group (including a free call, cache hit, or cap refusal) requests UUID-bound
+  demand. Once saved, the demand wakes the funding owner to arm the group's
   [refill timer](wallet-rotation.md#early-rotation-and-refill-opportunities). Invalid or denied
   calls, discovery, catalogs, pricing, registration, help, and warming never
-  activate deferred funding.
+  activate deferred funding. See
+  [first-use contention handling](wallet-rotation.md#first-use-bootstrap-participants).
 - **Permanent handoff:** Calls use the bootstrap group's wallet, cap, and
   transport until the deferred group records any positive initial USDC credit
   (including partial credit or credit on a now-retired wallet). Once credited,
   that group uses its own wallet permanently across restarts; depletion,
   refunds, or reorg repair never revert it to bootstrap. Calls never wait for
   funding or retry across groups.
-- **Metadata relays and `wallet bootstrap`:** While `[wallet_bootstrap]` is
-  configured, paid metadata and directory relay fees permanently use
+- **Metadata relays and `wallet bootstrap`:** During serving and catalog
+  warming with `[wallet_bootstrap]`, paid metadata and directory relay fees use
   `bootstrap_group` (overriding `relay_fallback.wallet`), and API or raw relays
   use the API call's assigned group. `wallet bootstrap` funds only
   `bootstrap_group`'s enabled reserves without activating deferred groups or
@@ -194,8 +195,9 @@ covers its finite `max_api_payment_usdc`, serving logs one `INFO` line:
   (`relay_wallet_unavailable` or `relay_wallet_insufficient_zec`) and a
   per-source `catalog_unavailable` `WARN`.
 
-  This applies when automatic funding is unavailable or paused with no in-flight
-  swap, when the relay pool is disabled, or when every incomplete enabled
+  This applies when the funding worker stops, when automatic funding is
+  unavailable or paused with no in-flight swap, when the relay pool is disabled,
+  or when every incomplete enabled
   funding claim for the pool is blocked by insufficient treasury ZEC, policy
   limits, or a disclosed swap outcome requiring review with no prepared
   transaction, settling swap, or vacant enabled claim that can progress. Serving
@@ -204,7 +206,8 @@ covers its finite `max_api_payment_usdc`, serving logs one `INFO` line:
   pending source tasks referenced only by closed listeners, while tolerant
   listeners omit the source, settle selection diagnostics, and keep background
   recovery active if funds arrive later. While a completable swap or initial
-  allocation is in flight, waiting listeners keep waiting and the 30-second
+  allocation is in flight and the funding worker is running, waiting listeners
+  keep waiting and the 30-second
   `catalog_startup_waiting` heartbeat reports `awaiting_relay_funds` and
   `relay_wallets` until active relay downloading resumes.
 - **Local fatal errors:** Malformed configuration, unreadable local files,
@@ -534,7 +537,7 @@ inspection; older and newer schemas are rejected without mutating state. See
 
 #### Funding capital and automatic funding
 
-Spendable shielded ZEC in the treasury (after confirmations, reservations,
+Spendable Ironwood ZEC in the treasury (after confirmations, reservations,
 liabilities, and SDK fees) is the ZEC capital limit for enabled auto-funding.
 Reserve ranges size nominal USDC targets only.
 
@@ -555,9 +558,9 @@ Reserve ranges size nominal USDC targets only.
   `max_response_chars`, `treasury.max_sync_age_seconds`, and
   `funding.base_max_block_age_seconds`) fail TOML parsing and must be removed
   from configurations.
-- `funding.auto_fund = false` pauses new funding while continuing to observe
-  already accepted operations. Unfilled reserve claims keep watching for new
-  ZEC deposits; fully funded idle serving does not poll for incoming ZEC.
+- `funding.auto_fund = false` pauses new funding and ZEC scans requested by
+  unfilled reserve claims. Accepted operations can still request scans under
+  the [wallet observation policy](wallet-rotation.md#wallet-observation-policy).
 - Live qualification has no separate ZEC budget; its `total_test_budget_usdc`
   caps API authorizations independently.
 
@@ -1536,9 +1539,11 @@ HEAD = ["../../providers/readfetch.toml", "../../providers/curl/provider.toml", 
   malformed envelope, or relay-service `402` advances to the next provider even
   after a possible charge; a decoded **target** `402` is terminal and never
   signed. Any prior signed target attempt suppresses API relay fallback.
-- **Payer selection:** With `[wallet_bootstrap]`, metadata and directory relay
-  fees always use `bootstrap_group`, and API and raw relays use the call's
-  assigned group. Without `[wallet_bootstrap]`, runtime reads use the endpoint
+- **Payer selection:** During serving and catalog warming with
+  `[wallet_bootstrap]`, metadata and directory relay fees use `bootstrap_group`,
+  and API and raw relays use the call's assigned group. Supervised qualification
+  and catalog evidence use the configured discovery payer selection. Without
+  `[wallet_bootstrap]`, runtime reads use the endpoint
   or source wallet, and static sources use `relay_fallback.wallet`, an explicit
   source wallet, or (for shared sources) the highest SHA-256 score of
   `["discovery-wallet-v1", source_id, wallet_name]` (reported by `config show`

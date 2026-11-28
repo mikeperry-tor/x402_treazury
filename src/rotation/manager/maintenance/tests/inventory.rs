@@ -197,7 +197,7 @@ async fn held_pending_read_allows_full_live_inventory_and_retains_a_new_failure(
     let pool = f.fixture.pool.clone();
     let stop = CancellationToken::new();
     let stopped = stop.clone();
-    let running = tokio::spawn(async move { pool.run_reconciliation(stopped).await });
+    let running = tokio::spawn(async move { pool.run_reconciliation(stopped, None).await });
     tokio::time::timeout(Duration::from_secs(15), async {
         let mut observed = std::collections::BTreeSet::new();
         while observed.len() < WALLETS {
@@ -301,7 +301,7 @@ async fn advisory_capacity_reports_while_complete_inventory_still_drains() {
     let f = Inventory::new(true, true, false).await;
     f.fixture
         .pool
-        .maintenance(CancellationToken::new(), true)
+        .maintenance(CancellationToken::new(), true, None)
         .await
         .unwrap_err();
     assert_eq!(f.rpc.reads.lock().unwrap().calls.len(), WALLETS);
@@ -338,7 +338,7 @@ async fn advisory_capacity_looks_past_coalesced_rows_and_keeps_coalescing_silent
     let stop = CancellationToken::new();
     let stopped = stop.clone();
     let running = tokio::spawn(
-        async move { pool.maintenance(stopped, false).await }.with_subscriber(subscriber),
+        async move { pool.maintenance(stopped, false, None).await }.with_subscriber(subscriber),
     );
     tokio::time::timeout(Duration::from_secs(15), async {
         for _ in 0..BALANCE_READS {

@@ -560,7 +560,12 @@ impl<Q> Completed<Q> {
 }
 // Scheduling and health reporting evaluate the same current facts. The source
 // step includes quote prerequisites; the Quote kind is the subsequent HTTP read.
-fn applicable_work(job: &FundingJob, facts: &FundingFacts) -> [bool; 4] {
+fn applicable_work(
+    job: &FundingJob,
+    facts: &FundingFacts,
+    new_funding_selected: bool,
+) -> [bool; 4] {
+    let new_funding_allowed = facts.new_funding_allowed && new_funding_selected;
     [
         facts.credit_needed(),
         facts.status_needed(),
@@ -572,9 +577,16 @@ fn applicable_work(job: &FundingJob, facts: &FundingFacts) -> [bool; 4] {
                         || facts.closed_source_needs_recovery()
                         || matches!(job.phase, FundingPhase::Preparing | FundingPhase::Prepared)
                         || (matches!(job.phase, FundingPhase::Allocated | FundingPhase::Quoted)
-                            && (facts.new_funding_allowed || facts.initial_credit_recorded))))),
-        job.phase == FundingPhase::Allocated && facts.new_funding_allowed && !facts.accepted_quote,
+                            && (new_funding_allowed || facts.initial_credit_recorded))))),
+        job.phase == FundingPhase::Allocated && new_funding_allowed && !facts.accepted_quote,
     ]
+}
+
+fn preserve_contention<T>(result: Result<T>) -> Result<Result<T>> {
+    match result {
+        Err(error) if crate::rotation::store::database_busy(&error) => Err(error),
+        result => Ok(result),
+    }
 }
 
 fn report_decode_failure(fault: &MalformedFunding) {
@@ -904,7 +916,7 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
             let name = name.clone();
             if self
                 .store
-                .call(move |s| {
+                .call_retrying(move |s| {
                     let allocation = match mode {
                         Mode::Serving => Ok(()),
                         Mode::Bootstrap => s.fill_bootstrap_vacancies(&name),
@@ -926,7 +938,9 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
         let mut first_error = None;
         let boundary = loop {
             if let Some(boundary) = read_result(
-                self.store.call(|s| s.funding_work_boundary()).await,
+                self.store
+                    .call_retrying(|s| s.funding_work_boundary())
+                    .await,
                 &mut first_error,
             )? {
                 break boundary;
@@ -960,7 +974,7 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
                     let name = name.clone();
                     if self
                         .store
-                        .call(move |s| match mode {
+                        .call_retrying(move |s| match mode {
                             Mode::Bootstrap => s.fill_bootstrap_vacancies(&name),
                             _ => s.fill_funding_vacancies(&name),
                         })
@@ -975,8 +989,15 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
             }
             stopping |= stop.is_cancelled();
             if !stopping {
-                self.collect_inventory(&mut inventory, &mut pending, &clock, health_after, once)
-                    .await?;
+                self.collect_inventory(
+                    &mut inventory,
+                    &mut pending,
+                    &refills,
+                    &clock,
+                    health_after,
+                    once,
+                )
+                .await?;
                 stopping |= stop.is_cancelled();
             }
             if !stopping {
@@ -1061,41 +1082,71 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
             };
             if let Some(completion) = completion {
                 flight.release(&completion);
-                let (id, operation, _) = completion.identity();
-                let (id, operation) = (id.to_owned(), operation.to_owned());
-                let published = match completion {
-                    Completed::Work(completion) => {
-                        self.publish_observation(&lease, *completion, &clock).await
-                    }
-                    Completed::Status { request, result } => self
-                        .publish_status(&lease, request, result, &clock)
-                        .await
-                        .map(|()| None),
-                };
-                match published {
-                    Ok(Some(ready)) => flight.quote_pending = Some(ready),
-                    Ok(None) => {}
-                    Err(error) => {
-                        if let Some(fault) = self
-                            .store
-                            .call(move |s| {
-                                s.scope_funding_completion_failure(&id, &operation, error)
-                            })
-                            .await?
-                        {
-                            report_decode_failure(&fault);
-                            first_error.get_or_insert(fault.into());
-                        }
-                    }
+                if let Some(ready) = self
+                    .publish_completion(&lease, completion, &clock, once, &mut first_error)
+                    .await?
+                {
+                    flight.quote_pending = Some(ready);
                 }
             }
         }
+    }
+
+    async fn publish_completion(
+        &self,
+        lease: &Lease,
+        completion: Completed<<B::Observations as FundingObservations>::QuoteRequest>,
+        clock: &TickClock,
+        once: bool,
+        first_error: &mut Option<anyhow::Error>,
+    ) -> Result<
+        Option<(
+            FundingJob,
+            <B::Observations as FundingObservations>::QuoteRequest,
+        )>,
+    > {
+        let (id, operation, kind) = completion.identity();
+        let (id, operation) = (id.to_owned(), operation.to_owned());
+        let published = match completion {
+            Completed::Work(completion) => {
+                self.publish_observation(lease, *completion, clock).await
+            }
+            Completed::Status { request, result } => self
+                .publish_status(lease, request, result, clock)
+                .await
+                .map(|()| None),
+        };
+        let error = match published {
+            Ok(ready) => return Ok(ready),
+            Err(error) => error,
+        };
+        if crate::rotation::store::database_busy(&error) {
+            let mut state = lease.state.lock().expect("funding schedule lock");
+            let key = Key { operation, kind };
+            if let Some(record) = state.records.get_mut(&key) {
+                record.due = record.due.max(clock.after_poll(self.poll_seconds.max(1)));
+            }
+            if once {
+                first_error.get_or_insert(error);
+            }
+        } else {
+            let scoped = self
+                .store
+                .call_retrying(move |s| s.scope_funding_completion_failure(&id, &operation, error))
+                .await;
+            if let Some(Some(fault)) = read_result(scoped, first_error)? {
+                report_decode_failure(&fault);
+                first_error.get_or_insert(fault.into());
+            }
+        }
+        Ok(None)
     }
 
     async fn collect_inventory(
         &self,
         inventory: &mut [LaneInventory; 4],
         pending: &mut VecDeque<Pending>,
+        refills: &ServingRefills,
         clock: &TickClock,
         health_after: u64,
         once: bool,
@@ -1108,7 +1159,9 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
             }
             if !once && lane.exhausted && !waiting && clock.now() >= lane.pass_due {
                 let Some(through) = read_result(
-                    self.store.call(|s| s.funding_work_boundary()).await,
+                    self.store
+                        .call_retrying(|s| s.funding_work_boundary())
+                        .await,
                     &mut lane.read_failure,
                 )?
                 else {
@@ -1127,7 +1180,7 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
                 let upper = lane.through;
                 let page = self
                     .store
-                    .call(move |s| s.funding_status_page(&after, upper))
+                    .call_retrying(move |s| s.funding_status_page(&after, upper))
                     .await;
                 let Some(page) = read_result(page, &mut lane.read_failure)? else {
                     lane.pass_due = clock.after_poll(self.poll_seconds.max(1));
@@ -1160,7 +1213,7 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
             let upper = lane.through;
             let page = self
                 .store
-                .call(move |s| s.funding_work_page(&after, upper))
+                .call_retrying(move |s| s.funding_work_page(&after, upper))
                 .await;
             let Some(page) = read_result(page, &mut lane.read_failure)? else {
                 lane.pass_due = clock.after_poll(self.poll_seconds.max(1));
@@ -1176,51 +1229,107 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
             if let Some(hook) = &self.inventory_test_hook {
                 hook.captured(kind).await;
             }
-            lane.cursor = (page.last().unwrap().0.clone(), String::new());
-            for (_, entry) in page {
-                let FundingWork { mut job, mut facts } = match entry {
-                    Ok(work) => work,
-                    Err(fault) => {
-                        report_decode_failure(&fault);
-                        lane.decode_failure.get_or_insert(fault);
-                        continue;
-                    }
-                };
-                if facts.provider_success && facts.source_pending {
-                    let id = job.id.clone();
-                    let operation = job.operation_id.clone();
-                    let Some(updated) = self
-                        .store
-                        .call(move |s| s.settle_funding_source(&id, &operation, false))
-                        .await?
-                    else {
-                        continue;
-                    };
-                    (job, facts) = updated;
+            self.queue_funding_page(lane, pending, page, refills, clock, (health_after, once))
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn queue_funding_page(
+        &self,
+        lane: &mut LaneInventory,
+        pending: &mut VecDeque<Pending>,
+        page: Vec<crate::rotation::store::scheduling::FundingEntry>,
+        refills: &ServingRefills,
+        clock: &TickClock,
+        (health_after, once): (u64, bool),
+    ) -> Result<()> {
+        let kind = lane.kind;
+        for (id, entry) in page {
+            let FundingWork { job, facts } = match entry {
+                Ok(work) => work,
+                Err(fault) => {
+                    lane.cursor.0 = id;
+                    report_decode_failure(&fault);
+                    lane.decode_failure.get_or_insert(fault);
+                    continue;
                 }
-                if job
-                    .started_at
-                    .is_some_and(|started| clock.now().saturating_sub(started) >= health_after)
-                    && !job.timed_out
-                {
-                    let id = job.id.clone();
-                    let operation = job.operation_id.clone();
-                    self.store
-                        .call(move |s| s.mark_funding_operation_timeout(&id, &operation))
-                        .await?;
-                    job.timed_out = true;
-                }
-                let [credit, _, source, quote] = applicable_work(&job, &facts);
+            };
+            let work = if kind == Kind::Credit {
+                self.reconcile_inventory_job(
+                    job,
+                    facts,
+                    clock,
+                    health_after,
+                    &mut lane.read_failure,
+                )
+                .await?
+            } else {
+                Some((job, facts))
+            };
+            if let Some((job, facts)) = work {
+                let selected = self.new_funding_selected(&job.pool_name)
+                    && !matches!(
+                        refills.groups.get(&job.pool_name),
+                        Some(GroupRefill::Deferred)
+                    );
+                let [credit, _, source, quote] = applicable_work(&job, &facts, selected);
                 let item = match kind {
-                    Kind::Credit if credit => Pending::Credit(job),
-                    Kind::Source if source && !quote => Pending::Source(job),
-                    Kind::Quote if quote => Pending::QuotePrerequisite(job),
-                    _ => continue,
+                    Kind::Credit if credit => Some(Pending::Credit(job)),
+                    Kind::Source if source && !quote => Some(Pending::Source(job)),
+                    Kind::Quote if quote => Some(Pending::QuotePrerequisite(job)),
+                    _ => None,
                 };
-                pending.push_back(item);
+                pending.extend(item);
+            }
+            if lane.read_failure.is_some() && !once {
+                lane.pass_due = clock.after_poll(self.poll_seconds.max(1));
+                break;
+            }
+            lane.cursor.0 = id;
+            if lane.read_failure.is_some() {
+                break;
             }
         }
         Ok(())
+    }
+
+    async fn reconcile_inventory_job(
+        &self,
+        mut job: FundingJob,
+        mut facts: FundingFacts,
+        clock: &TickClock,
+        health_after: u64,
+        first_error: &mut Option<anyhow::Error>,
+    ) -> Result<Option<(FundingJob, FundingFacts)>> {
+        // A credit can commit before completion publication encounters contention.
+        // Rediscover the unfinished operation even if no network lane needs it.
+        if facts.provider_success && facts.source_pending
+            || facts.credited_source_settlement_due() && job.phase != FundingPhase::Complete
+        {
+            let (id, operation) = (job.id.clone(), job.operation_id.clone());
+            let settled = self
+                .store
+                .call_retrying(move |s| s.settle_funding_source(&id, &operation, false))
+                .await;
+            let Some(Some(updated)) = read_result(settled, first_error)? else {
+                return Ok(None);
+            };
+            (job, facts) = updated;
+        }
+        if job
+            .started_at
+            .is_some_and(|started| clock.now().saturating_sub(started) >= health_after)
+            && !job.timed_out
+        {
+            let (id, operation) = (job.id.clone(), job.operation_id.clone());
+            let marked = self
+                .store
+                .call_retrying(move |s| s.mark_funding_operation_timeout(&id, &operation))
+                .await;
+            job.timed_out = read_result(marked, first_error)?.is_some();
+        }
+        Ok(Some((job, facts)))
     }
 
     fn dispatch_pending(
@@ -1299,7 +1408,7 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
                             let (id, operation) = (request.id.clone(), request.operation_id.clone());
                             let result = async {
                                 let (quote, retained) = store
-                                    .call(move |s| {
+                                    .call_retrying(move |s| {
                                         let (bytes, retained) = s.funding_status_request(&id, &operation)?;
                                         Ok((serde_json::from_slice::<Quote>(&bytes)?, retained))
                                     })
@@ -1465,11 +1574,14 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
                 let status = observation.status;
                 let (id, operation) = (request.id.clone(), request.operation_id.clone());
                 self.store
-                    .call(move |s| s.record_provider_outcome(&id, &operation, &status, instant))
+                    .call_retrying(move |s| {
+                        s.record_provider_outcome(&id, &operation, &status, instant)
+                    })
                     .await
             }
             Err(error) => Err(error),
         };
+        let result = preserve_contention(result)?;
         // Every accepted request completes its cadence before any current-job
         // reporting. A rollover during publication cannot lose this request's floor.
         let condition = result.as_ref().err().and_then(startup_funding_condition);
@@ -1524,11 +1636,10 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
         let (id, operation) = (request.id.clone(), request.operation_id.clone());
         let current = self
             .store
-            .call(move |s| {
+            .call_retrying(move |s| {
                 if s.funding_current_operation(&id)? != operation {
                     return Ok(None);
                 }
-                s.finish_funding_if_proven(&id, &operation)?;
                 let job = s.funding_job(&id)?.context("funding job missing")?;
                 let facts = s.funding_facts(&id, &operation)?;
                 Ok(Some((job, facts)))
@@ -1539,7 +1650,7 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
                 lease,
                 &job,
                 Kind::Status,
-                applicable_work(&job, &facts),
+                applicable_work(&job, &facts, self.new_funding_selected(&job.pool_name)),
                 instant,
             )
             .await?;
@@ -1561,7 +1672,10 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
         let instant = clock.now();
         let Completion { job, kind, result } = completion;
         let id = job.id.clone();
-        let current = self.store.call(move |s| s.funding_job(&id)).await?;
+        let current = self
+            .store
+            .call_retrying(move |s| s.funding_job(&id))
+            .await?;
         if current
             .as_ref()
             .is_none_or(|current| current.operation_id != job.operation_id)
@@ -1588,7 +1702,7 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
             Ok(Observation::Quote(quote)) => {
                 let (id, operation) = (job.id.clone(), job.operation_id.clone());
                 self.store
-                    .call(move |s| {
+                    .call_retrying(move |s| {
                         ensure!(quote.deposit.is_some(), "cannot fund from dry quote");
                         let target = quote.output_atomic()?.to_string();
                         s.save_funding_quote_for_operation(
@@ -1608,11 +1722,13 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
             Kind::Source => job.phase.clone(),
             Kind::Quote => FundingPhase::Allocated,
         };
+        let result = preserve_contention(result)?;
         let successful = result.is_ok();
         let (id, operation) = (job.id.clone(), job.operation_id.clone());
+        let new_funding_selected = self.new_funding_selected(&job.pool_name);
         let completion = self
             .store
-            .call(move |s| {
+            .call_retrying(move |s| {
                 let Some(current) = s.funding_job(&id)? else {
                     return Ok(None);
                 };
@@ -1628,6 +1744,7 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
                 // the next source step. Provider/credit progress and arbitrary
                 // display-phase changes never shorten source observation waits.
                 let handoff = successful
+                    && new_funding_selected
                     && facts.new_funding_allowed
                     && match kind {
                         Kind::Quote => {
@@ -1640,7 +1757,10 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
                         }
                         _ => false,
                     };
-                Ok(Some((applicable_work(&current, &facts), handoff)))
+                Ok(Some((
+                    applicable_work(&current, &facts, new_funding_selected),
+                    handoff,
+                )))
             })
             .await?;
         let Some((applicable, handoff)) = completion else {
@@ -1655,55 +1775,14 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
             tracing::debug!(job_id=%job.id,pool_id=%job.pool_id,phase=?phase,reason,"funding awaiting chain confirmation; polling automatically");
         }
         let condition = failure.as_ref().and_then(startup_funding_condition);
-        let mut notice = None;
-        let error = match failure.filter(|_| wait.is_none()) {
+        let (error, notice) = match failure.filter(|_| wait.is_none()) {
             Some(error) => {
-                let id = job.id.clone();
-                let pool_name = job.pool_name.clone();
-                let bootstrap = self.bootstrap_policy.clone();
-                let check_degraded = funding_condition(&error)
-                    == Some(super::super::error::FundingCondition::InsufficientFunds)
-                    && matches!(
-                        super::super::error::TreasuryFunds::from_error(&error),
-                        super::super::error::TreasuryFunds::Shortfall
-                    );
-                let (wallet_type, degraded) = self
-                    .store
-                    .call(move |s| {
-                        let wallet_type = s.funding_wallet_type(&id)?;
-                        let degraded = if check_degraded {
-                            s.pool_shortfall_is_degraded(&pool_name, bootstrap.as_ref())?
-                        } else {
-                            false
-                        };
-                        Ok((wallet_type, degraded))
-                    })
+                let (category, notice) = self
+                    .report_observation_problem(lease, &job, kind, &phase, &error)
                     .await?;
-                notice = treasury_notice(&error, degraded);
-                let (previous_error, previous_treasury_notice) = {
-                    let state = lease.state.lock().expect("funding schedule lock");
-                    (
-                        state.records[&Key {
-                            operation: job.operation_id.clone(),
-                            kind,
-                        }]
-                            .error
-                            .clone(),
-                        state.treasury_notice,
-                    )
-                };
-                Some(report_observation_failure(
-                    &job,
-                    &wallet_type,
-                    kind,
-                    &phase,
-                    &error,
-                    degraded,
-                    previous_error.as_deref(),
-                    previous_treasury_notice,
-                ))
+                (Some(category), notice)
             }
-            None => None,
+            None => (None, None),
         };
         {
             let mut state = lease.state.lock().expect("funding schedule lock");
@@ -1734,6 +1813,65 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
         Ok(prerequisite)
     }
 
+    async fn report_observation_problem(
+        &self,
+        lease: &Lease,
+        job: &FundingJob,
+        kind: Kind,
+        phase: &FundingPhase,
+        error: &anyhow::Error,
+    ) -> Result<(String, Option<TreasuryNotice>)> {
+        let id = job.id.clone();
+        let pool_name = job.pool_name.clone();
+        let bootstrap = self.bootstrap_policy.clone();
+        let check_degraded = funding_condition(error)
+            == Some(super::super::error::FundingCondition::InsufficientFunds)
+            && matches!(
+                super::super::error::TreasuryFunds::from_error(error),
+                super::super::error::TreasuryFunds::Shortfall
+            );
+        let context = self
+            .store
+            .call_retrying(move |s| {
+                let wallet_type = s.funding_wallet_type(&id)?;
+                let degraded = if check_degraded {
+                    s.pool_shortfall_is_degraded(&pool_name, bootstrap.as_ref())?
+                } else {
+                    false
+                };
+                Ok((wallet_type, degraded))
+            })
+            .await;
+        // The original failure still needs its first report. A later read
+        // can upgrade a shortfall once wallet degradation is established.
+        let (wallet_type, degraded) =
+            read_result(context, &mut None)?.unwrap_or_else(|| ("unknown".into(), false));
+        let notice = treasury_notice(error, degraded);
+        let (previous_error, previous_treasury_notice) = {
+            let state = lease.state.lock().expect("funding schedule lock");
+            (
+                state.records[&Key {
+                    operation: job.operation_id.clone(),
+                    kind,
+                }]
+                    .error
+                    .clone(),
+                state.treasury_notice,
+            )
+        };
+        let category = report_observation_failure(
+            job,
+            &wallet_type,
+            kind,
+            phase,
+            error,
+            degraded,
+            previous_error.as_deref(),
+            previous_treasury_notice,
+        );
+        Ok((category, notice))
+    }
+
     /// Health is reporting for a current operation. The acquisition has already
     /// completed its own cadence independently of this optional publication.
     async fn publish_health(
@@ -1753,7 +1891,7 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
         let (id, operation) = (job.id.clone(), job.operation_id.clone());
         let phase = self
             .store
-            .call(move |s| {
+            .call_retrying(move |s| {
                 if s.funding_current_operation(&id)? != operation {
                     return Ok(None);
                 }
@@ -1771,8 +1909,8 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
                 let current = s.funding_job(&id)?.context("funding job missing")?;
                 Ok(Some((current.phase, s.funding_wallet_type(&id)?)))
             })
-            .await?;
-        if let Some((phase, wallet_type)) = phase {
+            .await;
+        if let Some(Some((phase, wallet_type))) = read_result(phase, &mut None)? {
             let report = lease
                 .state
                 .lock()

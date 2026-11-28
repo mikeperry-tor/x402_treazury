@@ -856,7 +856,7 @@ async fn operation_rollover_after_inventory_capture_keeps_scheduler_and_siblings
     }
 }
 
-fn submitted(store: &mut Store, job: &FundingJob) {
+fn prepared(store: &mut Store, job: &FundingJob) {
     store
         .save_funding_quote(&job.id, &serde_json::to_vec(&quote(job)).unwrap())
         .unwrap();
@@ -888,6 +888,10 @@ fn submitted(store: &mut Store, job: &FundingJob) {
             }),
         )
         .unwrap();
+}
+
+fn submitted(store: &mut Store, job: &FundingJob) {
+    prepared(store, job);
     store
         .request_broadcast(&job.operation_id, now().unwrap(), 1, false)
         .unwrap();
@@ -1061,7 +1065,13 @@ async fn completion_storage_failure_is_fatal() {
             .close_unprepared_funding_for_operation(&job.id, &job.operation_id)
             .unwrap();
         let db = rusqlite::Connection::open(dir.path().join("state/state.sqlite")).unwrap();
-        db.execute_batch("CREATE TRIGGER reject_completion BEFORE UPDATE OF state ON funding_jobs BEGIN SELECT RAISE(ABORT,'fixture storage failure'); END;").unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_completion BEFORE UPDATE OF state ON funding_jobs
+             BEGIN SELECT RAISE(ABORT,'fixture storage failure'); END;
+             CREATE TRIGGER reject_health BEFORE UPDATE OF next_poll ON funding_progress
+             BEGIN SELECT RAISE(ABORT,'fixture health failure'); END;",
+        )
+        .unwrap();
         drop(db);
         let (store, actor) = StoreHandle::spawn(state);
         let (statuses, _status_events) = mpsc::unbounded_channel();
@@ -1600,7 +1610,7 @@ async fn reverse_status_completion_and_operation_backoff_survive_independent_sou
     actor.await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn continuous_status_cadence_keeps_rolling_while_other_lanes_stay_owned() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::create(
@@ -1646,41 +1656,37 @@ async fn continuous_status_cadence_keeps_rolling_while_other_lanes_stay_owned() 
     );
     let stop = CancellationToken::new();
     let task = tokio::spawn(worker.run(stop.clone()));
-    tokio::time::timeout(std::time::Duration::from_secs(5), source_rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(event(&mut status_rx).await, jobs[1].id);
-    // Persisted health is written after State::complete anchors the cooldown.
-    // Channel delivery and provider-observed publication happen before that point.
-    let focus = jobs[1].id.clone();
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let id = focus.clone();
-            if store
-                .call(move |s| Ok(s.funding_job(&id)?.unwrap().next_poll > 0))
-                .await
-                .unwrap()
-            {
-                break;
+    let (finished, watchdog) = std::sync::mpsc::channel::<()>();
+    let watchdog = tokio::task::spawn_blocking(move || {
+        watchdog.recv_timeout(std::time::Duration::from_secs(5))
+    });
+    tokio::select! {
+        _ = watchdog => panic!("status cadence test stalled"),
+        () = async {
+            source_rx.recv().await.unwrap();
+            assert_eq!(status_rx.recv().await.unwrap(), jobs[1].id);
+            // Persisted health is written after the scheduler anchors the cooldown.
+            loop {
+                let id = jobs[1].id.clone();
+                if store
+                    .call(move |s| Ok(s.funding_job(&id)?.unwrap().next_poll > 0))
+                    .await
+                    .unwrap()
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
             }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    tokio::time::pause();
-    tokio::time::advance(std::time::Duration::from_secs(59)).await;
-    for _ in 0..100 {
-        tokio::task::yield_now().await;
+            tokio::time::advance(std::time::Duration::from_millis(500)).await;
+            assert!(status_rx.try_recv().is_err());
+            // A successful check uses the configured second plus up to one
+            // second of jitter. Let the next inventory pass see the due record.
+            tokio::time::advance(std::time::Duration::from_millis(2500)).await;
+            assert_eq!(status_rx.recv().await.unwrap(), jobs[1].id);
+        } => {}
     }
-    assert!(
-        status_rx.try_recv().is_err(),
-        "provider polling has a minute floor"
-    );
-    tokio::time::advance(std::time::Duration::from_secs(3)).await;
+    drop(finished);
     tokio::time::resume();
-    assert_eq!(event(&mut status_rx).await, jobs[1].id);
     // The unprepared sibling owns source work but has no credit work yet.
     assert_eq!(credit_calls.load(Ordering::SeqCst), 1);
     stop.cancel();
@@ -2467,6 +2473,114 @@ async fn advisory_inventory_and_post_capture_fields_preserve_sources_and_drain_s
             );
         }
     }
+}
+
+#[tokio::test]
+async fn transient_settlement_failure_leaves_sibling_status_and_retries_local_completion() {
+    use crate::rotation::store::inventory::Read;
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = Store::create(
+        &dir.path().join("state"),
+        &dir.path().join("key"),
+        1,
+        b"fixture",
+    )
+    .unwrap();
+    crate::rotation::store::test_support::declare_two_reserves(
+        &mut state,
+        "pool",
+        "5",
+        Some(alloy_primitives::U256::from(1_000_000)),
+        0,
+    )
+    .unwrap();
+    let mut jobs = state.funding_jobs().unwrap().into_iter();
+    let settling = jobs.next().unwrap();
+    let sibling = jobs.next().unwrap();
+    submitted(&mut state, &settling);
+    state
+        .record_provider_outcome(
+            &settling.id,
+            &settling.operation_id,
+            &SwapStatus::Success,
+            999,
+        )
+        .unwrap();
+    state
+        .finish_balance(
+            &settling.pool_id,
+            &settling.wallet_id,
+            Some(alloy_primitives::U256::ONE),
+        )
+        .unwrap();
+    assert_ne!(
+        state.funding_job(&settling.id).unwrap().unwrap().phase,
+        FundingPhase::Complete
+    );
+    submitted(&mut state, &sibling);
+    state.fail_next_inventory_read(Read::FundingSettlement, rusqlite::ffi::SQLITE_BUSY);
+    let (store, actor) = StoreHandle::spawn(state);
+    let (statuses, mut status_events) = mpsc::unbounded_channel();
+    let (started, mut source_events) = mpsc::unbounded_channel();
+    let gate = Arc::new(Semaphore::new(0));
+    let worker = FundingWorker::new(
+        store.clone(),
+        Source {
+            store: store.clone(),
+            reads: Reads {
+                credits: Arc::new(Semaphore::new(0)),
+                credit_calls: Default::default(),
+                statuses,
+                status_gates: Default::default(),
+                failed_job: Default::default(),
+                processing: true,
+                quotes: None,
+            },
+            gate: gate.clone(),
+            started,
+        },
+        1,
+    );
+    let stop = CancellationToken::new();
+    let task = tokio::spawn({
+        let stop = stop.clone();
+        async move { worker.schedule(1000, stop, false).await }
+    });
+    assert_eq!(event(&mut status_events).await, sibling.id);
+    assert_eq!(event(&mut source_events).await, sibling.id);
+    let completed_id = settling.id.clone();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let id = completed_id.clone();
+            if store
+                .call(move |s| Ok(s.funding_job(&id)?.unwrap().phase == FundingPhase::Complete))
+                .await
+                .unwrap()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(source_events.try_recv().is_err());
+    stop.cancel();
+    gate.add_permits(1);
+    task.await.unwrap().unwrap();
+    store
+        .call(move |s| {
+            assert!(!s.inventory_fault_pending());
+            assert_eq!(
+                s.funding_job(&settling.id)?.unwrap().operation_id,
+                settling.operation_id
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    drop(store);
+    actor.await.unwrap();
 }
 
 #[tokio::test]
@@ -3332,7 +3446,7 @@ async fn successful_no_progress_keeps_configured_source_polling_due() {
 
 /// Records only the local recovery decision; it cannot perform network/source work.
 struct ExpiryDecision {
-    recovered: Arc<AtomicUsize>,
+    recovered: Arc<Mutex<Vec<bool>>>,
     reconciled: Arc<AtomicUsize>,
 }
 impl FundingBackend for ExpiryDecision {
@@ -3353,17 +3467,78 @@ impl FundingBackend for ExpiryDecision {
         self.reconciled.fetch_add(1, Ordering::SeqCst);
         Ok(false)
     }
-    async fn recover(
+    async fn recover_with_policy(
         &mut self,
         _: &FundingJob,
+        allow_new_attempt: bool,
     ) -> Result<Option<crate::treasury::recovery::RecoveryObservation>> {
-        self.recovered.fetch_add(1, Ordering::SeqCst);
+        self.recovered.lock().unwrap().push(allow_new_attempt);
         Ok(Some(crate::treasury::recovery::RecoveryObservation {
             outcome: crate::treasury::recovery::RecoveryOutcome::Waiting("fixture_pending"),
             source_observed: true,
             confirmation: None,
         }))
     }
+}
+
+#[tokio::test]
+async fn bootstrap_observes_scoped_original_without_first_disclosure_or_reauthorization() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = Store::create(
+        &dir.path().join("state"),
+        &dir.path().join("key"),
+        1,
+        b"fixture",
+    )
+    .unwrap();
+    crate::rotation::store::test_support::declare_two_reserves(
+        &mut state,
+        "unselected",
+        "5",
+        Some(alloy_primitives::U256::from(1_000_000)),
+        0,
+    )
+    .unwrap();
+    let job = state.funding_jobs().unwrap().remove(0);
+    prepared(&mut state, &job);
+    let signed = state.prepared_bytes(&job.operation_id).unwrap();
+    let recovered = Arc::new(Mutex::new(Vec::new()));
+    let (store, actor) = StoreHandle::spawn(state);
+    let clock = TickClock {
+        epoch: 1,
+        started: tokio::time::Instant::now(),
+    };
+    for explicit in [true, false] {
+        let worker = FundingWorker::new(
+            store.clone(),
+            ExpiryDecision {
+                recovered: recovered.clone(),
+                reconciled: Default::default(),
+            },
+            60,
+        );
+        let worker = if explicit {
+            worker.with_allocation_selection(["selected".into()].into())
+        } else {
+            worker.with_bootstrap_participants(["unselected".into()].into())
+        };
+        assert!(matches!(
+            worker.source_step(&job, &clock).await.unwrap(),
+            Observation::None
+        ));
+    }
+    assert_eq!(*recovered.lock().unwrap(), [false, false]);
+    store
+        .call(move |s| {
+            assert_eq!(s.funding_current_operation(&job.id)?, job.operation_id);
+            assert_eq!(s.operation(&job.operation_id)?.attempts, 0);
+            assert_eq!(s.prepared_bytes(&job.operation_id)?, signed);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    drop(store);
+    actor.await.unwrap();
 }
 
 #[tokio::test]
@@ -3421,7 +3596,7 @@ async fn submitted_finite_expiry_runs_recovery_without_timeout_or_error_health()
             }),
         )
         .unwrap();
-        let recovered = Arc::new(AtomicUsize::new(0));
+        let recovered = Arc::new(Mutex::new(Vec::new()));
         let reconciled = Arc::new(AtomicUsize::new(0));
         let (store, actor) = StoreHandle::spawn(raw);
         let worker = FundingWorker::new(
@@ -3442,7 +3617,10 @@ async fn submitted_finite_expiry_runs_recovery_without_timeout_or_error_health()
             )
             .await
             .unwrap();
-        assert_eq!(recovered.load(Ordering::SeqCst), usize::from(height == 102));
+        assert_eq!(
+            *recovered.lock().unwrap(),
+            if height == 102 { vec![true] } else { vec![] }
+        );
         assert_eq!(
             reconciled.load(Ordering::SeqCst),
             usize::from(height == 101)
@@ -3598,7 +3776,7 @@ async fn fulfilled_publication_reply_is_successful_progress_without_source_retry
             let facts = s.funding_facts(&id, &current.operation_id)?;
             assert!(facts.provider_success && facts.credit_needed());
             assert_eq!(
-                applicable_work(&current, &facts),
+                applicable_work(&current, &facts, true),
                 [true, false, false, false]
             );
             assert_eq!(s.operation(&current.operation_id)?.attempts, 0);

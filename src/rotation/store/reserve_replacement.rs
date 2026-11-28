@@ -2,7 +2,8 @@
 use super::*;
 
 // Root the lookup in the exact current slot, not historical completions.
-const BLOCKED_JOB: &str = "SELECT f.id FROM reserve_claims c JOIN pools p ON p.id=c.pool_id JOIN wallets w ON w.id=c.wallet_id AND w.pool_id=c.pool_id JOIN funding_jobs f ON f.wallet_id=w.id AND f.pool_id=c.pool_id AND f.allocation_kind=c.slot AND f.claim_generation=c.generation WHERE c.pool_id=?1 AND c.slot=?2 AND p.enabled=1 AND c.enabled=1 AND w.role='ALLOCATED' AND f.state='COMPLETE' AND f.readiness_requirement IS NULL";
+const BLOCKED_JOB: &str = "SELECT f.id FROM reserve_claims c JOIN pools p ON p.id=c.pool_id JOIN wallets w ON w.id=c.wallet_id AND w.pool_id=c.pool_id JOIN funding_jobs f ON f.wallet_id=w.id AND f.pool_id=c.pool_id AND f.allocation_kind=c.slot AND f.claim_generation=c.generation WHERE c.pool_id=?1 AND c.slot=?2 AND p.enabled=1 AND c.enabled=1 AND w.role='ALLOCATED' AND f.state='COMPLETE' AND f.readiness_requirement IS NULL
+    AND NOT EXISTS(SELECT 1 FROM funding_completed_credit_due d WHERE d.pool_id=f.pool_id AND d.id=f.id)";
 
 pub(super) fn blocked_job(db: &Connection, pool: &str, slot: &str) -> Result<Option<String>> {
     Ok(db
@@ -17,11 +18,17 @@ fn replacement_allowed(db: &Connection, job: &str) -> Result<bool> {
     )?)
 }
 
-pub(super) fn is_replaceable_blocked_job(db: &Connection, pool: &str, slot: &str) -> Result<bool> {
-    match blocked_job(db, pool, slot)? {
-        Some(job) => replacement_allowed(db, &job),
-        None => Ok(false),
+pub(super) fn replaceable_blocked_job(
+    db: &Connection,
+    pool: &str,
+    slot: &str,
+) -> Result<Option<String>> {
+    if let Some(job) = blocked_job(db, pool, slot)?
+        && replacement_allowed(db, &job)?
+    {
+        return Ok(Some(job));
     }
+    Ok(None)
 }
 
 impl Store {

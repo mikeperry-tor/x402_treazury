@@ -119,11 +119,11 @@ cap until each deferred group funds its own wallet on first use.
 
 [Private Hermes](https://github.com/mikeperry-tor/private-hermes-agent) is
 maintained in a separate repository. It packages Hermes Agent, Tor-routed
-egress, TEE-verified confidential inference, a code executor, and
-`x402_treazury`. It adds its own prerequisites (Docker Engine 28+ with Linux
-containers or rootless Podman 5.4+ on Linux, Compose 2.36+, Make, and Python 3)
-and pins component versions. Report stack and packaging issues there, and
-`x402_treazury` issues here.
+egress, TEE-verified confidential inference, and a code executor. It builds
+`x402_treazury` from a pinned revision and packages that revision's Research
+Desk example. It requires Docker Engine 28+ with Linux containers or rootless
+Podman 5.4+ on Linux, Compose 2.36+, Make, and Python 3. Report stack and
+packaging issues there, and `x402_treazury` issues here.
 
 ## Quickstart: Z-Cash Wallet with Dynamically Managed Tools
 

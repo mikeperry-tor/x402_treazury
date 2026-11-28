@@ -118,30 +118,96 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn first_use_captures_bootstrap_without_waiting_for_a_contending_writer() {
+    let fixture = Fixture::new("1", "0.5");
+    let writer =
+        rusqlite::Connection::open(fixture._dir.path().join("state/state.sqlite")).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let client = fixture.client();
+    let captured = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        client.capture_effective(true),
+    )
+    .await
+    .expect("first use must finish before SQLite's busy timeout")
+    .unwrap();
+    assert!(Arc::ptr_eq(
+        captured.managed.as_ref().unwrap(),
+        &fixture.bootstrap
+    ));
+    assert!(!fixture.demand().await);
+    drop((captured, client));
+
+    // Shutdown must release Store ownership even with a pending demand.
+    tokio::time::timeout(std::time::Duration::from_secs(2), fixture.close())
+        .await
+        .unwrap();
+    writer.execute_batch("ROLLBACK").unwrap();
+}
+
+#[tokio::test]
 async fn concurrent_capture_coalesces_demand_and_partial_credit_never_reopens_bootstrap() {
     let fixture = Fixture::new("0.1", "0.5");
     let client = fixture.client();
+    let other_pool = fixture
+        .store
+        .call(|state| {
+            state.ensure_capacity_group(
+                "other_destination",
+                &small_reserve("2"),
+                Some(U256::from(500_000)),
+                0,
+            )
+        })
+        .await
+        .unwrap();
+    let other_client = PaidClient::managed(Arc::new(
+        ManagedPool::new(
+            fixture.store.clone(),
+            other_pool.clone(),
+            BaseRpc::new("https://rpc.example").unwrap(),
+            SpendPolicy::dollars("0.5").unwrap(),
+        )
+        .unwrap(),
+    ))
+    .with_bootstrap(fixture.bootstrap.clone());
     let metadata = client.capture_effective(false).await.unwrap();
     assert!(Arc::ptr_eq(
         metadata.managed.as_ref().unwrap(),
         &fixture.bootstrap
     ));
     assert!(!fixture.demand().await);
-    let (one, two) = tokio::join!(
+    let (one, two, other_one, other_two) = tokio::try_join!(
         client.capture_effective(true),
-        client.capture_effective(true)
-    );
-    let (one, two) = (one.unwrap(), two.unwrap());
+        client.capture_effective(true),
+        other_client.capture_effective(true),
+        other_client.capture_effective(true),
+    )
+    .unwrap();
     assert!(fixture.demand().await);
-    assert!(Arc::ptr_eq(
-        one.managed.as_ref().unwrap(),
-        two.managed.as_ref().unwrap()
-    ));
+    assert!(
+        fixture
+            .store
+            .call(move |state| state.has_bootstrap_demand(&other_pool))
+            .await
+            .unwrap()
+    );
+    for selected in [&one, &two, &other_one, &other_two] {
+        assert!(Arc::ptr_eq(
+            selected.managed.as_ref().unwrap(),
+            &fixture.bootstrap
+        ));
+    }
     fixture.credit(1).await;
     let direct = client.capture_effective(true).await.unwrap();
     assert!(Arc::ptr_eq(
         direct.managed.as_ref().unwrap(),
         &fixture.destination
+    ));
+    let other_direct = other_client.capture_effective(true).await.unwrap();
+    assert!(Arc::ptr_eq(
+        other_direct.managed.as_ref().unwrap(),
+        &fixture.bootstrap
     ));
     assert!(
         Arc::ptr_eq(
@@ -175,7 +241,17 @@ async fn concurrent_capture_coalesces_demand_and_partial_credit_never_reopens_bo
         2,
         "captures allocate nothing"
     );
-    drop((client, metadata, one, two, direct));
+    drop((
+        client,
+        metadata,
+        one,
+        two,
+        other_one,
+        other_two,
+        direct,
+        other_direct,
+        other_client,
+    ));
     fixture.close().await;
 }
 
@@ -360,7 +436,6 @@ async fn metadata_relays_stay_on_bootstrap_while_api_relay_uses_captured_destina
         .address
         .to_ascii_lowercase();
     let destination = fixture.job.recipient.to_ascii_lowercase();
-    fixture.credit(1_000_000).await;
     let target = "https://example.com/openapi.json";
     let (relay, calls, server) = discovery_relay::tests::fixture(json!({
         "url":target, "method":"GET", "statusCode":200,
@@ -410,6 +485,30 @@ async fn metadata_relays_stay_on_bootstrap_while_api_relay_uses_captured_destina
         )
         .await
         .unwrap();
+    assert!(!fixture.demand().await);
+    let before_credit = fixture.client().capture_effective(false).await.unwrap();
+    assert!(Arc::ptr_eq(
+        before_credit.managed.as_ref().unwrap(),
+        &fixture.bootstrap
+    ));
+    drop((before_credit, client));
+
+    fixture.credit(1_000_000).await;
+    let client = fixture
+        .client()
+        .with_document_relay(Some(search.clone()))
+        .capture_effective(false)
+        .await
+        .unwrap();
+    let after_credit = client
+        .clone()
+        .with_relay_purpose(Purpose::SourceDiscovery)
+        .relay_authority();
+    assert!(Arc::ptr_eq(
+        after_credit.managed.as_ref().unwrap(),
+        &fixture.bootstrap
+    ));
+    drop(after_credit);
     let request = reqwest::Request::new(reqwest::Method::GET, target.parse().unwrap());
     discovery_relay::api::fallback(
         &client,

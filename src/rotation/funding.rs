@@ -64,6 +64,21 @@ pub trait FundingBackend: Send + 'static {
         async { Ok(None) }
     }
 
+    fn recover_with_policy(
+        &mut self,
+        job: &FundingJob,
+        allow_new_attempt: bool,
+    ) -> impl Future<Output = Result<Option<crate::treasury::recovery::RecoveryObservation>>> + Send
+    {
+        async move {
+            if allow_new_attempt {
+                self.recover(job).await
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
     fn swap_timeout_seconds(&self) -> u64 {
         1800
     }
@@ -219,13 +234,18 @@ impl<B: FundingBackend> FundingWorker<B> {
         self.bootstrap_policy = policy;
         self
     }
-    /// Restrict new allocations while observing all already owned funding jobs.
+    /// Restrict new funding attempts while observing existing source work.
     pub(crate) fn with_allocation_selection(
         mut self,
         groups: std::collections::BTreeSet<String>,
     ) -> Self {
         self.allocation_selection = Some(groups);
         self
+    }
+    fn new_funding_selected(&self, group: &str) -> bool {
+        self.allocation_selection
+            .as_ref()
+            .is_none_or(|groups| groups.contains(group))
     }
     pub async fn run(self, stop: CancellationToken) -> Result<()> {
         self.run_mode(
@@ -298,14 +318,14 @@ impl<B: FundingBackend> FundingWorker<B> {
         let expected = job.phase.clone();
         let operation = job.operation_id.clone();
         self.store
-            .call(move |s| s.advance_funding_operation(&id, &operation, expected, next))
+            .call_retrying(move |s| s.advance_funding_operation(&id, &operation, expected, next))
             .await
     }
     async fn facts(&self, job: &FundingJob) -> Result<super::store::funding::FundingFacts> {
         let id = job.id.clone();
         let operation = job.operation_id.clone();
         self.store
-            .call(move |s| s.funding_facts(&id, &operation))
+            .call_retrying(move |s| s.funding_facts(&id, &operation))
             .await
     }
     async fn source_step(
@@ -317,7 +337,22 @@ impl<B: FundingBackend> FundingWorker<B> {
         use FundingPhase::*;
         // Recovery owns the ordinary submitted-source observation when eligible,
         // including its single canonical expiry proof. Do not sync/lookup twice.
-        let original = self.facts(job).await?;
+        let (id, operation, pool) = (
+            job.id.clone(),
+            job.operation_id.clone(),
+            job.pool_id.clone(),
+        );
+        let selected = self.new_funding_selected(&job.pool_name);
+        let deferred = self.allocation_selection.is_none()
+            && self.bootstrap_participants.contains(&job.pool_name);
+        let (original, new_funding_selected) = self
+            .store
+            .call_retrying(move |s| {
+                let facts = s.funding_facts(&id, &operation)?;
+                let selected = selected && (!deferred || s.bootstrap_funding_active(&pool)?);
+                Ok((facts, selected))
+            })
+            .await?;
         if original.provider_success
             || (original.claim_fulfilled
                 && !original.source_pending
@@ -330,7 +365,7 @@ impl<B: FundingBackend> FundingWorker<B> {
                 let id = job.operation_id.clone();
                 let instant = clock.now();
                 self.store
-                    .call(move |s| {
+                    .call_retrying(move |s| {
                         let expiry = s.signed_expiry_height(&id)?;
                         let deadline = s.advisory_source_deadline(&id)?;
                         let sync = s.treasury_sync_state()?.sync;
@@ -352,6 +387,7 @@ impl<B: FundingBackend> FundingWorker<B> {
         let recovery_needed = proof_due
             || if original.source_pending && original.source_attempts == 0 {
                 !original.new_funding_allowed
+                    || !new_funding_selected
                     || unsubmitted_expired
                     || original.source_submission.is_none()
                     || original.provider_failed
@@ -362,7 +398,11 @@ impl<B: FundingBackend> FundingWorker<B> {
                     || original.closed_source_needs_recovery()
             };
         let recovery = if original.preparation_accepted || recovery_needed {
-            self.backend.lock().await.recover(job).await?
+            self.backend
+                .lock()
+                .await
+                .recover_with_policy(job, new_funding_selected)
+                .await?
         } else {
             None
         };
@@ -398,7 +438,9 @@ impl<B: FundingBackend> FundingWorker<B> {
         let (id, operation) = (job.id.clone(), job.operation_id.clone());
         let Some((current, facts)) = self
             .store
-            .call(move |s| s.settle_funding_source(&id, &operation, phase_reconciliation_due))
+            .call_retrying(move |s| {
+                s.settle_funding_source(&id, &operation, phase_reconciliation_due)
+            })
             .await?
         else {
             return Ok(Observation::None);
@@ -412,7 +454,7 @@ impl<B: FundingBackend> FundingWorker<B> {
                 let diagnostic = safe_error(&error, &current.phase);
                 let (id, operation) = (current.id.clone(), current.operation_id.clone());
                 self.store
-                    .call(move |s| {
+                    .call_retrying(move |s| {
                         s.record_source_operator_requirement(&id, &operation, &diagnostic)
                     })
                     .await?;
@@ -424,42 +466,37 @@ impl<B: FundingBackend> FundingWorker<B> {
             None => {}
         }
         if facts.source_pending {
-            if facts.new_funding_allowed {
-                let id = current.operation_id.clone();
-                let operation = self.store.call(move |s| s.operation(&id)).await?;
-                if operation
-                    .facts
-                    .deadline
-                    .is_some_and(|deadline| deadline <= clock.now())
+            if facts.new_funding_allowed && new_funding_selected {
+                let error = anyhow::anyhow!("prepared_quote_window_exhausted");
+                let diagnostic = safe_error(&error, &current.phase);
+                let (id, operation) = (current.id.clone(), current.operation_id.clone());
+                let instant = clock.now();
+                if self
+                    .store
+                    .call_retrying(move |s| {
+                        s.mark_prepared_quote_window_exhausted(
+                            &id,
+                            &operation,
+                            instant,
+                            &diagnostic,
+                        )
+                    })
+                    .await?
                 {
-                    let error = anyhow::anyhow!("prepared_quote_window_exhausted");
-                    let diagnostic = safe_error(&error, &current.phase);
-                    let (id, operation) = (current.id.clone(), current.operation_id.clone());
-                    let instant = clock.now();
-                    self.store
-                        .call(move |s| {
-                            s.mark_prepared_quote_window_exhausted(
-                                &id,
-                                &operation,
-                                instant,
-                                &diagnostic,
-                            )
-                        })
-                        .await?;
                     return Err(error);
                 }
                 let result = self.backend.lock().await.submit(&current).await;
                 let id = current.id.clone();
                 let operation = current.operation_id.clone();
                 self.store
-                    .call(move |s| s.reconcile_funding_phase(&id, &operation))
+                    .call_retrying(move |s| s.reconcile_funding_phase(&id, &operation))
                     .await?;
                 result?;
             }
             return observation_error.map_or(Ok(Observation::None), Err);
         }
         let progress = match current.phase {
-            Allocated if facts.new_funding_allowed => {
+            Allocated if facts.new_funding_allowed && new_funding_selected => {
                 return self
                     .backend
                     .lock()
@@ -468,10 +505,15 @@ impl<B: FundingBackend> FundingWorker<B> {
                     .await
                     .map(Observation::Prerequisite);
             }
-            Quoted if facts.new_funding_allowed => self.prepare_quoted(&current, clock).await?,
+            Quoted if facts.new_funding_allowed && new_funding_selected => {
+                self.prepare_quoted(&current, clock).await?
+            }
             Preparing => {
                 let id = current.operation_id.clone();
-                let prepared = self.store.call(move |s| s.operation_pending(&id)).await?;
+                let prepared = self
+                    .store
+                    .call_retrying(move |s| s.operation_pending(&id))
+                    .await?;
                 self.transition(&current, if prepared { Prepared } else { RecoveryRequired })
                     .await?;
                 if prepared {
@@ -499,7 +541,7 @@ impl<B: FundingBackend> FundingWorker<B> {
         let operation = job.operation_id.clone();
         let suitable = self
             .store
-            .call(move |s| {
+            .call_retrying(move |s| {
                 s.require_funding_attempt(&id)?;
                 s.accepted_quote_suits_current_claim(&id, &operation)
             })
@@ -511,11 +553,15 @@ impl<B: FundingBackend> FundingWorker<B> {
             let operation = job.operation_id.clone();
             return self
                 .store
-                .call(move |s| s.refresh_unprepared_quote_for_operation(&id, &operation))
+                .call_retrying(move |s| s.refresh_unprepared_quote_for_operation(&id, &operation))
                 .await
                 .map(|()| Observation::None);
         }
-        if !self.store.call(|s| s.funding_source_ready()).await? {
+        if !self
+            .store
+            .call_retrying(|s| s.funding_source_ready())
+            .await?
+        {
             tracing::debug!(wallet=%job.pool_name,operation=%job.operation_id,
                 "Further wallet funding is waiting for an existing ZEC transaction to resolve; checks continue automatically");
             return Ok(Observation::None);
@@ -536,7 +582,7 @@ impl<B: FundingBackend> FundingWorker<B> {
         let id = job.id.clone();
         let operation = job.operation_id.clone();
         self.store
-            .call(move |s| {
+            .call_retrying(move |s| {
                 Ok(serde_json::from_slice(
                     &s.funding_quote_for_operation(&id, &operation)?,
                 )?)
@@ -633,10 +679,20 @@ impl FundingBackend for Backend {
         &mut self,
         job: &FundingJob,
     ) -> Result<Option<crate::treasury::recovery::RecoveryObservation>> {
+        self.recover_with_policy(job, true).await
+    }
+
+    async fn recover_with_policy(
+        &mut self,
+        job: &FundingJob,
+        allow_new_attempt: bool,
+    ) -> Result<Option<crate::treasury::recovery::RecoveryObservation>> {
         self.treasury
             .recover_funding(
                 job.id.clone(),
-                self.funding.auto_fund && self.wallets.contains_key(&job.pool_name),
+                allow_new_attempt
+                    && self.funding.auto_fund
+                    && self.wallets.contains_key(&job.pool_name),
             )
             .await
             .map(Some)

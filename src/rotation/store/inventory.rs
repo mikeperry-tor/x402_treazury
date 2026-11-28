@@ -1,4 +1,4 @@
-//! Retry classification for audited read-only inventory boundaries.
+//! Retry classification for funding inventory and exact reconciliation.
 #[cfg(test)]
 use super::*;
 
@@ -6,8 +6,8 @@ pub(crate) fn transient_read(error: &anyhow::Error) -> bool {
     super::database_busy(error)
 }
 
-// Only read-only inventory acquisition uses this retry classifier. Financial
-// publication, owner/channel failures and unknown corruption still propagate.
+// Callers retry inventory acquisition or rediscover exact, idempotent
+// reconciliation. Owner/channel failures and unknown corruption propagate.
 pub(crate) fn read_result<T>(
     result: anyhow::Result<T>,
     first_error: &mut Option<anyhow::Error>,
@@ -33,6 +33,7 @@ pub(crate) enum Read {
     WalletPage,
     FundingBoundary,
     FundingPage,
+    FundingSettlement,
     TreasuryDemand,
     FundingRefundPage,
     ExpirySources,

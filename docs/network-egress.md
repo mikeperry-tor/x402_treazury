@@ -360,6 +360,7 @@ see [local resource limits](local-resource-limits.md).
 | Sync mempool drain window | Bounded initial settle | Bounds initial mempool stream settling before shutting down that stream; not a sync deadline. |
 | Treasury ZEC scan cadence | 60s after success; 90s, 180s, and 300s error backoff | Runs when work needs a scan and takes precedence over queued treasury commands when due. See [wallet observation policy](wallet-rotation.md#wallet-observation-policy) for when source and refund checks keep scanning. |
 | Local SDK publication, reconstruction, and post-scan reconciliation retry | 60s | Retries local wallet maintenance without triggering network scans. |
+| Deferred first-use demand persistence | 60s while pending | Retries local Store writes without making network requests. |
 | Base wallet observation and retirement floor | 60s completion floor; backoff up to 300s | Per-wallet cooldown for startup, requested refreshes, initial credit, and candidate retirement proofs. |
 | Managed reserve refill | Uniform 30s-48h lazy or 30-120s urgent | One volatile timer per eligible group with a vacancy. [Refill delay cadence](configuration.md#funding-timing-and-observation-cadence). |
 | Funding and direct-swap status polling (`funding.poll_seconds`) | 5s (`1..=60s`) with jitter; 60-300s error backoff | Governs successful recurring source and NEAR status polls and local scheduler wakes. |

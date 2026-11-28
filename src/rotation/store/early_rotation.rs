@@ -309,14 +309,14 @@ pub(super) fn valid_address(address: rusqlite::types::ValueRef<'_>) -> bool {
         .is_ok_and(|address| address.parse::<alloy_primitives::Address>().is_ok())
 }
 
-fn has_refill_vacancy(db: &Connection, pool: &str) -> Result<bool> {
+pub(super) fn has_refill_vacancy(db: &Connection, pool: &str) -> Result<bool> {
     let vacant: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM reserve_claims WHERE pool_id=?1 AND enabled=1 AND wallet_id IS NULL)",
             [pool], |r| r.get(0),
         )?;
     Ok(vacant
-        || reserve_replacement::is_replaceable_blocked_job(db, pool, "small")?
-        || reserve_replacement::is_replaceable_blocked_job(db, pool, "large")?)
+        || reserve_replacement::replaceable_blocked_job(db, pool, "small")?.is_some()
+        || reserve_replacement::replaceable_blocked_job(db, pool, "large")?.is_some())
 }
 
 fn enabled_pool(db: &Connection, name: &str) -> Result<Option<String>> {

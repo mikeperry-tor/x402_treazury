@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 struct Rpc {
     address: String,
     calls: Arc<AtomicUsize>,
+    sibling_calls: Arc<AtomicUsize>,
     blocked: Arc<AtomicBool>,
     zero: Arc<AtomicBool>,
     fail: Arc<AtomicBool>,
@@ -179,6 +180,7 @@ async fn fixture_with_credit(blocked: bool, fail: bool, credited: bool) -> Fixtu
     let rpc = Rpc {
         address: first.address,
         calls: Arc::default(),
+        sibling_calls: Arc::default(),
         blocked: Arc::new(AtomicBool::new(blocked)),
         zero: Arc::default(),
         fail: Arc::new(AtomicBool::new(fail)),
@@ -191,7 +193,10 @@ async fn fixture_with_credit(blocked: bool, fail: bool, credited: bool) -> Fixtu
         assert_eq!(v["method"],"eth_call");assert_eq!(v["params"][1],"latest");
         let address=format!("0x{}",&v["params"][0]["data"].as_str().unwrap()[34..]);
         let ours=address.eq_ignore_ascii_case(&rpc.address);
-        let count=if ours{rpc.calls.fetch_add(1,Ordering::SeqCst)+1}else{0};
+        let count=if ours{rpc.calls.fetch_add(1,Ordering::SeqCst)+1}else{
+            rpc.sibling_calls.fetch_add(1,Ordering::SeqCst);
+            0
+        };
         if ours && count==1 {
             let released=rpc.release.notified();tokio::pin!(released);released.as_mut().enable();
             rpc.started.notify_one();
@@ -280,7 +285,7 @@ async fn cancelled_waiter_keeps_owned_read_and_new_failure_requires_follow_up() 
     let pool = f.pool.clone();
     let stop = CancellationToken::new();
     let stopped = stop.clone();
-    let waiter = tokio::spawn(async move { pool.run_reconciliation(stopped).await });
+    let waiter = tokio::spawn(async move { pool.run_reconciliation(stopped, None).await });
     tokio::time::timeout(Duration::from_secs(10), f.rpc.started.notified())
         .await
         .unwrap();
@@ -484,7 +489,7 @@ async fn exited_reconciliation_task_reacquires_same_gate_and_stops_without_anoth
     let stop = CancellationToken::new();
     let stopped = stop.clone();
     let running = tokio::spawn(
-        async move { pool.run_reconciliation(stopped).await }.with_subscriber(subscriber),
+        async move { pool.run_reconciliation(stopped, None).await }.with_subscriber(subscriber),
     );
     let original = owners.recv().await.unwrap();
     let replacement = tokio::time::timeout(Duration::from_secs(10), owners.recv())
@@ -523,7 +528,7 @@ async fn zero_refresh_completes_and_idle_wallet_has_no_recurring_reads() {
     let stop = CancellationToken::new();
     let stopped = stop.clone();
     let pool = f.pool.clone();
-    let worker = tokio::spawn(async move { pool.run_reconciliation(stopped).await });
+    let worker = tokio::spawn(async move { pool.run_reconciliation(stopped, None).await });
     while f.status().await.confirmed_balance != "0" {
         tokio::task::yield_now().await;
     }
@@ -626,7 +631,7 @@ async fn failed_startup_pass_reports_failure_without_requesting_a_watcher() {
     let stop = CancellationToken::new();
     let stopped = stop.clone();
     let pool = f.pool.clone();
-    let running = tokio::spawn(async move { pool.run_reconciliation(stopped).await });
+    let running = tokio::spawn(async move { pool.run_reconciliation(stopped, None).await });
     f.wait_completion().await;
     startup.notified().await;
     assert_eq!(
@@ -683,7 +688,7 @@ async fn busy_startup_boundary_does_not_stop_later_requested_refresh() {
     let stop = CancellationToken::new();
     let stopped = stop.clone();
     let pool = f.pool.clone();
-    let running = tokio::spawn(async move { pool.run_reconciliation(stopped).await });
+    let running = tokio::spawn(async move { pool.run_reconciliation(stopped, None).await });
     while f
         .store
         .call(|s| Ok(s.inventory_fault_pending()))
@@ -761,5 +766,239 @@ async fn startup_positive_unfunded_destination_consumes_claim_without_source_wor
     let (jobs, quotes): (i64, i64) = db.query_row("SELECT (SELECT count(*) FROM funding_jobs),(SELECT count(*) FROM funding_progress WHERE quote IS NOT NULL)", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
     assert_eq!((jobs, quotes), (2, 0));
     drop(db);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn accepted_funding_credit_is_observed_after_startup_without_a_funding_worker() {
+    for configured in [false, true] {
+        let mut f = fixture_with_credit(false, false, false).await;
+        let startup = f.startup_completion();
+        f.rpc.zero.store(true, Ordering::SeqCst);
+        let wallet = f.wallet.clone();
+        let job = f
+            .store
+            .call(move |s| {
+                let job = s
+                    .funding_jobs()?
+                    .into_iter()
+                    .find(|job| job.wallet_id == wallet)
+                    .unwrap();
+                s.save_funding_quote(
+                    &job.id,
+                    &serde_json::to_vec(&serde_json::json!({
+                        "request": {"amount": job.target, "recipient": job.recipient},
+                    }))?,
+                )?;
+                s.accept_preparation(&job.operation_id, Some(&job.pool_id), 60, None)?;
+                assert!(s.funding_facts(&job.id, &job.operation_id)?.credit_needed());
+                Ok(job)
+            })
+            .await
+            .unwrap();
+        let funding_stop = CancellationToken::new();
+        let worker = configured.then(|| funding_stop.clone());
+        let stop = CancellationToken::new();
+        let stopped = stop.clone();
+        let pool = f.pool.clone();
+        let running = tokio::spawn(async move { pool.run_reconciliation(stopped, worker).await });
+        tokio::time::timeout(Duration::from_secs(10), startup.notified())
+            .await
+            .unwrap();
+        assert!(!f.status().await.destination_recorded);
+        assert_eq!(f.rpc.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(f.rpc.sibling_calls.load(Ordering::SeqCst), 1);
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(59)).await;
+        assert_eq!(f.rpc.calls.load(Ordering::SeqCst), 1);
+        tokio::time::advance(Duration::from_secs(1) + CADENCE).await;
+        tokio::time::resume();
+        if configured {
+            assert_eq!(f.rpc.calls.load(Ordering::SeqCst), 1);
+            funding_stop.cancel();
+        }
+        tokio::time::timeout(Duration::from_secs(10), f.wait_completion())
+            .await
+            .unwrap();
+        assert_eq!(f.rpc.calls.load(Ordering::SeqCst), 2);
+        assert!(!f.status().await.destination_recorded);
+
+        let settled = job.clone();
+        f.store
+            .call(move |s| {
+                s.record_provider_outcome(
+                    &settled.id,
+                    &settled.operation_id,
+                    &crate::rotation::near::SwapStatus::Success,
+                    1,
+                )
+            })
+            .await
+            .unwrap();
+        f.rpc.zero.store(false, Ordering::SeqCst);
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(60) + CADENCE).await;
+        tokio::time::resume();
+        tokio::time::timeout(Duration::from_secs(10), f.wait_completion())
+            .await
+            .unwrap();
+        let status = f.status().await;
+        assert!(status.destination_recorded);
+        assert_eq!(status.role, "READY");
+        assert_eq!(status.confirmed_balance, "33");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let id = job.id.clone();
+                let phase = f
+                    .store
+                    .call(move |s| Ok(s.funding_job(&id)?.unwrap().phase))
+                    .await
+                    .unwrap();
+                if phase == crate::rotation::store::funding::FundingPhase::Complete {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        f.store
+            .call(move |s| {
+                let facts = s.funding_facts(&job.id, &job.operation_id)?;
+                assert!(!facts.credit_needed());
+                assert!(facts.preparation_accepted);
+                assert!(!facts.source_pending);
+                assert_eq!(facts.source_attempts, 0);
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(120)).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(f.rpc.calls.load(Ordering::SeqCst), 3);
+        assert_eq!(f.rpc.sibling_calls.load(Ordering::SeqCst), 1);
+        tokio::time::resume();
+        stop.cancel();
+        running.await.unwrap().unwrap();
+        f.close().await;
+    }
+}
+
+#[tokio::test]
+async fn completed_success_keeps_polling_a_retired_recipient_without_a_funding_worker() {
+    use crate::rotation::near::SwapStatus;
+
+    let f = fixture_with_credit(false, false, false).await;
+    let wallet = f.wallet.clone();
+    let job = f
+        .store
+        .call(move |s| {
+            let mut original = None;
+            for job in s.funding_jobs()? {
+                s.save_funding_quote(
+                    &job.id,
+                    &serde_json::to_vec(&json!({
+                        "request": {"amount": job.target, "recipient": job.recipient},
+                    }))?,
+                )?;
+                if job.wallet_id == wallet {
+                    original = Some(job.clone());
+                } else {
+                    s.record_provider_outcome(&job.id, &job.operation_id, &SwapStatus::Failed, 1)?;
+                }
+            }
+            Ok(original.unwrap())
+        })
+        .await
+        .unwrap();
+    {
+        let db = rusqlite::Connection::open(f.dir.path().join("state/state.sqlite")).unwrap();
+        db.execute_batch(
+            "UPDATE reserve_claims SET wallet_id=NULL;
+             UPDATE wallets SET role='RETIRED',balance='0';
+             UPDATE funding_jobs SET state='COMPLETE';
+             UPDATE funding_progress SET phase='\"COMPLETE\"';",
+        )
+        .unwrap();
+    }
+    let mut f = f.reopen().await;
+    let startup = f.startup_completion();
+    let original = job.clone();
+    f.store
+        .call(move |s| {
+            s.record_provider_outcome(
+                &original.id,
+                &original.operation_id,
+                &SwapStatus::Success,
+                1,
+            )?;
+            let work = s.funding_work_page("", s.funding_work_boundary()?)?;
+            assert_eq!(work.len(), 1);
+            let work = work.into_iter().next().unwrap().1.unwrap();
+            assert_eq!(work.job.operation_id, original.operation_id);
+            assert_eq!(
+                work.job.phase,
+                crate::rotation::store::funding::FundingPhase::Complete
+            );
+            assert!(work.facts.credit_needed());
+            assert!(!work.facts.new_funding_allowed);
+            assert!(!work.facts.source_pending);
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    f.rpc.zero.store(true, Ordering::SeqCst);
+    let stop = CancellationToken::new();
+    let stopped = stop.clone();
+    let pool = f.pool.clone();
+    let running = tokio::spawn(async move { pool.run_reconciliation(stopped, None).await });
+    tokio::time::timeout(Duration::from_secs(10), startup.notified())
+        .await
+        .unwrap();
+    assert_eq!(f.rpc.calls.load(Ordering::SeqCst), 1);
+    assert!(!f.status().await.destination_recorded);
+
+    f.rpc.zero.store(false, Ordering::SeqCst);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(60) + CADENCE).await;
+    tokio::time::resume();
+    tokio::time::timeout(Duration::from_secs(10), f.wait_completion())
+        .await
+        .unwrap();
+    let status = f.status().await;
+    assert!(status.destination_recorded);
+    assert_eq!(status.role, "RETIRED");
+    assert_eq!(status.confirmed_balance, "33");
+    f.store
+        .call(move |s| {
+            assert!(
+                s.funding_work_page("", s.funding_work_boundary()?)?
+                    .is_empty()
+            );
+            assert!(!s.funding_facts(&job.id, &job.operation_id)?.credit_needed());
+            assert_eq!(
+                s.funding_job(&job.id)?.unwrap().phase,
+                crate::rotation::store::funding::FundingPhase::Complete
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(120)).await;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(f.rpc.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(f.rpc.sibling_calls.load(Ordering::SeqCst), 0);
+    tokio::time::resume();
+    stop.cancel();
+    running.await.unwrap().unwrap();
     f.close().await;
 }

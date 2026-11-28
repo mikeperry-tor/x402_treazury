@@ -39,15 +39,17 @@ Group endpoints by what upstream providers can learn about the caller rather
 than by topic (for example, separating personal, health, and financial queries
 from anonymous general research).
 
-- Separate groups prevent payer reuse across topics, and smaller reserve
-  targets create more rotation opportunities. Transport isolation keys
-  connections and Tor circuits by payer identity and destination.
-- Neither grouping nor Tor hides request payloads (such as images or OCR
-  inputs) or timing within a single wallet's calls. Funding uses isolated Tor
-  circuits and a unique shielded refund receiver per swap, leaving residual
-  correlation to swap timing and size against overall ZEC-to-Base-USDC volume
-  (highest during simultaneous initial funding and reduced as wallets rotate
-  independently).
+- Independent wallet groups use separate payer addresses. With
+  [bootstrap enabled](#first-use-bootstrap-participants), deferred groups
+  share the bootstrap group until each receives its first USDC credit. Smaller
+  reserve targets create more rotation opportunities. Tor mode isolates
+  connections and circuits by payer identity and destination.
+- Providers can link calls across rotations by request payloads (such as
+  images or OCR inputs) and timing. Each funding swap uses a unique shielded
+  refund receiver. In Tor mode, quote and status requests use the recipient's
+  isolation identity. Public swap timing and size can correlate wallets,
+  especially when several groups receive initial funding together and overall
+  ZEC-to-Base-USDC volume is low.
 - Dynamic provider registrations and `raw_call` use their listener's wallet
   rather than matching a curated endpoint's wallet.
 
@@ -267,15 +269,22 @@ spendable remainders, and one `READY` wallet per fulfilled enabled reserve slot
 
 ### First-use bootstrap participants
 
-When `[wallet_bootstrap]` is configured, uncredited deferred groups receive no
-new allocations during serving until durable UUID-bound first-use demand is
-recorded by a validated API call (or historical positive credit already
-exists).
+When `[wallet_bootstrap]` is configured, a deferred group can start funding
+once the Store saves first-use demand from a validated API call.
+Existing initial credit also makes a group eligible. This applies to queued
+unsigned funding after a configuration change. The treasury continues to
+reconcile any source transactions that were already disclosed.
 
 - Each API call captures one effective group before unsigned dispatch and stays
   within that group through signing, cover, and cancellation.
 - First-use demand admits the group to the serving refill schedule. A group
-  without a funded payer starts on the urgent tier.
+  without a funded payer starts on the urgent tier. Paid catalog and directory
+  relays use the bootstrap group and cannot record first-use demand or hand off
+  a deferred group.
+- If SQLite is busy, the Store keeps one pending first-use request per group
+  and retries locally. The API call proceeds with its captured payer, and
+  funding becomes eligible when demand commits. A process restart before
+  commit leaves the next validated API call to request funding again.
 - Any historical positive initial USDC credit permanently hands the group over
   to its own wallet and cap across restarts; depletion or refunds never revert
   it to bootstrap. Disabling `auto_fund` pauses allocations without deleting
@@ -544,7 +553,7 @@ shortening the cooldown.
 | Serving startup (Tor waits on 5s SOCKS check first) | One finite Base pass over eligible managed wallets and active funding recipients; one background ZEC scan when SDK is available | Captured pass finishes; creates no idle recurring watcher |
 | New initial-funding preparation | SDK proposal first, then one scalar Base check of that destination (reusing recent acquisition) | Positive credit consumes the claim; advisory RPC error does not veto funding |
 | Unfilled enabled reserve claim waiting for ZEC | Shared ZEC scans (60s after completion; 90s, 180s, and 300s backoff) | Stops when no enabled claim can advance. Rejected quote authentication pauses the unsigned claim's scans while quote retries continue |
-| Accepted initial funding awaiting Base credit | Shared scalar Base recipient check (60s completion floor) | First positive credit permanently finishes the credit check |
+| Accepted initial funding awaiting Base credit | Shared scalar Base recipient check (60s completion floor). The group balance observer checks accepted recipients if the funding worker stops or is absent. | First positive credit permanently finishes the credit check |
 | Queued refresh after a recognized signed insufficient-funds `402` | Coalesced asynchronous scalar Base refresh per wallet (60s floor) | Success (including zero) finishes the request; errors retain follow-up |
 | Eligible `RETAINED` retirement | Candidate-scoped canonical authorization pages and dual balance proof (60s floor with error backoff) | Retirement or verified `latest` above tolerance finishes demand; unresolved obligations defer checks |
 | Validated pending source transaction or stale expiry proof on an eligible funding attempt | Shared 60s ZEC scans; source checks on `poll_seconds` with jitter | Bound NEAR `SUCCESS`, canonical confirmation, or verified finite expiry closes source work |

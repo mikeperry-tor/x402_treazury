@@ -171,7 +171,9 @@ listeners or loading catalogs. Requires `funding.auto_fund = true` and stopping
 
 - **Scope:** When `[wallet_bootstrap]` is configured, funds only
   `bootstrap_group`'s enabled reserves without activating deferred groups.
-  Without `[wallet_bootstrap]`, funds every declared managed group.
+  Queued work for other groups remains saved. The treasury observes their
+  accepted source transactions and starts new spends only for the selected
+  group. Without `[wallet_bootstrap]`, funds every declared managed group.
 - **Behavior:** Allocates promptly without proactive early-rotation swaps.
   Prints each group's small and large reserve readiness on success (`--json`
   emits `schema_version: 3`), exiting nonzero if obstructed or canceled while

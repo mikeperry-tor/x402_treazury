@@ -60,6 +60,7 @@ responses.
 | Dynamic import completed cache | 4 completed entries (`300s` success retention, `1s` failure backoff) | Trims only completed entries on lookup and completion; active coalesced imports never evict. |
 | Funding scheduling metadata | 256 records per observation kind (1,024 max) | Evicts only due inactive records (`DEBUG`); active work and unelapsed backoff stay pinned. |
 | SQLite busy timeout | 5s (Store) and 2s (HTTP disk cache) | Terminal contention logs `WARN`. Retryable and advisory contention logs `DEBUG`. |
+| Deferred first-use demand persistence | 60s while pending | The Store coalesces requests by wallet group and retries local writes after SQLite contention. |
 | Outgoing snapshot retention | Unbounded (immutable audit evidence) | Unreferenced old snapshots are pruned; snapshots referenced by outgoing operations stay preserved. |
 
 ## Queues, pagination, and concurrency limits

@@ -652,7 +652,7 @@ async fn latest_above_tolerance_finishes_low_saved_minimum_work_across_idle_resc
     let serving = {
         let pool = f.pool.clone();
         let stopped = stop.clone();
-        tokio::spawn(async move { pool.run_reconciliation(stopped).await })
+        tokio::spawn(async move { pool.run_reconciliation(stopped, None).await })
     };
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
@@ -727,7 +727,7 @@ async fn latest_above_tolerance_finishes_low_saved_minimum_work_across_idle_resc
         let group = f.pool.pool.clone();
         f.store
             .call(move |s| {
-                s.observation_page(&group, -1)?;
+                s.observation_page(&group, -1, false)?;
                 Ok(())
             })
             .await
@@ -1254,7 +1254,7 @@ async fn empty_serving_start_discovers_later_retained_candidate_without_scalar_d
     let serving = {
         let pool = f.pool.clone();
         let stopped = stop.clone();
-        tokio::spawn(async move { pool.run_reconciliation(stopped).await })
+        tokio::spawn(async move { pool.run_reconciliation(stopped, None).await })
     };
     startup.notified().await;
     assert_eq!(f.counts(), (0, 0, 0));

@@ -4,6 +4,27 @@ use super::*;
 
 pub(crate) const PAGE_SIZE: usize = 64;
 
+/// Keep the credit exception scoped to completed jobs still missing their first
+/// credit. The same index is installed when opening existing schema-23 stores.
+pub(super) fn initialize(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE INDEX IF NOT EXISTS funding_complete_uncredited ON funding_jobs(pool_id,id)
+         WHERE state='COMPLETE' AND readiness_requirement IS NULL;
+         CREATE INDEX IF NOT EXISTS funding_complete_uncredited_by_id ON funding_jobs(id)
+         WHERE state='COMPLETE' AND readiness_requirement IS NULL;
+         CREATE VIEW IF NOT EXISTS funding_completed_credit_due AS
+         SELECT f.id,f.wallet_id,f.pool_id,f.rowid AS sequence
+         FROM funding_jobs f
+         WHERE f.state='COMPLETE' AND f.readiness_requirement IS NULL AND (
+             EXISTS(SELECT 1 FROM funding_progress j WHERE j.job_id=f.id AND j.quote IS NOT NULL
+                 AND typeof(j.provider_success)='integer' AND j.provider_success!=0)
+             OR EXISTS(SELECT 1 FROM funding_recovery r WHERE r.job_id=f.id AND r.quote IS NOT NULL
+                 AND typeof(r.provider_success)='integer' AND r.provider_success!=0)
+         );",
+    )?;
+    Ok(())
+}
+
 /// One scheduling snapshot, captured entirely by the serialized store owner.
 /// It is not authority for later work: operation-bound commits still revalidate.
 pub(crate) struct FundingWork {
@@ -65,7 +86,10 @@ impl Store {
     pub(crate) fn funding_work_page(&self, after: &str, through: i64) -> Result<Vec<FundingEntry>> {
         #[cfg(test)]
         self.inventory_read_fault(super::inventory::Read::FundingPage)?;
-        let ids = self.db.prepare("SELECT id FROM funding_jobs INDEXED BY funding_unfinished_jobs WHERE state!='COMPLETE' AND id>?1 AND rowid<=?2 UNION SELECT f.id FROM outgoing x JOIN funding_progress j ON j.operation_id=x.id JOIN funding_jobs f ON f.id=j.job_id WHERE x.state='PREPARED' AND f.id>?1 AND f.rowid<=?2 ORDER BY id LIMIT ?3")?
+        let ids = self.db.prepare("SELECT id FROM funding_jobs INDEXED BY funding_unfinished_jobs WHERE state!='COMPLETE' AND id>?1 AND rowid<=?2
+            UNION SELECT f.id FROM outgoing x JOIN funding_progress j ON j.operation_id=x.id JOIN funding_jobs f ON f.id=j.job_id WHERE x.state='PREPARED' AND f.id>?1 AND f.rowid<=?2
+            UNION SELECT id FROM funding_completed_credit_due WHERE id>?1 AND sequence<=?2
+            ORDER BY id LIMIT ?3")?
             .query_map(params![after,through,PAGE_SIZE as i64], |r| r.get::<_,String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut jobs = Vec::with_capacity(ids.len());
@@ -202,22 +226,22 @@ impl Store {
         operation: &str,
         instant: u64,
         diagnostic: &str,
-    ) -> Result<()> {
-        let facts = self.funding_facts(job, operation)?;
-        ensure!(
-            facts.source_attempts == 0,
-            "source submission already attempted"
-        );
-        ensure!(
-            self.operation(operation)?
+    ) -> Result<bool> {
+        let source = self.operation(operation)?;
+        if source.attempts != 0
+            || source
                 .facts
                 .deadline
-                .is_some_and(|deadline| deadline <= instant),
-            "quote deadline has not expired"
-        );
-        self.db.execute("UPDATE funding_progress SET phase='\"RECOVERY_REQUIRED\"',last_error=?3 WHERE job_id=?1 AND operation_id=?2",params![job,operation,diagnostic])?;
+                .is_none_or(|deadline| deadline > instant)
+        {
+            return Ok(false);
+        }
+        let changed = self.db.execute("UPDATE funding_progress SET phase='\"RECOVERY_REQUIRED\"',last_error=?3 WHERE job_id=?1 AND operation_id=?2 AND EXISTS(SELECT 1 FROM outgoing WHERE id=?2 AND state='PREPARED')",params![job,operation,diagnostic])?;
+        if changed == 0 {
+            return Ok(false);
+        }
         self.notify_all_capacity_changed();
-        Ok(())
+        Ok(true)
     }
 
     pub(crate) fn record_source_operator_requirement(

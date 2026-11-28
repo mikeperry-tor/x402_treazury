@@ -207,7 +207,11 @@ mod tests {
         store.low_balance(&pool, &wallet)?;
         assert_eq!(store.active_insufficient_funds.get(&pool), Some(&wallet));
         assert!(store.pending_balances(&pool, -1)?.is_empty());
-        let work = store.observation_page(&pool, -1)?.remove(0).work.unwrap();
+        let work = store
+            .observation_page(&pool, -1, false)?
+            .remove(0)
+            .work
+            .unwrap();
         assert!(work.scalar_requested);
         assert!(store.begin_balance(&pool, &wallet).is_err());
         assert!(store.deferred_balance_refreshes.contains(&wallet));

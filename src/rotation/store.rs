@@ -260,6 +260,7 @@ pub struct Store {
     group_gates: GroupGates,
     treasury_changes: std::sync::Arc<tokio::sync::Notify>,
     funding_changes: std::sync::Arc<tokio::sync::Notify>,
+    pending_bootstrap_demand: std::collections::BTreeSet<String>,
     active_insufficient_funds: std::collections::BTreeMap<String, String>,
     deferred_balance_refreshes: std::collections::BTreeSet<String>,
     direct_changes: std::sync::Arc<tokio::sync::Notify>,
@@ -442,6 +443,7 @@ impl Store {
         evidence::initialize_runtime(&db)?;
         source_reconciliation::initialize(&db)?;
         bootstrap_demand::initialize(&db)?;
+        scheduling::initialize(&db)?;
         File::open(dir)?.sync_all()?;
         if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
             File::open(parent)?.sync_all()?;
@@ -460,6 +462,7 @@ impl Store {
             group_gates: Default::default(),
             treasury_changes: Default::default(),
             funding_changes: Default::default(),
+            pending_bootstrap_demand: Default::default(),
             active_insufficient_funds: Default::default(),
             deferred_balance_refreshes: Default::default(),
             direct_changes: Default::default(),
@@ -529,6 +532,7 @@ impl Store {
             group_gates: Default::default(),
             treasury_changes: Default::default(),
             funding_changes: Default::default(),
+            pending_bootstrap_demand: Default::default(),
             active_insufficient_funds: Default::default(),
             deferred_balance_refreshes: Default::default(),
             direct_changes: Default::default(),
@@ -543,6 +547,7 @@ impl Store {
         evidence::initialize_runtime(&store.db)?;
         source_reconciliation::initialize(&store.db)?;
         bootstrap_demand::initialize(&store.db)?;
+        scheduling::initialize(&store.db)?;
         direct_swap::initialize(&store.db)?;
         Ok(store)
     }
@@ -1313,17 +1318,30 @@ impl StoreHandle {
         let funding_changes = store.funding_changes.clone();
         let direct_changes = store.direct_changes.clone();
         let (sender, mut receiver) = tokio::sync::mpsc::channel::<Work>(32);
-        let worker = tokio::task::spawn_blocking(move || {
+        let retry = std::sync::Arc::new(tokio::sync::Notify::new());
+        let worker_retry = retry.clone();
+        let mut worker = tokio::task::spawn_blocking(move || {
             let mut store = store;
+            if !store.pending_bootstrap_demand.is_empty() {
+                worker_retry.notify_one();
+            }
             while let Some(work) = receiver.blocking_recv() {
+                let idle = store.pending_bootstrap_demand.is_empty();
                 work(&mut store);
+                if idle && !store.pending_bootstrap_demand.is_empty() {
+                    worker_retry.notify_one();
+                }
             }
         });
+        let retry_sender = sender.downgrade();
         let (stopped, worker_stopped) = tokio::sync::watch::channel(false);
         // Supervise the exact blocking worker, including when no caller is using
         // the Store. Never replay its accepted closures or restart its connection.
         let task = tokio::spawn(async move {
-            let result = worker.await;
+            let result = tokio::select! {
+                result = &mut worker => result,
+                () = Self::retry_bootstrap_demand(retry, retry_sender) => worker.await,
+            };
             stopped.send_replace(true);
             if let Err(error) = result {
                 let cause = if error.is_panic() { "worker_panic" } else { "worker_cancelled" };
@@ -1348,6 +1366,33 @@ impl StoreHandle {
             },
             task,
         )
+    }
+    async fn retry_bootstrap_demand(
+        ready: std::sync::Arc<tokio::sync::Notify>,
+        sender: tokio::sync::mpsc::WeakSender<Work>,
+    ) {
+        loop {
+            ready.notified().await;
+            loop {
+                tokio::time::sleep(bootstrap_demand::RETRY_DELAY).await;
+                let (work, result) = Self::work(
+                    |store| Ok(store.retry_bootstrap_demand()),
+                    FailureDisposition::Retrying,
+                );
+                {
+                    // A pending retry cannot retain the Store after serving shuts down.
+                    let Some(sender) = sender.upgrade() else {
+                        return;
+                    };
+                    if sender.send(work).await.is_err() {
+                        return;
+                    }
+                }
+                if !matches!(result.await, Ok(Ok(true))) {
+                    break;
+                }
+            }
+        }
     }
     pub(crate) async fn stopped(&self) -> WorkerStopped {
         let mut stopped = self.worker_stopped.clone();

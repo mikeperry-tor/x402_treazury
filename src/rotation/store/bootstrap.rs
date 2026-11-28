@@ -35,6 +35,7 @@ pub(crate) struct StartupPath {
     /// Existing exact support, including binding checks. Independent of phase/S/P.
     pub destination_ready: bool,
     pub condition: Option<super::super::error::FundingCondition>,
+    replaceable_completed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +52,9 @@ impl StartupPath {
         use StartupDisposition::*;
         if self.destination_ready {
             return DestinationReady;
+        }
+        if self.replaceable_completed {
+            return Obstructed("completed_uncredited_reserve_requires_replacement");
         }
         let never_disclosed = self.facts.source_never_disclosed();
         let closed_expired = self.facts.closed_source_expired();
@@ -303,7 +307,16 @@ impl Store {
         let mut result = Vec::new();
         for claim in claims {
             if let Some(id) = self.startup_claim_job(pool, claim)? {
-                result.push(self.startup_path(&id)?);
+                let mut path = self.startup_path(&id)?;
+                path.replaceable_completed = !path.destination_ready
+                    && super::reserve_replacement::replaceable_blocked_job(
+                        &self.db,
+                        pool,
+                        &claim.slot,
+                    )?
+                    .as_deref()
+                        == Some(id.as_str());
+                result.push(path);
             }
         }
         Ok(result)
@@ -356,6 +369,7 @@ impl Store {
             job,
             facts,
             destination_ready,
+            replaceable_completed: false,
         })
     }
 }

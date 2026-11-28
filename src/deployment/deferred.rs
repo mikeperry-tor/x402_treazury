@@ -29,6 +29,7 @@ pub(super) struct Runtime {
     manager: Option<Arc<crate::discovery::Manager>>,
     relays: Vec<Arc<crate::discovery_relay::Relay>>,
     can_allocate: bool,
+    funding_stopped: Option<CancellationToken>,
     readiness: BTreeMap<String, tokio::sync::oneshot::Sender<Result<()>>>,
     closed_endpoints: BTreeSet<String>,
     startup_ready: Option<tokio::sync::oneshot::Sender<readiness::FundingPools>>,
@@ -149,6 +150,7 @@ impl Runtime {
             refresh_receive,
             refreshes,
             can_allocate,
+            funding_stopped: None,
             readiness: BTreeMap::new(),
             closed_endpoints: BTreeSet::new(),
             startup_ready: None,
@@ -511,6 +513,11 @@ impl Runtime {
             );
         }
     }
+    pub(super) fn with_funding_stop(mut self, stop: Option<CancellationToken>) -> Self {
+        self.funding_stopped = stop;
+        self
+    }
+
     pub async fn run(mut self, stop: CancellationToken) -> Self {
         struct FailureGuard(Arc<crate::catalog_state::CatalogState>, bool);
         impl Drop for FailureGuard {
@@ -552,6 +559,7 @@ impl Runtime {
             let readiness = crate::discovery_relay::CatalogReadiness {
                 status: Some(status),
                 can_allocate: self.can_allocate,
+                funding_stopped: self.funding_stopped.clone(),
                 log_blocks: false,
             };
             let status_id = id.clone();
@@ -2447,6 +2455,7 @@ wait_for_catalogs=false
             prepared(true, false, Some(PaidClient::managed(manager.clone()))).await;
         let relay = running.deferred.relays()[0].clone();
         let waiting = crate::discovery_relay::tests::dependency_wait_signal(&relay).await;
+        let funding_stopped = CancellationToken::new();
         let (status_tx, mut status_rx) = tokio::sync::watch::channel(Default::default());
         let target = format!(
             "https://spec.example.com:{}/spec",
@@ -2458,6 +2467,7 @@ wait_for_catalogs=false
         );
         let fetch = tokio::spawn({
             let relay = relay.clone();
+            let funding_stopped = funding_stopped.clone();
             async move {
                 relay
                     .fetch_when_ready_bounded(
@@ -2468,6 +2478,7 @@ wait_for_catalogs=false
                         crate::discovery_relay::CatalogReadiness {
                             status: Some(status_tx),
                             can_allocate: true,
+                            funding_stopped: Some(funding_stopped),
                             log_blocks: false,
                         },
                         None,
@@ -2482,6 +2493,17 @@ wait_for_catalogs=false
         assert!(dep.waiting_for_relay_funds, "{dep:?}");
         assert_eq!(dep.relay_wallet.as_deref(), Some("selected"));
         assert!(!dep.is_relay_blocked(), "{dep:?}");
+
+        funding_stopped.cancel();
+        tokio::time::timeout(Duration::from_secs(5), status_rx.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let blocked = status_rx.borrow_and_update().clone();
+        assert_eq!(
+            blocked.relay_funding_blocked_reason,
+            Some("treasury_funding_stopped")
+        );
 
         // Fund the wallet: fetch resumes into the stalled HTTP download and
         // immediately clears waiting_for_relay_funds.
@@ -2902,6 +2924,7 @@ wait_for_catalogs=false
                             crate::discovery_relay::CatalogReadiness {
                                 status: None,
                                 can_allocate: true,
+                                funding_stopped: None,
                                 log_blocks: true,
                             },
                             None,

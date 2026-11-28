@@ -1,6 +1,10 @@
 //! Durable first-use demand; consumed initial claims own the separate credit fact.
 use super::*;
 
+// Use the local maintenance cadence for SQLite contention. Retry only while
+// an accepted request is waiting to commit.
+pub(super) const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
+
 pub(super) fn initialize(db: &Connection) -> Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS bootstrap_demand(pool_id TEXT PRIMARY KEY REFERENCES pools(id)); CREATE INDEX IF NOT EXISTS funding_initial_credit ON funding_jobs(pool_id) WHERE readiness_requirement IS NOT NULL;")?;
     Ok(())
@@ -10,31 +14,65 @@ impl Store {
     /// The serialized Store command remains accepted if its waiter disconnects.
     /// Recording demand never allocates, changes group authority or signs.
     pub(crate) fn activate_bootstrap_demand(&mut self, pool_id: &str) -> Result<bool> {
+        if self.pending_bootstrap_demand.contains(pool_id) {
+            return Ok(false);
+        }
+        match self.record_bootstrap_demand(pool_id) {
+            Err(error) if database_busy(&error) => {
+                self.pending_bootstrap_demand.insert(pool_id.to_owned());
+                tracing::debug!(
+                    category = "bootstrap_demand_busy",
+                    "Wallet storage is busy; deferred funding demand will retry"
+                );
+                Ok(false)
+            }
+            result => result,
+        }
+    }
+
+    fn record_bootstrap_demand(&mut self, pool_id: &str) -> Result<bool> {
+        // Read before upgrading the deferred WAL transaction so a competing
+        // writer returns BUSY without keeping the Store on its busy timeout.
+        let tx = self.db.transaction()?;
+        if has_bootstrap_demand(&tx, pool_id)? {
+            return Ok(false);
+        }
         ensure!(
-            self.db.query_row(
+            tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pools WHERE id=?1)",
                 [pool_id],
                 |r| r.get::<_, bool>(0)
             )?,
             "bootstrap demand group does not exist"
         );
-        let inserted = self.db.execute(
+        let inserted = tx.execute(
             "INSERT OR IGNORE INTO bootstrap_demand(pool_id) VALUES (?1)",
             [pool_id],
         )? != 0;
+        tx.commit()?;
         if inserted {
             self.funding_changes.notify_one();
-            self.capacity_changes(pool_id).notify_waiters();
+            self.notify_capacity_changed(pool_id);
         }
         Ok(inserted)
     }
 
+    pub(super) fn retry_bootstrap_demand(&mut self) -> bool {
+        for pool in std::mem::take(&mut self.pending_bootstrap_demand) {
+            if let Err(error) = self.activate_bootstrap_demand(&pool) {
+                tracing::warn!(
+                    pool_id = pool,
+                    category = "bootstrap_demand_persistence_failed",
+                    sqlite_code = ?error.downcast_ref::<rusqlite::Error>().and_then(rusqlite::Error::sqlite_error_code),
+                    "Could not save deferred funding demand; a later API call can try again"
+                );
+            }
+        }
+        !self.pending_bootstrap_demand.is_empty()
+    }
+
     pub(crate) fn has_bootstrap_demand(&self, pool_id: &str) -> Result<bool> {
-        Ok(self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM bootstrap_demand WHERE pool_id=?1)",
-            [pool_id],
-            |r| r.get(0),
-        )?)
+        has_bootstrap_demand(&self.db, pool_id)
     }
 
     /// Includes retired wallets: depletion and later role changes cannot undo credit.
@@ -44,6 +82,19 @@ impl Store {
 
     pub(crate) fn bootstrap_funding_active(&self, pool_id: &str) -> Result<bool> {
         Ok(self.has_initial_credit(pool_id)? || self.has_bootstrap_demand(pool_id)?)
+    }
+
+    pub(super) fn group_funding_active(
+        &self,
+        configured: &[String],
+        bootstrap: Option<&crate::rotation::assignment::BootstrapPolicy>,
+        pool_id: &str,
+        name: &str,
+    ) -> Result<bool> {
+        let deferred = bootstrap
+            .is_some_and(|policy| policy.deferred_groups.iter().any(|group| group == name));
+        Ok(configured.iter().any(|group| group == name)
+            && (!deferred || self.bootstrap_funding_active(pool_id)?))
     }
 
     /// Current configuration selects participation; durable facts only determine
@@ -65,7 +116,7 @@ impl Store {
                 )
                 .optional()?;
             let Some(pool) = pool else { continue };
-            if self.has_initial_credit(&pool)? || self.has_bootstrap_demand(&pool)? {
+            if self.bootstrap_funding_active(&pool)? {
                 eligible.insert(name.clone());
             }
         }
@@ -73,9 +124,49 @@ impl Store {
     }
 }
 
+fn has_bootstrap_demand(db: &Connection, pool_id: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bootstrap_demand WHERE pool_id=?1)",
+        [pool_id],
+        |r| r.get(0),
+    )?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recorded_demand_stays_readable_under_a_wal_writer_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = Store::create(
+            &temp.path().join("wallet"),
+            &temp.path().join("key"),
+            1,
+            b"fixture",
+        )
+        .unwrap();
+        let reserves = test_support::reserves("2");
+        let existing = store
+            .ensure_capacity_group("existing", &reserves, Some(U256::from(1)), 0)
+            .unwrap();
+        let new = store
+            .ensure_capacity_group("new", &reserves, Some(U256::from(1)), 0)
+            .unwrap();
+        assert!(store.activate_bootstrap_demand(&existing).unwrap());
+        let writer = Connection::open(store.db.path().unwrap()).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        assert!(!store.activate_bootstrap_demand(&existing).unwrap());
+        assert!(!store.activate_bootstrap_demand(&new).unwrap());
+        assert!(!store.activate_bootstrap_demand(&new).unwrap());
+        assert_eq!(store.pending_bootstrap_demand.len(), 1);
+        assert!(!store.has_bootstrap_demand(&new).unwrap());
+        writer.execute_batch("ROLLBACK").unwrap();
+
+        assert!(!store.retry_bootstrap_demand());
+        assert!(store.has_bootstrap_demand(&new).unwrap());
+    }
 
     #[tokio::test]
     async fn concurrent_first_use_coalesces_and_cancelled_waiter_keeps_demand() {
@@ -136,6 +227,18 @@ mod tests {
                 .unwrap()
         );
         assert!(futures_util::poll!(&mut repeated).is_pending());
+        let writer = Connection::open(temp.path().join("wallet/state.sqlite")).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let retry_committed = store
+            .call({
+                let other = other.clone();
+                move |s| Ok(s.capacity_changes(&other))
+            })
+            .await
+            .unwrap();
+        let committed = retry_committed.notified();
+        tokio::pin!(committed);
+        committed.as_mut().enable();
         let (entered, accepted) = tokio::sync::oneshot::channel();
         let (release, wait) = std::sync::mpsc::channel();
         let caller = store.clone();
@@ -153,6 +256,29 @@ mod tests {
         waiter.abort();
         release.send(()).unwrap();
         assert!(waiter.await.unwrap_err().is_cancelled());
+        store
+            .call({
+                let other = other.clone();
+                move |s| {
+                    assert!(!s.has_bootstrap_demand(&other)?);
+                    assert!(s.pending_bootstrap_demand.contains(&other));
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        tokio::time::pause();
+        writer.execute_batch("ROLLBACK").unwrap();
+        // The blocking Store worker keeps Tokio from auto-advancing time.
+        // Let the supervisor arm the retry, then advance past it.
+        tokio::task::yield_now().await;
+        tokio::time::advance(RETRY_DELAY).await;
+        store.call(|_| Ok(())).await.unwrap();
+        tokio::time::advance(RETRY_DELAY).await;
+        tokio::time::resume();
+        tokio::time::timeout(std::time::Duration::from_secs(2), committed)
+            .await
+            .unwrap();
         store
             .call(move |s| {
                 assert!(s.has_bootstrap_demand(&other)?);
@@ -420,11 +546,20 @@ mod tests {
         };
         let destination = manager(participant.clone());
         let client = PaidClient::managed(destination.clone()).with_bootstrap(manager(bootstrap));
-        // A nonactivating capture cannot mask broken historical-credit discovery
-        // by creating fresh first-use demand before the owner starts.
-        let selected = local(client.capture_effective(false)).await.unwrap();
+        let external = rusqlite::Connection::open(dir.join("state.sqlite")).unwrap();
+        external.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let selected = local(client.capture_effective(true)).await.unwrap();
         assert!(Arc::ptr_eq(&selected.managed_pool().unwrap(), &destination));
         drop(selected);
+        external.execute_batch("ROLLBACK").unwrap();
+        let group = participant.clone();
+        store
+            .call(move |s| {
+                assert!(!s.has_bootstrap_demand(&group)?);
+                Ok(())
+            })
+            .await
+            .unwrap();
         let (requested, mut requests) = mpsc::unbounded_channel();
         let worker = FundingWorker::new(store.clone(), Unfunded(requested), 5)
             .with_bootstrap_participants(["participant".into(), "dormant".into()].into());

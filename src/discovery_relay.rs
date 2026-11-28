@@ -426,6 +426,9 @@ impl CatalogDependency {
                 "funding_disabled" => {
                     "Paid discovery relay wallet has no funded USDC wallets and automatic funding is disabled or unavailable; run 'wallet bootstrap --config FILE' or fund the relay wallet and restart"
                 }
+                "treasury_funding_stopped" => {
+                    "Paid discovery relay wallet has no funded USDC wallets and the funding worker stopped; restart the deployment to resume funding"
+                }
                 "funding_group_disabled" => {
                     "Paid discovery relay wallet group is disabled in configuration; enable the wallet group or configure an available relay wallet and restart"
                 }
@@ -458,6 +461,7 @@ impl CatalogDependency {
 pub(crate) struct CatalogReadiness {
     pub(crate) status: Option<tokio::sync::watch::Sender<CatalogDependency>>,
     pub(crate) can_allocate: bool,
+    pub(crate) funding_stopped: Option<tokio_util::sync::CancellationToken>,
     /// When false, the caller consumes `status` and owns deduplicated WARN logging.
     pub(crate) log_blocks: bool,
 }
@@ -466,6 +470,7 @@ impl Default for CatalogReadiness {
         Self {
             status: None,
             can_allocate: false,
+            funding_stopped: None,
             log_blocks: true,
         }
     }
@@ -598,8 +603,20 @@ impl Relay {
                     if RetryDisposition::from_error(&error) == RetryDisposition::DependencyWait =>
                 {
                     waiting_for_funds = true;
-                    self.report_dependency(&readiness, &mut reported_standalone_block)
-                        .await;
+                    let running = readiness
+                        .funding_stopped
+                        .as_ref()
+                        .filter(|stop| !stop.is_cancelled());
+                    let funding_stopped = readiness.funding_stopped.is_some() && running.is_none();
+                    if funding_stopped && matches!(self.client.discovery_ready().await, Ok(true)) {
+                        continue;
+                    }
+                    self.report_dependency(
+                        &readiness,
+                        funding_stopped,
+                        &mut reported_standalone_block,
+                    )
+                    .await;
                     #[cfg(test)]
                     if let Some(signal) = &self.state.lock().await.dependency_wait {
                         signal.notify_one();
@@ -615,6 +632,13 @@ impl Relay {
                     tokio::select! {
                         _ = notice => {},
                         _ = &mut relay_changed => {},
+                        _ = async {
+                            if let Some(running) = running {
+                                running.cancelled().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => {},
                     }
                 }
                 outcome => return outcome,
@@ -624,21 +648,26 @@ impl Relay {
     async fn report_dependency(
         &self,
         readiness: &CatalogReadiness,
+        funding_stopped: bool,
         reported_standalone_block: &mut Option<&'static str>,
     ) {
         // Advisory reporting must not terminate a recoverable capacity wait.
-        let needs_wallet = self
-            .client
-            .discovery_requires_creation()
-            .await
-            .unwrap_or(false);
-        let operator_required = !readiness.can_allocate && needs_wallet;
-        let relay_funding_blocked_reason = self
-            .client
-            .discovery_funding_obstruction()
-            .await
-            .ok()
-            .flatten();
+        let operator_required = !funding_stopped
+            && !readiness.can_allocate
+            && self
+                .client
+                .discovery_requires_creation()
+                .await
+                .unwrap_or(false);
+        let relay_funding_blocked_reason = if funding_stopped {
+            Some("treasury_funding_stopped")
+        } else {
+            self.client
+                .discovery_funding_obstruction()
+                .await
+                .ok()
+                .flatten()
+        };
         let updated = CatalogDependency {
             operator_required,
             waiting_for_relay_funds: true,

@@ -125,14 +125,13 @@ impl Store {
         if !item.archived {
             return capacity::funding_claim_present(&self.db, &item.job);
         }
-        if self.funding_restriction != super::super::restriction::FundingRestriction::Ordinary
-            || !configured.contains(&item.pool)
-        {
+        if self.funding_restriction != super::super::restriction::FundingRestriction::Ordinary {
             return Ok(false);
         }
-        let deferred = bootstrap.is_some_and(|policy| policy.deferred_groups.contains(&item.pool));
-        Ok((!deferred || self.bootstrap_funding_active(&item.pool_id)?)
-            && capacity::funding_claim_present(&self.db, &item.job)?)
+        Ok(
+            self.group_funding_active(configured, bootstrap, &item.pool_id, &item.pool)?
+                && capacity::funding_claim_present(&self.db, &item.job)?,
+        )
     }
 
     pub(crate) fn funding_refund_scan_pools(

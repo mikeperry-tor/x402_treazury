@@ -257,7 +257,7 @@ listener take precedence over automatic assignment.
 ## Sharing a payer during first use
 
 A bootstrap policy lets multiple listeners share one wallet group until each
-deferred group handles API traffic:
+deferred group receives its first positive credit.
 
 ```toml
 [wallet_bootstrap]
@@ -265,10 +265,10 @@ bootstrap_group = "general"
 deferred_groups = ["personal", "health", "financial"]
 ```
 
-The first validated API call on a deferred group's endpoint records demand for
-that group and schedules its first allocation on the
-[urgent refill tier](../wallet-rotation.md#early-rotation-and-refill-opportunities).
-Until the first credit, its calls use the bootstrap group's wallet and cap.
+The first validated API call assigned to a deferred group requests funding for
+that group. With automatic funding enabled, saved demand schedules the first
+allocation on the [urgent refill tier](../wallet-rotation.md#early-rotation-and-refill-opportunities).
+While sharing, calls use the bootstrap group's wallet and cap.
 
 Bootstrap lowers upfront funding costs, though calls made during bootstrap
 share a visible payer and timing, amounts, and request contents can still link

@@ -55,7 +55,7 @@ async fn requested_refresh_child() {
     let pool = f.pool.clone();
     let stop = CancellationToken::new();
     let stopped = stop.clone();
-    let running = tokio::spawn(async move { pool.run_reconciliation(stopped).await });
+    let running = tokio::spawn(async move { pool.run_reconciliation(stopped, None).await });
     tokio::time::timeout(Duration::from_secs(5), async {
         while f.status().await.balance_refresh_error.is_none() {
             tokio::task::yield_now().await;

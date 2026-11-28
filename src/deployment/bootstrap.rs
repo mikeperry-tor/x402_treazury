@@ -402,6 +402,9 @@ impl std::fmt::Display for StartupObstructed {
                 "preparation_or_swap_requires_review" => {
                     "transaction preparation or swap completion is unresolved; operator review is required"
                 }
+                "completed_uncredited_reserve_requires_replacement" => {
+                    "a completed reserve has no USDC credit; start serve to allow automatic reserve replacement"
+                }
                 _ => "funding cannot proceed; inspect the saved funding state",
             };
             write!(f, " {explanation} (job={job}, reason={reason});")?;

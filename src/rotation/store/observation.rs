@@ -80,8 +80,10 @@ impl StoreHandle {
         // Cleanup is best effort and never gates the actual observation.
         let Ok(retired) = self
             .call(move |s| {
-                let mut query =
-                    s.db.prepare_cached("SELECT role='RETIRED' FROM wallets WHERE id=?1")?;
+                let mut query = s.db.prepare_cached(
+                    "SELECT role='RETIRED' AND NOT EXISTS(SELECT 1 FROM funding_completed_credit_due c
+                        WHERE c.pool_id=w.pool_id AND c.wallet_id=w.id) FROM wallets w WHERE id=?1",
+                )?;
                 let mut retired = Vec::new();
                 for id in expired_failures {
                     if query

@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 // Keep this lookup rooted in current slots, followed by the unique wallet/job
 // binding. Historical allocations must not grow the serialized demand check.
 // CROSS JOIN preserves that access order even as the funding journal grows.
-const CURRENT_DEMAND: &str = "SELECT f.id,j.operation_id FROM pools p CROSS JOIN reserve_claims c ON c.pool_id=p.id CROSS JOIN funding_jobs f ON f.wallet_id=c.wallet_id AND f.pool_id=c.pool_id AND f.allocation_kind=c.slot AND f.claim_generation=c.generation CROSS JOIN funding_progress j ON j.job_id=f.id WHERE p.name=?1 AND p.enabled=1 AND c.enabled=1 AND f.state!='COMPLETE' AND f.readiness_requirement IS NULL";
+const CURRENT_DEMAND: &str = "SELECT f.id,j.operation_id,p.id FROM pools p CROSS JOIN reserve_claims c ON c.pool_id=p.id CROSS JOIN funding_jobs f ON f.wallet_id=c.wallet_id AND f.pool_id=c.pool_id AND f.allocation_kind=c.slot AND f.claim_generation=c.generation CROSS JOIN funding_progress j ON j.job_id=f.id WHERE p.name=?1 AND p.enabled=1 AND c.enabled=1 AND f.state!='COMPLETE' AND f.readiness_requirement IS NULL";
 
 const MAX_LOGGED_WALLETS: usize = 5;
 
@@ -214,8 +214,10 @@ impl Store {
         {
             return Ok(demand);
         }
-        if let Some(pools) = check_or_keep(&demand, self.stale_funding_expiry_pools(configured))?
-            && !pools.is_empty()
+        if let Some(pools) = check_or_keep(
+            &demand,
+            self.stale_funding_expiry_pools(configured, bootstrap),
+        )? && !pools.is_empty()
         {
             demand
                 .reasons
@@ -251,10 +253,22 @@ impl Store {
 
         let mut query = self.db.prepare(CURRENT_DEMAND)?;
         for name in configured {
+            let mut needs_activation =
+                bootstrap.is_some_and(|policy| policy.deferred_groups.contains(name));
             for entry in query.query_map([name], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
             })? {
-                let (id, operation) = entry?;
+                let (id, operation, pool) = entry?;
+                if needs_activation {
+                    if !self.bootstrap_funding_active(&pool)? {
+                        break;
+                    }
+                    needs_activation = false;
+                }
                 match self.funding_facts(&id, &operation) {
                     Ok(facts) if facts.new_funding_allowed => {
                         let condition = self
@@ -408,19 +422,18 @@ impl Store {
         }
         let treasury_source_pending = self.preparation_pending()?;
         let mut jobs = self.db.prepare(
-            "SELECT f.id, c.target FROM funding_jobs f JOIN wallets w ON w.id=f.wallet_id LEFT JOIN reserve_claims c ON c.pool_id=f.pool_id AND c.slot=f.allocation_kind AND c.generation=f.claim_generation AND c.wallet_id=f.wallet_id AND c.enabled=1 WHERE f.pool_id=?1 AND w.role='ALLOCATED' AND f.state!='COMPLETE' AND f.readiness_requirement IS NULL ORDER BY f.id",
+            "SELECT f.id, c.wallet_id IS NOT NULL FROM funding_jobs f JOIN wallets w ON w.id=f.wallet_id LEFT JOIN reserve_claims c ON c.pool_id=f.pool_id AND c.slot=f.allocation_kind AND c.generation=f.claim_generation AND c.wallet_id=f.wallet_id AND c.enabled=1 WHERE f.pool_id=?1 AND w.role='ALLOCATED' AND f.state!='COMPLETE' AND f.readiness_requirement IS NULL ORDER BY f.id",
         )?;
         let mut obstructed: Option<&'static str> = None;
-        let mut min_insufficient_target: Option<U256> = None;
         for entry in jobs.query_map([pool_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
         })? {
-            let (id, claim_target) = entry?;
+            let (id, claim_enabled) = entry?;
             let path = match self.startup_path(&id) {
                 Ok(path) => path,
                 Err(error) if error.is::<scheduling::FundingDecodeFailure>() => {
                     self.scope_funding_decode_failure(&id, error)?;
-                    if claim_target.is_some() {
+                    if claim_enabled {
                         obstructed.get_or_insert("funding_data_requires_review");
                     }
                     continue;
@@ -430,12 +443,12 @@ impl Store {
             // A disabled reserve claim cannot start new funding attempts; it
             // only keeps the pool waiting when an in-flight swap can still
             // settle and publish as RETAINED.
-            let Some(claim_target) = claim_target else {
+            if !claim_enabled {
                 if is_settling_claim(&path) {
                     return Ok(None);
                 }
                 continue;
-            };
+            }
             let closed_expired = path.facts.closed_source_expired();
             let disclosed_spend = !path.facts.source_never_disclosed()
                 && !closed_expired
@@ -458,12 +471,6 @@ impl Store {
                 super::bootstrap::StartupDisposition::Obstructed(reason) => {
                     if reason == "treasury_insufficient_spendable_funds" {
                         obstructed = Some(reason);
-                        if let Ok(target) = amount(&claim_target) {
-                            min_insufficient_target = Some(
-                                min_insufficient_target
-                                    .map_or(target, |current| current.min(target)),
-                            );
-                        }
                     } else {
                         obstructed.get_or_insert(reason);
                     }
@@ -473,7 +480,7 @@ impl Store {
         if let Some(reason) = obstructed {
             if self.funding_restriction == super::super::restriction::FundingRestriction::Ordinary
                 && self.funding_permits.is_none()
-                && self.has_actionable_vacant_claim(pool_id, reason, min_insufficient_target)?
+                && super::early_rotation::has_refill_vacancy(&self.db, pool_id)?
             {
                 return Ok(None);
             }
@@ -494,36 +501,6 @@ impl Store {
                 Ok(Some("qualification_funding_denied"))
             }
         }
-    }
-
-    fn has_actionable_vacant_claim(
-        &self,
-        pool_id: &str,
-        obstructed_reason: &str,
-        min_insufficient_target: Option<U256>,
-    ) -> Result<bool> {
-        let mut vacant = self.db.prepare(
-            "SELECT target FROM reserve_claims WHERE pool_id=?1 AND enabled=1 AND wallet_id IS NULL",
-        )?;
-        let mut rows = vacant.query([pool_id])?;
-        while let Some(row) = rows.next()? {
-            if obstructed_reason != "treasury_insufficient_spendable_funds" {
-                return Ok(true);
-            }
-            let Some(min_target) = min_insufficient_target else {
-                continue;
-            };
-            if row
-                .get_ref(0)?
-                .as_str()
-                .ok()
-                .and_then(|value| amount(value).ok())
-                .is_some_and(|target| target < min_target)
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 
     #[cfg(test)]
@@ -1066,6 +1043,46 @@ mod tests {
         );
         assert!(three.summary().ends_with("(+2 other pending tasks)"));
     }
+    #[test]
+    fn catalog_obstruction_accounts_for_replaceable_completed_reserve() {
+        use crate::rotation::error::FundingCondition;
+        let (_dir, mut store) = fixture();
+        let pool = crate::rotation::test_capacity::declare_and_allocate!(
+            store,
+            "bootstrap",
+            crate::rotation::test_capacity::two_reserves("5"),
+            Some(U256::from(1_000_000u64)),
+            0
+        )
+        .unwrap();
+        let jobs = store.funding_jobs().unwrap();
+        let large = jobs
+            .iter()
+            .find(|job| store.funding_wallet_type(&job.id).unwrap() == "large")
+            .unwrap();
+        let small = jobs.iter().find(|job| job.id != large.id).unwrap();
+        store
+            .observe_funding_condition(
+                &large.id,
+                &large.operation_id,
+                Some(FundingCondition::AmountLimit),
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE funding_jobs SET state='COMPLETE' WHERE id=?1",
+                [&small.id],
+            )
+            .unwrap();
+        assert!(store.pool_funding_obstruction(&pool).unwrap().is_none());
+        prepared(&mut store, small, true);
+        assert_eq!(
+            store.pool_funding_obstruction(&pool).unwrap(),
+            Some("funding_policy_requires_review")
+        );
+    }
+
     #[test]
     fn observation_demand_bounds_logged_wallet_names() {
         let mut demand = TreasuryObservationDemand::from_reason(TreasurySyncReason::WalletFunding);
@@ -1684,29 +1701,30 @@ mod tests {
             Some("funding_data_requires_review")
         );
 
-        // With InsufficientFunds on a two-reserve pool (small=$5, large=$20):
-        // a vacant smaller claim ($5) can still succeed when large ($20) hit
-        // InsufficientFunds, whereas a vacant larger claim ($20) cannot clear
-        // InsufficientFunds already observed on small ($5).
+        // Equal floors can yield different selected amounts. The unassessed
+        // sibling remains a funding path until it has its own observation.
         let (_dir9, mut size_store) = fixture();
         let mut two = crate::rotation::test_capacity::two_reserves("5");
-        two.large = Some(crate::rotation::config::ReserveConfig {
-            funding_amount_usdc: Some("20".into()),
-            min_funding_amount_usdc: None,
-            max_funding_amount_usdc: None,
-        });
+        two.small = crate::rotation::config::ReserveConfig {
+            funding_amount_usdc: None,
+            min_funding_amount_usdc: Some("5".into()),
+            max_funding_amount_usdc: Some("20".into()),
+        };
         let size_pool = size_store
             .ensure_capacity_group("size_pool", &two, Some(U256::from(1_000_000u64)), 0)
             .unwrap();
-        let large_id = size_store
-            .allocate_capacity_kind(&size_pool, super::super::AllocationKind::Large, true)
+        let small_id = size_store
+            .allocate_capacity_kind(&size_pool, super::super::AllocationKind::Small, true)
             .unwrap()
             .unwrap();
-        let large_job = size_store.funding_job(&large_id).unwrap().unwrap();
+        let small = size_store.funding_job(&small_id).unwrap().unwrap();
+        size_store
+            .select_quote_terms_for_attempt(&small.id, &small.operation_id, "20000000")
+            .unwrap();
         size_store
             .observe_funding_condition(
-                &large_job.id,
-                &large_job.operation_id,
+                &small.id,
+                &small.operation_id,
                 Some(crate::rotation::error::FundingCondition::InsufficientFunds),
             )
             .unwrap();
@@ -1714,50 +1732,28 @@ mod tests {
             size_store.pool_funding_obstruction(&size_pool).unwrap(),
             None
         );
-        // Now test small ($5) InsufficientFunds with vacant large ($20): obstructed.
-        let (_dir10, mut small_short_store) = fixture();
-        let small_short_pool = small_short_store
-            .ensure_capacity_group("small_short", &two, Some(U256::from(1_000_000u64)), 0)
-            .unwrap();
-        let small_only_id = small_short_store
-            .allocate_capacity_kind(&small_short_pool, super::super::AllocationKind::Small, true)
+
+        size_store.fill_funding_vacancies("size_pool").unwrap();
+        let large = size_store
+            .funding_jobs()
             .unwrap()
+            .into_iter()
+            .find(|job| job.id != small.id)
             .unwrap();
-        let small_only_job = small_short_store
-            .funding_job(&small_only_id)
-            .unwrap()
-            .unwrap();
-        small_short_store
+        assert_eq!(
+            size_store.pool_funding_obstruction(&size_pool).unwrap(),
+            None
+        );
+        size_store
             .observe_funding_condition(
-                &small_only_job.id,
-                &small_only_job.operation_id,
+                &large.id,
+                &large.operation_id,
                 Some(crate::rotation::error::FundingCondition::InsufficientFunds),
             )
             .unwrap();
         assert_eq!(
-            small_short_store
-                .pool_funding_obstruction(&small_short_pool)
-                .unwrap(),
+            size_store.pool_funding_obstruction(&size_pool).unwrap(),
             Some("treasury_insufficient_spendable_funds")
-        );
-        // Raising the obstructed small claim's configured reserve target above
-        // the vacant large slot ($30 > $20) uses the current reserve_claims
-        // floor rather than the historical funding_jobs.target ($5), so the
-        // smaller vacant claim ($20) can still progress.
-        let mut resized = two.clone();
-        resized.small = crate::rotation::config::ReserveConfig {
-            funding_amount_usdc: Some("30".into()),
-            min_funding_amount_usdc: None,
-            max_funding_amount_usdc: None,
-        };
-        small_short_store
-            .ensure_capacity_group("small_short", &resized, Some(U256::from(1_000_000u64)), 0)
-            .unwrap();
-        assert_eq!(
-            small_short_store
-                .pool_funding_obstruction(&small_short_pool)
-                .unwrap(),
-            None
         );
 
         // Disabled claims with non-settling states (expired or refunded) must
@@ -2058,6 +2054,7 @@ mod tests {
                 .pool_shortfall_is_degraded("financial", Some(&policy))
                 .unwrap()
         );
+        assert!(store.activate_bootstrap_demand(&fin_job.pool_id).unwrap());
         let demand = store
             .treasury_observation_demand(&["financial".to_owned()], Some(&policy))
             .unwrap();
@@ -2109,6 +2106,14 @@ mod tests {
             deferred_groups: vec!["financial".to_owned()],
         };
         let groups = vec!["financial".to_owned()];
+
+        assert!(
+            store
+                .treasury_observation_demand(&groups, Some(&policy))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(store.activate_bootstrap_demand(&financial).unwrap());
 
         // While general has a funded wallet and financial has no initial credit,
         // financial is NOT degraded (stays INFO / reserve shortfall).

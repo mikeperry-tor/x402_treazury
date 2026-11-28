@@ -160,6 +160,10 @@ impl FundingFacts {
                         || self.source_submission.is_some()
                         || self.source_attempts > 0)))
     }
+    pub(crate) fn credited_source_settlement_due(&self) -> bool {
+        self.initial_credit_recorded
+            && (self.claim_fulfilled || (!self.source_pending && !self.preparation_accepted))
+    }
     pub fn status_needed(&self) -> bool {
         !self.source_never_disclosed()
             && self.accepted_quote
@@ -385,7 +389,11 @@ impl Store {
             if let Err(error) =
                 replacement.and_then(|()| self.allocate_capacity_kind(&pool, kind, true))
             {
+                let busy = super::database_busy(&error);
                 failure.get_or_insert(error);
+                if busy {
+                    break;
+                }
             }
         }
         match failure {
@@ -898,6 +906,8 @@ impl Store {
         operation: &str,
         phase_reconciliation_due: bool,
     ) -> Result<Option<(FundingJob, FundingFacts)>> {
+        #[cfg(test)]
+        self.inventory_read_fault(super::inventory::Read::FundingSettlement)?;
         if phase_reconciliation_due {
             self.reconcile_funding_phase(job, operation)?;
         }
@@ -1125,7 +1135,7 @@ pub(super) fn finish_if_proven(
     let resolved_outgoing = close_fulfilled_source(tx, operation)?.resolved_outgoing;
     let fulfilled = claim_succeeded(tx, operation)?;
     if fulfilled {
-        tx.execute("UPDATE funding_progress SET phase='\"VERIFYING_CREDIT\"',last_error=NULL WHERE job_id=?1 AND operation_id=?2", params![job,operation])?;
+        tx.execute("UPDATE funding_progress SET phase=CASE WHEN EXISTS(SELECT 1 FROM funding_jobs f WHERE f.id=?1 AND f.state='COMPLETE') THEN '\"COMPLETE\"' ELSE '\"VERIFYING_CREDIT\"' END,last_error=NULL WHERE job_id=?1 AND operation_id=?2", params![job,operation])?;
     }
     let outcome = if ready && correlation.as_deref() == Some(operation) && fulfilled {
         Some("SUCCESS")
@@ -1186,12 +1196,18 @@ fn derive_operation_phase(db: &Connection, job: &str, operation: &str) -> Result
 }
 
 /// Source work and bridge delivery are independent original obligations.
-/// NEAR terminal outcomes dispose of delivery; local source expiry alone does not.
+/// A successful delivery needs its first observed Base credit.
 pub fn destination_obligation_pending(db: &Connection, wallet: &str) -> Result<bool> {
     let credited = initial_credit_recorded(db, wallet)?;
     if !credited
         && db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM funding_jobs WHERE wallet_id=?1 AND state!='COMPLETE')",
+            "SELECT EXISTS(
+                SELECT 1 FROM funding_jobs f WHERE f.wallet_id=?1 AND (
+                    f.state!='COMPLETE' OR EXISTS(
+                        SELECT 1 FROM funding_completed_credit_due c WHERE c.pool_id=f.pool_id AND c.id=f.id
+                    )
+                )
+            )",
             [wallet],
             |r| r.get::<_, bool>(0),
         )?
@@ -2508,6 +2524,45 @@ mod completion_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn vacant_slots_share_one_busy_write_wait() {
+        use std::cell::Cell;
+        thread_local! {
+            static BUSY_WRITES: Cell<usize> = const { Cell::new(0) };
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state");
+        let mut store = Store::create(&path, &dir.path().join("key"), 1, b"fixture").unwrap();
+        store
+            .ensure_capacity_group(
+                "pool",
+                &crate::rotation::test_capacity::two_reserves("4"),
+                Some(U256::from(1_000_000)),
+                0,
+            )
+            .unwrap();
+        store
+            .db
+            .busy_handler(Some(|_| {
+                BUSY_WRITES.set(BUSY_WRITES.get() + 1);
+                false
+            }))
+            .unwrap();
+
+        let writer = rusqlite::Connection::open(path.join("state.sqlite")).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(super::super::database_busy(
+            &store.fill_funding_vacancies("pool").unwrap_err()
+        ));
+        assert_eq!(BUSY_WRITES.get(), 1);
+        assert!(store.funding_jobs().unwrap().is_empty());
+
+        writer.execute_batch("ROLLBACK").unwrap();
+        store.fill_funding_vacancies("pool").unwrap();
+        assert_eq!(store.funding_jobs().unwrap().len(), 2);
     }
 
     #[test]
@@ -4548,9 +4603,20 @@ mod completion_tests {
                 terminal != SwapStatus::Success,
                 "negative outcomes retain current-operation polling until refund receipt"
             );
-            assert!(
-                !destination_obligation_pending(&store.db, &job.wallet_id).unwrap(),
-                "current terminal report supersedes archived unknown flags for same operation"
+            assert_eq!(
+                destination_obligation_pending(&store.db, &job.wallet_id).unwrap(),
+                terminal == SwapStatus::Success,
+                "only a successful delivery still awaits Base credit"
+            );
+            assert_eq!(
+                super::super::reserve_replacement::replaceable_blocked_job(
+                    &store.db,
+                    &job.pool_id,
+                    "small",
+                )
+                .unwrap()
+                .as_deref(),
+                (terminal != SwapStatus::Success).then_some(job.id.as_str()),
             );
             assert_eq!(
                 store
@@ -4568,8 +4634,70 @@ mod completion_tests {
                     .unwrap()
             );
             assert_eq!(store.destination_requirement(&job.id).unwrap().amount, "10");
+            assert!(!destination_obligation_pending(&store.db, &job.wallet_id).unwrap());
             assert_eq!(store.operation(&job.operation_id).unwrap().attempts, 1);
         }
+    }
+
+    #[test]
+    fn historical_completion_observes_archived_success_on_a_retained_wallet() {
+        use crate::rotation::near::SwapStatus;
+
+        let (_dir, mut store, original) = fixture();
+        let current = expired_replacement(&mut store, &original);
+        store
+            .db
+            .execute(
+                "UPDATE funding_jobs SET state='COMPLETE' WHERE id=?1",
+                [&current.id],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE wallets SET role='RETAINED',balance='0' WHERE id=?1",
+                [&current.wallet_id],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE reserve_claims SET wallet_id=NULL WHERE wallet_id=?1",
+                [&current.wallet_id],
+            )
+            .unwrap();
+        store
+            .record_provider_outcome(
+                &original.id,
+                &original.operation_id,
+                &SwapStatus::Success,
+                3,
+            )
+            .unwrap();
+
+        let work = store
+            .funding_work_page("", store.funding_work_boundary().unwrap())
+            .unwrap()
+            .into_iter()
+            .find(|(id, _)| id == &current.id)
+            .unwrap()
+            .1
+            .unwrap();
+        assert_eq!(work.job.operation_id, current.operation_id);
+        assert!(work.facts.claim_fulfilled && work.facts.credit_needed());
+        assert!(!work.facts.provider_success && !work.facts.new_funding_allowed);
+        assert!(destination_obligation_pending(&store.db, &current.wallet_id).unwrap());
+        assert!(
+            !store
+                .retirement_eligible(&current.pool_id, &current.wallet_id)
+                .unwrap()
+        );
+        let observed = store.observation_page(&current.pool_id, -1, true).unwrap();
+        let recipient = observed
+            .into_iter()
+            .find(|row| row.wallet.as_deref() == Some(current.wallet_id.as_str()))
+            .unwrap();
+        assert!(recipient.work.unwrap().scalar_requested);
     }
 
     #[test]

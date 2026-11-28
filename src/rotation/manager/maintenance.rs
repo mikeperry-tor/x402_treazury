@@ -46,21 +46,26 @@ impl ManagedPool {
         let pool = self.clone();
         tokio::spawn(async move {
             let _owner = owner;
-            pool.maintenance(CancellationToken::new(), true).await
+            pool.maintenance(CancellationToken::new(), true, None).await
         })
         .await
         .context("reconciliation owner stopped")?
     }
-    pub(crate) async fn run_reconciliation(&self, stop: CancellationToken) -> Result<()> {
+    pub(crate) async fn run_reconciliation(
+        &self,
+        stop: CancellationToken,
+        funding_stopped: Option<CancellationToken>,
+    ) -> Result<()> {
         loop {
             if stop.is_cancelled() {
                 return Ok(());
             }
             let pool = self.clone();
             let stopped = stop.clone();
+            let funding_stopped = funding_stopped.clone();
             let owner = tokio::spawn(async move {
                 let _owner = tokio::select! { _=stopped.cancelled()=>return Ok(()), owner=pool.reconciliation.clone().lock_owned()=>owner };
-                pool.maintenance(stopped, false).await
+                pool.maintenance(stopped, false, funding_stopped).await
             });
             match owner.await {
                 Ok(result) => return result,
@@ -74,7 +79,12 @@ impl ManagedPool {
             tokio::select! { _=stop.cancelled()=>return Ok(()), _=tokio::time::sleep(CADENCE)=>{} }
         }
     }
-    async fn maintenance(&self, stop: CancellationToken, one_pass: bool) -> Result<()> {
+    async fn maintenance(
+        &self,
+        stop: CancellationToken,
+        one_pass: bool,
+        funding_stopped: Option<CancellationToken>,
+    ) -> Result<()> {
         #[cfg(test)]
         if let Some(hook) = &self.reconciliation_test_hook {
             hook();
@@ -99,6 +109,15 @@ impl ManagedPool {
         });
         let mut pending_cursor = -1;
         let mut startup_ready = one_pass;
+        let mut observe_credit = funding_stopped
+            .as_ref()
+            .is_none_or(CancellationToken::is_cancelled);
+        let funding_exit = async {
+            if let Some(stopped) = &funding_stopped {
+                stopped.cancelled().await;
+            }
+        };
+        tokio::pin!(funding_exit);
         let network = crate::network::global();
         let socks = network.wait_for_startup_socks();
         tokio::pin!(socks);
@@ -151,9 +170,10 @@ impl ManagedPool {
                 });
             if !one_pass {
                 let pool = self.pool.clone();
+                let credit_ready = startup_ready && observe_credit;
                 let pending = read_result(
                     self.store
-                        .call(move |s| s.observation_page(&pool, pending_cursor))
+                        .call(move |s| s.observation_page(&pool, pending_cursor, credit_ready))
                         .await,
                     &mut first_error,
                 )?
@@ -259,6 +279,10 @@ impl ManagedPool {
             tokio::select! {
                 _=stop.cancelled()=>break,
                 _=&mut socks, if !startup_ready => startup_ready=true,
+                _=&mut funding_exit, if !observe_credit => {
+                    observe_credit = true;
+                    pending_cursor = -1;
+                }
                 _=&mut changed=>{},
                 Some(done)=reads.next(),if !reads.is_empty()=>{
                     if let Some(id)=&done.id { active.remove(id); }
@@ -270,8 +294,10 @@ impl ManagedPool {
                             tracing::debug!(category=%super::super::base::safe_diagnostic(&error),"Wallet balance refresh will retry after storage contention");
                         } else if error.downcast_ref::<rusqlite::Error>().is_some() {
                             return Err(error);
+                        } else if one_pass {
+                            tracing::warn!(category=%super::super::base::safe_diagnostic(&error),"Advisory balance observation did not complete in this pass");
                         } else {
-                            tracing::warn!(category=%super::super::base::safe_diagnostic(&error),"advisory balance observation unavailable; independent payment service continues");
+                            tracing::debug!(category=%super::super::base::safe_diagnostic(&error),"Advisory balance observation unavailable; recurring work keeps its retry cadence");
                         }
                         first_error.get_or_insert(error);
                     }

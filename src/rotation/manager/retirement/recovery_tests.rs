@@ -89,7 +89,7 @@ async fn concurrent_canonical_publication_owns_retirement_completion_in_both_dir
         tokio::time::advance(Duration::from_secs(61)).await;
         let group = f.pool.pool.clone();
         f.store
-            .call(move |s| s.observation_page(&group, -1).map(|_| ()))
+            .call(move |s| s.observation_page(&group, -1, false).map(|_| ()))
             .await
             .unwrap();
         if newer_latest_high {
@@ -159,7 +159,7 @@ async fn malformed_stored_capture_stops_its_request_while_healthy_sibling_retire
         tokio::time::advance(Duration::from_secs(600)).await;
         let group = f.pool.pool.clone();
         f.store
-            .call(move |s| s.observation_page(&group, -1).map(|_| ()))
+            .call(move |s| s.observation_page(&group, -1, false).map(|_| ()))
             .await
             .unwrap();
         assert!(f.pool.retire_wallet(f.wallet.clone()).await.is_err());
@@ -388,7 +388,7 @@ async fn proof_failure_backoff_survives_scalar_success_and_independent_wallet_pr
         let group = f.pool.pool.clone();
         f.store
             .call(move |s| {
-                s.observation_page(&group, -1)?;
+                s.observation_page(&group, -1, false)?;
                 Ok(())
             })
             .await
@@ -466,7 +466,7 @@ async fn replacing_maintenance_owner_joins_detached_authorization_work() {
     let first = {
         let pool = f.pool.clone();
         let stop = first_stop.clone();
-        tokio::spawn(async move { pool.run_reconciliation(stop).await })
+        tokio::spawn(async move { pool.run_reconciliation(stop, None).await })
     };
     entered.notified().await;
     f.rpc.started.notified().await;
@@ -477,7 +477,7 @@ async fn replacing_maintenance_owner_joins_detached_authorization_work() {
     let second = {
         let pool = f.pool.clone();
         let stop = second_stop.clone();
-        tokio::spawn(async move { pool.run_reconciliation(stop).await })
+        tokio::spawn(async move { pool.run_reconciliation(stop, None).await })
     };
     entered.notified().await;
     for _ in 0..100 {

@@ -1289,9 +1289,11 @@ impl Deployment {
                         wallets: self.wallet_resolution.wallets.clone(),
                         funding: f.clone(),
                     };
-                    owner.configure_funding_discovery(
-                        crate::rotation::funding::FundingBackend::allocation_groups(&backend),
-                    );
+                    let mut funding_groups =
+                        crate::rotation::funding::FundingBackend::allocation_groups(&backend);
+                    funding_groups
+                        .retain(|name| only_wallets.is_none_or(|selected| selected.contains(name)));
+                    owner.configure_funding_discovery(funding_groups);
                     let bootstrap_policy = (!crate::qualification::active())
                         .then(|| self.wallet_resolution.bootstrap.clone())
                         .flatten();
@@ -2425,7 +2427,7 @@ impl RunningDeployment {
         let runtime = self
             .runtime
             .with_foreign_receive_observer(direct_observer.clone());
-        let (treasury_task, funding_task, _funding_stopped, retained_runtime) = match runtime {
+        let (treasury_task, funding_task, funding_stopped, retained_runtime) = match runtime {
             ManagedRuntime::Treasury(treasury) => {
                 let TreasuryRuntime {
                     owner,
@@ -2507,8 +2509,9 @@ impl RunningDeployment {
         }
         for pool in self.managed_pools {
             let stopped = reconciliation_stop.clone();
+            let funding_stopped = funding_stopped.clone();
             reconciliation.spawn(async move {
-                if let Err(error) = pool.run_reconciliation(stopped).await {
+                if let Err(error) = pool.run_reconciliation(stopped, funding_stopped).await {
                     tracing::warn!(category = %crate::rotation::base::safe_diagnostic(&error), "background reconciliation owner stopped; unresolved obligations remain durable");
                 }
             });
@@ -2581,7 +2584,11 @@ impl RunningDeployment {
         let _deferred_on_drop = deferred_stop.clone().drop_guard();
         let deferred_relays = self.deferred.relays();
         let refresh_manager = self.deferred.refresh_manager();
-        let deferred_task = tokio::spawn(self.deferred.run(deferred_stop.clone()));
+        let deferred_task = tokio::spawn(
+            self.deferred
+                .with_funding_stop(funding_stopped.clone())
+                .run(deferred_stop.clone()),
+        );
         let mut startup_announcement =
             Box::pin(readiness::announce(self.startup_catalogs, listening));
         let mut announcement_finished = false;

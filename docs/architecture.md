@@ -225,13 +225,14 @@ When `[wallet_bootstrap]` is configured, participating managed groups pay
 through the bootstrap group until each destination group records its first
 positive initial USDC credit.
 
-- The trusted API boundary validates arguments and permissions, records durable
-  UUID-bound first-use demand (even on free calls or cache hits), and captures
-  one effective wallet group before unsigned dispatch. Discovery, catalogs,
+- The trusted API boundary validates arguments and permissions, requests
+  first-use demand for the group's saved ID (even on free calls or cache hits),
+  and captures one wallet group before unsigned dispatch. Discovery, catalogs,
   pricing, registration, and help do not activate demand.
-- Activation wakes the background funding owner to arm a
-  [refill timer](wallet-rotation.md#early-rotation-and-refill-opportunities)
-  while the API call proceeds.
+- Saving first-use demand wakes the background funding owner to arm a
+  [refill timer](wallet-rotation.md#early-rotation-and-refill-opportunities).
+  The [first-use policy](wallet-rotation.md#first-use-bootstrap-participants)
+  explains how the Store handles contention while the API call proceeds.
 - Once a destination group records any positive initial credit (even partial or
   on a now-retired wallet), it switches permanently to its own wallet and cap
   across restarts; depletion or refunds never revert it to bootstrap.

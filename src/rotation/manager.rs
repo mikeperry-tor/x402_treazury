@@ -148,10 +148,11 @@ impl ManagedPool {
         let credited = self
             .store
             .call(move |store| {
-                if activate {
+                let credited = store.has_initial_credit(&destination)?;
+                if activate && !credited {
                     store.activate_bootstrap_demand(&destination)?;
                 }
-                store.has_initial_credit(&destination)
+                Ok(credited)
             })
             .await?;
         let selected = if credited { self } else { bootstrap };

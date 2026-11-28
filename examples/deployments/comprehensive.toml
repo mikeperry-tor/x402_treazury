@@ -22,9 +22,9 @@
 # Separate wallets/circuits do not hide identifying terms in API request content.
 version = 1
 
-# Fund web first. The first valid company/social/toolbox API call records demand;
+# Fund web first. The first valid company/social/toolbox API call requests funding;
 # company starts funding after the urgent refill delay while calls proceed.
-# Cap refusals still record demand. Even tiny first credit
+# Cap refusals still request funding. Even tiny first credit
 # permanently hands later calls to company; depletion never returns them to web.
 # A company group credited in an earlier run uses its own payer immediately.
 # Comment out this entire table to fund both groups normally and avoid payer sharing
