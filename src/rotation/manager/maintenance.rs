@@ -349,8 +349,15 @@ impl ManagedPool {
     async fn read_balance(&self, id: String) -> Completion {
         let result = self
             .store
-            .observe_balance(self.pool.clone(), id.clone(), self.base.clone())
+            .observe_managed_balance(
+                self.pool.clone(),
+                id.clone(),
+                self.base.clone(),
+                &CancellationToken::new(),
+            )
             .await
+            .expect("the balance waiter was not cancelled")
+            .result
             .map(|_| ());
         let retirement = self
             .retire_wallet(id.clone())

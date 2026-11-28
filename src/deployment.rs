@@ -1151,6 +1151,9 @@ impl Deployment {
             let auto_fund = self.config.funding.as_ref().is_some_and(|f| f.auto_fund) && capabilities.funding_available();
             if let ManagedSetup::Treasury(treasury) = &mut capabilities {
                 treasury.owner.configure_sync(treasury.source.sync_settings.clone());
+                treasury.owner.configure_confirmed_source_recheck(
+                    self.config.funding.as_ref().map(|funding| funding.swap_timeout_seconds),
+                );
             }
             install_funding_restrictions(&store, restriction, auto_fund)
                 .await?;

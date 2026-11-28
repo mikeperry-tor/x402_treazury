@@ -100,8 +100,7 @@ impl Store {
             )?
             .collect::<rusqlite::Result<_>>()?)
     }
-    /// Clear only the pending request when this read starts. A failure during the
-    /// network read sets it again, requiring a later read without a revision layer.
+    /// Keep pending demand discoverable until a result is published.
     pub(crate) fn begin_balance(&mut self, pool: &str, wallet: &str) -> Result<String> {
         let tx = self.db.transaction()?;
         let address: Option<String> = tx
@@ -118,7 +117,11 @@ impl Store {
             })?;
         let address = address.context(AdvisoryIdentityUnavailable)?;
         let deferred = self.deferred_balance_refreshes.contains(wallet);
-        tx.execute("UPDATE wallets SET refresh_pending=0,low_balance=CASE WHEN ?2 THEN 1 ELSE low_balance END WHERE id=?1", params![wallet, deferred])?;
+        tx.execute(
+            "UPDATE wallets SET refresh_pending=0,
+                low_balance=CASE WHEN refresh_pending=1 OR ?2 THEN 1 ELSE low_balance END WHERE id=?1",
+            params![wallet, deferred],
+        )?;
         tx.commit()?;
         self.deferred_balance_refreshes.remove(wallet);
         Ok(address)

@@ -2,7 +2,9 @@
 use super::*;
 use crate::rotation::{
     base::BaseRpc,
-    funding::{Backend, FundingBackend},
+    funding::{
+        Backend, FundingBackend, FundingObservations, FundingWorker, Observations, QuoteRequest,
+    },
     near::NearClient,
 };
 use axum::{Json, Router, routing::post};
@@ -14,6 +16,53 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
+
+// This fixture supplies saved quote terms and uses the production observation
+// and treasury owners for every scheduled credit and preparation.
+struct DiscoveryBackend(Backend);
+
+impl FundingBackend for DiscoveryBackend {
+    type Observations = Observations;
+
+    fn observations(&self) -> Observations {
+        self.0.observations()
+    }
+
+    async fn quote_prerequisite(&mut self, _: &FundingJob) -> Result<QuoteRequest> {
+        anyhow::bail!("fixture only uses saved quotes")
+    }
+
+    async fn prepare(&mut self, job: &FundingJob, quote: &Quote) -> Result<()> {
+        self.0
+            .treasury
+            .prepare(request(job, quote.deadline))
+            .await?;
+        Ok(())
+    }
+
+    async fn submit(&mut self, _: &FundingJob) -> Result<()> {
+        anyhow::bail!("fixture does not submit managed deposits")
+    }
+
+    async fn reconcile(&mut self, _: &FundingJob) -> Result<bool> {
+        anyhow::bail!("fixture has no managed deposits to reconcile")
+    }
+}
+
+fn discovery_backend(
+    treasury: actor::TreasuryHandle,
+    store: StoreHandle,
+    base: BaseRpc,
+) -> DiscoveryBackend {
+    DiscoveryBackend(Backend {
+        treasury,
+        store,
+        near: NearClient::synthetic_at("http://127.0.0.1:1").unwrap(),
+        base,
+        wallets: BTreeMap::new(),
+        funding: serde_json::from_value(json!({"base_rpc_url_env":"BASE"})).unwrap(),
+    })
+}
 
 // Count transport construction even when a connection carries no RPC.
 struct CountingListener {
@@ -106,10 +155,14 @@ async fn check_preparation_probes(actor: bool, matching_chain: bool) {
     let identity = crate::network::IsolationId::treasury(&treasury_id);
     let database = dir.path().join("state/state.sqlite");
     let pool = job.pool_id.clone();
+    let wallet = job.wallet_id.clone();
+    let publisher = store.clone();
     let app = Router::new().fallback(move |uri: axum::http::Uri| {
         let calls = recorded.clone();
         let database = database.clone();
         let pool = pool.clone();
+        let wallet = wallet.clone();
+        let publisher = publisher.clone();
         let identity = identity.clone();
         async move {
             let method = uri.path().rsplit('/').next().unwrap().to_owned();
@@ -127,11 +180,17 @@ async fn check_preparation_probes(actor: bool, matching_chain: bool) {
                     message.push(0x38);
                     protobuf_varint(u64::from(height), &mut message);
                     if !actor && matching_chain {
-                        // Revoke current authority after the initial Store check.
-                        // No Store handle is retained by this endpoint fixture.
-                        rusqlite::Connection::open(database)
-                            .unwrap()
-                            .execute("UPDATE pools SET enabled=0 WHERE id=?1", [pool])
+                        // Publish positive credit after the initial Store check,
+                        // while the source waits for its canonical preflight.
+                        publisher
+                            .call(move |s| {
+                                s.finish_balance(
+                                    &pool,
+                                    &wallet,
+                                    Some(alloy_primitives::U256::from(1)),
+                                )
+                            })
+                            .await
                             .unwrap();
                     }
                 }
@@ -144,6 +203,10 @@ async fn check_preparation_probes(actor: bool, matching_chain: bool) {
                     // Force a subsequent factory call to create a new transport.
                     // The current canonical-validation request retains its clone.
                     crate::network::global().release_grpc(&identity).await;
+                    rusqlite::Connection::open(database)
+                        .unwrap()
+                        .execute("UPDATE pools SET enabled=0 WHERE id=?1", [pool])
+                        .unwrap();
                 }
                 _ => panic!("unexpected preparation RPC: {method}"),
             }
@@ -171,7 +234,6 @@ async fn check_preparation_probes(actor: bool, matching_chain: bool) {
         connections: connections.clone(),
     };
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let (base, base_calls, base_server) = base_fixture(1).await;
     let mut remaining_owner = Some(owner);
     let error = if actor {
         let (handle, commands) = actor::channel();
@@ -187,11 +249,7 @@ async fn check_preparation_probes(actor: bool, matching_chain: bool) {
             sender,
             stop.clone(),
         ));
-        let error = handle
-            .prepare_funding(request(&job, deadline), base)
-            .await
-            .err()
-            .unwrap();
+        let error = handle.prepare(request(&job, deadline)).await.err().unwrap();
         // A second local rejection remains available through the same healthy
         // owner, without another canonical probe or accepted calculation.
         let mut invalid = request(&job, deadline);
@@ -215,10 +273,6 @@ async fn check_preparation_probes(actor: bool, matching_chain: bool) {
         "preparation must not open another connection after canonical validation"
     );
     assert_eq!(
-        base_calls.load(Ordering::SeqCst),
-        usize::from(actor && matching_chain)
-    );
-    assert_eq!(
         *calls.lock().unwrap(),
         if actor && matching_chain {
             vec!["GetLightdInfo", "GetLatestBlock"]
@@ -238,20 +292,20 @@ async fn check_preparation_probes(actor: bool, matching_chain: bool) {
             )?;
             let facts = s.funding_facts(&job.id, &job.operation_id)?;
             assert!(!facts.preparation_accepted && !facts.source_pending);
-            assert_eq!(facts.initial_credit_recorded, actor && matching_chain);
+            assert_eq!(facts.initial_credit_recorded, !actor && matching_chain);
             assert!(!s.status()?.outgoing_pending && s.status()?.treasury_operations.is_empty());
             Ok(())
         })
         .await
         .unwrap();
+    server.abort();
+    let _ = server.await;
     drop(store);
     if let Some(task) = error.1 {
         task.await.unwrap().unwrap();
     } else {
         remaining_owner.unwrap().close().await.unwrap();
     }
-    server.abort();
-    base_server.abort();
 }
 
 fn protobuf_varint(mut value: u64, output: &mut Vec<u8>) {
@@ -263,7 +317,7 @@ fn protobuf_varint(mut value: u64, output: &mut Vec<u8>) {
 }
 
 #[tokio::test]
-async fn destination_discovery_follows_sdk_spendability_and_prevents_another_deposit() {
+async fn destination_discovery_consumes_the_claim_before_source_preparation() {
     check_destination(false, false).await;
     check_destination(true, false).await;
 }
@@ -280,8 +334,7 @@ async fn optional_destination_failure_logs_debug_and_prepares_once() {
     ) {
         return;
     }
-    use tracing::instrument::WithSubscriber;
-    let (_dir, _net, mut owner, _endpoint) = funded_fixture(2).await;
+    let (_dir, _net, owner, endpoint) = funded_fixture(2).await;
     let pool = owner
         .ensure_capacity_group(
             "optional_destination".into(),
@@ -318,15 +371,23 @@ async fn optional_destination_failure_logs_debug_and_prepares_once() {
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(logs.reopen().unwrap())
         .finish();
-    let prepared = owner
-        .prepare_with_observation(
-            request(&job, deadline),
-            Some(base),
-            Some(&CancellationToken::new()),
-        )
-        .with_subscriber(subscriber)
-        .await
-        .unwrap();
+    tracing::subscriber::set_global_default(subscriber).unwrap();
+    let (handle, commands) = actor::channel();
+    let stop = CancellationToken::new();
+    let sender = submission::GrpcSubmission::with_network(
+        endpoint.clone(),
+        endpoint,
+        TreasuryNetwork::Synthetic,
+    )
+    .unwrap();
+    let store = owner.store_handle();
+    let actor = tokio::spawn(owner.run_commands(commands, sender, stop.clone()));
+    let worker = FundingWorker::new(
+        store.clone(),
+        discovery_backend(handle, store.clone(), base),
+        1,
+    );
+    worker.tick(now().unwrap()).await.unwrap();
     let text = std::fs::read_to_string(logs.path()).unwrap();
     let event = text
         .lines()
@@ -337,18 +398,19 @@ async fn optional_destination_failure_logs_debug_and_prepares_once() {
         !text.contains("WARN") && !text.contains("PRIVATE_"),
         "{text}"
     );
-    owner
-        .store
+    store
         .call(move |s| {
-            let original = PreparedTransaction::load(s, &job.operation_id)?;
-            assert_eq!(original.bytes(), prepared.bytes());
+            assert!(s.operation_pending(&job.operation_id)?);
             assert_eq!(s.operation(&job.operation_id)?.attempts, 0);
             assert_eq!(s.status()?.treasury_operations.len(), 1);
             Ok(())
         })
         .await
         .unwrap();
-    owner.close().await.unwrap();
+    stop.cancel();
+    drop(worker);
+    drop(store);
+    actor.await.unwrap().unwrap();
     server.abort();
 }
 
@@ -388,43 +450,30 @@ async fn check_destination(funded: bool, publication_failure: bool) {
         db.execute_batch("CREATE TRIGGER reject_credit BEFORE UPDATE OF readiness_requirement ON funding_jobs BEGIN SELECT RAISE(ABORT,'fixture credit publication failure'); END;").unwrap();
     }
     let task = tokio::spawn(owner.run_commands(commands, sender, stop.clone()));
-    let error = handle
-        .prepare_funding(request(&job, deadline), base.clone())
-        .await
-        .err()
-        .unwrap();
-    assert!(error.is::<PreparationDeferred>(), "{error:#}");
-    if !funded {
-        assert_eq!(
-            error.downcast_ref::<crate::rotation::error::FundingCondition>(),
-            Some(&crate::rotation::error::FundingCondition::InsufficientFunds)
-        );
-    }
+    let backend = discovery_backend(handle, store.clone(), base);
+    let worker = FundingWorker::new(store.clone(), backend, 1);
+    worker.tick(now().unwrap()).await.unwrap();
     if publication_failure {
-        assert!(
-            error.is::<crate::rotation::store::observation::BalanceStoreUnavailable>(),
-            "{error:#}"
-        );
         db.execute_batch("DROP TRIGGER reject_credit;").unwrap();
-        let cached = handle
-            .prepare_funding(request(&job, deadline), base)
+        let cached = worker
+            .backend
+            .lock()
             .await
-            .err()
-            .unwrap();
+            .observations()
+            .credit_observation(job.clone())
+            .await;
         assert!(
-            cached.is::<crate::rotation::store::observation::BalanceStoreUnavailable>(),
-            "{cached:#}"
+            cached
+                .result
+                .unwrap_err()
+                .is::<crate::rotation::store::observation::BalanceStoreUnavailable>()
         );
-        assert!(cached.is::<PreparationDeferred>());
     }
-    assert_eq!(calls.load(Ordering::SeqCst), usize::from(funded));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
     store
         .call(move |s| {
             let facts = s.funding_facts(&job.id, &job.operation_id)?;
-            assert_eq!(
-                facts.initial_credit_recorded,
-                funded && !publication_failure
-            );
+            assert_eq!(facts.initial_credit_recorded, !publication_failure);
             assert!(!facts.preparation_accepted && !facts.source_pending);
             s.require_unstarted_preparation(&job.operation_id)?;
             assert!(!s.status()?.outgoing_pending && s.status()?.treasury_operations.is_empty());
@@ -433,7 +482,7 @@ async fn check_destination(funded: bool, publication_failure: bool) {
         .await
         .unwrap();
     stop.cancel();
-    drop(handle);
+    drop(worker);
     drop(store);
     task.await.unwrap().unwrap();
     server.abort();
@@ -491,7 +540,6 @@ async fn credit_reuses_destination_observation_without_restoring_a_journal_debit
         .unwrap();
     let (handle, _commands) = actor::channel();
     let mut backend = Backend {
-        route_minimum: Default::default(),
         treasury: handle,
         store: store.clone(),
         near: NearClient::synthetic_at("http://127.0.0.1:1").unwrap(),
@@ -553,7 +601,6 @@ async fn new_claim_resumes_shared_capital_discovery_and_detects_a_later_deposit(
         .to_owned();
     let store = owner.store_handle();
     let initial_revision = owner.revision;
-    let (base, calls, server) = base_fixture(0).await;
     let (handle, commands) = actor::channel();
     let stop = CancellationToken::new();
     let sender = submission::GrpcSubmission::with_network(
@@ -576,16 +623,11 @@ async fn new_claim_resumes_shared_capital_discovery_and_detects_a_later_deposit(
         .unwrap();
     let deadline = now().unwrap() + 7200;
     save_quotes(&store, vec![job.clone()], deadline).await;
-    let error = handle
-        .prepare_funding(request(&job, deadline), base.clone())
-        .await
-        .err()
-        .unwrap();
+    let error = handle.prepare(request(&job, deadline)).await.err().unwrap();
     assert_eq!(
         error.downcast_ref::<crate::rotation::error::FundingCondition>(),
         Some(&crate::rotation::error::FundingCondition::InsufficientFunds)
     );
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
     let deposit = canonical_funding_transaction(&net, &address, 1_000_000).await;
     {
         let mut chain = net.chain.write().await;
@@ -620,16 +662,200 @@ async fn new_claim_resumes_shared_capital_discovery_and_detects_a_later_deposit(
     }
     // The new claim's wakeup/capital wait discovered the deposit without an
     // explicit sync command; immediate preparation uses actual SDK spendability.
-    handle
-        .prepare_funding(request(&job, deadline), base)
-        .await
-        .unwrap();
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    handle.prepare(request(&job, deadline)).await.unwrap();
     stop.cancel();
     drop(handle);
     drop(store);
     task.await.unwrap().unwrap();
     tokio::time::resume();
     active.abort();
+}
+
+#[tokio::test]
+async fn held_preparation_credit_allows_sibling_credit_and_direct_source_work_then_stops() {
+    let (dir, net, mut owner, endpoint) = funded_fixture(2).await;
+    owner.startup_discovery = false;
+    for group in ["alpha", "sibling"] {
+        owner
+            .ensure_capacity_group(
+                group.into(),
+                crate::rotation::test_capacity::small_reserve("5"),
+                None,
+                0,
+            )
+            .await
+            .unwrap();
+    }
+    let store = owner.store_handle();
+    let (identity, held, sibling) = store
+        .call(|s| {
+            s.fill_funding_vacancies("alpha")?;
+            s.fill_funding_vacancies("sibling")?;
+            let jobs = s.funding_jobs()?;
+            let held = jobs.iter().find(|job| job.pool_name == "alpha").unwrap();
+            let sibling = jobs.iter().find(|job| job.pool_name == "sibling").unwrap();
+            s.low_balance(&held.pool_id, &held.wallet_id)?;
+            Ok((s.id().to_owned(), held.clone(), sibling.clone()))
+        })
+        .await
+        .unwrap();
+    let deadline = now().unwrap() + 7200;
+    save_quotes(&store, vec![held.clone(), sibling.clone()], deadline).await;
+
+    let recipient = owner
+        .client
+        .as_ref()
+        .unwrap()
+        .unified_addresses_json()
+        .await[0]["encoded_address"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let saved_recipient = recipient.clone();
+    let direct = store
+        .call(move |s| {
+            let operation = s
+                .reserve_native(
+                    "owner",
+                    "send",
+                    "while-base-held",
+                    json!({"asset_id": crate::direct_swap::route::ZEC, "chain":"zec",
+                        "amount":"50000", "recipient":saved_recipient}),
+                )?
+                .0;
+            let operation = s.accept_direct_send(
+                &operation.id,
+                None,
+                crate::rotation::store::DirectSendAuthority {
+                    max_debit_zatoshis: None,
+                },
+            )?;
+            Ok(operation.id)
+        })
+        .await
+        .unwrap();
+
+    let (arrived, mut held_request) = tokio::sync::mpsc::unbounded_channel();
+    let held_address = held.recipient.trim_start_matches("0x").to_ascii_lowercase();
+    let app = Router::new().route(
+        "/",
+        post(move |Json(v): Json<Value>| {
+            let arrived = arrived.clone();
+            let held = v["params"][0]["data"]
+                .as_str()
+                .unwrap()
+                .to_ascii_lowercase()
+                .ends_with(&held_address);
+            async move {
+                if held {
+                    arrived.send(()).unwrap();
+                    std::future::pending::<()>().await;
+                }
+                Json(json!({"jsonrpc":"2.0", "id":v["id"], "result":format!("0x{:064x}", 1)}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = BaseRpc::new(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let (handle, commands) = actor::channel();
+    let treasury_stop = CancellationToken::new();
+    let funding_stop = CancellationToken::new();
+    let sender = submission::GrpcSubmission::with_network(
+        endpoint.clone(),
+        endpoint,
+        TreasuryNetwork::Synthetic,
+    )
+    .unwrap();
+    let actor = tokio::spawn(owner.run_commands(commands, sender, treasury_stop.clone()));
+    let worker = FundingWorker::new(
+        store.clone(),
+        discovery_backend(handle.clone(), store.clone(), base),
+        1,
+    );
+    let funding = tokio::spawn(worker.run(funding_stop.clone()));
+    tokio::time::timeout(Duration::from_secs(10), held_request.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    net.chain.write().await.mine_empty_blocks(1);
+    tokio::time::timeout(Duration::from_secs(15), handle.sync())
+        .await
+        .unwrap()
+        .unwrap();
+    let prepared = tokio::time::timeout(
+        Duration::from_secs(30),
+        handle.prepare(PrepareRequest {
+            managed_funding: None,
+            operation_id: direct,
+            pool_id: None,
+            deadline: None,
+            recipient,
+            amount_zatoshis: 50_000,
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(prepared.facts().unwrap().amount_zatoshis, 50_000);
+    assert!(!funding.is_finished());
+
+    let observed_held = held.clone();
+    let observed_sibling = sibling.clone();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (held, sibling) = (observed_held.clone(), observed_sibling.clone());
+            let credited = store
+                .call(move |s| {
+                    s.require_unstarted_preparation(&held.operation_id)?;
+                    Ok(s.funding_facts(&sibling.id, &sibling.operation_id)?
+                        .initial_credit_recorded)
+                })
+                .await
+                .unwrap();
+            if credited {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    funding_stop.cancel();
+    tokio::time::timeout(Duration::from_secs(10), funding)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    treasury_stop.cancel();
+    drop(handle);
+    drop(store);
+    tokio::time::timeout(Duration::from_secs(10), actor)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    let reopened = Treasury::open_with_network(
+        dir.path().join("state"),
+        dir.path().join("key"),
+        identity,
+        TreasuryNetwork::Synthetic,
+    )
+    .await
+    .unwrap();
+    let row = rusqlite::Connection::open(dir.path().join("state/state.sqlite")).unwrap();
+    let pending: bool = row
+        .query_row(
+            "SELECT refresh_pending OR low_balance FROM wallets WHERE id=?1",
+            [&held.wallet_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(pending);
+    reopened.close().await.unwrap();
     server.abort();
 }

@@ -231,3 +231,65 @@ async fn cancelled_cleanup_leaves_no_permanent_unused_owner() {
     drop(store);
     worker.await.unwrap();
 }
+
+#[tokio::test]
+async fn stopping_while_begin_is_queued_drains_the_write_and_preserves_refresh_demand() {
+    let (_dir, store, worker, wallets) = fixture();
+    let wallet = wallets[0].clone();
+    let demand = wallet.clone();
+    let pool = store
+        .call(move |s| {
+            let pool = s.funding_jobs()?.remove(0).pool_id;
+            s.low_balance(&pool, &demand)?;
+            Ok(pool)
+        })
+        .await
+        .unwrap();
+
+    let (entered, ready) = tokio::sync::oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let blocked_store = store.clone();
+    let blocker = tokio::spawn(async move {
+        blocked_store
+            .call(move |_| {
+                entered.send(()).unwrap();
+                blocked.recv().unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
+    });
+    ready.await.unwrap();
+    let capacity = store.sender.capacity();
+    let stop = CancellationToken::new();
+    let (caller, group, id, stopped) = (store.clone(), pool.clone(), wallet.clone(), stop.clone());
+    let observation = tokio::spawn(async move {
+        let base = crate::rotation::base::BaseRpc::new("http://127.0.0.1:1").unwrap();
+        caller
+            .observe_managed_balance(group, id, base, &stopped)
+            .await
+    });
+    while store.sender.capacity() == capacity {
+        tokio::task::yield_now().await;
+    }
+    stop.cancel();
+    tokio::task::yield_now().await;
+    assert!(!observation.is_finished());
+    release.send(()).unwrap();
+    blocker.await.unwrap();
+    assert!(observation.await.unwrap().is_none());
+    store
+        .call(move |s| {
+            let pending: bool = s.db.query_row(
+                "SELECT refresh_pending OR low_balance FROM wallets WHERE id=?1",
+                [&wallet],
+                |r| r.get(0),
+            )?;
+            assert!(pending);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    drop(store);
+    worker.await.unwrap();
+}

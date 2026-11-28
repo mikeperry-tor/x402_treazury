@@ -229,6 +229,9 @@ impl Store {
             .is_none_or(|(_, previous)| *previous != received);
         self.refund_observations
             .insert(operation.to_owned(), (revision, received));
+        if changed {
+            self.treasury_changes.notify_one();
+        }
         Ok(changed)
     }
 }

@@ -31,7 +31,6 @@ enum Command {
     Sync(oneshot::Sender<Result<()>>),
     Prepare(
         Box<PrepareRequest>,
-        Option<crate::rotation::base::BaseRpc>,
         oneshot::Sender<Result<PreparedTransaction>>,
     ),
     Submit(String, bool, oneshot::Sender<Result<SubmissionOutcome>>),
@@ -105,15 +104,7 @@ impl TreasuryHandle {
         self.call(Command::Sync).await
     }
     pub async fn prepare(&self, request: PrepareRequest) -> Result<PreparedTransaction> {
-        self.call(|reply| Command::Prepare(Box::new(request), None, reply))
-            .await
-    }
-    pub(crate) async fn prepare_funding(
-        &self,
-        request: PrepareRequest,
-        base: crate::rotation::base::BaseRpc,
-    ) -> Result<PreparedTransaction> {
-        self.call(|reply| Command::Prepare(Box::new(request), Some(base), reply))
+        self.call(|reply| Command::Prepare(Box::new(request), reply))
             .await
     }
     pub async fn submit(&self, id: String, retry: bool) -> Result<SubmissionOutcome> {
@@ -270,11 +261,11 @@ impl Treasury {
                 self.configure_managed_source_maintenance();
                 observed_sync = None;
             }
-            if self.last_completed_sync.is_some() {
+            if self.last_completed_sync_revision.is_some() {
                 self.startup_discovery = false;
-                if self.last_completed_sync != observed_sync {
+                if self.last_completed_sync_revision != observed_sync {
                     match self.maintain_pending_sources(submission, stop).await {
-                        Ok(()) => observed_sync = self.last_completed_sync,
+                        Ok(()) => observed_sync = self.last_completed_sync_revision,
                         Err(error) if !stop.is_cancelled() => {
                             super::diagnostics::report_pending_source_failure(&error, None);
                         }
@@ -314,45 +305,9 @@ impl Treasury {
                 } else {
                     true
                 };
-            enum ObservationRequest {
-                Unknown,
-                Idle,
-                Needed(crate::rotation::store::TreasuryObservationDemand),
-            }
-            let requested = if self.startup_discovery && startup_ready {
-                ObservationRequest::Needed(
-                    crate::rotation::store::TreasuryObservationDemand::from_reason(
-                        crate::rotation::store::TreasurySyncReason::StartupDiscovery,
-                    ),
-                )
-            } else {
-                let groups = self.funding_groups.clone();
-                let bootstrap = self.bootstrap_policy.clone();
-                match crate::rotation::store::inventory::read_result(
-                    self.store
-                        .call_retrying(move |s| {
-                            s.serving_treasury_demand(
-                                &groups,
-                                bootstrap.as_ref(),
-                                foreign_receive_observer_running,
-                            )
-                        })
-                        .await,
-                    &mut None,
-                )? {
-                    None => ObservationRequest::Unknown,
-                    Some(demand) if demand.is_empty() => ObservationRequest::Idle,
-                    Some(demand) => ObservationRequest::Needed(demand),
-                }
-            };
-            let due = if matches!(requested, ObservationRequest::Unknown) {
-                // Unknown demand is not permission to scan. A read-only busy
-                // inventory defers reevaluation while accepted commands stay live.
-                tokio::time::Instant::now()
-                    + std::time::Duration::from_secs(super::publication::MAINTENANCE_SECONDS)
-            } else {
-                self.observation.due()
-            };
+            let observation_wake = self
+                .next_serving_observation(startup_ready, foreign_receive_observer_running)
+                .await?;
             tokio::select! {
                 biased;
                 _ = stop.cancelled() => break,
@@ -373,11 +328,11 @@ impl Treasury {
                     }
                 }, if maintenance_due.is_some() => {},
                 _ = async {
-                    if due > tokio::time::Instant::now() {
-                        tokio::time::sleep_until(due).await;
+                    if let Some(wake) = observation_wake.as_ref().filter(|wake| wake.at > tokio::time::Instant::now()) {
+                        tokio::time::sleep_until(wake.at).await;
                     }
-                }, if !matches!(requested, ObservationRequest::Idle) => {
-                    if let ObservationRequest::Needed(context) = requested {
+                }, if observation_wake.is_some() => {
+                    if let Some(context) = observation_wake.and_then(|wake| wake.demand) {
                         // Ordinary demanded work can satisfy startup discovery while
                         // its local connectivity observation is still pending.
                         self.startup_discovery &= !startup_ready;
@@ -412,7 +367,7 @@ impl Treasury {
                         Command::NativeReceipt(id, reply) => { let _ = reply.send(self.native_receipt(id).await); }
                         Command::NativeSource(id, reply) => { let _ = reply.send(self.native_source_confirmation(id).await); }
                         Command::Sync(reply) => { let _ = reply.send(self.sync_once(stop).await); }
-                        Command::Prepare(request, base, reply) => {
+                        Command::Prepare(request, reply) => {
                             let operation = request.operation_id.clone();
                             let context = crate::rotation::store::TreasuryObservationDemand::from_reason(
                                 crate::rotation::store::TreasurySyncReason::PrepareTransaction,
@@ -423,7 +378,7 @@ impl Treasury {
                                 // A missing reusable scan is not a new readiness
                                 // gate: local SDK selection may establish valid
                                 // work, whose canonical action checks stay immediate.
-                                _ => self.prepare_with_observation(*request, base, Some(stop)).await,
+                                _ => self.prepare_with_observation(*request, Some(stop)).await,
                             };
                             let result = match result {
                                 Err(error) if self.healthy && !error.is::<crate::rotation::transaction::PreparationDeferred>() => {
@@ -444,7 +399,10 @@ impl Treasury {
                 _ = tokio::time::sleep(std::time::Duration::from_secs(super::publication::MAINTENANCE_SECONDS)),
                     if !refunds_available => refunds_dirty = true,
                 // Capacity traffic must not starve an already-due scan.
-                _ = changed.notified() => refunds_dirty = true,
+                _ = changed.notified() => {
+                    self.confirmed_source_rechecks.invalidate();
+                    refunds_dirty = true;
+                }
             }
         }
         Ok(())
@@ -486,7 +444,7 @@ impl TreasuryCommands {
                 }));
                 ObservedCommand::RecoverFunding(id, allow_new_attempt)
             }
-            Command::Prepare(request, _base, reply) => {
+            Command::Prepare(request, reply) => {
                 let _ = reply.send(Err(anyhow::anyhow!("fixture command observed")));
                 ObservedCommand::Prepare(*request)
             }
@@ -1256,7 +1214,7 @@ mod tests {
         let (send, reply) = oneshot::channel();
         handle
             .sender
-            .send(Command::Prepare(Box::new(request), None, send))
+            .send(Command::Prepare(Box::new(request), send))
             .await
             .unwrap();
         let task = tokio::spawn(treasury.run_commands(commands, NoSubmission, stop.clone()));

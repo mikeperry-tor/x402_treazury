@@ -69,7 +69,7 @@ async fn status_diagnostics_distinguish_responses_publication_and_recovery() {
                 .state
                 .lock()
                 .unwrap()
-                .admit(&key, Some(&job.phase), 1000, &BTreeSet::new()),
+                .admit(&key, false, 1000, &BTreeSet::new()),
             Admission::Ready
         );
         let request = FundingStatusRequest {
@@ -356,7 +356,7 @@ async fn retrying_observations_are_debug_and_operator_requirements_warn_without_
                 .state
                 .lock()
                 .unwrap()
-                .admit(&key, Some(&job.phase), 1000, &BTreeSet::new()),
+                .admit(&key, false, 1000, &BTreeSet::new()),
             Admission::Ready
         );
         let log = tempfile::NamedTempFile::new().unwrap();
@@ -919,7 +919,7 @@ async fn shared_treasury_notices_deduplicate_across_wallets_and_use_short_catego
                 .state
                 .lock()
                 .unwrap()
-                .admit(&key, Some(&job.phase), 1000, &BTreeSet::new()),
+                .admit(&key, false, 1000, &BTreeSet::new()),
             Admission::Ready
         );
     }
@@ -1208,7 +1208,7 @@ async fn shortfall_promotes_from_info_to_warn_after_bootstrap_handoff() {
             .state
             .lock()
             .unwrap()
-            .admit(&key1, Some(&fin_job_1.phase), 1000, &BTreeSet::new()),
+            .admit(&key1, false, 1000, &BTreeSet::new()),
         Admission::Ready
     );
     let log = tempfile::NamedTempFile::new().unwrap();
@@ -1276,7 +1276,7 @@ async fn shortfall_promotes_from_info_to_warn_after_bootstrap_handoff() {
             .state
             .lock()
             .unwrap()
-            .admit(&key2, Some(&fin_job_2.phase), 1005, &BTreeSet::new()),
+            .admit(&key2, false, 1005, &BTreeSet::new()),
         Admission::Ready
     );
     worker
@@ -1395,7 +1395,7 @@ async fn non_source_health_publication_does_not_resurrect_cleared_shortfall() {
             .state
             .lock()
             .unwrap()
-            .admit(&source_key, Some(&job.phase), 1000, &BTreeSet::new()),
+            .admit(&source_key, false, 1000, &BTreeSet::new()),
         Admission::Ready
     );
     worker
@@ -1436,7 +1436,7 @@ async fn non_source_health_publication_does_not_resurrect_cleared_shortfall() {
             .state
             .lock()
             .unwrap()
-            .admit(&status_key, Some(&job.phase), 1001, &BTreeSet::new()),
+            .admit(&status_key, false, 1001, &BTreeSet::new()),
         Admission::Ready
     );
     worker
@@ -1469,7 +1469,7 @@ async fn non_source_health_publication_does_not_resurrect_cleared_shortfall() {
             .state
             .lock()
             .unwrap()
-            .admit(&quote_key, Some(&job.phase), 2000, &BTreeSet::new()),
+            .admit(&quote_key, false, 2000, &BTreeSet::new()),
         Admission::Ready
     );
     worker
@@ -1502,7 +1502,7 @@ async fn non_source_health_publication_does_not_resurrect_cleared_shortfall() {
             .state
             .lock()
             .unwrap()
-            .admit(&quote_key, Some(&job.phase), 3000, &BTreeSet::new()),
+            .admit(&quote_key, false, 3000, &BTreeSet::new()),
         Admission::Ready
     );
     worker

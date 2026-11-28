@@ -3,6 +3,28 @@ use super::*;
 use tokio::time::Instant;
 
 #[derive(Default)]
+pub(super) struct ConfirmedSourceRechecks {
+    timeout: Option<u64>,
+    checked: std::collections::HashSet<String>,
+    next: Option<Option<Instant>>,
+}
+
+impl ConfirmedSourceRechecks {
+    pub(super) fn invalidate(&mut self) {
+        self.next = None;
+    }
+
+    pub(super) fn acknowledge(&mut self, operation: &str, started: u64, tip_checked: u64) {
+        if self
+            .timeout
+            .is_some_and(|timeout| tip_checked >= started.saturating_add(timeout))
+        {
+            self.checked.insert(operation.to_owned());
+        }
+    }
+}
+
+#[derive(Default)]
 pub(super) struct Schedule {
     due: Option<Instant>,
     failures: u32,
@@ -37,7 +59,98 @@ impl Schedule {
     }
 }
 
+pub(super) struct ObservationWake {
+    pub at: Instant,
+    pub demand: Option<TreasuryObservationDemand>,
+}
+
 impl Treasury {
+    pub(crate) fn configure_confirmed_source_recheck(&mut self, timeout: Option<u64>) {
+        self.confirmed_source_rechecks.timeout = timeout;
+        self.confirmed_source_rechecks.invalidate();
+    }
+
+    pub(super) async fn confirmed_source_recheck_due(&mut self) -> Result<Option<Instant>> {
+        let checks = &mut self.confirmed_source_rechecks;
+        let Some(timeout) = checks.timeout else {
+            return Ok(None);
+        };
+        if let Some(next) = checks.next {
+            return Ok(next);
+        }
+        let starts = self
+            .store
+            .call_retrying(|s| s.confirmed_source_broadcast_starts())
+            .await?;
+        checks
+            .checked
+            .retain(|operation| starts.iter().any(|(id, _)| id == operation));
+        let deadline = starts
+            .into_iter()
+            .filter(|(operation, _)| !checks.checked.contains(operation))
+            .map(|(_, start)| start.saturating_add(timeout))
+            .min();
+        let now = now()?;
+        let next = deadline.and_then(|deadline| {
+            Instant::now().checked_add(Duration::from_secs(deadline.saturating_sub(now)))
+        });
+        checks.next = Some(next);
+        Ok(next)
+    }
+
+    pub(super) async fn next_serving_observation(
+        &mut self,
+        startup_ready: bool,
+        foreign_receive_observer_running: bool,
+    ) -> Result<Option<ObservationWake>> {
+        let scheduled = self.observation.due();
+        if self.startup_discovery && startup_ready {
+            return Ok(Some(ObservationWake {
+                at: scheduled,
+                demand: Some(TreasuryObservationDemand::from_reason(
+                    TreasurySyncReason::StartupDiscovery,
+                )),
+            }));
+        }
+        let groups = self.funding_groups.clone();
+        let bootstrap = self.bootstrap_policy.clone();
+        let demand = self
+            .store
+            .call_retrying(move |s| {
+                s.serving_treasury_demand(
+                    &groups,
+                    bootstrap.as_ref(),
+                    foreign_receive_observer_running,
+                )
+            })
+            .await;
+        use crate::rotation::store::inventory::read_result;
+        let busy = || ObservationWake {
+            at: Instant::now() + Duration::from_secs(super::publication::MAINTENANCE_SECONDS),
+            demand: None,
+        };
+        let Some(demand) = read_result(demand, &mut None)? else {
+            // Retry inventory access while accepted commands stay live.
+            return Ok(Some(busy()));
+        };
+        if !demand.is_empty() {
+            return Ok(Some(ObservationWake {
+                at: scheduled,
+                demand: Some(demand),
+            }));
+        }
+        match read_result(self.confirmed_source_recheck_due().await, &mut None)? {
+            Some(Some(deadline)) => Ok(Some(ObservationWake {
+                at: deadline.max(scheduled),
+                demand: Some(TreasuryObservationDemand::from_reason(
+                    TreasurySyncReason::WalletFunding,
+                )),
+            })),
+            Some(None) => Ok(None),
+            None => Ok(Some(busy())),
+        }
+    }
+
     pub(crate) fn configure_funding_discovery(&mut self, groups: Vec<String>) {
         self.funding_groups = groups;
     }
@@ -85,6 +198,19 @@ mod tests {
         assert!(!schedule.ready());
         tokio::time::advance(Duration::from_secs(1)).await;
         assert!(schedule.ready());
+    }
+
+    #[test]
+    fn confirmation_recheck_requires_an_exact_operation_and_an_old_enough_tip() {
+        let mut checks = ConfirmedSourceRechecks {
+            timeout: Some(60),
+            ..Default::default()
+        };
+        checks.acknowledge("first", 100, 159);
+        assert!(checks.checked.is_empty());
+        checks.acknowledge("first", 100, 160);
+        checks.acknowledge("second", 101, 160);
+        assert_eq!(checks.checked, ["first".to_owned()].into());
     }
     #[tokio::test]
     async fn frequent_source_observers_reuse_scan_without_tip_io_or_renewing_due() {

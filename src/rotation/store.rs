@@ -917,6 +917,7 @@ impl Store {
             &format!("v1:{}:{}:snapshot:{next}", self.id, self.network.name()),
             snapshot,
         )?;
+        let evidence = funding::FundingEvidence::new(&self.key, &self.id, self.network.name());
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -931,7 +932,8 @@ impl Store {
         tx.execute("INSERT INTO snapshots VALUES (?1,?2)", params![next, snap])?;
         // Settlement may arrive while the accepted SDK calculation is running.
         // Retain its exact result, but never disclose it after the swap succeeded.
-        let fulfilled = funding::claim_succeeded(&tx, id)? || direct_success;
+        let fulfilled = funding::optional_provider_evidence(evidence.claim_succeeded(&tx, id))?
+            || direct_success;
         ensure!(tx.execute(
             "INSERT INTO outgoing(id,state,raw,revision,preparation) SELECT ?1,?4,?2,?3,preparation FROM operation_network WHERE operation_id=?1 AND preparation IS NOT NULL",
             params![id, encrypted, next, if fulfilled { "RESOLVED" } else { "PREPARED" }],
@@ -1033,6 +1035,7 @@ impl Store {
             [id],
         )?;
         tx.commit()?;
+        self.treasury_changes.notify_one();
         self.note_spendability_changed();
         Ok(())
     }
@@ -2146,12 +2149,13 @@ impl Store {
     ) -> Result<i64> {
         ensure!(self.operation_pending(id)?, "transaction is not pending");
         ensure!(
-            !funding::provider_succeeded(&self.db, id)? && !self.direct_source_succeeded(id)?,
+            !self.funding_evidence().provider_succeeded(&self.db, id)?
+                && !self.direct_source_succeeded(id)?,
             "swap already succeeded; source submission is closed"
         );
         let operation = self.operation(id)?;
         ensure!(
-            operation.attempts > 0 || !funding::claim_succeeded(&self.db, id)?,
+            operation.attempts > 0 || !self.funding_evidence().claim_succeeded(&self.db, id)?,
             "initial funding claim already fulfilled; first source disclosure is closed"
         );
         ensure!(

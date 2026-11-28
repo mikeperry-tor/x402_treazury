@@ -151,7 +151,7 @@ fn typed_conditions_survive_sibling_success_until_their_own_lane_clears() {
                     operation: job.operation_id.clone(),
                     kind
                 },
-                Some(&job.phase),
+                false,
                 100,
                 &active
             ),
@@ -253,10 +253,7 @@ fn saturated_retry_records_preserve_active_work_and_unelapsed_backoff() {
                 operation: job.operation_id.clone(),
                 kind,
             };
-            assert_eq!(
-                state.admit(&key, Some(&job.phase), 100, &active),
-                Admission::Ready
-            );
+            assert_eq!(state.admit(&key, false, 100, &active), Admission::Ready);
             if n == 0 {
                 active.insert(key);
             } else {
@@ -276,7 +273,7 @@ fn saturated_retry_records_preserve_active_work_and_unelapsed_backoff() {
             kind,
         };
         assert_eq!(
-            state.admit(&next, Some(&job.phase), 100, &active),
+            state.admit(&next, false, 100, &active),
             Admission::MetadataFull
         );
         let due = state
@@ -294,17 +291,14 @@ fn saturated_retry_records_preserve_active_work_and_unelapsed_backoff() {
             kind,
         };
         assert_eq!(
-            state.admit(&retry, Some(&jobs[1].phase), due - 1, &active),
+            state.admit(&retry, false, due - 1, &active),
             Admission::NotDue
         );
         assert_eq!(
-            state.admit(&next, Some(&job.phase), due - 1, &active),
+            state.admit(&next, false, due - 1, &active),
             Admission::MetadataFull
         );
-        assert_eq!(
-            state.admit(&next, Some(&job.phase), due, &active),
-            Admission::Ready
-        );
+        assert_eq!(state.admit(&next, false, due, &active), Admission::Ready);
         assert!(
             state.records.contains_key(&protected),
             "active ownership cannot be evicted"
@@ -321,7 +315,7 @@ fn saturated_retry_records_preserve_active_work_and_unelapsed_backoff() {
         );
         active.remove(&protected);
         assert_eq!(
-            state.admit(&protected, Some(&jobs[0].phase), due, &active),
+            state.admit(&protected, false, due, &active),
             Admission::NotDue
         );
         // A new operation on the same job has independent retry metadata.
@@ -332,7 +326,7 @@ fn saturated_retry_records_preserve_active_work_and_unelapsed_backoff() {
             kind,
         };
         assert_eq!(
-            state.admit(&replacement_key, Some(&replacement.phase), due, &active),
+            state.admit(&replacement_key, false, due, &active),
             Admission::Ready
         );
         assert!(
@@ -417,7 +411,14 @@ async fn occupied_observation_lanes_report_once_per_pass_and_preserve_pending_wo
     };
     flight.active.insert(quote_key.clone());
     let mut duplicate = VecDeque::from([Pending::QuotePrerequisite(job.clone())]);
-    worker.dispatch_pending(&mut duplicate, &mut flight, &reads, &lease, &clock);
+    worker.dispatch_pending(
+        &mut duplicate,
+        &mut flight,
+        &reads,
+        &lease,
+        &clock,
+        &CancellationToken::new(),
+    );
     assert_eq!(duplicate.len(), 1);
     assert!(std::fs::read_to_string(log.path()).unwrap().is_empty());
     flight.active.remove(&quote_key);
@@ -428,8 +429,8 @@ async fn occupied_observation_lanes_report_once_per_pass_and_preserve_pending_wo
     let mut pending: VecDeque<_> = [Kind::Credit, Kind::Status, Kind::Source, Kind::Quote]
         .into_iter()
         .map(|lane| match lane {
-            Kind::Credit => Pending::Credit(job.clone()),
-            Kind::Source => Pending::Source(job.clone()),
+            Kind::Credit => Pending::Credit(job.clone(), false),
+            Kind::Source => Pending::Source(job.clone(), false),
             Kind::Quote => Pending::QuotePrerequisite(job.clone()),
             Kind::Status => Pending::Status(FundingStatusRequest {
                 id: job.id.clone(),
@@ -439,7 +440,14 @@ async fn occupied_observation_lanes_report_once_per_pass_and_preserve_pending_wo
             }),
         })
         .collect();
-    worker.dispatch_pending(&mut pending, &mut flight, &reads, &lease, &clock);
+    worker.dispatch_pending(
+        &mut pending,
+        &mut flight,
+        &reads,
+        &lease,
+        &clock,
+        &CancellationToken::new(),
+    );
     assert_eq!(pending.len(), 4);
     assert!(flight.reads.is_empty());
     assert_eq!(reads.credit_calls.load(Ordering::SeqCst), 0);
@@ -469,18 +477,24 @@ async fn occupied_observation_lanes_report_once_per_pass_and_preserve_pending_wo
             kind: Kind::Credit,
         };
         assert_eq!(
-            lease.state.lock().unwrap().admit(
-                &key,
-                Some(&existing.phase),
-                clock.now(),
-                &flight.active
-            ),
+            lease
+                .state
+                .lock()
+                .unwrap()
+                .admit(&key, false, clock.now(), &flight.active),
             Admission::Ready
         );
         flight.active.insert(key);
     }
-    pending.push_back(Pending::Credit(job.clone()));
-    worker.dispatch_pending(&mut pending, &mut flight, &reads, &lease, &clock);
+    pending.push_back(Pending::Credit(job.clone(), false));
+    worker.dispatch_pending(
+        &mut pending,
+        &mut flight,
+        &reads,
+        &lease,
+        &clock,
+        &CancellationToken::new(),
+    );
     assert_eq!(pending.len(), 1);
     assert!(flight.reads.is_empty());
     assert_eq!(reads.credit_calls.load(Ordering::SeqCst), 0);
@@ -508,8 +522,15 @@ async fn occupied_observation_lanes_report_once_per_pass_and_preserve_pending_wo
         None,
     );
     pending.clear();
-    pending.push_back(Pending::Credit(delayed));
-    worker.dispatch_pending(&mut pending, &mut flight, &reads, &lease, &clock);
+    pending.push_back(Pending::Credit(delayed, false));
+    worker.dispatch_pending(
+        &mut pending,
+        &mut flight,
+        &reads,
+        &lease,
+        &clock,
+        &CancellationToken::new(),
+    );
     assert!(pending.is_empty());
     assert!(flight.reads.is_empty());
 
@@ -526,14 +547,20 @@ async fn occupied_observation_lanes_report_once_per_pass_and_preserve_pending_wo
                 .state
                 .lock()
                 .unwrap()
-                .admit(&key, Some(&job.phase), clock.now(), &flight.active),
+                .admit(&key, false, clock.now(), &flight.active),
             Admission::Ready
         );
         flight.active.insert(key);
     }
     let request = quote(&job);
     flight.quote_pending = Some((job.clone(), request.clone()));
-    worker.dispatch_quote(&mut flight, &reads, &lease, &clock);
+    worker.dispatch_quote(
+        &mut flight,
+        &reads,
+        &lease,
+        &clock,
+        &CancellationToken::new(),
+    );
     let retained = flight.quote_pending.as_ref().unwrap();
     assert_eq!(retained.0.operation_id, job.operation_id);
     assert_eq!(
@@ -549,7 +576,7 @@ async fn occupied_observation_lanes_report_once_per_pass_and_preserve_pending_wo
             kind: Kind::Quote,
         });
         assert_eq!(
-            state.admit(&quote_key, Some(&job.phase), clock.now(), &flight.active),
+            state.admit(&quote_key, false, clock.now(), &flight.active),
             Admission::Ready
         );
         state.complete(
@@ -561,7 +588,13 @@ async fn occupied_observation_lanes_report_once_per_pass_and_preserve_pending_wo
             None,
         );
     }
-    worker.dispatch_quote(&mut flight, &reads, &lease, &clock);
+    worker.dispatch_quote(
+        &mut flight,
+        &reads,
+        &lease,
+        &clock,
+        &CancellationToken::new(),
+    );
     let retained = flight.quote_pending.as_ref().unwrap();
     assert_eq!(retained.0.operation_id, job.operation_id);
     assert_eq!(
@@ -669,7 +702,7 @@ async fn obsolete_completions_cannot_mutate_a_replacement_operation() {
             .state
             .lock()
             .unwrap()
-            .admit(&key, None, 1000, &BTreeSet::new()),
+            .admit(&key, false, 1000, &BTreeSet::new()),
         Admission::Ready
     );
     worker
@@ -1102,7 +1135,7 @@ async fn completion_storage_failure_is_fatal() {
                     operation: job.operation_id.clone(),
                     kind: Kind::Source,
                 },
-                Some(&job.phase),
+                false,
                 900,
                 &BTreeSet::new(),
             );
@@ -1124,7 +1157,7 @@ async fn completion_storage_failure_is_fatal() {
                 .state
                 .lock()
                 .unwrap()
-                .admit(&key, Some(&job.phase), 1000, &BTreeSet::new());
+                .admit(&key, false, 1000, &BTreeSet::new());
             let clock = TickClock {
                 epoch: 1000,
                 started: tokio::time::Instant::now(),
@@ -3093,10 +3126,7 @@ fn source_and_status_polling_and_failed_source_backoff_survive_local_wakes() {
             operation: job.operation_id.clone(),
             kind,
         };
-        assert_eq!(
-            state.admit(&key, Some(&job.phase), 1000, &active),
-            Admission::Ready
-        );
+        assert_eq!(state.admit(&key, false, 1000, &active), Admission::Ready);
         state.complete(
             (&job.id, &job.operation_id),
             kind,
@@ -3115,13 +3145,10 @@ fn source_and_status_polling_and_failed_source_backoff_survive_local_wakes() {
             } + jitter;
         assert_eq!(state.records[&key].due, due);
         assert_eq!(
-            state.admit(&key, Some(&job.phase), due - 1, &active),
+            state.admit(&key, false, due - 1, &active),
             Admission::NotDue
         );
-        assert_eq!(
-            state.admit(&key, Some(&job.phase), due, &active),
-            Admission::Ready
-        );
+        assert_eq!(state.admit(&key, false, due, &active), Admission::Ready);
     }
     let source = Key {
         operation: job.operation_id.clone(),
@@ -3162,7 +3189,7 @@ fn source_and_status_polling_and_failed_source_backoff_survive_local_wakes() {
         Some("source observation unavailable")
     );
     assert_eq!(
-        state.admit(&source, Some(&job.phase), due - 1, &active),
+        state.admit(&source, false, due - 1, &active),
         Admission::NotDue
     );
     state.complete(
@@ -3187,10 +3214,7 @@ fn source_and_status_polling_and_failed_source_backoff_survive_local_wakes() {
         None,
     );
     state.advance_source(&job.operation_id, due);
-    assert_eq!(
-        state.admit(&source, Some(&job.phase), due, &active),
-        Admission::Ready
-    );
+    assert_eq!(state.admit(&source, false, due, &active), Admission::Ready);
 }
 
 struct LocalHandoff {
@@ -3523,7 +3547,7 @@ async fn bootstrap_observes_scoped_original_without_first_disclosure_or_reauthor
             worker.with_bootstrap_participants(["unselected".into()].into())
         };
         assert!(matches!(
-            worker.source_step(&job, &clock).await.unwrap(),
+            worker.source_step(&job, &clock, false).await.unwrap(),
             Observation::None
         ));
     }
@@ -3572,7 +3596,11 @@ async fn submitted_finite_expiry_runs_recovery_without_timeout_or_error_health()
         ).unwrap();
         let job = raw.funding_job(&job.id).unwrap().unwrap();
         assert!(!job.timed_out && job.error_streak == 0);
-        assert!(!crate::treasury::recovery::needs_recovery(&job));
+        assert!(
+            !raw.funding_facts(&job.id, &job.operation_id)
+                .unwrap()
+                .recovery_due()
+        );
         let raw_bytes = raw.prepared_bytes(&job.operation_id).unwrap();
         let revision = raw.snapshot().unwrap().0;
         raw.save_sync_snapshot(
@@ -3614,6 +3642,7 @@ async fn submitted_finite_expiry_runs_recovery_without_timeout_or_error_health()
                     epoch: 1,
                     started: tokio::time::Instant::now(),
                 },
+                false,
             )
             .await
             .unwrap();
@@ -3775,10 +3804,7 @@ async fn fulfilled_publication_reply_is_successful_progress_without_source_retry
             let current = s.funding_job(&id)?.unwrap();
             let facts = s.funding_facts(&id, &current.operation_id)?;
             assert!(facts.provider_success && facts.credit_needed());
-            assert_eq!(
-                applicable_work(&current, &facts, true),
-                [true, false, false, false]
-            );
+            assert_eq!(applicable_work(&facts, true), [true, false, false, false]);
             assert_eq!(s.operation(&current.operation_id)?.attempts, 0);
             assert!(
                 s.request_broadcast(&current.operation_id, 1, 1, false)
@@ -3790,7 +3816,7 @@ async fn fulfilled_publication_reply_is_successful_progress_without_source_retry
         .unwrap();
     assert_eq!(current.operation_id, job.operation_id);
     assert!(matches!(
-        worker.source_step(&current, &clock).await.unwrap(),
+        worker.source_step(&current, &clock, true).await.unwrap(),
         Observation::None
     ));
     assert_eq!(

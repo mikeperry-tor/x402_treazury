@@ -7,7 +7,7 @@ impl Treasury {
         ensure!(!stop.is_cancelled(), "treasury stopping");
         self.healthy = false;
         self.reusable_sync_revision = None;
-        self.last_completed_sync = None;
+        self.last_completed_sync_revision = None;
         drop(self.client.take());
         // This serialized read follows every accepted Store write, including a
         // commit whose acknowledgment was lost. Never save the failed SDK here.

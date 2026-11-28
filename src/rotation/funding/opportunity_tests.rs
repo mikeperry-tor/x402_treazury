@@ -23,12 +23,7 @@ async fn fractional_completion_preserves_poll_and_failure_floors() {
         kind: Kind::Source,
     };
     assert_eq!(
-        state.admit(
-            &key,
-            Some(&FundingPhase::Quoted),
-            clock.now(),
-            &BTreeSet::new()
-        ),
+        state.admit(&key, false, clock.now(), &BTreeSet::new()),
         Admission::Ready
     );
     state.complete(
@@ -48,12 +43,7 @@ async fn fractional_completion_preserves_poll_and_failure_floors() {
     assert!(tokio::time::Instant::now() < due);
     tokio::time::sleep_until(due).await;
     assert_eq!(
-        state.admit(
-            &key,
-            Some(&FundingPhase::Quoted),
-            clock.now(),
-            &BTreeSet::new()
-        ),
+        state.admit(&key, false, clock.now(), &BTreeSet::new()),
         Admission::Ready
     );
 }

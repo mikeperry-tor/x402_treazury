@@ -364,7 +364,7 @@ see [local resource limits](local-resource-limits.md).
 | Base wallet observation and retirement floor | 60s completion floor; backoff up to 300s | Per-wallet cooldown for startup, requested refreshes, initial credit, and candidate retirement proofs. |
 | Managed reserve refill | Uniform 30s-48h lazy or 30-120s urgent | One volatile timer per eligible group with a vacancy. [Refill delay cadence](configuration.md#funding-timing-and-observation-cadence). |
 | Funding and direct-swap status polling (`funding.poll_seconds`) | 5s (`1..=60s`) with jitter; 60-300s error backoff | Governs successful recurring source and NEAR status polls and local scheduler wakes. |
-| Swap delay health warning (`funding.swap_timeout_seconds`) | 1,800s from broadcast intent | Marks pool `funding_degraded` without abandoning work or authorizing replacement. |
+| Swap delay (`funding.swap_timeout_seconds`) | 1,800s from broadcast intent | Marks pool `funding_degraded` and schedules one [canonical source recheck](wallet-rotation.md#wallet-observation-policy) when the treasury would otherwise be idle. |
 | 1Click market maker quote wait | 3,000 ms per quote | Requested for managed and direct previews and executable quotes. |
 | NEAR quote deadline (`funding.quote_deadline_seconds`) | 1,800s (managed and send); 7,200s (foreign receive) | Requested quote window; returned provider deadline governs preparation and first send. |
 | Zcash consensus transaction expiry | 40 blocks pre-NU7, 120 blocks post-NU7 | Signed consensus height; inclusive at height N. |

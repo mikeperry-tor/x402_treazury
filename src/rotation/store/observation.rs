@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 pub(crate) struct BalanceObservation {
     pub result: Result<U256>,
@@ -151,83 +152,124 @@ impl StoreHandle {
         wallet: String,
         base: super::super::base::BaseRpc,
     ) -> BalanceObservation {
+        self.run_balance_observation(pool, wallet, base, CancellationToken::new())
+            .await
+            .expect("the balance owner was not cancelled")
+    }
+
+    pub(crate) async fn observe_managed_balance(
+        &self,
+        pool: String,
+        wallet: String,
+        base: super::super::base::BaseRpc,
+        stop: &CancellationToken,
+    ) -> Option<BalanceObservation> {
+        let stop = stop.child_token();
+        let _cancel_waiter = stop.clone().drop_guard();
+        self.run_balance_observation(pool, wallet, base, stop).await
+    }
+
+    async fn run_balance_observation(
+        &self,
+        pool: String,
+        wallet: String,
+        base: super::super::base::BaseRpc,
+        stop: CancellationToken,
+    ) -> Option<BalanceObservation> {
         let store = self.clone();
-        let owner = self.balance_acquisition_owner(&wallet).await;
-        let task = tokio::spawn(async move {
-            let mut observation = owner.lock_owned().await;
-            if observation.due.is_some_and(|due| Instant::now() < due) {
-                let result = match &observation.outcome {
-                    Outcome::Value(value) => Ok(*value),
-                    Outcome::Unavailable => {
-                        Err(anyhow::anyhow!("advisory balance observation unavailable"))
-                    }
-                    Outcome::StoreUnavailable => Err(anyhow::Error::new(BalanceStoreUnavailable)),
-                    Outcome::RpcFailure(error) => Err(anyhow::Error::new(error.clone())),
-                };
-                return BalanceObservation {
-                    result,
-                    next_due: observation.due,
-                };
-            }
-            let (group, id) = (pool.clone(), wallet.clone());
-            let result = match store
-                .call_retrying(move |s| s.begin_balance(&group, &id))
-                .await
-            {
-                Ok(address) => base.current_balance(&address).await,
-                Err(error) if error.is::<super::balances::AdvisoryIdentityUnavailable>() => {
-                    Err(error)
-                }
-                Err(error) => Err(error.context(BalanceStoreUnavailable)),
-            };
-            let value = result.as_ref().ok().copied();
-            let published = if result
-                .as_ref()
-                .is_err_and(|error| error.is::<BalanceStoreUnavailable>())
-            {
-                Ok(())
-            } else {
-                store
-                    .call_retrying(move |s| s.finish_balance(&pool, &wallet, value))
-                    .await
-            };
-            observation.failures = if result.is_ok() && published.is_ok() {
-                0
-            } else {
-                observation.failures.saturating_add(1)
-            };
-            observation.due = Some(Instant::now() + retry_delay(observation.failures));
-            observation.outcome = if published.is_err()
-                || result
-                    .as_ref()
-                    .err()
-                    .is_some_and(|error| error.is::<BalanceStoreUnavailable>())
-            {
-                Outcome::StoreUnavailable
-            } else if let Some(failure) = result
-                .as_ref()
-                .err()
-                .and_then(|error| error.downcast_ref::<super::super::base::RpcFailure>())
-            {
-                // Retain only the existing content-free labels/numeric codes,
-                // never arbitrary upstream error prose or credential-bearing causes.
-                Outcome::RpcFailure(failure.clone())
-            } else {
-                value.map_or(Outcome::Unavailable, Outcome::Value)
-            };
-            BalanceObservation {
-                result: published
-                    .map_err(|error| error.context(BalanceStoreUnavailable))
-                    .and(result),
-                next_due: observation.due,
-            }
-        });
+        let task =
+            tokio::spawn(
+                async move { store.observe_balance_until(pool, wallet, base, &stop).await },
+            );
         match task.await {
             Ok(observation) => observation,
-            Err(error) => BalanceObservation {
+            Err(error) => Some(BalanceObservation {
                 result: Err(anyhow::Error::new(error).context(BalanceStoreUnavailable)),
                 next_due: None,
-            },
+            }),
         }
+    }
+
+    /// Stop waiting for another wallet owner or cancel our own unsigned RPC.
+    /// Keep the Store and wallet owner through every admitted write.
+    async fn observe_balance_until(
+        &self,
+        pool: String,
+        wallet: String,
+        base: super::super::base::BaseRpc,
+        stop: &CancellationToken,
+    ) -> Option<BalanceObservation> {
+        let mut observation = tokio::select! {
+            biased;
+            _ = stop.cancelled() => return None,
+            owner = async { self.balance_acquisition_owner(&wallet).await.lock_owned().await } => owner,
+        };
+        if observation.due.is_some_and(|due| Instant::now() < due) {
+            let result = match &observation.outcome {
+                Outcome::Value(value) => Ok(*value),
+                Outcome::Unavailable => {
+                    Err(anyhow::anyhow!("advisory balance observation unavailable"))
+                }
+                Outcome::StoreUnavailable => Err(anyhow::Error::new(BalanceStoreUnavailable)),
+                Outcome::RpcFailure(error) => Err(anyhow::Error::new(error.clone())),
+            };
+            return Some(BalanceObservation {
+                result,
+                next_due: observation.due,
+            });
+        }
+        let (group, id) = (pool.clone(), wallet.clone());
+        let result = match self
+            .call_retrying(move |s| s.begin_balance(&group, &id))
+            .await
+        {
+            Ok(address) => tokio::select! {
+                biased;
+                _ = stop.cancelled() => return None,
+                result = base.current_balance(&address) => result,
+            },
+            Err(error) if error.is::<super::balances::AdvisoryIdentityUnavailable>() => Err(error),
+            Err(error) => Err(error.context(BalanceStoreUnavailable)),
+        };
+        let value = result.as_ref().ok().copied();
+        let published = if result
+            .as_ref()
+            .is_err_and(|error| error.is::<BalanceStoreUnavailable>())
+        {
+            Ok(())
+        } else {
+            self.call_retrying(move |s| s.finish_balance(&pool, &wallet, value))
+                .await
+        };
+        observation.failures = if result.is_ok() && published.is_ok() {
+            0
+        } else {
+            observation.failures.saturating_add(1)
+        };
+        observation.due = Some(Instant::now() + retry_delay(observation.failures));
+        observation.outcome = if published.is_err()
+            || result
+                .as_ref()
+                .err()
+                .is_some_and(|error| error.is::<BalanceStoreUnavailable>())
+        {
+            Outcome::StoreUnavailable
+        } else if let Some(failure) = result
+            .as_ref()
+            .err()
+            .and_then(|error| error.downcast_ref::<super::super::base::RpcFailure>())
+        {
+            // Retain only the existing content-free labels/numeric codes,
+            // never arbitrary upstream error prose or credential-bearing causes.
+            Outcome::RpcFailure(failure.clone())
+        } else {
+            value.map_or(Outcome::Unavailable, Outcome::Value)
+        };
+        Some(BalanceObservation {
+            result: published
+                .map_err(|error| error.context(BalanceStoreUnavailable))
+                .and(result),
+            next_due: observation.due,
+        })
     }
 }

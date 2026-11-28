@@ -81,9 +81,6 @@ impl StartupPath {
         if provider_terminal && !terminal_recovery {
             return Obstructed("funding_outcome_requires_review");
         }
-        if self.job.phase == funding::FundingPhase::RecoveryRequired && !can_recover_original {
-            return Obstructed("preparation_or_swap_requires_review");
-        }
         if !self.facts.new_funding_allowed && !terminal_recovery {
             return Obstructed(match self.condition {
                 Some(super::super::error::FundingCondition::Disabled) => "funding_disabled",

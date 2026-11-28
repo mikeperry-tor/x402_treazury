@@ -508,6 +508,7 @@ enum PhaseReport {
 #[derive(Default)]
 struct State {
     records: BTreeMap<Key, Record>,
+    preparation_credit: BTreeMap<String, (String, String)>,
     treasury_notice: Option<TreasuryNotice>,
 }
 /// StoreHandle owns this gate. Independent worker handles cannot overlap even
@@ -530,9 +531,14 @@ impl std::error::Error for AlreadyOwned {}
 pub(super) enum Observation<Q> {
     None,
     Prepared,
-    Credit(CreditObservation),
+    Credit(CreditObservation, bool),
     Prerequisite(Q),
     Quote(Quote),
+}
+enum Handoff<Q> {
+    Quote(Box<FundingJob>, Q),
+    Prepare(String),
+    RevisitCredit,
 }
 struct Completion<Q> {
     job: FundingJob,
@@ -547,6 +553,14 @@ enum Completed<Q> {
     },
 }
 impl<Q> Completed<Q> {
+    fn balance_store_error(self) -> Option<anyhow::Error> {
+        let Self::Work(work) = self else { return None };
+        let Ok(Observation::Credit(observation, _)) = work.result else {
+            return None;
+        };
+        observation.result.err().filter(balance_store_error)
+    }
+
     fn identity(&self) -> (&str, &str, Kind) {
         match self {
             Self::Work(completion) => (
@@ -560,11 +574,7 @@ impl<Q> Completed<Q> {
 }
 // Scheduling and health reporting evaluate the same current facts. The source
 // step includes quote prerequisites; the Quote kind is the subsequent HTTP read.
-fn applicable_work(
-    job: &FundingJob,
-    facts: &FundingFacts,
-    new_funding_selected: bool,
-) -> [bool; 4] {
+fn applicable_work(facts: &FundingFacts, new_funding_selected: bool) -> [bool; 4] {
     let new_funding_allowed = facts.new_funding_allowed && new_funding_selected;
     [
         facts.credit_needed(),
@@ -572,14 +582,24 @@ fn applicable_work(
         !facts.provider_success
             && (facts.source_pending
                 || (!facts.claim_fulfilled
-                    && (facts.preparation_accepted
-                        || crate::treasury::recovery::needs_recovery(job)
-                        || facts.closed_source_needs_recovery()
-                        || matches!(job.phase, FundingPhase::Preparing | FundingPhase::Prepared)
-                        || (matches!(job.phase, FundingPhase::Allocated | FundingPhase::Quoted)
-                            && (new_funding_allowed || facts.initial_credit_recorded))))),
-        job.phase == FundingPhase::Allocated && new_funding_allowed && !facts.accepted_quote,
+                    && (facts.recovery_due()
+                        || new_funding_allowed
+                        || facts.initial_credit_recorded))),
+        new_funding_allowed && !facts.accepted_quote && !facts.recovery_due(),
     ]
+}
+
+pub(super) fn preparation_credit_needed(facts: &FundingFacts, selected: bool) -> bool {
+    selected
+        && facts.accepted_quote
+        && facts.new_funding_allowed
+        && !facts.source_pending
+        && !facts.recovery_due()
+        && facts.source_submission.is_none()
+}
+
+fn balance_store_error(error: &anyhow::Error) -> bool {
+    error.is::<super::super::store::observation::BalanceStoreUnavailable>()
 }
 
 fn preserve_contention<T>(result: Result<T>) -> Result<Result<T>> {
@@ -701,41 +721,33 @@ fn report_observation_failure(
 }
 
 enum Pending {
-    Credit(FundingJob),
-    Source(FundingJob),
+    Credit(FundingJob, bool),
+    Source(FundingJob, bool),
     QuotePrerequisite(FundingJob),
     Status(FundingStatusRequest),
 }
 impl Pending {
     fn lane(&self) -> Kind {
         match self {
-            Self::Credit(_) => Kind::Credit,
-            Self::Source(_) => Kind::Source,
+            Self::Credit(..) => Kind::Credit,
+            Self::Source(..) => Kind::Source,
             Self::QuotePrerequisite(_) => Kind::Quote,
             Self::Status(_) => Kind::Status,
         }
     }
     fn execution_kind(&self) -> Kind {
         match self {
-            Self::Credit(_) => Kind::Credit,
-            Self::Source(_) | Self::QuotePrerequisite(_) => Kind::Source,
+            Self::Credit(..) => Kind::Credit,
+            Self::Source(..) | Self::QuotePrerequisite(_) => Kind::Source,
             Self::Status(_) => Kind::Status,
         }
     }
     fn operation(&self) -> &str {
         match self {
-            Self::Credit(job) | Self::Source(job) | Self::QuotePrerequisite(job) => {
+            Self::Credit(job, _) | Self::Source(job, _) | Self::QuotePrerequisite(job) => {
                 &job.operation_id
             }
             Self::Status(request) => &request.operation_id,
-        }
-    }
-    fn phase(&self) -> Option<&FundingPhase> {
-        match self {
-            Self::Credit(job) | Self::Source(job) | Self::QuotePrerequisite(job) => {
-                Some(&job.phase)
-            }
-            Self::Status(_) => None,
         }
     }
 }
@@ -959,6 +971,8 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
         let allocation_changes = self.store.funding_changes();
         let schedules_refills = !refills.groups.is_empty();
         let mut stopping = false;
+        let mut shutdown_error = None;
+        let mut revisit_credit = false;
         loop {
             stopping |= stop.is_cancelled();
             if !stopping && schedules_refills {
@@ -989,6 +1003,12 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
             }
             stopping |= stop.is_cancelled();
             if !stopping {
+                let credit = &mut inventory[Kind::Credit as usize];
+                if revisit_credit && credit.exhausted {
+                    credit.pass_due = clock.now();
+                    revisit_credit = false;
+                }
+                let credit_exhausted = credit.exhausted;
                 self.collect_inventory(
                     &mut inventory,
                     &mut pending,
@@ -998,6 +1018,10 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
                     once,
                 )
                 .await?;
+                if !credit_exhausted && inventory[Kind::Credit as usize].exhausted {
+                    self.prune_preparation_checks(&lease, &mut first_error)
+                        .await?;
+                }
                 stopping |= stop.is_cancelled();
             }
             if !stopping {
@@ -1011,15 +1035,15 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
                 }
                 // Launch a prepared unsigned quote first: clearing its pending
                 // handoff can make the prerequisite page runnable immediately.
-                self.dispatch_quote(&mut flight, &reader, &lease, &clock);
-                self.dispatch_pending(&mut pending, &mut flight, &reader, &lease, &clock);
+                self.dispatch_quote(&mut flight, &reader, &lease, &clock, &stop);
+                self.dispatch_pending(&mut pending, &mut flight, &reader, &lease, &clock, &stop);
             }
             if stopping {
                 pending.clear();
-                // Abort caller-owned unsigned observations, but retain the
-                // separately spawned source task through its accepted work.
-                if !flight.source_active {
-                    return Ok(());
+                // Unsigned reads stop. Admitted Store writes and source work
+                // retain their owners until they acknowledge completion.
+                if flight.reads.is_empty() {
+                    return shutdown_error.map_or(Ok(()), Err);
                 }
             }
             if inventory.iter().all(|lane| lane.exhausted)
@@ -1082,14 +1106,60 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
             };
             if let Some(completion) = completion {
                 flight.release(&completion);
-                if let Some(ready) = self
+                stopping |= stop.is_cancelled();
+                if stopping && completion.identity().2 != Kind::Source {
+                    shutdown_error = shutdown_error.or_else(|| completion.balance_store_error());
+                    continue;
+                }
+                match self
                     .publish_completion(&lease, completion, &clock, once, &mut first_error)
                     .await?
                 {
-                    flight.quote_pending = Some(ready);
+                    Some(Handoff::Quote(job, request)) => {
+                        flight.quote_pending = Some((*job, request))
+                    }
+                    Some(Handoff::Prepare(job)) => {
+                        let source = &mut inventory[Kind::Source as usize];
+                        if source.exhausted || source.cursor.0 >= job {
+                            source.cursor.0.clear();
+                            source.exhausted = false;
+                            source.pass_due = clock.now();
+                        }
+                    }
+                    Some(Handoff::RevisitCredit) => revisit_credit |= !once,
+                    None => {}
                 }
             }
         }
+    }
+
+    async fn prune_preparation_checks(
+        &self,
+        lease: &Lease,
+        first_error: &mut Option<anyhow::Error>,
+    ) -> Result<()> {
+        if lease
+            .state
+            .lock()
+            .expect("funding schedule lock")
+            .preparation_credit
+            .is_empty()
+        {
+            return Ok(());
+        }
+        let pending = self
+            .store
+            .call_retrying(|s| s.pending_preparation_checks())
+            .await;
+        if let Some(pending) = read_result(pending, first_error)? {
+            lease
+                .state
+                .lock()
+                .expect("funding schedule lock")
+                .preparation_credit
+                .retain(|job, saved| pending.get(job) == Some(saved));
+        }
+        Ok(())
     }
 
     async fn publish_completion(
@@ -1099,12 +1169,7 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
         clock: &TickClock,
         once: bool,
         first_error: &mut Option<anyhow::Error>,
-    ) -> Result<
-        Option<(
-            FundingJob,
-            <B::Observations as FundingObservations>::QuoteRequest,
-        )>,
-    > {
+    ) -> Result<Option<Handoff<<B::Observations as FundingObservations>::QuoteRequest>>> {
         let (id, operation, kind) = completion.identity();
         let (id, operation) = (id.to_owned(), operation.to_owned());
         let published = match completion {
@@ -1273,10 +1338,11 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
                         refills.groups.get(&job.pool_name),
                         Some(GroupRefill::Deferred)
                     );
-                let [credit, _, source, quote] = applicable_work(&job, &facts, selected);
+                let [credit, _, source, quote] = applicable_work(&facts, selected);
+                let prepare = preparation_credit_needed(&facts, selected);
                 let item = match kind {
-                    Kind::Credit if credit => Some(Pending::Credit(job)),
-                    Kind::Source if source && !quote => Some(Pending::Source(job)),
+                    Kind::Credit if credit || prepare => Some(Pending::Credit(job, prepare)),
+                    Kind::Source if source && !quote => Some(Pending::Source(job, prepare)),
                     Kind::Quote if quote => Some(Pending::QuotePrerequisite(job)),
                     _ => None,
                 };
@@ -1339,12 +1405,26 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
         reader: &B::Observations,
         lease: &Lease,
         clock: &TickClock,
+        stop: &CancellationToken,
     ) {
         let mut capacity_deferred = [false; 4];
         let mut metadata_deferred = false;
         for _ in 0..pending.len() {
             let item = pending.pop_front().unwrap();
             let kind = item.execution_kind();
+            let preparation_observed = match &item {
+                Pending::Credit(job, true) | Pending::Source(job, _) => lease
+                    .state
+                    .lock()
+                    .expect("funding schedule lock")
+                    .preparation_observed(job),
+                _ => false,
+            };
+            if matches!(&item, Pending::Credit(_, true)) && preparation_observed
+                || matches!(&item, Pending::Source(_, true)) && !preparation_observed
+            {
+                continue;
+            }
             if item.lane() == Kind::Quote
                 && (flight.quote_active == QUOTE_READS
                     || flight.quote_pending.is_some()
@@ -1386,7 +1466,12 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
             }
             let ready = {
                 let mut state = lease.state.lock().expect("funding schedule lock");
-                state.admit(&key, item.phase(), clock.now(), &flight.active)
+                state.admit(
+                    &key,
+                    matches!(&item, Pending::QuotePrerequisite(_)),
+                    clock.now(),
+                    &flight.active,
+                )
             };
             match ready {
                 Admission::NotDue => continue,
@@ -1403,10 +1488,11 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
                     flight.status_active += 1;
                     let reader = reader.clone();
                     let store = self.store.clone();
+                    let stop = stop.clone();
                     flight.reads.push(
                         async move {
                             let (id, operation) = (request.id.clone(), request.operation_id.clone());
-                            let result = async {
+                            let observe = async {
                                 let (quote, retained) = store
                                     .call_retrying(move |s| {
                                         let (bytes, retained) = s.funding_status_request(&id, &operation)?;
@@ -1422,27 +1508,32 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
                                     .instrument(tracing::debug_span!("funding_status", wallet=%request.pool_name,
                                         job_id=%request.id, operation=%request.operation_id))
                                     .await
-                            }
-                            .await;
+                            };
+                            let result = stop.run_until_cancelled(observe).await
+                                .unwrap_or_else(|| Err(anyhow::anyhow!("funding status observation cancelled")));
                             Completed::Status { request, result }
                         }
                         .boxed(),
                     );
                 }
-                Pending::Credit(job) => {
+                Pending::Credit(job, preparing) => {
                     flight.credit_active += 1;
                     let reader = reader.clone();
+                    let stop = stop.clone();
                     flight.reads.push(
                         async move {
-                            let result = Ok(Observation::Credit(
-                                reader.credit_observation(job.clone()).await,
-                            ));
+                            let observation = reader
+                                .credit_observation_until(job.clone(), preparing, stop)
+                                .await;
+                            let result = Ok(observation.map_or(Observation::None, |observed| {
+                                Observation::Credit(observed, preparing)
+                            }));
                             Completed::Work(Box::new(Completion { job, kind, result }))
                         }
                         .boxed(),
                     );
                 }
-                Pending::Source(job) | Pending::QuotePrerequisite(job) => {
+                Pending::Source(job, _) | Pending::QuotePrerequisite(job) => {
                     flight.source_active = true;
                     let worker = self.clone();
                     let lease = lease.clone();
@@ -1457,7 +1548,9 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
                         };
                         tracing::debug!(wallet=%job.pool_name,job_id=%job.id,operation=%job.operation_id,phase=?job.phase,
                             "ZEC funding source step started");
-                        let result = worker.source_step(&job, &source_clock).await;
+                        let result = worker
+                            .source_step(&job, &source_clock, preparation_observed)
+                            .await;
                         tracing::debug!(wallet=%job.pool_name,job_id=%job.id,operation=%job.operation_id,phase=?job.phase,
                             elapsed_seconds=source_clock.started.elapsed().as_secs(),successful=result.is_ok(),
                             "ZEC funding source step finished");
@@ -1503,6 +1596,7 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
         reader: &B::Observations,
         lease: &Lease,
         clock: &TickClock,
+        stop: &CancellationToken,
     ) {
         if flight.quote_active == QUOTE_READS && flight.quote_pending.is_some() {
             tracing::debug!(
@@ -1519,7 +1613,7 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
             };
             let admitted = lease.state.lock().expect("funding schedule lock").admit(
                 &key,
-                Some(&job.phase),
+                false,
                 clock.now(),
                 &flight.active,
             );
@@ -1527,9 +1621,15 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
                 flight.active.insert(key);
                 flight.quote_active += 1;
                 let reader = reader.clone();
+                let stop = stop.clone();
                 flight.reads.push(
                     async move {
-                        let result = reader.quote(request).await.map(Observation::Quote);
+                        let result = stop
+                            .run_until_cancelled(reader.quote(request))
+                            .await
+                            .map_or(Ok(Observation::None), |result| {
+                                result.map(Observation::Quote)
+                            });
                         Completed::Work(Box::new(Completion {
                             job,
                             kind: Kind::Quote,
@@ -1650,7 +1750,7 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
                 lease,
                 &job,
                 Kind::Status,
-                applicable_work(&job, &facts, self.new_funding_selected(&job.pool_name)),
+                applicable_work(&facts, self.new_funding_selected(&job.pool_name)),
                 instant,
             )
             .await?;
@@ -1663,40 +1763,31 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
         lease: &Lease,
         completion: Completion<<B::Observations as FundingObservations>::QuoteRequest>,
         clock: &TickClock,
-    ) -> Result<
-        Option<(
-            FundingJob,
-            <B::Observations as FundingObservations>::QuoteRequest,
-        )>,
-    > {
+    ) -> Result<Option<Handoff<<B::Observations as FundingObservations>::QuoteRequest>>> {
         let instant = clock.now();
         let Completion { job, kind, result } = completion;
-        let id = job.id.clone();
-        let current = self
-            .store
-            .call_retrying(move |s| s.funding_job(&id))
-            .await?;
-        if current
-            .as_ref()
-            .is_none_or(|current| current.operation_id != job.operation_id)
-        {
-            return Ok(None);
-        }
-
         let mut prerequisite = None;
         let mut credit_due = None;
         let prepared = matches!(&result, Ok(Observation::Prepared));
+        let preparing = matches!(&result, Ok(Observation::Credit(_, true)));
         let result = match result {
-            Ok(Observation::Credit(observation)) => {
-                // Map from the existing monotonic root, rounding outward once.
-                // Relative whole-second offsets can wake before a fractional due
-                // time and count a cached failure again without a new acquisition.
+            Ok(Observation::Credit(observation, preparing)) => {
+                // Round the shared monotonic deadline outward once.
                 credit_due = observation.next_due.map(|due| clock.ceil_epoch(due));
-                observation.result
+                observation.result.or_else(|error| {
+                    if !preparing || balance_store_error(&error) {
+                        return Err(error);
+                    }
+                    tracing::debug!(
+                        category = "funding_destination_observation_unavailable",
+                        "Initial funding destination observation unavailable; continuing with existing claim information"
+                    );
+                    Ok(())
+                })
             }
             Ok(Observation::None | Observation::Prepared) => Ok(()),
             Ok(Observation::Prerequisite(request)) => {
-                prerequisite = Some((job.clone(), request));
+                prerequisite = Some(Handoff::Quote(Box::new(job.clone()), request));
                 Ok(())
             }
             Ok(Observation::Quote(quote)) => {
@@ -1717,6 +1808,7 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
             Err(error) => Err(error),
         };
         let phase = match kind {
+            Kind::Credit if preparing => FundingPhase::Quoted,
             Kind::Credit => FundingPhase::VerifyingCredit,
             Kind::Status => FundingPhase::Swapping,
             Kind::Source => job.phase.clone(),
@@ -1724,7 +1816,11 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
         };
         let result = preserve_contention(result)?;
         let successful = result.is_ok();
-        let (id, operation) = (job.id.clone(), job.operation_id.clone());
+        let (id, operation, wallet) = (
+            job.id.clone(),
+            job.operation_id.clone(),
+            job.wallet_id.clone(),
+        );
         let new_funding_selected = self.new_funding_selected(&job.pool_name);
         let completion = self
             .store
@@ -1732,7 +1828,7 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
                 let Some(current) = s.funding_job(&id)? else {
                     return Ok(None);
                 };
-                if current.operation_id != operation {
+                if current.operation_id != operation || current.wallet_id != wallet {
                     return Ok(None);
                 }
                 // The initial-credit claim is a scalar fact. Storage failures
@@ -1740,34 +1836,26 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
                 s.finish_funding_if_proven(&id, &operation)?;
                 let current = s.funding_job(&id)?.context("funding job missing")?;
                 let facts = s.funding_facts(&id, &operation)?;
-                // Only these successful local publications advance
-                // the next source step. Provider/credit progress and arbitrary
-                // display-phase changes never shorten source observation waits.
-                let handoff = successful
-                    && new_funding_selected
-                    && facts.new_funding_allowed
-                    && match kind {
-                        Kind::Quote => {
-                            current.phase == FundingPhase::Quoted && !facts.preparation_accepted
-                        }
-                        Kind::Source => {
-                            prepared
-                                && facts.source_pending
-                                && facts.source_submission.as_deref() == Some("PREPARED")
-                        }
-                        _ => false,
-                    };
+                let needs_credit = preparation_credit_needed(&facts, new_funding_selected);
+                let prepared_for_submission = successful
+                    && prepared
+                    && facts.source_pending
+                    && facts.source_submission.as_deref() == Some("PREPARED");
                 Ok(Some((
-                    applicable_work(&current, &facts, new_funding_selected),
-                    handoff,
+                    applicable_work(&facts, new_funding_selected),
+                    needs_credit,
+                    prepared_for_submission,
+                    current,
                 )))
             })
             .await?;
-        let Some((applicable, handoff)) = completion else {
+        let Some((mut applicable, needs_credit, prepared_for_submission, current)) = completion
+        else {
             return Ok(None);
         };
+        let checked_preparation = preparing && successful && needs_credit;
+        let quoted_for_credit = kind == Kind::Quote && successful && needs_credit;
         let failure = result.err();
-        let succeeded = failure.is_none();
         let wait = failure
             .as_ref()
             .and_then(|error| waiting_reason(error, &phase));
@@ -1790,26 +1878,49 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
                 && notice.replaces(state.treasury_notice)
             {
                 state.treasury_notice = Some(notice);
-            } else if kind == Kind::Source && succeeded && prerequisite.is_none() {
+            } else if kind == Kind::Source && successful && prerequisite.is_none() {
                 state.treasury_notice = None;
             }
+            let schedule = if checked_preparation || preparing && !needs_credit {
+                // A held one-time check must never delay recurring credit
+                // after the source has accepted inputs.
+                RetrySchedule::At(instant)
+            } else {
+                credit_due.map_or(
+                    RetrySchedule::Poll(self.poll_seconds, job.timed_out),
+                    RetrySchedule::At,
+                )
+            };
             state.complete(
                 (&job.id, &job.operation_id),
                 kind,
                 clock.ceil_epoch(tokio::time::Instant::now()),
-                credit_due.map_or(
-                    RetrySchedule::Poll(self.poll_seconds, job.timed_out),
-                    RetrySchedule::At,
-                ),
+                schedule,
                 error,
                 condition,
             );
-            if handoff {
+            if checked_preparation {
+                state.preparation_credit.insert(
+                    job.id.clone(),
+                    (job.wallet_id.clone(), job.operation_id.clone()),
+                );
+            } else if !needs_credit {
+                state.preparation_credit.remove(&job.id);
+            }
+            applicable[Kind::Credit as usize] |=
+                needs_credit && !state.preparation_observed(&current);
+            if prepared_for_submission || checked_preparation || quoted_for_credit {
                 state.advance_source(&job.operation_id, instant);
             }
         }
         self.publish_health(lease, &job, kind, applicable, instant)
             .await?;
+        if checked_preparation {
+            return Ok(Some(Handoff::Prepare(current.id)));
+        }
+        if quoted_for_credit {
+            return Ok(Some(Handoff::RevisitCredit));
+        }
         Ok(prerequisite)
     }
 
@@ -1983,6 +2094,14 @@ fn report_status_result(
 }
 
 impl State {
+    fn preparation_observed(&self, job: &FundingJob) -> bool {
+        self.preparation_credit
+            .get(&job.id)
+            .is_some_and(|(wallet, operation)| {
+                wallet == &job.wallet_id && operation == &job.operation_id
+            })
+    }
+
     /// A successful local handoff can advance an earlier successful source step,
     /// never erase a source observation failure or its independent backoff.
     fn advance_source(&mut self, operation: &str, now: u64) {
@@ -2017,12 +2136,11 @@ impl State {
     fn admit(
         &mut self,
         key: &Key,
-        phase: Option<&FundingPhase>,
+        quote_prerequisite: bool,
         now: u64,
         active: &BTreeSet<Key>,
     ) -> Admission {
-        if key.kind == Kind::Source
-            && phase == Some(&FundingPhase::Allocated)
+        if quote_prerequisite
             && self
                 .records
                 .get(&Key {

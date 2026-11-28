@@ -81,9 +81,10 @@ pub struct Treasury {
     sync_settings: Option<SyncSettings>,
     reusable_sync_revision: Option<i64>,
     // Scheduling only; never used to date or authorize spending evidence.
-    last_completed_sync: Option<tokio::time::Instant>,
+    last_completed_sync_revision: Option<i64>,
     post_scan_maintenance_due: Option<tokio::time::Instant>,
     observation: observation::Schedule,
+    confirmed_source_rechecks: observation::ConfirmedSourceRechecks,
     funding_groups: Vec<String>,
     maintain_managed_sources: bool,
     foreign_receive_observer: Option<CancellationToken>,
@@ -244,9 +245,10 @@ impl Treasury {
             publication_retry_wait: None,
             sync_settings: None,
             reusable_sync_revision: None,
-            last_completed_sync: None,
+            last_completed_sync_revision: None,
             post_scan_maintenance_due: None,
             observation: Default::default(),
+            confirmed_source_rechecks: Default::default(),
             funding_groups: Vec::new(),
             maintain_managed_sources: false,
             foreign_receive_observer: None,
@@ -338,9 +340,10 @@ impl Treasury {
             publication_retry_wait: None,
             sync_settings: None,
             reusable_sync_revision: None,
-            last_completed_sync: None,
+            last_completed_sync_revision: None,
             post_scan_maintenance_due: None,
             observation: Default::default(),
+            confirmed_source_rechecks: Default::default(),
             funding_groups: Vec::new(),
             maintain_managed_sources: false,
             foreign_receive_observer: None,
@@ -549,7 +552,7 @@ impl Treasury {
     }
     pub fn configure_sync(&mut self, settings: SyncSettings) {
         self.reusable_sync_revision = None;
-        self.last_completed_sync = None;
+        self.last_completed_sync_revision = None;
         self.post_scan_maintenance_due = None;
         self.sync_settings = Some(settings);
     }
@@ -703,7 +706,7 @@ impl Treasury {
         self.healthy = true;
         if outcome.is_ok() && !stop.is_cancelled() {
             self.reusable_sync_revision = Some(self.revision);
-            self.last_completed_sync = Some(tokio::time::Instant::now());
+            self.last_completed_sync_revision = Some(self.revision);
             self.maintain_after_scan(stop).await;
             log_sync_progress(height, &context, true);
         } else {
@@ -716,6 +719,7 @@ impl Treasury {
 
     async fn maintain_after_scan(&mut self, stop: &CancellationToken) {
         self.post_scan_maintenance_due = None;
+        self.confirmed_source_rechecks.invalidate();
         if stop.is_cancelled() || self.reusable_sync_revision.is_none() {
             return;
         }

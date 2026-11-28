@@ -83,6 +83,24 @@ impl Store {
             })?)
     }
 
+    pub(crate) fn pending_preparation_checks(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, (String, String)>> {
+        let mut query = self.db.prepare(
+            "SELECT f.id, f.wallet_id, j.operation_id FROM reserve_claims c
+             JOIN funding_jobs f ON f.pool_id=c.pool_id AND f.wallet_id=c.wallet_id
+               AND f.allocation_kind=c.slot AND f.claim_generation=c.generation
+             JOIN funding_progress j ON j.job_id=f.id
+             WHERE f.readiness_requirement IS NULL AND j.quote IS NOT NULL
+               AND NOT EXISTS(SELECT 1 FROM outgoing x WHERE x.id=j.operation_id)
+               AND NOT EXISTS(SELECT 1 FROM operation_network n
+                              WHERE n.operation_id=j.operation_id AND n.preparation IS NOT NULL)",
+        )?;
+        Ok(query
+            .query_map([], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     pub(crate) fn funding_work_page(&self, after: &str, through: i64) -> Result<Vec<FundingEntry>> {
         #[cfg(test)]
         self.inventory_read_fault(super::inventory::Read::FundingPage)?;
@@ -120,7 +138,9 @@ impl Store {
         #[cfg(test)]
         self.inventory_read_fault(super::inventory::Read::FundingPage)?;
         let mut query=self.db.prepare("WITH requests AS (
-            SELECT j.job_id,j.operation_id FROM funding_progress j WHERE j.quote IS NOT NULL AND NOT(typeof(j.provider_success)='integer' AND j.provider_success!=0)
+            SELECT j.job_id,j.operation_id FROM funding_progress j
+            WHERE (j.quote IS NOT NULL AND NOT(typeof(j.provider_success)='integer' AND j.provider_success!=0))
+               OR EXISTS(SELECT 1 FROM funding_recovery r WHERE r.job_id=j.job_id AND r.operation_id=j.operation_id AND r.quote IS NOT NULL)
             UNION ALL SELECT r.job_id,r.operation_id FROM funding_recovery r WHERE r.quote IS NOT NULL AND (EXISTS(SELECT 1 FROM outgoing x WHERE x.id=r.operation_id) OR EXISTS(SELECT 1 FROM treasury_operations t WHERE t.id=r.operation_id)) AND NOT(typeof(r.provider_success)='integer' AND r.provider_success!=0) AND (NOT(typeof(r.provider_failed)='integer' AND r.provider_failed!=0) OR EXISTS(
              SELECT 1 FROM source_disposition_history h JOIN treasury_operations t ON t.id=h.id
              WHERE h.id=r.operation_id AND h.submission='EXPIRED' AND t.submission='CONFIRMED'))
@@ -137,17 +157,18 @@ impl Store {
             let result = (|| -> Result<Option<FundingStatusRequest>> {
                 // Status is an observational adapter. Mutable display phase and
                 // health cannot veto an exact accepted request's outcome.
-                let (request,current_operation)=self.db.query_row("SELECT f.id,p.name,f.wallet_id,j.operation_id FROM funding_jobs f JOIN pools p ON p.id=f.pool_id JOIN wallets w ON w.id=f.wallet_id AND w.pool_id=f.pool_id JOIN funding_progress j ON j.job_id=f.id WHERE f.id=?1",[&id],|r|Ok((FundingStatusRequest {
-                    id:r.get(0)?,pool_name:r.get(1)?,wallet_id:r.get(2)?,operation_id:operation.clone(),
-                },r.get::<_,String>(3)?)))?;
-                let wanted = if current_operation == operation {
-                    self.funding_facts(&id, &operation)?.status_needed()
-                } else {
-                    let (incomplete,(status,attempts),raw): (bool,_,bool)=self.db.query_row("SELECT r.provider_incomplete,t.submission,COALESCE(t.attempts,0),t.id IS NOT NULL,EXISTS(SELECT 1 FROM outgoing x WHERE x.id=r.operation_id),EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=r.operation_id) FROM funding_recovery r LEFT JOIN treasury_operations t ON t.id=r.operation_id WHERE r.job_id=?1 AND r.operation_id=?2",params![id,operation],|r|Ok((super::funding::provider_flag(r,0)?,observation_disclosure(r,1,2,r.get::<_,bool>(3)? || r.get::<_,bool>(4)?,r.get(5)?)?,r.get(4)?)))?;
-                    (raw || status.is_some())
-                        && (attempts > 0 || status.as_deref() == Some("CONFIRMED") || incomplete)
-                };
-                if !wanted {
+                let request = self.db.query_row(
+                    "SELECT f.id,p.name,f.wallet_id FROM funding_jobs f JOIN pools p ON p.id=f.pool_id
+                     JOIN wallets w ON w.id=f.wallet_id AND w.pool_id=f.pool_id WHERE f.id=?1",
+                    [&id],
+                    |row| Ok(FundingStatusRequest {
+                        id: row.get(0)?,
+                        pool_name: row.get(1)?,
+                        wallet_id: row.get(2)?,
+                        operation_id: operation.clone(),
+                    }),
+                )?;
+                if !self.funding_status_needed(&id, &operation)? {
                     return Ok(None);
                 }
                 Ok(Some(request))

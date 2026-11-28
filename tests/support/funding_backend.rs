@@ -354,7 +354,7 @@ async fn concrete_backend_validates_persisted_bindings_before_command_dispatch()
         };
         let (result, observed) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             tokio::join!(
-                coordinator.source_step(&current, &clock),
+                coordinator.source_step(&current, &clock, true),
                 commands.test_observe()
             )
         })

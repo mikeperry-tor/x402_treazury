@@ -876,7 +876,7 @@ async fn canceled_native_waiter_with_preaccept_shutdown_closes_cleanly_without_a
     let stop = CancellationToken::new();
     let accepted = native_request(&owner, destination).await.unwrap();
     let operation = {
-        let calculation = owner.prepare_with_observation(accepted, None, Some(&stop));
+        let calculation = owner.prepare_with_observation(accepted, Some(&stop));
         tokio::pin!(calculation);
         tokio::select! {
             result = &mut calculation => panic!("native preparation returned before handoff barrier: {}", result.is_ok()),

@@ -76,7 +76,7 @@ impl Store {
             return Ok(());
         }
         ensure!(
-            !funding::claim_succeeded(&self.db, id)?,
+            !self.funding_evidence().claim_succeeded(&self.db, id)?,
             "swap already succeeded; new source calculation is closed"
         );
         self.require_operation_source_policy(id, "source_preparation_start")?;

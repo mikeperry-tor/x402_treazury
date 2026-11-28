@@ -1,18 +1,20 @@
 //! Finalization of operator-requested expiry recovery after wallet/chain proof.
 use super::*;
+const OWNED_SOURCE_EXISTS: &str = "(EXISTS(SELECT 1 FROM funding_progress j WHERE j.operation_id=x.id) OR EXISTS(SELECT 1 FROM funding_recovery r WHERE r.operation_id=x.id) OR EXISTS(SELECT 1 FROM direct_operations d WHERE d.id=x.id AND d.kind='send'))";
 impl Store {
     pub(crate) fn expiry_operation_evidence(&self, id: &str) -> Result<Zeroizing<Vec<u8>>> {
         if !self.operation_pending(id)? {
             let current_expiry: bool = self.db.query_row(
-                "SELECT EXISTS(
-                    SELECT 1 FROM funding_progress j
-                    JOIN funding_jobs f ON f.id=j.job_id JOIN outgoing x ON x.id=j.operation_id
-                    WHERE x.id=?1 AND x.state='RESOLVED'
-                      AND f.state!='COMPLETE' AND f.readiness_requirement IS NULL
-                      AND (EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=x.id)
-                           OR EXISTS(SELECT 1 FROM source_disposition_history h
-                                    WHERE h.id=x.id AND h.submission='EXPIRED'))
-                )",
+                &format!(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM outgoing x WHERE x.id=?1 AND x.state='RESOLVED'
+                          AND (EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=x.id)
+                               OR {OWNED_SOURCE_EXISTS}
+                                  AND (EXISTS(SELECT 1 FROM treasury_operations t WHERE t.id=x.id AND t.submission='CONFIRMED')
+                                       OR EXISTS(SELECT 1 FROM source_disposition_history h
+                                                 WHERE h.id=x.id AND h.submission='EXPIRED')))
+                    )"
+                ),
                 [id],
                 |row| row.get(0),
             )?;
@@ -45,28 +47,100 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    pub(crate) fn live_expiry_sources(&self, after: &str) -> Result<Vec<String>> {
+    pub(crate) fn live_expiry_sources(&self, after: &str) -> Result<Vec<(String, Option<u64>)>> {
         #[cfg(test)]
         self.inventory_read_fault(inventory::Read::ExpirySources)?;
         Ok(self
             .db
-            .prepare(
+            .prepare(&format!(
                 "WITH expired AS (
                 SELECT id FROM expired_operations WHERE id>?1
                 UNION SELECT id FROM source_disposition_history WHERE id>?1 AND submission='EXPIRED'
+             ), sources AS (
+                 SELECT e.id FROM expired e JOIN funding_recovery r ON r.operation_id=e.id
+                 JOIN funding_jobs f ON f.id=r.job_id
+                 JOIN funding_progress j ON j.job_id=f.id
+                 JOIN treasury_operations t ON t.id=e.id
+                 WHERE f.readiness_requirement IS NULL
+                   AND (j.operation_id!=e.id OR t.submission='CONFIRMED'
+                        OR (typeof(j.provider_failed)='integer' AND j.provider_failed!=0)
+                        OR (typeof(j.provider_refunded)='integer' AND j.provider_refunded!=0))
+                 UNION
+                 SELECT x.id FROM outgoing x JOIN treasury_operations t ON t.id=x.id
+                 WHERE x.id>?1 AND x.state='RESOLVED' AND t.submission='CONFIRMED'
+                   AND {OWNED_SOURCE_EXISTS}
              )
-             SELECT e.id FROM expired e JOIN funding_recovery r ON r.operation_id=e.id
-             JOIN funding_jobs f ON f.id=r.job_id
-             JOIN funding_progress j ON j.job_id=f.id
-             JOIN treasury_operations t ON t.id=e.id
-             WHERE f.state!='COMPLETE' AND f.readiness_requirement IS NULL
-               AND (j.operation_id!=e.id OR t.submission='CONFIRMED'
-                    OR (typeof(j.provider_failed)='integer' AND j.provider_failed!=0)
-                    OR (typeof(j.provider_refunded)='integer' AND j.provider_refunded!=0))
-             ORDER BY e.id LIMIT ?2",
-            )?
-            .query_map(params![after, history::PAGE_SIZE as i64], |row| row.get(0))?
+             SELECT s.id,h.started_at FROM sources s
+             LEFT JOIN funding_progress j ON j.operation_id=s.id
+             LEFT JOIN funding_health h ON h.job_id=j.job_id
+             ORDER BY s.id LIMIT ?2",
+            ))?
+            .query_map(params![after, history::PAGE_SIZE as i64], |row| {
+                Ok((row.get(0)?, broadcast_start(row, 1)?))
+            })?
             .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn confirmed_source_broadcast_starts(&self) -> Result<Vec<(String, u64)>> {
+        let mut query = self.db.prepare(
+            "SELECT j.operation_id,h.started_at FROM funding_health h
+             JOIN funding_progress j ON j.job_id=h.job_id
+             JOIN treasury_operations t ON t.id=j.operation_id
+             JOIN outgoing x ON x.id=t.id AND x.state='RESOLVED'
+             WHERE t.submission='CONFIRMED' AND h.started_at IS NOT NULL",
+        )?;
+        let mut starts = Vec::new();
+        for row in query.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, broadcast_start(row, 1)?))
+        })? {
+            let (operation, started) = row?;
+            if let Some(started) = started
+                && !self.managed_source_provider_fulfilled(&operation)?
+                && !self.funding_refund_observed(&operation)?
+            {
+                starts.push((operation, started));
+            }
+        }
+        Ok(starts)
+    }
+
+    pub(crate) fn managed_source_provider_fulfilled(&self, operation: &str) -> Result<bool> {
+        funding::optional_provider_evidence(
+            self.funding_evidence()
+                .provider_succeeded(&self.db, operation),
+        )
+    }
+
+    /// Reopen the original journal after a completed canonical scan removes
+    /// its saved confirmation. Preserve first-disclosure history and bytes.
+    pub(crate) fn reopen_managed_source(&mut self, id: &str, revision: i64) -> Result<bool> {
+        self.require_expiry_scan(revision)?;
+        let evidence = funding::FundingEvidence::new(&self.key, &self.id, self.network.name());
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if funding::optional_provider_evidence(evidence.provider_succeeded(&tx, id))?
+            || !tx.query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM outgoing x JOIN treasury_operations t ON t.id=x.id
+                     WHERE x.id=?1 AND x.state='RESOLVED' AND t.submission='CONFIRMED'
+                       AND {OWNED_SOURCE_EXISTS})"
+                ),
+                [id],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Ok(false);
+        }
+        record_displaced_confirmation(&tx, id, revision)?;
+        tx.execute(
+            "UPDATE treasury_operations SET submission='UNKNOWN' WHERE id=?1",
+            [id],
+        )?;
+        tx.execute("UPDATE outgoing SET state='PREPARED' WHERE id=?1", [id])?;
+        tx.commit()?;
+        self.note_spendability_changed();
+        Ok(true)
     }
 
     pub(crate) fn superseded_source_refunded(
@@ -108,7 +182,7 @@ impl Store {
              JOIN funding_progress j ON j.operation_id=e.id
              JOIN funding_jobs f ON f.id=j.job_id
              JOIN pools p ON p.id=f.pool_id
-             WHERE f.state!='COMPLETE' AND (e.revision!=(SELECT MAX(revision) FROM snapshots) OR NOT ?1)",
+             WHERE f.readiness_requirement IS NULL AND (e.revision!=(SELECT MAX(revision) FROM snapshots) OR NOT ?1)",
         )?;
         let jobs = query.query_map([covered], |row| {
             Ok((
@@ -122,9 +196,18 @@ impl Store {
             let (job, pool, operation, pool_id) = result?;
             if self.group_funding_active(configured, bootstrap, &pool_id, &pool)?
                 && capacity::funding_claim_present(&self.db, &job)?
-                && !funding::claim_succeeded(&self.db, &operation)?
             {
-                pools.insert(pool);
+                match self
+                    .funding_evidence()
+                    .claim_succeeded(&self.db, &operation)
+                {
+                    Ok(false) => {
+                        pools.insert(pool);
+                    }
+                    Ok(true) => {}
+                    Err(error) if error.is::<funding::FundingAttemptEvidenceError>() => {}
+                    Err(error) => return Err(error),
+                }
             }
         }
         Ok(pools)
@@ -142,12 +225,11 @@ impl Store {
     /// Evidence is checked by Treasury, never supplied by a CLI/MCP caller.
     pub(crate) fn resolve_expired(&mut self, id: &str, revision: i64) -> Result<()> {
         let restored: bool = self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM outgoing x JOIN treasury_operations t ON t.id=x.id
-             WHERE x.id=?1 AND x.state='RESOLVED' AND t.submission='CONFIRMED' AND (
-                EXISTS(SELECT 1 FROM funding_recovery r WHERE r.operation_id=x.id)
-                OR EXISTS(SELECT 1 FROM funding_progress j JOIN funding_jobs f ON f.id=j.job_id
-                    WHERE j.operation_id=x.id AND f.state!='COMPLETE' AND f.readiness_requirement IS NULL)
-             ))",
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM outgoing x JOIN treasury_operations t ON t.id=x.id
+                 WHERE x.id=?1 AND x.state='RESOLVED' AND t.submission='CONFIRMED'
+                   AND {OWNED_SOURCE_EXISTS})"
+            ),
             [id],
             |row| row.get(0),
         )?;
@@ -160,7 +242,7 @@ impl Store {
             if proven_revision == revision
                 || !self.db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM funding_progress j JOIN funding_jobs f ON f.id=j.job_id
-                      WHERE j.operation_id=?1 AND f.state!='COMPLETE' AND f.readiness_requirement IS NULL)",
+                      WHERE j.operation_id=?1 AND f.readiness_requirement IS NULL)",
                     [id],
                     |row| row.get::<_, bool>(0),
                 )?
@@ -168,34 +250,22 @@ impl Store {
                 return Ok(());
             }
         }
-        let observation: String = self.db.query_row(
-            "SELECT observation FROM treasury_sync WHERE singleton=1",
-            [],
-            |row| row.get(0),
-        )?;
-        let sync: SyncObservation = serde_json::from_str(&observation)?;
-        let current_revision: i64 = self.db.query_row(
-            "SELECT revision FROM snapshots ORDER BY revision DESC LIMIT 1",
-            [],
-            |row| row.get(0),
-        )?;
-        ensure!(
-            current_revision == revision
-                && (sync.phase == SyncPhase::Ready && sync.snapshot_revision == revision),
-            "expiry recovery requires completed unchanged snapshot"
-        );
-        ensure!(
-            sync.at_observed_tip(),
-            crate::rotation::transaction::RecoveryEvidenceError::TipLag
-        );
+        let sync = self.require_expiry_scan(revision)?;
         let expiry = self.signed_expiry_height(id)?;
         let height = sync.height.context("missing recovery height")?;
         ensure!(
             expiry > 0 && height >= u64::from(expiry) + u64::from(sync.confirmations),
             crate::rotation::transaction::RecoveryEvidenceError::ExpiryNotBuried
         );
-        let tx = self.db.transaction()?;
+        let evidence = funding::FundingEvidence::new(&self.key, &self.id, self.network.name());
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if funding::optional_provider_evidence(evidence.provider_succeeded(&tx, id))? {
+            return Ok(());
+        }
         if restored {
+            record_displaced_confirmation(&tx, id, revision)?;
             tx.execute(
                 "UPDATE treasury_operations SET submission='UNKNOWN' WHERE id=?1",
                 [id],
@@ -223,7 +293,13 @@ impl Store {
         // Canonical closure does not grant another attempt. Preserve the original
         // operation, quote, refund binding and exact bytes until a separate
         // current-authority check permits reauthorization on the same job.
-        let job: Option<String> = tx.query_row("SELECT job_id FROM funding_progress WHERE operation_id=?1 AND EXISTS(SELECT 1 FROM funding_jobs f WHERE f.id=job_id AND f.state!='COMPLETE')",[id],|r|r.get(0)).optional()?;
+        let job: Option<String> = tx
+            .query_row(
+                "SELECT job_id FROM funding_progress WHERE operation_id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
         if let Some(job) = job {
             tx.execute("INSERT OR IGNORE INTO funding_recovery(operation_id,job_id,phase,quote,refund,provider_success,provider_failed,provider_refunded,provider_incomplete,provider_observed_at,quote_target,quote_ceiling,accepted_output,accepted_recipient) SELECT j.operation_id,j.job_id,j.phase,j.quote,r.address,j.provider_success,j.provider_failed,j.provider_refunded,j.provider_incomplete,j.provider_observed_at,j.quote_target,j.quote_ceiling,j.accepted_output,j.accepted_recipient FROM funding_progress j LEFT JOIN funding_refunds r ON r.job_id=j.job_id WHERE j.job_id=?1",[&job])?;
             tx.execute("UPDATE funding_progress SET phase='\"RECOVERY_REQUIRED\"',last_error='funding_attempt_closed; current authority required for another attempt' WHERE job_id=?1",[&job])?;
@@ -232,6 +308,50 @@ impl Store {
         self.note_spendability_changed();
         Ok(())
     }
+
+    fn require_expiry_scan(&self, revision: i64) -> Result<SyncObservation> {
+        let observation: String = self.db.query_row(
+            "SELECT observation FROM treasury_sync WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )?;
+        let sync: SyncObservation = serde_json::from_str(&observation)?;
+        let current_revision: i64 = self.db.query_row(
+            "SELECT revision FROM snapshots ORDER BY revision DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            current_revision == revision
+                && (sync.phase == SyncPhase::Ready && sync.snapshot_revision == revision),
+            "expiry recovery requires completed unchanged snapshot"
+        );
+        ensure!(
+            sync.at_observed_tip(),
+            crate::rotation::transaction::RecoveryEvidenceError::TipLag
+        );
+        Ok(sync)
+    }
+}
+
+fn record_displaced_confirmation(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    revision: i64,
+) -> Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO source_disposition_history(id,submission,revision) VALUES (?1,'CONFIRMED',?2)",
+        params![id, revision],
+    )?;
+    Ok(())
+}
+
+fn broadcast_start(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Option<u64>> {
+    use rusqlite::types::ValueRef;
+    Ok(match row.get_ref(index)? {
+        ValueRef::Integer(value) => u64::try_from(value).ok(),
+        _ => None,
+    })
 }
 
 #[cfg(test)]

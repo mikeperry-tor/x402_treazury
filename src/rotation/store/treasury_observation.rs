@@ -555,6 +555,20 @@ mod tests {
         .unwrap();
         store.funding_jobs().unwrap().remove(0)
     }
+    fn authenticated_quote(store: &Store, job: &funding::FundingJob) -> Vec<u8> {
+        seal(
+            &store.key,
+            &format!(
+                "v1:{}:{}:funding:{}",
+                store.id,
+                store.network.name(),
+                job.id
+            ),
+            &crate::test_funding_quote::bound(&job.target, &job.recipient, "funding observation"),
+        )
+        .unwrap()
+    }
+
     fn prepared(store: &mut Store, job: &funding::FundingJob, valid: bool) {
         store
             .accept_preparation(&job.operation_id, Some(&job.pool_id), 60, None)
@@ -1377,8 +1391,8 @@ mod tests {
         store
             .db
             .execute(
-                "UPDATE funding_progress SET quote='{}' WHERE job_id=?1",
-                [&large_job.id],
+                "UPDATE funding_progress SET quote=?2 WHERE job_id=?1",
+                params![large_job.id, authenticated_quote(&store, &large_job)],
             )
             .unwrap();
         let after_fail = changes.notified();
@@ -1455,8 +1469,11 @@ mod tests {
         settling_store
             .db
             .execute(
-                "UPDATE funding_progress SET quote='{}' WHERE job_id=?1",
-                [&settling_job.id],
+                "UPDATE funding_progress SET quote=?2 WHERE job_id=?1",
+                params![
+                    settling_job.id,
+                    authenticated_quote(&settling_store, &settling_job)
+                ],
             )
             .unwrap();
         settling_store
@@ -1492,8 +1509,11 @@ mod tests {
         unprepared_store
             .db
             .execute(
-                "UPDATE funding_progress SET quote='{}' WHERE job_id=?1",
-                [&unprepared_job.id],
+                "UPDATE funding_progress SET quote=?2 WHERE job_id=?1",
+                params![
+                    unprepared_job.id,
+                    authenticated_quote(&unprepared_store, &unprepared_job)
+                ],
             )
             .unwrap();
         unprepared_store
@@ -1526,8 +1546,11 @@ mod tests {
         refund_store
             .db
             .execute(
-                "UPDATE funding_progress SET quote='{}' WHERE job_id=?1",
-                [&refund_job.id],
+                "UPDATE funding_progress SET quote=?2 WHERE job_id=?1",
+                params![
+                    refund_job.id,
+                    authenticated_quote(&refund_store, &refund_job)
+                ],
             )
             .unwrap();
         refund_store
@@ -1795,8 +1818,11 @@ mod tests {
         disabled_claim_store
             .db
             .execute(
-                "UPDATE funding_progress SET quote='{}' WHERE job_id=?1",
-                [&dc_large.id],
+                "UPDATE funding_progress SET quote=?2 WHERE job_id=?1",
+                params![
+                    dc_large.id,
+                    authenticated_quote(&disabled_claim_store, &dc_large)
+                ],
             )
             .unwrap();
         disabled_claim_store
@@ -1876,8 +1902,8 @@ mod tests {
         store
             .db
             .execute(
-                "UPDATE funding_progress SET quote='{}' WHERE job_id=?1",
-                [&done_job.id],
+                "UPDATE funding_progress SET quote=?2 WHERE job_id=?1",
+                params![done_job.id, authenticated_quote(&store, &done_job)],
             )
             .unwrap();
         prepared(&mut store, &done_job, true);
@@ -1923,8 +1949,8 @@ mod tests {
         store
             .db
             .execute(
-                "UPDATE funding_progress SET quote='{}', provider_success=1 WHERE job_id=?1",
-                [&proven_job.id],
+                "UPDATE funding_progress SET quote=?2, provider_success=1 WHERE job_id=?1",
+                params![proven_job.id, authenticated_quote(&store, &proven_job)],
             )
             .unwrap();
         let after_proven = changes.notified();

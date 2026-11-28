@@ -202,10 +202,7 @@ fn credit_failure_backoff_survives_sibling_success_and_uses_completion_time() {
         operation: job.operation_id.clone(),
         kind: Kind::Credit,
     };
-    assert_eq!(
-        state.admit(&credit, Some(&job.phase), 1000, &active),
-        Admission::Ready
-    );
+    assert_eq!(state.admit(&credit, false, 1000, &active), Admission::Ready);
     for kind in [Kind::Source, Kind::Status] {
         assert_eq!(
             state.admit(
@@ -213,7 +210,7 @@ fn credit_failure_backoff_survives_sibling_success_and_uses_completion_time() {
                     operation: job.operation_id.clone(),
                     kind,
                 },
-                Some(&job.phase),
+                false,
                 1000,
                 &active,
             ),
@@ -244,13 +241,10 @@ fn credit_failure_backoff_survives_sibling_success_and_uses_completion_time() {
             );
         }
         assert_eq!(
-            state.admit(&credit, Some(&job.phase), due - 1, &active),
+            state.admit(&credit, false, due - 1, &active),
             Admission::NotDue
         );
-        assert_eq!(
-            state.admit(&credit, Some(&job.phase), due, &active),
-            Admission::Ready
-        );
+        assert_eq!(state.admit(&credit, false, due, &active), Admission::Ready);
         assert_eq!(state.records[&credit].streak, failure as u32);
     }
     state.complete(

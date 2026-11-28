@@ -26,32 +26,27 @@ impl Treasury {
             return Ok(());
         }
         let lookup = id.clone();
-        let signed = self
+        let (signed, was_confirmed) = self
             .store
-            .call(move |s| s.expiry_operation_evidence(&lookup))
+            .call(move |s| {
+                Ok((
+                    s.expiry_operation_evidence(&lookup)?,
+                    s.source_observation(&lookup)?
+                        .is_some_and(|(state, _)| state == "CONFIRMED"),
+                ))
+            })
             .await?;
         // Authenticates the original signed identity/expiry even when the SDK
         // has no current record. A canonical positive (including shallow
         // inclusion) takes precedence over any absence/expiry inference.
-        let transaction = super::submission::decode(&signed)?;
-        if self
-            .confirm_sdk_txid(&id, transaction.txid())
-            .await?
-            .is_some()
-        {
-            return Ok(());
-        }
-        self.require_buried_expiry(u32::from(transaction.expiry_height()))
-            .await?;
         // Fully scanned SDK history establishes current non-inclusion. Signed
         // expiry prevents later inclusion on that chain. SDK expiry processing
         // already releases pending reservations; missing, relocated or spent
         // current inputs neither grant capital nor keep this source work open.
         ensure!(!stop.is_cancelled(), "expiry recovery cancelled");
-        let revision = self.revision;
-        self.store
-            .call(move |s| s.resolve_expired(&id, revision))
-            .await
+        self.reconcile_source_expiry(&id, &signed, was_confirmed, true)
+            .await?;
+        Ok(())
     }
     async fn require_buried_expiry(&self, expiry: u32) -> Result<()> {
         let sync = self.current_source_observation().await?;
@@ -123,11 +118,21 @@ impl Treasury {
     /// Refresh earlier expiry observations after a scan, including when the
     /// original spends the only inputs the replacement could have selected.
     pub(super) async fn observe_expiry_sources_after_scan(
-        &self,
+        &mut self,
         stop: &CancellationToken,
     ) -> Result<()> {
         let mut cursor = String::new();
         let mut busy = None;
+        let observation = self
+            .store
+            .call(|s| s.treasury_sync_state())
+            .await?
+            .sync
+            .context(RecoveryEvidenceError::StaleSync)?;
+        let tip_checked = observation
+            .at_observed_tip()
+            .then_some(observation.checked_at)
+            .flatten();
         while !stop.is_cancelled() {
             let after = cursor.clone();
             let page = self
@@ -137,16 +142,24 @@ impl Treasury {
             if page.is_empty() {
                 break;
             }
-            for operation in page {
+            for (operation, started_at) in page {
                 if stop.is_cancelled() {
                     return Ok(());
                 }
-                if let Err(error) = self.observe_expiry_source(&operation).await {
-                    if crate::rotation::store::database_busy(&error) {
+                match self.observe_expiry_source(&operation).await {
+                    Ok(true) => {
+                        if let (Some(started), Some(checked)) = (started_at, tip_checked) {
+                            self.confirmed_source_rechecks
+                                .acknowledge(&operation, started, checked);
+                        }
+                    }
+                    Err(error) if crate::rotation::store::database_busy(&error) => {
                         busy.get_or_insert(error);
-                    } else if !error.is::<RecoveryEvidenceError>() {
+                    }
+                    Err(error) if !error.is::<RecoveryEvidenceError>() => {
                         super::diagnostics::report_pending_source_failure(&error, Some(&operation));
                     }
+                    _ => {}
                 }
                 cursor = operation;
             }
@@ -156,26 +169,57 @@ impl Treasury {
 
     pub(super) async fn observe_expiry_source(&self, operation: &str) -> Result<bool> {
         let id = operation.to_owned();
-        let (bytes, was_confirmed) = self
+        let Some((bytes, was_confirmed)) = self
             .store
             .call_retrying(move |s| {
+                if s.managed_source_provider_fulfilled(&id)? {
+                    return Ok(None);
+                }
                 let confirmed = s
                     .source_observation(&id)?
                     .is_some_and(|(state, _)| state == "CONFIRMED");
-                Ok((s.prepared_bytes(&id)?, confirmed))
+                Ok(Some((s.prepared_bytes(&id)?, confirmed)))
             })
-            .await?;
-        let transaction = super::submission::decode(&bytes)?;
-        if self
-            .confirm_sdk_txid(operation, transaction.txid())
             .await?
-            .is_some()
-        {
-            return Ok(true);
+        else {
+            return Ok(false);
+        };
+        self.reconcile_source_expiry(operation, &bytes, was_confirmed, false)
+            .await
+    }
+
+    async fn reconcile_source_expiry(
+        &self,
+        operation: &str,
+        bytes: &[u8],
+        was_confirmed: bool,
+        close_at_expiry: bool,
+    ) -> Result<bool> {
+        let transaction = super::submission::decode(bytes)?;
+        match self.confirm_sdk_txid(operation, transaction.txid()).await {
+            Ok(Some(_)) => return Ok(true),
+            Ok(None) => {}
+            Err(error) => {
+                if was_confirmed
+                    && error.downcast_ref::<RecoveryEvidenceError>()
+                        == Some(&RecoveryEvidenceError::ConfirmationPending)
+                {
+                    self.reopen_displaced_confirmation(operation).await?;
+                }
+                return Err(error);
+            }
         }
-        self.require_buried_expiry(u32::from(transaction.expiry_height()))
-            .await?;
-        if was_confirmed {
+        let expiry = self
+            .require_buried_expiry(u32::from(transaction.expiry_height()))
+            .await;
+        if was_confirmed
+            && expiry.as_ref().err().and_then(|error| error.downcast_ref())
+                == Some(&RecoveryEvidenceError::ExpiryNotBuried)
+        {
+            self.reopen_displaced_confirmation(operation).await?;
+        }
+        expiry?;
+        if was_confirmed || close_at_expiry {
             let id = operation.to_owned();
             let revision = self.revision;
             self.store
@@ -183,5 +227,14 @@ impl Treasury {
                 .await?;
         }
         Ok(false)
+    }
+
+    async fn reopen_displaced_confirmation(&self, operation: &str) -> Result<()> {
+        let observation = self.current_source_observation().await?;
+        let id = operation.to_owned();
+        self.store
+            .call_retrying(move |s| s.reopen_managed_source(&id, observation.snapshot_revision))
+            .await?;
+        Ok(())
     }
 }

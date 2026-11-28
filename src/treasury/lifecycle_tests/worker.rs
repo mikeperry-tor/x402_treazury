@@ -663,14 +663,8 @@ async fn production_preparation_scans_new_deposit_without_a_readiness_balance_ga
     // Actual preparation owns SDK synchronization. Queue it before the actor's
     // maintenance tick so an incidental background scan cannot satisfy the test.
     let prepare_handle = handle.clone();
-    let base = BaseRpc::new("http://127.0.0.1:1").unwrap();
-    // An unavailable advisory destination endpoint cannot prohibit a valid
-    // SDK-funded preparation. Actual Store publication failures are different.
-    let prepare = tokio::spawn(async move {
-        prepare_handle
-            .prepare_funding(request(&job, deadline), base)
-            .await
-    });
+    let prepare =
+        tokio::spawn(async move { prepare_handle.prepare(request(&job, deadline)).await });
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         while commands.test_is_empty() {
             assert!(!prepare.is_finished());
@@ -836,8 +830,8 @@ treasury: handle.clone(), store: store.clone(),
         assert_eq!(sends.load(Ordering::SeqCst), 0);
         assert_eq!(
             f.base_calls.load(Ordering::SeqCst),
-            0,
-            "repeated SDK shortages must not probe the destination"
+            1,
+            "repeated SDK shortages reuse the quote's destination observation"
         );
     }
     let deposit = canonical_funding_transaction(&net, &address, 1_000_000).await;

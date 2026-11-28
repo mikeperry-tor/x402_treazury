@@ -205,7 +205,7 @@ fn calculate_deposit(
 
 impl TransactionPreparer for Treasury {
     async fn prepare(&mut self, request: PrepareRequest) -> Result<PreparedTransaction> {
-        self.prepare_with_observation(request, None, None).await
+        self.prepare_with_observation(request, None).await
     }
 }
 impl Treasury {
@@ -225,7 +225,6 @@ impl Treasury {
     pub(crate) async fn prepare_with_observation(
         &mut self,
         request: PrepareRequest,
-        base: Option<crate::rotation::base::BaseRpc>,
         stop: Option<&tokio_util::sync::CancellationToken>,
     ) -> Result<PreparedTransaction> {
         self.drain_calculation().await;
@@ -261,8 +260,7 @@ impl Treasury {
         let binding_pool = request.pool_id.clone();
         let deadline = request.deadline;
         let native = deadline.is_none();
-        let observe_destination = base.is_some();
-        let (treasury_id, observation_scope) = self
+        let treasury_id = self
             .store
             .call(move |s| {
                 // Existing accepted ownership must be recognized before any
@@ -288,23 +286,7 @@ impl Treasury {
                 .map_err(|e| e.context(crate::rotation::transaction::PreparationDeferred))?;
                 s.require_preparation_authority(&id, authority.as_ref())
                     .map_err(|e| e.context(crate::rotation::transaction::PreparationDeferred))?;
-                let treasury_id = s.id().to_owned();
-                let scope = if observe_destination {
-                    let authority = authority
-                        .as_ref()
-                        .context("destination observation requires managed funding")?;
-                    let job = s
-                        .funding_job(&authority.job_id)?
-                        .context("funding job missing")?;
-                    ensure!(
-                        job.operation_id == id && Some(&job.pool_id) == binding_pool.as_ref(),
-                        "funding observation binding changed"
-                    );
-                    Some((job.pool_id, job.wallet_id))
-                } else {
-                    None
-                };
-                Ok((treasury_id, scope))
+                Ok(s.id().to_owned())
             })
             .await?;
         self.client
@@ -312,7 +294,6 @@ impl Treasury {
             .context("treasury unavailable")?
             .clear_proposal()
             .await;
-        let observation = base.zip(observation_scope);
         let identity = crate::network::IsolationId::treasury(&treasury_id);
         // SDK selection is local. Capital waiting must not probe tips between
         // shared scan ticks merely to learn that spendable funds are unchanged.
@@ -347,10 +328,10 @@ impl Treasury {
         }
         // Read-only checks precede any reservation, library mutation or poisoning.
         let preflight: Result<_> = async {
-            let earlier_source = request.managed_funding.is_some()
-                && self
-                    .check_superseded_funding_sources(&request.operation_id)
+            if request.managed_funding.is_some() {
+                self.check_superseded_funding_sources(&request.operation_id)
                     .await?;
+            }
             // The actor already validated the canonical network/anchor above.
             // Only direct preparation needs its own network connection and check.
             if stop.is_none() {
@@ -368,35 +349,6 @@ impl Treasury {
             }
             if let Some(deadline) = request.deadline {
                 ensure!(deadline > now()?, "funding_deadline_expired");
-            }
-            // Check Base after spendability and the Zcash network are known.
-            let observed_base = observation.is_some();
-            if let Some((base, (pool, wallet))) = observation
-                && let Err(error) = self.store.observe_balance(pool, wallet, base).await
-            {
-                if error.is::<crate::rotation::store::observation::BalanceStoreUnavailable>() {
-                    return Err(error);
-                }
-                tracing::debug!(
-                    category = "funding_destination_observation_unavailable",
-                    "Initial funding destination observation unavailable; continuing with existing claim information"
-                );
-            }
-            if earlier_source
-                && observed_base
-                && let Some(stop) = stop
-                && !self.can_reuse_sync(stop).await?
-            {
-                drop(selected);
-                self.client
-                    .as_mut()
-                    .context("treasury client unavailable")?
-                    .clear_proposal()
-                    .await;
-                self.scan_for_preparation(stop).await?;
-                self.check_superseded_funding_sources(&request.operation_id)
-                    .await?;
-                selected = self.select_deposit(&request, amount).await?;
             }
             Ok(selected)
         }

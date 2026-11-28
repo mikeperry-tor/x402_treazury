@@ -45,6 +45,29 @@ pub trait FundingObservations: Clone + Send + Sync + 'static {
             }
         }
     }
+    /// Observe the destination for an accepted source, or check a quote before
+    /// preparation. Backends with an advisory destination reader override the
+    /// preparation check. Other backends can proceed after local claim checks.
+    fn credit_observation_until(
+        &self,
+        job: FundingJob,
+        preparing: bool,
+        stop: CancellationToken,
+    ) -> impl Future<Output = Option<CreditObservation>> + Send {
+        async move {
+            if preparing {
+                return Some(CreditObservation {
+                    result: Ok(()),
+                    next_due: None,
+                });
+            }
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => None,
+                observed = self.credit_observation(job) => Some(observed),
+            }
+        }
+    }
 }
 
 pub trait FundingBackend: Send + 'static {
@@ -313,14 +336,6 @@ impl<B: FundingBackend> FundingWorker<B> {
     pub async fn tick(&self, instant: u64) -> Result<()> {
         self.schedule(instant, CancellationToken::new(), true).await
     }
-    async fn transition(&self, job: &FundingJob, next: FundingPhase) -> Result<()> {
-        let id = job.id.clone();
-        let expected = job.phase.clone();
-        let operation = job.operation_id.clone();
-        self.store
-            .call_retrying(move |s| s.advance_funding_operation(&id, &operation, expected, next))
-            .await
-    }
     async fn facts(&self, job: &FundingJob) -> Result<super::store::funding::FundingFacts> {
         let id = job.id.clone();
         let operation = job.operation_id.clone();
@@ -332,9 +347,9 @@ impl<B: FundingBackend> FundingWorker<B> {
         &self,
         job: &FundingJob,
         clock: &TickClock,
+        preparation_observed: bool,
     ) -> Result<Observation<<B::Observations as FundingObservations>::QuoteRequest>> {
         use crate::treasury::recovery::RecoveryOutcome;
-        use FundingPhase::*;
         // Recovery owns the ordinary submitted-source observation when eligible,
         // including its single canonical expiry proof. Do not sync/lookup twice.
         let (id, operation, pool) = (
@@ -394,8 +409,7 @@ impl<B: FundingBackend> FundingWorker<B> {
                     || original.provider_refunded
                     || original.provider_incomplete
             } else {
-                crate::treasury::recovery::needs_recovery(job)
-                    || original.closed_source_needs_recovery()
+                original.recovery_due()
             };
         let recovery = if original.preparation_accepted || recovery_needed {
             self.backend
@@ -495,34 +509,20 @@ impl<B: FundingBackend> FundingWorker<B> {
             }
             return observation_error.map_or(Ok(Observation::None), Err);
         }
-        let progress = match current.phase {
-            Allocated if facts.new_funding_allowed && new_funding_selected => {
-                return self
-                    .backend
-                    .lock()
-                    .await
-                    .quote_prerequisite(&current)
-                    .await
-                    .map(Observation::Prerequisite);
-            }
-            Quoted if facts.new_funding_allowed && new_funding_selected => {
-                self.prepare_quoted(&current, clock).await?
-            }
-            Preparing => {
-                let id = current.operation_id.clone();
-                let prepared = self
-                    .store
-                    .call_retrying(move |s| s.operation_pending(&id))
-                    .await?;
-                self.transition(&current, if prepared { Prepared } else { RecoveryRequired })
-                    .await?;
-                if prepared {
-                    Observation::Prepared
-                } else {
-                    Observation::None
-                }
-            }
-            _ => Observation::None,
+        let progress = if !facts.new_funding_allowed || !new_funding_selected {
+            Observation::None
+        } else if !facts.accepted_quote {
+            return self
+                .backend
+                .lock()
+                .await
+                .quote_prerequisite(&current)
+                .await
+                .map(Observation::Prerequisite);
+        } else if preparation_observed {
+            self.prepare_quoted(&current, clock).await?
+        } else {
+            Observation::None
         };
         if let Some(error) = observation_error {
             return Err(error);
@@ -785,22 +785,19 @@ impl FundingBackend for Backend {
         tracing::debug_span!("funding_quote", wallet=%job.pool_name, job_id=%job.id, operation=%job.operation_id)
             .in_scope(|| super::near::log_quote(&checked, "source_preparation"));
         self.treasury
-            .prepare_funding(
-                super::transaction::PrepareRequest {
-                    managed_funding: Some(super::transaction::ManagedFundingAuthority {
-                        job_id: job.id.clone(),
-                        auto_fund: self.funding.auto_fund,
-                    }),
+            .prepare(super::transaction::PrepareRequest {
+                managed_funding: Some(super::transaction::ManagedFundingAuthority {
+                    job_id: job.id.clone(),
+                    auto_fund: self.funding.auto_fund,
+                }),
 
-                    operation_id: job.operation_id.clone(),
-                    pool_id: Some(job.pool_id.clone()),
+                operation_id: job.operation_id.clone(),
+                pool_id: Some(job.pool_id.clone()),
 
-                    deadline: Some(checked.deadline),
-                    recipient: checked.deposit.context("missing deposit")?,
-                    amount_zatoshis: checked.input,
-                },
-                self.base.clone(),
-            )
+                deadline: Some(checked.deadline),
+                recipient: checked.deposit.context("missing deposit")?,
+                amount_zatoshis: checked.input,
+            })
             .await?;
         Ok(())
     }
@@ -876,12 +873,9 @@ impl Observations {
         self.store
             .call(move |s| {
                 s.require_funding_attempt(&job)?;
-                let current = s.funding_job(&job)?.context("funding job missing")?;
                 let facts = s.funding_facts(&job, &operation)?;
                 ensure!(
-                    current.operation_id == operation
-                        && current.phase == FundingPhase::Allocated
-                        && facts.new_funding_allowed
+                    facts.new_funding_allowed
                         && !facts.accepted_quote
                         && !facts.archived
                         && facts.source_submission.is_none(),
@@ -1044,25 +1038,42 @@ impl FundingObservations for Observations {
         self.credit_observation(job).await.result
     }
     async fn credit_observation(&self, job: FundingJob) -> CreditObservation {
-        // Shared acquisition already publishes exactly once. Republishing its
-        // cached scalar could undo a subsequent authorization's journal debit.
         let observation = self
             .store
             .observe_balance_scheduled(job.pool_id, job.wallet_id, self.base.clone())
             .await;
-        CreditObservation {
-            next_due: observation.next_due,
-            result: observation
-                .result
-                .map_err(|error| {
-                    if error.is::<super::store::observation::BalanceStoreUnavailable>() {
-                        error.context(super::base::VerificationStage("funding credit persistence"))
-                    } else {
-                        error
-                    }
-                })
-                .map(|_| ()),
-        }
+        funding_credit_observation(observation)
+    }
+    async fn credit_observation_until(
+        &self,
+        job: FundingJob,
+        _preparing: bool,
+        stop: CancellationToken,
+    ) -> Option<CreditObservation> {
+        self.store
+            .observe_managed_balance(job.pool_id, job.wallet_id, self.base.clone(), &stop)
+            .await
+            .map(funding_credit_observation)
+    }
+}
+
+fn funding_credit_observation(
+    observation: super::store::observation::BalanceObservation,
+) -> CreditObservation {
+    // Shared acquisition publishes once. Republishing its cached scalar could
+    // undo a subsequent authorization's journal debit.
+    CreditObservation {
+        next_due: observation.next_due,
+        result: observation
+            .result
+            .map_err(|error| {
+                if error.is::<super::store::observation::BalanceStoreUnavailable>() {
+                    error.context(super::base::VerificationStage("funding credit persistence"))
+                } else {
+                    error
+                }
+            })
+            .map(|_| ()),
     }
 }
 

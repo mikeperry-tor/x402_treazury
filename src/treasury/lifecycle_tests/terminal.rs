@@ -59,7 +59,7 @@ async fn prepare(owner: &mut Treasury) -> (FundingJob, PreparedTransaction) {
 }
 
 #[tokio::test]
-async fn replacement_preparation_refreshes_after_a_tip_advance_during_base_observation() {
+async fn replacement_preparation_refreshes_after_a_tip_advance_before_source_handoff() {
     use axum::{Json, Router, routing::post};
     use std::sync::{
         Arc,
@@ -112,8 +112,17 @@ async fn replacement_preparation_refreshes_after_a_tip_advance_during_base_obser
     .unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, base_route).await.unwrap() });
 
+    owner
+        .store
+        .observe_balance(
+            replacement.pool_id.clone(),
+            replacement.wallet_id.clone(),
+            base,
+        )
+        .await
+        .unwrap();
     let prepared = owner
-        .prepare_with_observation(request(&replacement, deadline), Some(base), Some(&stop))
+        .prepare_with_observation(request(&replacement, deadline), Some(&stop))
         .await
         .unwrap();
     assert_eq!(prepared.operation_id(), replacement.operation_id);

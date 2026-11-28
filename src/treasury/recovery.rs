@@ -1,7 +1,7 @@
 //! Funding recovery never submits transactions or relaxes canonical expiry evidence.
 use super::*;
 use crate::rotation::{
-    store::funding::{FundingJob, FundingPhase, safely_unprepared},
+    store::funding::{FundingJob, safely_unprepared},
     transaction::TransactionSubmission,
 };
 
@@ -25,10 +25,6 @@ pub struct RecoveryObservation {
 struct ObservationContext {
     scheduled: bool,
     source_observed: bool,
-}
-
-pub(crate) fn needs_recovery(job: &FundingJob) -> bool {
-    job.phase == FundingPhase::RecoveryRequired || job.phase == FundingPhase::RefundPending
 }
 
 pub(crate) fn evidence_outcome(error: &anyhow::Error) -> Option<RecoveryOutcome> {
@@ -55,7 +51,7 @@ impl Treasury {
             .store
             .call(move |s| s.funding_facts(&id, &operation))
             .await?;
-        Ok(facts.preparation_accepted || facts.source_pending || needs_recovery(job))
+        Ok(facts.source_pending || facts.recovery_due())
     }
 
     pub async fn recover_funding_job(
@@ -421,6 +417,7 @@ impl Treasury {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rotation::store::funding::FundingPhase;
     struct NoNetwork;
     impl TransactionSubmission for NoNetwork {
         async fn submit(
