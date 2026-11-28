@@ -66,7 +66,7 @@ fn prepare_original(store: &mut Store, job: &FundingJob, disclose: bool) {
         .unwrap();
     if disclose {
         store
-            .request_broadcast(&job.operation_id, 1, height, false)
+            .request_broadcast_checked(&job.operation_id, 1, height, false)
             .unwrap();
     }
 }
@@ -436,7 +436,7 @@ async fn held_archived_success_stops_private_replacement_but_preserves_disclosed
                     assert!(s.prepared_bytes(&current_check.operation_id).is_err());
                 } else {
                     assert!(
-                        s.request_broadcast(&current_check.operation_id, 2, 1, false)
+                        s.request_broadcast_checked(&current_check.operation_id, 2, 1, false)
                             .is_err()
                     );
                     assert_eq!(
@@ -675,7 +675,7 @@ fn archived_success_closes_legacy_raw_and_preserves_explicit_disclosed_retry() {
         );
         assert!(
             store
-                .request_broadcast(&current.operation_id, 2, 104, false)
+                .request_broadcast_checked(&current.operation_id, 2, 104, false)
                 .is_err()
         );
         if disclosed {
@@ -688,7 +688,7 @@ fn archived_success_closes_legacy_raw_and_preserves_explicit_disclosed_retry() {
         } else {
             assert!(
                 store
-                    .request_broadcast(&current.operation_id, 2, 104, true)
+                    .request_broadcast_checked(&current.operation_id, 2, 104, true)
                     .is_err()
             );
         }

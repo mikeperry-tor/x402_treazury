@@ -16,10 +16,22 @@ impl Store {
             |r| r.get(0),
         )?)
     }
-    pub(crate) fn unowned_pending_sources(&self, after: Option<&str>) -> Result<Vec<String>> {
-        let mut query = self.db.prepare("SELECT x.id FROM outgoing x WHERE x.state='PREPARED' AND NOT EXISTS(SELECT 1 FROM funding_progress j WHERE j.operation_id=x.id) AND (?1 IS NULL OR x.id>?1) ORDER BY x.id LIMIT ?2")?;
+    pub(crate) fn pending_sources_for_maintenance(
+        &self,
+        after: Option<&str>,
+        include_current_managed: bool,
+    ) -> Result<Vec<(String, bool)>> {
+        let mut query = self.db.prepare(
+            "SELECT x.id,j.operation_id IS NOT NULL FROM outgoing x
+             LEFT JOIN funding_progress j ON j.operation_id=x.id
+             WHERE x.state='PREPARED' AND (?3 OR j.operation_id IS NULL)
+               AND (?1 IS NULL OR x.id>?1) ORDER BY x.id LIMIT ?2",
+        )?;
         Ok(query
-            .query_map(params![after, scheduling::PAGE_SIZE as i64], |r| r.get(0))?
+            .query_map(
+                params![after, scheduling::PAGE_SIZE as i64, include_current_managed],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 }
@@ -79,8 +91,8 @@ mod tests {
         assert_eq!(s.operation("terminal")?.submission, "CONFIRMED");
         assert!(!s.operation_pending("terminal")?);
         assert_eq!(
-            s.unowned_pending_sources(None)?,
-            vec!["legacy".to_owned(), "sibling".to_owned()]
+            s.pending_sources_for_maintenance(None, false)?,
+            vec![("legacy".to_owned(), false), ("sibling".to_owned(), false)]
         );
         let indexes: Vec<(String, bool)> =
             s.db.prepare("PRAGMA index_list('outgoing')")?

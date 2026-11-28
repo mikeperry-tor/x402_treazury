@@ -107,9 +107,11 @@ signed-byte journal with managed funding.
   existing shielded refund receiver), then discard the proposal without saving
   snapshots or reserving inputs. `fits` compares total debit with the lesser of
   known spendable balance and `max_send_zec`.
-- **Execution and recovery:** Native completion follows the Zcash transaction's
-  chain state; foreign sends track source confirmation and NEAR delivery
-  independently (depositing ZEC does not prove foreign delivery). Disconnects,
+- **Execution and recovery:** Native send status reports `canonical_confirmation`
+  from a completed Zcash scan. A null height means the transaction lacks the
+  required confirmations in a scan that reached its observed tip. A
+  null observation means status shows the saved source journal. Foreign sends
+  track source confirmation and NEAR delivery independently. Disconnects,
   disablement, and restarts preserve accepted work and transport identity.
   Uncertain submission, expiry, or refund never triggers an automatic
   replacement send.
@@ -338,13 +340,16 @@ groups).
   evidence. For a never-credited wallet whose funding job completed, every
   possibly disclosed current or archived swap must have a bound terminal NEAR
   outcome (proven nondisclosure needs no bridge outcome) and closed local
-  source work.
+  source work. An accepted `SUCCESS` also keeps the recipient under observation
+  until the first positive Base credit.
 - **Execution and effect:** Candidate work pages outstanding authorizations (64
   per page, no total-history cap) to verify used nonces or confirmed-chain-time
   expiry, then commits exact amounts, anchors, endpoint, and evidence
   atomically with the role change. Retired wallets leave keys and any dust in
   place, stop routine polling and selection, never transfer funds, and stay
-  retired (marked disputed if later contradicted). Positive tolerance applies
+  retired (marked disputed if later contradicted). The balance observer can
+  record the first Base credit from an accepted successful delivery to a
+  historical retired wallet. Positive tolerance applies
   independently of `auto_fund` and has no cumulative stranded-funds cap.
 
 ## Payment reconciliation
@@ -472,7 +477,9 @@ auto-creating another transfer.
 - **Derive identity from signed bytes:** For signed Zcash operations,
   transaction ID and expiry come from the authenticated original bytes; stale
   or malformed plaintext projections cannot delay confirmation or expiry
-  recovery or extend broadcast eligibility.
+  recovery or extend broadcast eligibility. Canonical reconciliation can close
+  an intact signed direct transaction even when its separate swap record is
+  unreadable. The unreadable record gives no submission permission.
 - **No unnecessary gates:** Stale phases, provider amount differences, fee
   deductions, and missing optional corroboration never block authorized work or
   reopen completed outcomes. Never add a financial check without naming the
@@ -488,20 +495,28 @@ auto-creating another transfer.
 
 - **Shielded-only refund receivers:** Every new swap derives and persists a
   unique Orchard-receiver-only Unified Address (Ironwood) atomically with the
-  SDK snapshot before quoting. Transparent-address discovery is disabled across
-  creation, import, reopen, and reconstruction so NEAR refund receivers are
-  never queried via transparent indexer RPCs. Historical transparent or mixed
-  refund bindings remain preserved audit records and are rejected for new
-  quotes.
-- **Managed refund replacement sequence:** A bound `REFUNDED` status closes that
-  swap's delivery obligation. Managed funding may archive the attempt and start
-  a fresh operation and quote only after **all four** hold: (1) bound `REFUNDED`
-  outcome, (2) original source closure, (3) confirmed positive Ironwood receipt
-  at the exact saved refund receiver (even if less than deposited or later
-  spent), and (4) an unconsumed initial funding claim under enabled funding
-  authority. Provider status alone, receipt alone, `FAILED`, elapsed time, or
-  unrelated funds never authorize replacement. Direct sends never gain
-  replacement authority.
+  SDK snapshot before quoting. The SDK integration guide owns the
+  [address and discovery rules](zingo-integration.md#ironwood-only-policy).
+- **Managed swap replacement:** A fresh attempt requires enabled funding and
+  the same unused initial funding claim. When a current Zcash scan proves
+  that the exact signed deposit transaction was absent and its signed expiry
+  height is past the required confirmation margin, managed funding can start
+  a fresh attempt even if 1Click reports `REFUNDED`. The treasury keeps the
+  original signed transaction, quote, and refund receiver. It checks the
+  saved receiver after a reported failure or refund when another task
+  scans Zcash. The expired attempt alone creates no refund scan demand.
+  If storage is busy after a scan, the treasury retries receipt observation
+  from the saved wallet snapshot.
+  Before preparing or first broadcasting a replacement, the treasury checks
+  earlier signed attempts on the same claim against the current Zcash scan.
+  A source that the scan finds confirmed requires the refund evidence below.
+- **Confirmed source refunds:** When the source transaction confirmed,
+  replacement requires a bound `REFUNDED` outcome, source closure, and a
+  confirmed positive Ironwood receipt at the saved receiver. A partial or
+  already spent receipt counts. If a reorg removes the receipt and the deposit
+  remains confirmed, an undisclosed replacement waits for the receipt to
+  reconfirm. The SDK separately determines whether the treasury has enough
+  spendable Ironwood. Direct sends have their own recovery rules.
 - **No transparent shielding:** Returned Ironwood receipts become spendable
   under normal SDK confirmation rules. Transparent-input shielding and
   `wallet shield-refunds` are unsupported and fail closed.
@@ -516,6 +531,9 @@ auto-creating another transfer.
 ## Wallet observation policy
 
 Observation scope, cadence, and stop rules belong to the work requesting them.
+If the managed funding worker is absent or exits on its own, the treasury
+continues direct operations and uses completed Zcash scans to close accepted
+managed source transactions on confirmation or verified signed expiry.
 Intervals apply per wallet, operation, or serialized treasury scan (not a
 global RPC rate limit); failed recurring observations back off up to 300
 seconds (90, 180, and 300 seconds for treasury scans) without a sibling event
@@ -525,17 +543,17 @@ shortening the cooldown.
 | --- | --- | --- |
 | Serving startup (Tor waits on 5s SOCKS check first) | One finite Base pass over eligible managed wallets and active funding recipients; one background ZEC scan when SDK is available | Captured pass finishes; creates no idle recurring watcher |
 | New initial-funding preparation | SDK proposal first, then one scalar Base check of that destination (reusing recent acquisition) | Positive credit consumes the claim; advisory RPC error does not veto funding |
-| Unfilled enabled reserve claim waiting for ZEC | Shared ZEC scans (60s after completion; 90s, 180s, and 300s backoff) | Stops when no enabled claim can advance and no pending source work remains |
-| Accepted initial funding awaiting Base credit | Shared scalar Base recipient check (60s completion floor) | First positive credit permanently finishes the credit lane |
+| Unfilled enabled reserve claim waiting for ZEC | Shared ZEC scans (60s after completion; 90s, 180s, and 300s backoff) | Stops when no enabled claim can advance. Rejected quote authentication pauses the unsigned claim's scans while quote retries continue |
+| Accepted initial funding awaiting Base credit | Shared scalar Base recipient check (60s completion floor) | First positive credit permanently finishes the credit check |
 | Queued refresh after a recognized signed insufficient-funds `402` | Coalesced asynchronous scalar Base refresh per wallet (60s floor) | Success (including zero) finishes the request; errors retain follow-up |
 | Eligible `RETAINED` retirement | Candidate-scoped canonical authorization pages and dual balance proof (60s floor with error backoff) | Retirement or verified `latest` above tolerance finishes demand; unresolved obligations defer checks |
-| Validated pending source transaction | Shared 60s ZEC scans; source checks on `poll_seconds` with jitter | Bound NEAR `SUCCESS`, canonical confirmation, or verified finite expiry closes work |
-| Submitted swap awaiting NEAR outcome (including archived) | Independent per-operation NEAR status (`poll_seconds` with jitter; 60-300s error backoff) | `SUCCESS` stops; current `FAILED` keeps polling; current `REFUNDED` stops after confirmed receiver receipt; archived terminals stay stopped |
-| Current managed `FAILED` or `REFUNDED` awaiting refund receipt | Shared 60s ZEC scans (even when `auto_fund = false`) | Confirmed positive Ironwood receipt at the saved refund receiver stops scans |
+| Validated pending source transaction or stale expiry proof on an eligible funding attempt | Shared 60s ZEC scans; source checks on `poll_seconds` with jitter | Bound NEAR `SUCCESS`, canonical confirmation, or verified finite expiry closes source work |
+| Submitted swap awaiting NEAR outcome (including archived) | Independent per-operation NEAR status (`poll_seconds` with jitter; 60-300s error backoff) | `SUCCESS` stops; current `FAILED` keeps polling; current `REFUNDED` stops after confirmed receiver receipt. An archived `FAILED` swap resumes polling if Zcash confirms the source that was superseded on expiry |
+| Managed `FAILED` or `REFUNDED` with an eligible refund receiver and a source that can still settle or has confirmed | Shared 60s ZEC scans for current sources and confirmed sources that gate an undisclosed replacement | A confirmed positive Ironwood receipt or verified source expiry stops refund scan demand |
 | Disclosed native ZEC receive request | Shared 60s ZEC scans (no NEAR status calls) | Confirmed Ironwood receipts reaching the requested amount stop scans |
-| Disclosed foreign direct receive invoice | Shared 60s ZEC scans; provider status on `poll_seconds` with jitter | Terminal provider failure or refund stops; `SUCCESS` requests one subsequent completed ZEC scan |
+| Disclosed foreign direct receive invoice | Shared 60s ZEC scans while a provider observer is available; provider status on `poll_seconds` with jitter | Terminal provider failure or refund stops; a saved `SUCCESS` requests one subsequent completed ZEC scan even if the provider is unavailable |
 | Explicit `wallet sync` | One ZEC scan, one managed Base pass, and one retirement attempt | Reports results and exits; no background watcher |
-| Local SDK publication and reconstruction retry | 60s local retry without network scans | Succeeds or stops on shutdown |
+| Local SDK publication, reconstruction, and post-scan reconciliation retry | 60s local retry without network scans | Succeeds or stops on shutdown |
 | Fully funded idle serving | No recurring Base or ZEC polling | Resumes when new work requests observation |
 
 ## Best-effort wallet rules

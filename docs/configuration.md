@@ -576,10 +576,8 @@ for a group with a $2 payment cap, automatic small sizing, and an empty
 nominal lower bound for compatibility. Both inspection commands run offline
 and leave wallet keys and funds untouched.
 
-Refunded managed swaps keep polling NEAR and scanning Zcash until confirmed
-Ironwood receipt arrives at the saved refund receiver. Only a bound `REFUNDED`
-status plus source closure and confirmed receipt allow a replacement funding
-swap under an unused initial claim. See
+Managed funding uses the Zcash source outcome to decide whether to wait for a
+refund before trying again. See
 [refunds, state, and recovery](wallet-rotation.md#refunds-state-and-recovery).
 
 ### Funding timing and observation cadence
@@ -838,6 +836,8 @@ send = true
   `payment_instructions`, `current_time_utc`, UTC-Z timestamps, and nonnegative
   `seconds_until_*` countdowns (`deposit_address_cold_at_utc` and
   `seconds_until_deposit_address_cold` signal slower processing, not expiry).
+  See [native send status](wallet-rotation.md#direct-send-ownership) for how
+  Zcash confirmation appears after a reorg.
 - **`x402_treazury_swap_preview`:** Non-executable (`executable = false`,
   reserves no inputs, creates no proof). Reports principal, `max_send_zec`, and
   `fee_estimate` (advisory spendable Ironwood balance, ZIP-317 fee, total,

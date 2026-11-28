@@ -369,15 +369,39 @@ impl Store {
         Ok(())
     }
     pub fn direct_source_status(&self, id: &str) -> Result<Value> {
+        self.project_direct_source_status(&self.direct_by_id(id)?, None)
+    }
+
+    pub(crate) fn project_direct_source_status(
+        &self,
+        record: &DirectOperation,
+        canonical: Option<(i64, Option<u64>)>,
+    ) -> Result<Value> {
+        let id = &record.id;
         let exists: bool = self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM treasury_operations WHERE id=?1)",
             [id],
             |row| row.get(0),
         )?;
         let preparation: bool = self.db.query_row("SELECT EXISTS(SELECT 1 FROM operation_network WHERE operation_id=?1 AND preparation IS NOT NULL)", [id], |row| row.get(0))?;
-        Ok(
-            serde_json::json!({"operation":exists.then(|| self.operation(id)).transpose()?,"preparation_accepted":preparation,"source_error":self.direct_by_id(id)?.source_error}),
-        )
+        let mut operation = exists.then(|| self.operation(id)).transpose()?;
+        if let (Some(operation), Some((_, height))) = (&mut operation, canonical) {
+            if height.is_some() {
+                operation.submission = "CONFIRMED".into();
+            } else if operation.submission == "CONFIRMED" {
+                operation.submission = "UNKNOWN".into();
+            }
+        }
+        let mut source = serde_json::json!({
+            "operation": operation, "preparation_accepted": preparation, "source_error": record.source_error,
+        });
+        if record.route == DirectRoute::Native {
+            source["canonical_confirmation"] =
+                serde_json::json!(canonical.map(|(revision, height)| {
+                    serde_json::json!({"snapshot_revision": revision, "height": height})
+                }));
+        }
+        Ok(source)
     }
     pub(crate) fn direct_source_succeeded(&self, id: &str) -> Result<bool> {
         Ok(self.optional_direct(id)?.is_some_and(|record| {
@@ -385,6 +409,21 @@ impl Store {
                 && record.route == DirectRoute::Near
                 && provider_state(&record) == Some("SUCCESS")
         }))
+    }
+
+    pub(in crate::rotation::store) fn direct_source_succeeded_for_observation(
+        &self,
+        id: &str,
+    ) -> Result<bool> {
+        match self.direct_source_succeeded(id) {
+            // Only the signed journal can establish confirmation or expiry here.
+            Err(error)
+                if error.is::<super::DirectDecodeFailure>() && self.operation_pending(id)? =>
+            {
+                Ok(false)
+            }
+            result => result,
+        }
     }
     pub(crate) fn direct_source_needed(&self) -> Result<bool> {
         let ids = self
@@ -690,9 +729,9 @@ mod tests {
         assert!(store.direct_pending().unwrap().is_empty());
         assert!(
             store
-                .unowned_pending_sources(None)
+                .pending_sources_for_maintenance(None, false)
                 .unwrap()
-                .contains(&operation.id)
+                .contains(&(operation.id.clone(), false))
         );
         assert!(store.require_unstarted_preparation(&operation.id).is_err());
         assert!(store.abandon_unprepared(&operation.id).is_err());

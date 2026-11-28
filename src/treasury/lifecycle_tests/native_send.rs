@@ -139,6 +139,7 @@ async fn native_self_payment_enforces_actual_total_cap_and_confirms() {
             .unwrap(),
         SubmissionOutcome::Accepted
     );
+    let before_inclusion = net.chain.read().await.tip();
     net.chain.write().await.mine_mempool();
     net.chain.write().await.mine_empty_blocks(1);
     owner.sync_once(&CancellationToken::new()).await.unwrap();
@@ -161,6 +162,104 @@ async fn native_self_payment_enforces_actual_total_cap_and_confirms() {
         .await
         .unwrap();
     assert!(net.chain.read().await.taddr_request_log().is_empty());
+    owner.startup_discovery = false;
+    let store = owner.store_handle();
+    let (handle, commands) = actor::channel();
+    let service = crate::direct_swap::Service::native(store.clone(), handle.clone(), 5);
+    let stop = CancellationToken::new();
+    let actor = tokio::spawn(owner.run_commands(commands, sender, stop.clone()));
+    let config = crate::direct_swap::Config::default();
+    let status = || {
+        service.invoke(
+            "owner",
+            &config,
+            "x402_treazury_swap_status",
+            json!({"operation_id":id}),
+        )
+    };
+    let confirmed = status().await.unwrap();
+    assert_eq!(confirmed["source"]["operation"]["submission"], "CONFIRMED");
+    assert_eq!(
+        confirmed["source"]["canonical_confirmation"]["height"],
+        before_inclusion + 1
+    );
+    {
+        let mut chain = net.chain.write().await;
+        chain.reorg_to(before_inclusion);
+        chain.mine_empty_blocks(2);
+    }
+    handle.sync().await.unwrap();
+    let reorganized = status().await.unwrap();
+    assert_eq!(reorganized["source"]["operation"]["submission"], "UNKNOWN");
+    assert!(reorganized["source"]["canonical_confirmation"]["height"].is_null());
+    store
+        .call(move |s| {
+            assert_eq!(s.operation(&id)?.submission, "CONFIRMED");
+            assert_eq!(s.prepared_bytes(&id)?.as_slice(), original);
+            assert!(!s.operation_pending(&id)?);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    stop.cancel();
+    drop((service, store, handle));
+    actor.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn damaged_direct_payload_cannot_keep_an_intact_signed_source_pending() {
+    let (dir, net, mut owner, endpoint) = funded_fixture(2).await;
+    let recipient = owner.preview_address().await.unwrap();
+    let id = accept(&owner, recipient.clone(), "damaged-payload", None).await;
+    let prepared = owner
+        .prepare(native_request(id.clone(), recipient, 50_000))
+        .await
+        .unwrap();
+    let signed = prepared.bytes().to_vec();
+    let expiry = prepared.facts().unwrap().expiry_height;
+    let db = rusqlite::Connection::open(dir.path().join("state/state.sqlite")).unwrap();
+    db.execute(
+        "UPDATE direct_operations SET payload='damaged' WHERE id=?1",
+        [&id],
+    )
+    .unwrap();
+    drop(db);
+
+    let mut sender = submission::GrpcSubmission::with_network(
+        endpoint.clone(),
+        endpoint,
+        TreasuryNetwork::Synthetic,
+    )
+    .unwrap();
+    let stop = CancellationToken::new();
+    assert!(
+        owner
+            .submit_prepared(id.clone(), &mut sender, false, &stop)
+            .await
+            .is_err()
+    );
+    {
+        let mut chain = net.chain.write().await;
+        let blocks = expiry + 2 - chain.tip();
+        chain.mine_empty_blocks(blocks);
+    }
+    owner.sync_once(&stop).await.unwrap();
+    owner
+        .maintain_pending_sources(&mut sender, &stop)
+        .await
+        .unwrap();
+    owner
+        .store
+        .call(move |s| {
+            assert!(s.direct_operation("owner", &id).is_err());
+            assert_eq!(s.operation(&id)?.submission, "EXPIRED");
+            assert_eq!(s.operation(&id)?.attempts, 0);
+            assert_eq!(s.prepared_bytes(&id)?.as_slice(), signed);
+            assert!(!s.operation_pending(&id)?);
+            s.require_preparation_available()
+        })
+        .await
+        .unwrap();
     owner.close().await.unwrap();
 }
 

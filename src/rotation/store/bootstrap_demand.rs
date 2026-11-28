@@ -42,6 +42,10 @@ impl Store {
         Ok(self.db.query_row("SELECT EXISTS(SELECT 1 FROM funding_jobs WHERE pool_id=?1 AND readiness_requirement IS NOT NULL)", [pool_id], |r| r.get(0))?)
     }
 
+    pub(crate) fn bootstrap_funding_active(&self, pool_id: &str) -> Result<bool> {
+        Ok(self.has_initial_credit(pool_id)? || self.has_bootstrap_demand(pool_id)?)
+    }
+
     /// Current configuration selects participation; durable facts only determine
     /// eligibility for the serving refill schedule. Disabled groups retain work.
     pub(crate) fn bootstrap_allocation_groups(

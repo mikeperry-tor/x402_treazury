@@ -46,10 +46,14 @@ current v8 cohort:
 Ironwood is the only supported Zcash shielded pool for managed funding, direct
 swaps, and wallet administration.
 
-- **Unsupported pools:** Sapling and legacy Orchard transfers, pool fallbacks,
-  transparent wallet receiving, transparent-input shielding, and
-  transparent-address RPC queries are rejected. Balances in unsupported pools
-  never count as spendable capital or delay funding.
+- **Unsupported pools and addresses:** Sapling, legacy Orchard, and
+  transparent holdings never count as spendable capital. Application code
+  rejects transparent Zcash addresses and Unified Addresses with transparent
+  components for wallet receiving, native sending, refund receipt checks,
+  shielding, and address-based discovery. This applies to imported and
+  reopened wallets, saved refund bindings, and returned balances. Older data
+  grants no compatibility path. Retain accepted signed bytes and records for
+  reconciliation without querying or using those addresses.
 - **Address format:** New addresses are Unified Addresses containing only the
   Orchard-format receiver used by Ironwood (no Sapling or transparent
   receivers). Transaction proposals use the backend's Ironwood-only policy and
@@ -210,8 +214,8 @@ uses `minreq` 2 and legacy `rustls` 0.21).
   `generate_unified_address(ReceiverSelection::orchard_only(), AccountId::ZERO)`
   (Ironwood's Orchard-format receiver only, no Sapling or transparent
   components) and commit with the SDK snapshot and job binding before quoting.
-  Saved historical transparent or mixed refund bindings remain preserved audit
-  records and are rejected for new quotes.
+  The [Ironwood-only policy](#ironwood-only-policy) also governs saved refund
+  bindings. An unsupported receiver creates no refund scan demand.
 - SDK regressions in
   [`src/treasury/lifecycle_tests/refund_addresses.rs`](../src/treasury/lifecycle_tests/refund_addresses.rs)
   assert zero transparent RPC calls across all six transaction-history,

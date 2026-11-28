@@ -2046,7 +2046,7 @@ impl Deployment {
             #[cfg(test)]
             listener_failure: None,
             #[cfg(test)]
-            funding_failure: None,
+            funding_exit: None,
             runtime,
             managed_pools,
         })
@@ -2325,6 +2325,15 @@ struct TreasuryRuntime {
     funding: FundingRuntime,
 }
 impl ManagedRuntime {
+    fn with_foreign_receive_observer(mut self, observer: Option<CancellationToken>) -> Self {
+        match &mut self {
+            Self::Treasury(treasury) => treasury.owner.configure_foreign_receive_observer(observer),
+            Self::Direct(direct) => direct.owner.configure_foreign_receive_observer(observer),
+            _ => {}
+        }
+        self
+    }
+
     fn direct_service(&self) -> Option<crate::direct_swap::Service> {
         match self {
             Self::Treasury(t) => t.direct.clone(),
@@ -2391,7 +2400,7 @@ pub struct RunningDeployment {
     #[cfg(test)]
     listener_failure: Option<(String, tokio::sync::oneshot::Receiver<()>)>,
     #[cfg(test)]
-    funding_failure: Option<(tokio::sync::oneshot::Receiver<()>, CancellationToken)>,
+    funding_exit: Option<CancellationToken>,
     runtime: ManagedRuntime,
     managed_pools: Vec<std::sync::Arc<crate::rotation::manager::ManagedPool>>,
     listeners: Vec<(String, TcpListener, axum::Router)>,
@@ -2408,18 +2417,15 @@ impl RunningDeployment {
         let _cancel_on_drop = stop.clone().drop_guard();
         let reconciliation_stop = CancellationToken::new();
         let _reconciliation_on_drop = reconciliation_stop.clone().drop_guard();
-        #[cfg(test)]
-        if let Some((failure, applied)) = self.funding_failure {
-            let stopped = stop.clone();
-            tokio::spawn(async move {
-                if failure.await.is_ok() {
-                    stopped.cancel();
-                    applied.cancel();
-                }
-            });
-        }
         let direct_service = self.runtime.direct_service();
-        let (treasury_task, funding_task, retained_runtime) = match self.runtime {
+        let direct_observer = direct_service
+            .as_ref()
+            .filter(|service| service.supports_foreign())
+            .map(|_| CancellationToken::new());
+        let runtime = self
+            .runtime
+            .with_foreign_receive_observer(direct_observer.clone());
+        let (treasury_task, funding_task, _funding_stopped, retained_runtime) = match runtime {
             ManagedRuntime::Treasury(treasury) => {
                 let TreasuryRuntime {
                     owner,
@@ -2427,32 +2433,52 @@ impl RunningDeployment {
                     direct,
                 } = *treasury;
                 drop(direct);
+                let funding_stop = stop.child_token();
                 (
                     Some(tokio::spawn({
                         let stopped = stop.clone();
+                        let funding_stop = funding_stop.clone();
                         async move {
                             let _stop_on_exit = stopped.clone().drop_guard();
-                            owner.run_commands(commands, sender, stopped).await
+                            owner
+                                .run_commands_with_funding_stop(
+                                    commands,
+                                    sender,
+                                    stopped,
+                                    Some(funding_stop),
+                                )
+                                .await
                         }
                     })),
                     Some(tokio::spawn({
-                        let stopped = stop.clone();
+                        let funding_stop = funding_stop.clone();
+                        #[cfg(test)]
+                        let funding_exit = self.funding_exit;
                         async move {
-                            let _stop_on_exit = stopped.clone().drop_guard();
-                            worker.run(stopped).await
+                            let result = {
+                                let _stop_on_exit = funding_stop.clone().drop_guard();
+                                worker.run(funding_stop).await
+                            };
+                            #[cfg(test)]
+                            if let Some(exit) = funding_exit {
+                                exit.cancel();
+                            }
+                            result
                         }
                     })),
+                    Some(funding_stop),
                     ManagedRuntime::None,
                 )
             }
             ManagedRuntime::Direct(direct) => {
                 let DirectRuntime {
-                    owner,
+                    mut owner,
                     commands,
                     sender,
                     service,
                 } = *direct;
                 drop(service);
+                owner.configure_managed_source_maintenance();
                 (
                     Some(tokio::spawn({
                         let stopped = stop.clone();
@@ -2462,15 +2488,18 @@ impl RunningDeployment {
                         }
                     })),
                     None,
+                    None,
                     ManagedRuntime::None,
                 )
             }
-            runtime => (None, None, runtime),
+            runtime => (None, None, None, runtime),
         };
         let mut reconciliation = JoinSet::new();
         if let Some(service) = direct_service {
             let stopped = reconciliation_stop.clone();
+            let observer = direct_observer.map(CancellationToken::drop_guard);
             reconciliation.spawn(async move {
+                let _observer = observer;
                 if let Err(error) = service.run(stopped).await {
                     tracing::error!(category = %crate::rotation::base::safe_diagnostic(&error), "Direct payment processing and observation stopped; accepted payments remain saved; restart to resume processing");
                 }
@@ -2556,15 +2585,15 @@ impl RunningDeployment {
         let mut startup_announcement =
             Box::pin(readiness::announce(self.startup_catalogs, listening));
         let mut announcement_finished = false;
-        let mut funding_stopped = false;
+        let mut treasury_failure_reported = false;
         let result = loop {
             tokio::select! {
                 _ = shutdown.cancelled() => break Ok(()),
                 _ = &mut startup_announcement, if !announcement_finished => announcement_finished = true,
-                _ = stop.cancelled(), if !funding_stopped => {
-                    funding_stopped = true;
-                    tracing::error!(category = "treasury_funding_stopped",
-                        "Treasury/funding stopped; restart required for funding. Listeners and Base reconciliation remain available; payments retain payer permission checks, durable journals and all liabilities");
+                _ = stop.cancelled(), if !treasury_failure_reported => {
+                    treasury_failure_reported = true;
+                    tracing::error!(category = "treasury_stopped",
+                        "The Zcash treasury stopped. Restart to resume treasury work; listeners and Base reconciliation remain available");
                 },
                 ended = tasks.join_next() => break match ended {
                     Some(Ok(Err(e))) => Err(e),
@@ -2714,7 +2743,7 @@ bearer_token_env="TOKEN"
         assert!(!dir.path().join("state").exists());
     }
     #[tokio::test]
-    async fn funding_failure_keeps_listeners_and_base_reconciliation_available() {
+    async fn funding_failure_keeps_treasury_listeners_and_base_reconciliation_available() {
         use axum::{Json, routing::post};
         use serde_json::{Value, json};
         use std::sync::Arc;
@@ -2784,44 +2813,91 @@ bearer_token_env="TOKEN"
             }));
             axum::serve(rpc, app).await.unwrap();
         });
-        let mut store = crate::rotation::store::Store::create(
-            &dir.path().join("state"),
-            &dir.path().join("key"),
-            1,
-            b"fixture snapshot",
+        let owner = crate::treasury::Treasury::create(
+            dir.path().join("state"),
+            dir.path().join("key"),
+            2_000_000,
+            Some(zeroize::Zeroizing::new(
+                "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about".into(),
+            )),
         )
+        .await
         .unwrap();
+        let store = owner.store_handle();
+        let (handle, commands) = crate::treasury::actor::channel();
+        let base = crate::rotation::base::BaseRpc::new(&rpc_url).unwrap();
+        let direct = crate::direct_swap::Service::native(store.clone(), handle.clone(), 5);
+        let backend = crate::rotation::funding::Backend {
+            route_minimum: Default::default(),
+            treasury: handle,
+            store: store.clone(),
+            near: crate::rotation::near::NearClient::new(None).unwrap(),
+            base: base.clone(),
+            wallets: BTreeMap::new(),
+            funding: toml::from_str("").unwrap(),
+        };
+        let sender =
+            crate::treasury::submission::GrpcSubmission::new(rpc_url.clone(), rpc_url).unwrap();
+        let funding = crate::rotation::funding::FundingWorker::new(store.clone(), backend, 5);
+        running.runtime = ManagedRuntime::Treasury(Box::new(TreasuryRuntime {
+            owner,
+            funding: (commands, sender, funding),
+            direct: Some(direct.clone()),
+        }));
         let pool = store
-            .ensure_capacity_group(
-                "test",
-                &crate::rotation::test_capacity::small_reserve("5"),
-                Some(alloy_primitives::U256::from(1_000_000u64)),
-                0,
-            )
+            .call(|s| {
+                s.fail_next_inventory_read(
+                    crate::rotation::store::inventory::Read::FundingBoundary,
+                    rusqlite::ffi::SQLITE_CORRUPT,
+                );
+                s.ensure_capacity_group(
+                    "test",
+                    &crate::rotation::test_capacity::small_reserve("5"),
+                    Some(alloy_primitives::U256::from(1_000_000u64)),
+                    0,
+                )
+            })
+            .await
             .unwrap();
-        let (store, store_task) = crate::rotation::store::StoreHandle::spawn(store);
         let mut managed = crate::rotation::manager::ManagedPool::new(
             store.clone(),
             pool.clone(),
-            crate::rotation::base::BaseRpc::new(&rpc_url).unwrap(),
+            base,
             crate::payment::SpendPolicy::dollars("5").unwrap(),
         )
         .unwrap();
         let startup = managed.reconciliation_startup_completion();
         running.managed_pools.push(Arc::new(managed));
-        let (failure, signal) = tokio::sync::oneshot::channel();
         let funding_stopped = CancellationToken::new();
-        running.funding_failure = Some((signal, funding_stopped.clone()));
+        running.funding_exit = Some(funding_stopped.clone());
         let stop = CancellationToken::new();
         let task = tokio::spawn(running.serve(stop.clone()));
         tokio::time::timeout(Duration::from_secs(5), startup.notified())
             .await
             .unwrap();
         assert!(reads.try_acquire().is_err(), "empty startup issued an RPC");
-        failure.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(5), funding_stopped.cancelled())
             .await
             .unwrap();
+        let receive = direct
+            .invoke(
+                "one",
+                &crate::direct_swap::Config {
+                    receive: true,
+                    send: false,
+                    max_send_zec: None,
+                },
+                "x402_treazury_payment_request_create",
+                json!({
+                    "asset_id": "nep141:zec.omft.near",
+                    "chain": "zec",
+                    "amount": "1000",
+                    "request_id": "after-funding-failure",
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(receive["operation"]["address"].is_string());
         // Request fresh work only after funding has stopped. Its first read has
         // no cooldown; cooldown scheduling belongs to the maintenance fixtures.
         store
@@ -2874,14 +2950,19 @@ bearer_token_env="TOKEN"
                 .unwrap(),
             1
         );
+        drop((direct, store));
         stop.cancel();
-        tokio::time::timeout(Duration::from_secs(5), task)
+        let error = tokio::time::timeout(Duration::from_secs(5), task)
             .await
             .unwrap()
             .unwrap()
-            .unwrap();
-        drop(store);
-        store_task.await.unwrap();
+            .unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(rusqlite::Error::sqlite_error_code),
+            Some(rusqlite::ErrorCode::DatabaseCorrupt)
+        );
         rpc_task.abort();
     }
 

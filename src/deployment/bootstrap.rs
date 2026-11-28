@@ -343,8 +343,12 @@ fn assess_startup_paths(
         actionable |= !matches!(disposition, StartupDisposition::Obstructed(_));
         if progress && logged < 8 {
             logged += 1;
-            let waiting_for = if path.facts.refund_observation_needed() {
-                "confirmed ZEC refund at the saved receiver; NEAR checks and Zcash scans continue"
+            let waiting_for = if path.facts.source_closed
+                && path.facts.source_submission.as_deref() == Some("EXPIRED")
+            {
+                "replacement funding after verified source expiry"
+            } else if path.facts.refund_observation_needed() {
+                "Zcash source and refund evidence"
             } else if path.facts.provider_refunded {
                 "replacement funding under current authority"
             } else if path.facts.provider_failed {
@@ -357,7 +361,7 @@ fn assess_startup_paths(
                 "initial USDC credit"
             };
             tracing::info!(wallet=%group.name,size=%path.wallet_type,status=?path.job.phase,waiting_for,"Bootstrap funding in progress");
-            tracing::debug!(wallet=%group.name,job_id=%path.job.id,phase=?path.job.phase,disposition=?disposition,source_submission=path.operation.as_ref().map(|o|o.submission.as_str()),"Bootstrap funding observation details");
+            tracing::debug!(wallet=%group.name,job_id=%path.job.id,phase=?path.job.phase,disposition=?disposition,source_submission=path.facts.source_submission.as_deref(),"Bootstrap funding observation details");
         }
     }
     PathAssessment {

@@ -35,8 +35,9 @@ live providers, live settlement, or live Tor.
   discovery-help teardown waiting for final `Manager` drop before registry
   unlock.
 - **Funding independence and startup announcement:**
-  `deployment::lifecycle_tests::funding_failure_keeps_listeners_and_base_reconciliation_available`
-  verifies listeners and Base reads survive funding failures.
+  `deployment::lifecycle_tests::funding_failure_keeps_treasury_listeners_and_base_reconciliation_available`
+  verifies native ZEC receives, listeners, and Base reads survive an isolated
+  funding worker failure.
   `deployment::readiness::tests` verifies the once-only `All MCP endpoints
   listening, funded, and ready` `INFO` line waits for catalog settlement, every
   listener, and sufficient estimates across bound pools (exact cap equality,

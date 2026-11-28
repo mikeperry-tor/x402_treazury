@@ -110,6 +110,20 @@ pub struct SyncObservation {
     pub confirmed_shielded_zatoshis: u64,
     pub spendable_shielded_zatoshis: u64,
 }
+
+impl SyncObservation {
+    pub(crate) fn is_ready_at(&self, revision: i64) -> bool {
+        self.phase == SyncPhase::Ready && self.snapshot_revision == revision
+    }
+
+    pub(crate) fn is_current_tip_at(&self, revision: i64) -> bool {
+        self.is_ready_at(revision)
+            && self
+                .height
+                .zip(self.observed_tip_height)
+                .is_some_and(|(height, tip)| height >= tip)
+    }
+}
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PoolBalances {
     pub ironwood: Option<u64>,
@@ -541,6 +555,25 @@ impl Store {
     pub fn save_snapshot(&mut self, expected: i64, bytes: &[u8]) -> Result<i64> {
         self.save_sync_snapshot(expected, bytes, None)
     }
+    /// Address derivation preserves the scanned chain and wallet notes.
+    pub(crate) fn save_derived_address_snapshot(
+        &mut self,
+        expected: i64,
+        bytes: &[u8],
+    ) -> Result<i64> {
+        let observation = self.observation_before_address_save(expected)?;
+        self.save_sync_snapshot(expected, bytes, observation)
+    }
+    fn observation_before_address_save(&self, expected: i64) -> Result<Option<SyncObservation>> {
+        match self.treasury_sync_state() {
+            Ok(state) => Ok(state.sync.filter(|sync| {
+                sync.phase == SyncPhase::Ready && sync.snapshot_revision == expected
+            })),
+            // A damaged scan projection does not prevent saving a new address.
+            Err(error) if error.is::<serde_json::Error>() => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
     /// Commit encrypted wallet and its observation under the same revision CAS.
     pub fn save_sync_snapshot(
         &mut self,
@@ -567,6 +600,11 @@ impl Store {
         refund: Option<(&str, &str)>,
         direct: Option<(&str, Vec<u8>, bool)>,
     ) -> Result<i64> {
+        let observation = if (refund.is_some() || direct.is_some()) && observation.is_none() {
+            self.observation_before_address_save(expected)?
+        } else {
+            observation
+        };
         ensure!(!bytes.is_empty(), "empty snapshot");
         let revision = expected
             .checked_add(1)
@@ -970,6 +1008,16 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let already_confirmed: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM outgoing x JOIN treasury_operations t ON t.id=x.id
+             WHERE x.id=?1 AND x.state='RESOLVED' AND t.submission='CONFIRMED'
+               AND NOT EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=x.id))",
+            [id],
+            |row| row.get(0),
+        )?;
+        if already_confirmed {
+            return Ok(());
+        }
         source_reconciliation::archive_expiry(&tx, id)?;
         ensure!(
             tx.execute("UPDATE outgoing SET state='RESOLVED' WHERE id=?1", [id])? == 1,
@@ -1918,6 +1966,39 @@ impl Store {
             .transpose()
     }
 
+    pub(crate) fn source_observation(&self, id: &str) -> Result<Option<(String, i64)>> {
+        Ok(self.db.query_row(
+            "SELECT submission,attempts,EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=o.id) FROM treasury_operations o WHERE id=?1",
+            [id],
+            |row| observation_disclosure(row, 0, 1, true, row.get(2)?),
+        ).optional()?.map(|(submission, attempts)| {
+            (submission.unwrap_or_else(|| "UNKNOWN".into()), attempts)
+        }))
+    }
+
+    pub(crate) fn advisory_source_deadline(&self, id: &str) -> Result<Option<u64>> {
+        let saved: Option<String> = self
+            .db
+            .query_row(
+                "SELECT facts FROM treasury_operations WHERE id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(saved
+            .and_then(|saved| serde_json::from_str::<serde_json::Value>(&saved).ok())
+            .and_then(|facts| facts["deadline"].as_u64()))
+    }
+
+    pub(crate) fn signed_expiry_height(&self, id: &str) -> Result<u32> {
+        Ok(
+            crate::treasury::submission::decode(&self.prepared_bytes(id)?)?
+                .expiry_height()
+                .into(),
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn observation_operation(&self, id: &str) -> Result<OperationStatus> {
         let (facts, (submission, attempts)) = self.db.query_row(
             "SELECT facts,submission,attempts,EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=o.id) FROM treasury_operations o WHERE id=?1",
@@ -1972,6 +2053,22 @@ impl Store {
     }
     /// The network request may occur only after this returns successfully.
     pub fn request_broadcast(
+        &mut self,
+        id: &str,
+        now: u64,
+        height: u64,
+        retry: bool,
+    ) -> Result<i64> {
+        ensure!(
+            self.source_observation(id)?
+                .is_some_and(|(_, attempts)| attempts > 0)
+                || self.superseded_funding_sources(id, "")?.is_empty(),
+            "replacement requires the treasury's canonical source check"
+        );
+        self.request_broadcast_checked(id, now, height, retry)
+    }
+
+    pub(crate) fn request_broadcast_checked(
         &mut self,
         id: &str,
         now: u64,

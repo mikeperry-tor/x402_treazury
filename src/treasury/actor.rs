@@ -27,6 +27,7 @@ enum Command {
         oneshot::Sender<Result<super::FeePreview>>,
     ),
     NativeReceipt(String, oneshot::Sender<Result<serde_json::Value>>),
+    NativeSource(String, oneshot::Sender<Result<(i64, Option<u64>)>>),
     Sync(oneshot::Sender<Result<()>>),
     Prepare(
         Box<PrepareRequest>,
@@ -94,6 +95,12 @@ impl TreasuryHandle {
     pub async fn native_receipt(&self, id: String) -> Result<serde_json::Value> {
         self.call(|reply| Command::NativeReceipt(id, reply)).await
     }
+    pub(crate) async fn native_source_confirmation(
+        &self,
+        id: String,
+    ) -> Result<(i64, Option<u64>)> {
+        self.call(|reply| Command::NativeSource(id, reply)).await
+    }
     pub async fn sync(&self) -> Result<()> {
         self.call(Command::Sync).await
     }
@@ -123,7 +130,17 @@ impl Treasury {
         submission: impl TransactionSubmission + Send + 'static,
         stop: CancellationToken,
     ) -> Result<()> {
-        tokio::spawn(self.run_commands_owned(commands, submission, stop))
+        self.run_commands_with_funding_stop(commands, submission, stop, None)
+            .await
+    }
+    pub(crate) async fn run_commands_with_funding_stop(
+        self,
+        commands: TreasuryCommands,
+        submission: impl TransactionSubmission + Send + 'static,
+        stop: CancellationToken,
+        funding_stop: Option<CancellationToken>,
+    ) -> Result<()> {
+        tokio::spawn(self.run_commands_owned(commands, submission, stop, funding_stop))
             .await
             .context("treasury command driver stopped")?
     }
@@ -132,6 +149,7 @@ impl Treasury {
         mut commands: TreasuryCommands,
         mut submission: impl TransactionSubmission,
         stop: CancellationToken,
+        funding_stop: Option<CancellationToken>,
     ) -> Result<()> {
         use futures_util::FutureExt;
         let result = loop {
@@ -141,6 +159,7 @@ impl Treasury {
                     &mut commands,
                     &mut submission,
                     &stop,
+                    funding_stop.as_ref(),
                 ))
                 .catch_unwind();
                 tokio::pin!(command_loop);
@@ -204,6 +223,7 @@ impl Treasury {
         commands: &mut TreasuryCommands,
         submission: &mut impl TransactionSubmission,
         stop: &CancellationToken,
+        funding_stop: Option<&CancellationToken>,
     ) -> Result<()> {
         let changed = self.store.treasury_changes();
         let mut observed_sync = None;
@@ -211,6 +231,9 @@ impl Treasury {
         let socks = network.wait_for_startup_socks();
         tokio::pin!(socks);
         let mut startup_ready = false;
+        let mut commands_open = true;
+        let mut refunds_dirty = true;
+        let mut refunds_observed_revision = None;
         loop {
             if self.running.is_some() {
                 tokio::select! {
@@ -240,7 +263,57 @@ impl Treasury {
                     Err(error) => return Err(error),
                 }
             }
-            self.observe_funding_refunds().await?;
+            if !self.maintain_managed_sources
+                && funding_stop.is_some_and(CancellationToken::is_cancelled)
+            {
+                self.funding_groups.clear();
+                self.configure_managed_source_maintenance();
+                observed_sync = None;
+            }
+            if self.last_completed_sync.is_some() {
+                self.startup_discovery = false;
+                if self.last_completed_sync != observed_sync {
+                    match self.maintain_pending_sources(submission, stop).await {
+                        Ok(()) => observed_sync = self.last_completed_sync,
+                        Err(error) if !stop.is_cancelled() => {
+                            super::diagnostics::report_pending_source_failure(&error, None);
+                        }
+                        Err(_) => {}
+                    }
+                    if !self.healthy {
+                        continue;
+                    }
+                }
+            }
+            let active_funding = funding_stop.filter(|_| !self.maintain_managed_sources);
+            if self
+                .post_scan_maintenance_due
+                .is_some_and(|due| due <= tokio::time::Instant::now())
+            {
+                self.maintain_after_scan(stop).await;
+            }
+            let maintenance_due = self.post_scan_maintenance_due;
+            let active_foreign_receive_observer = self
+                .foreign_receive_observer
+                .as_ref()
+                .filter(|observer| !observer.is_cancelled())
+                .cloned();
+            let foreign_receive_observer_running = active_foreign_receive_observer.is_some();
+            let refunds_available =
+                if refunds_dirty || refunds_observed_revision != Some(self.revision) {
+                    let ok = crate::rotation::store::inventory::read_result(
+                        self.observe_funding_refunds(stop, false).await,
+                        &mut None,
+                    )?
+                    .is_some();
+                    if ok {
+                        refunds_dirty = false;
+                        refunds_observed_revision = Some(self.revision);
+                    }
+                    ok
+                } else {
+                    true
+                };
             enum ObservationRequest {
                 Unknown,
                 Idle,
@@ -257,7 +330,13 @@ impl Treasury {
                 let bootstrap = self.bootstrap_policy.clone();
                 match crate::rotation::store::inventory::read_result(
                     self.store
-                        .call(move |s| s.treasury_observation_demand(&groups, bootstrap.as_ref()))
+                        .call_retrying(move |s| {
+                            s.serving_treasury_demand(
+                                &groups,
+                                bootstrap.as_ref(),
+                                foreign_receive_observer_running,
+                            )
+                        })
                         .await,
                     &mut None,
                 )? {
@@ -277,9 +356,50 @@ impl Treasury {
             tokio::select! {
                 biased;
                 _ = stop.cancelled() => break,
+                _ = async {
+                    if let Some(worker) = active_funding {
+                        worker.cancelled().await;
+                    }
+                }, if active_funding.is_some() => {},
                 _ = &mut socks, if self.startup_discovery && !startup_ready => startup_ready = true,
-                command = commands.receiver.recv() => {
-                    let Some(command) = command else { break };
+                _ = async {
+                    if let Some(observer) = active_foreign_receive_observer {
+                        observer.cancelled().await;
+                    }
+                }, if foreign_receive_observer_running => {},
+                _ = async {
+                    if let Some(due) = maintenance_due {
+                        tokio::time::sleep_until(due).await;
+                    }
+                }, if maintenance_due.is_some() => {},
+                _ = async {
+                    if due > tokio::time::Instant::now() {
+                        tokio::time::sleep_until(due).await;
+                    }
+                }, if !matches!(requested, ObservationRequest::Idle) => {
+                    if let ObservationRequest::Needed(context) = requested {
+                        // Ordinary demanded work can satisfy startup discovery while
+                        // its local connectivity observation is still pending.
+                        self.startup_discovery &= !startup_ready;
+                        if let Err(error) = self.sync_for_observation(stop, context).await
+                            && !stop.is_cancelled() {
+                                super::diagnostics::report_sync_failure(
+                                    &error,
+                                    Some(self.observation.due().saturating_duration_since(tokio::time::Instant::now())),
+                                );
+                        }
+                    }
+                }
+                command = commands.receiver.recv(), if commands_open => {
+                    let Some(command) = command else {
+                        if funding_stop.is_none() {
+                            break;
+                        }
+                        // Serving still owns signed sources after its last
+                        // funding command sender disappears.
+                        commands_open = false;
+                        continue;
+                    };
                     match command {
                         #[cfg(test)]
                         Command::Interrupt(entered, release) => { let _ = entered.send(()); release.await.unwrap(); },
@@ -290,6 +410,7 @@ impl Treasury {
                         Command::PreviewAddress(reply) => { let _ = reply.send(self.preview_address().await); }
                         Command::PreviewFee(target, amount, reply) => { let _ = reply.send(self.preview_fee(target, amount).await); }
                         Command::NativeReceipt(id, reply) => { let _ = reply.send(self.native_receipt(id).await); }
+                        Command::NativeSource(id, reply) => { let _ = reply.send(self.native_source_confirmation(id).await); }
                         Command::Sync(reply) => { let _ = reply.send(self.sync_once(stop).await); }
                         Command::Prepare(request, base, reply) => {
                             let operation = request.operation_id.clone();
@@ -320,38 +441,10 @@ impl Treasury {
                         Command::Reconcile(id, reply) => { let _ = reply.send(self.reconcile_for_observation(id, submission, stop).await); }
                     }
                 }
-                _ = tokio::time::sleep_until(due), if !matches!(requested, ObservationRequest::Idle) => {
-                    if let ObservationRequest::Needed(context) = requested {
-                        // Ordinary demanded work can satisfy startup discovery while
-                        // its local connectivity observation is still pending.
-                        self.startup_discovery &= !startup_ready;
-                        if let Err(error) = self.sync_for_observation(stop, context).await
-                            && !stop.is_cancelled() {
-                                super::diagnostics::report_sync_failure(
-                                    &error,
-                                    Some(self.observation.due().saturating_duration_since(tokio::time::Instant::now())),
-                                );
-                        }
-                    }
-                }
+                _ = tokio::time::sleep(std::time::Duration::from_secs(super::publication::MAINTENANCE_SECONDS)),
+                    if !refunds_available => refunds_dirty = true,
                 // Capacity traffic must not starve an already-due scan.
-                _ = changed.notified() => {},
-            }
-            if self.last_completed_sync.is_some() {
-                self.startup_discovery = false;
-            }
-            if self.healthy
-                && self.last_completed_sync.is_some()
-                && self.last_completed_sync != observed_sync
-            {
-                if let Err(error) = self.maintain_pending_sources(submission, stop).await
-                    && !stop.is_cancelled()
-                {
-                    super::diagnostics::report_pending_source_failure(&error, None);
-                }
-                // Maintenance may itself complete canonical validation/proof
-                // scans. They are part of this pass, not another wakeup.
-                observed_sync = self.last_completed_sync;
+                _ = changed.notified() => refunds_dirty = true,
             }
         }
         Ok(())
@@ -513,7 +606,7 @@ mod tests {
         // Return the actual owner so the test can inspect its retained schedule.
         let running = tokio::spawn(async move {
             owner
-                .command_loop(&mut commands, &mut NoSubmission, &stopped)
+                .command_loop(&mut commands, &mut NoSubmission, &stopped, None)
                 .await
                 .unwrap();
             owner
@@ -699,7 +792,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn due_observation_precedes_ready_capacity_notifications() {
+    async fn due_observation_precedes_ready_commands_and_capacity_notifications() {
         use futures_util::FutureExt;
         use std::sync::{
             Arc,
@@ -722,13 +815,6 @@ mod tests {
             .unwrap();
         owner.configure_funding_discovery(vec!["notifications".into()]);
         owner.startup_discovery = false;
-        // Make the shared observation unambiguously overdue before starting the
-        // real owner, without waiting through the production scan interval.
-        tokio::time::pause();
-        owner.observation.complete(true);
-        tokio::time::advance(std::time::Duration::from_secs(91)).await;
-        tokio::time::resume();
-
         let changed = owner.store.treasury_changes();
         assert!(changed.notified().now_or_never().is_some());
         changed.notify_one();
@@ -764,12 +850,23 @@ mod tests {
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let (handle, commands) = channel();
+        let (reply, mut command) = oneshot::channel();
+        assert!(
+            handle
+                .sender
+                .try_send(Command::PreviewAddress(reply))
+                .is_ok()
+        );
         owner
             .run_commands(commands, NoSubmission, stop)
             .await
             .unwrap();
         drop(handle);
         server.abort();
+        assert!(matches!(
+            command.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
         assert!(
             pending_at_scan.load(Ordering::SeqCst),
             "capacity notifications must not run ahead of an already-due observation"
@@ -779,7 +876,12 @@ mod tests {
     #[tokio::test]
     async fn busy_demand_inventory_keeps_commands_and_accepted_input_ownership_live() {
         use crate::rotation::store::inventory::Read;
-        for code in [rusqlite::ffi::SQLITE_BUSY, rusqlite::ffi::SQLITE_LOCKED] {
+        for (read, code) in [
+            (Read::TreasuryDemand, rusqlite::ffi::SQLITE_BUSY),
+            (Read::TreasuryDemand, rusqlite::ffi::SQLITE_LOCKED),
+            (Read::FundingRefundPage, rusqlite::ffi::SQLITE_BUSY),
+            (Read::FundingRefundPage, rusqlite::ffi::SQLITE_LOCKED),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let mut owner = Treasury::create(dir.path().join("state"), dir.path().join("key"), 2_000_000, Some(zeroize::Zeroizing::new("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about".into()))).await.unwrap();
             owner.startup_discovery = false;
@@ -792,7 +894,7 @@ mod tests {
             store
                 .call(move |s| {
                     s.accept_preparation("retained", None, 60, None)?;
-                    s.fail_next_inventory_read(Read::TreasuryDemand, code);
+                    s.fail_next_inventory_read(read, code);
                     Ok(())
                 })
                 .await
@@ -832,6 +934,68 @@ mod tests {
             drop(store);
             task.await.unwrap().unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn stopped_foreign_observer_releases_invoice_only_scan_demand() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut owner = Treasury::create(
+            dir.path().join("state"), dir.path().join("key"), 2_000_000,
+            Some(zeroize::Zeroizing::new("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about".into())),
+        ).await.unwrap();
+        owner.startup_discovery = false;
+        owner.configure_sync(
+            super::super::SyncSettings::new("http://127.0.0.1:1".into(), 3).unwrap(),
+        );
+        let store = owner.store_handle();
+        let operation = store
+            .call(|s| {
+                Ok(s.reserve_direct(
+                    "owner",
+                    "receive",
+                    "foreign",
+                    serde_json::json!({"amount":"1"}),
+                )?
+                .0
+                .id)
+            })
+            .await
+            .unwrap();
+        let address = owner.direct_address(operation.clone()).await.unwrap();
+        let revision = store
+            .call(move |s| {
+                s.save_direct_quote(
+                    &operation,
+                    serde_json::json!({"deposit":"foreign","request":{"recipient":address}}),
+                )?;
+                assert!(!s.serving_treasury_demand(&[], None, true)?.is_empty());
+                assert!(s.serving_treasury_demand(&[], None, false)?.is_empty());
+                Ok(s.snapshot()?.0)
+            })
+            .await
+            .unwrap();
+
+        let observer = CancellationToken::new();
+        owner.configure_foreign_receive_observer(Some(observer.clone()));
+        tokio::time::pause();
+        owner.observation.complete(true);
+        let (handle, commands) = channel();
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(owner.run_commands(commands, NoSubmission, stop.clone()));
+        handle.preview_address().await.unwrap();
+        observer.cancel();
+        tokio::time::advance(std::time::Duration::from_secs(60)).await;
+        handle.preview_address().await.unwrap();
+        store
+            .call(move |s| {
+                assert_eq!(s.snapshot()?.0, revision);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        stop.cancel();
+        drop(store);
+        task.await.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -1299,7 +1463,7 @@ mod tests {
         let (_handle, mut commands) = channel();
         let mut submission = NoSubmission;
         {
-            let actor = Box::pin(owner.command_loop(&mut commands, &mut submission, &stop));
+            let actor = Box::pin(owner.command_loop(&mut commands, &mut submission, &stop, None));
             // Real time prevents paused auto-advance from racing the blocking
             // Store worker. Only the actual postcommit event selects shutdown.
             tokio::time::timeout(std::time::Duration::from_secs(2), actor)

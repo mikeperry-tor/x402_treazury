@@ -173,7 +173,24 @@ impl BroadcastTransaction {
         retry: bool,
     ) -> Result<Self> {
         let transaction = PreparedTransaction::load(store, id)?;
+        transaction.network_identity()?;
         let attempt = store.request_broadcast(id, now, height, retry)?;
+        Ok(Self {
+            transaction,
+            attempt,
+        })
+    }
+
+    pub(crate) fn request_checked(
+        store: &mut Store,
+        id: &str,
+        now: u64,
+        height: u64,
+        retry: bool,
+    ) -> Result<Self> {
+        let transaction = PreparedTransaction::load(store, id)?;
+        transaction.network_identity()?;
+        let attempt = store.request_broadcast_checked(id, now, height, retry)?;
         Ok(Self {
             transaction,
             attempt,

@@ -34,6 +34,8 @@ pub(crate) enum Read {
     FundingBoundary,
     FundingPage,
     TreasuryDemand,
+    FundingRefundPage,
+    ExpirySources,
     BootstrapEligibility,
 }
 

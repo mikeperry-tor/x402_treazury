@@ -41,6 +41,32 @@ fn reservation(store: &Store, id: &str) -> i64 {
     }
 }
 
+#[test]
+fn address_snapshot_saves_when_the_optional_scan_projection_is_malformed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::create(
+        &dir.path().join("state"),
+        &dir.path().join("key"),
+        1,
+        b"initial",
+    )
+    .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT OR REPLACE INTO treasury_sync VALUES (1,'malformed')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .save_derived_address_snapshot(1, b"address snapshot")
+            .unwrap(),
+        2
+    );
+    assert_eq!(store.snapshot().unwrap().1.as_slice(), b"address snapshot");
+}
+
 #[tokio::test]
 async fn failed_low_balance_write_returns_error_without_publishing_refresh() {
     let dir = tempfile::tempdir().unwrap();

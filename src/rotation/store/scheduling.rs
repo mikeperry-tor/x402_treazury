@@ -97,7 +97,11 @@ impl Store {
         self.inventory_read_fault(super::inventory::Read::FundingPage)?;
         let mut query=self.db.prepare("WITH requests AS (
             SELECT j.job_id,j.operation_id FROM funding_progress j WHERE j.quote IS NOT NULL AND NOT(typeof(j.provider_success)='integer' AND j.provider_success!=0)
-            UNION ALL SELECT r.job_id,r.operation_id FROM funding_recovery r WHERE r.quote IS NOT NULL AND (EXISTS(SELECT 1 FROM outgoing x WHERE x.id=r.operation_id) OR EXISTS(SELECT 1 FROM treasury_operations t WHERE t.id=r.operation_id)) AND NOT(typeof(r.provider_success)='integer' AND r.provider_success!=0) AND NOT(typeof(r.provider_failed)='integer' AND r.provider_failed!=0) AND NOT(typeof(r.provider_refunded)='integer' AND r.provider_refunded!=0) AND NOT EXISTS(SELECT 1 FROM funding_progress j WHERE j.job_id=r.job_id AND j.operation_id=r.operation_id))
+            UNION ALL SELECT r.job_id,r.operation_id FROM funding_recovery r WHERE r.quote IS NOT NULL AND (EXISTS(SELECT 1 FROM outgoing x WHERE x.id=r.operation_id) OR EXISTS(SELECT 1 FROM treasury_operations t WHERE t.id=r.operation_id)) AND NOT(typeof(r.provider_success)='integer' AND r.provider_success!=0) AND (NOT(typeof(r.provider_failed)='integer' AND r.provider_failed!=0) OR EXISTS(
+             SELECT 1 FROM source_disposition_history h JOIN treasury_operations t ON t.id=h.id
+             WHERE h.id=r.operation_id AND h.submission='EXPIRED' AND t.submission='CONFIRMED'))
+             AND NOT(typeof(r.provider_refunded)='integer' AND r.provider_refunded!=0)
+             AND NOT EXISTS(SELECT 1 FROM funding_progress j WHERE j.job_id=r.job_id AND j.operation_id=r.operation_id))
             SELECT x.job_id,x.operation_id FROM requests x JOIN funding_jobs f ON f.id=x.job_id WHERE f.rowid<=?3 AND (x.job_id>?1 OR (x.job_id=?1 AND x.operation_id>?2)) ORDER BY x.job_id,x.operation_id LIMIT ?4")?;
         let ids = query
             .query_map(params![after.0, after.1, through, PAGE_SIZE as i64], |r| {
@@ -305,7 +309,6 @@ mod tests {
             let saved = store.funding_job(&job.id).unwrap().unwrap();
             assert_eq!(saved.last_error.as_deref(), error);
             assert!(crate::rotation::store::funding::can_recover_facts(
-                None,
                 &store.funding_facts(&job.id, &job.operation_id).unwrap()
             ));
         }
@@ -331,7 +334,6 @@ mod tests {
             Some("funding_quote_failed; no preparation started")
         );
         assert!(crate::rotation::store::funding::can_recover_facts(
-            None,
             &store.funding_facts(&job.id, &job.operation_id).unwrap()
         ));
         store
@@ -351,7 +353,6 @@ mod tests {
             let blocked = store.funding_job(&job.id).unwrap().unwrap();
             assert_eq!(blocked.last_error.as_deref(), error);
             assert!(crate::rotation::store::funding::can_recover_facts(
-                None,
                 &store.funding_facts(&job.id, &job.operation_id).unwrap()
             ));
         }
@@ -411,7 +412,6 @@ mod source_disposition_tests {
             assert_eq!(current.operation_id, job.operation_id);
             assert!(current.last_error.is_none());
             assert!(crate::rotation::store::funding::can_recover_facts(
-                None,
                 &store.funding_facts(&job.id, &job.operation_id).unwrap()
             ));
         }

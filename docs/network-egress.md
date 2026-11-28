@@ -358,8 +358,8 @@ see [local resource limits](local-resource-limits.md).
 | Pepper sync checkpoints and drain logs | 30s checkpoints and 10s drain `INFO` | Persistence and progress reporting only; never an abort deadline. |
 | Catalog startup and warming progress | 30s inactivity `INFO` | Logs waiting endpoints, active downloads, and pending catalogs while `serve` waits on `wait_for_catalogs` or `catalog warm` is running; never an abort deadline. |
 | Sync mempool drain window | Bounded initial settle | Bounds initial mempool stream settling before shutting down that stream; not a sync deadline. |
-| Treasury ZEC scan cadence | 60s after success; 90s, 180s, and 300s error backoff | Runs only when enabled funding, pending source or refund work, or active direct receive needs it; idle treasury does not poll. |
-| Local SDK publication and reconstruction retry | 60s | Retries unacknowledged local publication or SDK reconstruction without triggering network scans. |
+| Treasury ZEC scan cadence | 60s after success; 90s, 180s, and 300s error backoff | Runs when work needs a scan and takes precedence over queued treasury commands when due. See [wallet observation policy](wallet-rotation.md#wallet-observation-policy) for when source and refund checks keep scanning. |
+| Local SDK publication, reconstruction, and post-scan reconciliation retry | 60s | Retries local wallet maintenance without triggering network scans. |
 | Base wallet observation and retirement floor | 60s completion floor; backoff up to 300s | Per-wallet cooldown for startup, requested refreshes, initial credit, and candidate retirement proofs. |
 | Managed reserve refill | Uniform 30s-48h lazy or 30-120s urgent | One volatile timer per eligible group with a vacancy. [Refill delay cadence](configuration.md#funding-timing-and-observation-cadence). |
 | Funding and direct-swap status polling (`funding.poll_seconds`) | 5s (`1..=60s`) with jitter; 60-300s error backoff | Governs successful recurring source and NEAR status polls and local scheduler wakes. |

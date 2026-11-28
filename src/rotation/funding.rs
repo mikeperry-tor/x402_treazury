@@ -331,17 +331,16 @@ impl<B: FundingBackend> FundingWorker<B> {
                 let instant = clock.now();
                 self.store
                     .call(move |s| {
-                        let facts = s.operation_facts(&id)?.context("operation facts missing")?;
+                        let expiry = s.signed_expiry_height(&id)?;
+                        let deadline = s.advisory_source_deadline(&id)?;
                         let sync = s.treasury_sync_state()?.sync;
                         Ok((
                             original.source_attempts == 0
-                                && facts.deadline.is_some_and(|deadline| deadline <= instant),
-                            facts.expiry_height > 0
+                                && deadline.is_some_and(|deadline| deadline <= instant),
+                            expiry > 0
                                 && sync.is_some_and(|sync| {
                                     sync.height.is_some_and(|height| {
-                                        height
-                                            >= u64::from(facts.expiry_height)
-                                                + u64::from(sync.confirmations)
+                                        height >= u64::from(expiry) + u64::from(sync.confirmations)
                                     })
                                 }),
                         ))
@@ -360,6 +359,7 @@ impl<B: FundingBackend> FundingWorker<B> {
                     || original.provider_incomplete
             } else {
                 crate::treasury::recovery::needs_recovery(job)
+                    || original.closed_source_needs_recovery()
             };
         let recovery = if original.preparation_accepted || recovery_needed {
             self.backend.lock().await.recover(job).await?
@@ -772,7 +772,8 @@ impl FundingBackend for Backend {
             .store
             .call(move |s| {
                 Ok(!s.operation_pending(&id)?
-                    && s.observation_operation(&id)?.submission == "CONFIRMED")
+                    && s.source_observation(&id)?
+                        .is_some_and(|(state, _)| state == "CONFIRMED"))
             })
             .await?
         {

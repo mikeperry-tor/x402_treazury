@@ -70,7 +70,7 @@ responses.
 | Deployment catalog Tor concurrency | `startup.catalog_concurrency` (default `2`, range `1..=64`) | Bounds concurrent active Tor SOCKS scopes for deployment catalog, pricing, and relay fetches; direct egress and cache hits bypass it. |
 | Dynamic mutation jobs | 16 concurrent mutations | Dynamic registration saturation logs `WARN` and rejects; static publication logs `DEBUG` and waits. |
 | Base RPC resource pool | 64 query owners, 32 active RPCs, 128 RPC callers | Bounds concurrent Base reads; active permits release during retry backoff. |
-| Base and funding inventory pages | 64 rows per page (no total-history cap) | Pages wallet, authorization, and funding scans with keyset cursors instead of full snapshots. |
+| Base and funding inventory pages | 64 rows per page (no total-history cap) | Pages wallet, authorization, and funding scans with keyset cursors. Passive refund history is read after a completed treasury scan. |
 | Advisory and retirement maintenance | 4 wallet acquisitions per group | Bounds concurrent background Base balance and retirement proof checks. |
 | Funding observation lanes (per store) | 4 credit, 4 status, 4 unsigned quotes, 1 source step, 1 quote prerequisite | Serializes treasury source mutations while keeping independent observations concurrent. |
 | URL discovery probes (`base_url`) | 4 concurrent GET probes | Bounds speculative OpenAPI and help path checks. |

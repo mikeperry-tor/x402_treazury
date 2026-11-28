@@ -569,6 +569,7 @@ fn applicable_work(job: &FundingJob, facts: &FundingFacts) -> [bool; 4] {
                 || (!facts.claim_fulfilled
                     && (facts.preparation_accepted
                         || crate::treasury::recovery::needs_recovery(job)
+                        || facts.closed_source_needs_recovery()
                         || matches!(job.phase, FundingPhase::Preparing | FundingPhase::Prepared)
                         || (matches!(job.phase, FundingPhase::Allocated | FundingPhase::Quoted)
                             && (facts.new_funding_allowed || facts.initial_credit_recorded))))),
@@ -1209,15 +1210,11 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
                         .await?;
                     job.timed_out = true;
                 }
-                let [credit, _, source, _] = applicable_work(&job, &facts);
+                let [credit, _, source, quote] = applicable_work(&job, &facts);
                 let item = match kind {
                     Kind::Credit if credit => Pending::Credit(job),
-                    Kind::Source if job.phase != FundingPhase::Allocated && source => {
-                        Pending::Source(job)
-                    }
-                    Kind::Quote if job.phase == FundingPhase::Allocated && source => {
-                        Pending::QuotePrerequisite(job)
-                    }
+                    Kind::Source if source && !quote => Pending::Source(job),
+                    Kind::Quote if quote => Pending::QuotePrerequisite(job),
                     _ => continue,
                 };
                 pending.push_back(item);
@@ -1834,10 +1831,10 @@ fn report_status_result(
             "NEAR reported swap success; destination credit is verified separately"
         }
         Some(SwapStatus::Refunded) => {
-            "NEAR reports REFUNDED; local refund receipt is checked separately and unresolved refunds retain status checks and Zcash scans"
+            "NEAR reports REFUNDED; recovery checks the source transaction and the saved refund receiver"
         }
         Some(SwapStatus::Failed) => {
-            "NEAR reports FAILED; status checks and Zcash refund discovery continue without authorizing a replacement"
+            "NEAR reports FAILED; recovery checks the original source transaction and swap outcome"
         }
         _ => return,
     };
@@ -2016,6 +2013,12 @@ impl State {
             };
             if condition == FundingCondition::EvidenceInvalid {
                 return Some(Some(condition));
+            }
+            if condition == FundingCondition::AuthenticationRequired {
+                if kind == Kind::Quote {
+                    first = Some(condition);
+                }
+                continue;
             }
             if !source_publication
                 && kind == Kind::Source

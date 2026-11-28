@@ -32,7 +32,6 @@ pub(crate) struct StartupPath {
     pub wallet_type: String,
     pub job: FundingJob,
     pub facts: FundingFacts,
-    pub operation: Option<OperationStatus>,
     /// Existing exact support, including binding checks. Independent of phase/S/P.
     pub destination_ready: bool,
     pub condition: Option<super::super::error::FundingCondition>,
@@ -54,11 +53,7 @@ impl StartupPath {
             return DestinationReady;
         }
         let never_disclosed = self.facts.source_never_disclosed();
-        let closed_expired = self.facts.source_closed
-            && self
-                .operation
-                .as_ref()
-                .is_some_and(|op| op.submission == "EXPIRED");
+        let closed_expired = self.facts.closed_source_expired();
         let provider_terminal = self.facts.provider_failed || self.facts.provider_refunded;
         // Original accepted bytes/outcomes remain observed even if permission to
         // start another attempt has since been disabled.
@@ -70,13 +65,14 @@ impl StartupPath {
                     || (!provider_terminal
                         && (self.facts.provider_incomplete
                             || self
-                                .operation
-                                .as_ref()
-                                .is_some_and(|operation| operation.submission != "EXPIRED")))))
+                                .facts
+                                .source_submission
+                                .as_deref()
+                                .is_some_and(|submission| submission != "EXPIRED")))))
         {
             return Waiting;
         }
-        let can_recover_original = funding::can_recover_facts(self.operation.as_ref(), &self.facts);
+        let can_recover_original = funding::can_recover_facts(&self.facts);
         let terminal_recovery = closed_expired || provider_terminal && can_recover_original;
         if provider_terminal && !terminal_recovery {
             return Obstructed("funding_outcome_requires_review");
@@ -149,7 +145,13 @@ impl Store {
             self.funding_conditions.remove(job);
         }
         if previous != condition {
+            use super::super::error::FundingCondition::AuthenticationRequired;
+
             self.capacity_changes(&pool).notify_waiters();
+            if previous == Some(AuthenticationRequired) || condition == Some(AuthenticationRequired)
+            {
+                self.treasury_changes.notify_one();
+            }
         }
         Ok(())
     }
@@ -335,11 +337,6 @@ impl Store {
     pub(super) fn startup_path(&self, id: &str) -> Result<StartupPath> {
         let job = self.funding_job(id)?.context("funding job missing")?;
         let facts = self.funding_facts(id, &job.operation_id)?;
-        let operation = if facts.provider_success {
-            None
-        } else {
-            self.funding_recovery_context(id)?.1
-        };
         let destination_ready = funding::initial_credit_recorded(&self.db, &job.wallet_id)?;
         Ok(StartupPath {
             condition: match self.funding_restriction {
@@ -358,7 +355,6 @@ impl Store {
             wallet_type: self.funding_wallet_type(id)?,
             job,
             facts,
-            operation,
             destination_ready,
         })
     }
@@ -396,7 +392,7 @@ mod tests {
             }
             let path = store.startup_path(&job.id).unwrap();
             assert!(path.facts.preparation_accepted && path.facts.source_closed);
-            assert!(path.facts.provider_incomplete && path.operation.is_none());
+            assert!(path.facts.provider_incomplete && path.facts.source_submission.is_none());
 
             assert_eq!(
                 path.disposition(false),
@@ -584,11 +580,11 @@ mod tests {
         // preparation bytes are historical evidence, not active observation work.
         path.facts.source_closed = true;
         path.facts.source_pending = false;
-        path.operation.as_mut().unwrap().submission = "EXPIRED".into();
+        path.facts.source_submission = Some("EXPIRED".into());
         assert_eq!(path.disposition(false), StartupDisposition::Actionable);
         path.facts.source_pending = true;
         path.facts.source_closed = false;
-        path.operation.as_mut().unwrap().submission = "UNKNOWN".into();
+        path.facts.source_submission = Some("UNKNOWN".into());
         assert_eq!(
             path.disposition(false),
             StartupDisposition::Waiting,
@@ -685,20 +681,16 @@ mod tests {
                     let before = journal(store);
                     assert_eq!(store.prepared_inputs(&job.operation_id).unwrap(), selected);
                     let path = store.startup_path(&job.id).unwrap();
-                    let operation = path.operation.as_ref().unwrap();
-                    assert_eq!(operation.operation_id, job.operation_id);
-                    assert_eq!(operation.submission, submission);
-                    assert_eq!(operation.attempts, 1);
+                    assert_eq!(path.job.operation_id, job.operation_id);
+                    assert_eq!(path.facts.source_submission.as_deref(), Some(submission));
+                    assert_eq!(path.facts.source_attempts, 1);
 
                     assert!(!path.facts.preparation_accepted && path.facts.accepted_quote);
                     assert_eq!(path.facts.source_pending, pending);
                     // Nonterminal originals wait before recovery classification.
                     // A terminal provider report permits recovery assessment,
                     // but cannot authorize replacing a confirmed deposit.
-                    assert_eq!(
-                        funding::can_recover_facts(Some(operation), &path.facts),
-                        recoverable
-                    );
+                    assert_eq!(funding::can_recover_facts(&path.facts), recoverable);
                     assert_eq!(
                         store
                             .funding_retry_allowed(&job.id, &job.operation_id)
@@ -924,7 +916,11 @@ mod tests {
                 .iter()
                 .all(|path| path.job.phase != funding::FundingPhase::Complete)
         );
-        assert!(paths.iter().all(|path| path.operation.is_none()));
+        assert!(
+            paths
+                .iter()
+                .all(|path| path.facts.source_submission.is_none())
+        );
     }
     #[test]
     fn pages_are_scoped_bounded_and_empty_is_not_a_readiness_claim() {

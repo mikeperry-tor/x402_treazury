@@ -215,6 +215,13 @@ impl Treasury {
             .call(move |s| s.funding_operation_fulfilled(&id))
             .await
     }
+
+    pub(super) async fn signed_source_work_fulfilled(&self, id: &str) -> Result<bool> {
+        let id = id.to_owned();
+        self.store
+            .call(move |s| s.signed_operation_fulfilled_for_observation(&id))
+            .await
+    }
     pub(crate) async fn prepare_with_observation(
         &mut self,
         request: PrepareRequest,
@@ -281,7 +288,7 @@ impl Treasury {
                 .map_err(|e| e.context(crate::rotation::transaction::PreparationDeferred))?;
                 s.require_preparation_authority(&id, authority.as_ref())
                     .map_err(|e| e.context(crate::rotation::transaction::PreparationDeferred))?;
-                let (treasury_id, _, _) = s.funding_preparation_context()?;
+                let treasury_id = s.id().to_owned();
                 let scope = if observe_destination {
                     let authority = authority
                         .as_ref()
@@ -309,6 +316,16 @@ impl Treasury {
         let identity = crate::network::IsolationId::treasury(&treasury_id);
         // SDK selection is local. Capital waiting must not probe tips between
         // shared scan ticks merely to learn that spendable funds are unchanged.
+        let direct_replacement = if stop.is_none() && request.managed_funding.is_some() {
+            let id = request.operation_id.clone();
+            self.store
+                .call(move |s| Ok(!s.superseded_funding_sources(&id, "")?.is_empty()))
+                .await?
+        } else {
+            false
+        };
+        let replacement_stop = direct_replacement.then(tokio_util::sync::CancellationToken::new);
+        let stop = stop.or(replacement_stop.as_ref());
         let mut selected = self.select_deposit(&request, amount).await?;
         if let Some(stop) = stop {
             let validation = self.can_reuse_sync(stop).await;
@@ -322,14 +339,7 @@ impl Treasury {
                     error.context(crate::rotation::transaction::PreparationDeferred)
                 })?;
                 drop(selected);
-                self.sync_once_with_context(
-                    stop,
-                    TreasuryObservationDemand::from_reason(TreasurySyncReason::PrepareTransaction),
-                )
-                .await
-                .map_err(|error| {
-                    error.context(crate::rotation::transaction::PreparationDeferred)
-                })?;
+                self.scan_for_preparation(stop).await?;
                 // The proposal pause is released before scanning. Select exact
                 // inputs again against the changed canonical SDK snapshot.
                 selected = self.select_deposit(&request, amount).await?;
@@ -337,6 +347,10 @@ impl Treasury {
         }
         // Read-only checks precede any reservation, library mutation or poisoning.
         let preflight: Result<_> = async {
+            let earlier_source = request.managed_funding.is_some()
+                && self
+                    .check_superseded_funding_sources(&request.operation_id)
+                    .await?;
             // The actor already validated the canonical network/anchor above.
             // Only direct preparation needs its own network connection and check.
             if stop.is_none() {
@@ -355,37 +369,47 @@ impl Treasury {
             if let Some(deadline) = request.deadline {
                 ensure!(deadline > now()?, "funding_deadline_expired");
             }
-            Ok(())
+            // Check Base after spendability and the Zcash network are known.
+            let observed_base = observation.is_some();
+            if let Some((base, (pool, wallet))) = observation
+                && let Err(error) = self.store.observe_balance(pool, wallet, base).await
+            {
+                if error.is::<crate::rotation::store::observation::BalanceStoreUnavailable>() {
+                    return Err(error);
+                }
+                tracing::debug!(
+                    category = "funding_destination_observation_unavailable",
+                    "Initial funding destination observation unavailable; continuing with existing claim information"
+                );
+            }
+            if earlier_source
+                && observed_base
+                && let Some(stop) = stop
+                && !self.can_reuse_sync(stop).await?
+            {
+                drop(selected);
+                self.client
+                    .as_mut()
+                    .context("treasury client unavailable")?
+                    .clear_proposal()
+                    .await;
+                self.scan_for_preparation(stop).await?;
+                self.check_superseded_funding_sources(&request.operation_id)
+                    .await?;
+                selected = self.select_deposit(&request, amount).await?;
+            }
+            Ok(selected)
         }
         .await;
-        if let Err(error) = preflight {
-            self.client
-                .as_mut()
-                .context("treasury client unavailable")?
-                .clear_proposal()
-                .await;
-            return Err(error.context(crate::rotation::transaction::PreparationDeferred));
-        }
-        let client = self
-            .client
-            .as_mut()
-            .context("treasury client unavailable")?;
-        let (calculation, authorized_cost, fee, proposal, pause) = selected;
-        // Spendability and actual fees are known before destination discovery.
-        // This advisory one-pass read cannot gate valid preparation on RPC health;
-        // its positive result consumes the claim checked again at acceptance.
-        if let Some((base, (pool, wallet))) = observation
-            && let Err(error) = self.store.observe_balance(pool, wallet, base).await
-        {
-            if error.is::<crate::rotation::store::observation::BalanceStoreUnavailable>() {
-                client.clear_proposal().await;
+        let (calculation, authorized_cost, fee, proposal, pause) = match preflight {
+            Ok(selected) => selected,
+            Err(error) => {
+                if let Some(client) = self.client.as_mut() {
+                    client.clear_proposal().await;
+                }
                 return Err(error.context(crate::rotation::transaction::PreparationDeferred));
             }
-            tracing::debug!(
-                category = "funding_destination_observation_unavailable",
-                "Initial funding destination observation unavailable; continuing with existing claim information"
-            );
-        }
+        };
         let id = request.operation_id.clone();
         let pool = request.pool_id.clone();
         let deadline = request.deadline;
@@ -434,6 +458,18 @@ impl Treasury {
     }
 }
 impl Treasury {
+    async fn scan_for_preparation(
+        &mut self,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> Result<()> {
+        self.sync_once_with_context(
+            stop,
+            TreasuryObservationDemand::from_reason(TreasurySyncReason::PrepareTransaction),
+        )
+        .await
+        .map_err(|error| error.context(crate::rotation::transaction::PreparationDeferred))
+    }
+
     async fn select_deposit(
         &mut self,
         request: &PrepareRequest,
@@ -559,6 +595,16 @@ impl Treasury {
     ) -> Result<SubmissionOutcome> {
         self.drain_calculation().await;
         ensure!(self.healthy, "treasury requires reopen");
+        let operation = id.clone();
+        let durable = self
+            .store
+            .call(move |s| PreparedTransaction::load(s, &operation))
+            .await?;
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => anyhow::bail!("treasury stopping before submission intent"),
+            result = sender.preflight(&durable, rebroadcast) => result?,
+        }
         // Reuse only an unchanged in-process scan after rechecking the chain.
         // Restart/mutation still requires scanning; a pending send stays owned.
         self.sync_for_command(
@@ -574,14 +620,15 @@ impl Treasury {
         );
         let height = observation.height.context("missing sync height")?;
         let operation = id.clone();
-        let durable = self
+        let first = self
             .store
-            .call(move |s| PreparedTransaction::load(s, &operation))
+            .call(move |s| {
+                Ok(s.source_observation(&operation)?
+                    .is_some_and(|(_, attempts)| attempts == 0))
+            })
             .await?;
-        tokio::select! {
-            biased;
-            _ = stop.cancelled() => anyhow::bail!("treasury stopping before submission intent"),
-            result = sender.preflight(&durable, rebroadcast) => result?,
+        if first {
+            self.check_superseded_funding_sources(&id).await?;
         }
         let deadline = durable.facts().context("operation facts missing")?.deadline;
         // Re-read required time after awaited preflight. Only the store mints authority;
@@ -598,8 +645,13 @@ impl Treasury {
                 } else {
                     instant.unwrap_or_default()
                 };
-                let prepared =
-                    BroadcastTransaction::request(s, &operation, instant, height, rebroadcast)?;
+                let prepared = BroadcastTransaction::request_checked(
+                    s,
+                    &operation,
+                    instant,
+                    height,
+                    rebroadcast,
+                )?;
                 let attempt = prepared.attempt();
                 Ok((prepared, attempt))
             })
@@ -623,7 +675,7 @@ impl Treasury {
         sender: &mut impl TransactionSubmission,
         stop: &tokio_util::sync::CancellationToken,
     ) -> Result<TransactionPresence> {
-        if self.source_work_fulfilled(&id).await? {
+        if self.signed_source_work_fulfilled(&id).await? {
             return Ok(TransactionPresence::Unknown);
         }
         self.sync_for_command(
@@ -639,7 +691,7 @@ impl Treasury {
         sender: &mut impl TransactionSubmission,
         stop: &tokio_util::sync::CancellationToken,
     ) -> Result<TransactionPresence> {
-        if self.source_work_fulfilled(&id).await? {
+        if self.signed_source_work_fulfilled(&id).await? {
             return Ok(TransactionPresence::Unknown);
         }
         self.sync_for_observation(
@@ -655,21 +707,25 @@ impl Treasury {
         sender: &mut impl TransactionSubmission,
         stop: &tokio_util::sync::CancellationToken,
     ) -> Result<TransactionPresence> {
-        if self.source_work_fulfilled(&id).await? {
+        if self.signed_source_work_fulfilled(&id).await? {
             return Ok(TransactionPresence::Unknown);
         }
         let operation = id.clone();
-        let prepared = self
+        let raw = self
             .store
-            .call(move |s| PreparedTransaction::load(s, &operation))
+            .call(move |s| {
+                ensure!(
+                    s.operation_pending(&operation)?,
+                    "transaction is not pending"
+                );
+                s.prepared_bytes(&operation)
+            })
             .await?;
-        if let Some(height) = self.confirm_sdk_transaction(&prepared).await? {
+        let transaction = super::submission::decode(&raw)?;
+        if let Some(height) = self.confirm_sdk_txid(&id, transaction.txid()).await? {
             return Ok(TransactionPresence::Confirmed { height });
         }
-        let expiry = prepared
-            .facts()
-            .context("operation facts missing")?
-            .expiry_height;
+        let expiry = u32::from(transaction.expiry_height());
         let expected_revision = self.revision;
         let expiry_buried = self
             .store
@@ -689,6 +745,11 @@ impl Treasury {
             // proof. Unknown grants no absence, release or submission authority.
             return Ok(TransactionPresence::Unknown);
         }
+        let operation = id.clone();
+        let prepared = self
+            .store
+            .call(move |s| PreparedTransaction::load(s, &operation))
+            .await?;
         // Failed lookup acquisition/validation must retain Source error backoff;
         // SDK proofs above remain independent of this optional observation.
         let presence = tokio::select! {
@@ -726,13 +787,67 @@ impl Treasury {
         Ok(presence)
     }
 
-    /// Publish an already completed SDK proof. No indexer lookup or submission
-    /// is needed, including when the saved submission-attempt label is stale.
-    pub(super) async fn confirm_sdk_transaction(
+    pub(super) async fn confirm_sdk_txid(
         &self,
-        prepared: &PreparedTransaction,
+        operation: &str,
+        txid: zcash_protocol::TxId,
     ) -> Result<Option<u64>> {
-        let signed = super::submission::decode(prepared.bytes())?;
+        let Some(height) = self.sdk_confirmation_height(txid).await? else {
+            return Ok(None);
+        };
+        let id = operation.to_owned();
+        let expected_revision = self.revision;
+        self.store
+            .call(move |s| {
+                let (_, revision, observation) = s.funding_preparation_context()?;
+                ensure!(
+                    revision == expected_revision
+                        && observation.phase == SyncPhase::Ready
+                        && observation.snapshot_revision == revision,
+                    "treasury_snapshot_changed"
+                );
+                ensure!(
+                    confirmed_at_depth(&observation, height),
+                    crate::rotation::transaction::RecoveryEvidenceError::ConfirmationPending
+                );
+                s.confirm_spend(&id)
+            })
+            .await?;
+        Ok(Some(height))
+    }
+
+    /// Report current view separately from the signed source journal. Status does
+    /// not request a scan, change accepted work, or authorize disclosure.
+    pub(super) async fn native_source_confirmation(
+        &self,
+        id: String,
+    ) -> Result<(i64, Option<u64>)> {
+        ensure!(self.healthy, "treasury requires reopen");
+        let (raw, revision, observation) = self
+            .store
+            .call(move |s| {
+                let (_, revision, observation) = s.funding_preparation_context()?;
+                Ok((s.prepared_bytes(&id)?, revision, observation))
+            })
+            .await?;
+        ensure!(
+            revision == self.revision
+                && observation.phase == SyncPhase::Ready
+                && observation.snapshot_revision == revision,
+            "treasury_snapshot_changed"
+        );
+        let txid = super::submission::decode(&raw)?.txid();
+        let height = self
+            .sdk_confirmation_height(txid)
+            .await?
+            .filter(|height| confirmed_at_depth(&observation, *height));
+        if height.is_none() {
+            super::coverage::require_current_tip(&observation)?;
+        }
+        Ok((revision, height))
+    }
+
+    async fn sdk_confirmation_height(&self, txid: zcash_protocol::TxId) -> Result<Option<u64>> {
         let wallet = self
             .client
             .as_ref()
@@ -740,7 +855,7 @@ impl Treasury {
             .wallet()
             .read()
             .await;
-        let Some(record) = wallet.wallet_transactions.get(&signed.txid()) else {
+        let Some(record) = wallet.wallet_transactions.get(&txid) else {
             return Ok(None);
         };
         let Some(height) = record
@@ -754,32 +869,18 @@ impl Treasury {
         // effects. Match the canonical transaction's computed identity, while
         // retaining the exact original signed journal for any disclosure.
         ensure!(
-            record.transaction().txid() == signed.txid(),
+            record.transaction().txid() == txid,
             crate::rotation::transaction::RecoveryEvidenceError::TransactionMismatch
         );
-        drop(wallet);
-        let id = prepared.operation_id().to_owned();
-        let expected_revision = self.revision;
-        self.store
-            .call(move |s| {
-                let (_, revision, observation) = s.funding_preparation_context()?;
-                ensure!(
-                    revision == expected_revision
-                        && observation.phase == SyncPhase::Ready
-                        && observation.snapshot_revision == revision,
-                    "treasury_snapshot_changed"
-                );
-                ensure!(
-                    height > 0
-                        && observation.height.is_some_and(|tip| tip >= height
-                            && tip - height + 1 >= u64::from(observation.confirmations)),
-                    crate::rotation::transaction::RecoveryEvidenceError::ConfirmationPending
-                );
-                s.confirm_spend(&id)
-            })
-            .await?;
         Ok(Some(height))
     }
+}
+
+fn confirmed_at_depth(observation: &crate::rotation::store::SyncObservation, height: u64) -> bool {
+    height > 0
+        && observation.height.is_some_and(|tip| {
+            tip >= height && tip - height + 1 >= u64::from(observation.confirmations)
+        })
 }
 
 #[cfg(test)]

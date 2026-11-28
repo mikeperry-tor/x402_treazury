@@ -322,23 +322,41 @@ impl Service {
         }
     }
     async fn status(&self, owner: &str, id: &str) -> Result<Value> {
-        let owner_owned = owner.to_owned();
-        let id_owned = id.to_owned();
-        let operation = self
-            .store
-            .call(move |s| s.direct_operation(&owner_owned, &id_owned))
-            .await?;
-        let native_receive = operation.route == DirectRoute::Native && operation.kind == "receive";
-        let refresh_unavailable = if native_receive && self.backend.is_some() {
-            if let Err(error) = self.refresh_native(&operation).await {
-                tracing::debug!(operation_id=%operation.id,category=%crate::rotation::base::safe_diagnostic(&error),"Native receipt refresh unavailable; returning saved snapshot evidence");
-                true
-            } else {
-                false
+        let mut refresh_unavailable = true;
+        let mut source_confirmation = None;
+        if let Some(backend) = &self.backend {
+            let (saved_owner, saved_id) = (owner.to_owned(), id.to_owned());
+            let (operation, revision) = self
+                .store
+                .call(move |s| {
+                    let operation = s.direct_operation(&saved_owner, &saved_id)?;
+                    let revision = if operation.route == DirectRoute::Native
+                        && (operation.kind == "receive"
+                            || s.source_observation(&saved_id)?.is_some())
+                    {
+                        Some(s.treasury_sync_state()?.snapshot_revision)
+                    } else {
+                        None
+                    };
+                    Ok((operation, revision))
+                })
+                .await?;
+            if let Some(revision) = revision {
+                if operation.kind == "receive" {
+                    let result = self.refresh_native_at(&operation, revision).await;
+                    refresh_unavailable = result.is_err();
+                    if let Err(error) = result {
+                        tracing::debug!(operation_id=%operation.id,category=%crate::rotation::base::safe_diagnostic(&error),"Native receipt refresh unavailable; returning saved snapshot evidence");
+                    }
+                } else {
+                    source_confirmation = backend
+                        .treasury
+                        .native_source_confirmation(operation.id)
+                        .await
+                        .ok();
+                }
             }
-        } else {
-            native_receive && self.backend.is_none()
-        };
+        }
         let owner = owner.to_owned();
         let id = id.to_owned();
         let now = crate::rotation::base::now().ok();
@@ -347,12 +365,16 @@ impl Service {
             let saved = s.treasury_sync_state()?;
             let receipt = if operation.route == DirectRoute::Native { operation.status.as_ref().map(|s| s["receipt"].clone()).unwrap_or(Value::Null) } else { json!({"attribution":"unknown"}) };
             let matches_snapshot = receipt["snapshot_revision"].as_i64() == Some(saved.snapshot_revision);
+            let native_receive = operation.route == DirectRoute::Native && operation.kind == "receive";
             let instructions = receive::instructions(&operation, now);
-            let source = if operation.kind == "send" { s.direct_source_status(&id).unwrap_or_else(|_| json!({"unavailable":true})) } else { Value::Null };
+            let source = if operation.kind == "send" {
+                let canonical = source_confirmation.filter(|(revision, _)| *revision == saved.snapshot_revision);
+                s.project_direct_source_status(&operation, canonical).unwrap_or_else(|_| json!({"unavailable":true}))
+            } else { Value::Null };
             Ok(json!({"current_time_utc":now.and_then(receive::utc),"source":source,"operation":operation,"zec_receipt":receipt,"receipt_matches_saved_snapshot":native_receive.then_some(matches_snapshot),"receipt_refresh_unavailable":native_receive.then_some(refresh_unavailable && !matches_snapshot),"payment_instructions":instructions,"treasury_observation":saved.sync}))
         }).await
     }
-    async fn refresh_native(&self, operation: &DirectOperation) -> Result<DirectOperation> {
+    async fn refresh_native(&self, operation: &DirectOperation) -> Result<bool> {
         let owner = operation.owner.clone();
         let id = operation.id.clone();
         let (saved, revision) = self
@@ -371,40 +393,49 @@ impl Service {
                 && saved.terms == operation.terms,
             "native receive binding changed"
         );
-        if saved
+        self.refresh_native_at(&saved, revision).await
+    }
+
+    async fn refresh_native_at(&self, operation: &DirectOperation, revision: i64) -> Result<bool> {
+        if operation
             .status
             .as_ref()
             .and_then(|s| s["receipt"]["snapshot_revision"].as_i64())
             == Some(revision)
         {
-            return Ok(saved);
+            return Ok(operation.state == "confirmed");
         }
         let receipt = self
             .backend()?
             .treasury
             .native_receipt(operation.id.clone())
             .await?;
-        let owner = operation.owner.clone();
         let id = operation.id.clone();
         self.store
-            .call(move |s| {
-                s.save_native_status(&id, receipt)?;
-                s.direct_operation(&owner, &id)
-            })
+            .call(move |s| s.record_native_status(&id, receipt))
             .await
     }
     pub async fn run(&self, stop: CancellationToken) -> Result<()> {
-        if self.backend.is_none() {
+        let Some(backend) = &self.backend else {
             stop.cancelled().await;
             return Ok(());
-        }
+        };
         let mut active = HashSet::new();
         let mut tasks = tokio::task::JoinSet::new();
         loop {
             let changed = self.wake.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            let pending = self.store.call(|s| s.direct_pending()).await?;
+            let Some(pending) = crate::rotation::store::inventory::read_result(
+                self.store.call_retrying(|s| s.direct_pending()).await,
+                &mut None,
+            )?
+            else {
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(backend.poll_seconds)) => continue,
+                }
+            };
             for operation in pending {
                 if operation.route == DirectRoute::Near
                     && self.backend()?.near.is_none()
@@ -466,7 +497,7 @@ impl Service {
     }
     async fn observe_once(&self, operation: &DirectOperation) -> Result<bool> {
         if operation.route == DirectRoute::Native {
-            return Ok(self.refresh_native(operation).await?.state == "confirmed");
+            return self.refresh_native(operation).await;
         }
         let quote: route::DirectQuote =
             serde_json::from_value(operation.quote.clone().context("missing saved quote")?)?;

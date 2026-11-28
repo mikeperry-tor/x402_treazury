@@ -25,9 +25,7 @@ impl Treasury {
         let Some(sync) = saved.sync else {
             return Ok(None);
         };
-        if saved.snapshot_revision != self.revision
-            || !(sync.phase == SyncPhase::Ready && sync.snapshot_revision == self.revision)
-        {
+        if saved.snapshot_revision != self.revision || !sync.is_ready_at(self.revision) {
             return Ok(None);
         }
         Ok(Some(sync))

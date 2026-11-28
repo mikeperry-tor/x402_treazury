@@ -139,11 +139,7 @@ impl Treasury {
         if crate::qualification::active() {
             return Ok(OperatorRequired("qualification_recovery_requires_review"));
         }
-        self.observe_funding_refunds().await?;
-        let (job, operation) = self
-            .store
-            .call(move |s| s.funding_recovery_context(&job_id))
-            .await?;
+        let (job, source) = self.load_recovery_source(job_id).await?;
         let completed_job = job.id.clone();
         let completed_operation = job.operation_id.clone();
         if self
@@ -160,18 +156,26 @@ impl Treasury {
         {
             return Ok(Recovered);
         }
-        let Some(operation) = operation.as_ref() else {
+        let Some((submission, attempts, expiry)) = source else {
             return self.recover_unprepared_job(&job, allow_new_attempt).await;
         };
-        if matches!(operation.submission.as_str(), "CONFIRMED" | "EXPIRED") {
-            return self.reauthorize_recovery(&job, allow_new_attempt).await;
+        if matches!(submission.as_str(), "CONFIRMED" | "EXPIRED") {
+            return self
+                .recover_closed_source(
+                    &job,
+                    &submission,
+                    allow_new_attempt,
+                    stop,
+                    observation.scheduled,
+                )
+                .await;
         }
-        let operation_id = operation.operation_id.clone();
-        let expiry = u64::from(operation.facts.expiry_height);
+        let operation_id = job.operation_id.clone();
+        let expiry = u64::from(expiry);
         let revision_before_observation = self.revision;
-        if operation.attempts > 0 || expiry == 0 {
+        if attempts > 0 || expiry == 0 {
             if let Some(outcome) = self
-                .observe_recovery_source(operation, sender, stop, observation)
+                .observe_recovery_source(&operation_id, sender, stop, observation)
                 .await?
             {
                 return Ok(outcome);
@@ -182,7 +186,8 @@ impl Treasury {
                 .call(move |s| {
                     Ok((
                         s.funding_sync_observation()?,
-                        s.observation_operation(&lookup)?.submission == "CONFIRMED",
+                        s.source_observation(&lookup)?
+                            .is_some_and(|(state, _)| state == "CONFIRMED"),
                     ))
                 })
                 .await?;
@@ -215,7 +220,7 @@ impl Treasury {
         if observation.scheduled && !self.observation.ready() && self.observation.failed() {
             return Ok(Waiting("waiting_for_fresh_canonical_sync"));
         }
-        if observation.scheduled && operation.attempts == 0 && !self.observation.ready() {
+        if observation.scheduled && attempts == 0 && !self.observation.ready() {
             let sync = self.store.call(|s| s.funding_sync_observation()).await?;
             if sync
                 .height
@@ -246,6 +251,42 @@ impl Treasury {
         self.reauthorize_recovery(&job, allow_new_attempt).await
     }
 
+    async fn load_recovery_source(
+        &self,
+        job_id: String,
+    ) -> Result<(FundingJob, Option<(String, i64, u32)>)> {
+        let (job, source, refund_due) = self
+            .store
+            .call(move |s| {
+                let job = s.funding_job(&job_id)?.context("recovery job missing")?;
+                let source = s
+                    .source_observation(&job.operation_id)?
+                    .map(|(submission, attempts)| {
+                        Ok::<_, anyhow::Error>((
+                            submission,
+                            attempts,
+                            s.signed_expiry_height(&job.operation_id)?,
+                        ))
+                    })
+                    .transpose()?;
+                let facts = s.funding_facts(&job.id, &job.operation_id)?;
+                Ok((job, source, facts.refund_observation_needed()))
+            })
+            .await?;
+        if refund_due
+            && let Err(error) = self
+                .observe_funding_refund(
+                    job.id.clone(),
+                    job.operation_id.clone(),
+                    job.pool_name.clone(),
+                )
+                .await
+        {
+            diagnostics::report_pending_source_failure(&error, Some(&job.operation_id));
+        }
+        Ok((job, source))
+    }
+
     async fn recover_unprepared_job(
         &mut self,
         job: &FundingJob,
@@ -271,6 +312,44 @@ impl Treasury {
             .await?;
         if completed {
             return Ok(Recovered);
+        }
+        self.reauthorize_recovery(job, allow_new_attempt).await
+    }
+
+    async fn recover_closed_source(
+        &mut self,
+        job: &FundingJob,
+        submission: &str,
+        allow_new_attempt: bool,
+        stop: &CancellationToken,
+        scheduled: bool,
+    ) -> Result<RecoveryOutcome> {
+        if allow_new_attempt && submission == "EXPIRED" {
+            let id = job.operation_id.clone();
+            // Serving can use the shared scan. Explicit recovery also works
+            // when the wallet was opened without a scan owner.
+            if !scheduled
+                && !self
+                    .reusable_observation()
+                    .await?
+                    .is_some_and(|sync| sync.at_observed_tip())
+            {
+                self.recover_expired(id, stop).await?;
+            } else {
+                self.recover_expired_scanned(id, stop).await?;
+            }
+        } else if allow_new_attempt
+            && !scheduled
+            && submission == "CONFIRMED"
+            && self.sync_settings.is_some()
+            && matches!(job.provider_outcome.as_deref(), Some("FAILED" | "REFUNDED"))
+        {
+            self.sync_for_command(
+                stop,
+                TreasuryObservationDemand::from_reason(TreasurySyncReason::RecoverExpired),
+            )
+            .await?;
+            self.observe_expiry_source(&job.operation_id).await?;
         }
         self.reauthorize_recovery(job, allow_new_attempt).await
     }
@@ -311,21 +390,20 @@ impl Treasury {
 
     async fn observe_recovery_source(
         &mut self,
-        operation: &crate::rotation::transaction::OperationStatus,
+        operation_id: &str,
         sender: &mut impl TransactionSubmission,
         stop: &CancellationToken,
         observation: &mut ObservationContext,
     ) -> Result<Option<RecoveryOutcome>> {
         use RecoveryOutcome::*;
-        let operation_id = operation.operation_id.clone();
         // Submitted/ambiguous work is observed, never resubmitted. Even expired
         // operations still require the caller's canonical-tip expiry proof.
         observation.source_observed = true;
         let result = if observation.scheduled {
-            self.reconcile_for_observation(operation_id.clone(), sender, stop)
+            self.reconcile_for_observation(operation_id.to_owned(), sender, stop)
                 .await
         } else {
-            self.reconcile_prepared(operation_id.clone(), sender, stop)
+            self.reconcile_prepared(operation_id.to_owned(), sender, stop)
                 .await
         };
         if let Err(error) = result {

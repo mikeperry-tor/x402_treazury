@@ -392,9 +392,7 @@ pub(crate) fn sync_failure(error: &anyhow::Error) -> &'static str {
     for cause in error.chain() {
         let message = cause.to_string();
         let category = match message.as_str() {
-            "transaction not seen by wallet sync" => "transaction_not_yet_scanned",
             "confirmation disagrees with wallet sync" => "confirmation_height_mismatch",
-            "confirmed transaction bytes mismatch" => "confirmed_transaction_mismatch",
             "treasury_snapshot_changed" => "sync_snapshot_changed",
             "indexer connection failed" => "indexer_connection_failed",
             "indexer connection timed out" => "indexer_connection_timeout",
@@ -415,8 +413,6 @@ pub(crate) fn sync_failure(error: &anyhow::Error) -> &'static str {
             }
             "treasury sync did not reach its observed target" => "sync_target_not_reached",
             "indexer tip regressed below scanned height" => "indexer_tip_regressed",
-            _ if message.starts_with("treasury_confirmed_spend_reorg:") => "confirmed_spend_reorg",
-            _ if message.starts_with("treasury_expiry_reorg:") => "expiry_reorg",
             _ => continue,
         };
         return category;

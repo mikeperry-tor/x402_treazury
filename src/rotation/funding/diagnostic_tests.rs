@@ -1486,7 +1486,10 @@ async fn non_source_health_publication_does_not_resurrect_cleared_shortfall() {
         .unwrap();
     let pool_auth = pool.clone();
     let auth_obstruction = store
-        .call(move |s| s.pool_funding_obstruction(&pool_auth))
+        .call(move |s| {
+            assert!(!s.treasury_observation_needed(&["relay".into()])?);
+            s.pool_funding_obstruction(&pool_auth)
+        })
         .await
         .unwrap();
     assert_eq!(auth_obstruction, Some("funding_policy_requires_review"));
@@ -1516,7 +1519,10 @@ async fn non_source_health_publication_does_not_resurrect_cleared_shortfall() {
         .unwrap();
     let pool_cleared = pool.clone();
     let cleared_obstruction = store
-        .call(move |s| s.pool_funding_obstruction(&pool_cleared))
+        .call(move |s| {
+            assert!(s.treasury_observation_needed(&["relay".into()])?);
+            s.pool_funding_obstruction(&pool_cleared)
+        })
         .await
         .unwrap();
     assert_eq!(cleared_obstruction, None);

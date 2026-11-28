@@ -82,8 +82,11 @@ pub struct Treasury {
     reusable_sync_revision: Option<i64>,
     // Scheduling only; never used to date or authorize spending evidence.
     last_completed_sync: Option<tokio::time::Instant>,
+    post_scan_maintenance_due: Option<tokio::time::Instant>,
     observation: observation::Schedule,
     funding_groups: Vec<String>,
+    maintain_managed_sources: bool,
+    foreign_receive_observer: Option<CancellationToken>,
     bootstrap_policy: Option<crate::rotation::assignment::BootstrapPolicy>,
     startup_discovery: bool,
 }
@@ -232,8 +235,11 @@ impl Treasury {
             sync_settings: None,
             reusable_sync_revision: None,
             last_completed_sync: None,
+            post_scan_maintenance_due: None,
             observation: Default::default(),
             funding_groups: Vec::new(),
+            maintain_managed_sources: false,
+            foreign_receive_observer: None,
             bootstrap_policy: None,
             startup_discovery: true,
         })
@@ -323,8 +329,11 @@ impl Treasury {
             sync_settings: None,
             reusable_sync_revision: None,
             last_completed_sync: None,
+            post_scan_maintenance_due: None,
             observation: Default::default(),
             funding_groups: Vec::new(),
+            maintain_managed_sources: false,
+            foreign_receive_observer: None,
             bootstrap_policy: None,
             startup_discovery: true,
         })))
@@ -381,6 +390,13 @@ impl Treasury {
         let client = self.client.as_ref().context("treasury unavailable")?;
         Ok(SnapshotBalances::read(&*client.wallet().read().await))
     }
+    fn address_snapshot_saved(&mut self, expected: i64) {
+        if self.post_scan_maintenance_due.is_some() && self.reusable_sync_revision == Some(expected)
+        {
+            self.reusable_sync_revision = Some(self.revision);
+        }
+        self.healthy = true;
+    }
     pub async fn derive_address(&mut self) -> Result<serde_json::Value> {
         self.drain_calculation().await;
         ensure!(
@@ -403,9 +419,9 @@ impl Treasury {
         let expected = self.revision;
         self.revision = self
             .store
-            .call(move |s| s.save_snapshot(expected, &bytes))
+            .call(move |s| s.save_derived_address_snapshot(expected, &bytes))
             .await?;
-        self.healthy = true;
+        self.address_snapshot_saved(expected);
         self.addresses().await
     }
     /// Persist a shielded receive address and its job binding before a quote
@@ -435,7 +451,7 @@ impl Treasury {
             .store
             .call(move |s| s.save_refund_address(&job, &saved, expected, &bytes))
             .await?;
-        self.healthy = true;
+        self.address_snapshot_saved(expected);
         Ok(address)
     }
     /// Persist a shielded receive address and its direct-operation binding before a quote
@@ -465,7 +481,7 @@ impl Treasury {
             .store
             .call(move |s| s.save_direct_address(&id, &saved, expected, &bytes))
             .await?;
-        self.healthy = true;
+        self.address_snapshot_saved(expected);
         Ok(address)
     }
     /// Existing receiver only: dry previews never derive addresses or save state.
@@ -530,6 +546,7 @@ impl Treasury {
     pub fn configure_sync(&mut self, settings: SyncSettings) {
         self.reusable_sync_revision = None;
         self.last_completed_sync = None;
+        self.post_scan_maintenance_due = None;
         self.sync_settings = Some(settings);
     }
     async fn checkpoint(&mut self, observation: SyncObservation) -> Result<()> {
@@ -586,6 +603,9 @@ impl Treasury {
             .sync_settings
             .clone()
             .context("sync endpoint not configured")?;
+        // The new attempt can replace the SDK's chain view even on failure.
+        // Passive checks resume from the next completed scan.
+        self.post_scan_maintenance_due = None;
         self.healthy = false;
         {
             let wallet = self
@@ -680,6 +700,7 @@ impl Treasury {
         if outcome.is_ok() && !stop.is_cancelled() {
             self.reusable_sync_revision = Some(self.revision);
             self.last_completed_sync = Some(tokio::time::Instant::now());
+            self.maintain_after_scan(stop).await;
             log_sync_progress(height, &context, true);
         } else {
             tracing::debug!("treasury sync: wallet checkpoint saved after interruption or failure");
@@ -688,6 +709,34 @@ impl Treasury {
         height.context("successful scan has no scanned height")?;
         Ok(())
     }
+
+    async fn maintain_after_scan(&mut self, stop: &CancellationToken) {
+        self.post_scan_maintenance_due = None;
+        if stop.is_cancelled() || self.reusable_sync_revision.is_none() {
+            return;
+        }
+        let expiry = if self.reusable_sync_revision == Some(self.revision) {
+            self.observe_expiry_sources_after_scan(stop).await
+        } else {
+            Ok(())
+        };
+        // Local address saves advance the revision while preserving scanned notes.
+        let refunds = self.observe_funding_refunds(stop, true).await;
+        for result in [expiry, refunds] {
+            if let Err(error) = result {
+                if crate::rotation::store::database_busy(&error) {
+                    diagnostics::report_local_retry(&error, "post-scan reconciliation");
+                    self.post_scan_maintenance_due = Some(
+                        tokio::time::Instant::now()
+                            + Duration::from_secs(publication::MAINTENANCE_SECONDS),
+                    );
+                } else {
+                    diagnostics::report_pending_source_failure(&error, None);
+                }
+            }
+        }
+    }
+
     pub async fn close(self) -> Result<()> {
         // A response waiter cannot abandon accepted local publication.
         tokio::spawn(self.close_owned())

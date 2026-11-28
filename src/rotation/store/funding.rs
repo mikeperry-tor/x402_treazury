@@ -40,16 +40,14 @@ pub(crate) fn safely_unprepared(facts: &FundingFacts) -> bool {
             && !facts.source_pending
             && facts.source_submission.is_none())
 }
-pub(crate) fn can_recover_facts(
-    operation: Option<&crate::rotation::transaction::OperationStatus>,
-    facts: &FundingFacts,
-) -> bool {
+pub(crate) fn can_recover_facts(facts: &FundingFacts) -> bool {
     !facts.provider_success
-        && operation
-            .map(|op| {
-                op.submission != "CONFIRMED" || facts.provider_failed || facts.provider_refunded
-            })
-            .unwrap_or_else(|| safely_unprepared(facts))
+        && facts.source_submission.as_deref().map_or_else(
+            || safely_unprepared(facts),
+            |submission| {
+                submission != "CONFIRMED" || facts.provider_failed || facts.provider_refunded
+            },
+        )
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -171,6 +169,15 @@ impl FundingFacts {
             && !self.provider_success
             && !(self.provider_refunded && self.refund_observed)
     }
+    pub(crate) fn closed_source_needs_recovery(&self) -> bool {
+        self.closed_source_expired()
+            || (self.source_closed
+                && self.source_submission.as_deref() == Some("CONFIRMED")
+                && self.provider_refunded)
+    }
+    pub(crate) fn closed_source_expired(&self) -> bool {
+        self.source_closed && self.source_submission.as_deref() == Some("EXPIRED")
+    }
     pub fn refund_observation_needed(&self) -> bool {
         !self.provider_success
             && (self.provider_failed || self.provider_refunded)
@@ -286,6 +293,19 @@ fn source_attempt_closed(db: &Connection, job: &str, operation: &str) -> Result<
         return Ok(true);
     }
     Ok(db.query_row("SELECT (NOT EXISTS(SELECT 1 FROM outgoing WHERE id=?1) AND NOT EXISTS(SELECT 1 FROM treasury_operations WHERE id=?1) AND NOT EXISTS(SELECT 1 FROM operation_network WHERE operation_id=?1 AND preparation IS NOT NULL)) OR (EXISTS(SELECT 1 FROM outgoing WHERE id=?1 AND state='RESOLVED') AND (EXISTS(SELECT 1 FROM expired_operations WHERE id=?1) OR EXISTS(SELECT 1 FROM treasury_operations WHERE id=?1 AND submission='CONFIRMED')))",[operation],|r|r.get(0))?)
+}
+
+fn verified_funding_source_expiry(db: &Connection, operation: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM expired_operations e JOIN outgoing x ON x.id=e.id
+            WHERE e.id=?1 AND x.state='RESOLVED'
+              AND e.revision=(SELECT MAX(revision) FROM snapshots)
+              AND NOT EXISTS(SELECT 1 FROM treasury_operations t WHERE t.id=e.id AND t.submission='CONFIRMED')
+        )",
+        [operation],
+        |row| row.get(0),
+    )?)
 }
 
 #[cfg(test)]
@@ -415,6 +435,18 @@ impl Store {
     /// NEAR owns settlement of this exact accepted swap, not SDK source history.
     pub(crate) fn funding_operation_fulfilled(&mut self, operation: &str) -> Result<bool> {
         let direct_success = self.direct_source_succeeded(operation)?;
+        self.close_fulfilled_operation(operation, direct_success)
+    }
+
+    pub(crate) fn signed_operation_fulfilled_for_observation(
+        &mut self,
+        operation: &str,
+    ) -> Result<bool> {
+        let direct_success = self.direct_source_succeeded_for_observation(operation)?;
+        self.close_fulfilled_operation(operation, direct_success)
+    }
+
+    fn close_fulfilled_operation(&mut self, operation: &str, direct_success: bool) -> Result<bool> {
         let tx = self.db.transaction()?;
         let mut resolved_outgoing = if direct_success {
             tx.execute(
@@ -436,24 +468,29 @@ impl Store {
         Ok(fulfilled)
     }
 
-    /// Verified native expiry permits a fresh current-authority attempt while the
-    /// original accepted request remains independently observed by Status. A
-    /// FAILED alone grants no replacement authority. A bound REFUNDED plus
-    /// observed receiver receipt and closed source permits current-claim recovery.
+    /// Verified non-inclusion and source expiry allow a fresh attempt even
+    /// when the provider reports a refund. Other bound refunds require a
+    /// confirmed receipt at the saved receiver and original source closure.
     pub(crate) fn funding_retry_allowed(&self, job: &str, operation: &str) -> Result<bool> {
-        let ((success, _failed, refunded, incomplete), attempts, confirmed, no_journal) = self.db.query_row(
+        let ((success, _failed, refunded, incomplete), attempts, confirmed, no_journal, expired) = self.db.query_row(
             "SELECT j.provider_success,j.provider_failed,j.provider_refunded,j.provider_incomplete,COALESCE(o.attempts,0),COALESCE(o.submission='CONFIRMED',0),NOT EXISTS(SELECT 1 FROM outgoing WHERE id=j.operation_id) AND o.id IS NULL,o.submission,o.id IS NOT NULL,EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=j.operation_id) FROM funding_progress j LEFT JOIN treasury_operations o ON o.id=j.operation_id WHERE j.job_id=?1 AND j.operation_id=?2",
-            params![job,operation], |r| Ok((provider_flags(r,0)?,observation_disclosure(r,7,4,r.get(8)?,r.get(9)?)?.1,r.get::<_,bool>(5)?,r.get::<_,bool>(6)?)),
+            params![job,operation], |r| Ok((provider_flags(r,0)?,observation_disclosure(r,7,4,r.get(8)?,r.get(9)?)?.1,r.get::<_,bool>(5)?,r.get::<_,bool>(6)?,r.get::<_,bool>(9)?)),
         )?;
-        let expired: bool = self.db.query_row("SELECT EXISTS(SELECT 1 FROM expired_operations e JOIN outgoing x ON x.id=e.id WHERE e.id=?1 AND x.state='RESOLVED')",[operation],|r|r.get(0))?;
-        Ok(!success
-            && !claim_succeeded(&self.db, operation)?
-            && (refunded
-                && self.funding_refund_observed(operation)?
-                && source_attempt_closed(&self.db, job, operation)?
-                || expired
-                || source_attempt_closed(&self.db, job, operation)? && no_journal
-                || (attempts == 0 && !confirmed && !incomplete)))
+        if success || claim_succeeded(&self.db, operation)? {
+            return Ok(false);
+        }
+        if expired && !confirmed {
+            return Ok(self.funding_expiry_scan_current()?
+                && verified_funding_source_expiry(&self.db, operation)?);
+        }
+        if refunded {
+            return Ok(self.funding_refund_observed(operation)?
+                && source_attempt_closed(&self.db, job, operation)?);
+        }
+        Ok(
+            (no_journal && source_attempt_closed(&self.db, job, operation)?)
+                || (attempts == 0 && !confirmed && !incomplete),
+        )
     }
 
     pub fn require_funding_attempt(&self, job: &str) -> Result<()> {
@@ -549,22 +586,6 @@ impl Store {
                 .context("missing refund binding")?,
         )?;
         Ok(())
-    }
-
-    pub(crate) fn funding_recovery_context(
-        &self,
-        job: &str,
-    ) -> Result<(FundingJob, Option<OperationStatus>)> {
-        let job = self.funding_job(job)?.context("recovery job missing")?;
-        let present: bool = self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM treasury_operations WHERE id=?1)",
-            [&job.operation_id],
-            |r| r.get(0),
-        )?;
-        let operation = present
-            .then(|| self.observation_operation(&job.operation_id))
-            .transpose()?;
-        Ok((job, operation))
     }
 
     pub(crate) fn funding_sync_observation(&self) -> Result<SyncObservation> {
@@ -1329,10 +1350,16 @@ impl Store {
             "funding claim disabled or changed"
         );
         let operation: String = tx.query_row(
-            "SELECT j.operation_id FROM funding_progress j JOIN funding_jobs f ON f.id=j.job_id JOIN wallets w ON w.id=f.wallet_id JOIN pools p ON p.id=w.pool_id WHERE f.id=?1 AND j.operation_id=?2 AND f.state!='COMPLETE' AND f.readiness_requirement IS NULL AND w.role='ALLOCATED' AND p.enabled=1 AND j.phase IN ('\"RECOVERY_REQUIRED\"','\"REFUND_PENDING\"')",
+            "SELECT j.operation_id FROM funding_progress j JOIN funding_jobs f ON f.id=j.job_id JOIN wallets w ON w.id=f.wallet_id JOIN pools p ON p.id=w.pool_id WHERE f.id=?1 AND j.operation_id=?2 AND f.state!='COMPLETE' AND f.readiness_requirement IS NULL AND w.role='ALLOCATED' AND p.enabled=1",
             params![job,expected_operation], |r| r.get(0))?;
+        let closed_journal: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM funding_recovery WHERE job_id=?1 AND operation_id=?2)
+                OR EXISTS(SELECT 1 FROM outgoing WHERE id=?2 AND state='RESOLVED')",
+            params![job, operation],
+            |row| row.get(0),
+        )?;
         ensure!(
-            source_attempt_closed(&tx, job, &operation)?,
+            closed_journal && source_attempt_closed(&tx, job, &operation)?,
             "funding closure proof missing"
         );
         tx.execute("INSERT OR IGNORE INTO funding_recovery(operation_id,job_id,phase,quote,refund,provider_success,provider_failed,provider_refunded,provider_incomplete,provider_observed_at,quote_target,quote_ceiling,accepted_output,accepted_recipient) SELECT j.operation_id,j.job_id,j.phase,j.quote,r.address,j.provider_success,j.provider_failed,j.provider_refunded,j.provider_incomplete,j.provider_observed_at,j.quote_target,j.quote_ceiling,j.accepted_output,j.accepted_recipient FROM funding_progress j LEFT JOIN funding_refunds r ON r.job_id=j.job_id WHERE j.job_id=?1",[job])?;
@@ -1340,7 +1367,6 @@ impl Store {
         tx.execute("DELETE FROM funding_health WHERE job_id=?1", [job])?;
         tx.execute("UPDATE funding_progress SET operation_id=?2,phase='\"ALLOCATED\"',quote=NULL,provider_success=0,provider_failed=0,provider_refunded=0,provider_incomplete=0,provider_observed_at=NULL,quote_target=NULL,quote_ceiling=NULL,accepted_output=NULL,accepted_recipient=NULL,attempts=0,next_poll=0,last_error=NULL WHERE job_id=?1",params![job,Uuid::new_v4().to_string()])?;
         tx.commit()?;
-        self.refund_observations.remove(expected_operation);
         tracing::info!(
             job_id = job,
             operation = expected_operation,
@@ -3845,13 +3871,13 @@ mod completion_tests {
         assert!(!destination_obligation_pending(&store.db, &job.wallet_id).unwrap());
     }
 
-    /// Retain a disclosed original and its authenticated finite-expiry proof.
-    fn expired_replacement(store: &mut Store, old: &FundingJob) -> FundingJob {
+    fn expire_disclosed_source(store: &mut Store, old: &FundingJob) -> i64 {
         store
             .save_funding_quote(
                 &old.id,
                 &serde_json::to_vec(&serde_json::json!({
-                    "request":{"amount":old.target,"recipient":old.recipient}
+                    "request":{"amount":old.target,"recipient":old.recipient,"refundTo":crate::rotation::near::test_shielded_refund(&store.network().chain())},
+                    "response":{}, "input":50, "deadline":1000, "deposit":"saved-deposit"
                 }))
                 .unwrap(),
             )
@@ -3878,6 +3904,11 @@ mod completion_tests {
             .save_sync_snapshot(revision, b"expiry SDK", Some(observation))
             .unwrap();
         store.resolve_expired(&old.operation_id, revision).unwrap();
+        revision
+    }
+
+    fn expired_replacement(store: &mut Store, old: &FundingJob) -> FundingJob {
+        expire_disclosed_source(store, old);
         store
             .reauthorize_closed_funding_for_operation(&old.id, &old.operation_id)
             .unwrap();
@@ -3969,8 +4000,14 @@ mod completion_tests {
                     .unwrap();
             }
             if stage == "after_disclosure" {
+                assert!(
+                    store
+                        .request_broadcast(&job.operation_id, 1, 200, false)
+                        .is_err()
+                );
+                assert_eq!(store.operation(&job.operation_id).unwrap().attempts, 0);
                 store
-                    .request_broadcast(&job.operation_id, 1, 200, false)
+                    .request_broadcast_checked(&job.operation_id, 1, 200, false)
                     .unwrap();
             }
             // A positive observation during replacement closes new-work authority,
@@ -3981,7 +4018,7 @@ mod completion_tests {
                     .unwrap();
                 assert!(
                     store
-                        .request_broadcast(&job.operation_id, 2, 200, false)
+                        .request_broadcast_checked(&job.operation_id, 2, 200, false)
                         .is_err()
                 );
             }
@@ -4024,7 +4061,7 @@ mod completion_tests {
                 if stage != "after_disclosure" {
                     assert!(
                         store
-                            .request_broadcast(&job.operation_id, 3, 200, false)
+                            .request_broadcast_checked(&job.operation_id, 3, 200, false)
                             .is_err()
                     );
                 }
@@ -4404,37 +4441,7 @@ mod completion_tests {
             SwapStatus::Refunded,
         ] {
             let (_dir, mut store, job) = fixture();
-            store
-                .save_funding_quote(
-                    &job.id,
-                    &serde_json::to_vec(
-                        &serde_json::json!({"request":{"amount":"10","recipient":job.recipient}}),
-                    )
-                    .unwrap(),
-                )
-                .unwrap();
-            submit_source_for_status(&mut store, &job);
-            let revision = store.snapshot().unwrap().0;
-            let observation = SyncObservation {
-                phase: SyncPhase::Ready,
-                last_error: None,
-                snapshot_revision: revision,
-                started_snapshot_revision: None,
-                checked_at: Some(1),
-                checkpoint_at: 1,
-                scanned_blocks: 200,
-                target_height: Some(200),
-                observed_tip_height: Some(200),
-                height: Some(200),
-                confirmations: 2,
-                confirmed_pool_balances_zatoshis: None,
-                confirmed_shielded_zatoshis: 1000,
-                spendable_shielded_zatoshis: 1000,
-            };
-            let revision = store
-                .save_sync_snapshot(revision, b"expiry SDK", Some(observation))
-                .unwrap();
-            store.resolve_expired(&job.operation_id, revision).unwrap();
+            expire_disclosed_source(&mut store, &job);
             store
                 .record_provider_outcome(&job.id, &job.operation_id, &SwapStatus::Processing, 2)
                 .unwrap();
@@ -4462,6 +4469,7 @@ mod completion_tests {
                     [&job.id],
                 )
                 .unwrap();
+            assert!(store.expiry_operation_evidence(&job.operation_id).is_err());
             assert!(destination_obligation_pending(&store.db, &job.wallet_id).unwrap());
             store
                 .record_provider_outcome(&job.id, &job.operation_id, &terminal, 3)
@@ -4482,8 +4490,8 @@ mod completion_tests {
                 store
                     .funding_retry_allowed(&job.id, &job.operation_id)
                     .unwrap(),
-                !matches!(terminal, SwapStatus::Success),
-                "finite SDK expiry grants authority independently of a negative provider report"
+                terminal != SwapStatus::Success,
+                "verified source expiry permits a retry without a refund receipt"
             );
             store
                 .record_destination_readiness(&job.id, "10", "block", 1)
@@ -4495,6 +4503,300 @@ mod completion_tests {
             );
             assert_eq!(store.destination_requirement(&job.id).unwrap().amount, "10");
             assert_eq!(store.operation(&job.operation_id).unwrap().attempts, 1);
+        }
+    }
+
+    #[test]
+    fn verified_expiry_preserves_refund_observation_after_replacement() {
+        use crate::rotation::near::SwapStatus;
+
+        for (outcome, before_replacement) in [
+            (SwapStatus::Refunded, true),
+            (SwapStatus::Refunded, false),
+            (SwapStatus::Failed, true),
+        ] {
+            let (dir, mut store, job) = fixture();
+            let revision = expire_disclosed_source(&mut store, &job);
+            let raw = store.prepared_bytes(&job.operation_id).unwrap();
+            let quote = store.funding_quote(&job.id).unwrap();
+            if before_replacement {
+                store
+                    .record_provider_outcome(&job.id, &job.operation_id, &outcome, 2)
+                    .unwrap();
+                assert_eq!(store.funding_refund_page("").unwrap().len(), 1);
+            }
+            assert!(!store.funding_refund_observed(&job.operation_id).unwrap());
+            assert!(
+                store
+                    .funding_refund_scan_pools(&[], None)
+                    .unwrap()
+                    .is_empty()
+            );
+
+            store
+                .reauthorize_closed_funding_for_operation(&job.id, &job.operation_id)
+                .unwrap();
+            let replacement = store.funding_job(&job.id).unwrap().unwrap();
+            assert_ne!(replacement.operation_id, job.operation_id);
+            assert_eq!(replacement.phase, FundingPhase::Allocated);
+            assert!(store.expiry_operation_evidence(&job.operation_id).is_err());
+            if !before_replacement {
+                assert!(store.funding_refund_page("").unwrap().is_empty());
+                store
+                    .record_provider_outcome(&job.id, &job.operation_id, &outcome, 2)
+                    .unwrap();
+            }
+
+            let id = store.id().to_owned();
+            drop(store);
+            let mut store =
+                Store::open(&dir.path().join("state"), &dir.path().join("key"), &id).unwrap();
+            assert_eq!(
+                store.funding_refund_page("").unwrap(),
+                vec![(
+                    job.id.clone(),
+                    job.operation_id.clone(),
+                    job.pool_name.clone()
+                )]
+            );
+            store.pause_new_funding();
+            assert!(
+                store
+                    .treasury_observation_demand(&[], None)
+                    .unwrap()
+                    .is_empty()
+            );
+            if outcome == SwapStatus::Failed {
+                store.confirm_spend(&job.operation_id).unwrap();
+                let configured = std::slice::from_ref(&job.pool_name);
+                assert!(
+                    store
+                        .funding_refund_scan_pools(configured, None)
+                        .unwrap()
+                        .is_empty()
+                );
+                store.funding_restriction =
+                    crate::rotation::restriction::FundingRestriction::Ordinary;
+                assert!(
+                    store
+                        .funding_refund_scan_pools(configured, None)
+                        .unwrap()
+                        .contains(&job.pool_name)
+                );
+            }
+            let revision = store
+                .save_sync_snapshot(revision, b"unrelated scan", None)
+                .unwrap();
+            assert_eq!(
+                store
+                    .funding_refund_receiver(&job.id, &job.operation_id, revision)
+                    .unwrap()
+                    .as_deref(),
+                Some(
+                    crate::rotation::near::test_shielded_refund(&store.network().chain()).as_str()
+                )
+            );
+            assert!(
+                !store
+                    .observe_funding_refund("unrelated-job", &job.operation_id, revision, true)
+                    .unwrap()
+            );
+            assert!(
+                !store
+                    .observe_funding_refund(&job.id, &job.operation_id, revision - 1, true)
+                    .unwrap()
+            );
+            assert!(
+                store
+                    .observe_funding_refund(&job.id, &job.operation_id, revision, true)
+                    .unwrap()
+            );
+            assert!(store.funding_refund_observed(&job.operation_id).unwrap());
+            assert!(
+                store
+                    .funding_refund_scan_pools(std::slice::from_ref(&job.pool_name), None)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                !store
+                    .funding_refund_observed(&replacement.operation_id)
+                    .unwrap()
+            );
+            let current = store.funding_job(&job.id).unwrap().unwrap();
+            assert_eq!(current.operation_id, replacement.operation_id);
+            assert_eq!(current.phase, FundingPhase::Allocated);
+            assert!(
+                !store
+                    .funding_facts(&job.id, &current.operation_id)
+                    .unwrap()
+                    .initial_credit_recorded
+            );
+            assert_eq!(
+                store.prepared_bytes(&job.operation_id).unwrap().as_slice(),
+                raw.as_slice()
+            );
+            assert_eq!(
+                store
+                    .funding_status_quote(&job.id, &job.operation_id)
+                    .unwrap()
+                    .as_slice(),
+                quote.as_slice()
+            );
+            assert_eq!(store.operation(&job.operation_id).unwrap().attempts, 1);
+        }
+    }
+
+    #[test]
+    fn expiry_and_replacement_ignore_advisory_facts_and_phase() {
+        let (_dir, mut store, job) = fixture();
+        let revision = expire_disclosed_source(&mut store, &job);
+        store
+            .db
+            .execute(
+                "UPDATE treasury_operations SET facts='{}' WHERE id=?1",
+                [&job.operation_id],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE funding_progress SET phase='invalid' WHERE job_id=?1",
+                [&job.id],
+            )
+            .unwrap();
+        assert!(store.operation_facts(&job.operation_id).is_err());
+        assert!(store.expiry_operation_evidence(&job.operation_id).is_ok());
+        assert!(store.signed_expiry_height(&job.operation_id).unwrap() > 0);
+        store.resolve_expired(&job.operation_id, revision).unwrap();
+        store
+            .reauthorize_closed_funding_for_operation(&job.id, &job.operation_id)
+            .unwrap();
+        assert_ne!(
+            store.funding_job(&job.id).unwrap().unwrap().operation_id,
+            job.operation_id
+        );
+    }
+
+    #[test]
+    fn unsupported_saved_refund_receiver_creates_no_scan_demand() {
+        let (_dir, mut store, job) = fixture();
+        let transparent = "t1XVXWCvpMgBvUaed4XDqWtgQgJSu1Ghz7F";
+        store.save_funding_quote(
+            &job.id,
+            &serde_json::to_vec(&serde_json::json!({
+                "request":{"amount":job.target,"recipient":job.recipient,"refundTo":transparent},
+                "response":{}, "input":50, "deadline":1000, "deposit":"saved-deposit"
+            })).unwrap(),
+        ).unwrap();
+        submit_source_for_status(&mut store, &job);
+        store.confirm_spend(&job.operation_id).unwrap();
+        store
+            .record_provider_outcome(
+                &job.id,
+                &job.operation_id,
+                &crate::rotation::near::SwapStatus::Refunded,
+                4,
+            )
+            .unwrap();
+        assert!(
+            store
+                .funding_refund_scan_pools(&[], None)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .funding_refund_receiver(&job.id, &job.operation_id, store.snapshot().unwrap().0)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !store
+                .funding_retry_allowed(&job.id, &job.operation_id)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn replacement_requires_current_expiry_proof() {
+        use crate::rotation::near::SwapStatus;
+        for outcome in [None, Some(SwapStatus::Failed), Some(SwapStatus::Refunded)] {
+            let (_dir, mut store, job) = fixture();
+            let original_revision = expire_disclosed_source(&mut store, &job);
+            if let Some(status) = outcome {
+                store
+                    .record_provider_outcome(&job.id, &job.operation_id, &status, 2)
+                    .unwrap();
+            }
+
+            let deep = store.treasury_sync_state().unwrap().sync.unwrap();
+            store.set_sync_phase(SyncPhase::Offline).unwrap();
+            assert!(
+                !store
+                    .funding_retry_allowed(&job.id, &job.operation_id)
+                    .unwrap()
+            );
+            let mut shallow = deep.clone();
+            shallow.height = Some(1);
+            shallow.target_height = Some(1);
+            shallow.observed_tip_height = Some(1);
+            let shallow_revision = store
+                .save_sync_snapshot(original_revision, b"shallow SDK", Some(shallow))
+                .unwrap();
+            assert!(
+                store
+                    .resolve_expired(&job.operation_id, shallow_revision)
+                    .is_err()
+            );
+            assert!(
+                !store
+                    .funding_retry_allowed(&job.id, &job.operation_id)
+                    .unwrap()
+            );
+            if outcome == Some(SwapStatus::Refunded) {
+                store
+                    .observe_funding_refund(&job.id, &job.operation_id, shallow_revision, true)
+                    .unwrap();
+                assert!(
+                    !store
+                        .funding_retry_allowed(&job.id, &job.operation_id)
+                        .unwrap()
+                );
+                assert!(
+                    store
+                        .funding_refund_scan_pools(&[], None)
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+            let configured = [job.pool_name.clone()];
+            let demand = store
+                .treasury_observation_demand(&configured, None)
+                .unwrap();
+            assert!(demand.reason_codes().contains("outgoing_transaction"));
+            assert!(!demand.reason_codes().contains("funding_refund"));
+            store.pause_new_funding();
+            let paused = store
+                .treasury_observation_demand(&configured, None)
+                .unwrap();
+            assert!(!paused.reason_codes().contains("outgoing_transaction"));
+            assert!(!paused.reason_codes().contains("funding_refund"));
+            store.funding_restriction = crate::rotation::restriction::FundingRestriction::Ordinary;
+
+            let current_revision = store
+                .save_sync_snapshot(shallow_revision, b"current SDK", Some(deep))
+                .unwrap();
+            store
+                .resolve_expired(&job.operation_id, current_revision)
+                .unwrap();
+            assert!(store.source_previously_closed(&job.operation_id).unwrap());
+            assert!(
+                store
+                    .funding_retry_allowed(&job.id, &job.operation_id)
+                    .unwrap()
+            );
+            assert!(!store.funding_refund_observed(&job.operation_id).unwrap());
         }
     }
 
@@ -4786,9 +5088,11 @@ mod completion_tests {
             "pending_source",
         ] {
             let (_dir, mut store, job) = fixture();
-            let quote = serde_json::to_vec(
-                &serde_json::json!({"request":{"amount":"10","recipient":job.recipient}}),
-            )
+            let refund = crate::rotation::near::test_shielded_refund(&store.network().chain());
+            let quote = serde_json::to_vec(&serde_json::json!({
+                "request":{"amount":"10","recipient":job.recipient,"refundTo":refund},
+                "response":{}, "input":50, "deadline":1000
+            }))
             .unwrap();
             store.save_funding_quote(&job.id, &quote).unwrap();
             submit_source_for_status(&mut store, &job);
@@ -5102,7 +5406,7 @@ mod recovery_classification_tests {
             store.defer_funding(&unknown.id, 0, diagnostic, false)?;
             let job = store.funding_job(&unknown.id)?.unwrap();
             let facts = store.funding_facts(&job.id, &job.operation_id)?;
-            assert!(!can_recover_facts(None, &facts));
+            assert!(!can_recover_facts(&facts));
             assert!(!facts.archived && facts.preparation_accepted);
             assert!(store.close_unprepared_funding(&job.id).is_err());
             assert_eq!(
@@ -5132,7 +5436,7 @@ mod recovery_classification_tests {
             )?;
             let job = store.funding_job(&closed.id)?.unwrap();
             let facts = store.funding_facts(&job.id, &job.operation_id)?;
-            assert!(facts.source_closed && can_recover_facts(None, &facts));
+            assert!(facts.source_closed && can_recover_facts(&facts));
             store.close_unprepared_funding(&job.id)?;
             assert!(store.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM funding_recovery WHERE job_id=?1 AND operation_id=?2)",

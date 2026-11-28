@@ -85,15 +85,16 @@ impl Store {
         format!("v1:{}:{}:direct:{id}", self.id, self.network.name())
     }
     fn direct_by_id(&self, id: &str) -> Result<DirectOperation> {
-        let bytes: Vec<u8> = self
+        let bytes = self
             .db
             .query_row(
                 "SELECT payload FROM direct_operations WHERE id=?1",
                 [id],
-                |r| r.get(0),
+                |r| Ok(r.get_ref(0)?.as_blob().ok().map(<[u8]>::to_vec)),
             )
             .optional()?
-            .context("unknown direct operation")?;
+            .context("unknown direct operation")?
+            .ok_or(DirectDecodeFailure)?;
         let decode = || -> Result<DirectOperation> {
             let record: DirectOperation =
                 serde_json::from_slice(&unseal(&self.key, &self.direct_aad(id), &bytes)?)?;
@@ -106,8 +107,8 @@ impl Store {
         match self.direct_by_id(id) {
             Ok(record) => Ok(Some(record)),
             Err(error) if error.is::<DirectDecodeFailure>() => {
-                tracing::error!(category = "direct_operation_unreadable", operation_id = ?Uuid::parse_str(id).ok(),
-                    "A saved payment operation cannot be read; its status and automatic reconciliation are unavailable. Other operations remain active");
+                tracing::debug!(category = "direct_operation_unreadable", operation_id = ?Uuid::parse_str(id).ok(),
+                    "A saved payment operation cannot be read. Its terms and provider status are unavailable; the treasury can still reconcile an intact signed transaction");
                 Ok(None)
             }
             Err(error) => Err(error),
@@ -340,6 +341,10 @@ impl Store {
         Ok(())
     }
     pub fn save_native_status(&mut self, id: &str, receipt: Value) -> Result<()> {
+        self.record_native_status(id, receipt).map(|_| ())
+    }
+
+    pub(crate) fn record_native_status(&mut self, id: &str, receipt: Value) -> Result<bool> {
         let mut record = self.direct_by_id(id)?;
         ensure!(
             record.route == DirectRoute::Native
@@ -361,7 +366,7 @@ impl Store {
             .is_some_and(|saved| saved > revision)
             || previous == Some(&receipt)
         {
-            return Ok(());
+            return Ok(record.state == "confirmed");
         }
         let was_confirmed = record.state == "confirmed";
         let confirmed = receipt
@@ -379,7 +384,7 @@ impl Store {
         if was_confirmed && record.state == "pending" {
             self.direct_changes.notify_one();
         }
-        Ok(())
+        Ok(record.state == "confirmed")
     }
     pub(crate) fn native_receive_binding(&self, id: &str) -> Result<String> {
         let record = self.direct_by_id(id)?;
@@ -423,7 +428,7 @@ impl Store {
         }
         Ok(records)
     }
-    pub(super) fn direct_receive_needed(&self) -> Result<bool> {
+    pub(super) fn direct_receive_needed(&self, foreign_observer: bool) -> Result<bool> {
         let sync = self.treasury_sync_state()?.sync;
         let ready = sync.as_ref().filter(|sync| sync.phase == SyncPhase::Ready);
         let mut statement = self.db.prepare(
@@ -460,15 +465,32 @@ impl Store {
                     .is_some_and(|(seen, scanned)| scanned > seen),
             });
             if provider_state(&record) == Some("SUCCESS") && completed_after {
-                self.db.execute(
-                    "UPDATE direct_operations SET observe_receive=0 WHERE id=?1",
-                    [&id],
-                )?;
-            } else {
+                if let Err(error) = self.clear_completed_receive(&id)
+                    && !database_busy(&error)
+                {
+                    return Err(error);
+                }
+            } else if provider_state(&record) == Some("SUCCESS") || foreign_observer {
                 needed = true;
             }
         }
         Ok(needed)
+    }
+    fn clear_completed_receive(&self, id: &str) -> Result<()> {
+        let completed = self.db.unchecked_transaction()?;
+        let observed: bool = completed.query_row(
+            "SELECT observe_receive FROM direct_operations WHERE id=?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        if observed {
+            completed.execute(
+                "UPDATE direct_operations SET observe_receive=0 WHERE id=?1",
+                [id],
+            )?;
+        }
+        completed.commit()?;
+        Ok(())
     }
     pub(crate) fn direct_address(&self, id: &str) -> Result<Option<String>> {
         Ok(self.direct_by_id(id)?.address)
@@ -729,6 +751,8 @@ mod tests {
         store
             .save_direct_quote(&op.id, json!({"deposit":"foreign"}))
             .unwrap();
+        assert!(store.direct_receive_needed(true).unwrap());
+        assert!(!store.direct_receive_needed(false).unwrap());
         let before = store
             .save_sync_snapshot(
                 2,
@@ -751,7 +775,7 @@ mod tests {
             before
         );
         assert!(
-            store.direct_receive_needed().unwrap(),
+            store.direct_receive_needed(false).unwrap(),
             "same-second earlier scan cannot finish receive observation"
         );
         let old_completion = store
@@ -762,7 +786,7 @@ mod tests {
             )
             .unwrap();
         assert!(
-            store.direct_receive_needed().unwrap(),
+            store.direct_receive_needed(true).unwrap(),
             "a later final checkpoint cannot renew an earlier scan start"
         );
         let mut newer_scan = sync_observation(SyncPhase::Syncing);
@@ -771,7 +795,7 @@ mod tests {
             .save_sync_snapshot(old_completion, b"progress", Some(newer_scan.clone()))
             .unwrap();
         assert!(
-            store.direct_receive_needed().unwrap(),
+            store.direct_receive_needed(true).unwrap(),
             "progress is not scan completion"
         );
         newer_scan.phase = SyncPhase::Failed;
@@ -779,14 +803,14 @@ mod tests {
             .save_sync_snapshot(checkpoint, b"failed", Some(newer_scan.clone()))
             .unwrap();
         assert!(
-            store.direct_receive_needed().unwrap(),
+            store.direct_receive_needed(true).unwrap(),
             "failed scan is not completion"
         );
         newer_scan.phase = SyncPhase::Ready;
         store
             .save_sync_snapshot(failed, b"post-success completed", Some(newer_scan))
             .unwrap();
-        assert!(!store.direct_receive_needed().unwrap());
+        assert!(!store.direct_receive_needed(true).unwrap());
     }
     #[test]
     fn historical_sync_observation_decodes_without_scan_start_revision() {
@@ -964,7 +988,7 @@ mod tests {
             store.direct_operation("owner", &op.id).unwrap().state,
             "pending"
         );
-        assert!(store.direct_receive_needed().unwrap());
+        assert!(store.direct_receive_needed(true).unwrap());
         assert!(store.direct_changes.notified().now_or_never().is_some());
         assert!(store.treasury_changes.notified().now_or_never().is_some());
     }
@@ -1000,7 +1024,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![&valid.id]
         );
-        assert!(store.direct_receive_needed().unwrap());
+        assert!(store.direct_receive_needed(true).unwrap());
         assert!(store.treasury_observation_needed(&[]).unwrap());
         assert!(
             store
@@ -1015,7 +1039,7 @@ mod tests {
             )
             .unwrap();
         assert!(store.direct_pending().unwrap().is_empty());
-        assert!(!store.direct_receive_needed().unwrap());
+        assert!(!store.direct_receive_needed(true).unwrap());
         assert!(!store.treasury_observation_needed(&[]).unwrap());
         let (payload, observe): (Vec<u8>, bool) = store
             .db

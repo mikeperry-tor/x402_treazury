@@ -41,6 +41,12 @@ impl Treasury {
     pub(crate) fn configure_funding_discovery(&mut self, groups: Vec<String>) {
         self.funding_groups = groups;
     }
+    pub(crate) fn configure_foreign_receive_observer(
+        &mut self,
+        observer: Option<CancellationToken>,
+    ) {
+        self.foreign_receive_observer = observer;
+    }
     pub(crate) fn configure_bootstrap_policy(
         &mut self,
         policy: Option<crate::rotation::assignment::BootstrapPolicy>,

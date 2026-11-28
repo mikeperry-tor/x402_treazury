@@ -102,9 +102,12 @@ before changing estimation, polling, payment, funding, or recovery behavior.
   Ironwood spendability; unsupported pool holdings cannot be spent, shielded,
   or used as a fallback. Each wallet's initial funding claim is consumed by its
   first positive USDC observation, and low estimates never reopen it or
-  authorize top-ups. Managed funding may replace a bound `REFUNDED` swap only
-  after confirmed receiver observation and source closure under an unused claim
-  (a refund alone does not permit a retry); see the
+  authorize top-ups. Under an unused claim, managed funding may retry after
+  verified non-inclusion and signed source expiry, even with a bound
+  `REFUNDED` outcome. On scans triggered by other work, check the saved
+  receiver of an expired attempt with a reported failure or refund. A
+  confirmed source still requires a bound refund, source closure, and
+  confirmed receipt at the saved receiver. See the
   [refund recovery policy](docs/wallet-rotation.md#refunds-state-and-recovery).
 - **Centralized outbound network policy:** All production outbound HTTP and gRPC
   constructors belong in `src/network.rs`. Preserve identity-bound transports,

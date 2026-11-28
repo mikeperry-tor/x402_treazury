@@ -154,10 +154,20 @@ impl StoreHandle {
     }
 }
 impl Store {
+    #[cfg(test)]
     pub(crate) fn treasury_observation_demand(
         &self,
         configured: &[String],
         bootstrap: Option<&crate::rotation::assignment::BootstrapPolicy>,
+    ) -> Result<TreasuryObservationDemand> {
+        self.serving_treasury_demand(configured, bootstrap, true)
+    }
+
+    pub(crate) fn serving_treasury_demand(
+        &self,
+        configured: &[String],
+        bootstrap: Option<&crate::rotation::assignment::BootstrapPolicy>,
+        foreign_receive_observer: bool,
     ) -> Result<TreasuryObservationDemand> {
         #[cfg(test)]
         self.inventory_read_fault(inventory::Read::TreasuryDemand)?;
@@ -179,13 +189,19 @@ impl Store {
                 .reasons
                 .insert(TreasurySyncReason::OutgoingTransaction);
         }
-        if let Some(refund_pools) = check_or_keep(&demand, self.funding_refund_scan_pools())?
-            && !refund_pools.is_empty()
+        if let Some(refund_pools) = check_or_keep(
+            &demand,
+            self.funding_refund_scan_pools(configured, bootstrap),
+        )? && !refund_pools.is_empty()
         {
             demand.reasons.insert(TreasurySyncReason::FundingRefund);
             demand.wallets.extend(refund_pools);
         }
-        if check_or_keep(&demand, self.direct_receive_needed())? == Some(true) {
+        if check_or_keep(
+            &demand,
+            self.direct_receive_needed(foreign_receive_observer),
+        )? == Some(true)
+        {
             demand.reasons.insert(TreasurySyncReason::DirectReceive);
         }
         if check_or_keep(&demand, self.direct_source_needed())? == Some(true) {
@@ -197,6 +213,14 @@ impl Store {
             || self.funding_restriction != super::super::restriction::FundingRestriction::Ordinary
         {
             return Ok(demand);
+        }
+        if let Some(pools) = check_or_keep(&demand, self.stale_funding_expiry_pools(configured))?
+            && !pools.is_empty()
+        {
+            demand
+                .reasons
+                .insert(TreasurySyncReason::OutgoingTransaction);
+            demand.wallets.extend(pools);
         }
         let current = self.collect_current_demand(configured, bootstrap, &mut demand);
         let _ = check_or_keep(&demand, current)?;
@@ -223,22 +247,29 @@ impl Store {
         bootstrap: Option<&crate::rotation::assignment::BootstrapPolicy>,
         demand: &mut TreasuryObservationDemand,
     ) -> Result<()> {
+        use super::super::error::FundingCondition;
+
+        let mut query = self.db.prepare(CURRENT_DEMAND)?;
         for name in configured {
-            let mut query = self.db.prepare(CURRENT_DEMAND)?;
             for entry in query.query_map([name], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })? {
                 let (id, operation) = entry?;
                 match self.funding_facts(&id, &operation) {
                     Ok(facts) if facts.new_funding_allowed => {
-                        let insufficient = self.funding_conditions.get(&id).is_some_and(
-                            |(recorded, condition)| {
-                                recorded == &operation
-                                    && *condition
-                                        == super::super::error::FundingCondition::InsufficientFunds
-                            },
-                        );
-                        let reason = if insufficient {
+                        let condition = self
+                            .funding_conditions
+                            .get(&id)
+                            .filter(|(recorded, _)| recorded == &operation)
+                            .map(|(_, condition)| *condition);
+                        if condition == Some(FundingCondition::AuthenticationRequired)
+                            && !facts.accepted_quote
+                            && !facts.preparation_accepted
+                            && !facts.source_pending
+                        {
+                            continue;
+                        }
+                        let reason = if condition == Some(FundingCondition::InsufficientFunds) {
                             if self.pool_shortfall_is_degraded(name, bootstrap)? {
                                 TreasurySyncReason::WalletFundingDegradedInsufficientZec
                             } else {
@@ -405,11 +436,7 @@ impl Store {
                 }
                 continue;
             };
-            let closed_expired = path.facts.source_closed
-                && path
-                    .operation
-                    .as_ref()
-                    .is_some_and(|op| op.submission == "EXPIRED");
+            let closed_expired = path.facts.closed_source_expired();
             let disclosed_spend = !path.facts.source_never_disclosed()
                 && !closed_expired
                 && !path.facts.preparation_accepted
@@ -507,12 +534,11 @@ impl Store {
     }
 }
 
-/// Preserve already-proven observation demand if a later unrelated probe hits a
-/// non-busy error; transient busy errors still propagate for retry deferral.
+/// A later unrelated probe cannot erase an already-proven scan reason.
 fn check_or_keep<T>(demand: &TreasuryObservationDemand, result: Result<T>) -> Result<Option<T>> {
     match result {
         Ok(value) => Ok(Some(value)),
-        Err(error) if !demand.is_empty() && !inventory::transient_read(&error) => Ok(None),
+        Err(_) if !demand.is_empty() => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -595,6 +621,79 @@ mod tests {
         assert!(facts.credit_needed() && !facts.new_funding_allowed);
         assert!(!store.treasury_observation_needed(&groups).unwrap());
     }
+
+    #[test]
+    fn quote_authentication_pauses_only_unsigned_claims_without_saved_quotes() {
+        use crate::rotation::error::FundingCondition::AuthenticationRequired;
+        use futures_util::FutureExt;
+
+        let (_dir, mut store) = fixture();
+        let job = allocate(&mut store);
+        let group = [job.pool_name.clone()];
+        let changed = store.treasury_changes.clone();
+        assert!(changed.notified().now_or_never().is_some());
+        assert!(store.treasury_observation_needed(&group).unwrap());
+        store
+            .observe_funding_condition(&job.id, &job.operation_id, Some(AuthenticationRequired))
+            .unwrap();
+        assert!(changed.notified().now_or_never().is_some());
+        assert!(!store.treasury_observation_needed(&group).unwrap());
+
+        crate::rotation::test_capacity::declare_and_allocate!(
+            store,
+            "sibling",
+            crate::rotation::test_capacity::small_reserve("5"),
+            Some(U256::from(1_000_000u64)),
+            0
+        )
+        .unwrap();
+        let both = [job.pool_name.clone(), "sibling".to_owned()];
+        assert_eq!(
+            store
+                .treasury_observation_demand(&both, None)
+                .unwrap()
+                .formatted_wallets()
+                .as_deref(),
+            Some("sibling")
+        );
+        assert!(changed.notified().now_or_never().is_some());
+        store
+            .clear_non_shortfall_funding_condition(&job.id, &job.operation_id)
+            .unwrap();
+        assert!(changed.notified().now_or_never().is_some());
+        assert!(store.treasury_observation_needed(&group).unwrap());
+
+        let refund = crate::rotation::near::test_shielded_refund(&store.network().chain());
+        store
+            .save_funding_quote(
+                &job.id,
+                &serde_json::to_vec(&serde_json::json!({
+                    "request":{"amount":job.target, "recipient":job.recipient, "refundTo":refund},
+                    "response":{}, "input":50, "deadline":1000
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        store
+            .observe_funding_condition(&job.id, &job.operation_id, Some(AuthenticationRequired))
+            .unwrap();
+        assert_eq!(
+            store
+                .treasury_observation_demand(&group, None)
+                .unwrap()
+                .reason_codes(),
+            "wallet_funding"
+        );
+        prepared(&mut store, &job, true);
+        assert_eq!(
+            store
+                .treasury_observation_demand(&[], None)
+                .unwrap()
+                .reason_codes(),
+            "outgoing_transaction"
+        );
+    }
+
     #[test]
     fn completed_uncredited_claims_do_not_scan_but_signed_work_and_new_claims_do() {
         let (_dir, mut store) = fixture();
@@ -982,6 +1081,17 @@ mod tests {
     fn observation_demand_collects_refund_pools_and_isolates_later_probe_errors() {
         let (_dir, mut store) = fixture();
         let job = allocate(&mut store);
+        let refund = crate::rotation::near::test_shielded_refund(&store.network().chain());
+        store
+            .save_funding_quote(
+                &job.id,
+                &serde_json::to_vec(&serde_json::json!({
+                    "request":{"amount":job.target, "recipient":job.recipient, "refundTo":refund},
+                    "response":{}, "input":50, "deadline":1000
+                }))
+                .unwrap(),
+            )
+            .unwrap();
         prepared(&mut store, &job, true);
         store
             .db
@@ -994,11 +1104,8 @@ mod tests {
         store
             .db
             .execute(
-                "UPDATE funding_progress SET quote=?2,provider_refunded=1 WHERE job_id=?1",
-                params![
-                    &job.id,
-                    br#"{"request":{"refundTo":"u1refund"}}"#.as_slice()
-                ],
+                "UPDATE funding_progress SET provider_refunded=1 WHERE job_id=?1",
+                [&job.id],
             )
             .unwrap();
         let demand = store.treasury_observation_demand(&[], None).unwrap();

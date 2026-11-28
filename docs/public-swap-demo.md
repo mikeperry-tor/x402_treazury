@@ -173,11 +173,11 @@ handshake, not treasury funding.
 | Quote rejected, route unavailable, or rate limited | Inspect the sanitized job error. Bounded retries with backoff run automatically; do not relax caps or switch confidentiality modes. |
 | Insufficient spendable shielded balance | Active EVM wallets stay usable. Fund and sync under operator approval; waiting creates no signed transaction. |
 | Swap timeout | The health threshold marks pool status degraded while reconciliation keeps polling the same operation. Do not issue a second deposit. |
-| Ambiguous source submission | Stop `serve` and run `wallet reconcile --config FILE --operation-id UUID`. Pass `--rebroadcast` only to resubmit the same signed bytes before expiry. |
-| Expired source transaction | Run `wallet recover-expired`, which requires synced unspent-input evidence. If recovery refuses, keep the reservation and never delete its journal. |
-| Failed or refunded swap | `FAILED` and `REFUNDED` are provider statuses, not on-chain proof; wait for the SDK to observe any Ironwood return output and determine spendability. Never shield transparent inputs or issue a replacement deposit based solely on provider status. |
-| Interrupted preparation without signed bytes | Run `wallet recover-unprepared` to archive old bindings and open a fresh operation ID. It refuses any operation that already has signed bytes. |
-| Reorg affecting recorded spend, refund, or expiry | Treasury readiness fails closed. Keep state intact and investigate; never reset accounting or run a restored backup alongside the original. |
+| Ambiguous source submission | Stop `serve` and run `x402_treazury wallet reconcile --config FILE --operation-id UUID`. Pass `--rebroadcast` only to resubmit the same signed bytes before expiry. |
+| Expired source transaction | Stop `serve` and run `x402_treazury wallet recover-expired --config FILE --operation-id UUID`. It checks the exact signed transaction against a current Zcash scan and its signed expiry height. Keep the reservation and journal if recovery cannot verify closure. |
+| Failed or refunded swap | Follow the [managed recovery rules](wallet-rotation.md#refunds-state-and-recovery). Verified source expiry can permit another managed attempt. A confirmed source needs a confirmed Ironwood receipt at the saved receiver before replacement. |
+| Interrupted attempt with no accepted preparation or signed bytes | Stop `serve` and run `x402_treazury wallet recover-unprepared --config FILE --job-id UUID` to close the attempt and keep its saved bindings. Then follow the [wallet recovery procedure](wallet-cli.md#recovery-commands) to authorize a replacement under the current funding policy. |
+| Reorg affecting a recorded spend, refund, or expiry | Let the treasury rescan using the current wallet state, and keep restored backups offline while the original runs. An undisclosed replacement waits for a removed refund to reconfirm if the original deposit remains confirmed. See the [managed recovery rules](wallet-rotation.md#refunds-state-and-recovery). |
 
 Keep private diagnostics and backups local, and report confidentiality,
 routing, seller acceptance, and spend results based only on what the run
