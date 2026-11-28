@@ -311,7 +311,7 @@ impl Store {
     }
 
     /// True when `pool_name` has no funded, non-`low_balance` USDC wallet and
-    /// no incomplete `ALLOCATED` claim already settling on NEAR (accounting for
+    /// no incomplete claim already settling on NEAR (accounting for
     /// pre-credit `[wallet_bootstrap]` fallback to `bootstrap_group`), so a
     /// treasury ZEC shortfall leaves the group unable to serve calls.
     pub(crate) fn pool_shortfall_is_degraded(
@@ -359,56 +359,113 @@ impl Store {
 
     fn pool_has_funded_or_settling(&self, pool_id: &str) -> Result<bool> {
         Ok(self.direct_pool_has_funded_wallet_by_id(pool_id)?
-            || self.pool_has_settling_claim(pool_id)?)
+            || self.pool_has_settling_claim(pool_id, true)?)
     }
 
     fn direct_pool_has_funded_wallet_by_id(&self, pool_id: &str) -> Result<bool> {
-        let mut query = self.db.prepare(
-            "SELECT w.balance FROM wallets w WHERE w.pool_id=?1 AND w.low_balance=0 AND (w.role IN ('ACTIVE','RETAINED') OR (w.role='READY' AND EXISTS(SELECT 1 FROM reserve_claims c WHERE c.wallet_id=w.id AND c.enabled=1)))",
-        )?;
-        let mut rows = query.query([pool_id])?;
-        while let Some(row) = rows.next()? {
-            if row
-                .get_ref(0)?
-                .as_str()
-                .ok()
-                .and_then(|value| amount(value).ok())
-                .is_some_and(|value| value > U256::ZERO)
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(self.group_payers(pool_id, &[])?.viable)
     }
 
-    fn pool_has_settling_claim(&self, pool_id: &str) -> Result<bool> {
+    fn pool_has_settling_claim(&self, pool_id: &str, worker_running: bool) -> Result<bool> {
         let mut jobs = self.db.prepare(
-            "SELECT f.id FROM funding_jobs f JOIN wallets w ON w.id=f.wallet_id WHERE f.pool_id=?1 AND w.role='ALLOCATED' AND f.readiness_requirement IS NULL ORDER BY f.id",
+            "SELECT f.id,w.role='ALLOCATED',0,w.id,w.address
+             FROM funding_jobs f JOIN wallets w ON w.id=f.wallet_id
+             WHERE f.pool_id=?1 AND w.role IN ('ALLOCATED','RETAINED')
+               AND f.readiness_requirement IS NULL
+             UNION ALL
+             SELECT f.id,0,1,w.id,w.address
+             FROM reserve_releases m JOIN funding_jobs f ON f.id=m.job_id
+             JOIN wallets w ON w.id=f.wallet_id
+             WHERE f.pool_id=?1 AND w.role='RETAINED'
+               AND f.readiness_requirement IS NOT NULL",
         )?;
+        let ordinary =
+            self.funding_restriction == super::super::restriction::FundingRestriction::Ordinary;
         for entry in jobs.query_map([pool_id], |r| {
-            Ok(r.get_ref(0)?.as_str().ok().map(str::to_owned))
+            Ok((
+                r.get_ref(0)?.as_str().ok().map(str::to_owned),
+                r.get::<_, bool>(1)?,
+                r.get::<_, bool>(2)?,
+                r.get_ref(3)?.as_str().ok().map(str::to_owned),
+                r.get_ref(4)?.as_str().ok().map(str::to_owned),
+            ))
         })? {
-            let Some(id) = entry? else { continue };
+            let (id, allocated, released_after_credit, wallet, address) = entry?;
+            let (Some(id), Some(wallet)) = (id, wallet.as_deref()) else {
+                continue;
+            };
+            if !self.usable_managed_signer(pool_id, wallet, address.as_deref())? {
+                continue;
+            }
+            if released_after_credit {
+                if self.released_credit_pending(&id)? {
+                    return Ok(true);
+                }
+                continue;
+            }
             let path = match self.startup_path(&id) {
                 Ok(path) => path,
                 Err(error) if scheduling::is_local_funding_error(&error) => {
                     self.scope_funding_decode_failure(&id, error)?;
+                    if self.archived_credit_facts(&id, None)?.credit_needed() {
+                        return Ok(true);
+                    }
                     continue;
                 }
                 Err(error) => return Err(error),
             };
-            if is_settling_claim(&path) {
+            if is_settling_claim(&path, worker_running && allocated && ordinary) {
                 return Ok(true);
             }
         }
         Ok(false)
     }
 
-    /// Returns a machine obstruction reason when a managed pool is disabled or
-    /// has no funded, non-`low_balance` USDC wallets, no settling swap, no
-    /// vacant enabled claim able to progress, and every incomplete enabled
-    /// `ALLOCATED` funding claim is blocked from progressing in-process.
+    /// Require a credited, usable identity before a new paid relay dispatch.
+    /// Balance estimates and fee hints remain advisory at payment admission.
+    pub(crate) fn relay_payer_available(&self, pool: &str) -> Result<bool> {
+        self.relay_payer_status(pool)
+            .map(|(available, _)| available)
+    }
+
+    fn relay_payer_status(&self, pool: &str) -> Result<(bool, bool)> {
+        let mut query = self.db.prepare(
+            "SELECT w.id,w.address FROM wallets w
+             WHERE w.pool_id=?1 AND w.role IN ('ACTIVE','READY','RETAINED')
+               AND NOT EXISTS(SELECT 1 FROM funding_jobs f
+                              WHERE f.wallet_id=w.id AND f.readiness_requirement IS NULL)",
+        )?;
+        let mut rows = query.query([pool])?;
+        let mut damaged_signer = false;
+        while let Some(row) = rows.next()? {
+            let Some(wallet) = row.get_ref(0)?.as_str().ok() else {
+                continue;
+            };
+            if capacity::payment_ownership(&self.db, pool, wallet)?.is_none() {
+                continue;
+            }
+            // A prior rejection or a refresh in progress cannot establish
+            // whether this wallet can pay the relay's next challenge.
+            if self.usable_managed_signer(pool, wallet, row.get_ref(1)?.as_str().ok())? {
+                return Ok((true, damaged_signer));
+            }
+            damaged_signer = true;
+        }
+        Ok((false, damaged_signer))
+    }
+
+    #[cfg(test)]
     pub(crate) fn pool_funding_obstruction(&self, pool_id: &str) -> Result<Option<&'static str>> {
+        self.relay_funding_obstruction(pool_id, false)
+    }
+
+    /// A catalog can declare its relay unavailable when its group is disabled
+    /// or there is neither a usable payer nor a funding path that can progress.
+    pub(crate) fn relay_funding_obstruction(
+        &self,
+        pool_id: &str,
+        funding_stopped: bool,
+    ) -> Result<Option<&'static str>> {
         let enabled: bool = self
             .db
             .query_row(
@@ -421,18 +478,26 @@ impl Store {
         if !enabled {
             return Ok(Some("funding_group_disabled"));
         }
-        if self.direct_pool_has_funded_wallet_by_id(pool_id)? {
+        let (payer_available, damaged_signer) = self.relay_payer_status(pool_id)?;
+        if payer_available || self.pool_has_settling_claim(pool_id, !funding_stopped)? {
             return Ok(None);
         }
+        if funding_stopped {
+            return Ok(Some("treasury_funding_stopped"));
+        }
         let mut jobs = self.db.prepare(
-            "SELECT f.id, c.wallet_id IS NOT NULL FROM funding_jobs f JOIN wallets w ON w.id=f.wallet_id LEFT JOIN reserve_claims c ON c.pool_id=f.pool_id AND c.slot=f.allocation_kind AND c.generation=f.claim_generation AND c.wallet_id=f.wallet_id AND c.enabled=1 WHERE f.pool_id=?1 AND w.role='ALLOCATED' AND f.readiness_requirement IS NULL ORDER BY f.id",
+            "SELECT f.id FROM reserve_claims c
+             CROSS JOIN funding_jobs f ON f.pool_id=c.pool_id AND f.allocation_kind=c.slot
+               AND f.claim_generation=c.generation AND f.wallet_id=c.wallet_id
+             CROSS JOIN wallets w ON w.id=f.wallet_id
+             WHERE c.pool_id=?1 AND c.enabled=1 AND w.role='ALLOCATED'
+               AND f.readiness_requirement IS NULL ORDER BY f.id",
         )?;
         let mut obstructed: Option<&'static str> = None;
         for entry in jobs.query_map([pool_id], |r| {
-            Ok((r.get_ref(0)?.as_str().ok().map(str::to_owned), r.get::<_, bool>(1)?))
+            Ok(r.get_ref(0)?.as_str().ok().map(str::to_owned))
         })? {
-            let (id, claim_enabled) = entry?;
-            let Some(id) = id else {
+            let Some(id) = entry? else {
                 obstructed.get_or_insert("funding_data_requires_review");
                 continue;
             };
@@ -440,22 +505,11 @@ impl Store {
                 Ok(path) => path,
                 Err(error) if scheduling::is_local_funding_error(&error) => {
                     self.scope_funding_decode_failure(&id, error)?;
-                    if claim_enabled {
-                        obstructed.get_or_insert("funding_data_requires_review");
-                    }
+                    obstructed.get_or_insert("funding_data_requires_review");
                     continue;
                 }
                 Err(error) => return Err(error),
             };
-            // A disabled reserve claim cannot start new funding attempts; it
-            // only keeps the pool waiting when an in-flight swap can still
-            // settle and publish as RETAINED.
-            if !claim_enabled {
-                if is_settling_claim(&path) {
-                    return Ok(None);
-                }
-                continue;
-            }
             let closed_expired = path.facts.closed_source_expired();
             let disclosed_spend = !path.facts.source_never_disclosed()
                 && !closed_expired
@@ -503,7 +557,17 @@ impl Store {
             return Ok(Some("funding_group_disabled"));
         }
         match self.funding_restriction {
-            super::super::restriction::FundingRestriction::Ordinary => Ok(None),
+            super::super::restriction::FundingRestriction::Ordinary
+                if self.has_refill_vacancy(pool_id)? =>
+            {
+                Ok(None)
+            }
+            super::super::restriction::FundingRestriction::Ordinary if damaged_signer => {
+                Ok(Some("relay_signer_damaged"))
+            }
+            super::super::restriction::FundingRestriction::Ordinary => {
+                Ok(Some("relay_payers_exhausted"))
+            }
             super::super::restriction::FundingRestriction::Paused => Ok(Some("funding_disabled")),
             super::super::restriction::FundingRestriction::DenyNewFunding => {
                 Ok(Some("qualification_funding_denied"))
@@ -528,15 +592,18 @@ fn check_or_keep<T>(demand: &TreasuryObservationDemand, result: Result<T>) -> Re
     }
 }
 
-fn is_settling_claim(path: &super::bootstrap::StartupPath) -> bool {
+fn is_settling_claim(path: &super::bootstrap::StartupPath, can_submit: bool) -> bool {
+    let facts = &path.facts;
+    let source_submission = facts.source_submission.as_deref();
     path.destination_ready
-        || path.facts.claim_fulfilled
-        || path.facts.archived_credit_pending
-        || (path.facts.credit_needed()
-            && !path.facts.provider_failed
-            && !path.facts.provider_refunded
-            && !path.facts.provider_incomplete
-            && path.facts.source_submission.as_deref() != Some("EXPIRED"))
+        || facts.claim_fulfilled
+        || facts.archived_credit_pending
+        || (facts.credit_needed()
+            && !facts.provider_failed
+            && !facts.provider_refunded
+            && !facts.provider_incomplete
+            && source_submission != Some("EXPIRED")
+            && (can_submit || facts.source_attempts > 0 || source_submission == Some("CONFIRMED")))
 }
 
 #[cfg(test)]
@@ -599,6 +666,107 @@ mod tests {
             )
             .unwrap();
     }
+
+    #[test]
+    fn relay_readiness_tracks_released_current_and_archived_delivery() -> Result<()> {
+        for archived in [false, true] {
+            let (_dir, mut store) = fixture();
+            let job = allocate(&mut store);
+            let quote = crate::test_funding_quote::bound(&job.target, &job.recipient, "relay");
+            store.save_funding_quote(&job.id, &quote)?;
+            prepared(&mut store, &job, true);
+            assert_eq!(
+                store.relay_funding_obstruction(&job.pool_id, true)?,
+                Some("treasury_funding_stopped")
+            );
+            store.request_broadcast(&job.operation_id, 1, 1, false)?;
+            store.confirm_spend(&job.operation_id)?;
+            if archived {
+                store.db.execute(
+                    "INSERT INTO funding_recovery(operation_id,job_id,phase,quote)
+                     SELECT operation_id,job_id,phase,quote FROM funding_progress WHERE job_id=?1",
+                    [&job.id],
+                )?;
+                store
+                    .db
+                    .execute("DELETE FROM funding_progress WHERE job_id=?1", [&job.id])?;
+            }
+            store.release_reserve(&job.operation_id)?;
+            store.pause_new_funding();
+            assert!(!store.relay_payer_available(&job.pool_id)?);
+            assert_eq!(store.relay_funding_obstruction(&job.pool_id, true)?, None);
+            assert_eq!(store.pool_funding_obstruction(&job.pool_id)?, None);
+            if !archived {
+                store.record_funding_balance(
+                    &job.id,
+                    &job.operation_id,
+                    &job.wallet_id,
+                    &job.recipient,
+                    U256::from(5_000_000),
+                )?;
+                assert!(store.relay_payer_available(&job.pool_id)?);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn relay_readiness_keeps_advisory_balances_and_skips_damaged_signers() -> Result<()> {
+        let (_dir, mut store) = fixture();
+        let job = allocate(&mut store);
+        store.record_credit(&job.wallet_id, "5000000", "fixture", 100)?;
+        assert!(store.relay_payer_available(&job.pool_id)?);
+        store.low_balance(&job.pool_id, &job.wallet_id)?;
+        assert!(store.relay_payer_available(&job.pool_id)?);
+        assert_eq!(store.relay_funding_obstruction(&job.pool_id, true)?, None);
+        store.set_wallet_secret_for_test(&job.pool_id, &job.wallet_id, &[0; 32])?;
+        assert!(!store.relay_payer_available(&job.pool_id)?);
+        assert_eq!(
+            store.pool_funding_obstruction(&job.pool_id)?,
+            Some("relay_signer_damaged")
+        );
+        let reserves = crate::rotation::test_capacity::two_reserves("5");
+        store.ensure_capacity_group(&job.pool_name, &reserves, None, 0)?;
+        assert_eq!(store.pool_funding_obstruction(&job.pool_id)?, None);
+        let id = store
+            .allocate_capacity_kind(&job.pool_id, super::super::AllocationKind::Large, true)?
+            .unwrap();
+        let sibling = store.funding_job(&id)?.unwrap();
+        store.record_credit(&sibling.wallet_id, "5000000", "fixture", 101)?;
+        assert!(store.relay_payer_available(&job.pool_id)?);
+        Ok(())
+    }
+
+    #[test]
+    fn relay_readiness_keeps_released_ready_delivery_until_late_credit() -> Result<()> {
+        use crate::rotation::near::SwapStatus;
+
+        let (_dir, mut store) = fixture();
+        let job = allocate(&mut store);
+        let quote = crate::test_funding_quote::bound(&job.target, &job.recipient, "relay");
+        store.save_funding_quote(&job.id, &quote)?;
+        prepared(&mut store, &job, true);
+        store.request_broadcast(&job.operation_id, 1, 1, false)?;
+        store.confirm_spend(&job.operation_id)?;
+        store.record_provider_outcome(&job.id, &job.operation_id, &SwapStatus::Success, 2)?;
+        store.finish_balance(&job.pool_id, &job.wallet_id, Some(U256::ONE))?;
+        store.finish_balance(&job.pool_id, &job.wallet_id, Some(U256::ZERO))?;
+        store.release_reserve(&job.operation_id)?;
+        assert!(store.relay_payer_available(&job.pool_id)?);
+        assert!(!store.pool_shortfall_is_degraded(&job.pool_name, None)?);
+        assert_eq!(store.relay_funding_obstruction(&job.pool_id, true)?, None);
+        assert!(store.released_credit_pending(&job.id)?);
+        // A damaged signer on the released wallet can no longer pay a relay.
+        store.set_wallet_secret_for_test(&job.pool_id, &job.wallet_id, &[0; 32])?;
+        assert!(!store.relay_payer_available(&job.pool_id)?);
+        assert!(store.pool_shortfall_is_degraded(&job.pool_name, None)?);
+        assert_eq!(
+            store.relay_funding_obstruction(&job.pool_id, true)?,
+            Some("treasury_funding_stopped")
+        );
+        Ok(())
+    }
+
     #[test]
     fn current_claims_need_configured_authority_but_destination_waiting_does_not_scan_zec() {
         let (_dir, mut store) = fixture();
@@ -1007,11 +1175,18 @@ mod tests {
         assert_eq!(demand.formatted_wallets().as_deref(), Some("pool"));
 
         // Adding a usable ACTIVE wallet shifts the shortfall to reserve funding.
+        let signer = EvmSigner::from_slice(&[7u8; 32]).unwrap();
+        let sealed = seal(
+            &store.key,
+            &store.wallet_key_aad(&job.pool_id, "active-1"),
+            &[7u8; 32],
+        )
+        .unwrap();
         store
             .db
             .execute(
-                "INSERT INTO wallets(id,pool_id,sequence,address,key,target,role,balance,low_balance) VALUES ('active-1',?1,99,'0x0000000000000000000000000000000000000001',X'01','5000000','ACTIVE','5000000',0)",
-                [&job.pool_id],
+                "INSERT INTO wallets(id,pool_id,sequence,address,key,target,role,balance,low_balance) VALUES ('active-1',?1,99,?2,?3,'5000000','ACTIVE','5000000',0)",
+                params![&job.pool_id, signer.address().to_string(), sealed],
             )
             .unwrap();
         let demand = store.treasury_observation_demand(&groups, None).unwrap();
@@ -2174,11 +2349,18 @@ mod tests {
             0
         )
         .unwrap();
+        let gen_signer = EvmSigner::from_slice(&[8u8; 32]).unwrap();
+        let gen_sealed = seal(
+            &store.key,
+            &store.wallet_key_aad(&general, "gen-active"),
+            &[8u8; 32],
+        )
+        .unwrap();
         store
             .db
             .execute(
-                "INSERT INTO wallets(id,pool_id,sequence,address,key,target,role,balance,low_balance) VALUES ('gen-active',?1,99,'0x0000000000000000000000000000000000000002',X'02','5000000','ACTIVE','5000000',0)",
-                [&general],
+                "INSERT INTO wallets(id,pool_id,sequence,address,key,target,role,balance,low_balance) VALUES ('gen-active',?1,99,?2,?3,'5000000','ACTIVE','5000000',0)",
+                params![&general, gen_signer.address().to_string(), gen_sealed],
             )
             .unwrap();
         let financial = crate::rotation::test_capacity::declare_and_allocate!(

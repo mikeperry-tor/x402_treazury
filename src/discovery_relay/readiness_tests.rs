@@ -669,8 +669,147 @@ async fn immutable_unavailability_is_terminal_and_drain_retains_cancelled_paid_o
         .err()
         .unwrap();
     assert!(error.is::<document::PossiblePayment>());
+    let mut second_waiter = (*relay).clone();
+    second_waiter.client = PaidClient::unavailable(
+        crate::rotation::error::AdmissionError::WalletNotReady("fixture payer became unavailable"),
+    );
+    let error = second_waiter
+        .fetch_when_ready(TARGET, 4096, "max_spec_bytes")
+        .await
+        .err()
+        .unwrap();
+    assert!(error.is::<document::PossiblePayment>());
+    let error = second_waiter
+        .fetch_fresh(TARGET, 4096, "max_spec_bytes", Vec::new(), None)
+        .await
+        .err()
+        .unwrap();
+    assert!(error.is::<document::PossiblePayment>());
     assert_eq!(f.signed.load(Ordering::SeqCst), 1);
     task.abort();
+}
+
+#[tokio::test]
+async fn cheaper_relay_uses_low_marked_signer_and_shares_uncertain_response() -> Result<()> {
+    use axum::http::{HeaderMap, StatusCode};
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let dir = tempfile::tempdir()?;
+    let mut state = Store::create(
+        &dir.path().join("state"),
+        &dir.path().join("key"),
+        1,
+        b"fixture",
+    )?;
+    let reserves = crate::rotation::test_capacity::small_reserve("5");
+    let pool = state.ensure_capacity_group("relay", &reserves, None, 0)?;
+    let id = state
+        .allocate_capacity_kind(&pool, AllocationKind::Small, true)?
+        .unwrap();
+    let job = state.funding_job(&id)?.unwrap();
+    state.record_credit(&job.wallet_id, "20000", "fixture", 100)?;
+    let (store, worker) = StoreHandle::spawn(state);
+    let client = PaidClient::managed(Arc::new(ManagedPool::new(
+        store.clone(),
+        pool.clone(),
+        BaseRpc::new("http://127.0.0.1:1")?,
+        crate::payment::SpendPolicy::dollars("1")?,
+    )?));
+
+    let wire: Value = serde_json::from_str(include_str!(
+        "../../tests/fixtures/x402/insufficient-funds.json"
+    ))?;
+    let mut challenge = wire["verification"].clone();
+    challenge.as_object_mut().unwrap().remove("error");
+    challenge["accepts"][0]["amount"] = json!("30000");
+    let challenge = STANDARD.encode(challenge.to_string());
+    let settlement = STANDARD.encode(wire["settlement"].to_string());
+    let listener = crate::test_tls::listener().await;
+    let url = format!("https://{}/pay", listener.local_addr()?);
+    let api = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            Router::new().route(
+                "/pay",
+                post(move |headers: HeaderMap| {
+                    let (name, value) = if headers.contains_key("payment-signature") {
+                        ("payment-response", settlement.clone())
+                    } else {
+                        ("payment-required", challenge.clone())
+                    };
+                    async move { (StatusCode::PAYMENT_REQUIRED, [(name, value)], "") }
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    });
+    let error = client
+        .execute_response(RoutedRequest {
+            method: "POST".into(),
+            url,
+            query: Default::default(),
+            body: None,
+            headers: Default::default(),
+            json_media_type: None,
+        })
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        crate::payment::ResponseFacts::from_error(&error)
+            .unwrap()
+            .insufficient_funds
+    );
+    let wallet = job.wallet_id;
+    store
+        .call(move |s| {
+            assert!(
+                s.pending_balances(&pool, -1)?
+                    .iter()
+                    .any(|(_, id)| id.as_ref() == Some(&wallet))
+            );
+            Ok(())
+        })
+        .await?;
+
+    let (mut relay, fixture, server) = fixture(envelope(TARGET), false, true).await;
+    Arc::get_mut(&mut relay).unwrap().client = client;
+    super::tests::set_timeout(&mut relay, Duration::from_millis(200));
+    let (first, second) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            relay.fetch_when_ready(TARGET, 4096, "max_spec_bytes"),
+            relay.fetch_when_ready(TARGET, 4096, "max_spec_bytes"),
+        )
+    })
+    .await?;
+    for outcome in [
+        first,
+        second,
+        relay
+            .fetch_fresh(TARGET, 4096, "max_spec_bytes", vec![], None)
+            .await,
+    ] {
+        assert!(outcome.err().unwrap().is::<document::PossiblePayment>());
+    }
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(fixture.signed.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        fixture.payers.lock().unwrap().as_slice(),
+        [job.recipient.to_ascii_lowercase()]
+    );
+    let db = rusqlite::Connection::open(dir.path().join("state/state.sqlite"))?;
+    let amounts = db
+        .prepare("SELECT amount FROM payment_attempts ORDER BY amount")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(amounts, ["10000", "30000"]);
+    relay.drain().await;
+    drop((relay, store));
+    worker.await?;
+    api.abort();
+    server.abort();
+    Ok(())
 }
 
 #[tokio::test]

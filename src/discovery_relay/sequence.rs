@@ -413,7 +413,8 @@ impl Prepared {
         cache: Option<StaticRequest<'_>>,
         mut initial_delay: Option<crate::network::RetryAfter>,
     ) -> Result<Arc<Response>> {
-        let client = client.relay_authority().capture_effective(false).await?;
+        let client = client.relay_authority();
+        let mut effective = None;
         let mut any_payment = false;
         let mut pending_delay = None;
         let mut last = TargetFailure::new("no_representable_relay", None, false);
@@ -439,22 +440,32 @@ impl Prepared {
             let outcome = match admission {
                 Admission::Cached(outcome) => outcome,
                 Admission::Ready(guard) => {
+                    // A retained result belongs to its original dispatch. An
+                    // independent payer failure cannot hide it.
+                    if effective.is_none() {
+                        effective = Some(document::with_payment_context(
+                            any_payment,
+                            client.capture_effective(false).await,
+                        )?);
+                    }
+                    let client = effective.as_ref().expect("captured relay authority");
                     // This is a current readiness query, never a funding wait.
                     // DependencyWait releases the gate before the caller waits on
                     // its existing readiness notification.
-                    if cache.is_some()
-                        && !document::with_payment_context(
+                    if let Some(cache) = &cache {
+                        if !document::with_payment_context(
                             any_payment,
                             client
                                 .discovery_ready()
                                 .await
                                 .map_err(|e| RelayFailure::from_error(&e).into()),
-                        )?
-                    {
-                        return document::with_payment_context(
-                            any_payment,
-                            Err(RetryDisposition::DependencyWait.into()),
-                        );
+                        )? {
+                            return document::with_payment_context(
+                                any_payment,
+                                Err(RetryDisposition::DependencyWait.into()),
+                            );
+                        }
+                        cache.report_dispatch();
                     }
                     let exchange = entry
                         .exchange(
@@ -771,6 +782,7 @@ pub(super) struct StaticRequest<'a> {
     state: Arc<tokio::sync::Mutex<State>>,
     scope: &'a str,
     url: String,
+    status: Option<&'a tokio::sync::watch::Sender<CatalogDependency>>,
 }
 enum Admission {
     Cached(std::result::Result<Arc<Response>, TargetFailure>),
@@ -787,11 +799,33 @@ impl<'a> StaticRequest<'a> {
             state,
             scope,
             url: target.url.to_string(),
+            status: None,
         }
     }
     pub(super) fn since(mut self, after: Option<Instant>) -> Self {
         self.after = after;
         self
+    }
+    pub(super) fn report_to(
+        mut self,
+        status: Option<&'a tokio::sync::watch::Sender<CatalogDependency>>,
+    ) -> Self {
+        self.status = status;
+        self
+    }
+    fn report_dispatch(&self) {
+        if let Some(status) = self.status {
+            status.send_if_modified(|old| {
+                if !old.waiting_for_relay_funds {
+                    return false;
+                }
+                *old = CatalogDependency {
+                    relay_wallet: old.relay_wallet.take(),
+                    ..Default::default()
+                };
+                true
+            });
+        }
     }
     fn key(&self, entry: &Entry) -> (String, String) {
         (cache_key(self.scope, entry), self.url.clone())

@@ -435,6 +435,12 @@ impl CatalogDependency {
                 "qualification_funding_denied" => {
                     "Paid discovery relay wallet has no funded USDC wallets and automatic funding is denied under current qualification settings; fund the relay wallet or inspect 'wallet status --config FILE'"
                 }
+                "relay_signer_damaged" => {
+                    "Paid discovery relay has no usable signer or replacement funding path; inspect 'wallet status --config FILE' and configure an available relay wallet"
+                }
+                "relay_payers_exhausted" => {
+                    "Paid discovery relay has no available payer or replacement funding path; inspect 'wallet status --config FILE' and fund the relay wallet"
+                }
                 "funding_policy_requires_review" => {
                     "Paid discovery relay wallet has no funded USDC wallets and automatic funding is blocked by configured funding limits or provider authentication; inspect 'wallet status --config FILE'"
                 }
@@ -556,35 +562,16 @@ impl Relay {
         readiness: CatalogReadiness,
         retry_after: Option<crate::network::RetryAfter>,
     ) -> Result<Arc<Response>> {
-        let capacity = self.client.discovery_changes().await?;
+        let mut capacity: Option<Vec<Arc<tokio::sync::Notify>>> = None;
         let relay_changes = self.state.lock().await.changes.clone();
-        let mut waiting_for_funds = false;
         let mut reported_standalone_block: Option<&'static str> = None;
         loop {
-            // Only clear waiting/blocked state once a funded relay wallet is
-            // available (or the client fails), so unrelated capacity wakeups
-            // while still unfunded never flap dependency state.
-            if waiting_for_funds && self.client.discovery_ready().await.unwrap_or(true) {
-                reported_standalone_block = None;
-                if let Some(status) = &readiness.status {
-                    let cleared = CatalogDependency {
-                        waiting_for_relay_funds: false,
-                        relay_wallet: self.wallet_name.clone(),
-                        ..Default::default()
-                    };
-                    status.send_if_modified(|old| {
-                        let changed = *old != cleared;
-                        *old = cleared;
-                        changed
-                    });
-                }
-            }
             let relay_changed = relay_changes.notified();
             tokio::pin!(relay_changed);
             relay_changed.as_mut().enable();
             let mut capacity_notices = futures_util::stream::FuturesUnordered::new();
-            for changes in &capacity {
-                let mut notice = Box::pin(changes.clone().notified_owned());
+            for changes in capacity.iter().flatten() {
+                let mut notice = Box::pin(Arc::clone(changes).notified_owned());
                 notice.as_mut().enable();
                 capacity_notices.push(notice);
             }
@@ -596,21 +583,24 @@ impl Relay {
                     gate.iter().cloned().collect(),
                     retry_after,
                     None,
+                    readiness.status.clone(),
                 )
                 .await;
             match result {
                 Err(error)
                     if RetryDisposition::from_error(&error) == RetryDisposition::DependencyWait =>
                 {
-                    waiting_for_funds = true;
+                    // Subscribe after the cache reports a dependency. The next
+                    // pass checks it again with all capacity notices armed.
+                    if capacity.is_none() {
+                        capacity = Some(self.client.relay_authority().discovery_changes().await?);
+                        continue;
+                    }
                     let running = readiness
                         .funding_stopped
                         .as_ref()
                         .filter(|stop| !stop.is_cancelled());
                     let funding_stopped = readiness.funding_stopped.is_some() && running.is_none();
-                    if funding_stopped && matches!(self.client.discovery_ready().await, Ok(true)) {
-                        continue;
-                    }
                     self.report_dependency(
                         &readiness,
                         funding_stopped,
@@ -652,22 +642,15 @@ impl Relay {
         reported_standalone_block: &mut Option<&'static str>,
     ) {
         // Advisory reporting must not terminate a recoverable capacity wait.
+        let client = self.client.relay_authority();
+        let relay_funding_blocked_reason = client
+            .discovery_funding_obstruction(funding_stopped)
+            .await
+            .ok()
+            .flatten();
         let operator_required = !funding_stopped
             && !readiness.can_allocate
-            && self
-                .client
-                .discovery_requires_creation()
-                .await
-                .unwrap_or(false);
-        let relay_funding_blocked_reason = if funding_stopped {
-            Some("treasury_funding_stopped")
-        } else {
-            self.client
-                .discovery_funding_obstruction()
-                .await
-                .ok()
-                .flatten()
-        };
+            && client.discovery_requires_creation().await.unwrap_or(false);
         let updated = CatalogDependency {
             operator_required,
             waiting_for_relay_funds: true,
@@ -691,6 +674,8 @@ impl Relay {
         {
             updated.warn_wallet_block();
             *reported_standalone_block = Some(category);
+        } else if !updated.is_relay_blocked() {
+            *reported_standalone_block = None;
         }
     }
     pub async fn fetch(
@@ -710,7 +695,7 @@ impl Relay {
         capacity: Vec<Arc<crate::network::DiscoveryCapacity>>,
         retry_after: Option<crate::network::RetryAfter>,
     ) -> Result<Arc<Response>> {
-        self.fetch_static(url, limit, setting, capacity, retry_after, None)
+        self.fetch_static(url, limit, setting, capacity, retry_after, None, None)
             .await
     }
     pub(crate) async fn fetch_fresh(
@@ -728,6 +713,7 @@ impl Relay {
             capacity,
             retry_after,
             Some(Instant::now()),
+            None,
         )
         .await
     }
@@ -740,6 +726,7 @@ impl Relay {
         capacity: Vec<Arc<crate::network::DiscoveryCapacity>>,
         retry_after: Option<crate::network::RetryAfter>,
         after: Option<Instant>,
+        status: Option<tokio::sync::watch::Sender<CatalogDependency>>,
     ) -> Result<Arc<Response>> {
         let target = adapters::TargetRequest {
             method: reqwest::Method::GET,
@@ -755,6 +742,7 @@ impl Relay {
             setting,
             scope: static_scope(&self.key, "catalog"),
             after,
+            status,
         };
         if after.is_none()
             && let Some(cached) = request
@@ -803,7 +791,8 @@ impl Relay {
                         &request.scope,
                         &request.target,
                     )
-                    .since(request.after),
+                    .since(request.after)
+                    .report_to(request.status.as_ref()),
                 ),
                 None,
             )
@@ -817,6 +806,7 @@ struct StaticFetch {
     scope: String,
     limit: usize,
     setting: &'static str,
+    status: Option<tokio::sync::watch::Sender<CatalogDependency>>,
 }
 
 fn static_scope(wallet: &str, kind: &str) -> String {

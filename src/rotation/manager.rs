@@ -285,16 +285,19 @@ impl ManagedPool {
             .call(move |s| s.payment_identity_requires_creation(&pool))
             .await
     }
-    pub(crate) async fn discovery_funding_obstruction(&self) -> Result<Option<&'static str>> {
+    pub(crate) async fn discovery_funding_obstruction(
+        &self,
+        funding_stopped: bool,
+    ) -> Result<Option<&'static str>> {
         let pool = self.pool.clone();
         self.store
-            .call(move |s| s.pool_funding_obstruction(&pool))
+            .call(move |s| s.relay_funding_obstruction(&pool, funding_stopped))
             .await
     }
     pub(crate) async fn discovery_ready(&self) -> Result<bool> {
         let pool = self.pool.clone();
         self.store
-            .call(move |s| s.payment_identity_available(&pool))
+            .call(move |s| s.relay_payer_available(&pool))
             .await
     }
     pub async fn pay(

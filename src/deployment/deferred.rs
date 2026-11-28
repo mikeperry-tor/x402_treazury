@@ -1222,18 +1222,34 @@ mod tests {
         true
     }
 
-    async fn prepared(
-        stall: bool,
-        invalid_first: bool,
-        payer: Option<PaidClient>,
-    ) -> (
+    type PreparedDeployment = (
         tempfile::TempDir,
         RunningDeployment,
         Arc<crate::catalog_state::CatalogState>,
         crate::discovery_relay::tests::Fixture,
         tokio::task::JoinHandle<()>,
         tokio::task::JoinHandle<()>,
-    ) {
+    );
+
+    async fn prepared(
+        stall: bool,
+        invalid_first: bool,
+        payer: Option<PaidClient>,
+    ) -> PreparedDeployment {
+        let prefixes = if invalid_first {
+            ["dyn", "late"]
+        } else {
+            ["late", "dyn"]
+        };
+        prepared_with_listeners(stall, prefixes, payer, "").await
+    }
+
+    async fn prepared_with_listeners(
+        stall: bool,
+        prefixes: [&str; 2],
+        payer: Option<PaidClient>,
+        additional_listeners: &str,
+    ) -> PreparedDeployment {
         let dir = tempfile::tempdir().unwrap();
         let api = crate::test_tls::listener().await;
         let base = format!("https://{}", api.local_addr().unwrap());
@@ -1251,11 +1267,6 @@ mod tests {
         )
         .unwrap();
         let path = dir.path().join("deployment.toml");
-        let (first, second) = if invalid_first {
-            ("dyn", "late")
-        } else {
-            ("late", "dyn")
-        };
         std::fs::write(
             &path,
             format!(
@@ -1283,6 +1294,7 @@ bearer_token_env='TOKEN'
 wallet='selected'
 sources=['healthy','a','b']
 discover_on_demand=true
+{additional_listeners}
 "#
             ),
         )
@@ -1306,9 +1318,8 @@ discover_on_demand=true
             // Only the existing response-inactivity policy ends accepted paid work.
             crate::discovery_relay::tests::set_timeout(&mut relay, Duration::from_millis(200));
         }
-        for (id, prefix) in [("a", first), ("b", second)] {
-            // Introduce the invalid identity at deferred admission, after the
-            // valid initial inspection; both aliases still share one download.
+        for (id, prefix) in ["a", "b"].into_iter().zip(prefixes) {
+            // Both aliases share a download and apply their own tool prefixes.
             let provider = &mut deployment.config.sources.get_mut(id).unwrap().provider;
             provider.insert("spec".into(), toml::Value::String(target.clone()));
             provider.insert("prefix".into(), toml::Value::String(prefix.into()));
@@ -2010,6 +2021,131 @@ wait_for_catalogs=false
             relay.abort();
             api.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn released_relay_swap_keeps_waiting_and_nonwaiting_listeners_independent() -> Result<()>
+    {
+        if public_target_fixture(
+            "released_relay_swap_keeps_waiting_and_nonwaiting_listeners_independent",
+        )
+        .await
+        {
+            return Ok(());
+        }
+        use crate::rotation::{
+            base::BaseRpc,
+            manager::ManagedPool,
+            store::{AllocationKind, Store, StoreHandle, test_support},
+            transaction::TransactionFacts,
+        };
+
+        let dir = tempfile::tempdir()?;
+        let mut state = Store::create(
+            &dir.path().join("state"),
+            &dir.path().join("key"),
+            1,
+            b"fixture",
+        )?;
+        let reserves = crate::rotation::test_capacity::small_reserve("5");
+        let pool = state.ensure_capacity_group("relay", &reserves, None, 0)?;
+        let id = state
+            .allocate_capacity_kind(&pool, AllocationKind::Small, true)?
+            .unwrap();
+        let job = state.funding_job(&id)?.unwrap();
+        let quote = crate::test_funding_quote::bound(&job.target, &job.recipient, "relay");
+        state.save_funding_quote(&job.id, &quote)?;
+        state.accept_preparation(&job.operation_id, Some(&pool), 60, None)?;
+        let revision = state.snapshot()?.0;
+        state.prepare_with_facts(
+            &job.operation_id,
+            revision,
+            b"prepared",
+            &test_support::transaction_raw(100),
+            Some(TransactionFacts {
+                txid: test_support::transaction_txid(100),
+                expiry_height: 100,
+                amount_zatoshis: 50,
+                fee_zatoshis: 10,
+                deadline: Some(10_000),
+            }),
+        )?;
+        state.request_broadcast(&job.operation_id, 1, 1, false)?;
+        state.confirm_spend(&job.operation_id)?;
+        state.release_reserve(&job.operation_id)?;
+        state.pause_new_funding();
+
+        let (store, worker) = StoreHandle::spawn(state);
+        let client = PaidClient::managed(Arc::new(ManagedPool::new(
+            store.clone(),
+            pool,
+            BaseRpc::new("http://127.0.0.1:1")?,
+            crate::payment::SpendPolicy::dollars("1")?,
+        )?));
+        let (_dir, mut running, catalog, fixture, relay_task, api) = prepared_with_listeners(
+            false,
+            ["late", "alias"],
+            Some(client),
+            "[servers.eager]\nlisten='127.0.0.1:0'\nbearer_token_env='TOKEN'\nwallet='selected'\nsources=['a','healthy']\nwait_for_catalogs=false",
+        )
+        .await;
+        let mut waiting = running.catalog_readiness.remove("one").unwrap();
+        assert!(!running.catalog_readiness.contains_key("eager"));
+        let runtime = running.deferred;
+        assert!(
+            runtime.deployment.pending_sources["a"]
+                .shares_download(&runtime.deployment.pending_sources["b"])
+        );
+        let healthy = catalog.read().views["eager"][0].clone();
+        let parked =
+            crate::discovery_relay::tests::dependency_wait_signal(&runtime.relays()[0]).await;
+        let funding_stopped = CancellationToken::new();
+        funding_stopped.cancel();
+        let stop = CancellationToken::new();
+        let work = tokio::spawn(
+            runtime
+                .with_funding_stop(Some(funding_stopped))
+                .run(stop.clone()),
+        );
+        tokio::time::timeout(Duration::from_secs(5), parked.notified()).await?;
+        assert!(matches!(
+            waiting.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert_eq!(healthy.invoke(&Default::default()).await?, "healthy");
+        assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+
+        store
+            .call(move |s| {
+                s.record_funding_balance(
+                    &job.id,
+                    &job.operation_id,
+                    &job.wallet_id,
+                    &job.recipient,
+                    alloy_primitives::U256::from(5_000_000),
+                )?;
+                assert!(!s.has_bootstrap_demand(&job.pool_id)?);
+                assert_eq!(s.funding_jobs()?.len(), 1);
+                Ok(())
+            })
+            .await?;
+        tokio::time::timeout(Duration::from_secs(5), waiting).await???;
+        let published = catalog.read();
+        for (listener, prefix) in [("one", "late_"), ("one", "alias_"), ("eager", "late_")] {
+            assert!(
+                published.views[listener]
+                    .iter()
+                    .any(|tool| tool.tool.name.starts_with(prefix))
+            );
+        }
+        assert_eq!(fixture.signed.load(Ordering::SeqCst), 1);
+        stop.cancel();
+        drop(tokio::time::timeout(Duration::from_secs(5), work).await??);
+        drop(store);
+        worker.await?;
+        relay_task.abort();
+        api.abort();
+        Ok(())
     }
 
     #[tokio::test]

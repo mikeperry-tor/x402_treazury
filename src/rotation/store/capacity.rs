@@ -300,12 +300,6 @@ impl Store {
         documentation_address(&self.db, pool)
     }
 
-    /// Current unsigned identity availability, without publishing a retained role.
-    /// The eventual payment must resolve identity and validate admission again.
-    pub(crate) fn payment_identity_available(&self, pool: &str) -> Result<bool> {
-        Ok(default_identity(&self.db, pool)?.is_some())
-    }
-
     /// Diagnostic fact only: no nonretired wallet exists that observation could restore.
     /// A false identity lookup alone cannot establish this fact.
     pub(crate) fn payment_identity_requires_creation(&self, pool: &str) -> Result<bool> {

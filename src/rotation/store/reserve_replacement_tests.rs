@@ -183,6 +183,7 @@ fn base_maintenance_and_relay_scope_unreadable_funding_job_ids() -> Result<()> {
         assert!(rows.iter().any(|row| row.wallet.as_ref() == Some(wallet)
             && row.work.as_ref().is_some_and(|work| work.scalar_requested)));
     }
+    assert_eq!(store.relay_funding_obstruction(&pool, false)?, None);
     assert!(store.source_observation(&damaged.operation_id)?.is_none());
 
     store.db.execute(

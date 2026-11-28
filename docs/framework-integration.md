@@ -6,6 +6,12 @@ independent states. Catalog preparation can complete with partial coverage, and
 a healthy MCP handshake means the listener is reachable rather than that all
 catalogs loaded or wallets are funded.
 
+A listener waiting on a required remote catalog can remain pending while its
+relay swap settles, even if funding logs a warning or releases a reserve.
+Other listeners can serve while the relay waits. See
+[catalog failures and strict inspection](configuration.md#catalog-failures-and-strict-inspection)
+for the conditions that close a waiting listener.
+
 ## Catalog preparation
 
 Run `catalog warm --config FILE` under the deployment's network and payment
