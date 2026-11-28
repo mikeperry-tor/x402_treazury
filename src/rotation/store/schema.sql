@@ -9,6 +9,7 @@ CREATE TABLE funding_jobs(id TEXT PRIMARY KEY,wallet_id TEXT UNIQUE NOT NULL REF
 CREATE TABLE bootstrap_demand(pool_id TEXT PRIMARY KEY REFERENCES pools(id));
 CREATE INDEX funding_initial_credit ON funding_jobs(pool_id) WHERE readiness_requirement IS NOT NULL;
 CREATE TABLE outgoing(id TEXT PRIMARY KEY,state TEXT NOT NULL CHECK(state IN ('PREPARED','RESOLVED')),raw BLOB NOT NULL,revision INTEGER NOT NULL REFERENCES snapshots(revision),preparation BLOB NOT NULL);
+CREATE TABLE quarantined_sources(operation_id TEXT PRIMARY KEY REFERENCES outgoing(id));
 CREATE TABLE payment_attempts(id TEXT PRIMARY KEY,pool_id TEXT NOT NULL REFERENCES pools(id),wallet_id TEXT NOT NULL REFERENCES wallets(id),generation INTEGER NOT NULL,amount TEXT NOT NULL,requirements_hash TEXT NOT NULL,state TEXT NOT NULL CHECK(state IN ('POSSIBLY_SUBMITTED','RESOLVED')),payer TEXT,payee TEXT,nonce TEXT,valid_after INTEGER,valid_before INTEGER, reconciliation_sequence INTEGER,UNIQUE(wallet_id,nonce));
 CREATE TABLE treasury_sync(singleton INTEGER PRIMARY KEY CHECK(singleton=1),observation TEXT NOT NULL);
 CREATE TABLE treasury_operations(id TEXT PRIMARY KEY REFERENCES outgoing(id),facts TEXT NOT NULL,submission TEXT NOT NULL CHECK(submission IN ('PREPARED','BROADCAST_REQUESTED','BROADCAST','UNKNOWN','CONFIRMED')),attempts INTEGER NOT NULL DEFAULT 0);

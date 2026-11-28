@@ -250,8 +250,8 @@ newer versions fail before mutating state without converting files.
   WAL data stays visible while `serve` holds the exclusive lock (SQLite may
   create or update WAL and SHM reader files without altering financial
   journals).
-- **Interrupted schema-23 initialization:** Empty source-disposition and
-  payment-resolution tables can finish idempotent initialization under
+- **Interrupted schema-23 initialization:** Empty source-disposition,
+  source-quarantine, and payment-resolution tables can finish initialization under
   exclusive ownership without rewriting existing records. Stop serving and take
   a backup before upgrading binaries.
 
@@ -268,6 +268,9 @@ x402_treazury wallet recover --config deployment.toml
 # Release the reserve bound to a current or archived managed operation (prints JSON):
 x402_treazury wallet recover --config deployment.toml --replace-reserve --operation-id UUID
 
+# Waive the preparation fence for an outgoing source with unreadable inputs (prints JSON):
+x402_treazury wallet recover --config deployment.toml --quarantine-source --operation-id UUID
+
 # Reconcile one source transaction by operation ID (read-only lookup and sync; prints JSON):
 x402_treazury wallet reconcile --config deployment.toml --operation-id UUID
 
@@ -282,8 +285,10 @@ x402_treazury wallet recover-expired --config deployment.toml --operation-id UUI
   Resets proven-unprepared jobs, closes verified expired or NEAR-settled source
   work, preserves unresolved `PENDING_DEPOSIT` requests and ambiguous
   submissions, and reports damaged metadata or unrecoverable records as
-  `operator_required`. Run `wallet bootstrap` or `serve` afterward to continue
-  funding.
+  `operator_required` while continuing recovery for other jobs. If a job ID
+  is unreadable, the report identifies its database row with `job_rowid`.
+  Shared storage failures stop the command. Run `wallet bootstrap` or
+  `serve` afterward to continue funding.
 - **`wallet recover --replace-reserve`:** Stop serving and supply a current or
   archived managed operation ID. The command authenticates the local wallet and
   releases the job's exact reserve slot, even if auto-funding is paused or the
@@ -291,6 +296,12 @@ x402_treazury wallet recover-expired --config deployment.toml --operation-id UUI
   auto-funding is enabled. Both swaps can settle and consume treasury funds.
   JSON reports `released`, `already_released`, or `acknowledged` for a prior
   automatic release. See [refund recovery](wallet-rotation.md#refunds-state-and-recovery).
+- **`wallet recover --quarantine-source`:** Stop serving and supply the exact
+  outgoing operation ID with unreadable inputs. The command authenticates the
+  local wallet, keeps the source journal, and reports `quarantined` or
+  `already_quarantined`. The SDK may select the unknown inputs again if its
+  current wallet snapshot does not track them. See
+  [source ownership](wallet-rotation.md#source-ownership-settlement-and-closure).
 - **`wallet reconcile`:** Derives txid and signed expiry from authenticated
   original bytes (even if plaintext projections are stale). Confirms via SDK
   scan at configured depth; `--rebroadcast` resubmits only the identical saved

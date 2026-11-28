@@ -98,10 +98,13 @@ enum Action {
     /// Classify existing funding jobs and perform one guarded recovery pass; never submits funds.
     Recover {
         /// Release the reserve held by a current or archived managed operation.
-        #[arg(long, requires = "operation_id")]
+        #[arg(long, requires = "operation_id", group = "offline_recovery")]
         replace_reserve: bool,
-        /// Operation that holds the reserve slot.
-        #[arg(long, requires = "replace_reserve", value_name = "UUID")]
+        /// Waive the global preparation fence for an outgoing source with unreadable inputs.
+        #[arg(long, requires = "operation_id", group = "offline_recovery")]
+        quarantine_source: bool,
+        /// Operation to release or quarantine.
+        #[arg(long, requires = "offline_recovery", value_name = "UUID")]
         operation_id: Option<uuid::Uuid>,
     },
     /// Release an expired operation after proving canonical absence and unspent inputs.
@@ -124,14 +127,23 @@ enum Action {
     },
 }
 
+impl Action {
+    fn offline_recovery(&self) -> bool {
+        matches!(
+            self,
+            Self::Recover {
+                replace_reserve: true,
+                ..
+            } | Self::Recover {
+                quarantine_source: true,
+                ..
+            }
+        )
+    }
+}
+
 fn network_override(args: &WalletArgs) -> Result<Option<crate::network::NetworkConfig>> {
-    if matches!(
-        args.command,
-        Action::Recover {
-            replace_reserve: true,
-            ..
-        }
-    ) {
+    if args.command.offline_recovery() {
         return Ok(None);
     }
     anyhow::ensure!(
@@ -178,15 +190,9 @@ fn resolve_args_with_network(
                 .context("wallet preview requires --config FILE")?,
         });
     }
-    if matches!(
-        args.command,
-        Action::Recover {
-            replace_reserve: true,
-            ..
-        }
-    ) {
+    if args.command.offline_recovery() {
         return configured_command(&args.command, args.config.as_ref())?
-            .context("missing reserve release operation");
+            .context("missing offline recovery operation");
     }
     let settings = load_wallet_settings(args.config.as_ref(), policy, &args.command)?;
     if let Some(command) = configured_command(&args.command, args.config.as_ref())? {
@@ -343,15 +349,17 @@ fn configured_command(action: &Action, config: Option<&PathBuf>) -> Result<Optio
         }
         Action::Recover {
             replace_reserve,
+            quarantine_source,
             operation_id,
         } => {
             let meta_config = configured_path()?;
-            return Ok(Some(if *replace_reserve {
-                Command::ReplaceReserve {
+            return Ok(Some(if *replace_reserve || *quarantine_source {
+                Command::OfflineRecovery {
                     meta_config,
                     operation_id: operation_id
-                        .context("missing reserve operation ID")?
+                        .context("missing offline recovery operation ID")?
                         .to_string(),
+                    quarantine_source: *quarantine_source,
                 }
             } else {
                 Command::Recover { meta_config }
@@ -442,9 +450,10 @@ enum Command {
     Recover {
         meta_config: PathBuf,
     },
-    ReplaceReserve {
+    OfflineRecovery {
         meta_config: PathBuf,
         operation_id: String,
+        quarantine_source: bool,
     },
     Bootstrap {
         meta_config: PathBuf,
@@ -608,12 +617,13 @@ async fn run_args(
     if let Command::Recover { meta_config } = command {
         return recover_funding(meta_config, network, policy.as_ref()).await;
     }
-    if let Command::ReplaceReserve {
+    if let Command::OfflineRecovery {
         meta_config,
         operation_id,
+        quarantine_source,
     } = command
     {
-        return replace_reserve(meta_config, operation_id, network).await;
+        return offline_recovery(meta_config, operation_id, network, quarantine_source).await;
     }
     if let Command::Status {
         state_dir,
@@ -785,7 +795,7 @@ async fn execute_wallet_command(
         | Command::Status { .. }
         | Command::Backup { .. }
         | Command::RecoverUnprepared { .. }
-        | Command::ReplaceReserve { .. }
+        | Command::OfflineRecovery { .. }
         | Command::Recover { .. } => {
             unreachable!()
         }
@@ -812,23 +822,17 @@ async fn recover_funding(
         network,
     )?;
     let stop = tokio_util::sync::CancellationToken::new();
-    let result = finish_on_shutdown("wallet_recovery", &stop, async {
-        let jobs = treasury.store_handle().call(|s| s.funding_jobs()).await?;
-        let mut reports = Vec::new();
-        for job in &jobs {
-            if !treasury.recovery_needed(job).await? { continue; }
-            let enabled = wallets.get(&job.pool_name).is_some_and(crate::rotation::config::WalletConfig::managed)
-                && allow_new_attempt;
-            let outcome = match treasury.recover_funding_job(job.id.clone(), enabled, &mut sender, &stop).await {
-                Ok(outcome) => serde_json::to_value(outcome)?,
-                Err(error) => serde_json::json!({"status":"check_failed", "reason":crate::treasury::diagnostics::sync_failure(&error)}),
-            };
-            reports.push(serde_json::json!({"job_id":job.id, "pool_name":job.pool_name, "previous_error":job.last_error, "outcome":outcome}));
-            if stop.is_cancelled() { break; }
-        }
-        anyhow::ensure!(!stop.is_cancelled(), "wallet recovery interrupted; accepted recovery results retained");
-        anyhow::Ok(reports)
-    }).await;
+    let result = finish_on_shutdown(
+        "wallet_recovery",
+        &stop,
+        funding_recovery_reports(&mut treasury, &mut sender, &stop, |job| {
+            allow_new_attempt
+                && wallets
+                    .get(&job.pool_name)
+                    .is_some_and(crate::rotation::config::WalletConfig::managed)
+        }),
+    )
+    .await;
     if result
         .as_ref()
         .is_err_and(|e| e.is::<crate::server::ForcedShutdown>())
@@ -843,10 +847,97 @@ async fn recover_funding(
     Ok(())
 }
 
-async fn replace_reserve(
+pub(crate) async fn funding_recovery_reports(
+    treasury: &mut crate::treasury::Treasury,
+    sender: &mut impl crate::rotation::transaction::TransactionSubmission,
+    stop: &tokio_util::sync::CancellationToken,
+    allow_new_attempt: impl Fn(&crate::rotation::store::funding::FundingJob) -> bool,
+) -> Result<Vec<serde_json::Value>> {
+    use crate::treasury::recovery::{
+        RecoveryOutcome, local_funding_recovery_outcome, shared_recovery_failure,
+    };
+
+    let store = treasury.store_handle();
+    let ids = store.call(|s| s.funding_recovery_ids()).await?;
+    let mut reports = Vec::new();
+    for id in ids {
+        if stop.is_cancelled() {
+            break;
+        }
+        let id = match id {
+            Ok(id) => id,
+            Err(rowid) => {
+                reports.push(serde_json::json!({
+                    "job_rowid":rowid,
+                    "outcome":RecoveryOutcome::OperatorRequired("malformed_funding_inventory"),
+                }));
+                continue;
+            }
+        };
+        let lookup = id.clone();
+        let job = store
+            .call(move |s| match s.funding_job(&lookup) {
+                Ok(Some(job)) => Ok(Ok(job)),
+                Ok(None) => Ok(Err((
+                    s.funding_current_operation(&lookup)?,
+                    RecoveryOutcome::OperatorRequired("malformed_funding_inventory"),
+                ))),
+                Err(error) => {
+                    let outcome = local_funding_recovery_outcome(&error).ok_or(error)?;
+                    Ok(Err((s.funding_current_operation(&lookup)?, outcome)))
+                }
+            })
+            .await?;
+        let job = match job {
+            Ok(job) => job,
+            Err((operation, outcome)) => {
+                reports.push(
+                    serde_json::json!({"job_id":id, "operation_id":operation, "outcome":outcome}),
+                );
+                continue;
+            }
+        };
+        let result = match treasury.recovery_needed(&job).await {
+            Ok(false) => continue,
+            Ok(true) => {
+                treasury
+                    .recover_funding_job(id.clone(), allow_new_attempt(&job), sender, stop)
+                    .await
+            }
+            Err(error) => Ok(local_funding_recovery_outcome(&error).ok_or(error)?),
+        };
+        let outcome = match result {
+            Ok(outcome) => serde_json::to_value(outcome)?,
+            Err(error) => {
+                if let Some(outcome) = local_funding_recovery_outcome(&error) {
+                    serde_json::to_value(outcome)?
+                } else if shared_recovery_failure(&error) {
+                    return Err(error);
+                } else {
+                    serde_json::json!({
+                        "status":"check_failed",
+                        "reason":crate::treasury::diagnostics::sync_failure(&error),
+                    })
+                }
+            }
+        };
+        reports.push(serde_json::json!({
+            "job_id":id, "operation_id":job.operation_id, "pool_name":job.pool_name,
+            "previous_error":job.last_error, "outcome":outcome,
+        }));
+    }
+    anyhow::ensure!(
+        !stop.is_cancelled(),
+        "wallet recovery interrupted; accepted recovery results retained"
+    );
+    Ok(reports)
+}
+
+async fn offline_recovery(
     path: PathBuf,
     operation_id: String,
     network: crate::rotation::store::TreasuryNetwork,
+    quarantine_source: bool,
 ) -> Result<()> {
     #[derive(serde::Deserialize)]
     struct OfflineConfig {
@@ -866,6 +957,14 @@ async fn replace_reserve(
             &settings.runtime_id()?,
             network,
         )?;
+        if quarantine_source {
+            let changed = store.quarantine_source(&operation_id)?;
+            return Ok(serde_json::json!({
+                "operation_id": operation_id,
+                "status": if changed { "quarantined" } else { "already_quarantined" },
+                "message": "The SDK may select unknown inputs again if its current wallet snapshot does not track them.",
+            }));
+        }
         let (receipt, pool_name, status) = store.release_reserve(&operation_id)?;
         Ok::<_, anyhow::Error>(serde_json::json!({
             "operation_id": operation_id,

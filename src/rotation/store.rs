@@ -452,6 +452,7 @@ impl Store {
         tx.commit()?;
         evidence::initialize_runtime(&db)?;
         source_reconciliation::initialize(&db)?;
+        preparation::initialize(&db)?;
         bootstrap_demand::initialize(&db)?;
         scheduling::initialize(&db)?;
         direct_swap::initialize(&db)?;
@@ -564,6 +565,7 @@ impl Store {
         configure(&store.db)?;
         evidence::initialize_runtime(&store.db)?;
         source_reconciliation::initialize(&store.db)?;
+        preparation::initialize(&store.db)?;
         bootstrap_demand::initialize(&store.db)?;
         scheduling::initialize(&store.db)?;
         direct_swap::initialize(&store.db)?;
@@ -1044,14 +1046,20 @@ impl Store {
         Ok(())
     }
     pub fn prepared_bytes(&self, id: &str) -> Result<Zeroizing<Vec<u8>>> {
-        let bytes: Vec<u8> =
-            self.db
-                .query_row("SELECT raw FROM outgoing WHERE id=?1", [id], |r| r.get(0))?;
-        unseal(
-            &self.key,
-            &format!("v1:{}:{}:outgoing:{id}", self.id, self.network.name()),
-            &bytes,
-        )
+        self.db
+            .query_row("SELECT raw FROM outgoing WHERE id=?1", [id], |row| {
+                Ok(row.get_ref(0)?.as_blob().ok().map(|bytes| {
+                    unseal(
+                        &self.key,
+                        &format!("v1:{}:{}:outgoing:{id}", self.id, self.network.name()),
+                        bytes,
+                    )
+                }))
+            })
+            .optional()?
+            .flatten()
+            .context(preparation::SourceRecordDamage)?
+            .context(preparation::SourceRecordDamage)
     }
     /// Called only after exact transaction and canonical confirmation observation.
     pub fn confirm_spend(&mut self, id: &str) -> Result<()> {
@@ -2092,7 +2100,7 @@ impl Store {
     /// Signed identity and expiry are projections, not separate authority. Read
     /// them from the authenticated original before scheduling or disclosure.
     fn decoded_operation_facts(&self, id: &str, saved: &str) -> Result<TransactionFacts> {
-        let transaction = crate::treasury::submission::decode(&self.prepared_bytes(id)?)?;
+        let transaction = self.signed_source(id)?;
         let mut facts: serde_json::Value =
             serde_json::from_str(saved).context(scheduling::FundingDecodeFailure)?;
         let fields = facts
@@ -2149,11 +2157,12 @@ impl Store {
     }
 
     pub(crate) fn signed_expiry_height(&self, id: &str) -> Result<u32> {
-        Ok(
-            crate::treasury::submission::decode(&self.prepared_bytes(id)?)?
-                .expiry_height()
-                .into(),
-        )
+        Ok(self.signed_source(id)?.expiry_height().into())
+    }
+
+    fn signed_source(&self, id: &str) -> Result<zcash_primitives::transaction::Transaction> {
+        crate::treasury::submission::decode(&self.prepared_bytes(id)?)
+            .context(preparation::SourceRecordDamage)
     }
 
     #[cfg(test)]

@@ -29,6 +29,11 @@ struct ObservationContext {
 
 pub(crate) fn evidence_outcome(error: &anyhow::Error) -> Option<RecoveryOutcome> {
     use crate::rotation::transaction::RecoveryEvidenceError as Evidence;
+    if error.is::<crate::rotation::store::preparation::SourceRecordDamage>() {
+        return Some(RecoveryOutcome::OperatorRequired(
+            "unreadable_source_record",
+        ));
+    }
     Some(match error.downcast_ref::<Evidence>()? {
         Evidence::ConfirmationPending => RecoveryOutcome::Waiting("zcash_confirmations_pending"),
         Evidence::ExpiryNotBuried => RecoveryOutcome::Waiting("waiting_for_transaction_expiry"),
@@ -44,6 +49,29 @@ pub(crate) fn evidence_outcome(error: &anyhow::Error) -> Option<RecoveryOutcome>
     })
 }
 
+pub(crate) fn local_funding_recovery_outcome(error: &anyhow::Error) -> Option<RecoveryOutcome> {
+    use crate::rotation::store::{
+        funding::FundingAttemptEvidenceError, scheduling::is_local_funding_error,
+    };
+    if !is_local_funding_error(error) {
+        return None;
+    }
+    let reason = match error.downcast_ref::<FundingAttemptEvidenceError>() {
+        Some(
+            FundingAttemptEvidenceError::ConflictingOwner
+            | FundingAttemptEvidenceError::ConflictingQuote,
+        ) => "conflicting_funding_evidence",
+        Some(FundingAttemptEvidenceError::UnreadableQuote) => "unreadable_funding_quote",
+        _ => "malformed_funding_inventory",
+    };
+    Some(RecoveryOutcome::OperatorRequired(reason))
+}
+
+pub(crate) fn shared_recovery_failure(error: &anyhow::Error) -> bool {
+    !crate::rotation::store::scheduling::is_local_funding_error(error)
+        && (error.is::<rusqlite::Error>() || error.is::<crate::rotation::store::WorkerStopped>())
+}
+
 impl Treasury {
     pub(crate) async fn recovery_needed(&self, job: &FundingJob) -> Result<bool> {
         if self.source_work_fulfilled(&job.operation_id).await? {
@@ -54,7 +82,7 @@ impl Treasury {
             .store
             .call(move |s| s.funding_facts(&id, &operation))
             .await?;
-        Ok(facts.source_pending || (!facts.refund_reserve_released && (facts.recovery_due())))
+        Ok(facts.source_pending || (!facts.refund_reserve_released && facts.recovery_due()))
     }
 
     pub async fn recover_funding_job(
@@ -290,6 +318,9 @@ impl Treasury {
                 )
                 .await
         {
+            if shared_recovery_failure(&error) {
+                return Err(error);
+            }
             diagnostics::report_pending_source_failure(&error, Some(&job.operation_id));
         }
         Ok((job, source, reserve_released))
@@ -633,6 +664,283 @@ mod tests {
         .unwrap();
         let jobs = owner.status().await.unwrap().funding_jobs;
         (dir, owner, jobs)
+    }
+
+    #[tokio::test]
+    async fn bulk_recovery_reports_damaged_inventory_then_recovers_a_healthy_sibling() -> Result<()>
+    {
+        let (dir, mut owner, jobs) = unfunded_recovery_fixture().await;
+        let damaged = &jobs[0];
+        let damaged_source = &jobs[1];
+        let pool = owner
+            .ensure_capacity_group(
+                "healthy".into(),
+                crate::rotation::test_capacity::small_reserve("2"),
+                Some(alloy_primitives::U256::ONE),
+                0,
+            )
+            .await?;
+        owner
+            .allocate_capacity_kind(pool, crate::rotation::store::AllocationKind::Small, true)
+            .await?;
+        let healthy = owner
+            .status()
+            .await?
+            .funding_jobs
+            .into_iter()
+            .find(|job| job.pool_name == "healthy")
+            .unwrap();
+        let closed = healthy.id.clone();
+        let source = damaged_source.clone();
+        owner.revision = owner
+            .store
+            .call(move |s| {
+                s.close_unprepared_funding(&closed)?;
+                s.accept_preparation(&source.operation_id, Some(&source.pool_id), 60, None)?;
+                let (revision, snapshot) = s.snapshot()?;
+                s.prepare_with_facts(
+                    &source.operation_id,
+                    revision,
+                    &snapshot,
+                    &crate::rotation::store::test_support::transaction_raw(20),
+                    Some(crate::rotation::transaction::TransactionFacts {
+                        txid: crate::rotation::store::test_support::transaction_txid(20),
+                        expiry_height: 20,
+                        amount_zatoshis: 50,
+                        fee_zatoshis: 10,
+                        deadline: None,
+                    }),
+                )
+            })
+            .await?;
+        let db = rusqlite::Connection::open(dir.path().join("state/state.sqlite"))?;
+        db.execute(
+            "UPDATE funding_progress SET operation_id=X'FACE' WHERE job_id=?1",
+            [&damaged.id],
+        )?;
+        db.execute(
+            "UPDATE outgoing SET raw=X'FADE' WHERE id=?1",
+            [&damaged_source.operation_id],
+        )?;
+        let before = recovery_rows(dir.path(), true);
+        let reports = crate::wallet_cli::funding_recovery_reports(
+            &mut owner,
+            &mut NoNetwork,
+            &CancellationToken::new(),
+            |_| true,
+        )
+        .await?;
+        assert_eq!(reports.len(), 3);
+        assert_eq!(reports[0]["job_id"], damaged.id);
+        assert_eq!(reports[0]["outcome"]["status"], "operator_required");
+        assert_eq!(
+            reports[0]["outcome"]["reason"],
+            "malformed_funding_inventory"
+        );
+        assert_eq!(reports[1]["job_id"], damaged_source.id);
+        assert_eq!(reports[1]["outcome"]["status"], "operator_required");
+        assert_eq!(reports[1]["outcome"]["reason"], "unreadable_source_record");
+        assert_eq!(reports[2]["job_id"], healthy.id);
+        assert_eq!(reports[2]["outcome"]["status"], "recovered");
+        assert_eq!(recovery_rows(dir.path(), true), before);
+        assert_eq!(
+            db.query_row(
+                "SELECT hex(operation_id) FROM funding_progress WHERE job_id=?1",
+                [&damaged.id],
+                |row| row.get::<_, String>(0)
+            )?,
+            "FACE",
+        );
+        let operation = db.query_row(
+            "SELECT operation_id FROM funding_progress WHERE job_id=?1",
+            [&healthy.id],
+            |row| row.get::<_, String>(0),
+        )?;
+        assert_ne!(operation, healthy.operation_id);
+        owner.close().await
+    }
+
+    #[tokio::test]
+    async fn bulk_recovery_reopens_with_an_unreadable_accepted_owner() -> Result<()> {
+        use crate::rotation::store::preparation::{CalculationInputs, InputPool, OwnedInput};
+
+        let (dir, owner, jobs) = unfunded_recovery_fixture().await;
+        let identity = owner.status().await?.treasury_id;
+        let [damaged, healthy] = &jobs[..] else {
+            panic!("fixture must have two funding jobs");
+        };
+        let preparations = jobs.clone();
+        owner
+            .store
+            .call(move |store| {
+                for (index, job) in preparations.into_iter().enumerate() {
+                    store.accept_preparation(
+                        &job.operation_id,
+                        Some(&job.pool_id),
+                        60,
+                        Some(CalculationInputs {
+                            destination: "synthetic deposit".into(),
+                            inputs: vec![OwnedInput {
+                                pool: InputPool::Ironwood,
+                                txid: format!("{:064x}", 50),
+                                output_index: u32::try_from(index)?,
+                            }],
+                        }),
+                    )?;
+                }
+                Ok(())
+            })
+            .await?;
+        owner.close().await?;
+
+        let state = dir.path().join("state");
+        let db = rusqlite::Connection::open(state.join("state.sqlite"))?;
+        db.execute_batch("PRAGMA foreign_keys=OFF")?;
+        let rowid: i64 = db.query_row(
+            "SELECT rowid FROM funding_jobs WHERE id=?1",
+            [&damaged.id],
+            |row| row.get(0),
+        )?;
+        let bytes: Vec<u8> = db.query_row(
+            "SELECT preparation FROM operation_network WHERE operation_id=?1",
+            [&damaged.operation_id],
+            |row| row.get(0),
+        )?;
+        db.execute("UPDATE funding_jobs SET id=X'FACE' WHERE rowid=?1", [rowid])?;
+        db.execute(
+            "UPDATE funding_progress SET job_id=X'FACE',operation_id=CAST(X'FF' AS TEXT) WHERE job_id=?1",
+            [&damaged.id],
+        )?;
+        db.execute(
+            "UPDATE operation_network SET operation_id=CAST(X'FF' AS TEXT) WHERE operation_id=?1",
+            [&damaged.operation_id],
+        )?;
+
+        let mut owner = Treasury::open(state, dir.path().join("key"), identity).await?;
+        let healthy_id = healthy.id.clone();
+        owner
+            .store
+            .call(move |store| {
+                let boundary = store.funding_work_boundary()?;
+                let work = store.funding_work_page("", boundary)?;
+                assert!(
+                    work.iter().any(|(_, entry)| {
+                        matches!(entry, Ok(work) if work.job.id == healthy_id)
+                    })
+                );
+                let fence = store.input_exclusions()?;
+                assert!(fence.unknown);
+                assert!(fence.unknown_outgoing.is_none());
+                Ok(())
+            })
+            .await?;
+        let reports = crate::wallet_cli::funding_recovery_reports(
+            &mut owner,
+            &mut NoNetwork,
+            &CancellationToken::new(),
+            |_| true,
+        )
+        .await?;
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[0]["job_rowid"], rowid);
+        assert!(reports[0].get("job_id").is_none());
+        assert_eq!(reports[0]["outcome"]["status"], "operator_required");
+        assert_eq!(
+            reports[0]["outcome"]["reason"],
+            "malformed_funding_inventory"
+        );
+        assert_eq!(reports[1]["job_id"], healthy.id);
+        assert_eq!(reports[1]["outcome"]["status"], "recovered");
+
+        let (preserved, phase, archived): (Vec<u8>, String, bool) = db.query_row(
+            "SELECT n.preparation,j.phase,EXISTS(SELECT 1 FROM funding_recovery r
+                WHERE r.job_id=j.job_id OR r.operation_id=j.operation_id)
+             FROM funding_jobs f JOIN funding_progress j ON j.job_id=f.id
+             JOIN operation_network n ON n.operation_id=j.operation_id
+             WHERE f.rowid=?1 AND f.id=X'FACE' AND j.operation_id=CAST(X'FF' AS TEXT)",
+            [rowid],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert_eq!(preserved, bytes);
+        assert_eq!(
+            serde_json::from_str::<FundingPhase>(&phase)?,
+            FundingPhase::Preparing
+        );
+        assert!(!archived);
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM outgoing", [], |r| r.get::<_, u32>(0))?,
+            0
+        );
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM treasury_operations", [], |r| r
+                .get::<_, u32>(0))?,
+            0
+        );
+
+        // Give the damaged job a readable quote identity so the pruning and
+        // status lanes see its unreadable job key as a separate failure.
+        db.execute(
+            "UPDATE funding_progress SET operation_id=?1,quote=X'FF' WHERE job_id=X'FACE'",
+            [&damaged.operation_id],
+        )?;
+        let healthy_id = healthy.id.clone();
+        owner
+            .store
+            .call(move |store| {
+                let healthy = store.funding_job(&healthy_id)?.unwrap();
+                store.save_funding_quote(
+                    &healthy_id,
+                    &crate::test_funding_quote::bound(
+                        &healthy.target,
+                        &healthy.recipient,
+                        "healthy",
+                    ),
+                )?;
+                let pending = store.pending_preparation_checks()?;
+                assert_eq!(pending.len(), 1);
+                assert_eq!(pending[&healthy_id].1, healthy.operation_id);
+                let through = store.funding_work_boundary()?;
+                let page = store.funding_status_page(&(String::new(), String::new()), through)?;
+                assert_eq!(page.len(), 1);
+                assert_eq!(page[0].0.0, healthy_id);
+                Ok(())
+            })
+            .await?;
+
+        // Invalid text sorts before UUID keys. Its cursor must reach the
+        // healthy job when it is the prior page's final row.
+        db.execute(
+            "UPDATE funding_jobs SET id=CAST(X'01FF' AS TEXT) WHERE rowid=?1",
+            [rowid],
+        )?;
+        db.execute(
+            "UPDATE funding_progress SET job_id=CAST(X'01FF' AS TEXT) WHERE job_id=X'FACE'",
+            [],
+        )?;
+        let healthy_id = healthy.id.clone();
+        owner
+            .store
+            .call(move |store| {
+                let through = store.funding_work_boundary()?;
+                let first_work = store.funding_work_page("", through)?;
+                assert!(first_work[0].1.is_err());
+                let after_damaged = store.funding_work_page(&first_work[0].0, through)?;
+                assert!(
+                    after_damaged
+                        .iter()
+                        .any(|(_, work)| { matches!(work, Ok(work) if work.job.id == healthy_id) })
+                );
+                let first_status =
+                    store.funding_status_page(&(String::new(), String::new()), through)?;
+                assert!(first_status[0].1.is_err());
+                let after_damaged = store.funding_status_page(&first_status[0].0, through)?;
+                assert_eq!(after_damaged.len(), 1);
+                assert_eq!(after_damaged[0].0.0, healthy_id);
+                assert!(after_damaged[0].1.is_ok());
+                Ok(())
+            })
+            .await?;
+        owner.close().await
     }
 
     #[tokio::test]

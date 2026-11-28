@@ -379,8 +379,10 @@ impl Store {
         let mut jobs = self.db.prepare(
             "SELECT f.id FROM funding_jobs f JOIN wallets w ON w.id=f.wallet_id WHERE f.pool_id=?1 AND w.role='ALLOCATED' AND f.readiness_requirement IS NULL ORDER BY f.id",
         )?;
-        for entry in jobs.query_map([pool_id], |r| r.get::<_, String>(0))? {
-            let id = entry?;
+        for entry in jobs.query_map([pool_id], |r| {
+            Ok(r.get_ref(0)?.as_str().ok().map(str::to_owned))
+        })? {
+            let Some(id) = entry? else { continue };
             let path = match self.startup_path(&id) {
                 Ok(path) => path,
                 Err(error) if scheduling::is_local_funding_error(&error) => {
@@ -421,9 +423,13 @@ impl Store {
         )?;
         let mut obstructed: Option<&'static str> = None;
         for entry in jobs.query_map([pool_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
+            Ok((r.get_ref(0)?.as_str().ok().map(str::to_owned), r.get::<_, bool>(1)?))
         })? {
             let (id, claim_enabled) = entry?;
+            let Some(id) = id else {
+                obstructed.get_or_insert("funding_data_requires_review");
+                continue;
+            };
             let path = match self.startup_path(&id) {
                 Ok(path) => path,
                 Err(error) if scheduling::is_local_funding_error(&error) => {

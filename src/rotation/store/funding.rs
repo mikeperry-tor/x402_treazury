@@ -294,7 +294,9 @@ pub(super) fn publish_observed_credit(
     funding_changes: &tokio::sync::Notify,
 ) -> Result<bool> {
     if record_initial_credit(db, wallet, balance, funding_changes)? {
-        return publish_initial_credit(db, wallet);
+        // The saved credit and exact configured claim govern the wallet role.
+        // Source completion is handled separately.
+        return super::capacity::publish_funded_role(db, wallet);
     }
     Ok(false)
 }
@@ -1026,7 +1028,7 @@ impl Store {
     }
 
     pub fn funding_source_ready(&self) -> Result<bool> {
-        Ok(!self.input_exclusions()?.unknown)
+        Ok(!self.input_exclusions()?.blocks_spendability())
     }
 
     pub(crate) fn funding_preparation_context(&self) -> Result<(String, i64, SyncObservation)> {
@@ -1699,19 +1701,6 @@ fn finish_if_proven(
     Ok((outcome.is_some(), resolved_outgoing))
 }
 
-/// Publication is driven by destination readiness, never financial completion.
-/// Exact configured claims govern publication of funded roles.
-fn publish_initial_credit(db: &Connection, wallet: &str) -> Result<bool> {
-    let job: String = db.query_row(
-        "SELECT id FROM funding_jobs WHERE wallet_id=?1 AND readiness_requirement IS NOT NULL",
-        [wallet],
-        |r| r.get(0),
-    )?;
-    // Source completion is observed separately; it cannot roll back an initial
-    // credit or leave that consumed claim available for a second deposit.
-    super::capacity::publish_funded_role(db, &job)
-}
-
 fn derive_operation_phase(
     db: &Connection,
     evidence: &FundingEvidence<'_>,
@@ -1870,7 +1859,14 @@ impl Store {
         let candidates = {
             let mut query = tx.prepare("SELECT f.id,j.operation_id FROM funding_jobs f JOIN funding_progress j ON j.job_id=f.id JOIN operation_network n ON n.operation_id=j.operation_id WHERE n.preparation IS NOT NULL AND NOT EXISTS(SELECT 1 FROM outgoing WHERE id=j.operation_id) AND NOT EXISTS(SELECT 1 FROM treasury_operations WHERE id=j.operation_id) AND NOT EXISTS(SELECT 1 FROM expired_operations WHERE id=j.operation_id) AND NOT EXISTS(SELECT 1 FROM source_disposition_history WHERE id=j.operation_id) AND NOT EXISTS(SELECT 1 FROM funding_recovery r WHERE r.operation_id=j.operation_id AND r.job_id!=f.id) AND NOT EXISTS(SELECT 1 FROM funding_recovery r JOIN funding_quote_refreshes q ON q.operation_id=r.operation_id WHERE r.job_id=f.id AND r.operation_id=j.operation_id)")?;
             query
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .query_map([], |row| {
+                    let job = row.get_ref(0)?.as_str().ok();
+                    let operation = row.get_ref(1)?.as_str().ok();
+                    Ok(job
+                        .zip(operation)
+                        .map(|(job, operation)| (job.to_owned(), operation.to_owned())))
+                })?
+                .filter_map(|candidate| candidate.transpose())
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
         let mut changed = false;

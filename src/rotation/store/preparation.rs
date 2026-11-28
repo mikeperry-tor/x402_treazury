@@ -1,9 +1,19 @@
 //! Accepted SDK calculations and their exact input owner, never a capital ledger.
 use super::*;
 use pepper_sync::wallet::OutputId;
+use serde_json::value::RawValue;
 use std::collections::BTreeSet;
 use zcash_protocol::{PoolType, TxId};
 use zingolib::wallet::output::OutputRef;
+
+pub(super) fn initialize(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS quarantined_sources(
+            operation_id TEXT PRIMARY KEY REFERENCES outgoing(id)
+         )",
+    )?;
+    Ok(())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -47,24 +57,56 @@ pub(super) struct PreparationIntent {
     pub calculation: Option<CalculationInputs>,
 }
 
+#[derive(Deserialize)]
+struct InputManifest<'a> {
+    #[serde(borrow)]
+    calculation: Option<ManifestCalculation<'a>>,
+}
+
+#[derive(Deserialize)]
+struct ManifestCalculation<'a> {
+    #[serde(borrow)]
+    inputs: Vec<&'a RawValue>,
+}
+
 #[derive(Default)]
 pub(crate) struct InputExclusions {
     pub(crate) notes: BTreeSet<OutputRef>,
     pub(crate) unknown: bool,
+    pub(crate) reconciliation_pending: bool,
+    pub(crate) unknown_outgoing: Option<String>,
 }
 
 impl InputExclusions {
+    pub(crate) fn blocks_spendability(&self) -> bool {
+        self.unknown || self.reconciliation_pending
+    }
+
     pub(crate) fn require_readable(&self) -> Result<()> {
-        if !self.unknown {
-            return Ok(());
+        if self.unknown {
+            let error = anyhow::Error::new(InputFenceError::UnreadableManifest);
+            return Err(
+                match self
+                    .unknown_outgoing
+                    .as_deref()
+                    .and_then(|id| Uuid::parse_str(id).ok())
+                {
+                    Some(id) => error.context(super::super::error::SourceFenceOwner(id)),
+                    None => error,
+                },
+            );
         }
-        Err(InputFenceError::UnreadableManifest.into())
+        if self.reconciliation_pending {
+            return Err(anyhow::Error::new(InputFenceError::ReconciliationPending));
+        }
+        Ok(())
     }
 }
 
 #[derive(Debug)]
 pub(crate) enum InputFenceError {
     UnreadableManifest,
+    ReconciliationPending,
     AlreadyOwned,
 }
 
@@ -72,12 +114,26 @@ impl std::fmt::Display for InputFenceError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Self::UnreadableManifest => "a treasury operation has an unreadable input manifest",
+            Self::ReconciliationPending => {
+                "confirmed treasury sources await post-scan input reconciliation"
+            }
             Self::AlreadyOwned => "another treasury operation owns a selected input",
         })
     }
 }
 
 impl std::error::Error for InputFenceError {}
+
+#[derive(Debug)]
+pub(crate) struct SourceRecordDamage;
+
+impl std::fmt::Display for SourceRecordDamage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("saved treasury source record is unreadable")
+    }
+}
+
+impl std::error::Error for SourceRecordDamage {}
 
 pub(super) fn outgoing_pending(db: &Connection) -> Result<bool> {
     Ok(db.query_row(
@@ -97,19 +153,31 @@ impl Store {
     }
 
     fn decode_preparation(&self, id: &str, bytes: &[u8]) -> Result<PreparationIntent> {
-        let plain = unseal(
-            &self.key,
-            &format!("v1:{}:{}:preparation:{id}", self.id, self.network.name()),
-            bytes,
-        )?;
+        let plain = self.unseal_preparation(id, bytes)?;
         serde_json::from_slice(&plain).context("invalid accepted preparation")
     }
 
-    pub(crate) fn record_source_input_reconciliation(
-        &mut self,
-        unresolved: Option<BTreeSet<String>>,
-    ) {
+    fn unseal_preparation(&self, id: &str, bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        unseal(
+            &self.key,
+            &format!("v1:{}:{}:preparation:{id}", self.id, self.network.name()),
+            bytes,
+        )
+    }
+
+    pub fn record_source_input_reconciliation(&mut self, unresolved: Option<BTreeSet<String>>) {
+        let reconciled = unresolved.is_some();
         self.source_input_reconciliation = unresolved;
+        if reconciled {
+            self.funding_conditions.retain(|_, (_, condition)| {
+                !matches!(
+                    condition,
+                    super::super::error::FundingCondition::SourceFence(_)
+                )
+            });
+            self.funding_changes.notify_one();
+            self.notify_all_capacity_changed();
+        }
     }
 
     pub(crate) fn source_input_reconciliation_pending(&self) -> bool {
@@ -117,87 +185,169 @@ impl Store {
     }
 
     pub(crate) fn input_exclusions(&self) -> Result<InputExclusions> {
+        let mut exclusions = InputExclusions::default();
+        let orphan_without_manifest: bool = self.db.query_row(
+            "SELECT
+               EXISTS(SELECT 1 FROM treasury_operations t
+                      WHERE NOT EXISTS(SELECT 1 FROM outgoing x WHERE x.id=t.id)
+                        AND NOT EXISTS(SELECT 1 FROM operation_network n
+                                       WHERE n.operation_id=t.id AND n.preparation IS NOT NULL))
+               OR EXISTS(SELECT 1 FROM expired_operations e
+                         WHERE NOT EXISTS(SELECT 1 FROM outgoing x WHERE x.id=e.id)
+                           AND NOT EXISTS(SELECT 1 FROM operation_network n
+                                          WHERE n.operation_id=e.id AND n.preparation IS NOT NULL))
+               OR EXISTS(SELECT 1 FROM source_disposition_history h
+                         WHERE NOT EXISTS(SELECT 1 FROM outgoing x WHERE x.id=h.id)
+                           AND NOT EXISTS(SELECT 1 FROM operation_network n
+                                          WHERE n.operation_id=h.id AND n.preparation IS NOT NULL))",
+            [],
+            |row| row.get(0),
+        )?;
+        exclusions.unknown |= orphan_without_manifest;
         let mut query = self.db.prepare(
-            "SELECT id,preparation,0 FROM outgoing WHERE state='PREPARED'
-             UNION ALL
-             SELECT n.operation_id,n.preparation,
-                    NOT EXISTS(SELECT 1 FROM outgoing x WHERE x.id=n.operation_id)
-                    AND NOT EXISTS(SELECT 1 FROM treasury_operations t WHERE t.id=n.operation_id)
-                    AND NOT EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=n.operation_id)
-                    AND NOT EXISTS(SELECT 1 FROM source_disposition_history h WHERE h.id=n.operation_id)
-             FROM operation_network n
-             WHERE n.preparation IS NOT NULL
-               AND NOT (
-                 EXISTS(SELECT 1 FROM funding_recovery r JOIN funding_quote_refreshes q
-                        ON q.operation_id=r.operation_id WHERE r.operation_id=n.operation_id
-                        AND NOT EXISTS(SELECT 1 FROM funding_progress j
-                                       WHERE j.operation_id=n.operation_id AND j.job_id!=r.job_id))
-                 AND NOT EXISTS(SELECT 1 FROM outgoing x WHERE x.id=n.operation_id)
-                 AND NOT EXISTS(SELECT 1 FROM treasury_operations t WHERE t.id=n.operation_id)
-                 AND NOT EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=n.operation_id)
-                 AND NOT EXISTS(SELECT 1 FROM source_disposition_history h WHERE h.id=n.operation_id)
+            "WITH net_manifests(id,preparation,no_source_records) AS (
+               SELECT n.operation_id,n.preparation,
+                      NOT EXISTS(SELECT 1 FROM outgoing x WHERE x.id=n.operation_id)
+                      AND NOT EXISTS(SELECT 1 FROM treasury_operations t WHERE t.id=n.operation_id)
+                      AND NOT EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=n.operation_id)
+                      AND NOT EXISTS(SELECT 1 FROM source_disposition_history h WHERE h.id=n.operation_id)
+               FROM operation_network n
+               WHERE n.preparation IS NOT NULL
+             ),
+             manifests(id,preparation,check_direct) AS (
+               SELECT id,preparation,0 FROM outgoing WHERE state='PREPARED'
+               UNION ALL
+               SELECT n.id,n.preparation,n.no_source_records
+               FROM net_manifests n
+               WHERE NOT (
+                 n.no_source_records
+                 AND EXISTS(SELECT 1 FROM funding_recovery r JOIN funding_quote_refreshes q
+                            ON q.operation_id=r.operation_id WHERE r.operation_id=n.id
+                            AND NOT EXISTS(SELECT 1 FROM funding_progress j
+                                           WHERE j.operation_id=n.id AND j.job_id!=r.job_id))
                )
-             UNION ALL
-             SELECT t.id,NULL,0 FROM treasury_operations t
-             WHERE NOT EXISTS(SELECT 1 FROM outgoing x WHERE x.id=t.id)
-               AND NOT EXISTS(SELECT 1 FROM operation_network n
-                              WHERE n.operation_id=t.id AND n.preparation IS NOT NULL)
-             UNION ALL
-             SELECT e.id,NULL,0 FROM expired_operations e
-             WHERE NOT EXISTS(SELECT 1 FROM outgoing x WHERE x.id=e.id)
-               AND NOT EXISTS(SELECT 1 FROM operation_network n
-                              WHERE n.operation_id=e.id AND n.preparation IS NOT NULL)
-             UNION ALL
-             SELECT h.id,NULL,0 FROM source_disposition_history h
-             WHERE NOT EXISTS(SELECT 1 FROM outgoing x WHERE x.id=h.id)
-               AND NOT EXISTS(SELECT 1 FROM operation_network n
-                              WHERE n.operation_id=h.id AND n.preparation IS NOT NULL)",
+             )
+             SELECT m.id,m.preparation,m.check_direct,q.operation_id IS NOT NULL,
+                    EXISTS(SELECT 1 FROM outgoing x WHERE x.id=m.id AND
+                       (x.state='PREPARED' OR (x.state='RESOLVED' AND EXISTS(
+                          SELECT 1 FROM treasury_operations t WHERE t.id=x.id
+                            AND t.submission='CONFIRMED'))))
+             FROM manifests m LEFT JOIN quarantined_sources q ON q.operation_id=m.id",
         )?;
         let mut rows = query.query([])?;
-        let mut exclusions = InputExclusions::default();
         while let Some(row) = rows.next()? {
-            let id: String = row.get(0)?;
-            if row.get::<_, bool>(2)? && self.direct_source_never_disclosed(&id)? {
+            let Ok(id) = row.get_ref(0)?.as_str() else {
+                exclusions.unknown = true;
+                continue;
+            };
+            if row.get::<_, bool>(2)? && self.direct_source_never_disclosed(id)? {
                 continue;
             }
-            self.add_input_manifest(&mut exclusions, &id, row.get_ref(1)?.as_blob().ok());
+            let complete =
+                self.read_input_manifest(&mut exclusions.notes, id, row.get_ref(1)?.as_blob().ok());
+            if !complete && !row.get::<_, bool>(3)? {
+                exclusions.unknown = true;
+                if exclusions.unknown_outgoing.is_none() && row.get::<_, bool>(4)? {
+                    exclusions.unknown_outgoing = Some(id.to_owned());
+                }
+            }
         }
         let Some(unresolved) = &self.source_input_reconciliation else {
-            exclusions.unknown = true;
+            exclusions.reconciliation_pending = true;
             return Ok(exclusions);
         };
         if unresolved.is_empty() {
             return Ok(exclusions);
         }
         let mut query = self.db.prepare(
-            "SELECT x.preparation FROM outgoing x JOIN treasury_operations t ON t.id=x.id
+            "SELECT x.preparation,q.operation_id IS NOT NULL
+             FROM outgoing x JOIN treasury_operations t ON t.id=x.id
+             LEFT JOIN quarantined_sources q ON q.operation_id=x.id
              WHERE x.id=?1 AND x.state='RESOLVED' AND t.submission='CONFIRMED'",
         )?;
         for id in unresolved {
             let mut rows = query.query([id])?;
             if let Some(row) = rows.next()? {
-                self.add_input_manifest(&mut exclusions, id, row.get_ref(0)?.as_blob().ok());
+                let complete = self.read_input_manifest(
+                    &mut exclusions.notes,
+                    id,
+                    row.get_ref(0)?.as_blob().ok(),
+                );
+                if !complete && !row.get::<_, bool>(1)? {
+                    exclusions.unknown = true;
+                    exclusions
+                        .unknown_outgoing
+                        .get_or_insert_with(|| id.clone());
+                }
             }
         }
         Ok(exclusions)
     }
 
-    fn add_input_manifest(&self, exclusions: &mut InputExclusions, id: &str, bytes: Option<&[u8]>) {
-        let calculation = bytes
-            .and_then(|bytes| self.decode_preparation(id, bytes).ok())
-            .and_then(|intent| intent.calculation);
-        let Some(calculation) = calculation.filter(|manifest| !manifest.inputs.is_empty()) else {
-            exclusions.unknown = true;
-            return;
+    // A damaged field or entry cannot erase other authenticated note identities.
+    // This reader contributes exclusions only. Signing uses decode_preparation.
+    fn read_input_manifest(
+        &self,
+        notes: &mut BTreeSet<OutputRef>,
+        id: &str,
+        bytes: Option<&[u8]>,
+    ) -> bool {
+        let Some(plain) = bytes.and_then(|bytes| self.unseal_preparation(id, bytes).ok()) else {
+            return false;
         };
+        let Some(calculation) = serde_json::from_slice::<InputManifest<'_>>(&plain)
+            .ok()
+            .and_then(|manifest| manifest.calculation)
+            .filter(|calculation| !calculation.inputs.is_empty())
+        else {
+            return false;
+        };
+        let mut complete = true;
         for input in calculation.inputs {
-            match input.output_ref() {
+            match serde_json::from_str::<OwnedInput>(input.get())
+                .map_err(anyhow::Error::from)
+                .and_then(|input| input.output_ref())
+            {
                 Ok(note) => {
-                    exclusions.notes.insert(note);
+                    notes.insert(note);
                 }
-                Err(_) => exclusions.unknown = true,
+                Err(_) => complete = false,
             }
         }
+        complete
+    }
+
+    /// The offline caller owns the exclusive Store lock. Only an outgoing
+    /// source with unreadable inputs qualifies for this override.
+    pub(crate) fn quarantine_source(&mut self, id: &str) -> Result<bool> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.db,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let complete = tx.query_row(
+            "SELECT x.preparation,n.preparation
+             FROM outgoing x LEFT JOIN operation_network n ON n.operation_id=x.id
+             WHERE x.id=?1 AND
+               (x.state='PREPARED' OR (x.state='RESOLVED' AND EXISTS(
+                SELECT 1 FROM treasury_operations t WHERE t.id=x.id AND t.submission='CONFIRMED')))",
+            [id],
+            |row| {
+                use rusqlite::types::ValueRef;
+                let mut notes = BTreeSet::new();
+                let outgoing = row.get_ref(0)?;
+                let duplicate = row.get_ref(1)?;
+                Ok(self.read_input_manifest(&mut notes, id, outgoing.as_blob().ok())
+                    && (duplicate == ValueRef::Null
+                        || self.read_input_manifest(&mut notes, id, duplicate.as_blob().ok())))
+            },
+        ).optional()?.context("operation has no open or confirmed outgoing source")?;
+        ensure!(!complete, "outgoing source inputs are readable");
+        let changed = tx.execute(
+            "INSERT INTO quarantined_sources(operation_id) VALUES (?1) ON CONFLICT DO NOTHING",
+            [id],
+        )? != 0;
+        tx.commit()?;
+        Ok(changed)
     }
 
     /// The actual proposal cost and owned input identities are captured before
@@ -356,6 +506,152 @@ mod tests {
         }
     }
 
+    fn seal_manifest(store: &Store, id: &str, manifest: &serde_json::Value) -> Result<Vec<u8>> {
+        seal(
+            &store.key,
+            &format!("v1:{}:{}:preparation:{id}", store.id, store.network.name()),
+            &serde_json::to_vec(manifest)?,
+        )
+    }
+
+    #[test]
+    fn readable_inputs_in_a_damaged_record_allow_disjoint_group_preparation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::create(
+            &dir.path().join("state"),
+            &dir.path().join("key"),
+            1,
+            b"initial",
+        )?;
+        let txid = format!("{:064x}", 21);
+        let original = manifest(&txid, 0);
+        store.accept_preparation("first", None, 60, Some(original.clone()))?;
+        store.prepare("first", 1, b"first snapshot", b"original signed bytes")?;
+        let broken = seal_manifest(
+            &store,
+            "first",
+            &serde_json::json!({
+                "cost_zatoshis": "broken",
+                "calculation": {"destination": false, "inputs":original.inputs},
+            }),
+        )?;
+        for sql in [
+            "UPDATE outgoing SET preparation=?1 WHERE id='first'",
+            "UPDATE operation_network SET preparation=?1 WHERE operation_id='first'",
+        ] {
+            store.db.execute(sql, [&broken])?;
+        }
+        assert!(store.preparation_intent("first").is_err());
+        assert!(store.quarantine_source("first").is_err());
+        let exclusions = store.input_exclusions()?;
+        assert!(!exclusions.unknown);
+        assert_eq!(
+            exclusions.notes,
+            BTreeSet::from([original.inputs[0].output_ref()?])
+        );
+        let pool = store.ensure_capacity_group(
+            "sibling",
+            &crate::rotation::test_capacity::small_reserve("2"),
+            Some(alloy_primitives::U256::ONE),
+            0,
+        )?;
+        store.allocate_capacity_kind(&pool, AllocationKind::Small, true)?;
+        let job = store.funding_jobs()?.remove(0);
+        assert!(matches!(
+            store
+                .accept_preparation(&job.operation_id, Some(&pool), 60, Some(original))
+                .unwrap_err()
+                .downcast_ref(),
+            Some(InputFenceError::AlreadyOwned)
+        ));
+        store.accept_preparation(&job.operation_id, Some(&pool), 60, Some(manifest(&txid, 1)))?;
+        assert_eq!(&*store.prepared_bytes("first")?, b"original signed bytes");
+        assert!(store.operation_pending("first")?);
+        assert!(!store.operation_pending(&job.operation_id)?);
+        Ok(())
+    }
+
+    #[test]
+    fn quarantine_preserves_readable_inputs_and_trusted_restore_replaces_only_manifests()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state = dir.path().join("state");
+        let key = dir.path().join("key");
+        let mut store = Store::create(&state, &key, 1, b"initial")?;
+        let id = store.id().to_owned();
+        let txid = format!("{:064x}", 21);
+        let first = manifest(&txid, 0);
+        let sibling = manifest(&txid, 1);
+        let hidden = manifest(&txid, 2);
+        let mut original = first.clone();
+        original.inputs.extend(hidden.inputs);
+        store.accept_preparation("first", None, 60, Some(original.clone()))?;
+        store.prepare("first", 1, b"first snapshot", b"original signed bytes")?;
+        store.accept_preparation("sibling", None, 60, Some(sibling.clone()))?;
+        store.prepare("sibling", 2, b"sibling snapshot", b"sibling signed bytes")?;
+        let path = dir.path().join("backup");
+        store.backup(&path)?;
+        let backup = Store::open(&path, &path.join("key"), &id)?;
+        let sibling_bytes: Vec<u8> = backup.db.query_row(
+            "SELECT preparation FROM outgoing WHERE id='sibling'",
+            [],
+            |row| row.get(0),
+        )?;
+        let partial = seal_manifest(
+            &store,
+            "first",
+            &serde_json::json!({"calculation": {"inputs":[first.inputs[0],false]}}),
+        )?;
+        store.db.execute(
+            "UPDATE outgoing SET preparation=?1 WHERE id='first'",
+            [&partial],
+        )?;
+        store.db.execute(
+            "UPDATE operation_network SET preparation=?1 WHERE operation_id='first'",
+            [&sibling_bytes],
+        )?;
+        let exclusions = store.input_exclusions()?;
+        assert!(exclusions.unknown);
+        assert_eq!(exclusions.unknown_outgoing.as_deref(), Some("first"));
+        assert_eq!(exclusions.notes.len(), 2);
+        let disjoint = manifest(&txid, 3);
+        assert!(matches!(
+            store
+                .accept_preparation("disjoint", None, 60, Some(disjoint.clone()))
+                .unwrap_err()
+                .downcast_ref(),
+            Some(InputFenceError::UnreadableManifest)
+        ));
+        assert!(store.quarantine_source("missing").is_err());
+        assert!(store.quarantine_source("sibling").is_err());
+        assert!(store.quarantine_source("first")?);
+        assert!(!store.quarantine_source("first")?);
+        assert!(!store.input_exclusions()?.unknown);
+        assert_eq!(store.input_exclusions()?.notes, exclusions.notes);
+        assert!(store.preparation_intent("first").is_err());
+        store.db.execute(
+            "INSERT INTO operation_network(operation_id,preparation) VALUES ('other-owner',?1)",
+            [&sibling_bytes],
+        )?;
+        assert!(store.input_exclusions()?.unknown);
+        assert!(store.quarantine_source("other-owner").is_err());
+        store.db.execute(
+            "DELETE FROM operation_network WHERE operation_id='other-owner'",
+            [],
+        )?;
+        store.record_source_input_reconciliation(None);
+        assert!(store.input_exclusions()?.reconciliation_pending);
+        assert!(!store.input_exclusions()?.unknown);
+        store.record_source_input_reconciliation(Some(BTreeSet::new()));
+        drop(store);
+        let mut store = Store::open(&state, &key, &id)?;
+        assert!(!store.input_exclusions()?.unknown);
+        assert_eq!(store.input_exclusions()?.notes, exclusions.notes);
+        store.accept_preparation("disjoint", None, 60, Some(disjoint))?;
+        assert!(!store.operation_pending("disjoint")?);
+        Ok(())
+    }
+
     #[test]
     fn disjoint_accepted_inputs_can_publish_while_other_bytes_remain_pending() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -507,7 +803,8 @@ mod tests {
         store.confirm_spend("first")?;
         assert!(store.input_exclusions()?.notes.is_empty());
         store.record_source_input_reconciliation(None);
-        assert!(store.input_exclusions()?.unknown);
+        assert!(store.input_exclusions()?.reconciliation_pending);
+        assert!(!store.input_exclusions()?.unknown);
         store.record_source_input_reconciliation(Some(BTreeSet::from(["first".into()])));
         assert!(!store.input_exclusions()?.unknown);
         assert!(matches!(
@@ -526,6 +823,14 @@ mod tests {
         assert_eq!(store.operation("first")?.submission, "CONFIRMED");
         assert!(!store.operation_pending("first")?);
         assert_eq!(store.operation("first")?.attempts, 0);
+        store.db.execute(
+            "UPDATE outgoing SET preparation=X'FACE' WHERE id='first'",
+            [],
+        )?;
+        assert!(store.input_exclusions()?.unknown);
+        assert!(store.quarantine_source("first")?);
+        assert!(!store.input_exclusions()?.unknown);
+        assert_eq!(store.input_exclusions()?.notes.len(), 1);
         Ok(())
     }
 
@@ -649,6 +954,40 @@ mod shielding_identity_tests {
                 .network_identity()
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn completing_source_input_reconciliation_clears_source_fence_conditions() -> Result<()> {
+        use futures_util::FutureExt;
+
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::create(
+            &dir.path().join("state"),
+            &dir.path().join("key"),
+            1,
+            b"fixture",
+        )?;
+        let funding_notify = store.funding_changes.clone();
+        let _ = funding_notify.notified().now_or_never();
+        store.funding_conditions.insert(
+            "job-1".into(),
+            (
+                "op-1".into(),
+                crate::rotation::error::FundingCondition::SourceFence(None),
+            ),
+        );
+        store.funding_conditions.insert(
+            "job-2".into(),
+            (
+                "op-2".into(),
+                crate::rotation::error::FundingCondition::AuthenticationRequired,
+            ),
+        );
+        store.record_source_input_reconciliation(Some(BTreeSet::new()));
+        assert!(!store.funding_conditions.contains_key("job-1"));
+        assert!(store.funding_conditions.contains_key("job-2"));
+        assert!(funding_notify.notified().now_or_never().is_some());
         Ok(())
     }
 }

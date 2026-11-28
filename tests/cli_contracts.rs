@@ -855,17 +855,20 @@ bearer_token_env="UNSET_LISTENER_TOKEN"
         0
     )
     .unwrap();
-    let recovery_job = store.funding_jobs().unwrap().remove(0);
+    let jobs = store.funding_jobs().unwrap();
+    let recovery_job = &jobs[0];
+    let projection_only = &jobs[1];
+    store.close_unprepared_funding(&recovery_job.id).unwrap();
     store
         .advance_funding(
-            &recovery_job.id,
+            &projection_only.id,
             FundingPhase::Allocated,
             FundingPhase::RecoveryRequired,
         )
         .unwrap();
     store
         .defer_funding(
-            &recovery_job.id,
+            &projection_only.id,
             0,
             Some("quote_refresh_exhausted; no preparation started"),
             false,
@@ -873,7 +876,8 @@ bearer_token_env="UNSET_LISTENER_TOKEN"
         .unwrap();
     drop(store);
     // Recovery works with auto_fund=false and unavailable catalog/RPC URLs;
-    // Safe unprepared closure requires no network, listener token or new transfer.
+    // A saved unprepared closure can be assessed without network access or a
+    // listener token. A display phase alone does not make another job due.
     // Paused funding cannot authorize a replacement operation.
     let report = good(
         run(
@@ -895,6 +899,13 @@ bearer_token_env="UNSET_LISTENER_TOKEN"
         .unwrap();
     assert!(facts.archived && facts.source_closed);
     assert!(!facts.preparation_accepted && !facts.source_pending);
+    assert_eq!(report["recovery"].as_array().unwrap().len(), 1);
+    assert!(
+        !store
+            .funding_facts(&projection_only.id, &projection_only.operation_id)
+            .unwrap()
+            .archived
+    );
     assert!(facts.source_submission.is_none());
     assert!(!facts.initial_credit_recorded);
     assert!(!store.status().unwrap().outgoing_pending);
@@ -2365,13 +2376,7 @@ bearer_token_env="UNSET_LISTENER_TOKEN"
     )
     .unwrap();
     let job = store.funding_jobs().unwrap().remove(0);
-    store
-        .advance_funding(
-            &job.id,
-            FundingPhase::Allocated,
-            FundingPhase::RecoveryRequired,
-        )
-        .unwrap();
+    store.close_unprepared_funding(&job.id).unwrap();
     store
         .accept_preparation("unrelated-original", None, 10, None)
         .unwrap();

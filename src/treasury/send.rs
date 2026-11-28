@@ -437,13 +437,17 @@ impl Treasury {
         };
         let standalone_stop = standalone_scan.then(tokio_util::sync::CancellationToken::new);
         let stop = stop.or(standalone_stop.as_ref());
-        if let Some(stop) = standalone_stop.as_ref()
+        if let Some(stop) = stop
             && self
                 .store
                 .call(|s| Ok(s.source_input_reconciliation_pending()))
                 .await?
         {
-            self.scan_for_preparation(stop).await?;
+            if standalone_stop.is_some() {
+                self.scan_for_preparation(stop).await?;
+            } else if self.reusable_sync_revision == Some(self.revision) {
+                self.maintain_after_scan(stop).await;
+            }
         }
         let mut selected = self.select_deposit(&request, amount).await?;
         if let Some(stop) = stop {

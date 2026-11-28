@@ -1166,7 +1166,12 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
                     }
                     Some(Handoff::Prepare(job)) => {
                         let source = &mut inventory[Kind::Source as usize];
-                        if source.exhausted || source.cursor.0 >= job {
+                        if source.exhausted
+                            || crate::rotation::store::scheduling::funding_cursor_reached(
+                                &source.cursor.0,
+                                &job,
+                            )?
+                        {
                             source.cursor.0.clear();
                             source.exhausted = false;
                             source.pass_due = clock.now();

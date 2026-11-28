@@ -46,7 +46,7 @@ pub(super) fn spendable_after_exclusions(
     wallet: &LightWallet,
     exclusions: &InputExclusions,
 ) -> Option<u64> {
-    if exclusions.unknown {
+    if exclusions.blocks_spendability() {
         return None;
     }
     let account = zip32::AccountId::ZERO;
@@ -88,7 +88,7 @@ pub(super) fn funding_assessment(
     required: u64,
     exclusions: &InputExclusions,
 ) -> TreasuryFunds {
-    if !complete_scan || exclusions.unknown {
+    if !complete_scan || exclusions.blocks_spendability() {
         return TreasuryFunds::Unavailable;
     }
     // The SDK checks ownership and spend links. The same exact output

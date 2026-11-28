@@ -925,7 +925,7 @@ mod tests {
             Some(facts(10, None)),
         )?;
         store.confirm_spend(&operation.id)?;
-        assert!(!store.input_exclusions()?.unknown);
+        assert!(!store.input_exclusions()?.blocks_spendability());
         let progress = crate::rotation::store::SyncObservation {
             phase: crate::rotation::store::SyncPhase::Syncing,
             last_error: None,
@@ -943,7 +943,8 @@ mod tests {
             spendable_shielded_zatoshis: 0,
         };
         let partial = store.save_sync_snapshot(revision, b"partial scan", Some(progress))?;
-        assert!(store.input_exclusions()?.unknown);
+        assert!(store.input_exclusions()?.reconciliation_pending);
+        assert!(!store.input_exclusions()?.unknown);
         drop(store);
         let store = Store::open(
             &dir.path().join("state"),
@@ -951,7 +952,8 @@ mod tests {
             &treasury,
         )?;
         assert_eq!(store.snapshot()?.0, partial);
-        assert!(store.input_exclusions()?.unknown);
+        assert!(store.input_exclusions()?.reconciliation_pending);
+        assert!(!store.input_exclusions()?.unknown);
         Ok(())
     }
 

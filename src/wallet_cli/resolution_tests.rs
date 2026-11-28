@@ -27,10 +27,15 @@ fn command_value(command: Command) -> Value {
             json!({"kind":"reconcile","config":meta_config,"operation":operation_id,"rebroadcast":rebroadcast})
         }
         Command::Recover { meta_config } => json!({"kind":"recover","config":meta_config}),
-        Command::ReplaceReserve {
+        Command::OfflineRecovery {
             meta_config,
             operation_id,
-        } => json!({"kind":"replace-reserve","config":meta_config,"operation":operation_id}),
+            quarantine_source,
+        } => json!({
+            "kind":if quarantine_source {"quarantine-source"} else {"replace-reserve"},
+            "config":meta_config,
+            "operation":operation_id,
+        }),
         Command::RecoverExpired {
             meta_config,
             operation_id,
@@ -753,6 +758,96 @@ fn release_reserve_authenticates_state_without_loading_network_or_funding() {
     assert_eq!(status.reserve_releases[0].operation_id, job.operation_id);
     assert_eq!(status.reserve_releases[0].kind, "manual");
     assert!(status.pools[0].reserve_claims[0].wallet_id.is_none());
+}
+
+#[test]
+fn quarantine_requires_an_exact_operation_and_runs_without_network() -> Result<()> {
+    use crate::rotation::store::Store;
+
+    let dir = tempfile::tempdir()?;
+    let state = dir.path().join("state");
+    let key = dir.path().join("key");
+    let operation = "a97b577b-4254-42e7-81a4-94b423bfa6a1";
+    for (args, error) in [
+        (
+            vec!["--quarantine-source"],
+            clap::error::ErrorKind::MissingRequiredArgument,
+        ),
+        (
+            vec!["--operation-id", operation],
+            clap::error::ErrorKind::MissingRequiredArgument,
+        ),
+        (
+            vec![
+                "--replace-reserve",
+                "--quarantine-source",
+                "--operation-id",
+                operation,
+            ],
+            clap::error::ErrorKind::ArgumentConflict,
+        ),
+    ] {
+        assert_eq!(
+            WalletArgs::try_parse_from(["wallet", "recover"].into_iter().chain(args))
+                .err()
+                .unwrap()
+                .kind(),
+            error,
+        );
+    }
+    let mut store = Store::create(&state, &key, 1, b"opaque snapshot fixture")?;
+    let id = store.id().to_owned();
+    store.accept_preparation(operation, None, 60, None)?;
+    store.prepare(operation, 1, b"original snapshot", b"original transaction")?;
+    let db = rusqlite::Connection::open(state.join("state.sqlite"))?;
+    db.execute("DROP TABLE quarantined_sources", [])?;
+    db.execute(
+        "UPDATE outgoing SET preparation=X'FACE' WHERE id=?1",
+        [operation],
+    )?;
+    std::fs::write(
+        dir.path().join("deployment.toml"),
+        format!(
+            "version=1\n[treasury]\nid='{id}'\nstate_dir='state'\nkey_file='key'\nindexer_url_env='MISSING_INDEXER'\n[network]\nmode='tor'\n"
+        ),
+    )?;
+    let args = [
+        "recover",
+        "--quarantine-source",
+        "--operation-id",
+        operation,
+        "--config",
+        "deployment.toml",
+        "--network-config",
+        "unavailable.toml",
+    ];
+    let run = || {
+        resolve_in(
+            dir.path(),
+            &args,
+            &[("X402_RESOLUTION_EXECUTE", "1")],
+            false,
+            true,
+        )
+    };
+    assert_eq!(run()["result"]["error"], "state_in_use");
+    drop(store);
+    let result = run();
+    assert_eq!(result["result"]["ok"]["executed"], true, "{result}");
+    assert_eq!(result["default_install"], "ok");
+    let store = Store::open(&state, &key, &id)?;
+    assert!(!store.input_exclusions()?.unknown);
+    assert_eq!(store.snapshot()?.0, 2);
+    assert_eq!(&*store.prepared_bytes(operation)?, b"original transaction");
+    assert_eq!(
+        db.query_row(
+            "SELECT hex(preparation) FROM outgoing WHERE id=?1",
+            [operation],
+            |row| row.get::<_, String>(0)
+        )?,
+        "FACE",
+    );
+    Ok(())
 }
 
 #[test]

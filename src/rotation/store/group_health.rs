@@ -143,6 +143,9 @@ impl Incident {
             (Blocker::ReleaseBound, Some(operation)) => format!(
                 "{remedy}. Run wallet recover --config FILE --replace-reserve --operation-id {operation}"
             ),
+            (Blocker::SourceFence, Some(operation)) => format!(
+                "Stop serving and run wallet recover --config FILE --quarantine-source --operation-id {operation}"
+            ),
             _ => remedy.to_owned(),
         }
     }
@@ -601,13 +604,10 @@ impl Store {
         {
             return Ok(RefillHealth::Advancing);
         }
-        let fence_pending = self.source_input_reconciliation_pending();
-        if let Some(incident) = scan.source_fence
-            && !fence_pending
-        {
+        if let Some(incident) = scan.source_fence {
             return Ok(RefillHealth::Blocked(incident));
         }
-        if fence_pending && (scan.candidate || scan.source_fence.is_some()) {
+        if self.source_input_reconciliation_pending() && scan.candidate {
             return Ok(RefillHealth::Inconclusive);
         }
         if scan.candidate {
@@ -677,6 +677,27 @@ mod tests {
         let worker = CancellationToken::new();
         store.set_funding_worker(worker.clone());
         worker.cancel();
+    }
+
+    #[test]
+    fn input_fence_remedy_names_only_the_exact_quarantine_owner() -> Result<()> {
+        let (_dir, mut store, job) = fixture()?;
+        let owner = Uuid::new_v4();
+        store.observe_funding_condition(
+            &job.id,
+            &job.operation_id,
+            Some(FundingCondition::SourceFence(Some(owner))),
+        )?;
+        let health = store.group_health_snapshot(&job.pool_id, &[], 0)?;
+        let RefillHealth::Blocked(incident) = health.refill else {
+            anyhow::bail!("fixture did not diagnose the input fence");
+        };
+        assert_eq!(incident.operation, Some(owner));
+        assert!(incident.remedy().contains(&format!(
+            "wallet recover --config FILE --quarantine-source --operation-id {owner}"
+        )));
+        assert!(!incident.remedy().contains(&job.operation_id));
+        Ok(())
     }
 
     #[test]

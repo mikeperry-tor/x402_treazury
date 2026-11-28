@@ -144,10 +144,10 @@ pub(super) fn promote_ready(
 
 /// Shared role publication after immutable destination readiness has been
 /// recorded in this transaction. Reports whether a usable reserve becomes READY.
-pub(super) fn publish_funded_role(db: &Connection, job: &str) -> Result<bool> {
+pub(super) fn publish_funded_role(db: &Connection, wallet: &str) -> Result<bool> {
     let (wallet,pool,kind,generation,role,ready,usable): (String,String,String,i64,String,bool,bool) = db.query_row(
-        "SELECT w.id,w.pool_id,f.allocation_kind,f.claim_generation,w.role,f.readiness_requirement IS NOT NULL,w.address,w.balance FROM funding_jobs f JOIN wallets w ON w.id=f.wallet_id WHERE f.id=?1",
-        [job], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,super::early_rotation::valid_address(r.get_ref(6)?) && r.get_ref(7)?.as_str().ok().and_then(|value| amount(value).ok()).is_some_and(|balance| balance > U256::ZERO))))?;
+        "SELECT w.id,w.pool_id,f.allocation_kind,f.claim_generation,w.role,f.readiness_requirement IS NOT NULL,w.address,w.balance FROM funding_jobs f JOIN wallets w ON w.id=f.wallet_id WHERE f.wallet_id=?1",
+        [wallet], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,super::early_rotation::valid_address(r.get_ref(6)?) && r.get_ref(7)?.as_str().ok().and_then(|value| amount(value).ok()).is_some_and(|balance| balance > U256::ZERO))))?;
     ensure!(ready, "destination_readiness_missing");
     // Repeat completion cannot restore consumed inventory or overwrite retirement.
     if role != "ALLOCATED" {
@@ -669,8 +669,9 @@ mod tests {
     }
     fn funded(db: &Connection, job: &str) {
         let support = support(db, job, 10_000_000, 10_000_000);
-        funding::record_readiness(db, &wallet(db, job), &support).unwrap();
-        publish_funded_role(db, job).unwrap();
+        let wallet = wallet(db, job);
+        funding::record_readiness(db, &wallet, &support).unwrap();
+        publish_funded_role(db, &wallet).unwrap();
     }
     fn pending_payment(db: &Connection, id: &str, wallet: &str) {
         db.execute("INSERT INTO payment_attempts(id,pool_id,wallet_id,generation,amount,requirements_hash,state) VALUES (?1,'pool',?2,0,'1','fixture','POSSIBLY_SUBMITTED')",params![id,wallet]).unwrap();
@@ -1079,7 +1080,7 @@ mod tests {
         db.execute("UPDATE pools SET enabled=0", []).unwrap();
         let partial = support(&db, &large, 1, 1);
         assert!(funding::record_readiness(&db, &large_wallet, &partial).unwrap());
-        publish_funded_role(&db, &large).unwrap();
+        publish_funded_role(&db, &large_wallet).unwrap();
         funded(&db, &small);
         assert_eq!(role(&db, &small), "RETAINED");
         assert_eq!(role(&db, &large), "RETAINED");

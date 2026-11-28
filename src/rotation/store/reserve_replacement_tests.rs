@@ -152,6 +152,102 @@ fn balance_maintenance_settles_a_credited_reserve_after_its_source_refund() {
 }
 
 #[test]
+fn base_maintenance_and_relay_scope_unreadable_funding_job_ids() -> Result<()> {
+    let (_dir, mut store, _) = fixture();
+    let pool = crate::rotation::test_capacity::declare_and_allocate!(
+        store,
+        "two_reserves",
+        crate::rotation::test_capacity::two_reserves("2"),
+        Some(U256::from(1_000_000)),
+        0
+    )?;
+    let mut jobs = store.funding_jobs()?;
+    jobs.retain(|job| job.pool_id == pool);
+    let (damaged, sibling) = if store.funding_wallet_type(&jobs[0].id)? == "small" {
+        (&jobs[0], &jobs[1])
+    } else {
+        (&jobs[1], &jobs[0])
+    };
+    store.db.pragma_update(None, "foreign_keys", false)?;
+    store.db.execute(
+        "UPDATE funding_jobs SET id=X'00' WHERE id=?1",
+        [&damaged.id],
+    )?;
+    store.db.execute(
+        "UPDATE wallets SET refresh_pending=1 WHERE id IN (?1,?2)",
+        [&damaged.wallet_id, &sibling.wallet_id],
+    )?;
+
+    let rows = store.observation_page(&pool, -1, true)?;
+    for wallet in [&damaged.wallet_id, &sibling.wallet_id] {
+        assert!(rows.iter().any(|row| row.wallet.as_ref() == Some(wallet)
+            && row.work.as_ref().is_some_and(|work| work.scalar_requested)));
+    }
+    assert!(store.source_observation(&damaged.operation_id)?.is_none());
+
+    store.db.execute(
+        "UPDATE funding_jobs SET completion_outcome='LEGACY_UNCREDITED' WHERE pool_id=?1",
+        [&pool],
+    )?;
+    assert!(store.replaceable_blocked_job(&pool, "small")?.is_none());
+    assert_eq!(
+        store.replaceable_blocked_job(&pool, "large")?.as_deref(),
+        Some(sibling.id.as_str())
+    );
+    assert!(store.has_refill_vacancy(&pool)?);
+    store.finish_balance(&pool, &damaged.wallet_id, Some(U256::ONE))?;
+    assert!(funding::initial_credit_recorded(
+        &store.db,
+        &damaged.wallet_id
+    )?);
+    assert_eq!(
+        store.db.query_row(
+            "SELECT role FROM wallets WHERE id=?1",
+            [&damaged.wallet_id],
+            |row| row.get::<_, String>(0),
+        )?,
+        "READY"
+    );
+    assert!(store.source_observation(&damaged.operation_id)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn release_receipt_with_missing_job_binding_still_counts_against_limit() -> Result<()> {
+    let (_dir, mut store, original) = fixture();
+    let pool = &original.pool_id;
+    let policy = ReserveRecoveryPolicy {
+        timeout: 5,
+        max_unresolved: 1,
+    };
+    prepare(&mut store, &original);
+    store.request_broadcast(&original.operation_id, 1, 1, false)?;
+    store.release_stalled_reserves("pool", pool, 6, policy)?;
+    // Confirmation resolves the source input fence while its USDC delivery is pending.
+    store.confirm_spend(&original.operation_id)?;
+    assert!(!store.reserve_release_available(pool, 1)?);
+    let created = store
+        .allocate_capacity_kind(pool, AllocationKind::Small, true)?
+        .unwrap();
+    let replacement = store.funding_job(&created)?.unwrap();
+    prepare_at(&mut store, &replacement, 101, 10_000);
+    store.request_broadcast(&replacement.operation_id, 7, 2, false)?;
+    let slot = binding(&store, &replacement);
+    store.db.pragma_update(None, "foreign_keys", false)?;
+    store.db.execute(
+        "UPDATE funding_jobs SET id=X'00' WHERE id=?1",
+        [&original.id],
+    )?;
+    assert!(!store.reserve_release_available(pool, 1)?);
+    store.release_stalled_reserves("pool", pool, 12, policy)?;
+    let releases = read_releases(&store.db)?;
+    assert_eq!(releases.len(), 1);
+    assert_eq!(releases[0].operation_id, original.operation_id);
+    assert_eq!(binding(&store, &replacement), slot);
+    Ok(())
+}
+
+#[test]
 fn completed_reserve_replacement_preserves_history_and_late_credit_across_restart() {
     let (dir, mut store, job) = fixture();
     complete(&store, &job);
@@ -1157,8 +1253,11 @@ fn damaged_ready_signer_does_not_block_automatic_release_of_another_reserve() ->
 #[test]
 fn unreadable_ready_reserve_fields_do_not_block_a_sibling_release() -> Result<()> {
     for damage in [
-        "UPDATE funding_progress SET operation_id=X'FF' WHERE job_id=?1",
-        "UPDATE wallets SET balance=X'FF' WHERE id=(SELECT wallet_id FROM funding_jobs WHERE id=?1)",
+        Some("UPDATE funding_progress SET operation_id=X'FF' WHERE job_id=?1"),
+        Some(
+            "UPDATE wallets SET balance=X'FF' WHERE id=(SELECT wallet_id FROM funding_jobs WHERE id=?1)",
+        ),
+        None,
     ] {
         let (_dir, mut store, ready) = fixture();
         let pool = &ready.pool_id;
@@ -1179,7 +1278,18 @@ fn unreadable_ready_reserve_fields_do_not_block_a_sibling_release() -> Result<()
             "UPDATE wallets SET key=X'00' WHERE id=?1",
             [&ready.wallet_id],
         )?;
-        store.db.execute(damage, [&ready.id])?;
+        if let Some(damage) = damage {
+            store.db.execute(damage, [&ready.id])?;
+        } else {
+            store.db.pragma_update(None, "foreign_keys", false)?;
+            store.db.execute(
+                "UPDATE funding_progress SET job_id=X'FF' WHERE job_id=?1",
+                [&ready.id],
+            )?;
+            store
+                .db
+                .execute("UPDATE funding_jobs SET id=X'FF' WHERE id=?1", [&ready.id])?;
+        }
         let prior = binding(&store, &ready);
 
         store.reconcile_refill_with_recovery(

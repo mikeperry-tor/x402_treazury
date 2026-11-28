@@ -351,7 +351,7 @@ async fn reorg_confirmation_fences_replacement_preparation_and_first_disclosure(
         assert!(
             owner
                 .store
-                .call(|s| Ok(s.input_exclusions()?.unknown))
+                .call(|s| Ok(s.input_exclusions()?.reconciliation_pending))
                 .await
                 .unwrap()
         );
@@ -366,7 +366,7 @@ async fn reorg_confirmation_fences_replacement_preparation_and_first_disclosure(
             .call(move |s| {
                 assert_eq!(s.source_observation(&original_id)?.unwrap().0, "EXPIRED");
                 assert!(s.source_previously_closed(&original_id)?);
-                assert!(!s.input_exclusions()?.unknown);
+                assert!(!s.input_exclusions()?.blocks_spendability());
                 Ok(())
             })
             .await

@@ -87,7 +87,10 @@ fn wallet_fee(
     amount: u64,
     exclusions: &InputExclusions,
 ) -> Result<u64> {
-    ensure!(!exclusions.unknown, FeePreviewUnavailable::Unavailable);
+    ensure!(
+        !exclusions.blocks_spendability(),
+        FeePreviewUnavailable::Unavailable
+    );
     let amount = Zatoshis::from_u64(amount)?;
     ensure!(amount > Zatoshis::ZERO, "preview amount must be positive");
     let chain = wallet.chain_type();

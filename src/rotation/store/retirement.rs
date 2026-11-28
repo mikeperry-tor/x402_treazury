@@ -66,7 +66,7 @@ impl Store {
                 r.get::<_,i64>(0)?,
                 r.get_ref(1)?.as_str().ok().map(str::to_owned),
                 r.get::<_,bool>(2)?,
-                r.get::<_,Option<String>>(3)?,
+                r.get_ref(3)?.as_str().ok().map(str::to_owned),
                 r.get_ref(4)?.as_str().ok().map(str::to_owned),
                 r.get::<_,bool>(5)?,
                 r.get::<_,String>(6)?,

@@ -10,6 +10,7 @@ use x402_treazury::rotation::{
     store::{
         SyncObservation, SyncPhase,
         funding::{FundingJob, FundingPhase},
+        preparation::{CalculationInputs, InputPool, OwnedInput},
     },
     transaction::TransactionFacts,
 };
@@ -19,6 +20,7 @@ pub(super) struct Funding {
     fake: Fake,
     base: String,
     sends: Arc<Mutex<std::collections::BTreeSet<String>>>,
+    next_input: Arc<AtomicUsize>,
     available: Arc<AtomicBool>,
     refund_pool: Option<String>,
     hold_confirmation_pool: Option<String>,
@@ -50,6 +52,7 @@ pub(super) fn synced_capacity(s: &mut Store, capacity: u64) -> Result<()> {
             spendable_shielded_zatoshis: capacity,
         }),
     )?;
+    s.record_source_input_reconciliation(Some(Default::default()));
     Ok(())
 }
 impl FundingObservations for Funding {
@@ -126,9 +129,22 @@ impl FundingBackend for Funding {
             .call(|s| s.require_preparation_available())
             .await?;
         let job = job.clone();
+        let input_id = self.next_input.fetch_add(1, Ordering::SeqCst) + 1;
         self.store
             .call(move |s| {
-                s.accept_preparation(&job.operation_id, Some(&job.pool_id), 100, None)?;
+                s.accept_preparation(
+                    &job.operation_id,
+                    Some(&job.pool_id),
+                    100,
+                    Some(CalculationInputs {
+                        destination: "fixture deposit".into(),
+                        inputs: vec![OwnedInput {
+                            pool: InputPool::Ironwood,
+                            txid: format!("{input_id:064x}"),
+                            output_index: 0,
+                        }],
+                    }),
+                )?;
                 let revision = s.snapshot()?.0;
                 s.prepare_with_facts(
                     &job.operation_id,
@@ -191,6 +207,7 @@ pub(super) fn funder(
             fake: h.f.clone(),
             base: h.base.clone(),
             sends,
+            next_input: Arc::new(AtomicUsize::new(0)),
             available: Arc::new(AtomicBool::new(true)),
             refund_pool: None,
             hold_confirmation_pool: None,
@@ -333,7 +350,8 @@ async fn bootstrap_payment_promotion_pending_refill_restart_and_pool_isolation()
     drop(h.client);
     drop(h.store);
     h.worker.await.unwrap();
-    let s = Store::open(&h.dir.path().join("state"), &h.dir.path().join("key"), &id).unwrap();
+    let mut s = Store::open(&h.dir.path().join("state"), &h.dir.path().join("key"), &id).unwrap();
+    s.record_source_input_reconciliation(Some(Default::default()));
     assert_eq!(
         &*s.prepared_bytes(&replacement.operation_id).unwrap(),
         &*prepared_bytes

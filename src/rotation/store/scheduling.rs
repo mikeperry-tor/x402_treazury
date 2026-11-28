@@ -16,7 +16,13 @@ pub(super) fn facts_layout_installed(db: &Connection) -> Result<bool> {
 /// Replace the scheduling view once on schema-23 write-open.
 pub(super) fn initialize(db: &Connection) -> Result<()> {
     let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS outgoing_pending ON outgoing(id) WHERE state='PREPARED';
+         CREATE INDEX IF NOT EXISTS operation_pending_preparation
+         ON operation_network(operation_id) WHERE preparation IS NOT NULL;",
+    )?;
     if facts_layout_installed(&tx)? {
+        tx.commit()?;
         return Ok(());
     }
     tx.execute_batch(
@@ -99,7 +105,7 @@ impl std::fmt::Display for FundingDecodeFailure {
 }
 impl std::error::Error for FundingDecodeFailure {}
 
-pub(super) fn is_local_funding_error(error: &anyhow::Error) -> bool {
+pub(crate) fn is_local_funding_error(error: &anyhow::Error) -> bool {
     error.is::<FundingDecodeFailure>()
         || error.is::<super::funding::FundingAttemptEvidenceError>()
         || matches!(
@@ -132,11 +138,53 @@ pub(crate) type FundingStatusEntry = (
     std::result::Result<Option<FundingStatusRequest>, MalformedFunding>,
 );
 
+// SQLite sorts TEXT by its raw bytes with the BINARY collation. Keep readable
+// IDs as cursors and escape invalid UTF-8 and IDs that start with the escape.
+// Offline recovery reports non-TEXT job keys by rowid.
+fn funding_job_cursor(raw: &[u8], decoded: Option<&str>) -> String {
+    match decoded {
+        Some(id) if !id.starts_with('\0') => id.to_owned(),
+        _ => format!("\0{}", alloy_primitives::hex::encode(raw)),
+    }
+}
+
+fn funding_cursor_bytes(cursor: &str) -> Result<std::borrow::Cow<'_, [u8]>> {
+    Ok(match cursor.strip_prefix('\0') {
+        Some(encoded) => alloy_primitives::hex::decode(encoded)?.into(),
+        None => cursor.as_bytes().into(),
+    })
+}
+
+pub(crate) fn funding_cursor_reached(cursor: &str, id: &str) -> Result<bool> {
+    Ok(funding_cursor_bytes(cursor)?.as_ref() >= id.as_bytes())
+}
+
+fn unreadable_funding_job(rowid: i64) -> MalformedFunding {
+    MalformedFunding {
+        id: format!("database row {rowid}"),
+        operation: String::new(),
+    }
+}
+
 #[cfg(test)]
 #[path = "scheduling_tests.rs"]
 mod inventory_tests;
 
 impl Store {
+    pub(crate) fn funding_recovery_ids(&self) -> Result<Vec<std::result::Result<String, i64>>> {
+        Ok(self
+            .db
+            .prepare("SELECT rowid,id FROM funding_jobs ORDER BY rowid")?
+            .query_map([], |row| {
+                let id = match row.get_ref(1)?.as_str() {
+                    Ok(id) => Ok(id.to_owned()),
+                    Err(_) => Err(row.get(0)?),
+                };
+                Ok(id)
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Rows are never deleted. Capture committed insertion order independently
     /// from the indexed ID cursor so later UUIDs cannot join this pass.
     pub(crate) fn funding_work_boundary(&self) -> Result<i64> {
@@ -164,11 +212,15 @@ impl Store {
         )?;
         Ok(query
             .query_map([], |row| {
-                row.get_ref(2)?
-                    .as_str()
-                    .ok()
-                    .map(|operation| Ok((row.get(0)?, (row.get(1)?, operation.to_owned()))))
-                    .transpose()
+                let id = row.get_ref(0)?.as_str().ok();
+                let wallet = row.get_ref(1)?.as_str().ok();
+                let operation = row.get_ref(2)?.as_str().ok();
+                Ok(id
+                    .zip(wallet)
+                    .zip(operation)
+                    .map(|((id, wallet), operation)| {
+                        (id.to_owned(), (wallet.to_owned(), operation.to_owned()))
+                    }))
             })?
             .filter_map(|row| row.transpose())
             .collect::<rusqlite::Result<_>>()?)
@@ -177,35 +229,55 @@ impl Store {
     pub(crate) fn funding_work_page(&self, after: &str, through: i64) -> Result<Vec<FundingEntry>> {
         #[cfg(test)]
         self.inventory_read_fault(super::inventory::Read::FundingPage)?;
-        let ids = self.db.prepare("SELECT f.id FROM funding_jobs f INDEXED BY funding_uncredited_jobs
-            JOIN wallets w ON w.id=f.wallet_id
-            WHERE f.readiness_requirement IS NULL AND f.id>?1 AND f.rowid<=?2 AND w.role='ALLOCATED'
-              AND EXISTS(SELECT 1 FROM reserve_claims c WHERE c.pool_id=f.pool_id
-                         AND c.slot=f.allocation_kind AND c.generation=f.claim_generation
-                         AND c.wallet_id=f.wallet_id)
-              AND f.completion_outcome IS NULL
-            UNION SELECT f.id FROM funding_jobs f INDEXED BY funding_pending_completion
-            WHERE f.readiness_requirement IS NOT NULL AND f.completion_outcome IS NULL AND f.id>?1 AND f.rowid<=?2
-            UNION SELECT f.id FROM outgoing x JOIN funding_progress j ON j.operation_id=x.id JOIN funding_jobs f ON f.id=j.job_id WHERE x.state='PREPARED' AND f.id>?1 AND f.rowid<=?2
-            UNION SELECT f.id FROM operation_network n JOIN funding_progress j ON j.operation_id=n.operation_id
-            JOIN funding_jobs f ON f.id=j.job_id WHERE n.preparation IS NOT NULL AND f.id>?1 AND f.rowid<=?2
+        let after = funding_cursor_bytes(after)?;
+        // Walk each job range once and start the source joins from their small
+        // pending indexes. Starting them from jobs scans the remaining suffix
+        // whenever the page merge waits for its next pending source.
+        let ids = self.db.prepare("SELECT f.id,f.rowid FROM funding_jobs f INDEXED BY funding_uncredited_jobs
+            LEFT JOIN wallets w ON w.id=f.wallet_id
+            WHERE f.readiness_requirement IS NULL AND typeof(f.id)='text'
+              AND f.id>CAST(?1 AS TEXT) AND f.rowid<=?2
+              AND ((w.role='ALLOCATED' AND f.completion_outcome IS NULL
+                    AND EXISTS(SELECT 1 FROM reserve_claims c WHERE c.pool_id=f.pool_id
+                               AND c.slot=f.allocation_kind AND c.generation=f.claim_generation
+                               AND c.wallet_id=f.wallet_id))
+                   OR EXISTS(SELECT 1 FROM funding_delivery_candidates d WHERE d.id=f.id))
+            UNION SELECT f.id,f.rowid FROM funding_jobs f INDEXED BY funding_pending_completion
+            WHERE f.readiness_requirement IS NOT NULL AND f.completion_outcome IS NULL
+              AND typeof(f.id)='text' AND f.id>CAST(?1 AS TEXT) AND f.rowid<=?2
+            UNION SELECT f.id,f.rowid FROM outgoing x INDEXED BY outgoing_pending
+            CROSS JOIN funding_progress j ON j.operation_id=x.id CROSS JOIN funding_jobs f ON f.id=j.job_id
+            WHERE x.state='PREPARED' AND typeof(f.id)='text' AND f.id>CAST(?1 AS TEXT) AND f.rowid<=?2
+            UNION SELECT f.id,f.rowid FROM operation_network n INDEXED BY operation_pending_preparation
+            CROSS JOIN funding_progress j ON j.operation_id=n.operation_id CROSS JOIN funding_jobs f ON f.id=j.job_id
+            WHERE n.preparation IS NOT NULL AND typeof(f.id)='text' AND f.id>CAST(?1 AS TEXT) AND f.rowid<=?2
               AND NOT EXISTS(SELECT 1 FROM funding_quote_refreshes q WHERE q.operation_id=n.operation_id)
-            UNION SELECT id FROM funding_delivery_candidates WHERE id>?1 AND sequence<=?2
             ORDER BY id LIMIT ?3")?
-            .query_map(params![after,through,PAGE_SIZE as i64], |r| r.get::<_,String>(0))?
+            .query_map(params![after.as_ref(),through,PAGE_SIZE as i64], |r| {
+                let raw = r.get_ref(0)?.as_bytes().map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
+                })?;
+                Ok((raw.to_vec(), r.get::<_, i64>(1)?))
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut jobs = Vec::with_capacity(ids.len());
-        for id in ids {
+        for (raw, rowid) in ids {
+            let id = std::str::from_utf8(&raw).ok();
+            let cursor = funding_job_cursor(&raw, id);
+            let Some(id) = id else {
+                jobs.push((cursor, Err(unreadable_funding_job(rowid))));
+                continue;
+            };
             let result = (|| {
-                let job = self.funding_job(&id)?.context(FundingDecodeFailure)?;
-                let facts = self.funding_work_facts(&id, &job.operation_id)?;
+                let job = self.funding_job(id)?.context(FundingDecodeFailure)?;
+                let facts = self.funding_work_facts(id, &job.operation_id)?;
                 Ok(FundingWork { job, facts })
             })();
             let payload = match result {
                 Ok(work) => Ok(work),
-                Err(error) => Err(self.scope_funding_decode_failure(&id, error)?),
+                Err(error) => Err(self.scope_funding_decode_failure(id, error)?),
             };
-            jobs.push((id, payload));
+            jobs.push((cursor, payload));
         }
         Ok(jobs)
     }
@@ -219,6 +291,7 @@ impl Store {
     ) -> Result<Vec<FundingStatusEntry>> {
         #[cfg(test)]
         self.inventory_read_fault(super::inventory::Read::FundingPage)?;
+        let after_job = funding_cursor_bytes(&after.0)?;
         // The cursor preserves raw text bytes even when a request cannot decode.
         let mut query=self.db.prepare("WITH requests AS (
             SELECT j.job_id,j.operation_id FROM funding_progress j
@@ -229,40 +302,52 @@ impl Store {
              WHERE h.id=r.operation_id AND h.submission='EXPIRED' AND t.submission='CONFIRMED'))
              AND NOT(typeof(r.provider_refunded)='integer' AND r.provider_refunded!=0)
              AND NOT EXISTS(SELECT 1 FROM funding_progress j WHERE j.job_id=r.job_id AND j.operation_id=r.operation_id))
-            SELECT x.job_id,hex(x.operation_id),x.operation_id FROM requests x JOIN funding_jobs f ON f.id=x.job_id WHERE typeof(x.operation_id)='text' AND f.rowid<=?3 AND (x.job_id>?1 OR (x.job_id=?1 AND x.operation_id COLLATE BINARY>CAST(unhex(?2) AS TEXT))) ORDER BY x.job_id,x.operation_id COLLATE BINARY LIMIT ?4")?;
+            SELECT CAST(x.job_id AS BLOB),hex(x.operation_id),x.operation_id,f.rowid
+            FROM requests x JOIN funding_jobs f ON f.id=x.job_id
+            WHERE typeof(x.job_id)='text' AND typeof(x.operation_id)='text' AND f.rowid<=?3
+              AND (x.job_id>CAST(?1 AS TEXT) OR (x.job_id=CAST(?1 AS TEXT) AND x.operation_id COLLATE BINARY>CAST(unhex(?2) AS TEXT)))
+            ORDER BY x.job_id COLLATE BINARY,x.operation_id COLLATE BINARY LIMIT ?4")?;
         let ids = query
-            .query_map(params![after.0, after.1, through, PAGE_SIZE as i64], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get_ref(2)?.as_str().ok().map(str::to_owned),
-                ))
-            })?
+            .query_map(
+                params![after_job.as_ref(), after.1, through, PAGE_SIZE as i64],
+                |r| {
+                    Ok((
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get_ref(2)?.as_str().ok().map(str::to_owned),
+                        r.get::<_, i64>(3)?,
+                    ))
+                },
+            )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut page = Vec::with_capacity(ids.len());
-        for (id, cursor, decoded) in ids {
+        for (raw_job, operation_cursor, decoded, rowid) in ids {
+            let id = std::str::from_utf8(&raw_job).ok();
+            let cursor = (funding_job_cursor(&raw_job, id), operation_cursor);
+            let Some(id) = id else {
+                page.push((cursor, Err(unreadable_funding_job(rowid))));
+                continue;
+            };
             let result = (|| -> Result<Option<FundingStatusRequest>> {
                 let operation = decoded.as_ref().context(FundingDecodeFailure)?;
                 // Status is an observational adapter. Mutable display phase and
                 // health cannot veto an exact accepted request's outcome.
                 let request = self.db.query_row(
-                    "SELECT f.id,p.name,f.wallet_id,p.id FROM funding_jobs f JOIN pools p ON p.id=f.pool_id
+                    "SELECT p.name,f.wallet_id,p.id FROM funding_jobs f JOIN pools p ON p.id=f.pool_id
                      JOIN wallets w ON w.id=f.wallet_id AND w.pool_id=f.pool_id WHERE f.id=?1",
-                    [&id],
+                    [id],
                     |row| {
-                        let pool_name = match row.get_ref(1)?.as_str() {
-                            Ok(name) => name.to_owned(),
-                            Err(_) => row.get(3)?,
-                        };
-                        Ok(FundingStatusRequest {
-                            id: row.get(0)?,
-                            pool_name,
-                            wallet_id: row.get(2)?,
+                        let pool = row.get_ref(0)?.as_str().or(row.get_ref(2)?.as_str()).ok();
+                        let wallet = row.get_ref(1)?.as_str().ok();
+                        Ok(pool.zip(wallet).map(|(pool, wallet)| FundingStatusRequest {
+                            id: id.to_owned(),
+                            pool_name: pool.to_owned(),
+                            wallet_id: wallet.to_owned(),
                             operation_id: operation.clone(),
-                        })
+                        }))
                     },
-                )?;
-                if !self.funding_status_needed(&id, operation)? {
+                ).optional()?.flatten().context(FundingDecodeFailure)?;
+                if !self.funding_status_needed(id, operation)? {
                     return Ok(None);
                 }
                 Ok(Some(request))
@@ -270,12 +355,12 @@ impl Store {
             let result = match result {
                 Ok(job) => Ok(job),
                 Err(error) if is_local_funding_error(&error) => Err(MalformedFunding {
-                    id: id.clone(),
+                    id: id.to_owned(),
                     operation: decoded.unwrap_or_default(),
                 }),
                 Err(error) => return Err(error),
             };
-            page.push(((id, cursor), result));
+            page.push((cursor, result));
         }
         Ok(page)
     }

@@ -223,14 +223,22 @@ fn occupied_reserves(db: &Connection, pool: &str) -> Result<Vec<OccupiedReserve>
     )?;
     Ok(query
         .query_map([pool], |row| {
-            Ok(OccupiedReserve {
+            let (Some(wallet), Some(kind), Some(generation), Some(job)) = (
+                row.get_ref(0)?.as_str().ok(),
+                row.get_ref(1)?.as_str().ok(),
+                row.get_ref(2)?.as_i64().ok(),
+                row.get_ref(3)?.as_str().ok(),
+            ) else {
+                return Ok(None);
+            };
+            Ok(Some(OccupiedReserve {
                 slot: ReserveSlot {
                     pool: pool.to_owned(),
-                    wallet: row.get(0)?,
-                    kind: row.get(1)?,
-                    generation: row.get(2)?,
+                    wallet: wallet.to_owned(),
+                    kind: kind.to_owned(),
+                    generation,
                 },
-                job: row.get(3)?,
+                job: job.to_owned(),
                 operation: row.get_ref(9)?.as_str().ok().map(str::to_owned),
                 started_at: row
                     .get::<_, i64>(4)
@@ -242,22 +250,25 @@ fn occupied_reserves(db: &Connection, pool: &str) -> Result<Vec<OccupiedReserve>
                 ready: row.get(6)?,
                 address: row.get_ref(7)?.as_str().ok().map(str::to_owned),
                 balance: advisory_balance(row, 8)?,
-            })
+            }))
         })?
+        .filter_map(|row| row.transpose())
         .collect::<rusqlite::Result<_>>()?)
 }
 
 // Root the lookup in the exact current slot, not historical completions.
 const BLOCKED_SLOT: &str = "SELECT f.id FROM reserve_claims c JOIN pools p ON p.id=c.pool_id JOIN wallets w ON w.id=c.wallet_id AND w.pool_id=c.pool_id JOIN funding_jobs f ON f.wallet_id=w.id AND f.pool_id=c.pool_id AND f.allocation_kind=c.slot AND f.claim_generation=c.generation WHERE c.pool_id=?1 AND c.slot=?2 AND p.enabled=1 AND c.enabled=1 AND w.role='ALLOCATED' AND f.readiness_requirement IS NULL";
+const COMPLETED_WITHOUT_CREDIT: &str = " AND f.completion_outcome IS NOT NULL";
 
-pub(super) fn blocked_job(db: &Connection, pool: &str, slot: &str) -> Result<Option<String>> {
+fn blocked_job(db: &Connection, pool: &str, slot: &str) -> Result<Option<String>> {
     Ok(db
         .query_row(
-            &format!("{BLOCKED_SLOT} AND f.completion_outcome IS NOT NULL"),
+            &format!("{BLOCKED_SLOT}{COMPLETED_WITHOUT_CREDIT}"),
             params![pool, slot],
-            |r| r.get(0),
+            |r| Ok(r.get_ref(0)?.as_str().ok().map(str::to_owned)),
         )
-        .optional()?)
+        .optional()?
+        .flatten())
 }
 
 pub(super) fn reported_blocked_job(
@@ -265,12 +276,14 @@ pub(super) fn reported_blocked_job(
     pool: &str,
     slot: &str,
 ) -> Result<Option<String>> {
-    if scheduling::facts_layout_installed(db)? {
-        return blocked_job(db, pool, slot);
-    }
+    let completion = if scheduling::facts_layout_installed(db)? {
+        COMPLETED_WITHOUT_CREDIT
+    } else {
+        " AND f.state='COMPLETE'"
+    };
     Ok(db
         .query_row(
-            &format!("{BLOCKED_SLOT} AND f.state='COMPLETE'"),
+            &format!("{BLOCKED_SLOT}{completion}"),
             params![pool, slot],
             |row| row.get(0),
         )
@@ -686,21 +699,31 @@ impl Store {
     }
 
     fn reserve_release_available(&self, pool: &str, maximum: u32) -> Result<bool> {
+        // A receipt without its job binding can still own an unresolved
+        // delivery. Count it where ownership cannot narrow the bound to a group.
         let mut query = self.db.prepare(
             "SELECT f.id,(m.prior_credit=0 AND f.readiness_requirement IS NOT NULL)
-             FROM reserve_releases m JOIN funding_jobs f ON f.id=m.job_id
-             WHERE m.kind='automatic' AND f.pool_id=?1",
+             FROM reserve_releases m LEFT JOIN funding_jobs f ON f.id=m.job_id
+             WHERE m.kind='automatic' AND (f.pool_id=?1 OR f.rowid IS NULL)",
         )?;
         let mut open = 0;
         for row in query.query_map([pool], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+            Ok((
+                row.get_ref(0)?.as_str().ok().map(str::to_owned),
+                row.get::<_, bool>(1)?,
+            ))
         })? {
             let (job, credited) = row?;
             if credited {
                 continue;
             }
-            let unresolved = match self.stalled_reserve_attempt(&job, false) {
-                Ok(stall) => stall.is_some(),
+            let unresolved = match job
+                .as_deref()
+                .map(|job| self.stalled_reserve_attempt(job, false))
+                .transpose()
+            {
+                Ok(None) => true,
+                Ok(Some(stall)) => stall.is_some(),
                 Err(error) if scheduling::is_local_funding_error(&error) => true,
                 Err(error) => return Err(error),
             };

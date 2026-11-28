@@ -447,9 +447,13 @@ deposit. The original operations remain available for observation.
   calculation; completed snapshots and signed bytes commit before broadcast
   authority is granted. Each open calculation or signed original reserves its
   selected inputs until source closure, including after a full SDK rescan.
-  Other preparations can use disjoint Ironwood notes. An unreadable input
-  manifest stops new preparation until the original can be identified or
-  closed, while observation and publication of accepted work continue.
+  Other preparations can use disjoint Ironwood notes. Each authenticated
+  readable input in a damaged record still reserves its note. Unknown inputs
+  stop new preparation while observation and publication of accepted work
+  continue. An operator can
+  [quarantine the exact outgoing source](wallet-cli.md#recovery-commands) to waive
+  its unknown-input fence. Readable reservations, unknown inputs from other
+  operations, and pending SDK reconciliation still constrain preparation.
 - **Unpublished calculation recovery:** After exclusive offline SDK
   reconstruction with no live calculation owned, a calculation without an
   outgoing journal, factual transaction, or prior source disposition closes
