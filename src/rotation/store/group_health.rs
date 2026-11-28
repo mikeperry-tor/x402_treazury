@@ -36,6 +36,7 @@ enum Blocker {
     CostLimit,
     AmountLimit,
     SourceFence,
+    SourcePublication,
     FundingEvidence,
     UnsettledReserve,
     ReleaseBound,
@@ -58,6 +59,7 @@ impl Blocker {
             Self::CostLimit => "funding_cost_limit",
             Self::AmountLimit => "funding_amount_limit",
             Self::SourceFence => "unreadable_source_inputs",
+            Self::SourcePublication => "source_publication_blocked",
             Self::FundingEvidence => "funding_evidence_unavailable",
             Self::UnsettledReserve => "unsettled_reserve",
             Self::ReleaseBound => "reserve_release_bound",
@@ -91,6 +93,9 @@ impl Blocker {
             }
             Self::SourceFence => {
                 "Inspect the saved source operations and complete SDK reconciliation"
+            }
+            Self::SourcePublication => {
+                "Restore writable wallet storage while serving can still save the original signed transaction"
             }
             Self::FundingEvidence => {
                 "Inspect the funding and source records and restore readable evidence"
@@ -182,6 +187,7 @@ enum Severity {
 #[derive(Default)]
 pub(super) struct HealthReports {
     service: FundingService,
+    unpublished_source: Option<Uuid>,
     worker: Option<CancellationToken>,
     emitted: BTreeMap<String, BTreeMap<(Blocker, Option<Uuid>), Severity>>,
 }
@@ -216,6 +222,7 @@ fn obstructed_blocker(condition: Option<FundingCondition>, reason: &str) -> Bloc
 fn classify_refill_path(
     path: &bootstrap::StartupPath,
     ordinary: bool,
+    unpublished: Option<Uuid>,
     scan: &mut RefillScan,
 ) -> bool {
     match path.disposition() {
@@ -224,7 +231,15 @@ fn classify_refill_path(
             scan.candidate |= ordinary;
             scan.confirming |= ordinary;
         }
-        StartupDisposition::Waiting => return true,
+        StartupDisposition::Waiting
+            if unpublished.is_none()
+                || path.facts.claim_fulfilled
+                || path.facts.archived_credit_pending
+                || path.facts.source_attempts > 0 =>
+        {
+            return true;
+        }
+        StartupDisposition::Waiting => {}
         StartupDisposition::Actionable => scan.candidate |= ordinary,
         StartupDisposition::Obstructed(reason) => {
             if let Some(FundingCondition::SourceFence(operation)) = path.condition {
@@ -248,6 +263,12 @@ fn classify_refill_path(
 }
 
 impl Store {
+    pub(crate) fn set_source_publication_blocked(&mut self, operation: Option<Uuid>) {
+        self.group_health.unpublished_source = operation;
+        self.funding_changes.notify_one();
+        self.notify_all_capacity_changed();
+    }
+
     pub(crate) fn set_funding_service(&mut self, service: FundingService) {
         self.group_health.service = service;
     }
@@ -542,6 +563,7 @@ impl Store {
         &self,
         pool: &str,
         ordinary: bool,
+        unpublished: Option<Uuid>,
         stalls: &[reserve_replacement::ReserveStall],
         scan: &mut RefillScan,
     ) -> Result<bool> {
@@ -580,7 +602,7 @@ impl Store {
                 {
                     continue;
                 }
-                if classify_refill_path(&path, ordinary, scan) {
+                if classify_refill_path(&path, ordinary, unpublished, scan) {
                     return Ok(true);
                 }
             }
@@ -590,8 +612,10 @@ impl Store {
 
     fn group_refill(&self, pool: &str, payers: &Payers, now: u64) -> Result<RefillHealth> {
         let restriction = self.funding_restriction;
-        let ordinary =
-            restriction == FundingRestriction::Ordinary && self.funding_permits.is_none();
+        let unpublished = self.group_health.unpublished_source;
+        let ordinary = unpublished.is_none()
+            && restriction == FundingRestriction::Ordinary
+            && self.funding_permits.is_none();
         let mut scan = RefillScan {
             candidate: ordinary && self.has_refill_vacancy(pool)?,
             confirming: false,
@@ -600,9 +624,15 @@ impl Store {
         };
         let stalls = self.reserve_stalls(pool, now)?;
         if self.refill_stall_health(pool, ordinary, &stalls, &mut scan.blocker)?
-            || self.scan_refill_claims(pool, ordinary, &stalls, &mut scan)?
+            || self.scan_refill_claims(pool, ordinary, unpublished, &stalls, &mut scan)?
         {
             return Ok(RefillHealth::Advancing);
+        }
+        if let Some(operation) = unpublished {
+            return Ok(RefillHealth::Blocked(Incident {
+                blocker: Blocker::SourcePublication,
+                operation: Some(operation),
+            }));
         }
         if let Some(incident) = scan.source_fence {
             return Ok(RefillHealth::Blocked(incident));

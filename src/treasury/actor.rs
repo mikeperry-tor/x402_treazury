@@ -1508,9 +1508,15 @@ mod tests {
             "{event}"
         );
         assert_eq!(
-            logs.matches("local retry will continue").count(),
+            logs.matches("signed_transaction_publication_blocked")
+                .count(),
             1,
-            "only the initial actual commit failure owns local publication retry"
+            "only the initial actual commit failure reports blocked publication"
+        );
+        assert_eq!(
+            logs.matches("local retry will continue").count(),
+            0,
+            "post-commit projection failure must not retry publication"
         );
         drop(store);
         owner.close().await.unwrap();

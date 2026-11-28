@@ -213,6 +213,8 @@ fn publish_owned(
     #[cfg(test)] retry: Option<std::sync::mpsc::Receiver<()>>,
 ) -> CalculationReturn {
     let mut notify = Some(notify);
+    let operation = uuid::Uuid::parse_str(&completed.operation).ok();
+    let mut reported_blockage = false;
     loop {
         let publication = catch_unwind(AssertUnwindSafe(|| {
             if completed.snapshot.is_none() {
@@ -230,6 +232,9 @@ fn publish_owned(
             let facts = completed.facts.as_ref().ok().cloned();
             store.call_blocking(FailureDisposition::Retrying, move |store| {
                 let revision = store.prepare_with_facts(&id, expected, &bytes, &raw, facts)?;
+                if reported_blockage {
+                    store.set_source_publication_blocked(None);
+                }
                 let prepared: Result<Option<PreparedTransaction>> = (|| {
                     if store.funding_operation_fulfilled(&id)? {
                         Ok(None)
@@ -243,6 +248,13 @@ fn publish_owned(
         .unwrap_or_else(|_| Err(anyhow::anyhow!("transaction publication panicked")));
         match publication {
             Ok((revision, prepared)) => {
+                if reported_blockage {
+                    tracing::info!(
+                        operation = operation.map(|id| id.to_string()),
+                        category = "signed_transaction_publication_recovered",
+                        "Wallet storage saved the original signed transaction after a publication failure"
+                    );
+                }
                 let healthy = completed.facts.is_ok() && prepared.is_ok();
                 let result = match completed.facts {
                     Err(error) => Err(error
@@ -266,8 +278,9 @@ fn publish_owned(
                         let _ = notify.send(crate::rotation::store::WorkerStopped.into());
                     }
                     tracing::error!(
+                        operation = operation.map(|id| id.to_string()),
                         category = "unpublished_transaction_store_stopped",
-                        "Calculated transaction cannot be saved because wallet storage stopped; its exact bytes and accepted inputs remain owned. Graceful shutdown cannot complete; forced shutdown can lose unpublished bytes and requires recovery before further funding"
+                        "Wallet storage stopped with an unpublished signed transaction. Graceful shutdown cannot finish until the original transaction is saved. A forced shutdown can lose those bytes and requires recovery before further funding"
                     );
                     // No Store retry, reconstruction, disclosure or recalculation
                     // can resolve worker death. Preserve the original completed
@@ -279,7 +292,29 @@ fn publish_owned(
                     }
                 }
                 if !crate::rotation::store::database_busy(&error) {
-                    diagnostics::report_local_retry(&error, "transaction publication");
+                    if reported_blockage {
+                        diagnostics::report_local_retry(&error, "transaction publication");
+                    } else {
+                        reported_blockage = true;
+                        let _ = store.call_blocking(FailureDisposition::Retrying, move |state| {
+                            state.set_source_publication_blocked(operation);
+                            Ok(())
+                        });
+                        let diagnostics::LocalFailure {
+                            reason,
+                            sqlite,
+                            io_kind,
+                        } = diagnostics::local_failure(&error);
+                        tracing::warn!(
+                            operation = operation.map(|id| id.to_string()),
+                            category = "signed_transaction_publication_blocked",
+                            reason,
+                            sqlite_extended_code = sqlite.map(|error| error.extended_code),
+                            io_kind = io_kind.map(|kind| format!("{kind:?}")),
+                            impact = "treasury_preparation_waiting_for_storage",
+                            "Wallet storage could not confirm publication of the signed transaction. Treasury preparation is waiting. Restore writable wallet storage while serving still owns the original bytes"
+                        );
+                    }
                 }
                 if let Some(notify) = notify.take() {
                     let _ = notify.send(error);
@@ -451,6 +486,98 @@ mod tests {
         // this fixture's deliberately unfinished blocking owner to its child.
         runtime.shutdown_background();
     }
+    #[tokio::test]
+    async fn blocked_publication_reports_exhausted_capacity_and_saves_the_original_after_repair() {
+        use crate::rotation::store::HealthTrigger;
+
+        if crate::test_log_capture::run_in_child(
+            "treasury::publication::tests::blocked_publication_reports_exhausted_capacity_and_saves_the_original_after_repair",
+        ) {
+            return;
+        }
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let writer = log.reopen().unwrap();
+        tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || writer.try_clone().unwrap())
+            .init();
+        let mut fixture = late_fixture().await;
+        fixture
+            .db
+            .execute_batch(
+                "CREATE TRIGGER reject_storage BEFORE INSERT ON outgoing
+            BEGIN SELECT RAISE(ABORT,'private fixture storage failure'); END;",
+            )
+            .unwrap();
+        let id = fixture.job.operation_id.clone();
+        let revision = fixture.owner.revision;
+        let error = fixture
+            .owner
+            .retain_calculation(id.clone(), late_raw(), Ok(late_facts()))
+            .await
+            .err()
+            .unwrap();
+        assert!(!crate::rotation::store::database_busy(&error));
+        assert!(fixture.owner.running.is_some());
+        let pool = fixture.job.pool_id.clone();
+        fixture
+            .owner
+            .store
+            .call(move |s| s.report_group_health(&pool, &[], HealthTrigger::Exhausted))
+            .await
+            .unwrap();
+        assert_eq!(fixture.owner.revision, revision);
+        assert_eq!(
+            fixture
+                .db
+                .query_row("SELECT count(*) FROM outgoing", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+
+        fixture
+            .db
+            .execute_batch("DROP TRIGGER reject_storage;")
+            .unwrap();
+        let saved = fixture.owner.publish_completed().await.unwrap().unwrap();
+        assert_eq!(saved.bytes(), late_raw().as_slice());
+        assert_eq!(fixture.owner.revision, revision + 1);
+        let supply = id.clone();
+        fixture
+            .owner
+            .store
+            .call(move |s| {
+                assert_eq!(s.operation(&supply)?.attempts, 0);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        fixture.owner.close().await.unwrap();
+
+        let events = std::fs::read_to_string(log.path()).unwrap();
+        for (severity, field) in [
+            ("WARN", "signed_transaction_publication_blocked"),
+            ("ERROR", "source_publication_blocked"),
+            ("INFO", "signed_transaction_publication_recovered"),
+        ] {
+            assert_eq!(
+                events
+                    .lines()
+                    .filter(|line| line.contains(severity)
+                        && line.contains(&id)
+                        && line.contains(field))
+                    .count(),
+                1,
+                "{events}"
+            );
+        }
+        assert!(!events.contains("private fixture storage failure"));
+        assert!(events.contains("reason=\"sqlite_failure\""));
+    }
+
     #[tokio::test]
     async fn retained_publication_busy_is_one_safe_debug_record_and_retries_identical_bytes() {
         if crate::test_log_capture::run_in_child(

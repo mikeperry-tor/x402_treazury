@@ -171,14 +171,17 @@ local USD conversion-overhead gate:
   Completed signed bytes and snapshots commit atomically.
 - **Publication retries and Store supervision:** If Store publication fails
   after calculation finishes, the blocking owner retains the identical bytes
-  and retries local publication every 60 seconds (never recalculating or
-  disclosing without a committed outgoing journal). If the Store worker dies
-  fatally, that Store capability fails closed while retaining its exclusive
-  file lock and unpublished bytes (other Stores and static wallets stay
-  available). After an unhealthy SDK mutation, the actor reconstructs the SDK from
-  the latest committed snapshot; an unpublished calculation with neither
-  outgoing nor factual transaction journals closes automatically after offline
-  reconstruction.
+  and retries local publication every 60 seconds. Publication must commit an
+  outgoing journal before disclosure. Storage contention logs at `DEBUG`. A
+  persistent write failure reports the exact operation and the impact on
+  treasury preparation. Restore writable storage while the owner retains the
+  signed bytes. Graceful shutdown waits for that publication. Forced shutdown
+  can lose bytes held only in memory, while the saved input record remains.
+  If the Store worker stops, the publication owner retains the exclusive file
+  lock and the original bytes until termination. After an unhealthy SDK
+  mutation, the actor reconstructs from the latest committed snapshot. Offline
+  reconstruction closes an unpublished calculation when the outgoing and
+  factual transaction records are absent.
 
 ## Treasury sync coverage
 

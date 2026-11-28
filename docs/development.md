@@ -264,9 +264,12 @@ Core severity rules:
   source using the [warming diagnostics contract](framework-integration.md#warming-diagnostics).
 - **Store and funding supervision:** Fatal Store worker death emits one
   immediate `ERROR` (without formatting panic payloads into the event);
-  completed unpublished transactions emit `ERROR` noting that exact bytes stay
-  retained and graceful shutdown cannot finish. Retried local SDK
-  reconstruction and publication stay at `DEBUG`. See
+  an unpublished transaction whose Store worker stopped reports the blocked
+  graceful shutdown. Temporary SQLite contention during publication stays at
+  `DEBUG`. A blocked write reports the operation and storage remedy once, and
+  successful publication reports recovery. See
+  [publication and Store supervision](wallet-rotation.md#capital-calculation-ownership-and-store-supervision)
+  for shutdown behavior and
   [funding diagnostics](wallet-rotation.md#funding-diagnostics) for group
   warnings and payment outages.
 - **Fix encountered violations:** Fix excessive `INFO`, unclear messages, and
@@ -330,18 +333,13 @@ Core severity rules:
   - First job phase logs report the saved local phase; later transitions log
     progress. Validated NEAR enums, confirmation polls, Base RPC attempts,
     failover ordinals, and repeat scan failures log at `DEBUG`; first scan
-    failure transitions, observation recovery, terminal NEAR outcomes (after
-    persistence), and reserve-refill Ironwood shortages (printing the shielded
-    receive address, or directing the operator to
-    `wallet status --config FILE` when unavailable) log at `INFO`.
+    failure transitions, observation recovery, terminal NEAR outcomes after
+    persistence, and reserve-refill Ironwood shortages log at `INFO`.
   - After an SDK insufficient-funds rejection, `funding_assessment` evaluates
-    owned Ironwood notes only: an incomplete scan logs an `INFO` unavailable
-    assessment, confirmed plus unconfirmed owned Ironwood notes covering the
-    required amount log a `DEBUG` spendability wait, and an Ironwood shortfall
-    prints the receive address at `INFO` for reserve refills or `WARN` when the
-    wallet group has no funded, non-`low_balance` USDC wallets and no settling
-    sibling swap (accounting for `[wallet_bootstrap]` fallback to
-    `bootstrap_group` until a deferred group's first initial credit).
+    owned Ironwood notes. An incomplete scan logs an unavailable assessment at
+    `INFO`. Owned notes that cover the requested amount after confirmation log
+    a spendability wait at `DEBUG`. An Ironwood shortfall points to
+    `wallet status --config FILE` for the current receive address.
   - Treasury scan progress and completion events follow the same severity rule
     -- `INFO` normally, or `WARN` when any wallet group has insufficient ZEC,
     no funded, non-`low_balance` USDC wallets (including a deferred group whose

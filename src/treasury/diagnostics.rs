@@ -302,8 +302,13 @@ pub(crate) fn report_sync_failure(error: &anyhow::Error, retry_after: Option<std
     }
 }
 
-/// Retried local work has no authority to expose arbitrary storage/SDK prose.
-pub(crate) fn report_local_retry(error: &anyhow::Error, operation: &'static str) {
+pub(super) struct LocalFailure<'a> {
+    pub(super) reason: &'static str,
+    pub(super) sqlite: Option<&'a rusqlite::ffi::Error>,
+    pub(super) io_kind: Option<std::io::ErrorKind>,
+}
+
+pub(super) fn local_failure(error: &anyhow::Error) -> LocalFailure<'_> {
     let sqlite = match error.downcast_ref::<rusqlite::Error>() {
         Some(rusqlite::Error::SqliteFailure(error, _)) => Some(error),
         _ => None,
@@ -318,12 +323,26 @@ pub(crate) fn report_local_retry(error: &anyhow::Error, operation: &'static str)
     } else {
         "local_state_failure"
     };
+    LocalFailure {
+        reason,
+        sqlite,
+        io_kind: io.map(std::io::Error::kind),
+    }
+}
+
+/// Retried local work reports typed storage and SDK causes.
+pub(crate) fn report_local_retry(error: &anyhow::Error, operation: &'static str) {
+    let LocalFailure {
+        reason,
+        sqlite,
+        io_kind,
+    } = local_failure(error);
     tracing::debug!(
         operation,
         reason,
         sqlite_code = sqlite.map(|error| format!("{:?}", error.code)),
         sqlite_extended_code = sqlite.map(|error| error.extended_code),
-        io_kind = io.map(|error| format!("{:?}", error.kind())),
+        io_kind = io_kind.map(|kind| format!("{kind:?}")),
         "Treasury {operation} deferred; accepted work remains owned and local retry will continue"
     );
 }
