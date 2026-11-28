@@ -207,11 +207,7 @@ impl Store {
         if check_or_keep(&demand, self.direct_source_needed())? == Some(true) {
             demand.reasons.insert(TreasurySyncReason::DirectSend);
         }
-        // Invalid published bytes keep their owner. Unpublished intent history
-        // cannot hide an unrelated current claim after SDK reconstruction.
-        if check_or_keep(&demand, self.preparation_pending())?.unwrap_or(true)
-            || self.funding_restriction != super::super::restriction::FundingRestriction::Ordinary
-        {
+        if self.funding_restriction != super::super::restriction::FundingRestriction::Ordinary {
             return Ok(demand);
         }
         if let Some(pools) = check_or_keep(
@@ -420,7 +416,6 @@ impl Store {
         if self.direct_pool_has_funded_wallet_by_id(pool_id)? {
             return Ok(None);
         }
-        let treasury_source_pending = self.preparation_pending()?;
         let mut jobs = self.db.prepare(
             "SELECT f.id, c.wallet_id IS NOT NULL FROM funding_jobs f JOIN wallets w ON w.id=f.wallet_id LEFT JOIN reserve_claims c ON c.pool_id=f.pool_id AND c.slot=f.allocation_kind AND c.generation=f.claim_generation AND c.wallet_id=f.wallet_id AND c.enabled=1 WHERE f.pool_id=?1 AND w.role='ALLOCATED' AND f.state!='COMPLETE' AND f.readiness_requirement IS NULL ORDER BY f.id",
         )?;
@@ -464,7 +459,7 @@ impl Store {
                 obstructed.get_or_insert("funding_outcome_requires_review");
                 continue;
             }
-            match path.disposition(treasury_source_pending) {
+            match path.disposition() {
                 super::bootstrap::StartupDisposition::DestinationReady
                 | super::bootstrap::StartupDisposition::Waiting
                 | super::bootstrap::StartupDisposition::Actionable => return Ok(None),
@@ -836,7 +831,7 @@ mod tests {
         );
     }
     #[test]
-    fn unpublished_intent_does_not_hide_claims_but_invalid_published_bytes_keep_their_fence() {
+    fn unreadable_manifests_fence_preparation_without_hiding_other_observation_demand() {
         for publish_invalid in [false, true] {
             let (_dir, mut store) = fixture();
             let job = allocate(&mut store);
@@ -847,11 +842,22 @@ mod tests {
                     .accept_preparation(&job.operation_id, Some(&job.pool_id), 60, None)
                     .unwrap();
             }
-            assert_eq!(
-                store
-                    .treasury_observation_needed(&["pool".to_owned()])
-                    .unwrap(),
-                !publish_invalid
+            crate::rotation::test_capacity::declare_and_allocate!(
+                store,
+                "sibling",
+                crate::rotation::test_capacity::small_reserve("5"),
+                Some(U256::from(1_000_000u64)),
+                0
+            )
+            .unwrap();
+            let demand = store
+                .treasury_observation_demand(&["sibling".to_owned()], None)
+                .unwrap();
+            assert!(demand.reasons.contains(&TreasurySyncReason::WalletFunding));
+            assert!(
+                !demand
+                    .reasons
+                    .contains(&TreasurySyncReason::OutgoingTransaction)
             );
             assert!(
                 store
@@ -859,10 +865,7 @@ mod tests {
                     .is_err()
             );
             assert!(store.abandon_unprepared(&job.operation_id).is_err());
-            assert_eq!(
-                store.require_preparation_available().is_err(),
-                publish_invalid
-            );
+            assert!(store.require_preparation_available().is_err());
         }
     }
     #[test]
@@ -1031,13 +1034,14 @@ mod tests {
         assert_eq!(demand.formatted_wallets().as_deref(), Some("alpha,pool"));
         assert!(!demand.summary().contains("other pending"));
 
-        // Preparing the sibling's outgoing transaction serializes new funding
-        // claims behind that outgoing work, so only OutgoingTransaction applies.
+        // A sibling source can settle while an independent group needs ZEC.
         prepared(&mut store, &sibling, true);
         let demand = store.treasury_observation_demand(&both, None).unwrap();
-        assert_eq!(demand.reason_codes(), "outgoing_transaction");
-        assert_eq!(demand.formatted_wallets().as_deref(), Some("alpha"));
-        assert!(!demand.summary().contains("other pending"));
+        assert_eq!(
+            demand.reason_codes(),
+            "wallet_funding_insufficient_zec,outgoing_transaction"
+        );
+        assert_eq!(demand.formatted_wallets().as_deref(), Some("alpha,pool"));
 
         // Distinct task types preserve actionability order and task-count suffixes.
         let mut two = demand.clone();
@@ -1053,9 +1057,9 @@ mod tests {
         three.insert_reason(TreasurySyncReason::DirectReceive);
         assert_eq!(
             three.reason_codes(),
-            "wallet_funding_degraded_insufficient_zec,outgoing_transaction,direct_receive"
+            "wallet_funding_degraded_insufficient_zec,wallet_funding_insufficient_zec,outgoing_transaction,direct_receive"
         );
-        assert!(three.summary().ends_with("(+2 other pending tasks)"));
+        assert!(three.summary().ends_with("(+3 other pending tasks)"));
     }
     #[test]
     fn catalog_obstruction_accounts_for_replaceable_completed_reserve() {
@@ -1181,8 +1185,7 @@ mod tests {
             Some("treasury_insufficient_spendable_funds")
         );
 
-        // An in-flight prepared outgoing transaction (even on a sibling pool)
-        // clears the shortfall obstruction because treasury ZEC notes are shared.
+        // A sibling transaction does not establish spendability for this group.
         crate::rotation::test_capacity::declare_and_allocate!(
             store,
             "sibling",
@@ -1198,7 +1201,10 @@ mod tests {
             .find(|j| j.pool_name == "sibling")
             .unwrap();
         prepared(&mut store, &sibling, true);
-        assert_eq!(store.pool_funding_obstruction(&job.pool_id).unwrap(), None);
+        assert_eq!(
+            store.pool_funding_obstruction(&job.pool_id).unwrap(),
+            Some("treasury_insufficient_spendable_funds")
+        );
 
         // Confirming the sibling's spend clears stale InsufficientFunds (in case
         // a concurrent deposit arrived in the same scan) and wakes parked
@@ -1323,7 +1329,10 @@ mod tests {
                 Some(crate::rotation::error::FundingCondition::CostLimit),
             )
             .unwrap();
-        assert_eq!(store.pool_funding_obstruction(&job.pool_id).unwrap(), None);
+        assert_eq!(
+            store.pool_funding_obstruction(&job.pool_id).unwrap(),
+            Some("treasury_insufficient_spendable_funds")
+        );
         let policy_changes = store.capacity_changes(&policy_job.pool_id);
         let after_expiry_policy = policy_changes.notified();
         tokio::pin!(after_expiry_policy);
@@ -1907,7 +1916,10 @@ mod tests {
             )
             .unwrap();
         prepared(&mut store, &done_job, true);
-        assert_eq!(store.pool_funding_obstruction(&job.pool_id).unwrap(), None);
+        assert_eq!(
+            store.pool_funding_obstruction(&job.pool_id).unwrap(),
+            Some("treasury_insufficient_spendable_funds")
+        );
         let after_success = changes.notified();
         tokio::pin!(after_success);
         after_success.as_mut().enable();
@@ -1996,6 +2008,8 @@ mod tests {
             terms: serde_json::json!({}),
             authority: None,
             source_error: None,
+            source_closure: None,
+            first_disclosure_veto: None,
             address: None,
             quote: None,
             status: Some(serde_json::json!({ "provider": { "status": "SUCCESS" } })),
@@ -2014,7 +2028,10 @@ mod tests {
                 params![direct_id, payload],
             )
             .unwrap();
-        assert_eq!(store.pool_funding_obstruction(&job.pool_id).unwrap(), None);
+        assert_eq!(
+            store.pool_funding_obstruction(&job.pool_id).unwrap(),
+            Some("treasury_insufficient_spendable_funds")
+        );
         let after_direct = changes.notified();
         tokio::pin!(after_direct);
         after_direct.as_mut().enable();

@@ -1,5 +1,8 @@
 //! Display-only SDK proposals; no input ownership or executable terms escape.
-use super::{Treasury, native_recipient, send::source_proposal};
+use super::{
+    Treasury, balances::spendable_after_exclusions, native_recipient, send::source_proposal,
+};
+use crate::rotation::store::preparation::InputExclusions;
 use anyhow::{Result, ensure};
 use zcash_client_backend::zip321::{Payment, TransactionRequest};
 use zcash_keys::address::Address;
@@ -44,17 +47,24 @@ impl Treasury {
             .client
             .as_ref()
             .ok_or(FeePreviewUnavailable::Unavailable)?;
+        let exclusions = self.store.call(|store| store.input_exclusions()).await?;
         Ok(wallet_preview(
-            &mut *client.wallet().write().await,
+            &*client.wallet().read().await,
             target,
             amount,
+            &exclusions,
         ))
     }
 }
 
-fn wallet_preview(wallet: &mut LightWallet, target: FeeTarget, amount: u64) -> FeePreview {
-    let mut spendable_zatoshis = super::SnapshotBalances::read(wallet).spendable_shielded;
-    let fee = wallet_fee(wallet, target, amount).map_err(|error| {
+fn wallet_preview(
+    wallet: &LightWallet,
+    target: FeeTarget,
+    amount: u64,
+    exclusions: &InputExclusions,
+) -> FeePreview {
+    let mut spendable_zatoshis = spendable_after_exclusions(wallet, exclusions);
+    let fee = wallet_fee(wallet, target, amount, exclusions).map_err(|error| {
         error
             .downcast_ref::<FeePreviewUnavailable>()
             .copied()
@@ -71,7 +81,13 @@ fn wallet_preview(wallet: &mut LightWallet, target: FeeTarget, amount: u64) -> F
     }
 }
 
-fn wallet_fee(wallet: &mut LightWallet, target: FeeTarget, amount: u64) -> Result<u64> {
+fn wallet_fee(
+    wallet: &LightWallet,
+    target: FeeTarget,
+    amount: u64,
+    exclusions: &InputExclusions,
+) -> Result<u64> {
+    ensure!(!exclusions.unknown, FeePreviewUnavailable::Unavailable);
     let amount = Zatoshis::from_u64(amount)?;
     ensure!(amount > Zatoshis::ZERO, "preview amount must be positive");
     let chain = wallet.chain_type();
@@ -99,8 +115,8 @@ fn wallet_fee(wallet: &mut LightWallet, target: FeeTarget, amount: u64) -> Resul
         None,
         vec![],
     )?;
-    let proposal =
-        source_proposal(wallet, TransactionRequest::new(vec![payment])?).map_err(proposal_error)?;
+    let proposal = source_proposal(wallet, TransactionRequest::new(vec![payment])?, exclusions)
+        .map_err(proposal_error)?;
     // Use the same supported source shape as preparation, without accepting it.
     let step = proposal.steps().first();
     if proposal.steps().len() != 1
@@ -196,10 +212,20 @@ mod tests {
         // Debug also covers unsaved proposal and advisory-lock state. Never print this
         // representation; all wallet keys here are the public deterministic test seed.
         let before_ephemeral = format!("{wallet:?}");
-        let observation = wallet_preview(&mut wallet, FeeTarget::Native(recipient.clone()), 50_000);
+        let observation = wallet_preview(
+            &wallet,
+            FeeTarget::Native(recipient.clone()),
+            50_000,
+            &InputExclusions::default(),
+        );
         assert_eq!(observation.spendable_zatoshis, Some(500_000));
         assert_eq!(observation.fee, Ok(expected_native_fee));
-        let foreign = wallet_preview(&mut wallet, FeeTarget::NearDeposit, 50_000);
+        let foreign = wallet_preview(
+            &wallet,
+            FeeTarget::NearDeposit,
+            50_000,
+            &InputExclusions::default(),
+        );
         assert_eq!(foreign.spendable_zatoshis, observation.spendable_zatoshis);
         assert!(foreign.fee.unwrap() > 0);
         assert!(
@@ -216,28 +242,58 @@ mod tests {
     fn unavailable_fees_are_typed_and_do_not_fall_back_to_legacy_funds() {
         let mut wallet = SyntheticWalletBuilder::new(SEED).build();
         let recipient = native_address(&wallet);
-        let observed = wallet_preview(&mut wallet, FeeTarget::Native(recipient.clone()), 50_000);
+        let observed = wallet_preview(
+            &wallet,
+            FeeTarget::Native(recipient.clone()),
+            50_000,
+            &InputExclusions::default(),
+        );
         assert_eq!(observed.spendable_zatoshis, Some(0));
         assert_eq!(observed.fee, Err(FeePreviewUnavailable::InsufficientFunds));
-        let error = wallet_fee(&mut wallet, FeeTarget::Native(recipient), 50_000).unwrap_err();
+        let error = wallet_fee(
+            &wallet,
+            FeeTarget::Native(recipient),
+            50_000,
+            &InputExclusions::default(),
+        )
+        .unwrap_err();
         assert_eq!(
             error.downcast_ref::<FeePreviewUnavailable>(),
             Some(&FeePreviewUnavailable::InsufficientFunds)
         );
         wallet.sync_state = pepper_sync::wallet::SyncState::new();
-        let observed = wallet_preview(&mut wallet, FeeTarget::NearDeposit, 50_000);
+        let observed = wallet_preview(
+            &wallet,
+            FeeTarget::NearDeposit,
+            50_000,
+            &InputExclusions::default(),
+        );
         assert_eq!(observed.spendable_zatoshis, None);
         assert_eq!(observed.fee, Err(FeePreviewUnavailable::ScanRequired));
-        let error = wallet_fee(&mut wallet, FeeTarget::NearDeposit, 50_000).unwrap_err();
+        let error = wallet_fee(
+            &wallet,
+            FeeTarget::NearDeposit,
+            50_000,
+            &InputExclusions::default(),
+        )
+        .unwrap_err();
         assert_eq!(
             error.downcast_ref::<FeePreviewUnavailable>(),
             Some(&FeePreviewUnavailable::ScanRequired)
         );
 
-        let mut legacy = SyntheticWalletBuilder::new(SEED)
+        let legacy = SyntheticWalletBuilder::new(SEED)
             .orchard_note(500_000)
             .build();
-        assert!(wallet_fee(&mut legacy, FeeTarget::NearDeposit, 50_000).is_err());
+        assert!(
+            wallet_fee(
+                &legacy,
+                FeeTarget::NearDeposit,
+                50_000,
+                &InputExclusions::default()
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -245,28 +301,48 @@ mod tests {
         let mut wallet = SyntheticWalletBuilder::new(SEED)
             .ironwood_note(500_000)
             .build();
-        let before = wallet_preview(&mut wallet, FeeTarget::NearDeposit, 50_000);
+        let before = wallet_preview(
+            &wallet,
+            FeeTarget::NearDeposit,
+            50_000,
+            &InputExclusions::default(),
+        );
         assert_eq!(before.spendable_zatoshis, Some(500_000));
         assert!(before.fee.is_ok());
         let saved = std::mem::replace(
             &mut wallet.sync_state,
             pepper_sync::wallet::SyncState::new(),
         );
-        let missing = wallet_preview(&mut wallet, FeeTarget::NearDeposit, 50_000);
+        let missing = wallet_preview(
+            &wallet,
+            FeeTarget::NearDeposit,
+            50_000,
+            &InputExclusions::default(),
+        );
         assert_eq!(missing.spendable_zatoshis, None);
         assert_eq!(missing.fee, Err(FeePreviewUnavailable::ScanRequired));
         wallet.sync_state = saved;
-        let restored = wallet_preview(&mut wallet, FeeTarget::NearDeposit, 50_000);
+        let restored = wallet_preview(
+            &wallet,
+            FeeTarget::NearDeposit,
+            50_000,
+            &InputExclusions::default(),
+        );
         assert_eq!(restored.spendable_zatoshis, before.spendable_zatoshis);
         assert_eq!(restored.fee, before.fee);
     }
 
     #[test]
     fn balance_survives_unavailable_fee_with_a_static_safe_reason() {
-        let mut wallet = SyntheticWalletBuilder::new(SEED)
+        let wallet = SyntheticWalletBuilder::new(SEED)
             .ironwood_note(500_000)
             .build();
-        let observation = wallet_preview(&mut wallet, FeeTarget::NearDeposit, u64::MAX);
+        let observation = wallet_preview(
+            &wallet,
+            FeeTarget::NearDeposit,
+            u64::MAX,
+            &InputExclusions::default(),
+        );
         assert_eq!(observation.spendable_zatoshis, Some(500_000));
         assert_eq!(observation.fee, Err(FeePreviewUnavailable::Unavailable));
         assert_eq!(observation.fee.unwrap_err().to_string(), "unavailable");
@@ -290,7 +366,13 @@ mod tests {
             Some(Address::Transparent(_))
         ));
         let before = super::super::snapshot_wallet(&mut wallet).unwrap().0;
-        let error = wallet_fee(&mut wallet, FeeTarget::Native(encoded), 50_000).unwrap_err();
+        let error = wallet_fee(
+            &wallet,
+            FeeTarget::Native(encoded),
+            50_000,
+            &InputExclusions::default(),
+        )
+        .unwrap_err();
         assert_eq!(
             error.downcast_ref::<FeePreviewUnavailable>(),
             Some(&FeePreviewUnavailable::Unsupported)

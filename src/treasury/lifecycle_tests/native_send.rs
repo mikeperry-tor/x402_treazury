@@ -197,6 +197,7 @@ async fn native_self_payment_enforces_actual_total_cap_and_confirms() {
             assert_eq!(s.operation(&id)?.submission, "CONFIRMED");
             assert_eq!(s.prepared_bytes(&id)?.as_slice(), original);
             assert!(!s.operation_pending(&id)?);
+            assert!(!s.input_exclusions()?.notes.is_empty());
             Ok(())
         })
         .await

@@ -535,7 +535,7 @@ async fn retrying_observations_are_debug_and_operator_requirements_warn_without_
                         .find(|path| path.job.id == job.id)
                         .unwrap();
                     assert_eq!(
-                        matches!(path.disposition(false), StartupDisposition::Obstructed(_)),
+                        matches!(path.disposition(), StartupDisposition::Obstructed(_)),
                         assessment == TreasuryFunds::Shortfall,
                         "unknown or pending funds must not stop bootstrap"
                     );
@@ -552,10 +552,7 @@ async fn retrying_observations_are_debug_and_operator_requirements_warn_without_
                         .into_iter()
                         .find(|path| path.job.id == job.id)
                         .unwrap();
-                    assert_eq!(
-                        path.disposition(false),
-                        StartupDisposition::DestinationReady
-                    );
+                    assert_eq!(path.disposition(), StartupDisposition::DestinationReady);
                     assert_eq!(s.funding_jobs()?.len(), 2);
                     assert!(s.status()?.treasury_operations.is_empty());
                     assert!(!s.status()?.outgoing_pending);

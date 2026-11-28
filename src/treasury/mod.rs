@@ -566,7 +566,7 @@ impl Treasury {
         let expected = self.revision;
         self.revision = self
             .store
-            .call(move |s| s.save_sync_snapshot(expected, &bytes, Some(observation)))
+            .call(move |s| s.save_sync_status(expected, &bytes, Some(observation)))
             .await?;
         Ok(())
     }
@@ -708,6 +708,9 @@ impl Treasury {
             self.reusable_sync_revision = Some(self.revision);
             self.last_completed_sync_revision = Some(self.revision);
             self.maintain_after_scan(stop).await;
+            if stop.is_cancelled() {
+                self.reusable_sync_revision = None;
+            }
             log_sync_progress(height, &context, true);
         } else {
             tracing::debug!("treasury sync: wallet checkpoint saved after interruption or failure");

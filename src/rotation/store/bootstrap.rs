@@ -16,8 +16,6 @@ pub(crate) struct StartupGroup {
     pub serving_ready: bool,
     /// Enabled current claims are funded and structurally bound.
     pub inventory_ready: bool,
-    /// Treasury-wide owned source work is a wait, not proof of capital exhaustion.
-    pub treasury_source_pending: bool,
     pub claims: Vec<StartupClaim>,
 }
 
@@ -48,7 +46,7 @@ pub(crate) enum StartupDisposition {
 impl StartupPath {
     /// Interpret committed obligations and typed current-process observations;
     /// this does not transition jobs, quote, forecast input cost, or authorize work.
-    pub(crate) fn disposition(&self, treasury_source_pending: bool) -> StartupDisposition {
+    pub(crate) fn disposition(&self) -> StartupDisposition {
         use StartupDisposition::*;
         if self.destination_ready {
             return DestinationReady;
@@ -98,14 +96,9 @@ impl StartupPath {
                 Condition::CostLimit | Condition::AmountLimit | Condition::AuthenticationRequired,
             ) => "funding_policy_requires_review",
             Some(Condition::EvidenceInvalid) => "funding_evidence_requires_review",
-            Some(Condition::InsufficientFunds) if !treasury_source_pending => {
-                "treasury_insufficient_spendable_funds"
-            }
+            Some(Condition::InsufficientFunds) => "treasury_insufficient_spendable_funds",
             _ => {
-                return if !never_disclosed
-                    && !closed_expired
-                    && (self.facts.accepted_quote || treasury_source_pending)
-                {
+                return if !never_disclosed && !closed_expired && self.facts.accepted_quote {
                     Waiting
                 } else {
                     Actionable
@@ -236,11 +229,6 @@ impl Store {
                 serving_ready: enabled && serving_ready,
                 inventory_ready: enabled && inventory_ready,
                 claims,
-                treasury_source_pending: self.db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM outgoing WHERE state='PREPARED')",
-                    [],
-                    |row| row.get(0),
-                )?,
             });
         }
         Ok(result)
@@ -261,7 +249,7 @@ impl Store {
         }
         let mut blocked = Vec::new();
         for path in paths {
-            match path.disposition(group.treasury_source_pending) {
+            match path.disposition() {
                 StartupDisposition::Obstructed(reason) => {
                     if blocked.len() < 8 {
                         blocked.push((path.job.id, reason));
@@ -393,11 +381,18 @@ mod tests {
                 )
                 .unwrap();
             // Before reconstruction, the accepted live calculation still owns its result.
+            assert!(store.input_exclusions().unwrap().unknown);
             assert_eq!(
-                store.startup_path(&job.id).unwrap().disposition(false),
+                store.startup_path(&job.id).unwrap().disposition(),
                 StartupDisposition::Waiting
             );
             store.close_unpublished_preparations().unwrap();
+            assert!(!store.input_exclusions().unwrap().unknown);
+            assert!(
+                store
+                    .require_unstarted_preparation(&job.operation_id)
+                    .is_err()
+            );
             if disabled {
                 store.pause_new_funding();
             }
@@ -406,7 +401,7 @@ mod tests {
             assert!(path.facts.provider_incomplete && path.facts.source_submission.is_none());
 
             assert_eq!(
-                path.disposition(false),
+                path.disposition(),
                 if disabled {
                     StartupDisposition::Obstructed("funding_disabled")
                 } else {
@@ -431,7 +426,7 @@ mod tests {
                 .record_provider_outcome(&job.id, &job.operation_id, &SwapStatus::Success, 2)
                 .unwrap();
             assert_eq!(
-                store.startup_path(&job.id).unwrap().disposition(false),
+                store.startup_path(&job.id).unwrap().disposition(),
                 StartupDisposition::Waiting
             );
         }
@@ -466,7 +461,7 @@ mod tests {
         assert!(path.facts.source_never_disclosed());
         assert!(!path.facts.preparation_accepted);
 
-        assert_eq!(path.disposition(false), StartupDisposition::Actionable);
+        assert_eq!(path.disposition(), StartupDisposition::Actionable);
         assert_eq!(
             store.funding_job(&job.id).unwrap().unwrap().operation_id,
             job.operation_id
@@ -592,12 +587,12 @@ mod tests {
         path.facts.source_closed = true;
         path.facts.source_pending = false;
         path.facts.source_submission = Some("EXPIRED".into());
-        assert_eq!(path.disposition(false), StartupDisposition::Actionable);
+        assert_eq!(path.disposition(), StartupDisposition::Actionable);
         path.facts.source_pending = true;
         path.facts.source_closed = false;
         path.facts.source_submission = Some("UNKNOWN".into());
         assert_eq!(
-            path.disposition(false),
+            path.disposition(),
             StartupDisposition::Waiting,
             "a canonical correction restores the original observation owner"
         );
@@ -708,7 +703,7 @@ mod tests {
                             .unwrap(),
                         retry_allowed
                     );
-                    assert_eq!(path.disposition(false), StartupDisposition::Waiting);
+                    assert_eq!(path.disposition(), StartupDisposition::Waiting);
                     assert_eq!(
                         store.prepared_bytes(&job.operation_id).unwrap().as_slice(),
                         raw.as_slice()
@@ -820,7 +815,7 @@ mod tests {
         assert!(path.facts.claim_fulfilled && path.facts.credit_needed());
         assert!(!path.facts.provider_success && !path.facts.new_funding_allowed);
         assert_eq!(path.job.operation_id, current.operation_id);
-        assert_eq!(path.disposition(false), StartupDisposition::Waiting);
+        assert_eq!(path.disposition(), StartupDisposition::Waiting);
         assert!(store.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM funding_recovery WHERE job_id=?1 AND operation_id=?2)",
             params![old.id, old.operation_id], |r| r.get::<_, bool>(0)
@@ -1085,14 +1080,9 @@ mod tests {
             })
             .unwrap();
         assert!(matches!(
-            insufficient.disposition(false),
+            insufficient.disposition(),
             StartupDisposition::Obstructed("treasury_insufficient_spendable_funds")
         ));
-        assert_eq!(
-            insufficient.disposition(true),
-            StartupDisposition::Waiting,
-            "another owned reservation can resolve; not exhaustion"
-        );
         store
             .defer_funding(
                 &jobs[0].id,

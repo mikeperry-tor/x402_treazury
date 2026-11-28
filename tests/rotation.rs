@@ -14,7 +14,22 @@ use x402_treazury::network;
 mod consume_reserve;
 #[path = "support/rpc_evidence.rs"]
 mod rpc_evidence;
-use x402_treazury::rotation::store::{Store, StoreHandle, status};
+use x402_treazury::rotation::store::{
+    Store, StoreHandle,
+    preparation::{CalculationInputs, InputPool, OwnedInput},
+    status,
+};
+
+fn ironwood_input(index: u32) -> Option<CalculationInputs> {
+    Some(CalculationInputs {
+        destination: "fixture deposit".into(),
+        inputs: vec![OwnedInput {
+            pool: InputPool::Ironwood,
+            txid: format!("{:064x}", 1),
+            output_index: index,
+        }],
+    })
+}
 fn create(dir: &Path) -> Store {
     consume_reserve::install_trust();
     Store::create(
@@ -199,12 +214,18 @@ fn source_accounting_and_prepared_send_survive_restart_without_duplicate_work() 
         0
     )
     .unwrap();
-    s.accept_preparation("op-a", Some(&a), 60, None).unwrap();
-    s.accept_preparation("op-a", Some(&a), 60, None).unwrap();
-    assert!(s.accept_preparation("op-a", Some(&b), 60, None).is_err());
-    s.accept_preparation("independent", Some(&b), 50, None)
+    s.accept_preparation("op-a", Some(&a), 60, ironwood_input(0))
         .unwrap();
-    s.accept_preparation("op-b", Some(&b), 40, None).unwrap();
+    s.accept_preparation("op-a", Some(&a), 60, ironwood_input(0))
+        .unwrap();
+    assert!(
+        s.accept_preparation("op-a", Some(&b), 60, ironwood_input(0))
+            .is_err()
+    );
+    s.accept_preparation("independent", Some(&b), 50, ironwood_input(1))
+        .unwrap();
+    s.accept_preparation("op-b", Some(&b), 40, ironwood_input(2))
+        .unwrap();
     assert!(s.require_unstarted_preparation("op-a").is_err());
     assert!(s.require_unstarted_preparation("op-b").is_err());
     assert_eq!(
@@ -212,9 +233,9 @@ fn source_accounting_and_prepared_send_survive_restart_without_duplicate_work() 
             .unwrap(),
         2
     );
-    assert!(s.prepare("op-b", 2, b"other", b"other-tx").is_err());
+    assert!(s.prepare("op-b", 1, b"other", b"other-tx").is_err());
     assert!(
-        s.accept_preparation("blocked-after-raw", Some(&b), 40, None)
+        s.accept_preparation("blocked-after-raw", Some(&b), 40, ironwood_input(0))
             .is_err()
     );
     assert_eq!(s.snapshot().unwrap().0, 2);
@@ -237,8 +258,10 @@ fn source_accounting_and_prepared_send_survive_restart_without_duplicate_work() 
     assert!(s.require_unstarted_preparation("op-b").is_err());
     s.confirm_spend("op-a").unwrap();
     s.confirm_spend("op-a").unwrap();
-    s.accept_preparation("op-a", Some(&a), 60, None).unwrap();
-    s.accept_preparation("op-b", Some(&b), 40, None).unwrap();
+    s.accept_preparation("op-a", Some(&a), 60, ironwood_input(0))
+        .unwrap();
+    s.accept_preparation("op-b", Some(&b), 40, ironwood_input(2))
+        .unwrap();
     assert_eq!(s.prepare("op-b", 2, b"post-second", b"tx-b").unwrap(), 3);
 }
 #[tokio::test]
@@ -283,8 +306,8 @@ async fn concurrent_pool_requests_and_source_result_publications_serialize() {
         .await
         .unwrap();
     let (a, b) = tokio::join!(
-        handle.call(move |s| s.accept_preparation("a", Some(&pool), 60, None)),
-        h.call(move |s| s.accept_preparation("b", Some(&other), 60, None))
+        handle.call(move |s| s.accept_preparation("a", Some(&pool), 60, ironwood_input(0))),
+        h.call(move |s| s.accept_preparation("b", Some(&other), 60, ironwood_input(1)))
     );
     a.unwrap();
     b.unwrap();
@@ -298,8 +321,8 @@ async fn concurrent_pool_requests_and_source_result_publications_serialize() {
         .await
         .unwrap();
     // These are durable result publications, not concurrent SDK calculations.
-    // Accepted intents are audit-only; actual raw ownership and snapshot CAS
-    // prevent a second result from replacing the committed wallet state.
+    // The snapshot revision prevents publishing both results over the same
+    // original wallet state, even when each operation owns different inputs.
     let (a, b) = tokio::join!(
         handle.call(|s| s.prepare("a", 1, b"post-a", b"raw-a")),
         h.call(|s| s.prepare("b", 1, b"post-b", b"raw-b")),
@@ -320,7 +343,17 @@ async fn concurrent_pool_requests_and_source_result_publications_serialize() {
             assert_eq!(s.prepared_bytes(winner)?.as_slice(), raw);
             assert!(s.prepared_bytes(loser).is_err());
             assert!(s.operation_pending(winner)?);
-            assert!(s.accept_preparation("third", None, 1, None).is_err());
+            assert!(
+                s.accept_preparation("third", None, 1, ironwood_input(0))
+                    .is_err()
+            );
+            s.prepare(
+                loser,
+                2,
+                b"winning snapshot with second result",
+                b"second raw",
+            )?;
+            assert!(s.operation_pending(loser)?);
             Ok(())
         })
         .await
@@ -549,10 +582,7 @@ fn sync_checkpoints_are_atomic_without_a_local_capacity_gate() {
         .unwrap();
     s.save_sync_snapshot(5, b"still-pending", Some(ready))
         .unwrap();
-    assert_eq!(
-        s.require_preparation_available().unwrap_err().to_string(),
-        "treasury_send_pending"
-    );
+    assert!(s.require_preparation_available().is_err());
     s.confirm_spend("outgoing").unwrap();
     s.set_sync_phase(SyncPhase::Offline).unwrap();
     assert!(s.require_preparation_available().is_ok());
@@ -924,14 +954,21 @@ fn accepted_calculation_survives_reopen_without_local_balance_or_day_policy() {
     let mut s = create(dir.path());
     let id = s.id().to_owned();
     assert!(s.require_preparation_available().is_ok());
-    s.accept_preparation("pending", None, 90, None).unwrap();
+    s.accept_preparation("pending", None, 90, ironwood_input(0))
+        .unwrap();
     assert!(s.require_preparation_available().is_ok());
     assert!(s.abandon_unprepared("pending").is_err());
     drop(s);
     let mut s = Store::open(&dir.path().join("state"), &dir.path().join("key"), &id).unwrap();
     assert!(!s.status().unwrap().outgoing_pending);
-    assert!(s.accept_preparation("another", None, 1, None).is_ok());
-    assert!(s.accept_preparation("pending", None, 91, None).is_err());
+    assert!(
+        s.accept_preparation("another", None, 1, ironwood_input(1))
+            .is_ok()
+    );
+    assert!(
+        s.accept_preparation("pending", None, 91, ironwood_input(0))
+            .is_err()
+    );
     assert!(s.abandon_unprepared("pending").is_err());
     let db = rusqlite::Connection::open(dir.path().join("state/state.sqlite")).unwrap();
     assert_eq!(

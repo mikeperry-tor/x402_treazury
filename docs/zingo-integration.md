@@ -125,9 +125,9 @@ sync launchers, migration transmitters, price fetchers, or nym workers.
   and calls `clear_proposal` after releasing the wallet guard.
 - Retries only local Store publication on transient failure (never recalculating
   or disclosing without a committed outgoing journal). After a crash, exclusive
-  offline reconstruction can close an unpublished calculation only when both
-  outgoing and factual transaction journals are absent, marking the reset in
-  `funding_quote_refreshes`.
+  offline reconstruction can close an unpublished calculation when the
+  outgoing journal, factual transaction, and prior confirmation or expiry
+  records are absent. It marks the reset in `funding_quote_refreshes`.
 
 ## Remaining Pepper responsibilities
 
@@ -240,9 +240,9 @@ uses `minreq` 2 and legacy `rustls` 0.21).
   OVK-recovered Ironwood output against the recipient and amount (`OvkPolicy::Sender`
   excludes implicit change from outgoing inventory). Optional `max_send_zec`
   checks principal plus SDK network fee at proposal and publication.
-- **Previews:** Reuse the Ironwood-only proposal and SDK `total_fee` with
-  `lock_inputs = None`, then discard the proposal without saving snapshots or
-  reserving inputs. When the proposal reports `ScanRequired`, preview reports
+- **Previews:** Reuse the Ironwood-only input exclusions and SDK `total_fee`,
+  then discard the proposal without saving snapshots or reserving inputs.
+  When the proposal reports `ScanRequired`, preview reports
   unknown spendability instead of the SDK's fallback zero. Foreign previews
   estimate fees against an internal transparent-output shape and an existing
   shielded refund receiver without creating persistent bindings.

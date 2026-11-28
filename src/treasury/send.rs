@@ -4,6 +4,7 @@ mod proving_tests;
 use super::{SyncPhase, Treasury, TreasuryObservationDemand, TreasurySyncReason, prover};
 use crate::rotation::{
     base::now,
+    store::preparation::{InputExclusions, InputFenceError},
     transaction::{
         BroadcastTransaction, PrepareRequest, PreparedTransaction, SubmissionOutcome,
         TransactionFacts, TransactionPreparer, TransactionPresence, TransactionSubmission,
@@ -11,9 +12,28 @@ use crate::rotation::{
 };
 use anyhow::{Context, Result, ensure};
 use pepper_sync::wallet::{OutgoingNoteInterface, WalletTransaction};
+use zcash_client_backend::{
+    data_api::{
+        AccountMeta, ChangeReceivers, InputSource, NoteFilter, ReceivedNotes, TargetValue,
+        WalletRead,
+        locking::LockFilter,
+        wallet::{
+            ConfirmationsPolicy, TargetHeight,
+            input_selection::{GreedyInputSelector, InputSelector, SpendPolicy},
+        },
+    },
+    wallet::{Note, ReceivedNote},
+    zip321::TransactionRequest,
+};
 use zcash_keys::address::Address;
 use zcash_protocol::value::Zatoshis;
+use zcash_protocol::{ShieldedPool, TxId, consensus::BlockHeight};
 use zingo_netutils::Indexer;
+use zingolib::wallet::{
+    LightWallet,
+    error::{ProposeSendError, WalletError},
+    output::OutputRef,
+};
 
 pub(super) type DepositProposal = zcash_client_backend::proposal::Proposal<
     zcash_primitives::transaction::fees::zip317::FeeRule,
@@ -124,46 +144,152 @@ fn validate_calculated_payment(
     Ok(())
 }
 
+pub(super) struct ExcludingInputSource<'a> {
+    pub(super) wallet: &'a LightWallet,
+    pub(super) exclusions: &'a InputExclusions,
+}
+
+impl ExcludingInputSource<'_> {
+    fn merged_exclusions(&self, exclude: &[OutputRef]) -> Vec<OutputRef> {
+        exclude
+            .iter()
+            .chain(&self.exclusions.notes)
+            .copied()
+            .collect()
+    }
+}
+
+impl InputSource for ExcludingInputSource<'_> {
+    type Error = WalletError;
+    type AccountId = zip32::AccountId;
+    type NoteRef = OutputRef;
+
+    fn get_spendable_note(
+        &self,
+        txid: &TxId,
+        protocol: ShieldedPool,
+        index: u32,
+        target_height: TargetHeight,
+        lock_filter: LockFilter<'_>,
+    ) -> std::result::Result<Option<ReceivedNote<OutputRef, Note>>, WalletError> {
+        Ok(self
+            .wallet
+            .get_spendable_note(txid, protocol, index, target_height, lock_filter)?
+            .filter(|note| !self.exclusions.notes.contains(note.internal_note_id())))
+    }
+
+    fn anchor_computable(
+        &self,
+        protocol: ShieldedPool,
+        height: BlockHeight,
+    ) -> std::result::Result<bool, WalletError> {
+        self.wallet.anchor_computable(protocol, height)
+    }
+
+    fn select_spendable_notes(
+        &self,
+        account: zip32::AccountId,
+        target: TargetValue,
+        sources: &[ShieldedPool],
+        target_height: TargetHeight,
+        confirmations: ConfirmationsPolicy,
+        exclude: &[OutputRef],
+        lock_filter: LockFilter<'_>,
+    ) -> std::result::Result<ReceivedNotes<OutputRef>, WalletError> {
+        let exclude = self.merged_exclusions(exclude);
+        self.wallet.select_spendable_notes(
+            account,
+            target,
+            sources,
+            target_height,
+            confirmations,
+            &exclude,
+            lock_filter,
+        )
+    }
+
+    fn select_unspent_notes(
+        &self,
+        account: zip32::AccountId,
+        sources: &[ShieldedPool],
+        target_height: TargetHeight,
+        exclude: &[OutputRef],
+        lock_filter: LockFilter<'_>,
+    ) -> std::result::Result<ReceivedNotes<OutputRef>, WalletError> {
+        let exclude = self.merged_exclusions(exclude);
+        self.wallet
+            .select_unspent_notes(account, sources, target_height, &exclude, lock_filter)
+    }
+
+    fn get_change_receivers(
+        &self,
+        account: zip32::AccountId,
+    ) -> std::result::Result<ChangeReceivers, WalletError> {
+        self.wallet.get_change_receivers(account)
+    }
+
+    fn get_account_metadata(
+        &self,
+        account: zip32::AccountId,
+        selector: &NoteFilter,
+        target_height: TargetHeight,
+        exclude: &[OutputRef],
+        lock_filter: LockFilter<'_>,
+    ) -> std::result::Result<AccountMeta, WalletError> {
+        let exclude = self.merged_exclusions(exclude);
+        self.wallet
+            .get_account_metadata(account, selector, target_height, &exclude, lock_filter)
+    }
+}
+
+pub(super) fn source_confirmations(wallet: &LightWallet) -> ConfirmationsPolicy {
+    ConfirmationsPolicy::new_symmetrical(wallet.wallet_settings.min_confirmations, false)
+}
+
 pub(super) fn source_proposal(
-    wallet: &mut zingolib::wallet::LightWallet,
-    request: zcash_client_backend::zip321::TransactionRequest,
-) -> std::result::Result<DepositProposal, zingolib::wallet::error::ProposeSendError> {
+    wallet: &LightWallet,
+    request: TransactionRequest,
+    exclusions: &InputExclusions,
+) -> std::result::Result<DepositProposal, ProposeSendError> {
     use zcash_client_backend::{
-        data_api::wallet::{
-            ConfirmationsPolicy,
-            input_selection::{GreedyInputSelector, SpendPolicy},
-        },
+        data_api::error::Error,
         fees::{DustAction, DustOutputPolicy},
     };
     let chain = wallet.chain_type();
-    let confirmations =
-        ConfirmationsPolicy::new_symmetrical(wallet.wallet_settings.min_confirmations, false);
-    let selector = GreedyInputSelector::new();
+    let confirmations = source_confirmations(wallet);
+    let (target, anchor) = wallet
+        .get_target_and_anchor_heights(confirmations.trusted())
+        .map_err(|error| ProposeSendError::Proposal(Error::DataSource(error)))?
+        .ok_or(ProposeSendError::Proposal(Error::ScanRequired))?;
+    let migration = wallet.pool_migration_params(&chain);
+    let inputs = ExcludingInputSource { wallet, exclusions };
     let strategy = zcash_client_backend::fees::zip317::SingleOutputChangeStrategy::new(
         zcash_primitives::transaction::fees::zip317::FeeRule::standard(),
         Some(zcash_protocol::memo::MemoBytes::empty()),
-        zcash_protocol::ShieldedPool::Ironwood,
+        ShieldedPool::Ironwood,
         DustOutputPolicy::new(DustAction::AllowDustChange, None),
     );
-    zcash_client_backend::data_api::wallet::propose_transfer::<
-        _,
-        _,
-        _,
-        _,
-        zingolib::wallet::error::WalletError,
-    >(
-        wallet,
-        &chain,
-        zip32::AccountId::ZERO,
-        &selector,
-        &strategy,
-        request,
-        confirmations,
-        &SpendPolicy::shielded_pools([zcash_protocol::ShieldedPool::Ironwood]),
-        None,
-        None,
-    )
-    .map_err(zingolib::wallet::error::ProposeSendError::Proposal)
+    // An Ironwood-only policy cannot use the transfer helper's Orchard
+    // migration proposal. Retain its ordinary selection and size checks.
+    let proposal = GreedyInputSelector::new()
+        .propose_transaction(
+            &chain,
+            &inputs,
+            target,
+            anchor,
+            &migration,
+            confirmations,
+            zip32::AccountId::ZERO,
+            request,
+            &strategy,
+            &SpendPolicy::shielded_pools([ShieldedPool::Ironwood]),
+            None,
+        )
+        .map_err(|error| ProposeSendError::Proposal(error.into()))?;
+    proposal
+        .check_transaction_size()
+        .map_err(|error| ProposeSendError::Proposal(error.into()))?;
+    Ok(proposal.with_proposed_version(None))
 }
 
 fn calculate_deposit(
@@ -297,16 +423,28 @@ impl Treasury {
         let identity = crate::network::IsolationId::treasury(&treasury_id);
         // SDK selection is local. Capital waiting must not probe tips between
         // shared scan ticks merely to learn that spendable funds are unchanged.
-        let direct_replacement = if stop.is_none() && request.managed_funding.is_some() {
+        let standalone_scan = if stop.is_none() {
             let id = request.operation_id.clone();
+            let managed = request.managed_funding.is_some();
             self.store
-                .call(move |s| Ok(!s.superseded_funding_sources(&id, "")?.is_empty()))
+                .call(move |s| {
+                    Ok(s.has_confirmed_source_for_reconciliation()?
+                        || managed && !s.superseded_funding_sources(&id, "")?.is_empty())
+                })
                 .await?
         } else {
             false
         };
-        let replacement_stop = direct_replacement.then(tokio_util::sync::CancellationToken::new);
-        let stop = stop.or(replacement_stop.as_ref());
+        let standalone_stop = standalone_scan.then(tokio_util::sync::CancellationToken::new);
+        let stop = stop.or(standalone_stop.as_ref());
+        if let Some(stop) = standalone_stop.as_ref()
+            && self
+                .store
+                .call(|s| Ok(s.source_input_reconciliation_pending()))
+                .await?
+        {
+            self.scan_for_preparation(stop).await?;
+        }
         let mut selected = self.select_deposit(&request, amount).await?;
         if let Some(stop) = stop {
             let validation = self.can_reuse_sync(stop).await;
@@ -433,6 +571,15 @@ impl Treasury {
         DepositProposal,
         zingolib::lightclient::sync::SyncPauseGuard,
     )> {
+        let exclusions = self
+            .store
+            .call(|store| store.input_exclusions())
+            .await
+            .map_err(|error| error.context(crate::rotation::transaction::PreparationDeferred))?;
+        if exclusions.unknown {
+            return Err(anyhow::Error::new(InputFenceError::UnreadableManifest)
+                .context(crate::rotation::transaction::PreparationDeferred));
+        }
         // SyncSession returns an offline client after stopping its isolated
         // runtime; create/open/reconstruction also restore offline clients.
         // Only that session launches SDK sync, so no scan can race selection.
@@ -452,8 +599,9 @@ impl Treasury {
             .pause_sync_scoped()
             .map_err(|_| anyhow::anyhow!("cannot pause sync"))?;
         let proposal = source_proposal(
-            &mut *client.wallet().write().await,
-            zcash_client_backend::zip321::TransactionRequest::new(vec![payment])?,
+            &*client.wallet().read().await,
+            TransactionRequest::new(vec![payment])?,
+            &exclusions,
         );
         let proposal = match proposal {
             Ok(proposal) => proposal,
@@ -466,6 +614,7 @@ impl Treasury {
                     &*client.wallet().read().await,
                     self.reusable_sync_revision == Some(self.revision),
                     required.into_u64(),
+                    &exclusions,
                 );
                 let mut error =
                     anyhow::Error::new(crate::rotation::error::FundingCondition::InsufficientFunds)

@@ -11,6 +11,7 @@ use zeroize::Zeroizing;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoveryEvidenceError {
     ExpiryNotBuried,
+    HistoricalConfirmation,
     TipLag,
     StaleSync,
     TransactionMismatch,
@@ -22,6 +23,7 @@ impl std::fmt::Display for RecoveryEvidenceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::ExpiryNotBuried => "transaction expiry not buried",
+            Self::HistoricalConfirmation => "saved confirmation awaits canonical closure",
             Self::TipLag => "expiry recovery requires zero observed tip lag; synchronize again before releasing reservations",
             Self::StaleSync => "expiry recovery sync stale",
             Self::TransactionMismatch => "wallet transaction identity differs from the authenticated original",
@@ -122,7 +124,10 @@ impl PreparedTransaction {
             store.operation_pending(operation_id)?,
             "transaction is not pending"
         );
-        let facts = store.operation_facts(operation_id)?;
+        let mut facts = store.operation_facts(operation_id)?;
+        if let Some(facts) = &mut facts {
+            store.bind_direct_source_deadline(operation_id, facts, false)?;
+        }
         let raw = store.prepared_bytes(operation_id)?;
         let identity = if store.supports_signed_network_source(operation_id, &raw) {
             match store.direct_operation_identity(operation_id)? {

@@ -1032,8 +1032,8 @@ mod tests {
                         && facts.initial_credit_recorded
                         && facts.source_pending
                 );
-                assert!(s.require_preparation_available().is_err());
-                Ok(())
+                assert!(!s.input_exclusions()?.notes.is_empty());
+                s.require_preparation_available()
             })
             .await
             .unwrap();

@@ -115,8 +115,18 @@ signed-byte journal with managed funding.
   null observation means status shows the saved source journal. Foreign sends
   track source confirmation and NEAR delivery independently. Disconnects,
   disablement, and restarts preserve accepted work and transport identity.
-  Uncertain submission, expiry, or refund never triggers an automatic
-  replacement send.
+  Status reports a `never_disclosed` reason when reconstruction finds an
+  accepted input intent with no signed journal or transaction record, or when
+  a foreign quote expires before preparation. Both outcomes preserve the
+  request ID and any saved quote. Valid unstarted sends can resume after
+  restart. The first bound terminal provider outcome blocks input acceptance
+  and first disclosure even if the provider later reports a pending status.
+  If a later scan removes a direct send's confirmation, the source journal
+  retains its confirmation history and the original inputs stay reserved
+  until the transaction is confirmed again or verified past signed expiry.
+  Signed transactions stay in their journal for confirmation or expiry checks.
+  Submission uses the saved quote deadline. Status marks invalid saved source
+  bindings with `binding_invalid`, and discovery continues for other operations.
 
 ## Funding limits and fees
 
@@ -410,9 +420,11 @@ auto-creating another transfer.
 
 - **Journal before disclosure:** Exact selected inputs commit before
   calculation; completed snapshots and signed bytes commit before broadcast
-  authority is granted. A pending signed original keeps a durable source-work
-  fence until closure (protecting against a full SDK rescan clearing pending
-  SDK records).
+  authority is granted. Each open calculation or signed original reserves its
+  selected inputs until source closure, including after a full SDK rescan.
+  Other preparations can use disjoint Ironwood notes. An unreadable input
+  manifest stops new preparation until the original can be identified or
+  closed, while observation and publication of accepted work continue.
 - **Unpublished calculation recovery:** After exclusive offline SDK
   reconstruction with no live calculation owned, a calculation with neither
   outgoing nor factual transaction journals closes automatically and archives a

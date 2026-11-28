@@ -142,7 +142,7 @@ mod tests {
                         destination: "original destination".into(),
                         inputs: vec![crate::rotation::store::preparation::OwnedInput {
                             pool: crate::rotation::store::preparation::InputPool::Orchard,
-                            txid: "original input".into(),
+                            txid: format!("{:064x}", 1),
                             output_index: 7,
                         }],
                     }),
@@ -172,8 +172,8 @@ mod tests {
                 );
                 let inputs = s.prepared_inputs("uncertain")?;
                 assert_eq!(
-                    (inputs[0].txid.as_str(), inputs[0].output_index),
-                    ("original input", 7)
+                    (inputs[0].txid.clone(), inputs[0].output_index),
+                    (format!("{:064x}", 1), 7)
                 );
                 assert!(s.accept_preparation("new", None, 1, None).is_err());
                 Ok(())

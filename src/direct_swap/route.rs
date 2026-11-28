@@ -48,7 +48,7 @@ pub(crate) enum SwapType {
     ExactOutput,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct DirectQuote {
     pub request: Value,
     pub response: Value,
@@ -323,6 +323,19 @@ pub(crate) fn validate_quote_on(
     response: Value,
     now: u64,
 ) -> Result<DirectQuote> {
+    let quote = validate_quote_binding_on(chain, request, response)?;
+    ensure!(
+        quote.deadline > now,
+        crate::rotation::near::QuoteWindowExpired
+    );
+    Ok(quote)
+}
+
+pub(crate) fn validate_quote_binding_on(
+    chain: &zingolib::config::ChainType,
+    request: Value,
+    response: Value,
+) -> Result<DirectQuote> {
     validate_request(chain, &request)?;
     check_echo(&request, &response["quoteRequest"], true)?;
     let q = &response["quote"];
@@ -406,7 +419,6 @@ pub(crate) fn validate_quote_on(
         }
         (Some(address.to_owned()), memo, timestamp(&q["deadline"])?)
     };
-    ensure!(deadline > now, crate::rotation::near::QuoteWindowExpired);
     Ok(DirectQuote {
         request,
         response,

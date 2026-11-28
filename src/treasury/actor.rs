@@ -1101,8 +1101,18 @@ mod tests {
         let identity = status.treasury_id;
         let job = status.funding_jobs[0].id.clone();
         let store = owner.store_handle();
+        fn test_inputs(index: u32) -> crate::rotation::store::preparation::CalculationInputs {
+            crate::rotation::store::preparation::CalculationInputs {
+                destination: "t1XVXWCvpMgBvUaed4XDqWtgQgJSu1Ghz7F".into(),
+                inputs: vec![crate::rotation::store::preparation::OwnedInput {
+                    pool: crate::rotation::store::preparation::InputPool::Ironwood,
+                    txid: format!("{:064x}", 1u8),
+                    output_index: index,
+                }],
+            }
+        }
         store
-            .call(|s| s.accept_preparation("uncertain", None, 100, None))
+            .call(|s| s.accept_preparation("uncertain", None, 100, Some(test_inputs(0))))
             .await
             .unwrap();
         owner.configure_sync(
@@ -1264,7 +1274,19 @@ mod tests {
         let store = owner.store.clone();
         store
             .call(move |s| {
-                s.accept_preparation(&retained.operation_id, Some(&retained.pool_id), 60, None)
+                s.accept_preparation(
+                    &retained.operation_id,
+                    Some(&retained.pool_id),
+                    60,
+                    Some(crate::rotation::store::preparation::CalculationInputs {
+                        destination: "t1XVXWCvpMgBvUaed4XDqWtgQgJSu1Ghz7F".into(),
+                        inputs: vec![crate::rotation::store::preparation::OwnedInput {
+                            pool: crate::rotation::store::preparation::InputPool::Ironwood,
+                            txid: format!("{:064x}", 2u8),
+                            output_index: 0,
+                        }],
+                    }),
+                )
             })
             .await
             .unwrap();

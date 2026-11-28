@@ -210,7 +210,14 @@ async fn ironwood_pending_bytes_survive_lost_response_restart_and_independent_wo
         .call(move |s| {
             assert_eq!(s.operation(&first_id)?.attempts, 1);
             assert_eq!(s.operation(&first_id)?.submission, "UNKNOWN");
-            assert!(s.accept_preparation("duplicate", None, 1, None).is_err());
+            let calculation = crate::rotation::store::preparation::CalculationInputs {
+                destination: "fixture".into(),
+                inputs: s.prepared_inputs(&first_id)?,
+            };
+            assert!(
+                s.accept_preparation("duplicate", None, 1, Some(calculation))
+                    .is_err()
+            );
             Ok(())
         })
         .await

@@ -252,6 +252,8 @@ pub struct Store {
     evidence_cache: std::collections::BTreeMap<String, (u64, super::base::BalanceCertificate)>,
     evidence_order: u64,
     retirement_work: std::collections::BTreeMap<String, retirement::Demand>,
+    // A completed scan can remove an SDK spend link before the journal is repaired.
+    source_input_reconciliation: Option<std::collections::BTreeSet<String>>,
     // Diagnostic freshness only: never spending authority. Historical shortages
     // must be retried by this owner before they can obstruct startup.
     funding_conditions:
@@ -454,6 +456,7 @@ impl Store {
             evidence_namespace: Uuid::new_v4(),
             evidence_cache: Default::default(),
             evidence_order: 0,
+            source_input_reconciliation: Some(Default::default()),
             funding_conditions: Default::default(),
             refund_observations: Default::default(),
             retirement_work: Default::default(),
@@ -518,12 +521,13 @@ impl Store {
             version == 1 && network == expected_network.name() && account == 0,
             "state identity/network/schema mismatch"
         );
-        let store = Self {
+        let mut store = Self {
             funding_restriction: Default::default(),
             funding_permits: None,
             evidence_namespace: Uuid::new_v4(),
             evidence_cache: Default::default(),
             evidence_order: 0,
+            source_input_reconciliation: Some(Default::default()),
             funding_conditions: Default::default(),
             refund_observations: Default::default(),
             retirement_work: Default::default(),
@@ -549,6 +553,9 @@ impl Store {
         bootstrap_demand::initialize(&store.db)?;
         scheduling::initialize(&store.db)?;
         direct_swap::initialize(&store.db)?;
+        if store.has_confirmed_source_for_reconciliation()? {
+            store.record_source_input_reconciliation(None);
+        }
         Ok(store)
     }
     pub fn id(&self) -> &str {
@@ -567,7 +574,7 @@ impl Store {
         bytes: &[u8],
     ) -> Result<i64> {
         let observation = self.observation_before_address_save(expected)?;
-        self.save_sync_snapshot(expected, bytes, observation)
+        self.save_wallet_snapshot(expected, bytes, observation, None)
     }
     fn observation_before_address_save(&self, expected: i64) -> Result<Option<SyncObservation>> {
         match self.treasury_sync_state() {
@@ -580,13 +587,27 @@ impl Store {
         }
     }
     /// Commit encrypted wallet and its observation under the same revision CAS.
-    pub fn save_sync_snapshot(
+    pub fn save_sync_status(
         &mut self,
         expected: i64,
         bytes: &[u8],
         observation: Option<SyncObservation>,
     ) -> Result<i64> {
         self.save_wallet_snapshot(expected, bytes, observation, None)
+    }
+    pub fn save_sync_snapshot(
+        &mut self,
+        expected: i64,
+        bytes: &[u8],
+        observation: Option<SyncObservation>,
+    ) -> Result<i64> {
+        let reconcile_sources =
+            observation.is_some() && self.has_confirmed_source_for_reconciliation()?;
+        let revision = self.save_wallet_snapshot(expected, bytes, observation, None)?;
+        if reconcile_sources {
+            self.record_source_input_reconciliation(None);
+        }
+        Ok(revision)
     }
     fn save_wallet_snapshot(
         &mut self,
@@ -748,7 +769,10 @@ impl Store {
     pub fn require_preparation_available(&self) -> Result<()> {
         self.funding_restriction
             .require_new_funding("treasury_preparation")?;
-        ensure!(!self.preparation_pending()?, "treasury_send_pending");
+        ensure!(
+            !self.input_exclusions()?.unknown,
+            preparation::InputFenceError::UnreadableManifest
+        );
         Ok(())
     }
     pub fn disable_pool(&mut self, name: &str) -> Result<()> {
@@ -899,6 +923,10 @@ impl Store {
         }
         // This completes the same already accepted calculation. A later pause,
         // permit expiry or destination credit cannot discard its signed result.
+        ensure!(
+            !self.direct_source_never_disclosed(id)?,
+            "direct source closed before publication"
+        );
         let intent = self.preparation_intent(id)?;
         if let Some(facts) = facts.as_ref() {
             self.require_direct_source_cost(id, facts.amount_zatoshis, facts.fee_zatoshis)?;
@@ -921,12 +949,6 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let n: u32 = tx.query_row(
-            "SELECT COUNT(*) FROM outgoing WHERE state='PREPARED'",
-            [],
-            |r| r.get(0),
-        )?;
-        ensure!(n == 0, "treasury_send_pending");
         let current: i64 = tx.query_row("SELECT MAX(revision) FROM snapshots", [], |r| r.get(0))?;
         ensure!(current == expected_revision, "snapshot_revision_conflict");
         tx.execute("INSERT INTO snapshots VALUES (?1,?2)", params![next, snap])?;
@@ -966,7 +988,11 @@ impl Store {
     /// Proof for the pre-preparation path only; historical effects forbid deferral.
     pub fn require_unstarted_preparation(&self, id: &str) -> Result<()> {
         let touched: bool = self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM outgoing WHERE id=?1) OR EXISTS(SELECT 1 FROM operation_network WHERE operation_id=?1 AND preparation IS NOT NULL)",
+            "SELECT EXISTS(SELECT 1 FROM outgoing WHERE id=?1)
+                 OR EXISTS(SELECT 1 FROM operation_network WHERE operation_id=?1 AND preparation IS NOT NULL)
+                 OR EXISTS(SELECT 1 FROM treasury_operations WHERE id=?1)
+                 OR EXISTS(SELECT 1 FROM expired_operations WHERE id=?1)
+                 OR EXISTS(SELECT 1 FROM source_disposition_history WHERE id=?1)",
             [id], |row| row.get(0),
         )?;
         ensure!(
@@ -1257,7 +1283,7 @@ fn read_status(db: &Connection) -> Result<Status> {
         .optional()?
         .map(|s| serde_json::from_str(&s))
         .transpose()?;
-    let outgoing_pending = preparation::preparation_pending(db)?;
+    let outgoing_pending = preparation::outgoing_pending(db)?;
     let sync_complete = sync.as_ref().is_some_and(|observation| {
         observation.phase == SyncPhase::Ready && observation.snapshot_revision == revision
     });
@@ -2153,7 +2179,7 @@ impl Store {
                 && !self.direct_source_succeeded(id)?,
             "swap already succeeded; source submission is closed"
         );
-        let operation = self.operation(id)?;
+        let mut operation = self.operation(id)?;
         ensure!(
             operation.attempts > 0 || !self.funding_evidence().claim_succeeded(&self.db, id)?,
             "initial funding claim already fulfilled; first source disclosure is closed"
@@ -2166,6 +2192,7 @@ impl Store {
             retry || !self.source_previously_closed(id)?,
             "explicit_rebroadcast_required"
         );
+        self.bind_direct_source_deadline(id, &mut operation.facts, operation.attempts == 0)?;
         operation
             .facts
             .require_protocol_validity(|| Ok(now), height)?;
@@ -2174,7 +2201,6 @@ impl Store {
             "explicit_rebroadcast_required"
         );
         if operation.attempts == 0 {
-            self.require_direct_first_submission(id)?;
             self.require_operation_source_policy(id, "source_submission")?;
             let job: Option<String> = self
                 .db

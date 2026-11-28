@@ -447,8 +447,8 @@ async fn qualify_preparation(case: PreparationCase) {
             assert_eq!(s.prepared_inputs(&operation)?, selected);
             assert!(s.require_unstarted_preparation(&operation).is_err());
             assert!(s.abandon_unprepared(&operation).is_err());
-            assert!(s.require_preparation_available().is_err());
-            Ok(())
+            assert!(!s.input_exclusions()?.notes.is_empty());
+            s.require_preparation_available()
         })
         .await
         .unwrap();
@@ -586,8 +586,9 @@ async fn ironwood_source_selection_rejects_legacy_only_capital_and_preserves_pub
         )
         .unwrap();
         let result = source_proposal(
-            &mut *client.wallet().write().await,
+            &*client.wallet().read().await,
             zcash_client_backend::zip321::TransactionRequest::new(vec![payment]).unwrap(),
+            &InputExclusions::default(),
         );
         assert!(matches!(
             result,

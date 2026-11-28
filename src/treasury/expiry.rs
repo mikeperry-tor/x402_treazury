@@ -123,6 +123,7 @@ impl Treasury {
     ) -> Result<()> {
         let mut cursor = String::new();
         let mut busy = None;
+        let mut unresolved = std::collections::BTreeSet::new();
         let observation = self
             .store
             .call(|s| s.treasury_sync_state())
@@ -142,7 +143,7 @@ impl Treasury {
             if page.is_empty() {
                 break;
             }
-            for (operation, started_at) in page {
+            for (operation, started_at, was_confirmed) in page {
                 if stop.is_cancelled() {
                     return Ok(());
                 }
@@ -153,17 +154,41 @@ impl Treasury {
                                 .acknowledge(&operation, started, checked);
                         }
                     }
-                    Err(error) if crate::rotation::store::database_busy(&error) => {
-                        busy.get_or_insert(error);
-                    }
-                    Err(error) if !error.is::<RecoveryEvidenceError>() => {
-                        super::diagnostics::report_pending_source_failure(&error, Some(&operation));
+                    Err(error) => {
+                        if was_confirmed
+                            && !matches!(
+                                error.downcast_ref::<RecoveryEvidenceError>(),
+                                Some(
+                                    RecoveryEvidenceError::ExpiryNotBuried
+                                        | RecoveryEvidenceError::ConfirmationPending
+                                )
+                            )
+                        {
+                            unresolved.insert(operation.clone());
+                        }
+                        if crate::rotation::store::database_busy(&error) {
+                            busy.get_or_insert(error);
+                        } else if !error.is::<RecoveryEvidenceError>() {
+                            super::diagnostics::report_pending_source_failure(
+                                &error,
+                                Some(&operation),
+                            );
+                        }
                     }
                     _ => {}
                 }
                 cursor = operation;
             }
         }
+        if stop.is_cancelled() {
+            return Ok(());
+        }
+        self.store
+            .call(move |s| {
+                s.record_source_input_reconciliation(Some(unresolved));
+                Ok(())
+            })
+            .await?;
         busy.map_or(Ok(()), Err)
     }
 
@@ -172,12 +197,12 @@ impl Treasury {
         let Some((bytes, was_confirmed)) = self
             .store
             .call_retrying(move |s| {
-                if s.managed_source_provider_fulfilled(&id)? {
-                    return Ok(None);
-                }
                 let confirmed = s
                     .source_observation(&id)?
                     .is_some_and(|(state, _)| state == "CONFIRMED");
+                if !confirmed && s.source_provider_fulfilled_for_scan(&id)? {
+                    return Ok(None);
+                }
                 Ok(Some((s.prepared_bytes(&id)?, confirmed)))
             })
             .await?
@@ -203,8 +228,9 @@ impl Treasury {
                 if was_confirmed
                     && error.downcast_ref::<RecoveryEvidenceError>()
                         == Some(&RecoveryEvidenceError::ConfirmationPending)
+                    && !self.reopen_displaced_confirmation(operation).await?
                 {
-                    self.reopen_displaced_confirmation(operation).await?;
+                    return Err(RecoveryEvidenceError::HistoricalConfirmation.into());
                 }
                 return Err(error);
             }
@@ -215,8 +241,9 @@ impl Treasury {
         if was_confirmed
             && expiry.as_ref().err().and_then(|error| error.downcast_ref())
                 == Some(&RecoveryEvidenceError::ExpiryNotBuried)
+            && !self.reopen_displaced_confirmation(operation).await?
         {
-            self.reopen_displaced_confirmation(operation).await?;
+            return Err(RecoveryEvidenceError::HistoricalConfirmation.into());
         }
         expiry?;
         if was_confirmed || close_at_expiry {
@@ -229,12 +256,11 @@ impl Treasury {
         Ok(false)
     }
 
-    async fn reopen_displaced_confirmation(&self, operation: &str) -> Result<()> {
+    async fn reopen_displaced_confirmation(&self, operation: &str) -> Result<bool> {
         let observation = self.current_source_observation().await?;
         let id = operation.to_owned();
         self.store
-            .call_retrying(move |s| s.reopen_managed_source(&id, observation.snapshot_revision))
-            .await?;
-        Ok(())
+            .call_retrying(move |s| s.reopen_displaced_source(&id, observation.snapshot_revision))
+            .await
     }
 }

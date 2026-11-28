@@ -1,5 +1,9 @@
 //! Accepted SDK calculations and their exact input owner, never a capital ledger.
 use super::*;
+use pepper_sync::wallet::OutputId;
+use std::collections::BTreeSet;
+use zcash_protocol::{PoolType, TxId};
+use zingolib::wallet::output::OutputRef;
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -17,6 +21,19 @@ pub struct OwnedInput {
     pub output_index: u32,
 }
 
+impl OwnedInput {
+    fn output_ref(&self) -> Result<OutputRef> {
+        let txid = TxId::from_hex(&self.txid).context("invalid accepted input transaction ID")?;
+        let pool = match self.pool {
+            InputPool::Transparent => PoolType::Transparent,
+            InputPool::Sapling => PoolType::SAPLING,
+            InputPool::Orchard => PoolType::ORCHARD,
+            InputPool::Ironwood => PoolType::IRONWOOD,
+        };
+        Ok(OutputRef::new(OutputId::new(txid, self.output_index), pool))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct CalculationInputs {
     pub destination: String,
@@ -30,9 +47,30 @@ pub(super) struct PreparationIntent {
     pub calculation: Option<CalculationInputs>,
 }
 
-/// Live SDK calculation is owned by the serialized Treasury capability. An
-/// accepted intent alone cannot disclose bytes and remains immutable audit data.
-pub(super) fn preparation_pending(db: &Connection) -> Result<bool> {
+#[derive(Default)]
+pub(crate) struct InputExclusions {
+    pub(crate) notes: BTreeSet<OutputRef>,
+    pub(crate) unknown: bool,
+}
+
+#[derive(Debug)]
+pub(crate) enum InputFenceError {
+    UnreadableManifest,
+    AlreadyOwned,
+}
+
+impl std::fmt::Display for InputFenceError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::UnreadableManifest => "a treasury operation has an unreadable input manifest",
+            Self::AlreadyOwned => "another treasury operation owns a selected input",
+        })
+    }
+}
+
+impl std::error::Error for InputFenceError {}
+
+pub(super) fn outgoing_pending(db: &Connection) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM outgoing WHERE state='PREPARED')",
         [],
@@ -46,12 +84,111 @@ impl Store {
             "SELECT preparation FROM operation_network WHERE operation_id=?1 AND preparation IS NOT NULL UNION ALL SELECT preparation FROM outgoing WHERE id=?1",
             [id], |r| r.get(0),
         ).optional()?.context("accepted preparation missing")?;
+        self.decode_preparation(id, &bytes)
+    }
+
+    fn decode_preparation(&self, id: &str, bytes: &[u8]) -> Result<PreparationIntent> {
         let plain = unseal(
             &self.key,
             &format!("v1:{}:{}:preparation:{id}", self.id, self.network.name()),
-            &bytes,
+            bytes,
         )?;
         serde_json::from_slice(&plain).context("invalid accepted preparation")
+    }
+
+    pub(crate) fn record_source_input_reconciliation(
+        &mut self,
+        unresolved: Option<BTreeSet<String>>,
+    ) {
+        self.source_input_reconciliation = unresolved;
+    }
+
+    pub(crate) fn source_input_reconciliation_pending(&self) -> bool {
+        self.source_input_reconciliation.is_none()
+    }
+
+    pub(crate) fn input_exclusions(&self) -> Result<InputExclusions> {
+        let mut query = self.db.prepare(
+            "SELECT id,preparation,0 FROM outgoing WHERE state='PREPARED'
+             UNION ALL
+             SELECT n.operation_id,n.preparation,
+                    NOT EXISTS(SELECT 1 FROM outgoing x WHERE x.id=n.operation_id)
+                    AND NOT EXISTS(SELECT 1 FROM treasury_operations t WHERE t.id=n.operation_id)
+                    AND NOT EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=n.operation_id)
+                    AND NOT EXISTS(SELECT 1 FROM source_disposition_history h WHERE h.id=n.operation_id)
+             FROM operation_network n
+             WHERE n.preparation IS NOT NULL
+               AND NOT (
+                 EXISTS(SELECT 1 FROM funding_recovery r JOIN funding_quote_refreshes q
+                        ON q.operation_id=r.operation_id WHERE r.operation_id=n.operation_id
+                        AND NOT EXISTS(SELECT 1 FROM funding_progress j
+                                       WHERE j.operation_id=n.operation_id AND j.job_id!=r.job_id))
+                 AND NOT EXISTS(SELECT 1 FROM outgoing x WHERE x.id=n.operation_id)
+                 AND NOT EXISTS(SELECT 1 FROM treasury_operations t WHERE t.id=n.operation_id)
+                 AND NOT EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=n.operation_id)
+                 AND NOT EXISTS(SELECT 1 FROM source_disposition_history h WHERE h.id=n.operation_id)
+               )
+             UNION ALL
+             SELECT t.id,NULL,0 FROM treasury_operations t
+             WHERE NOT EXISTS(SELECT 1 FROM outgoing x WHERE x.id=t.id)
+               AND NOT EXISTS(SELECT 1 FROM operation_network n
+                              WHERE n.operation_id=t.id AND n.preparation IS NOT NULL)
+             UNION ALL
+             SELECT e.id,NULL,0 FROM expired_operations e
+             WHERE NOT EXISTS(SELECT 1 FROM outgoing x WHERE x.id=e.id)
+               AND NOT EXISTS(SELECT 1 FROM operation_network n
+                              WHERE n.operation_id=e.id AND n.preparation IS NOT NULL)
+             UNION ALL
+             SELECT h.id,NULL,0 FROM source_disposition_history h
+             WHERE NOT EXISTS(SELECT 1 FROM outgoing x WHERE x.id=h.id)
+               AND NOT EXISTS(SELECT 1 FROM operation_network n
+                              WHERE n.operation_id=h.id AND n.preparation IS NOT NULL)",
+        )?;
+        let mut rows = query.query([])?;
+        let mut exclusions = InputExclusions::default();
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            if row.get::<_, bool>(2)? && self.direct_source_never_disclosed(&id)? {
+                continue;
+            }
+            self.add_input_manifest(&mut exclusions, &id, row.get_ref(1)?.as_blob().ok());
+        }
+        let Some(unresolved) = &self.source_input_reconciliation else {
+            exclusions.unknown = true;
+            return Ok(exclusions);
+        };
+        if unresolved.is_empty() {
+            return Ok(exclusions);
+        }
+        let mut query = self.db.prepare(
+            "SELECT x.preparation FROM outgoing x JOIN treasury_operations t ON t.id=x.id
+             WHERE x.id=?1 AND x.state='RESOLVED' AND t.submission='CONFIRMED'",
+        )?;
+        for id in unresolved {
+            let mut rows = query.query([id])?;
+            if let Some(row) = rows.next()? {
+                self.add_input_manifest(&mut exclusions, id, row.get_ref(0)?.as_blob().ok());
+            }
+        }
+        Ok(exclusions)
+    }
+
+    fn add_input_manifest(&self, exclusions: &mut InputExclusions, id: &str, bytes: Option<&[u8]>) {
+        let calculation = bytes
+            .and_then(|bytes| self.decode_preparation(id, bytes).ok())
+            .and_then(|intent| intent.calculation);
+        let Some(calculation) = calculation.filter(|manifest| !manifest.inputs.is_empty()) else {
+            exclusions.unknown = true;
+            return;
+        };
+        for input in calculation.inputs {
+            match input.output_ref() {
+                Ok(note) => {
+                    exclusions.notes.insert(note);
+                }
+                Err(_) => exclusions.unknown = true,
+            }
+        }
     }
 
     /// The actual proposal cost and owned input identities are captured before
@@ -70,8 +207,16 @@ impl Store {
             cost_zatoshis: u64::try_from(cost)?,
             calculation,
         };
-        let accepted: bool = self.db.query_row("SELECT EXISTS(SELECT 1 FROM operation_network WHERE operation_id=?1 AND preparation IS NOT NULL) OR EXISTS(SELECT 1 FROM outgoing WHERE id=?1)", [id], |r| r.get(0))?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.db,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let accepted: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM operation_network WHERE operation_id=?1 AND preparation IS NOT NULL) OR EXISTS(SELECT 1 FROM outgoing WHERE id=?1)", [id], |r| r.get(0))?;
         if accepted {
+            ensure!(
+                !self.direct_source_never_disclosed(id)?,
+                "direct source closed before publication"
+            );
             ensure!(self.preparation_intent(id)? == intent, "operation_conflict");
             return Ok(());
         }
@@ -80,7 +225,7 @@ impl Store {
             "swap already succeeded; new source calculation is closed"
         );
         self.require_operation_source_policy(id, "source_preparation_start")?;
-        if let Some(binding) = self.direct_send_binding(id)? {
+        if let Some(binding) = self.require_direct_source_admission(id)? {
             ensure!(
                 intent.pool.is_none(),
                 "direct source cannot use a managed pool"
@@ -117,7 +262,6 @@ impl Store {
             );
         }
 
-        ensure!(!self.preparation_pending()?, "treasury_send_pending");
         if let Some(pool) = pool {
             let enabled: bool =
                 self.db
@@ -126,7 +270,6 @@ impl Store {
                     })?;
             ensure!(enabled, "pool disabled");
         }
-        self.check_operation_permit(id, intent.cost_zatoshis)?;
         let bytes = seal(
             &self.key,
             &format!("v1:{}:{}:preparation:{id}", self.id, self.network.name()),
@@ -136,9 +279,22 @@ impl Store {
             && self
                 .direct_send_binding(id)?
                 .is_some_and(|binding| binding.deadline.is_none());
-        let tx = self
-            .db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // Read exclusions in the same write transaction that acquires ownership.
+        let exclusions = self.input_exclusions()?;
+        ensure!(!exclusions.unknown, InputFenceError::UnreadableManifest);
+        if let Some(manifest) = &intent.calculation {
+            ensure!(
+                !manifest.inputs.is_empty(),
+                "selected input inventory empty"
+            );
+            for input in &manifest.inputs {
+                ensure!(
+                    !exclusions.notes.contains(&input.output_ref()?),
+                    InputFenceError::AlreadyOwned
+                );
+            }
+        }
+        self.check_operation_permit(id, intent.cost_zatoshis)?;
         tx.execute("INSERT INTO operation_network(operation_id,preparation) VALUES(?1,?2) ON CONFLICT(operation_id) DO UPDATE SET preparation=excluded.preparation",params![id,bytes])?;
         if native_direct {
             tx.execute(
@@ -154,10 +310,6 @@ impl Store {
         Ok(())
     }
 
-    pub(super) fn preparation_pending(&self) -> Result<bool> {
-        preparation_pending(&self.db)
-    }
-
     #[cfg(test)]
     pub(crate) fn prepared_inputs(&self, id: &str) -> Result<Vec<OwnedInput>> {
         self.preparation_intent(id)?
@@ -170,6 +322,190 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn manifest(txid: &str, index: u32) -> CalculationInputs {
+        CalculationInputs {
+            destination: "original deposit".into(),
+            inputs: vec![OwnedInput {
+                pool: InputPool::Ironwood,
+                txid: txid.into(),
+                output_index: index,
+            }],
+        }
+    }
+
+    #[test]
+    fn disjoint_accepted_inputs_can_publish_while_other_bytes_remain_pending() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state = dir.path().join("state");
+        let key = dir.path().join("key");
+        let mut store = Store::create(&state, &key, 1, b"initial")?;
+        let txid = TxId::from_bytes(core::array::from_fn(|index| index as u8));
+        let first = manifest(&txid.to_string(), 0);
+        let second = manifest(&txid.to_string(), 1);
+        store.accept_preparation("first", None, 60, Some(first.clone()))?;
+        let collision = store
+            .accept_preparation(
+                "collision",
+                None,
+                60,
+                Some(manifest(&txid.to_string().to_uppercase(), 0)),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            collision.downcast_ref(),
+            Some(InputFenceError::AlreadyOwned)
+        ));
+        store.require_unstarted_preparation("collision")?;
+        store.accept_preparation("second", None, 60, Some(second.clone()))?;
+        store.prepare("first", 1, b"first snapshot", b"first signed result")?;
+        assert!(
+            store
+                .prepare("second", 1, b"stale snapshot", b"second signed result")
+                .is_err()
+        );
+        store.prepare("second", 2, b"second snapshot", b"second signed result")?;
+        let owner = store.id().to_owned();
+        drop(store);
+
+        let mut store = Store::open(&state, &key, &owner)?;
+        for (id, manifest, raw) in [
+            ("first", first, b"first signed result".as_slice()),
+            ("second", second, b"second signed result".as_slice()),
+        ] {
+            assert!(store.operation_pending(id)?);
+            assert_eq!(store.prepared_inputs(id)?, manifest.inputs);
+            assert_eq!(store.prepared_bytes(id)?.as_slice(), raw);
+        }
+        let fence = store.input_exclusions()?;
+        assert!(!fence.unknown);
+        assert_eq!(
+            fence.notes,
+            BTreeSet::from([
+                OutputRef::new(OutputId::new(txid, 0), PoolType::IRONWOOD),
+                OutputRef::new(OutputId::new(txid, 1), PoolType::IRONWOOD),
+            ])
+        );
+        store.confirm_spend("first")?;
+        let fence = store.input_exclusions()?;
+        assert_eq!(
+            fence.notes,
+            BTreeSet::from([OutputRef::new(OutputId::new(txid, 1), PoolType::IRONWOOD)])
+        );
+        assert!(!fence.unknown);
+        Ok(())
+    }
+
+    #[test]
+    fn unauthenticated_and_missing_manifests_fence_new_inputs_without_dropping_owners() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::create(
+            &dir.path().join("state"),
+            &dir.path().join("key"),
+            1,
+            b"initial",
+        )?;
+        let original = manifest(&format!("{:064x}", 11), 0);
+        let disjoint = manifest(&format!("{:064x}", 12), 0);
+        store.accept_preparation("first", None, 60, Some(original.clone()))?;
+        store.accept_preparation("pending", None, 60, Some(disjoint.clone()))?;
+        store.prepare("pending", 1, b"pending snapshot", b"pending signed result")?;
+
+        // Copy a sealed manifest to an operation with a different authenticated identity.
+        store.db.execute(
+            "INSERT INTO operation_network(operation_id,preparation)
+             SELECT 'forged',preparation FROM operation_network WHERE operation_id='first'",
+            [],
+        )?;
+        let fence = store.input_exclusions()?;
+        assert!(fence.unknown);
+        assert_eq!(fence.notes.len(), 2);
+        assert!(matches!(
+            store
+                .accept_preparation(
+                    "third",
+                    None,
+                    60,
+                    Some(manifest(&format!("{:064x}", 13), 0))
+                )
+                .unwrap_err()
+                .downcast_ref(),
+            Some(InputFenceError::UnreadableManifest)
+        ));
+        store.require_unstarted_preparation("third")?;
+        // Publishing an existing owner does not acquire a new note or drop its bytes.
+        store.prepare("first", 2, b"first snapshot", b"first signed result")?;
+        assert_eq!(store.prepared_inputs("first")?, original.inputs);
+        assert_eq!(store.prepared_inputs("pending")?, disjoint.inputs);
+        store.db.execute(
+            "DELETE FROM operation_network WHERE operation_id='forged'",
+            [],
+        )?;
+        assert!(!store.input_exclusions()?.unknown);
+
+        // An orphan factual journal cannot establish which original notes it owns.
+        store.db.execute_batch("PRAGMA foreign_keys=OFF;")?;
+        store.db.execute(
+            "INSERT INTO treasury_operations VALUES ('orphan','{}','PREPARED',0)",
+            [],
+        )?;
+        assert!(store.input_exclusions()?.unknown);
+        assert_eq!(
+            store.prepared_bytes("first")?.as_slice(),
+            b"first signed result"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unresolved_confirmation_keeps_only_its_authenticated_notes_reserved() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::create(
+            &dir.path().join("state"),
+            &dir.path().join("key"),
+            1,
+            b"initial",
+        )?;
+        let original = manifest(&format!("{:064x}", 11), 0);
+        store.accept_preparation("first", None, 60, Some(original.clone()))?;
+        store.prepare_with_facts(
+            "first",
+            1,
+            b"first snapshot",
+            crate::rotation::store::test_support::transaction_raw(20).as_slice(),
+            Some(TransactionFacts {
+                txid: crate::rotation::store::test_support::transaction_txid(20),
+                expiry_height: 20,
+                amount_zatoshis: 50,
+                fee_zatoshis: 10,
+                deadline: None,
+            }),
+        )?;
+        store.confirm_spend("first")?;
+        assert!(store.input_exclusions()?.notes.is_empty());
+        store.record_source_input_reconciliation(None);
+        assert!(store.input_exclusions()?.unknown);
+        store.record_source_input_reconciliation(Some(BTreeSet::from(["first".into()])));
+        assert!(!store.input_exclusions()?.unknown);
+        assert!(matches!(
+            store
+                .accept_preparation("overlap", None, 60, Some(original))
+                .unwrap_err()
+                .downcast_ref(),
+            Some(InputFenceError::AlreadyOwned)
+        ));
+        store.accept_preparation(
+            "disjoint",
+            None,
+            60,
+            Some(manifest(&format!("{:064x}", 12), 0)),
+        )?;
+        assert_eq!(store.operation("first")?.submission, "CONFIRMED");
+        assert!(!store.operation_pending("first")?);
+        assert_eq!(store.operation("first")?.attempts, 0);
+        Ok(())
+    }
+
     #[test]
     fn accepted_owner_survives_policy_change_reopen_and_byte_publication() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -260,7 +596,7 @@ mod shielding_identity_tests {
                 destination: address.into(),
                 inputs: vec![OwnedInput {
                     pool: InputPool::Transparent,
-                    txid: "owned input".into(),
+                    txid: format!("{:064x}", 1),
                     output_index: 0,
                 }],
             }),

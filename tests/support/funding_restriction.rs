@@ -644,7 +644,7 @@ fn accepted_jobless_bytes_retain_identity_but_job_permits_cannot_authorize_discl
         destination: address.into(),
         inputs: vec![OwnedInput {
             pool: InputPool::Transparent,
-            txid: "original input".into(),
+            txid: format!("{:064x}", 1),
             output_index: 0,
         }],
     };

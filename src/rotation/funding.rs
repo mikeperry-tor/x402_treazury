@@ -557,15 +557,6 @@ impl<B: FundingBackend> FundingWorker<B> {
                 .await
                 .map(|()| Observation::None);
         }
-        if !self
-            .store
-            .call_retrying(|s| s.funding_source_ready())
-            .await?
-        {
-            tracing::debug!(wallet=%job.pool_name,operation=%job.operation_id,
-                "Further wallet funding is waiting for an existing ZEC transaction to resolve; checks continue automatically");
-            return Ok(Observation::None);
-        }
         // The treasury owner commits PREPARING with selected input ownership
         // after read-only proposal checks and a current-authority recheck.
         let prepared = self.backend.lock().await.prepare(job, &quote).await;

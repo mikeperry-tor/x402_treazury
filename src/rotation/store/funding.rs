@@ -291,13 +291,13 @@ pub(crate) fn initial_credit_recorded(db: &Connection, wallet: &str) -> Result<b
 /// The historical table name is retained: these are proven non-disclosed
 /// resets, including quote refreshes and calculations lost before publication.
 fn non_disclosed_reset(db: &Connection, job: &str, operation: &str) -> Result<bool> {
-    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM funding_recovery r JOIN funding_quote_refreshes q ON q.operation_id=r.operation_id WHERE r.job_id=?1 AND r.operation_id=?2) AND NOT EXISTS(SELECT 1 FROM outgoing WHERE id=?2) AND NOT EXISTS(SELECT 1 FROM treasury_operations WHERE id=?2)",params![job,operation],|r|r.get(0))?)
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM funding_recovery r JOIN funding_quote_refreshes q ON q.operation_id=r.operation_id WHERE r.job_id=?1 AND r.operation_id=?2) AND NOT EXISTS(SELECT 1 FROM outgoing WHERE id=?2) AND NOT EXISTS(SELECT 1 FROM treasury_operations WHERE id=?2) AND NOT EXISTS(SELECT 1 FROM expired_operations WHERE id=?2) AND NOT EXISTS(SELECT 1 FROM source_disposition_history WHERE id=?2)",params![job,operation],|r|r.get(0))?)
 }
 fn source_attempt_closed(db: &Connection, job: &str, operation: &str) -> Result<bool> {
     if non_disclosed_reset(db, job, operation)? {
         return Ok(true);
     }
-    Ok(db.query_row("SELECT (NOT EXISTS(SELECT 1 FROM outgoing WHERE id=?1) AND NOT EXISTS(SELECT 1 FROM treasury_operations WHERE id=?1) AND NOT EXISTS(SELECT 1 FROM operation_network WHERE operation_id=?1 AND preparation IS NOT NULL)) OR (EXISTS(SELECT 1 FROM outgoing WHERE id=?1 AND state='RESOLVED') AND (EXISTS(SELECT 1 FROM expired_operations WHERE id=?1) OR EXISTS(SELECT 1 FROM treasury_operations WHERE id=?1 AND submission='CONFIRMED')))",[operation],|r|r.get(0))?)
+    Ok(db.query_row("SELECT (NOT EXISTS(SELECT 1 FROM outgoing WHERE id=?1) AND NOT EXISTS(SELECT 1 FROM treasury_operations WHERE id=?1) AND NOT EXISTS(SELECT 1 FROM expired_operations WHERE id=?1) AND NOT EXISTS(SELECT 1 FROM source_disposition_history WHERE id=?1) AND NOT EXISTS(SELECT 1 FROM operation_network WHERE operation_id=?1 AND preparation IS NOT NULL)) OR (EXISTS(SELECT 1 FROM outgoing WHERE id=?1 AND state='RESOLVED') AND (EXISTS(SELECT 1 FROM expired_operations WHERE id=?1) OR EXISTS(SELECT 1 FROM treasury_operations WHERE id=?1 AND submission='CONFIRMED')))",[operation],|r|r.get(0))?)
 }
 
 fn verified_funding_source_expiry(db: &Connection, operation: &str) -> Result<bool> {
@@ -752,7 +752,7 @@ impl Store {
     }
 
     pub fn funding_source_ready(&self) -> Result<bool> {
-        Ok(!self.preparation_pending()?)
+        Ok(!self.input_exclusions()?.unknown)
     }
 
     pub(crate) fn funding_preparation_context(&self) -> Result<(String, i64, SyncObservation)> {
@@ -1459,7 +1459,10 @@ pub fn destination_obligation_pending(db: &Connection, wallet: &str) -> Result<b
         EXISTS(SELECT 1 FROM operation_network n WHERE n.operation_id=o.operation_id AND n.preparation IS NOT NULL),
         EXISTS(SELECT 1 FROM outgoing x WHERE x.id=o.operation_id AND x.state='PREPARED'),
         COALESCE(t.attempts,0),COALESCE(t.submission='CONFIRMED',0),
-        t.id IS NULL AND EXISTS(SELECT 1 FROM outgoing x WHERE x.id=o.operation_id),o.job_id,o.operation_id,t.submission,t.id IS NOT NULL,EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=o.operation_id)
+        t.id IS NULL AND (EXISTS(SELECT 1 FROM outgoing x WHERE x.id=o.operation_id)
+             OR EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=o.operation_id)
+             OR EXISTS(SELECT 1 FROM source_disposition_history h WHERE h.id=o.operation_id)),
+        o.job_id,o.operation_id,t.submission,t.id IS NOT NULL,EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=o.operation_id)
         FROM operations o LEFT JOIN treasury_operations t ON t.id=o.operation_id")?;
     let mut original = false;
     for obligation in query.query_map([wallet], |r| {
@@ -1521,29 +1524,30 @@ impl Store {
         let evidence = FundingEvidence::new(&self.key, &self.id, self.network.name());
         let tx = self.db.transaction()?;
         let candidates = {
-            let mut query = tx.prepare("SELECT f.id,j.operation_id FROM funding_jobs f JOIN funding_progress j ON j.job_id=f.id JOIN operation_network n ON n.operation_id=j.operation_id WHERE f.state!='COMPLETE' AND n.preparation IS NOT NULL AND NOT EXISTS(SELECT 1 FROM outgoing WHERE id=j.operation_id) AND NOT EXISTS(SELECT 1 FROM treasury_operations WHERE id=j.operation_id) AND NOT EXISTS(SELECT 1 FROM funding_recovery r WHERE r.operation_id=j.operation_id AND r.job_id!=f.id) AND NOT EXISTS(SELECT 1 FROM funding_recovery r JOIN funding_quote_refreshes q ON q.operation_id=r.operation_id WHERE r.job_id=f.id AND r.operation_id=j.operation_id)")?;
+            let mut query = tx.prepare("SELECT f.id,j.operation_id FROM funding_jobs f JOIN funding_progress j ON j.job_id=f.id JOIN operation_network n ON n.operation_id=j.operation_id WHERE n.preparation IS NOT NULL AND NOT EXISTS(SELECT 1 FROM outgoing WHERE id=j.operation_id) AND NOT EXISTS(SELECT 1 FROM treasury_operations WHERE id=j.operation_id) AND NOT EXISTS(SELECT 1 FROM expired_operations WHERE id=j.operation_id) AND NOT EXISTS(SELECT 1 FROM source_disposition_history WHERE id=j.operation_id) AND NOT EXISTS(SELECT 1 FROM funding_recovery r WHERE r.operation_id=j.operation_id AND r.job_id!=f.id) AND NOT EXISTS(SELECT 1 FROM funding_recovery r JOIN funding_quote_refreshes q ON q.operation_id=r.operation_id WHERE r.job_id=f.id AND r.operation_id=j.operation_id)")?;
             query
                 .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
         let mut changed = false;
         for (job, operation) in candidates {
-            if optional_provider_evidence(evidence.provider_succeeded(&tx, &operation))? {
-                continue;
-            }
+            let succeeded =
+                optional_provider_evidence(evidence.provider_succeeded(&tx, &operation))?;
             changed = true;
             tx.execute("INSERT OR IGNORE INTO funding_recovery(operation_id,job_id,phase,quote,refund,provider_success,provider_failed,provider_refunded,provider_incomplete,provider_observed_at,quote_target,quote_ceiling,accepted_output,accepted_recipient) SELECT j.operation_id,j.job_id,j.phase,j.quote,r.address,j.provider_success,j.provider_failed,j.provider_refunded,j.provider_incomplete,j.provider_observed_at,j.quote_target,j.quote_ceiling,j.accepted_output,j.accepted_recipient FROM funding_progress j LEFT JOIN funding_refunds r ON r.job_id=j.job_id WHERE j.job_id=?1 AND j.operation_id=?2",params![job,operation])?;
             tx.execute(
                 "INSERT OR IGNORE INTO funding_quote_refreshes VALUES (?1)",
                 [&operation],
             )?;
-            tx.execute("UPDATE funding_progress SET phase='\"RECOVERY_REQUIRED\"',last_error='preparation_interrupted_before_publication; original intent retained' WHERE job_id=?1 AND operation_id=?2",params![job,operation])?;
+            if !succeeded {
+                tx.execute("UPDATE funding_progress SET phase='\"RECOVERY_REQUIRED\"',last_error='preparation_interrupted_before_publication; original intent retained' WHERE job_id=?1 AND operation_id=?2 AND NOT EXISTS(SELECT 1 FROM funding_jobs f WHERE f.id=?1 AND f.state='COMPLETE')",params![job,operation])?;
+            }
         }
         tx.commit()?;
         if changed {
             self.note_spendability_changed();
         }
-        Ok(())
+        self.close_unpublished_direct_sources(crate::rotation::base::now().ok())
     }
 
     /// Called only after a typed response proving the preparer was never invoked.
@@ -1573,7 +1577,7 @@ impl Store {
             serde_json::from_str::<FundingPhase>(&phase)? == FundingPhase::Preparing,
             "preparation is not pending"
         );
-        let touched: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM outgoing WHERE id=?1) OR EXISTS(SELECT 1 FROM treasury_operations WHERE id=?1) OR EXISTS(SELECT 1 FROM operation_network WHERE operation_id=?1 AND preparation IS NOT NULL)", [&operation], |r| r.get(0))?;
+        let touched: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM outgoing WHERE id=?1) OR EXISTS(SELECT 1 FROM treasury_operations WHERE id=?1) OR EXISTS(SELECT 1 FROM operation_network WHERE operation_id=?1 AND preparation IS NOT NULL) OR EXISTS(SELECT 1 FROM expired_operations WHERE id=?1) OR EXISTS(SELECT 1 FROM source_disposition_history WHERE id=?1)", [&operation], |r| r.get(0))?;
         ensure!(
             !touched,
             "preparation has durable effects; recovery required"
@@ -1625,7 +1629,7 @@ impl Store {
         // Phase is diagnostic; all accepted calculation and transaction journals
         // must be absent before classifying this as never disclosed.
         let _ = phase;
-        let touched: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM outgoing WHERE id=?1) OR EXISTS(SELECT 1 FROM treasury_operations WHERE id=?1) OR EXISTS(SELECT 1 FROM operation_network WHERE operation_id=?1 AND preparation IS NOT NULL)",[&operation],|r|r.get(0))?;
+        let touched: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM outgoing WHERE id=?1) OR EXISTS(SELECT 1 FROM treasury_operations WHERE id=?1) OR EXISTS(SELECT 1 FROM operation_network WHERE operation_id=?1 AND preparation IS NOT NULL) OR EXISTS(SELECT 1 FROM expired_operations WHERE id=?1) OR EXISTS(SELECT 1 FROM source_disposition_history WHERE id=?1)",[&operation],|r|r.get(0))?;
         ensure!(!touched, "unprepared closure has source effects");
         tx.execute("INSERT INTO funding_recovery(operation_id,job_id,phase,quote,refund,provider_success,provider_failed,provider_refunded,provider_incomplete,provider_observed_at,quote_target,quote_ceiling,accepted_output,accepted_recipient) SELECT j.operation_id,j.job_id,j.phase,j.quote,r.address,j.provider_success,j.provider_failed,j.provider_refunded,j.provider_incomplete,j.provider_observed_at,j.quote_target,j.quote_ceiling,j.accepted_output,j.accepted_recipient FROM funding_progress j LEFT JOIN funding_refunds r ON r.job_id=j.job_id WHERE j.job_id=?1",[job])?;
         tx.execute(
@@ -1740,7 +1744,10 @@ impl Store {
             |r| r.get(0),
         )?;
         let signed: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM outgoing WHERE id=?1) OR EXISTS(SELECT 1 FROM treasury_operations WHERE id=?1)",
+            "SELECT EXISTS(SELECT 1 FROM outgoing WHERE id=?1)
+                  OR EXISTS(SELECT 1 FROM treasury_operations WHERE id=?1)
+                  OR EXISTS(SELECT 1 FROM expired_operations WHERE id=?1)
+                  OR EXISTS(SELECT 1 FROM source_disposition_history WHERE id=?1)",
             [&operation],
             |r| r.get(0),
         )?;
@@ -2638,6 +2645,7 @@ mod completion_tests {
             "success",
             "complete",
             "orphan_metadata",
+            "orphan_disposition",
         ] {
             let (_dir, mut store, job) = fixture();
             store.save_funding_quote(&job.id, &serde_json::to_vec(&serde_json::json!({"request":{"amount":job.target,"recipient":job.recipient}})).unwrap()).unwrap();
@@ -2689,6 +2697,11 @@ mod completion_tests {
                     store.db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
                     assert!(store.close_unprepared_funding(&job.id).is_err());
                 }
+                "orphan_disposition" => {
+                    store.db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+                    store.db.execute("INSERT INTO source_disposition_history(id,submission,revision) VALUES (?1,'CONFIRMED',1)", [&job.operation_id]).unwrap();
+                    store.db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+                }
                 _ => {}
             }
             let phase = store.funding_job(&job.id).unwrap().unwrap().phase;
@@ -2701,7 +2714,12 @@ mod completion_tests {
                     |r| r.get(0),
                 )
                 .unwrap();
-            assert_eq!(reset, case == "unpublished", "{case}");
+            assert_eq!(
+                reset,
+                matches!(case, "unpublished" | "success" | "complete"),
+                "{case}"
+            );
+            assert_eq!(store.input_exclusions().unwrap().unknown, !reset, "{case}");
             assert_eq!(
                 intent,
                 store
@@ -2718,7 +2736,7 @@ mod completion_tests {
                     .require_unstarted_preparation(&job.operation_id)
                     .is_err()
             );
-            if reset {
+            if case == "unpublished" {
                 assert!(
                     store
                         .funding_facts(&job.id, &job.operation_id)
@@ -4127,7 +4145,7 @@ mod completion_tests {
         let calculation = CalculationInputs {
             destination: "original deposit".into(),
             inputs: vec![OwnedInput {
-                pool: InputPool::Orchard,
+                pool: InputPool::Ironwood,
                 txid: format!("{:064x}", 1),
                 output_index: 2,
             }],
@@ -4220,7 +4238,19 @@ mod completion_tests {
         );
         let expected = store.snapshot().unwrap().0;
         store
-            .accept_preparation("unrelated", None, 1, None)
+            .accept_preparation(
+                "unrelated",
+                None,
+                1,
+                Some(CalculationInputs {
+                    destination: "unrelated deposit".into(),
+                    inputs: vec![OwnedInput {
+                        pool: InputPool::Ironwood,
+                        txid: format!("{:064x}", 2),
+                        output_index: 2,
+                    }],
+                }),
+            )
             .unwrap();
         let unrelated: Vec<u8> = store
             .db
@@ -4617,6 +4647,15 @@ mod completion_tests {
     #[test]
     fn fulfilled_operation_closes_before_acceptance_or_disclosure_and_retains_late_calculation() {
         use crate::rotation::near::SwapStatus;
+        use crate::rotation::store::preparation::{CalculationInputs, InputPool, OwnedInput};
+        let selected = CalculationInputs {
+            destination: "original deposit".into(),
+            inputs: vec![OwnedInput {
+                pool: InputPool::Ironwood,
+                txid: format!("{:064x}", 1),
+                output_index: 0,
+            }],
+        };
         for stage in [
             "before_acceptance",
             "during_calculation",
@@ -4635,7 +4674,12 @@ mod completion_tests {
                 .unwrap();
             if stage != "before_acceptance" {
                 store
-                    .accept_preparation(&job.operation_id, Some(&job.pool_id), 60, None)
+                    .accept_preparation(
+                        &job.operation_id,
+                        Some(&job.pool_id),
+                        60,
+                        Some(selected.clone()),
+                    )
                     .unwrap();
             }
             let facts = TransactionFacts {
@@ -4674,7 +4718,12 @@ mod completion_tests {
             if stage == "before_acceptance" {
                 assert!(
                     store
-                        .accept_preparation(&job.operation_id, Some(&job.pool_id), 60, None)
+                        .accept_preparation(
+                            &job.operation_id,
+                            Some(&job.pool_id),
+                            60,
+                            Some(selected.clone())
+                        )
                         .is_err()
                 );
                 assert!(
@@ -4690,7 +4739,12 @@ mod completion_tests {
                         "fulfilled intent remains audit evidence while unrelated work can proceed"
                     );
                     store
-                        .accept_preparation(&job.operation_id, Some(&job.pool_id), 60, None)
+                        .accept_preparation(
+                            &job.operation_id,
+                            Some(&job.pool_id),
+                            60,
+                            Some(selected.clone()),
+                        )
                         .unwrap();
                     store
                         .prepare_with_facts(
@@ -5856,7 +5910,7 @@ mod completion_tests {
                         store.funding_job(&job.id).unwrap().unwrap().operation_id,
                         job.operation_id
                     );
-                    assert!(!store.preparation_pending().unwrap());
+                    assert!(!store.status().unwrap().outgoing_pending);
                 }
                 // Unreadable advisory flags cannot manufacture replacement authority.
                 store.db.execute("UPDATE funding_progress SET provider_failed='broken',provider_refunded=x'00' WHERE job_id=?1", [&job.id]).unwrap();
@@ -6232,7 +6286,7 @@ mod quote_selection_tests {
                 .unwrap();
             assert!(path.facts.source_closed);
             assert_eq!(
-                path.disposition(false),
+                path.disposition(),
                 super::super::bootstrap::StartupDisposition::Actionable
             );
             store.require_funding_attempt(&job.id).unwrap();

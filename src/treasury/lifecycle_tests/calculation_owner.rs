@@ -564,7 +564,8 @@ async fn calculation_panic_terminates_before_reconstruction_and_facts_panic_reta
                     let prepared = PreparedTransaction::load(s, &check)?;
                     assert!(!prepared.bytes().is_empty());
                     assert!(prepared.facts().is_none());
-                    assert!(s.require_preparation_available().is_err());
+                    assert!(!s.input_exclusions()?.notes.is_empty());
+                    s.require_preparation_available()?;
                     assert!(s.abandon_unprepared(&check).is_err());
                     // No valid facts means no factual operation/attempt row.
                     // Retained exact bytes do not grant disclosure authority.
@@ -603,7 +604,8 @@ async fn calculation_panic_terminates_before_reconstruction_and_facts_panic_reta
                     let prepared = PreparedTransaction::load(s, &check)?;
                     assert_eq!(prepared.bytes(), raw);
                     assert!(prepared.facts().is_none());
-                    assert!(s.require_preparation_available().is_err());
+                    assert!(!s.input_exclusions()?.notes.is_empty());
+                    s.require_preparation_available()?;
                     assert!(s.abandon_unprepared(&check).is_err());
                     assert_eq!(s.prepared_snapshot(&check)?.as_slice(), snapshot.as_slice());
                     assert_eq!(s.prepared_inputs(&check)?, inputs);

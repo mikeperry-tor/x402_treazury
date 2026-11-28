@@ -1,6 +1,6 @@
 //! Accepted direct payouts reuse the treasury's input, byte and recovery journals.
 use super::*;
-use crate::rotation::transaction::PrepareRequest;
+use crate::rotation::transaction::{PrepareRequest, TransactionFacts};
 
 const REJECTED_DEBIT_LIMIT: &str = "rejected_debit_limit";
 
@@ -37,6 +37,38 @@ pub enum DirectSendAction {
     Prepare(PrepareRequest),
     Submit,
     NoAutomaticAction,
+}
+
+struct DirectSourceJournal {
+    intent: bool,
+    outgoing: bool,
+    factual: bool,
+    disposition: bool,
+}
+
+impl DirectSourceJournal {
+    fn read(db: &Connection, id: &str) -> Result<Self> {
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM operation_network WHERE operation_id=?1 AND preparation IS NOT NULL),
+                    EXISTS(SELECT 1 FROM outgoing WHERE id=?1),
+                    EXISTS(SELECT 1 FROM treasury_operations WHERE id=?1),
+                    EXISTS(SELECT 1 FROM expired_operations WHERE id=?1)
+                       OR EXISTS(SELECT 1 FROM source_disposition_history WHERE id=?1)",
+            [id],
+            |row| {
+                Ok(Self {
+                    intent: row.get(0)?,
+                    outgoing: row.get(1)?,
+                    factual: row.get(2)?,
+                    disposition: row.get(3)?,
+                })
+            },
+        )?)
+    }
+
+    fn has_transaction(&self) -> bool {
+        self.outgoing || self.factual || self.disposition
+    }
 }
 
 impl Store {
@@ -102,21 +134,14 @@ impl Store {
             )?;
             record.quote = Some(serde_json::to_value(validated)?);
         }
-        let binding = self.binding_for_record(&record)?;
-        ensure!(
-            binding
-                .authority
-                .max_debit_zatoshis
-                .is_none_or(|cap| binding.principal <= cap),
-            "direct source principal exceeds accepted debit authority"
-        );
+        self.binding_for_record(&record)?;
         record.state = "accepted".into();
         self.save_direct(&record)?;
         self.direct_changes.notify_one();
         self.treasury_changes.notify_one();
         Ok(record)
     }
-    fn binding_for_record(&self, record: &DirectOperation) -> Result<DirectSendBinding> {
+    pub(super) fn binding_for_record(&self, record: &DirectOperation) -> Result<DirectSendBinding> {
         ensure!(record.kind == "send", "operation is not a direct send");
         let authority = record
             .authority
@@ -158,34 +183,30 @@ impl Store {
                         && quote.request["refundTo"].as_str() == record.address.as_deref(),
                     "direct quote destination or refund binding mismatch"
                 );
-                crate::rotation::near::require_shielded_refund(
+                let validated = crate::direct_swap::route::validate_quote_binding_on(
                     &self.network.chain(),
-                    record
-                        .address
-                        .as_deref()
-                        .context("direct refund receiver missing")?,
+                    quote.request.clone(),
+                    quote.response.clone(),
                 )?;
+                ensure!(
+                    quote == validated,
+                    "direct source quote disagrees with its saved response"
+                );
                 let principal = quote
                     .input
                     .parse::<u64>()
                     .context("direct source exceeds SDK monetary range")?;
                 zcash_protocol::value::Zatoshis::from_u64(principal)?;
-                ensure!(principal > 0, "direct source principal must be positive");
                 let deposit = quote.deposit.context("direct source deposit missing")?;
-                ensure!(
-                    matches!(
-                        zcash_keys::address::Address::decode(&self.network.chain(), &deposit),
-                        Some(zcash_keys::address::Address::Transparent(_))
-                    ),
-                    "direct source requires a transparent ZEC deposit"
-                );
-                ensure!(
-                    quote.deposit_memo.is_none(),
-                    "ZEC source deposit memo is unsupported"
-                );
                 (deposit, principal, Some(quote.deadline))
             }
         };
+        ensure!(
+            authority
+                .max_debit_zatoshis
+                .is_none_or(|cap| principal <= cap),
+            "direct source principal exceeds accepted debit authority"
+        );
         Ok(DirectSendBinding {
             recipient,
             principal,
@@ -193,6 +214,41 @@ impl Store {
             authority,
         })
     }
+    pub(super) fn direct_inventory_binding(
+        &self,
+        record: &DirectOperation,
+    ) -> Option<DirectSendBinding> {
+        record.authority.as_ref()?;
+        match self.binding_for_record(record) {
+            Ok(binding) => Some(binding),
+            Err(_) => {
+                tracing::debug!(
+                    category = "direct_source_binding_invalid",
+                    operation_id = ?Uuid::parse_str(&record.id).ok(),
+                    "A saved direct payment has an invalid source binding. The treasury retains its original records for reconciliation"
+                );
+                None
+            }
+        }
+    }
+
+    /// Only a persisted closure can release a direct input owner.
+    pub(crate) fn direct_source_never_disclosed(&self, id: &str) -> Result<bool> {
+        if DirectSourceJournal::read(&self.db, id)?.has_transaction() {
+            return Ok(false);
+        }
+        match self.optional_direct(id) {
+            Ok(record) => Ok(record.is_some_and(|record| {
+                record.kind == "send"
+                    && record.authority.is_some()
+                    && record.source_closure.is_some()
+            })),
+            // Preserve the input owner if its closure cannot be authenticated.
+            Err(error) if error.is::<DirectDecodeFailure>() => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     pub fn direct_send_binding(&self, id: &str) -> Result<Option<DirectSendBinding>> {
         self.optional_direct(id)?
             .map(|record| self.binding_for_record(&record))
@@ -233,9 +289,7 @@ impl Store {
         }
     }
     pub(crate) fn require_operation_preparation_available(&self, id: &str) -> Result<()> {
-        self.require_operation_source_policy(id, "treasury_preparation")?;
-        ensure!(!self.preparation_pending()?, "treasury_send_pending");
-        Ok(())
+        self.require_operation_source_policy(id, "treasury_preparation")
     }
     pub(crate) fn require_direct_source_cost(
         &self,
@@ -273,7 +327,7 @@ impl Store {
         let Some(record) = self.optional_direct(id)? else {
             return Ok(false);
         };
-        let binding = self.binding_for_record(&record)?;
+        let binding = self.direct_disclosure_binding(&record)?;
         ensure!(
             pool.is_none()
                 && binding.recipient == recipient
@@ -281,65 +335,153 @@ impl Store {
                 && binding.deadline == deadline,
             "persisted direct source binding mismatch"
         );
-        ensure!(
-            !matches!(
-                provider_state(&record),
-                Some("SUCCESS" | "FAILED" | "REFUNDED")
-            ),
-            "direct provider outcome closes new source preparation"
-        );
         Ok(true)
     }
-    fn direct_source_started(&self, id: &str) -> Result<bool> {
-        Ok(self.db.query_row("SELECT EXISTS(SELECT 1 FROM outgoing WHERE id=?1) OR EXISTS(SELECT 1 FROM operation_network WHERE operation_id=?1 AND preparation IS NOT NULL)", [id], |row| row.get(0))?)
+
+    fn direct_disclosure_binding(&self, record: &DirectOperation) -> Result<DirectSendBinding> {
+        let binding = self.binding_for_record(record)?;
+        ensure!(
+            record.source_closure.is_none(),
+            "direct source closed before disclosure"
+        );
+        ensure!(
+            record.disclosure_veto().is_none(),
+            "direct provider outcome closes first source disclosure"
+        );
+        Ok(binding)
     }
-    pub(crate) fn require_direct_first_submission(&self, id: &str) -> Result<()> {
+
+    pub(crate) fn require_direct_source_admission(
+        &self,
+        id: &str,
+    ) -> Result<Option<DirectSendBinding>> {
+        self.optional_direct(id)?
+            .map(|record| {
+                let binding = self.direct_disclosure_binding(&record)?;
+                ensure!(
+                    !DirectSourceJournal::read(&self.db, id)?.has_transaction(),
+                    "direct transaction already recorded"
+                );
+                if let Some(deadline) = binding.deadline {
+                    ensure!(
+                        crate::rotation::base::now()? < deadline,
+                        crate::rotation::near::QuoteWindowExpired
+                    );
+                }
+                Ok(binding)
+            })
+            .transpose()
+    }
+
+    /// Network validity comes from the accepted quote. Canonical observation
+    /// reads signed bytes independently of the quote and its deadline.
+    pub(crate) fn bind_direct_source_deadline(
+        &self,
+        id: &str,
+        facts: &mut TransactionFacts,
+        first_submission: bool,
+    ) -> Result<()> {
         if let Some(record) = self.optional_direct(id)? {
-            ensure!(
-                !matches!(
-                    provider_state(&record),
-                    Some("SUCCESS" | "FAILED" | "REFUNDED")
-                ),
-                "direct provider outcome closes first source disclosure"
-            );
+            let binding = if first_submission {
+                self.direct_disclosure_binding(&record)?
+            } else {
+                self.binding_for_record(&record)?
+            };
+            facts.deadline = binding.deadline;
         }
         Ok(())
     }
-    pub fn direct_send_action(&self, id: &str, now: Option<u64>) -> Result<DirectSendAction> {
-        let record = self.direct_by_id(id)?;
-        if record.kind != "send"
-            || record.authority.is_none()
-            || matches!(
-                provider_state(&record),
-                Some("SUCCESS" | "FAILED" | "REFUNDED")
-            )
-        {
+
+    pub(in crate::rotation::store) fn close_unpublished_direct_sources(
+        &mut self,
+        now: Option<u64>,
+    ) -> Result<()> {
+        // Caller exclusively owns the SDK and has drained accepted calculations.
+        let tx = self.db.unchecked_transaction()?;
+        let ids = {
+            let mut statement = tx.prepare(
+                "SELECT d.id FROM direct_operations d WHERE d.kind='send'
+                 AND NOT EXISTS(SELECT 1 FROM outgoing x WHERE x.id=d.id)
+                 AND NOT EXISTS(SELECT 1 FROM treasury_operations o WHERE o.id=d.id)",
+            )?;
+            statement
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut changed = false;
+        for id in ids {
+            let Some(mut record) = self.direct_inventory_record(&id)? else {
+                continue;
+            };
+            if record.kind != "send"
+                || record.authority.is_none()
+                || record.source_closure.is_some()
+            {
+                continue;
+            }
+            let journal = DirectSourceJournal::read(&tx, &id)?;
+            if journal.has_transaction() {
+                continue;
+            }
+            if journal.intent {
+                record.close_source(DirectSourceClosure::InterruptedBeforePublication);
+            } else {
+                let Some(binding) = self.direct_inventory_binding(&record) else {
+                    continue;
+                };
+                if !binding
+                    .deadline
+                    .zip(now)
+                    .is_some_and(|(deadline, now)| now >= deadline)
+                {
+                    continue;
+                }
+                record.close_source(DirectSourceClosure::QuoteExpiredBeforePreparation);
+            }
+            self.write_direct(&record)?;
+            changed = true;
+        }
+        tx.commit()?;
+        if changed {
+            self.note_spendability_changed();
+            self.treasury_changes.notify_one();
+            self.direct_changes.notify_one();
+        }
+        Ok(())
+    }
+
+    pub fn direct_send_action(&mut self, id: &str, now: Option<u64>) -> Result<DirectSendAction> {
+        let mut record = self.direct_by_id(id)?;
+        if record.kind != "send" || record.authority.is_none() || record.source_closure.is_some() {
             return Ok(DirectSendAction::NoAutomaticAction);
         }
         let binding = self.binding_for_record(&record)?;
-        let outgoing: bool = self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM outgoing WHERE id=?1)",
-            [id],
-            |row| row.get(0),
-        )?;
-        if outgoing {
-            let operation = self.operation(id)?;
-            return Ok(
-                if self.operation_pending(id)?
-                    && operation.attempts == 0
-                    && operation.submission == "PREPARED"
-                {
-                    DirectSendAction::Submit
-                } else {
-                    DirectSendAction::NoAutomaticAction
-                },
-            );
-        }
-        if self.direct_source_started(id)?
-            || binding
+        let journal = DirectSourceJournal::read(&self.db, id)?;
+        if !journal.intent
+            && !journal.has_transaction()
+            && binding
                 .deadline
-                .is_some_and(|deadline| now.is_none_or(|now| now >= deadline))
+                .zip(now)
+                .is_some_and(|(deadline, now)| now >= deadline)
         {
+            record.close_source(DirectSourceClosure::QuoteExpiredBeforePreparation);
+            self.save_direct(&record)?;
+            self.treasury_changes.notify_one();
+            return Ok(DirectSendAction::NoAutomaticAction);
+        }
+        if record.disclosure_veto().is_some() {
+            return Ok(DirectSendAction::NoAutomaticAction);
+        }
+        if journal.has_transaction() {
+            if journal.outgoing && journal.factual && self.operation_pending(id)? {
+                let operation = self.operation(id)?;
+                if operation.attempts == 0 && operation.submission == "PREPARED" {
+                    return Ok(DirectSendAction::Submit);
+                }
+            }
+            return Ok(DirectSendAction::NoAutomaticAction);
+        }
+        if journal.intent || (binding.deadline.is_some() && now.is_none()) {
             return Ok(DirectSendAction::NoAutomaticAction);
         }
         self.require_operation_source_policy(id, "direct_source_preparation")?;
@@ -363,6 +505,9 @@ impl Store {
             record.kind == "send" && record.authority.is_some(),
             "direct source authority is not accepted"
         );
+        if record.source_closure.is_some() {
+            return Ok(());
+        }
         record.source_error = condition.map(|condition| condition.message().to_owned());
         let payload = seal(
             &self.key,
@@ -385,13 +530,8 @@ impl Store {
         canonical: Option<(i64, Option<u64>)>,
     ) -> Result<Value> {
         let id = &record.id;
-        let exists: bool = self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM treasury_operations WHERE id=?1)",
-            [id],
-            |row| row.get(0),
-        )?;
-        let preparation: bool = self.db.query_row("SELECT EXISTS(SELECT 1 FROM operation_network WHERE operation_id=?1 AND preparation IS NOT NULL)", [id], |row| row.get(0))?;
-        let mut operation = exists.then(|| self.operation(id)).transpose()?;
+        let journal = DirectSourceJournal::read(&self.db, id)?;
+        let mut operation = journal.factual.then(|| self.operation(id)).transpose()?;
         if let (Some(operation), Some((_, height))) = (&mut operation, canonical) {
             if height.is_some() {
                 operation.submission = "CONFIRMED".into();
@@ -399,9 +539,22 @@ impl Store {
                 operation.submission = "UNKNOWN".into();
             }
         }
+        let binding_invalid = record.kind == "send"
+            && record.authority.is_some()
+            && self.binding_for_record(record).is_err();
+        let closure = if journal.has_transaction() {
+            None
+        } else {
+            record.source_closure.as_ref()
+        };
         let mut source = serde_json::json!({
-            "operation": operation, "preparation_accepted": preparation, "source_error": record.source_error,
+            "operation": operation, "preparation_accepted": journal.intent,
+            "binding_invalid": binding_invalid,
+            "source_error": record.source_error, "never_disclosed": closure,
         });
+        if journal.disposition && !journal.factual {
+            source["unavailable"] = Value::Bool(true);
+        }
         if record.route == DirectRoute::Native {
             source["canonical_confirmation"] =
                 serde_json::json!(canonical.map(|(revision, height)| {
@@ -411,26 +564,34 @@ impl Store {
         Ok(source)
     }
     pub(crate) fn direct_source_succeeded(&self, id: &str) -> Result<bool> {
-        Ok(self.optional_direct(id)?.is_some_and(|record| {
-            record.kind == "send"
-                && record.route == DirectRoute::Near
-                && provider_state(&record) == Some("SUCCESS")
-        }))
+        let Some(record) = self.optional_direct(id)? else {
+            return Ok(false);
+        };
+        let succeeded = record.kind == "send"
+            && record.route == DirectRoute::Near
+            && provider_state(&record) == Some("SUCCESS");
+        if succeeded && record.authority.is_some() {
+            self.binding_for_record(&record)?;
+        }
+        Ok(succeeded)
     }
 
     pub(in crate::rotation::store) fn direct_source_succeeded_for_observation(
         &self,
         id: &str,
     ) -> Result<bool> {
-        match self.direct_source_succeeded(id) {
-            // Only the signed journal can establish confirmation or expiry here.
-            Err(error)
-                if error.is::<super::DirectDecodeFailure>() && self.operation_pending(id)? =>
-            {
-                Ok(false)
+        let record = match self.optional_direct(id) {
+            Err(error) if error.is::<DirectDecodeFailure>() && self.operation_pending(id)? => {
+                return Ok(false);
             }
-            result => result,
-        }
+            result => result?,
+        };
+        Ok(record.is_some_and(|record| {
+            record.kind == "send"
+                && record.route == DirectRoute::Near
+                && provider_state(&record) == Some("SUCCESS")
+                && (record.authority.is_none() || self.direct_inventory_binding(&record).is_some())
+        }))
     }
     pub(crate) fn direct_source_needed(&self) -> Result<bool> {
         let ids = self
@@ -442,16 +603,15 @@ impl Store {
             let Some(record) = self.direct_inventory_record(&id)? else {
                 continue;
             };
-            if record.authority.is_none()
-                || matches!(
-                    provider_state(&record),
-                    Some("SUCCESS" | "FAILED" | "REFUNDED")
-                )
-            {
+            if record.source_closure.is_some() || record.disclosure_veto().is_some() {
                 continue;
             }
-            let binding = self.binding_for_record(&record)?;
-            if !self.direct_source_started(&id)?
+            let Some(binding) = self.direct_inventory_binding(&record) else {
+                continue;
+            };
+            let journal = DirectSourceJournal::read(&self.db, &id)?;
+            if !journal.intent
+                && !journal.has_transaction()
                 && self.funding_restriction
                     != super::super::super::restriction::FundingRestriction::DenyNewFunding
                 && self.funding_permits.is_none()
@@ -505,7 +665,7 @@ mod tests {
         CalculationInputs {
             destination: recipient.into(),
             inputs: vec![OwnedInput {
-                pool: InputPool::Orchard,
+                pool: InputPool::Ironwood,
                 txid: format!("{:064x}", 1),
                 output_index: 0,
             }],
@@ -748,6 +908,53 @@ mod tests {
             .to_string();
         assert!(!public.contains("published") && !public.contains("inputs"));
     }
+
+    #[test]
+    fn interrupted_scan_checkpoint_fences_confirmed_inputs_before_and_after_open() -> Result<()> {
+        let (dir, mut store) = fixture();
+        let treasury = store.id().to_owned();
+        let operation = native(&mut store, "checkpoint", Some(60));
+        let binding = store.direct_send_binding(&operation.id)?.unwrap();
+        let calculation = inputs(&binding.recipient);
+        store.accept_preparation(&operation.id, None, 60, Some(calculation))?;
+        let revision = store.prepare_with_facts(
+            &operation.id,
+            1,
+            b"published",
+            crate::rotation::store::test_support::transaction_raw(100).as_slice(),
+            Some(facts(10, None)),
+        )?;
+        store.confirm_spend(&operation.id)?;
+        assert!(!store.input_exclusions()?.unknown);
+        let progress = crate::rotation::store::SyncObservation {
+            phase: crate::rotation::store::SyncPhase::Syncing,
+            last_error: None,
+            snapshot_revision: revision,
+            started_snapshot_revision: Some(revision),
+            checked_at: None,
+            checkpoint_at: 0,
+            scanned_blocks: 1,
+            target_height: Some(100),
+            height: Some(1),
+            observed_tip_height: None,
+            confirmations: 2,
+            confirmed_pool_balances_zatoshis: None,
+            confirmed_shielded_zatoshis: 0,
+            spendable_shielded_zatoshis: 0,
+        };
+        let partial = store.save_sync_snapshot(revision, b"partial scan", Some(progress))?;
+        assert!(store.input_exclusions()?.unknown);
+        drop(store);
+        let store = Store::open(
+            &dir.path().join("state"),
+            &dir.path().join("key"),
+            &treasury,
+        )?;
+        assert_eq!(store.snapshot()?.0, partial);
+        assert!(store.input_exclusions()?.unknown);
+        Ok(())
+    }
+
     fn near(store: &mut Store, request_id: &str) -> DirectOperation {
         use crate::direct_swap::route::{Asset, SwapType, ZEC, request_on, validate_quote_on};
         let now = crate::rotation::base::now().unwrap();
@@ -801,6 +1008,270 @@ mod tests {
             )
             .unwrap()
     }
+    #[test]
+    fn exclusive_reconstruction_closes_unpublished_direct_intents_and_expired_unstarted_quotes() {
+        let (dir, mut store) = fixture();
+        let interrupted = native(&mut store, "interrupted", None);
+        let native_unstarted = native(&mut store, "native-unstarted", None);
+        let foreign_interrupted = near(&mut store, "foreign-interrupted");
+        let expired = near(&mut store, "expired");
+        let binding = store.direct_send_binding(&expired.id).unwrap().unwrap();
+        let expiry = binding.deadline.unwrap();
+        let valid = near(&mut store, "valid");
+        let native_binding = store.direct_send_binding(&interrupted.id).unwrap().unwrap();
+        for operation in [&interrupted, &foreign_interrupted, &expired] {
+            store
+                .direct_source_error(&operation.id, Some(DirectSourceCondition::Unavailable))
+                .unwrap();
+        }
+        store
+            .accept_preparation(
+                &interrupted.id,
+                None,
+                60,
+                Some(inputs(&native_binding.recipient)),
+            )
+            .unwrap();
+        let mut foreign_inputs = inputs(&binding.recipient);
+        foreign_inputs.inputs[0].output_index += 1;
+        store
+            .accept_preparation(&foreign_interrupted.id, None, 60, Some(foreign_inputs))
+            .unwrap();
+        assert!(
+            !store
+                .direct_source_never_disclosed(&interrupted.id)
+                .unwrap()
+        );
+        assert!(matches!(
+            store
+                .direct_send_action(&interrupted.id, Some(expiry))
+                .unwrap(),
+            DirectSendAction::NoAutomaticAction
+        ));
+        assert!(matches!(
+            store
+                .direct_send_action(&valid.id, Some(expiry - 1))
+                .unwrap(),
+            DirectSendAction::Prepare(_)
+        ));
+        assert!(matches!(
+            store.direct_send_action(&expired.id, Some(expiry)).unwrap(),
+            DirectSendAction::NoAutomaticAction
+        ));
+        assert!(store.direct_source_never_disclosed(&expired.id).unwrap());
+        store
+            .close_unpublished_direct_sources(Some(expiry - 1))
+            .unwrap();
+        for original in [&interrupted, &foreign_interrupted] {
+            assert!(store.direct_source_never_disclosed(&original.id).unwrap());
+            assert!(!store.prepared_inputs(&original.id).unwrap().is_empty());
+            assert!(!store.operation_pending(&original.id).unwrap());
+            assert!(matches!(
+                store.direct_send_action(&original.id, None).unwrap(),
+                DirectSendAction::NoAutomaticAction
+            ));
+        }
+        for operation in [&native_unstarted, &valid] {
+            assert!(matches!(
+                store
+                    .direct_send_action(&operation.id, Some(expiry - 1))
+                    .unwrap(),
+                DirectSendAction::Prepare(_)
+            ));
+        }
+        let treasury = store.id().to_owned();
+        drop(store);
+        let store = Store::open(
+            &dir.path().join("state"),
+            &dir.path().join("key"),
+            &treasury,
+        )
+        .unwrap();
+        for (original, outcome) in [
+            (&interrupted, "interrupted_before_publication"),
+            (&foreign_interrupted, "interrupted_before_publication"),
+            (&expired, "quote_expired_before_preparation"),
+        ] {
+            let reopened = store.direct_operation("owner", &original.id).unwrap();
+            assert_eq!(reopened.terms, original.terms);
+            assert_eq!(reopened.quote, original.quote);
+            assert_eq!(reopened.request_id, original.request_id);
+            assert!(reopened.source_error.is_none());
+            assert_eq!(
+                store.direct_source_status(&original.id).unwrap()["never_disclosed"],
+                outcome
+            );
+        }
+    }
+
+    #[test]
+    fn direct_provider_terminal_veto_survives_display_correction() {
+        let (_dir, mut store) = fixture();
+        let failed = near(&mut store, "failed-before-acceptance");
+        let binding = store.direct_send_binding(&failed.id).unwrap().unwrap();
+        store
+            .require_preparation_binding(&failed.id, None, &binding.recipient, 50, binding.deadline)
+            .unwrap();
+        store
+            .save_direct_status(&failed.id, json!({"provider":{"status":"FAILED"}}))
+            .unwrap();
+        assert!(
+            store
+                .accept_preparation(&failed.id, None, 60, Some(inputs(&binding.recipient)))
+                .is_err()
+        );
+        let mut record = store.direct_by_id(&failed.id).unwrap();
+        assert_eq!(
+            record.first_disclosure_veto,
+            Some(DirectDisclosureVeto::Failed)
+        );
+        record.status = Some(json!({"provider":{"status":"PENDING_DEPOSIT"}}));
+        store.save_direct(&record).unwrap();
+        assert!(
+            store
+                .accept_preparation(&failed.id, None, 60, Some(inputs(&binding.recipient)))
+                .is_err()
+        );
+        assert!(!store.direct_source_never_disclosed(&failed.id).unwrap());
+
+        let refunded = near(&mut store, "refunded-after-publication");
+        let binding = store.direct_send_binding(&refunded.id).unwrap().unwrap();
+        store
+            .accept_preparation(&refunded.id, None, 60, Some(inputs(&binding.recipient)))
+            .unwrap();
+        let revision = store.snapshot().unwrap().0;
+        store
+            .prepare_with_facts(
+                &refunded.id,
+                revision,
+                b"published",
+                crate::rotation::store::test_support::transaction_raw(100).as_slice(),
+                Some(facts(10, binding.deadline)),
+            )
+            .unwrap();
+        store
+            .save_direct_status(&refunded.id, json!({"provider":{"status":"REFUNDED"}}))
+            .unwrap();
+        let mut record = store.direct_by_id(&refunded.id).unwrap();
+        assert_eq!(
+            record.first_disclosure_veto,
+            Some(DirectDisclosureVeto::Refunded)
+        );
+        record.status = Some(json!({"provider":{"status":"PENDING_DEPOSIT"}}));
+        store.save_direct(&record).unwrap();
+        store
+            .close_unpublished_direct_sources(binding.deadline)
+            .unwrap();
+        assert!(store.request_broadcast(&refunded.id, 1, 1, false).is_err());
+        assert_eq!(store.operation(&refunded.id).unwrap().attempts, 0);
+        assert!(store.operation_pending(&refunded.id).unwrap());
+        assert!(!store.direct_source_never_disclosed(&refunded.id).unwrap());
+    }
+
+    #[test]
+    fn direct_quote_deadline_governs_disclosure_when_plaintext_deadline_disagrees() {
+        let (_dir, mut store) = fixture();
+        let operation = near(&mut store, "deadline");
+        let binding = store.direct_send_binding(&operation.id).unwrap().unwrap();
+        let deadline = binding.deadline.unwrap();
+        store
+            .accept_preparation(&operation.id, None, 60, Some(inputs(&binding.recipient)))
+            .unwrap();
+        let raw = crate::rotation::store::test_support::transaction_raw(100);
+        store
+            .prepare_with_facts(
+                &operation.id,
+                store.snapshot().unwrap().0,
+                b"published",
+                &raw,
+                Some(facts(10, binding.deadline)),
+            )
+            .unwrap();
+        for saved_deadline in [None, Some(deadline + 1)] {
+            let plaintext = serde_json::to_string(&facts(10, saved_deadline)).unwrap();
+            store
+                .db
+                .execute(
+                    "UPDATE treasury_operations SET facts=?2 WHERE id=?1",
+                    params![operation.id, plaintext],
+                )
+                .unwrap();
+            let prepared = PreparedTransaction::load(&store, &operation.id).unwrap();
+            let protocol = prepared.facts().unwrap();
+            assert_eq!(protocol.deadline, Some(deadline));
+            assert!(
+                protocol
+                    .require_protocol_validity(|| Ok(deadline - 1), 1)
+                    .is_ok()
+            );
+            assert!(
+                protocol
+                    .require_protocol_validity(|| Ok(deadline), 1)
+                    .is_err()
+            );
+            assert!(
+                store
+                    .request_broadcast(&operation.id, deadline, 1, false)
+                    .is_err()
+            );
+            assert_eq!(store.operation(&operation.id).unwrap().attempts, 0);
+            assert_eq!(
+                store.prepared_bytes(&operation.id).unwrap().as_slice(),
+                raw.as_slice()
+            );
+            assert_eq!(store.signed_expiry_height(&operation.id).unwrap(), 100);
+        }
+        assert_eq!(
+            store
+                .request_broadcast(&operation.id, deadline - 1, 1, false)
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn invalid_direct_binding_does_not_hide_healthy_inventory_or_shared_failures() {
+        let (_dir, mut store) = fixture();
+        let mut invalid = near(&mut store, "invalid");
+        invalid.quote.as_mut().unwrap()["input"] = json!("51");
+        store.save_direct(&invalid).unwrap();
+        let healthy = native(&mut store, "healthy", None);
+        assert!(store.direct_send_binding(&invalid.id).is_err());
+        assert_eq!(store.direct_pending().unwrap(), vec![healthy]);
+        assert!(store.direct_source_needed().unwrap());
+        let mut interrupted = near(&mut store, "invalid-with-intent");
+        let binding = store.direct_send_binding(&interrupted.id).unwrap().unwrap();
+        store
+            .accept_preparation(&interrupted.id, None, 60, Some(inputs(&binding.recipient)))
+            .unwrap();
+        interrupted.quote.as_mut().unwrap()["input"] = json!("51");
+        store.save_direct(&interrupted).unwrap();
+        store
+            .close_unpublished_direct_sources(Some(u64::MAX))
+            .unwrap();
+        assert!(!store.direct_source_never_disclosed(&invalid.id).unwrap());
+        assert!(
+            store
+                .direct_source_never_disclosed(&interrupted.id)
+                .unwrap()
+        );
+        let saved = store.direct_source_status(&interrupted.id).unwrap();
+        assert_eq!(saved["binding_invalid"], true);
+        assert_eq!(saved["never_disclosed"], "interrupted_before_publication");
+        assert_eq!(
+            interrupted.quote,
+            store.direct_by_id(&interrupted.id).unwrap().quote
+        );
+        assert!(!store.prepared_inputs(&interrupted.id).unwrap().is_empty());
+        store
+            .db
+            .execute("DROP TABLE direct_operations", [])
+            .unwrap();
+        assert!(store.direct_pending().is_err());
+        assert!(store.direct_source_needed().is_err());
+        assert!(store.close_unpublished_direct_sources(None).is_err());
+    }
+
     #[test]
     fn near_source_acceptance_binds_original_quote_and_success_closes_exact_pending_bytes() {
         let (_dir, mut store) = fixture();

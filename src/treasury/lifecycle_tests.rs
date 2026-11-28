@@ -77,7 +77,7 @@ async fn pending(store: &StoreHandle, job: &FundingJob, raw: &[u8]) {
             assert!(s.status()?.outgoing_pending);
             assert_eq!(PreparedTransaction::load(s, &operation)?.bytes(), raw);
             assert!(s.abandon_unprepared(&operation).is_err());
-            assert!(s.require_preparation_available().is_err());
+            assert!(!s.input_exclusions()?.notes.is_empty());
             Ok(())
         })
         .await
@@ -882,23 +882,30 @@ async fn concurrent_funding_reuses_scans_preserves_pending_bytes_and_resumes_aft
         .unwrap();
     assert!(error.is::<PreparationDeferred>(), "{error:#}");
     let unstarted = third.operation_id;
-    let originals = [first.operation_id.clone(), second.operation_id.clone()];
+    let originals = [
+        (first.operation_id.clone(), prepared.bytes().to_vec()),
+        (
+            second.operation_id.clone(),
+            second_prepared.bytes().to_vec(),
+        ),
+    ];
     store
         .call(move |s| {
             s.require_unstarted_preparation(&unstarted)?;
-            for id in originals {
+            for (id, bytes) in originals {
                 let operation = s.operation(&id)?;
-                assert_eq!(operation.submission, "CONFIRMED");
-                assert!(!s.operation_pending(&id)?);
-                assert!(!s.source_previously_closed(&id)?);
+                assert_eq!(operation.submission, "UNKNOWN");
+                assert!(s.operation_pending(&id)?);
+                assert!(s.source_previously_closed(&id)?);
+                assert_eq!(s.prepared_bytes(&id)?.as_slice(), bytes);
                 assert_eq!(operation.attempts, 1, "reorg detection cannot rebroadcast");
             }
             Ok(())
         })
         .await
         .unwrap();
-    accounting(&state, &prepared, true);
-    accounting(&state, &second_prepared, true);
+    accounting(&state, &prepared, false);
+    accounting(&state, &second_prepared, false);
     accounting(&state, &pending_prepared, false);
     pending(&store, &pending_job, pending_prepared.bytes()).await;
     let operation = pending_job.operation_id;
@@ -921,7 +928,7 @@ async fn concurrent_funding_reuses_scans_preserves_pending_bytes_and_resumes_aft
 }
 
 #[tokio::test]
-async fn same_height_tip_reorg_rebuilds_sdk_without_reopening_historical_source_work() {
+async fn same_height_tip_reorg_reopens_the_original_unsettled_managed_source() {
     let (dir, net, mut owner, endpoint) = funded_fixture(1).await;
     let pool = owner
         .ensure_capacity_group(
@@ -991,9 +998,9 @@ async fn same_height_tip_reorg_rebuilds_sdk_without_reopening_historical_source_
     store
         .call(move |s| {
             assert_eq!(s.operation(&id)?.attempts, 1);
-            assert_eq!(s.operation(&id)?.submission, "CONFIRMED");
-            assert!(!s.operation_pending(&id)?);
-            assert!(!s.source_previously_closed(&id)?);
+            assert_eq!(s.operation(&id)?.submission, "UNKNOWN");
+            assert!(s.operation_pending(&id)?);
+            assert!(s.source_previously_closed(&id)?);
             assert_eq!(s.prepared_inputs(&id)?, expected_inputs);
             assert_eq!(s.prepared_bytes(&id)?.as_slice(), original_bytes);
             s.require_preparation_available()?;
@@ -1001,7 +1008,7 @@ async fn same_height_tip_reorg_rebuilds_sdk_without_reopening_historical_source_
         })
         .await
         .unwrap();
-    accounting(&dir.path().join("state"), &prepared, true);
+    accounting(&dir.path().join("state"), &prepared, false);
     // Canonical reappearance updates SDK state without rebroadcasting or
     // rewriting the original immutable transaction facts.
     {

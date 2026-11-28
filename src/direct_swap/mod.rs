@@ -365,6 +365,16 @@ impl Service {
             let mut operation = s.direct_operation(&owner,&id)?;
             let native_receive = operation.route == DirectRoute::Native && operation.kind == "receive";
             let supported = s.supports_status_details(&operation);
+            let saved = s.treasury_sync_state()?;
+            let source = if operation.kind == "send" {
+                let canonical = source_confirmation.filter(|(revision, _)| supported && *revision == saved.snapshot_revision);
+                s.project_direct_source_status(&operation, canonical).unwrap_or_else(|_| {
+                    json!({"unavailable":true, "binding_invalid":!supported && operation.authority.is_some()})
+                })
+            } else { Value::Null };
+            if operation.kind == "send" && source["never_disclosed"].is_null() {
+                operation.source_closure = None;
+            }
             if !supported {
                 operation.address = None;
                 operation.quote = None;
@@ -373,14 +383,9 @@ impl Service {
                 }
                 operation.status = None;
             }
-            let saved = s.treasury_sync_state()?;
             let receipt = if operation.route == DirectRoute::Native { operation.status.as_ref().map(|s| s["receipt"].clone()).unwrap_or(Value::Null) } else { json!({"attribution":"unknown"}) };
             let matches_snapshot = receipt["snapshot_revision"].as_i64() == Some(saved.snapshot_revision);
             let instructions = if supported { receive::instructions(&operation, now) } else { Value::Null };
-            let source = if operation.kind == "send" {
-                let canonical = source_confirmation.filter(|(revision, _)| supported && *revision == saved.snapshot_revision);
-                s.project_direct_source_status(&operation, canonical).unwrap_or_else(|_| json!({"unavailable":true}))
-            } else { Value::Null };
             Ok(json!({"current_time_utc":now.and_then(receive::utc),"source":source,"operation":operation,"zec_receipt":receipt,"receipt_matches_saved_snapshot":native_receive.then_some(matches_snapshot),"receipt_refresh_unavailable":native_receive.then_some(refresh_unavailable && !matches_snapshot),"payment_instructions":instructions,"treasury_observation":saved.sync}))
         }).await
     }
@@ -508,6 +513,16 @@ impl Service {
     async fn observe_once(&self, operation: &DirectOperation) -> Result<bool> {
         if operation.route == DirectRoute::Native {
             return self.refresh_native(operation).await;
+        }
+        if operation.kind == "send" {
+            let id = operation.id.clone();
+            if self
+                .store
+                .call_retrying(move |s| s.direct_source_never_disclosed(&id))
+                .await?
+            {
+                return Ok(true);
+            }
         }
         let quote: route::DirectQuote =
             serde_json::from_value(operation.quote.clone().context("missing saved quote")?)?;

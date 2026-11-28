@@ -335,7 +335,7 @@ fn assess_startup_paths(
     let mut logged = 0;
     for path in paths {
         path_count += 1;
-        let disposition = path.disposition(group.treasury_source_pending);
+        let disposition = path.disposition();
         if disposition == StartupDisposition::DestinationReady {
             continue;
         }
@@ -353,10 +353,6 @@ fn assess_startup_paths(
                 "replacement funding under current authority"
             } else if path.facts.provider_failed {
                 "NEAR refund outcome; provider checks continue"
-            } else if path.job.phase == crate::rotation::store::funding::FundingPhase::Quoted
-                && group.treasury_source_pending
-            {
-                "another treasury transaction to confirm"
             } else {
                 "initial USDC credit"
             };

@@ -348,6 +348,13 @@ async fn reorg_confirmation_fences_replacement_preparation_and_first_disclosure(
             owner.sync_once(&stop).await.unwrap();
         }
         assert!(owner.post_scan_maintenance_due.is_some());
+        assert!(
+            owner
+                .store
+                .call(|s| Ok(s.input_exclusions()?.unknown))
+                .await
+                .unwrap()
+        );
         owner.derive_address().await.unwrap();
         let address_revision = owner.revision;
         owner.maintain_after_scan(&stop).await;
@@ -359,6 +366,7 @@ async fn reorg_confirmation_fences_replacement_preparation_and_first_disclosure(
             .call(move |s| {
                 assert_eq!(s.source_observation(&original_id)?.unwrap().0, "EXPIRED");
                 assert!(s.source_previously_closed(&original_id)?);
+                assert!(!s.input_exclusions()?.unknown);
                 Ok(())
             })
             .await

@@ -60,12 +60,48 @@ pub struct DirectOperation {
     pub authority: Option<DirectSendAuthority>,
     #[serde(default)]
     pub source_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) source_closure: Option<DirectSourceClosure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) first_disclosure_veto: Option<DirectDisclosureVeto>,
     pub address: Option<String>,
     pub quote: Option<Value>,
     pub status: Option<Value>,
     /// Reservation without a saved response cannot authorize another quote creation.
     pub state: String,
 }
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DirectSourceClosure {
+    InterruptedBeforePublication,
+    QuoteExpiredBeforePreparation,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DirectDisclosureVeto {
+    Success,
+    Failed,
+    Refunded,
+}
+
+impl DirectOperation {
+    fn close_source(&mut self, reason: DirectSourceClosure) {
+        self.source_closure = Some(reason);
+        self.source_error = None;
+    }
+
+    fn disclosure_veto(&self) -> Option<DirectDisclosureVeto> {
+        self.first_disclosure_veto
+            .or_else(|| match provider_state(self) {
+                Some("SUCCESS") => Some(DirectDisclosureVeto::Success),
+                Some("FAILED") => Some(DirectDisclosureVeto::Failed),
+                Some("REFUNDED") => Some(DirectDisclosureVeto::Refunded),
+                _ => None,
+            })
+    }
+}
+
 #[derive(Debug)]
 struct DirectDecodeFailure;
 impl std::fmt::Display for DirectDecodeFailure {
@@ -237,6 +273,8 @@ impl Store {
             terms,
             authority: None,
             source_error: None,
+            source_closure: None,
+            first_disclosure_veto: None,
             address: None,
             quote: None,
             status: None,
@@ -256,6 +294,13 @@ impl Store {
         Ok((record, true, admission))
     }
     fn save_direct(&mut self, record: &DirectOperation) -> Result<()> {
+        if self.write_direct(record)? {
+            self.treasury_changes.notify_one();
+        }
+        Ok(())
+    }
+
+    fn write_direct(&self, record: &DirectOperation) -> Result<bool> {
         let payload = seal(
             &self.key,
             &self.direct_aad(&record.id),
@@ -265,6 +310,7 @@ impl Store {
         // Legacy column name now indexes both receive and direct source work.
         let observe = if record.kind == "send" {
             record.authority.is_some()
+                && record.source_closure.is_none()
                 && !matches!(
                     provider_state(record),
                     Some("SUCCESS" | "FAILED" | "REFUNDED")
@@ -280,10 +326,7 @@ impl Store {
             "UPDATE direct_operations SET payload=?2,observe_receive=?3 WHERE id=?1",
             params![record.id, payload, observe],
         )?;
-        if observe {
-            self.treasury_changes.notify_one();
-        }
-        Ok(())
+        Ok(observe)
     }
     pub fn save_direct_quote(&mut self, id: &str, quote: Value) -> Result<()> {
         let mut record = self.direct_by_id(id)?;
@@ -321,6 +364,9 @@ impl Store {
         ) {
             return Ok(());
         }
+        if record.kind == "send" && record.authority.is_some() {
+            self.binding_for_record(&record)?;
+        }
         if status
             .get("provider")
             .and_then(|provider| provider.get("status"))
@@ -333,7 +379,11 @@ impl Store {
                 .context("invalid direct status")?
                 .insert("after_snapshot_revision".into(), baseline.into());
         }
+        let previous_veto = record.disclosure_veto();
         record.status = Some(status);
+        if record.kind == "send" {
+            record.first_disclosure_veto = previous_veto.or_else(|| record.disclosure_veto());
+        }
         self.save_direct(&record)?;
         if self.direct_source_succeeded(id)? {
             self.funding_operation_fulfilled(id)?;
@@ -412,6 +462,9 @@ impl Store {
         if record.kind == "receive" {
             return self.supported_receive(record);
         }
+        if record.kind == "send" && record.authority.is_some() {
+            return self.binding_for_record(record).is_ok();
+        }
         let chain = self.network().chain();
         match record.route {
             DirectRoute::Near => record.address.as_deref().is_none_or(|address| {
@@ -436,15 +489,21 @@ impl Store {
             if record.kind == "receive" && !self.supported_receive(&record) {
                 continue;
             }
-            if (record.kind == "send"
-                && record.authority.is_some()
-                && !matches!(
-                    provider_state(&record),
-                    Some("SUCCESS" | "FAILED" | "REFUNDED")
-                ))
-                || (record.route == DirectRoute::Native
-                    && record.kind == "receive"
-                    && record.state != "confirmed")
+            if record.kind == "send" && record.authority.is_some() {
+                if record.source_closure.is_none()
+                    && !matches!(
+                        provider_state(&record),
+                        Some("SUCCESS" | "FAILED" | "REFUNDED")
+                    )
+                    && self.direct_inventory_binding(&record).is_some()
+                {
+                    records.push(record);
+                }
+                continue;
+            }
+            if (record.route == DirectRoute::Native
+                && record.kind == "receive"
+                && record.state != "confirmed")
                 || (record.route == DirectRoute::Near
                     && record.quote.is_some()
                     && !matches!(
@@ -755,7 +814,7 @@ mod tests {
         assert!(store.direct_pending().unwrap().is_empty());
         assert!(!store.treasury_observation_needed(&[]).unwrap());
         assert!(store.funding_jobs().unwrap().is_empty());
-        assert!(!store.preparation_pending().unwrap());
+        assert!(!store.status().unwrap().outgoing_pending);
     }
     fn sync_observation(phase: SyncPhase) -> SyncObservation {
         SyncObservation {

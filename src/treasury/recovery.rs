@@ -32,6 +32,9 @@ pub(crate) fn evidence_outcome(error: &anyhow::Error) -> Option<RecoveryOutcome>
     Some(match error.downcast_ref::<Evidence>()? {
         Evidence::ConfirmationPending => RecoveryOutcome::Waiting("zcash_confirmations_pending"),
         Evidence::ExpiryNotBuried => RecoveryOutcome::Waiting("waiting_for_transaction_expiry"),
+        Evidence::HistoricalConfirmation => {
+            RecoveryOutcome::Waiting("waiting_for_canonical_source")
+        }
         Evidence::TipLag | Evidence::StaleSync | Evidence::ConfirmationMismatch => {
             RecoveryOutcome::Waiting("waiting_for_fresh_canonical_sync")
         }

@@ -47,7 +47,10 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    pub(crate) fn live_expiry_sources(&self, after: &str) -> Result<Vec<(String, Option<u64>)>> {
+    pub(crate) fn live_expiry_sources(
+        &self,
+        after: &str,
+    ) -> Result<Vec<(String, Option<u64>, bool)>> {
         #[cfg(test)]
         self.inventory_read_fault(inventory::Read::ExpirySources)?;
         Ok(self
@@ -69,16 +72,34 @@ impl Store {
                  SELECT x.id FROM outgoing x JOIN treasury_operations t ON t.id=x.id
                  WHERE x.id>?1 AND x.state='RESOLVED' AND t.submission='CONFIRMED'
                    AND {OWNED_SOURCE_EXISTS}
+                 UNION
+                 SELECT x.id FROM outgoing x WHERE x.id>?1 AND x.state='PREPARED'
+                   AND EXISTS(SELECT 1 FROM source_disposition_history h
+                              WHERE h.id=x.id AND h.submission='CONFIRMED')
              )
-             SELECT s.id,h.started_at FROM sources s
+             SELECT s.id,h.started_at,t.submission='CONFIRMED' FROM sources s
+             JOIN treasury_operations t ON t.id=s.id
              LEFT JOIN funding_progress j ON j.operation_id=s.id
              LEFT JOIN funding_health h ON h.job_id=j.job_id
              ORDER BY s.id LIMIT ?2",
             ))?
             .query_map(params![after, history::PAGE_SIZE as i64], |row| {
-                Ok((row.get(0)?, broadcast_start(row, 1)?))
+                Ok((row.get(0)?, broadcast_start(row, 1)?, row.get(2)?))
             })?
             .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn has_confirmed_source_for_reconciliation(&self) -> Result<bool> {
+        self.db
+            .query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM outgoing x JOIN treasury_operations t ON t.id=x.id
+                     WHERE x.state='RESOLVED' AND t.submission='CONFIRMED' AND {OWNED_SOURCE_EXISTS})"
+                ),
+                [],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
     }
 
     pub(crate) fn confirmed_source_broadcast_starts(&self) -> Result<Vec<(String, u64)>> {
@@ -111,10 +132,18 @@ impl Store {
         )
     }
 
+    pub(crate) fn source_provider_fulfilled_for_scan(&self, id: &str) -> Result<bool> {
+        Ok(self.managed_source_provider_fulfilled(id)?
+            || self.direct_source_succeeded_for_observation(id)?)
+    }
+
     /// Reopen the original journal after a completed canonical scan removes
     /// its saved confirmation. Preserve first-disclosure history and bytes.
-    pub(crate) fn reopen_managed_source(&mut self, id: &str, revision: i64) -> Result<bool> {
+    pub(crate) fn reopen_displaced_source(&mut self, id: &str, revision: i64) -> Result<bool> {
         self.require_expiry_scan(revision)?;
+        if self.direct_source_succeeded_for_observation(id)? {
+            return Ok(false);
+        }
         let evidence = funding::FundingEvidence::new(&self.key, &self.id, self.network.name());
         let tx = self
             .db
@@ -257,6 +286,9 @@ impl Store {
             expiry > 0 && height >= u64::from(expiry) + u64::from(sync.confirmations),
             crate::rotation::transaction::RecoveryEvidenceError::ExpiryNotBuried
         );
+        if self.direct_source_succeeded_for_observation(id)? {
+            return Ok(());
+        }
         let evidence = funding::FundingEvidence::new(&self.key, &self.id, self.network.name());
         let tx = self
             .db

@@ -64,7 +64,8 @@ impl Original {
                         && !facts.initial_credit_recorded
                 );
                 if pending {
-                    assert!(s.require_preparation_available().is_err());
+                    assert!(!s.input_exclusions()?.notes.is_empty());
+                    s.require_preparation_available()?;
                     assert!(s.abandon_unprepared(&job.operation_id).is_err());
                     let prepared = PreparedTransaction::load(s, &job.operation_id)?;
                     assert_eq!(prepared.network_identity()?, original.isolation);
@@ -321,7 +322,7 @@ async fn proven_deep_fork_finds_prebirthday_credit_but_keeps_orphaned_original_l
     {
         let mut chain = net.chain.write().await;
         chain.mine_empty_blocks(120);
-        chain.mine_block(vec![funding]);
+        chain.mine_block(vec![funding.clone()]);
         chain.mine_empty_blocks(1250 - 121);
     }
     let settings = SyncSettings::new(endpoint.clone(), 1).unwrap();
@@ -350,7 +351,10 @@ async fn proven_deep_fork_finds_prebirthday_credit_but_keeps_orphaned_original_l
         assert!(evicted.iter().any(|raw| raw.as_slice() == original.raw));
         chain.mine_empty_blocks(9);
         chain.mine_block(vec![new_credit]);
-        chain.mine_empty_blocks(60);
+        // The source input reappears in a new block while its unexpired
+        // spender is absent. An SDK clear forgets that pending spend link.
+        chain.mine_block(vec![funding]);
+        chain.mine_empty_blocks(59);
         chain.faults.inject(
             Rpc::BlockRange,
             Fault::Fail(
@@ -388,8 +392,8 @@ async fn proven_deep_fork_finds_prebirthday_credit_but_keeps_orphaned_original_l
     owner.sync_once(&stop).await.unwrap();
     let observation = owner.status().await.unwrap().sync.unwrap();
     assert_eq!(observation.phase, SyncPhase::Ready);
-    assert_eq!(observation.confirmed_shielded_zatoshis, 2_000_000);
-    assert_eq!(observation.spendable_shielded_zatoshis, 2_000_000);
+    assert_eq!(observation.confirmed_shielded_zatoshis, 3_000_000);
+    assert_eq!(observation.spendable_shielded_zatoshis, 3_000_000);
     assert_eq!(owner.addresses().await.unwrap(), addresses);
     {
         let wallet = owner.client.as_ref().unwrap().wallet().read().await;
@@ -414,13 +418,25 @@ async fn proven_deep_fork_finds_prebirthday_credit_but_keeps_orphaned_original_l
                 .is_some()
         );
         let original_input = &original.inputs[0];
-        assert!(
-            !wallet.wallet_transactions.contains_key(
-                &zcash_primitives::transaction::TxId::from_hex(&original_input.txid).unwrap()
-            ),
-            "the current SDK must not fabricate the orphaned old funding input"
-        );
+        let original_txid = zcash_protocol::TxId::from_hex(&original_input.txid).unwrap();
+        let rescanned = &wallet.wallet_transactions[&original_txid];
+        assert_eq!(rescanned.status().get_confirmed_height(), Some(91.into()));
+        let note = rescanned
+            .ironwood_notes()
+            .iter()
+            .find(|note| note.output_id().output_index() == original_input.output_index)
+            .unwrap();
+        assert!(note.spending_transaction().is_none());
     }
+    let preview = owner
+        .preview_fee(super::super::fee_preview::FeeTarget::NearDeposit, 2_500_000)
+        .await
+        .unwrap();
+    assert_eq!(preview.spendable_zatoshis, Some(2_000_000));
+    assert_eq!(
+        preview.fee,
+        Err(super::super::fee_preview::FeePreviewUnavailable::InsufficientFunds)
+    );
     original.assert_retained(&owner, true).await;
     assert!(150 < prepared.facts().unwrap().expiry_height);
     let mut observer = ObserveUnknown { lookups: 0 };
@@ -449,6 +465,73 @@ async fn proven_deep_fork_finds_prebirthday_credit_but_keeps_orphaned_original_l
     owner.configure_sync(settings);
     original.assert_retained(&owner, true).await;
     assert_eq!(owner.addresses().await.unwrap(), addresses);
+    assert_no_send(&net).await;
+    let operation = owner
+        .store
+        .call(move |store| {
+            let operation = store
+                .reserve_native(
+                    "owner",
+                    "send",
+                    "after-rescan",
+                    serde_json::json!({
+                        "asset_id": crate::direct_swap::route::ZEC,
+                        "chain": "zec",
+                        "amount": "50000",
+                        "recipient": address
+                    }),
+                )?
+                .0;
+            store.accept_direct_send(
+                &operation.id,
+                None,
+                crate::rotation::store::DirectSendAuthority {
+                    max_debit_zatoshis: None,
+                },
+            )?;
+            Ok(operation.id)
+        })
+        .await
+        .unwrap();
+    let recipient = owner.addresses().await.unwrap()[0]["encoded_address"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sibling = owner
+        .prepare(PrepareRequest {
+            managed_funding: None,
+            operation_id: operation.clone(),
+            pool_id: None,
+            deadline: None,
+            recipient,
+            amount_zatoshis: 50_000,
+        })
+        .await
+        .unwrap();
+    owner
+        .store
+        .call(move |store| {
+            let sibling_inputs = store.prepared_inputs(&operation)?;
+            assert_eq!(sibling_inputs.len(), 1);
+            assert!(
+                sibling_inputs
+                    .iter()
+                    .all(|note| !original.inputs.contains(note))
+            );
+            assert!(store.operation_pending(&original.job.operation_id)?);
+            assert!(store.operation_pending(&operation)?);
+            assert_eq!(
+                store.prepared_bytes(&operation)?.as_slice(),
+                sibling.bytes()
+            );
+            assert_eq!(
+                store.prepared_bytes(&original.job.operation_id)?.as_slice(),
+                original.raw
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
     assert_no_send(&net).await;
     owner.close().await.unwrap();
 }

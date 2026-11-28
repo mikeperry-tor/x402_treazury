@@ -1,7 +1,14 @@
 //! SDK observations for reporting only; proposal selection owns spendability.
-use crate::rotation::error::TreasuryFunds;
+use super::send::{ExcludingInputSource, source_confirmations};
+use crate::rotation::{error::TreasuryFunds, store::preparation::InputExclusions};
 use pepper_sync::wallet::IronwoodNote;
-use zingolib::wallet::LightWallet;
+use pepper_sync::wallet::OutputInterface;
+use zcash_client_backend::data_api::{
+    InputSource, MaxSpendMode, TargetValue, WalletRead, locking::LockFilter,
+    wallet::input_selection::LockedInputPolicy,
+};
+use zcash_protocol::{PoolType, ShieldedPool};
+use zingolib::wallet::{LightWallet, output::OutputRef};
 
 /// Computed on demand from an existing SDK snapshot; never persisted separately.
 #[derive(Default)]
@@ -35,36 +42,78 @@ impl SnapshotBalances {
     }
 }
 
+pub(super) fn spendable_after_exclusions(
+    wallet: &LightWallet,
+    exclusions: &InputExclusions,
+) -> Option<u64> {
+    if exclusions.unknown {
+        return None;
+    }
+    let account = zip32::AccountId::ZERO;
+    if !exclusions
+        .notes
+        .iter()
+        .any(|note| note.pool_type() == PoolType::IRONWOOD)
+    {
+        return wallet
+            .spendable_balance::<IronwoodNote>(account, false)
+            .ok()
+            .map(|value| value.into_u64());
+    }
+    let confirmations = source_confirmations(wallet);
+    let (target_height, _) = wallet
+        .get_target_and_anchor_heights(confirmations.trusted())
+        .ok()??;
+    // Use SDK spendability and dust rules instead of subtracting the value
+    // of notes that may already have an SDK spend link or lack a witness.
+    ExcludingInputSource { wallet, exclusions }
+        .select_spendable_notes(
+            account,
+            TargetValue::AllFunds(MaxSpendMode::MaxSpendable),
+            &[ShieldedPool::Ironwood],
+            target_height,
+            confirmations,
+            &[],
+            LockFilter::Policy(&LockedInputPolicy::Exclude),
+        )
+        .ok()?
+        .ironwood_value()
+        .ok()
+        .map(|value| value.into_u64())
+}
+
 pub(super) fn funding_assessment(
     wallet: &LightWallet,
     complete_scan: bool,
     required: u64,
+    exclusions: &InputExclusions,
 ) -> TreasuryFunds {
-    if !complete_scan {
+    if !complete_scan || exclusions.unknown {
         return TreasuryFunds::Unavailable;
     }
-    let account = zip32::AccountId::ZERO;
-    // SDK balances exclude outputs already linked to a spender. Only actual
-    // owned Ironwood capital can resolve a supported payment shortage.
-    let owned = [
-        wallet.confirmed_balance::<IronwoodNote>(account),
-        wallet.unconfirmed_balance::<IronwoodNote>(account),
-    ]
-    .into_iter()
-    .try_fold(0u64, |sum, balance| {
-        sum.checked_add(balance.ok()?.into_u64())
-    });
+    // The SDK checks ownership and spend links. The same exact output
+    // identities used in proposals exclude notes a rescan may make available.
+    let owned = wallet.get_filtered_balance::<IronwoodNote, _>(
+        |note, transaction| {
+            let status = transaction.status();
+            (status.is_confirmed() || status.is_pending())
+                && !exclusions
+                    .notes
+                    .contains(&OutputRef::new(note.output_id(), PoolType::IRONWOOD))
+        },
+        zip32::AccountId::ZERO,
+    );
     match owned {
-        Some(total) if total < required => TreasuryFunds::Shortfall,
-        Some(_) => TreasuryFunds::Waiting,
-        None => TreasuryFunds::Unavailable,
+        Ok(total) if total.into_u64() < required => TreasuryFunds::Shortfall,
+        Ok(_) => TreasuryFunds::Waiting,
+        Err(_) => TreasuryFunds::Unavailable,
     }
 }
 
 #[cfg(all(test, feature = "zcash-testutils"))]
 mod tests {
     use super::*;
-    use pepper_sync::wallet::{OutputInterface, WalletTransaction};
+    use pepper_sync::wallet::WalletTransaction;
     use zcash_protocol::TxId;
     use zingo_status::confirmation_status::ConfirmationStatus;
     use zingolib::testutils::synthetic_wallet::SyntheticWalletBuilder;
@@ -72,21 +121,57 @@ mod tests {
     const SEED: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 
     #[test]
+    fn rescanned_note_is_excluded_from_capital_and_spendable_assessments() {
+        let wallet = SyntheticWalletBuilder::new(SEED)
+            .ironwood_note(100_000)
+            .ironwood_note(40_000)
+            .build();
+        let locked = wallet
+            .wallet_transactions
+            .values()
+            .flat_map(|transaction| transaction.ironwood_notes())
+            .find(|note| note.value() == 100_000)
+            .unwrap();
+        let mut exclusions = InputExclusions::default();
+        exclusions
+            .notes
+            .insert(OutputRef::new(locked.output_id(), PoolType::IRONWOOD));
+        assert_eq!(
+            spendable_after_exclusions(&wallet, &exclusions),
+            Some(40_000)
+        );
+        assert_eq!(
+            funding_assessment(&wallet, true, 50_000, &exclusions),
+            TreasuryFunds::Shortfall
+        );
+        assert_eq!(
+            funding_assessment(&wallet, true, 30_000, &exclusions),
+            TreasuryFunds::Waiting
+        );
+        exclusions.unknown = true;
+        assert_eq!(spendable_after_exclusions(&wallet, &exclusions), None);
+        assert_eq!(
+            funding_assessment(&wallet, true, 30_000, &exclusions),
+            TreasuryFunds::Unavailable
+        );
+    }
+
+    #[test]
     fn sdk_capital_assessment_distinguishes_shortage_from_waits_and_unknown() {
         let mut wallet = SyntheticWalletBuilder::new(SEED)
             .ironwood_note(1_000)
             .build();
         assert_eq!(
-            funding_assessment(&wallet, false, 50_000),
+            funding_assessment(&wallet, false, 50_000, &InputExclusions::default()),
             TreasuryFunds::Unavailable
         );
         assert_eq!(
-            funding_assessment(&wallet, true, 50_000),
+            funding_assessment(&wallet, true, 50_000, &InputExclusions::default()),
             TreasuryFunds::Shortfall,
             "dust alone cannot become sufficient by waiting"
         );
         assert_eq!(
-            funding_assessment(&wallet, true, 500),
+            funding_assessment(&wallet, true, 500, &InputExclusions::default()),
             TreasuryFunds::Waiting,
             "dust must not be treated as absent capital"
         );
@@ -107,7 +192,7 @@ mod tests {
                 .wallet_transactions
                 .insert(spender, WalletTransaction::new_for_test(spender, status));
             assert_eq!(
-                funding_assessment(&wallet, true, 50_000),
+                funding_assessment(&wallet, true, 50_000, &InputExclusions::default()),
                 TreasuryFunds::Shortfall,
                 "spent original inputs without owned change cannot resolve a shortage"
             );
@@ -116,7 +201,7 @@ mod tests {
             .transparent_coin(100_000)
             .build();
         assert_eq!(
-            funding_assessment(&wallet, true, 50_000),
+            funding_assessment(&wallet, true, 50_000, &InputExclusions::default()),
             TreasuryFunds::Shortfall,
             "unsupported transparent holdings do not authorize shielding or hide an Ironwood shortage"
         );
@@ -125,7 +210,7 @@ mod tests {
             .ironwood_note(100_000)
             .build();
         assert_eq!(
-            funding_assessment(&wallet, true, 50_000),
+            funding_assessment(&wallet, true, 50_000, &InputExclusions::default()),
             TreasuryFunds::Waiting,
             "sufficient confirmed holdings may still need confirmations or witnesses"
         );
@@ -144,7 +229,7 @@ mod tests {
         assert_eq!(balances.confirmed_shielded, Some(20_000));
         assert_eq!(balances.spendable_shielded, Some(20_000));
         assert_eq!(
-            funding_assessment(&wallet, true, 50_000),
+            funding_assessment(&wallet, true, 50_000, &InputExclusions::default()),
             TreasuryFunds::Shortfall
         );
         let unsupported = wallet
@@ -159,7 +244,7 @@ mod tests {
             vec![],
         );
         assert_eq!(
-            funding_assessment(&wallet, true, 50_000),
+            funding_assessment(&wallet, true, 50_000, &InputExclusions::default()),
             TreasuryFunds::Shortfall,
             "unsupported pending funds are not a supported capital wait"
         );
@@ -184,11 +269,11 @@ mod tests {
             Some(70_000)
         );
         assert_eq!(
-            funding_assessment(&wallet, true, 50_000),
+            funding_assessment(&wallet, true, 50_000, &InputExclusions::default()),
             TreasuryFunds::Waiting
         );
         assert_eq!(
-            funding_assessment(&wallet, true, 80_000),
+            funding_assessment(&wallet, true, 80_000, &InputExclusions::default()),
             TreasuryFunds::Shortfall
         );
     }
