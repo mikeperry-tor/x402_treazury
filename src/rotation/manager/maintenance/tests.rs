@@ -925,6 +925,7 @@ async fn completed_success_keeps_polling_a_retired_recipient_without_a_funding_w
              UPDATE funding_progress SET phase='\"COMPLETE\"';",
         )
         .unwrap();
+        crate::rotation::store::scheduling::restore_legacy_fixture_layout(&db).unwrap();
     }
     let mut f = f.reopen().await;
     let startup = f.startup_completion();

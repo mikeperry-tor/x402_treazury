@@ -32,7 +32,7 @@ pub(crate) struct FundingClaim {
     pub maximum_output: U256,
 }
 
-const CURRENT_FUNDING_CLAIM: &str = "SELECT c.target,c.maximum_output FROM funding_jobs f JOIN wallets w ON w.id=f.wallet_id AND w.pool_id=f.pool_id JOIN pools p ON p.id=w.pool_id JOIN reserve_claims c ON c.pool_id=p.id AND c.slot=f.allocation_kind WHERE f.id=?1 AND p.enabled=1 AND p.payment_limit IS NOT NULL AND c.enabled=1 AND f.readiness_requirement IS NULL AND (c.wallet_id=f.wallet_id AND c.generation=f.claim_generation)";
+const CURRENT_FUNDING_CLAIM: &str = "SELECT c.target,c.maximum_output FROM funding_jobs f JOIN wallets w ON w.id=f.wallet_id AND w.pool_id=f.pool_id JOIN pools p ON p.id=w.pool_id JOIN reserve_claims c ON c.pool_id=p.id AND c.slot=f.allocation_kind WHERE f.id=?1 AND p.enabled=1 AND p.payment_limit IS NOT NULL AND c.enabled=1 AND f.readiness_requirement IS NULL AND f.completion_outcome IS NULL AND (c.wallet_id=f.wallet_id AND c.generation=f.claim_generation)";
 
 pub(super) fn funding_claim_present(db: &Connection, job: &str) -> Result<bool> {
     Ok(db.query_row(

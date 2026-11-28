@@ -641,10 +641,7 @@ fn only_typed_confirmation_waits_are_classified_as_progress() {
             .context("base_credit_unverified")
     };
     assert_eq!(
-        waiting_reason(
-            &credit("insufficient confirmed credit"),
-            &FundingPhase::VerifyingCredit
-        ),
+        waiting_reason(&credit("insufficient confirmed credit")),
         None
     );
     for reason in [
@@ -653,24 +650,18 @@ fn only_typed_confirmation_waits_are_classified_as_progress() {
         "confirmation disagrees with wallet sync",
         "treasury_sync_stale",
     ] {
-        assert_eq!(
-            waiting_reason(&credit(reason), &FundingPhase::VerifyingCredit),
-            None
-        );
-        assert_eq!(
-            waiting_reason(
-                &anyhow::anyhow!("{}", reason),
-                &FundingPhase::DepositPending
-            ),
-            None
-        );
+        assert_eq!(waiting_reason(&credit(reason)), None);
+        assert_eq!(waiting_reason(&anyhow::anyhow!("{}", reason)), None);
     }
     assert_eq!(
-        waiting_reason(
-            &anyhow::anyhow!("insufficient confirmed credit"),
-            &FundingPhase::VerifyingCredit
-        ),
+        waiting_reason(&anyhow::anyhow!("insufficient confirmed credit")),
         None
+    );
+    assert!(
+        waiting_reason(&anyhow::Error::new(
+            crate::rotation::transaction::RecoveryEvidenceError::ConfirmationPending,
+        ))
+        .is_some()
     );
 }
 

@@ -194,6 +194,7 @@ impl Fixture {
             )
             .unwrap();
             db.execute("UPDATE funding_progress SET phase='\"COMPLETE\"',last_error='settlement_unverified' WHERE job_id=?1", [&job]).unwrap();
+            crate::rotation::store::scheduling::migrate_legacy_fixture(&db).unwrap();
             state.fill_funding_vacancies("retirement").unwrap();
             let still_bound: String = db
                 .query_row(
@@ -207,6 +208,8 @@ impl Fixture {
                 "pending original source must block reserve replacement"
             );
             state.confirm_spend(&original.operation_id).unwrap();
+            let (release, _, _) = state.release_reserve(&original.operation_id).unwrap();
+            assert_eq!(release.job_id, job);
             state.fill_funding_vacancies("retirement").unwrap();
             let replacement: String = db
                 .query_row(

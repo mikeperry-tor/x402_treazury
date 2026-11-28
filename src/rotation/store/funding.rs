@@ -124,7 +124,7 @@ pub struct FundingJob {
 }
 /// Exact persisted obligations for one attempt. This is a read snapshot of the
 /// existing journals, not another durable work state or source of authority.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct FundingFacts {
     /// Current claim eligibility for an uncredited, never-submitted attempt.
     /// Mutation boundaries still check actual preparation/submission authority.
@@ -139,6 +139,7 @@ pub struct FundingFacts {
     pub refund_reserve_released: bool,
     pub provider_success: bool,
     pub claim_fulfilled: bool,
+    pub archived_credit_pending: bool,
     pub provider_failed: bool,
     pub provider_refunded: bool,
     pub refund_observed: bool,
@@ -155,6 +156,7 @@ impl FundingFacts {
     pub(crate) fn credit_needed(&self) -> bool {
         !self.initial_credit_recorded
             && (self.claim_fulfilled
+                || self.archived_credit_pending
                 || (!self.source_never_disclosed()
                     && (self.preparation_accepted
                         || self.source_pending
@@ -259,13 +261,27 @@ fn record_initial_credit(
     balance: U256,
     funding_changes: &tokio::sync::Notify,
 ) -> Result<bool> {
-    if balance > U256::ZERO
-        && db.execute("UPDATE funding_jobs SET readiness_operation=(SELECT operation_id FROM funding_progress WHERE job_id=funding_jobs.id),readiness_requirement=?2,readiness_capacity=?2 WHERE wallet_id=?1 AND readiness_requirement IS NULL",params![wallet,balance.to_string()])? != 0
-    {
-        // Eligibility reads queue on the same Store owner and run after this
-        // transaction completes. A rollback causes only a redundant read.
-        funding_changes.notify_one();
-        return Ok(true);
+    if balance > U256::ZERO {
+        let correlation = db
+            .query_row(
+                "SELECT j.operation_id FROM funding_jobs f LEFT JOIN funding_progress j ON j.job_id=f.id
+                 WHERE f.wallet_id=?1 AND f.readiness_requirement IS NULL",
+                [wallet],
+                |row| Ok(row.get_ref(0)?.as_str().ok().map(str::to_owned)),
+            )
+            .optional()?;
+        if let Some(operation) = correlation
+            && db.execute(
+                "UPDATE funding_jobs SET readiness_operation=?2,readiness_requirement=?3,readiness_capacity=?3
+                 WHERE wallet_id=?1 AND readiness_requirement IS NULL",
+                params![wallet, operation, balance.to_string()],
+            )? != 0
+        {
+            // Eligibility reads queue on the same Store owner and run after this
+            // transaction completes. A rollback causes only a redundant read.
+            funding_changes.notify_one();
+            return Ok(true);
+        }
     }
     initial_credit_recorded(db, wallet)
 }
@@ -410,6 +426,81 @@ impl Store {
         self.attempt_facts(job, operation, attempt, true)
     }
 
+    /// Follow readable archived deliveries even when the current attempt is
+    /// unreadable. The fallback grants only destination observation.
+    pub(crate) fn funding_work_facts(&self, job: &str, operation: &str) -> Result<FundingFacts> {
+        let mut facts = match self.funding_facts(job, operation) {
+            Ok(facts) => facts,
+            Err(error) if error.is::<FundingAttemptEvidenceError>() => {
+                let fallback = self.archived_credit_facts(job, Some(operation))?;
+                return if fallback.credit_needed() {
+                    Ok(fallback)
+                } else {
+                    Err(error)
+                };
+            }
+            Err(error) => return Err(error),
+        };
+        if !facts.initial_credit_recorded && !facts.claim_fulfilled {
+            facts.archived_credit_pending = self.archived_delivery_pending(job, Some(operation))?;
+        }
+        Ok(facts)
+    }
+
+    pub(super) fn archived_credit_facts(
+        &self,
+        job: &str,
+        current: Option<&str>,
+    ) -> Result<FundingFacts> {
+        let initial_credit_recorded = self.db.query_row(
+            "SELECT readiness_requirement IS NOT NULL FROM funding_jobs WHERE id=?1",
+            [job],
+            |row| row.get(0),
+        )?;
+        let mut facts = FundingFacts {
+            initial_credit_recorded,
+            ..FundingFacts::default()
+        };
+        if !initial_credit_recorded {
+            facts.claim_fulfilled = optional_provider_evidence(
+                self.funding_evidence().claim_has_success(&self.db, job),
+            )?;
+            facts.archived_credit_pending =
+                !facts.claim_fulfilled && self.archived_delivery_pending(job, current)?;
+        }
+        Ok(facts)
+    }
+
+    fn archived_delivery_pending(&self, job: &str, current: Option<&str>) -> Result<bool> {
+        let mut query = self.db.prepare(
+            "SELECT r.operation_id FROM funding_recovery r
+             JOIN treasury_operations t ON t.id=r.operation_id
+             WHERE r.job_id=?1 AND r.operation_id IS NOT ?2 AND r.quote IS NOT NULL
+               AND (t.submission='CONFIRMED'
+                    OR (t.attempts>0 AND EXISTS(SELECT 1 FROM outgoing x
+                                                WHERE x.id=t.id AND x.state='PREPARED')))",
+        )?;
+        for operation in query.query_map(params![job, current], |row| {
+            Ok(row.get_ref(0)?.as_str().ok().map(str::to_owned))
+        })? {
+            let Some(operation) = operation? else {
+                continue;
+            };
+            match self.read_attempt_request(job, &operation) {
+                Ok(attempt) => {
+                    let (_, failed, refunded, _) = attempt.flags;
+                    if !refunded && (!failed || archived_source_reconfirmed(&self.db, &operation)?)
+                    {
+                        return Ok(true);
+                    }
+                }
+                Err(error) if error.is::<FundingAttemptEvidenceError>() => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(false)
+    }
+
     pub fn funding_attempt_facts(&self, job: &str, operation: &str) -> Result<FundingFacts> {
         let attempt = self.read_attempt_request(job, operation)?;
         self.attempt_facts(job, operation, attempt, true)
@@ -464,6 +555,7 @@ impl Store {
             refund_reserve_released: reserve_replacement::job_released(&self.db, job)?,
             provider_success,
             claim_fulfilled: claim_success == Some(true),
+            archived_credit_pending: false,
             provider_failed,
             provider_refunded,
             provider_incomplete,
@@ -504,13 +596,26 @@ impl Store {
              UNION SELECT operation_id FROM funding_recovery WHERE job_id=?1",
         )?;
         let mut found = false;
-        for operation in query.query_map([job], |row| row.get::<_, String>(0))? {
-            let operation = operation?;
+        let mut damaged = None;
+        for operation in query.query_map([job], |row| {
+            Ok(row.get_ref(0)?.as_str().ok().map(str::to_owned))
+        })? {
+            let Some(operation) = operation? else {
+                damaged.get_or_insert(FundingAttemptEvidenceError::Missing.into());
+                continue;
+            };
             found = true;
             if non_disclosed_reset(&self.db, job, &operation)? {
                 continue;
             }
-            let attempt = self.read_attempt_request(job, &operation)?;
+            let attempt = match self.read_attempt_request(job, &operation) {
+                Ok(attempt) => attempt,
+                Err(error) if error.is::<FundingAttemptEvidenceError>() => {
+                    damaged.get_or_insert(error);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let (success, _, refunded, incomplete) = attempt.flags;
             let disposition = self.source_observation(&operation)?;
             let reason = if success {
@@ -563,7 +668,7 @@ impl Store {
             anyhow::Error::new(FundingAttemptEvidenceError::Missing)
                 .context(super::scheduling::FundingDecodeFailure)
         );
-        Ok(None)
+        damaged.map_or(Ok(None), Err)
     }
 
     fn released_credit_state(&self, job: &str) -> Result<bool> {
@@ -601,10 +706,19 @@ impl Store {
             )
             .optional()?;
         let Some(job) = release else {
-            return destination_obligation_pending(&self.db, wallet);
+            return destination_obligation_pending_with_evidence(
+                &self.db,
+                wallet,
+                Some(&self.funding_evidence()),
+            );
         };
         Ok(self.reserve_source_work_pending(&job)?
-            || self.released_credit_pending(&job)?)
+            || self.released_credit_pending(&job)?
+            || destination_obligation_pending_with_evidence(
+                &self.db,
+                wallet,
+                Some(&self.funding_evidence()),
+            )?)
     }
 
     pub(super) fn reserve_source_work_pending(&self, job: &str) -> Result<bool> {
@@ -1066,7 +1180,8 @@ impl Store {
         target: U256,
         ceiling: U256,
     ) -> Result<()> {
-        let changed=self.db.execute("UPDATE funding_progress SET quote_target=?3,quote_ceiling=?4 WHERE job_id=?1 AND operation_id=?2 AND quote IS NULL AND NOT EXISTS(SELECT 1 FROM treasury_operations WHERE id=?2) AND NOT EXISTS(SELECT 1 FROM outgoing WHERE id=?2) AND NOT EXISTS(SELECT 1 FROM operation_network WHERE operation_id=?2 AND preparation IS NOT NULL) AND EXISTS(SELECT 1 FROM funding_jobs f JOIN wallets w ON w.id=f.wallet_id JOIN pools p ON p.id=w.pool_id WHERE f.id=?1 AND f.state='QUEUED' AND f.readiness_requirement IS NULL AND w.role='ALLOCATED' AND p.enabled=1)",params![job,operation,target.to_string(),ceiling.to_string()])?;
+        self.current_funding_claim(job)?;
+        let changed=self.db.execute("UPDATE funding_progress SET quote_target=?3,quote_ceiling=?4 WHERE job_id=?1 AND operation_id=?2 AND quote IS NULL AND NOT EXISTS(SELECT 1 FROM treasury_operations WHERE id=?2) AND NOT EXISTS(SELECT 1 FROM outgoing WHERE id=?2) AND NOT EXISTS(SELECT 1 FROM operation_network WHERE operation_id=?2 AND preparation IS NOT NULL) AND EXISTS(SELECT 1 FROM funding_jobs f JOIN wallets w ON w.id=f.wallet_id JOIN pools p ON p.id=w.pool_id WHERE f.id=?1 AND f.readiness_requirement IS NULL AND w.role='ALLOCATED' AND p.enabled=1)",params![job,operation,target.to_string(),ceiling.to_string()])?;
         ensure!(changed == 1, "funding quote boundary changed");
         Ok(())
     }
@@ -1160,18 +1275,17 @@ impl Store {
         );
         let facts = self.funding_facts(job, operation)?;
         if facts.initial_credit_recorded
+            && !facts.claim_fulfilled
+            && !facts.archived_credit_pending
             && !facts.preparation_accepted
             && !facts.source_pending
-            && matches!(
-                current.phase,
-                FundingPhase::Allocated | FundingPhase::Quoted
-            )
+            && facts.source_submission.is_none()
+            && facts.source_attempts == 0
         {
-            self.close_unprepared_funding_for_operation(job, operation)?;
-            ensure!(
-                self.finish_funding_if_proven(job, operation)?,
-                "closed destination lacks completion proof"
-            );
+            if !facts.source_never_disclosed() {
+                self.close_unprepared_funding_for_operation(job, operation)?;
+                self.finish_funding_if_proven(job, operation)?;
+            }
             return Ok(None);
         }
         Ok(Some((current, facts)))
@@ -1238,21 +1352,21 @@ impl Store {
                 ],
             )?;
         }
-        let current_operation: String = tx.query_row(
-            "SELECT operation_id FROM funding_progress WHERE job_id=?1",
-            [job],
-            |r| r.get(0),
-        )?;
+        let current_operation = read_current_funding_operation(&tx, job)?;
         let mut resolved_outgoing =
             close_fulfilled_source(&tx, &evidence, operation)?.resolved_outgoing;
-        if current_operation != operation {
+        if let Some(current_operation) = current_operation.as_deref()
+            && current_operation != operation
+        {
             resolved_outgoing |=
-                close_fulfilled_source(&tx, &evidence, &current_operation)?.resolved_outgoing;
+                close_fulfilled_source(&tx, &evidence, current_operation)?.resolved_outgoing;
         }
         if current {
             resolved_outgoing |= derive_operation_phase(&tx, &evidence, job, operation)?;
-        } else if matches!(status, SwapStatus::Success) {
-            resolved_outgoing |= derive_operation_phase(&tx, &evidence, job, &current_operation)?;
+        } else if matches!(status, SwapStatus::Success)
+            && let Some(current_operation) = current_operation.as_deref()
+        {
+            resolved_outgoing |= derive_operation_phase(&tx, &evidence, job, current_operation)?;
         }
         tx.commit()?;
         if matches!(status, SwapStatus::Success) {
@@ -1404,6 +1518,10 @@ impl<'a> FundingEvidence<'a> {
         let Some(job) = operation_job(db, operation)? else {
             return Ok(false);
         };
+        self.claim_has_success(db, &job)
+    }
+
+    fn claim_has_success(&self, db: &Connection, job: &str) -> Result<bool> {
         let mut query = db.prepare(
             "SELECT operation_id FROM funding_progress WHERE job_id=?1 AND quote IS NOT NULL
                 AND typeof(provider_success)='integer' AND provider_success!=0
@@ -1412,8 +1530,14 @@ impl<'a> FundingEvidence<'a> {
                 AND typeof(provider_success)='integer' AND provider_success!=0",
         )?;
         let mut damaged = None;
-        for id in query.query_map([&job], |row| row.get::<_, String>(0))? {
-            match self.read_attempt_request(db, &job, &id?) {
+        for id in query.query_map([job], |row| {
+            Ok(row.get_ref(0)?.as_str().ok().map(str::to_owned))
+        })? {
+            let Some(id) = id? else {
+                damaged.get_or_insert(FundingAttemptEvidenceError::Missing.into());
+                continue;
+            };
+            match self.read_attempt_request(db, job, &id) {
                 Ok(attempt) if attempt.flags.0 => return Ok(true),
                 Ok(_) => {}
                 Err(error) if error.is::<FundingAttemptEvidenceError>() => {
@@ -1439,6 +1563,17 @@ pub(super) fn operation_job(db: &Connection, operation: &str) -> Result<Option<S
             .context(super::scheduling::FundingDecodeFailure)
     );
     Ok(job)
+}
+
+fn read_current_funding_operation(db: &Connection, job: &str) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT operation_id FROM funding_progress WHERE job_id=?1",
+            [job],
+            |row| Ok(row.get_ref(0)?.as_str().ok().map(str::to_owned)),
+        )
+        .optional()?
+        .flatten())
 }
 
 // A damaged quote cannot override canonical observation of independently
@@ -1514,9 +1649,14 @@ fn finish_if_proven(
     job: &str,
     operation: &str,
 ) -> Result<(bool, bool)> {
-    let (ready, correlation, flags, attempts, confirmed):
-            (bool, Option<String>, rusqlite::Result<ProviderFlags>, rusqlite::Result<i64>, bool) = tx.query_row(
-            "SELECT f.readiness_requirement IS NOT NULL,f.readiness_operation,j.provider_success,j.provider_failed,j.provider_refunded,j.provider_incomplete,COALESCE(o.attempts,0),EXISTS(SELECT 1 FROM treasury_operations o WHERE o.id=j.operation_id AND o.submission='CONFIRMED'),o.submission,o.id IS NOT NULL,EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=j.operation_id) FROM funding_jobs f JOIN funding_progress j ON j.job_id=f.id LEFT JOIN treasury_operations o ON o.id=j.operation_id WHERE f.id=?1 AND j.operation_id=?2", params![job,operation], |r| Ok((r.get(0)?,r.get(1)?,provider_flags(r,2),observation_disclosure(r,8,6,r.get(9)?,r.get(10)?).map(|(_,attempts)|attempts),r.get(7)?)))?;
+    let (ready, correlated, uncorrelated, flags, attempts, confirmed):
+            (bool, bool, bool, rusqlite::Result<ProviderFlags>, rusqlite::Result<i64>, bool) = tx.query_row(
+            "SELECT f.readiness_requirement IS NOT NULL,f.readiness_operation IS ?2,f.readiness_operation IS NULL,
+                    j.provider_success,j.provider_failed,j.provider_refunded,j.provider_incomplete,COALESCE(o.attempts,0),
+                    EXISTS(SELECT 1 FROM treasury_operations o WHERE o.id=j.operation_id AND o.submission='CONFIRMED'),
+                    o.submission,o.id IS NOT NULL,EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=j.operation_id)
+             FROM funding_jobs f JOIN funding_progress j ON j.job_id=f.id LEFT JOIN treasury_operations o ON o.id=j.operation_id
+             WHERE f.id=?1 AND j.operation_id=?2", params![job,operation], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,provider_flags(r,3),observation_disclosure(r,9,7,r.get(10)?,r.get(11)?).map(|(_,attempts)|attempts),r.get(8)?)))?;
     let (_success, failed, refunded, incomplete) =
         flags.context(super::scheduling::FundingDecodeFailure)?;
     let wallet: String = tx.query_row(
@@ -1528,16 +1668,16 @@ fn finish_if_proven(
     let resolved_outgoing = close_fulfilled_source(tx, evidence, operation)?.resolved_outgoing;
     let fulfilled = optional_provider_evidence(evidence.claim_succeeded(tx, operation))?;
     if fulfilled {
-        tx.execute("UPDATE funding_progress SET phase=CASE WHEN EXISTS(SELECT 1 FROM funding_jobs f WHERE f.id=?1 AND f.state='COMPLETE') THEN '\"COMPLETE\"' ELSE '\"VERIFYING_CREDIT\"' END,last_error=NULL WHERE job_id=?1 AND operation_id=?2", params![job,operation])?;
+        tx.execute("UPDATE funding_progress SET phase=CASE WHEN EXISTS(SELECT 1 FROM funding_jobs f WHERE f.id=?1 AND f.completion_outcome IS NOT NULL) THEN '\"COMPLETE\"' ELSE '\"VERIFYING_CREDIT\"' END,last_error=NULL WHERE job_id=?1 AND operation_id=?2", params![job,operation])?;
     }
-    let outcome = if ready && correlation.as_deref() == Some(operation) && fulfilled {
+    let outcome = if ready && correlated && fulfilled {
         Some("SUCCESS")
     } else if ready
         && (non_disclosed_reset(tx, job, operation)?
             || failed
             || refunded
             || (!confirmed && !incomplete && attempts.unwrap_or(1) == 0))
-        && correlation.as_deref().is_none_or(|id| id == operation)
+        && (uncorrelated || correlated)
         && source_attempt_closed(tx, job, operation)?
     {
         let signed: bool = tx.query_row(
@@ -1550,7 +1690,7 @@ fn finish_if_proven(
         None
     };
     if let Some(outcome) = outcome {
-        tx.execute("UPDATE funding_jobs SET state='COMPLETE',completion_outcome=?2 WHERE id=?1 AND state!='COMPLETE'",params![job,outcome])?;
+        tx.execute("UPDATE funding_jobs SET state='COMPLETE',completion_outcome=?2 WHERE id=?1 AND completion_outcome IS NULL",params![job,outcome])?;
         tx.execute(
             "UPDATE funding_progress SET phase='\"COMPLETE\"',last_error=NULL WHERE job_id=?1",
             [job],
@@ -1596,14 +1736,24 @@ fn derive_operation_phase(
 /// Source work and bridge delivery are independent original obligations.
 /// A successful delivery needs its first observed Base credit.
 pub fn destination_obligation_pending(db: &Connection, wallet: &str) -> Result<bool> {
+    destination_obligation_pending_with_evidence(db, wallet, None)
+}
+
+fn destination_obligation_pending_with_evidence(
+    db: &Connection,
+    wallet: &str,
+    evidence: Option<&FundingEvidence<'_>>,
+) -> Result<bool> {
     let credited = initial_credit_recorded(db, wallet)?;
     if !credited
         && db.query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM funding_jobs f WHERE f.wallet_id=?1 AND (
-                    f.state!='COMPLETE' OR EXISTS(
-                        SELECT 1 FROM funding_completed_credit_due c WHERE c.pool_id=f.pool_id AND c.id=f.id
-                    )
+                    EXISTS(SELECT 1 FROM reserve_claims c JOIN wallets w ON w.id=c.wallet_id
+                            WHERE c.pool_id=f.pool_id AND c.slot=f.allocation_kind
+                              AND c.generation=f.claim_generation AND c.wallet_id=f.wallet_id
+                              AND w.role='ALLOCATED'
+                              AND f.completion_outcome IS NULL)
                 )
             )",
             [wallet],
@@ -1614,7 +1764,7 @@ pub fn destination_obligation_pending(db: &Connection, wallet: &str) -> Result<b
     }
     let mut query = db.prepare("WITH operations AS (
         SELECT j.job_id,j.operation_id,j.provider_success,j.provider_failed,j.provider_refunded,j.provider_incomplete,j.quote FROM funding_jobs f JOIN funding_progress j ON j.job_id=f.id WHERE f.wallet_id=?1
-        UNION ALL SELECT r.job_id,r.operation_id,r.provider_success,r.provider_failed,r.provider_refunded,r.provider_incomplete,r.quote FROM funding_jobs f JOIN funding_recovery r ON r.job_id=f.id WHERE f.wallet_id=?1 AND NOT EXISTS(SELECT 1 FROM funding_progress j WHERE j.job_id=r.job_id AND j.operation_id=r.operation_id))
+        UNION ALL SELECT r.job_id,r.operation_id,r.provider_success,r.provider_failed,r.provider_refunded,r.provider_incomplete,r.quote FROM funding_jobs f JOIN funding_recovery r ON r.job_id=f.id WHERE f.wallet_id=?1)
         SELECT o.provider_success,o.provider_failed,o.provider_refunded,o.provider_incomplete,o.quote IS NOT NULL,
         EXISTS(SELECT 1 FROM operation_network n WHERE n.operation_id=o.operation_id AND n.preparation IS NOT NULL),
         EXISTS(SELECT 1 FROM outgoing x WHERE x.id=o.operation_id AND x.state='PREPARED'),
@@ -1650,22 +1800,56 @@ pub fn destination_obligation_pending(db: &Connection, wallet: &str) -> Result<b
             operation,
         ) = obligation?;
         original = true;
+        let ((success, failed, refunded, incomplete), quoted) = match evidence {
+            Some(evidence) => match evidence.read_attempt_request(db, &job, &operation) {
+                Ok(attempt) => (attempt.flags, attempt.quote.is_some()),
+                Err(error) if error.is::<FundingAttemptEvidenceError>() => return Ok(true),
+                Err(error) => return Err(error),
+            },
+            None => ((success, failed, refunded, incomplete), quoted),
+        };
         let reset = non_disclosed_reset(db, &job, &operation)?;
         if raw_pending || (intent_pending && !(quoted && success) && !reset) {
             return Ok(true);
         }
+        if !credited
+            && quoted
+            && (success
+                || (failed
+                    && !refunded
+                    && confirmed
+                    && archived_source_reconfirmed(db, &operation)?))
+        {
+            return Ok(true);
+        }
+        if missing_original {
+            if evidence.is_some() {
+                return Ok(true);
+            }
+            anyhow::bail!("destination obligation original treasury operation missing");
+        }
         if reset || (quoted && (success || failed || refunded)) {
             continue;
         }
-        ensure!(
-            !missing_original,
-            "destination obligation original treasury operation missing"
-        );
         if attempts.unwrap_or(1) > 0 || confirmed || incomplete {
             return Ok(true);
         }
     }
     Ok(!credited && !original)
+}
+
+fn archived_source_reconfirmed(db: &Connection, operation: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM source_disposition_history h
+            JOIN treasury_operations t ON t.id=h.id
+            JOIN funding_recovery r ON r.operation_id=h.id
+            WHERE h.id=?1 AND h.submission='EXPIRED' AND t.submission='CONFIRMED'
+              AND NOT EXISTS(SELECT 1 FROM funding_progress j WHERE j.operation_id=h.id)
+        )",
+        [operation],
+        |row| row.get(0),
+    )?)
 }
 
 fn completed_error(error: Option<&str>) -> Option<&str> {
@@ -1700,7 +1884,7 @@ impl Store {
                 [&operation],
             )?;
             if !succeeded {
-                tx.execute("UPDATE funding_progress SET phase='\"RECOVERY_REQUIRED\"',last_error='preparation_interrupted_before_publication; original intent retained' WHERE job_id=?1 AND operation_id=?2 AND NOT EXISTS(SELECT 1 FROM funding_jobs f WHERE f.id=?1 AND f.state='COMPLETE')",params![job,operation])?;
+                tx.execute("UPDATE funding_progress SET phase='\"RECOVERY_REQUIRED\"',last_error='preparation_interrupted_before_publication; original intent retained' WHERE job_id=?1 AND operation_id=?2 AND NOT EXISTS(SELECT 1 FROM funding_jobs f WHERE f.id=?1 AND f.completion_outcome IS NOT NULL)",params![job,operation])?;
             }
         }
         tx.commit()?;
@@ -1728,15 +1912,11 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let (operation, phase): (String, String) = tx.query_row(
-            "SELECT operation_id,phase FROM funding_progress WHERE job_id=?1 AND operation_id=?2",
+        let operation: String = tx.query_row(
+            "SELECT operation_id FROM funding_progress WHERE job_id=?1 AND operation_id=?2",
             params![job, expected_operation],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.get(0),
         )?;
-        ensure!(
-            serde_json::from_str::<FundingPhase>(&phase)? == FundingPhase::Preparing,
-            "preparation is not pending"
-        );
         let touched: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM outgoing WHERE id=?1) OR EXISTS(SELECT 1 FROM treasury_operations WHERE id=?1) OR EXISTS(SELECT 1 FROM operation_network WHERE operation_id=?1 AND preparation IS NOT NULL) OR EXISTS(SELECT 1 FROM expired_operations WHERE id=?1) OR EXISTS(SELECT 1 FROM source_disposition_history WHERE id=?1)", [&operation], |r| r.get(0))?;
         ensure!(
             !touched,
@@ -1769,10 +1949,10 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let (operation, phase): (String, String) = tx.query_row(
-            "SELECT operation_id,phase FROM funding_progress WHERE job_id=?1 AND operation_id=?2",
+        let operation: String = tx.query_row(
+            "SELECT operation_id FROM funding_progress WHERE job_id=?1 AND operation_id=?2",
             params![job, expected_operation],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.get(0),
         )?;
         let archived: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM funding_recovery WHERE operation_id=?1 AND job_id=?2)",
@@ -1786,9 +1966,8 @@ impl Store {
             );
             return Ok(());
         }
-        // Phase is diagnostic; all accepted calculation and transaction journals
-        // must be absent before classifying this as never disclosed.
-        let _ = phase;
+        // Accepted calculation and source records must be absent to
+        // classify this attempt as never disclosed.
         let touched: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM outgoing WHERE id=?1) OR EXISTS(SELECT 1 FROM treasury_operations WHERE id=?1) OR EXISTS(SELECT 1 FROM operation_network WHERE operation_id=?1 AND preparation IS NOT NULL) OR EXISTS(SELECT 1 FROM expired_operations WHERE id=?1) OR EXISTS(SELECT 1 FROM source_disposition_history WHERE id=?1)",[&operation],|r|r.get(0))?;
         ensure!(!touched, "unprepared closure has source effects");
         tx.execute("INSERT INTO funding_recovery(operation_id,job_id,phase,quote,refund,provider_success,provider_failed,provider_refunded,provider_incomplete,provider_observed_at,quote_target,quote_ceiling,accepted_output,accepted_recipient) SELECT j.operation_id,j.job_id,j.phase,j.quote,r.address,j.provider_success,j.provider_failed,j.provider_refunded,j.provider_incomplete,j.provider_observed_at,j.quote_target,j.quote_ceiling,j.accepted_output,j.accepted_recipient FROM funding_progress j LEFT JOIN funding_refunds r ON r.job_id=j.job_id WHERE j.job_id=?1",[job])?;
@@ -1836,7 +2015,7 @@ impl Store {
             "funding claim disabled or changed"
         );
         let operation: String = tx.query_row(
-            "SELECT j.operation_id FROM funding_progress j JOIN funding_jobs f ON f.id=j.job_id JOIN wallets w ON w.id=f.wallet_id JOIN pools p ON p.id=w.pool_id WHERE f.id=?1 AND j.operation_id=?2 AND f.state!='COMPLETE' AND f.readiness_requirement IS NULL AND w.role='ALLOCATED' AND p.enabled=1",
+            "SELECT j.operation_id FROM funding_progress j JOIN funding_jobs f ON f.id=j.job_id JOIN wallets w ON w.id=f.wallet_id JOIN pools p ON p.id=w.pool_id WHERE f.id=?1 AND j.operation_id=?2 AND f.readiness_requirement IS NULL AND w.role='ALLOCATED' AND p.enabled=1",
             params![job,expected_operation], |r| r.get(0))?;
         let closed_journal: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM funding_recovery WHERE job_id=?1 AND operation_id=?2)
@@ -1963,12 +2142,9 @@ impl Store {
         self.save_wallet_snapshot(revision, snapshot, None, Some((job, address)))
     }
 
-    pub(crate) fn funding_current_operation(&self, job: &str) -> Result<String> {
-        Ok(self.db.query_row(
-            "SELECT operation_id FROM funding_progress WHERE job_id=?1",
-            [job],
-            |r| r.get(0),
-        )?)
+    /// Correlate optional reporting with a readable current attempt.
+    pub(crate) fn funding_current_operation(&self, job: &str) -> Result<Option<String>> {
+        read_current_funding_operation(&self.db, job)
     }
     pub fn funding_job(&self, id: &str) -> Result<Option<FundingJob>> {
         Ok(read_jobs_matching(&self.db, Some(id), false)?
@@ -2058,7 +2234,7 @@ impl Store {
                 "quote target mismatch"
             );
             let (_wallet, address, enabled, ready, pending): (String,String,bool,bool,bool) = tx.query_row(
-                "SELECT w.id,w.address,p.enabled,f.readiness_requirement IS NOT NULL,EXISTS(SELECT 1 FROM outgoing o WHERE o.id=j.operation_id) OR EXISTS(SELECT 1 FROM treasury_operations t WHERE t.id=j.operation_id) OR EXISTS(SELECT 1 FROM operation_network n WHERE n.operation_id=j.operation_id AND n.preparation IS NOT NULL) FROM funding_jobs f JOIN wallets w ON w.id=f.wallet_id JOIN pools p ON p.id=w.pool_id JOIN funding_progress j ON j.job_id=f.id WHERE f.id=?1 AND f.state='QUEUED' AND w.role='ALLOCATED'", [id],
+                "SELECT w.id,w.address,p.enabled,f.readiness_requirement IS NOT NULL,EXISTS(SELECT 1 FROM outgoing o WHERE o.id=j.operation_id) OR EXISTS(SELECT 1 FROM treasury_operations t WHERE t.id=j.operation_id) OR EXISTS(SELECT 1 FROM operation_network n WHERE n.operation_id=j.operation_id AND n.preparation IS NOT NULL) FROM funding_jobs f JOIN wallets w ON w.id=f.wallet_id JOIN pools p ON p.id=w.pool_id JOIN funding_progress j ON j.job_id=f.id WHERE f.id=?1 AND w.role='ALLOCATED'", [id],
                 |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
             ensure!(
                 enabled && !ready && !pending,
@@ -2172,7 +2348,7 @@ impl Store {
             self.check_job_permit(id)?;
         }
         let changed = self.db.execute(
-            "UPDATE funding_progress SET phase=?3,last_error=CASE WHEN ?4 THEN last_error ELSE NULL END WHERE job_id=?1 AND phase=?2 AND operation_id=?5 AND EXISTS(SELECT 1 FROM funding_jobs f WHERE f.id=job_id AND f.state!='COMPLETE' AND (?6=0 OR f.readiness_requirement IS NULL))",
+            "UPDATE funding_progress SET phase=?3,last_error=CASE WHEN ?4 THEN last_error ELSE NULL END WHERE job_id=?1 AND phase=?2 AND operation_id=?5 AND EXISTS(SELECT 1 FROM funding_jobs f WHERE f.id=job_id AND (?6=0 OR f.readiness_requirement IS NULL))",
             params![
                 id,
                 serde_json::to_string(&expected)?,
@@ -2198,7 +2374,7 @@ impl Store {
         id: &str,
         operation: &str,
     ) -> Result<()> {
-        self.db.execute("INSERT INTO funding_health(job_id,timed_out) SELECT ?1,1 WHERE EXISTS(SELECT 1 FROM funding_progress j JOIN funding_jobs f ON f.id=j.job_id WHERE j.job_id=?1 AND j.operation_id=?2 AND f.state!='COMPLETE') ON CONFLICT(job_id) DO UPDATE SET timed_out=1",params![id,operation])?;
+        self.db.execute("INSERT INTO funding_health(job_id,timed_out) SELECT ?1,1 WHERE EXISTS(SELECT 1 FROM funding_progress j JOIN funding_jobs f ON f.id=j.job_id WHERE j.job_id=?1 AND j.operation_id=?2 ) ON CONFLICT(job_id) DO UPDATE SET timed_out=1",params![id,operation])?;
         Ok(())
     }
     pub fn defer_funding(
@@ -2230,7 +2406,7 @@ impl Store {
             }
         }
         let complete: bool = tx.query_row(
-            "SELECT state='COMPLETE' FROM funding_jobs WHERE id=?1",
+            "SELECT completion_outcome IS NOT NULL FROM funding_jobs WHERE id=?1",
             [id],
             |r| r.get(0),
         )?;
@@ -2241,7 +2417,7 @@ impl Store {
         };
         ensure!(tx.execute("UPDATE funding_progress SET next_poll=?2,last_error=?3,attempts=attempts+?4 WHERE job_id=?1",params![id,i64::try_from(next_poll)?,error,u32::from(quote_attempt)])? == 1, "unknown funding job");
         tx.execute("INSERT INTO funding_health(job_id,error_streak) VALUES (?1,?2) ON CONFLICT(job_id) DO UPDATE SET error_streak=CASE WHEN excluded.error_streak=0 THEN 0 ELSE MIN(error_streak+1,32) END",params![id,u32::from(error.is_some())])?;
-        tx.execute("UPDATE funding_health SET timed_out=0 WHERE job_id=?1 AND EXISTS(SELECT 1 FROM funding_jobs f JOIN funding_progress j ON j.job_id=f.id JOIN treasury_operations o ON o.id=j.operation_id WHERE f.id=?1 AND f.state='COMPLETE' AND o.submission='CONFIRMED')",[id])?;
+        tx.execute("UPDATE funding_health SET timed_out=0 WHERE job_id=?1 AND EXISTS(SELECT 1 FROM funding_jobs f JOIN funding_progress j ON j.job_id=f.id JOIN treasury_operations o ON o.id=j.operation_id WHERE f.id=?1 AND f.completion_outcome IS NOT NULL AND f.readiness_requirement IS NOT NULL AND o.submission='CONFIRMED')",[id])?;
         tx.commit()?;
         Ok(())
     }
@@ -2250,7 +2426,7 @@ pub(super) fn read_jobs(db: &Connection) -> Result<Vec<FundingJob>> {
     read_jobs_matching(db, None, true)
 }
 fn read_jobs_matching(db: &Connection, job: Option<&str>, strict: bool) -> Result<Vec<FundingJob>> {
-    let query = "SELECT f.id,w.pool_id,p.name,w.id,w.address,f.target,j.phase,j.operation_id,j.attempts,j.next_poll,j.last_error,j.provider_observed_at,j.quote_target,j.accepted_output,j.provider_success,j.provider_failed,j.provider_refunded FROM funding_jobs f LEFT JOIN funding_progress j ON j.job_id=f.id JOIN wallets w ON w.id=f.wallet_id JOIN pools p ON p.id=w.pool_id";
+    let query = "SELECT f.id,w.pool_id,p.name,w.id,w.address,f.target,j.phase,j.operation_id,j.attempts,j.next_poll,j.last_error,j.provider_observed_at,j.quote_target,j.accepted_output,j.provider_success,j.provider_failed,j.provider_refunded FROM funding_jobs f LEFT JOIN funding_progress j ON j.job_id=f.id JOIN wallets w ON w.id=f.wallet_id AND w.pool_id=f.pool_id JOIN pools p ON p.id=w.pool_id";
     let query = if job.is_some() {
         format!("{query} WHERE f.id=?1")
     } else {
@@ -2317,7 +2493,15 @@ fn read_jobs_matching(db: &Connection, job: Option<&str>, strict: bool) -> Resul
             selected_output,
             accepted_output,
             provider_outcome,
-        ) = r.context("missing or invalid funding operation journal")?;
+        ) = r.map_err(|error| match error {
+            rusqlite::Error::InvalidColumnType(..)
+            | rusqlite::Error::FromSqlConversionFailure(..)
+            | rusqlite::Error::IntegralValueOutOfRange(..)
+            | rusqlite::Error::Utf8Error(..) => {
+                anyhow::Error::new(error).context(super::scheduling::FundingDecodeFailure)
+            }
+            error => error.into(),
+        })?;
         // Keep execution/stepping failures outside the diagnostic-value fallback.
         let (started_at, error_streak, timed_out): (Option<i64>, u32, bool) = db
             .query_row(
@@ -2850,6 +3034,7 @@ mod completion_tests {
                             [&job.id],
                         )
                         .unwrap();
+                    super::super::scheduling::migrate_legacy_fixture(&store.db).unwrap();
                 }
                 "orphan_metadata" => {
                     store.db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
@@ -2932,8 +3117,8 @@ mod completion_tests {
                     )
                     .unwrap();
                 assert!(
-                    !destination_obligation_pending(&store.db, &job.wallet_id).unwrap(),
-                    "historical non-disclosed intent does not hold retirement forever"
+                    destination_obligation_pending(&store.db, &job.wallet_id).unwrap(),
+                    "editing the display state does not remove current claim eligibility"
                 );
             } else {
                 assert_eq!(
@@ -2950,6 +3135,170 @@ mod completion_tests {
                 assert!(store.require_preparation_available().is_err());
             }
         }
+    }
+
+    #[test]
+    fn archived_status_and_credit_survive_missing_or_malformed_current_attempt() -> Result<()> {
+        use crate::rotation::near::SwapStatus;
+
+        for (damage, invalid_text) in [
+            ("DELETE FROM funding_progress WHERE job_id=?1", false),
+            (
+                "UPDATE funding_progress SET operation_id=X'FF' WHERE job_id=?1",
+                false,
+            ),
+            (
+                "UPDATE funding_progress SET operation_id=CAST(X'FF' AS TEXT) WHERE job_id=?1",
+                true,
+            ),
+        ] {
+            let (_dir, mut store, _) = fixture();
+            let mut jobs = store.funding_jobs()?;
+            jobs.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+            let job = jobs.remove(0);
+            let sibling = jobs.remove(0);
+            let quote =
+                crate::test_funding_quote::bound(&job.target, &job.recipient, "archived status");
+            store.save_funding_quote(&job.id, &quote)?;
+            store.save_funding_quote(
+                &sibling.id,
+                &crate::test_funding_quote::bound(
+                    &sibling.target,
+                    &sibling.recipient,
+                    "healthy sibling",
+                ),
+            )?;
+            submit_source_for_status(&mut store, &job);
+            store.db.execute(
+                "INSERT INTO funding_recovery(operation_id,job_id,phase,quote)
+                 SELECT operation_id,job_id,phase,quote FROM funding_progress WHERE job_id=?1",
+                [&job.id],
+            )?;
+            store.db.execute(damage, [&job.id])?;
+            assert!(store.funding_current_operation(&job.id)?.is_none());
+            let through = store.funding_work_boundary()?;
+            let checks = store.pending_preparation_checks()?;
+            assert_eq!(checks.get(&sibling.id).unwrap().1, sibling.operation_id);
+            assert!(!checks.contains_key(&job.id));
+            let requests = store.funding_status_page(&(String::new(), String::new()), through)?;
+            assert!(requests.iter().any(|(_, result)| {
+                matches!(result, Ok(Some(request)) if request.operation_id == job.operation_id)
+            }));
+            let malformed = requests.iter().find(|(_, result)| result.is_err());
+            assert_eq!(malformed.is_some(), invalid_text);
+            if let Some((cursor, _)) = malformed {
+                let next = store.funding_status_page(cursor, through)?;
+                assert_eq!(next.len(), 1);
+                assert_eq!(next[0].0.0, sibling.id);
+            }
+            assert!(
+                requests
+                    .iter()
+                    .any(|((id, _), result)| { id == &sibling.id && matches!(result, Ok(None)) })
+            );
+            let work = store.funding_work_page("", through)?;
+            assert!(
+                work.iter()
+                    .any(|(id, result)| id == &job.id && result.is_err())
+            );
+            assert!(
+                work.iter()
+                    .any(|(id, result)| id == &sibling.id && result.is_ok())
+            );
+            store.record_provider_outcome(&job.id, &job.operation_id, &SwapStatus::Refunded, 1)?;
+            assert!(
+                store
+                    .funding_attempt_facts(&job.id, &job.operation_id)?
+                    .provider_refunded
+            );
+            assert!(store.operation_pending(&job.operation_id)?);
+            store.record_provider_outcome(&job.id, &job.operation_id, &SwapStatus::Success, 2)?;
+            assert!(!store.operation_pending(&job.operation_id)?);
+
+            // The group observer receives this work even while the funding
+            // scheduler owns credit checks for readable current attempts.
+            let page = store.observation_page(&job.pool_id, -1, false)?;
+            let observed = page
+                .into_iter()
+                .find(|row| row.wallet.as_deref() == Some(job.wallet_id.as_str()))
+                .unwrap();
+            assert!(observed.work.unwrap().scalar_requested);
+            assert_eq!(
+                store.begin_balance(&job.pool_id, &job.wallet_id)?,
+                job.recipient
+            );
+            store.finish_balance(&job.pool_id, &job.wallet_id, Some(U256::from(7)))?;
+            let credit: (String, String, Option<String>) = store.db.query_row(
+                "SELECT w.role,w.balance,f.readiness_operation FROM wallets w
+                 JOIN funding_jobs f ON f.wallet_id=w.id WHERE w.id=?1",
+                [&job.wallet_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            assert_eq!(credit, ("READY".to_owned(), "7".to_owned(), None));
+            assert!(initial_credit_recorded(&store.db, &job.wallet_id)?);
+            assert!(
+                store
+                    .observation_page(&job.pool_id, -1, false)?
+                    .into_iter()
+                    .find(|row| row.wallet.as_deref() == Some(job.wallet_id.as_str()))
+                    .unwrap()
+                    .work
+                    .is_none()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn archived_success_survives_malformed_current_readiness_correlation() -> Result<()> {
+        use crate::rotation::near::SwapStatus;
+
+        let (_dir, mut store, job) = fixture();
+        let current = expired_replacement(&mut store, &job);
+        store.db.execute_batch(
+            "CREATE TEMP TRIGGER reject_phase_projection BEFORE UPDATE OF phase ON funding_progress
+             BEGIN SELECT RAISE(ABORT, 'projection write failure'); END;",
+        )?;
+        let error = store
+            .record_provider_outcome(&job.id, &job.operation_id, &SwapStatus::Success, 1)
+            .unwrap_err();
+        assert!(error.is::<rusqlite::Error>());
+        assert!(
+            !store
+                .funding_attempt_facts(&job.id, &job.operation_id)?
+                .provider_success
+        );
+        store
+            .db
+            .execute_batch("DROP TRIGGER reject_phase_projection")?;
+        store.db.execute(
+            "UPDATE funding_jobs SET readiness_operation=X'FF' WHERE id=?1",
+            [&job.id],
+        )?;
+        store.record_provider_outcome(&job.id, &job.operation_id, &SwapStatus::Success, 2)?;
+        assert!(
+            store
+                .funding_attempt_facts(&job.id, &job.operation_id)?
+                .provider_success
+        );
+        assert!(
+            store
+                .funding_work_facts(&job.id, &current.operation_id)?
+                .credit_needed()
+        );
+        store.finish_balance(&job.pool_id, &job.wallet_id, Some(U256::from(7)))?;
+        store.db.execute(
+            "UPDATE funding_jobs SET readiness_operation=X'FF' WHERE id=?1",
+            [&job.id],
+        )?;
+        assert!(
+            store
+                .funding_work_facts(&job.id, &current.operation_id)?
+                .credited_source_settlement_due()
+        );
+        assert!(!store.finish_funding_if_proven(&job.id, &current.operation_id)?);
+        assert!(initial_credit_recorded(&store.db, &job.wallet_id)?);
+        Ok(())
     }
 
     #[test]
@@ -2982,17 +3331,20 @@ mod completion_tests {
                     store
                         .funding_job(&job.id)
                         .unwrap_err()
-                        .to_string()
-                        .contains("funding operation journal")
+                        .is::<super::super::scheduling::FundingDecodeFailure>()
                 );
                 assert!(
                     store
                         .funding_jobs()
                         .unwrap_err()
-                        .to_string()
-                        .contains("funding operation journal")
+                        .is::<super::super::scheduling::FundingDecodeFailure>()
                 );
-                assert!(store.funding_work_page("", boundary).is_err());
+                let page = store.funding_work_page("", boundary).unwrap();
+                assert!(page.iter().any(|(id, work)| id == &job.id && work.is_err()));
+                assert!(
+                    page.iter()
+                        .any(|(id, work)| id == &other.id && work.is_ok())
+                );
                 assert!(store.status().is_err());
                 assert!(store.funding_job("unknown").unwrap().is_none());
                 assert_eq!(
@@ -3670,29 +4022,57 @@ mod completion_tests {
 
     #[test]
     fn source_settlement_closes_a_clean_partial_credit_once() {
-        let (_dir, mut store, job) = fixture();
-        let quote = serde_json::to_vec(
-            &serde_json::json!({"request":{"amount":job.target,"recipient":job.recipient}}),
-        )
-        .unwrap();
-        store.save_funding_quote(&job.id, &quote).unwrap();
-        store
-            .record_destination_readiness(&job.id, "1", "partial-credit", 1)
+        for damaged in [false, true] {
+            let (_dir, mut store, job) = fixture();
+            let quote = serde_json::to_vec(
+                &serde_json::json!({"request":{"amount":job.target,"recipient":job.recipient}}),
+            )
             .unwrap();
-        for _ in 0..2 {
-            assert!(
+            store.save_funding_quote(&job.id, &quote).unwrap();
+            store
+                .finish_balance(&job.pool_id, &job.wallet_id, Some(U256::ONE))
+                .unwrap();
+            if damaged {
                 store
-                    .settle_funding_source(&job.id, &job.operation_id, false)
-                    .unwrap()
-                    .is_none()
+                    .db
+                    .execute(
+                        "UPDATE funding_jobs SET readiness_operation=X'FF' WHERE id=?1",
+                        [&job.id],
+                    )
+                    .unwrap();
+            }
+            for _ in 0..2 {
+                assert!(
+                    store
+                        .settle_funding_source(&job.id, &job.operation_id, false)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            let current = store.funding_job(&job.id).unwrap().unwrap();
+            assert_eq!(current.operation_id, job.operation_id);
+            assert_eq!(
+                current.phase,
+                if damaged {
+                    FundingPhase::RecoveryRequired
+                } else {
+                    FundingPhase::Complete
+                }
             );
+            assert!(!store.operation_pending(&job.operation_id).unwrap());
+            assert!(store.operation(&job.operation_id).is_err());
+            if damaged {
+                assert!(non_disclosed_reset(&store.db, &job.id, &job.operation_id).unwrap());
+                assert!(
+                    !store
+                        .funding_facts(&job.id, &job.operation_id)
+                        .unwrap()
+                        .new_funding_allowed
+                );
+            } else {
+                assert_eq!(store.destination_requirement(&job.id).unwrap().amount, "1");
+            }
         }
-        let current = store.funding_job(&job.id).unwrap().unwrap();
-        assert_eq!(current.operation_id, job.operation_id);
-        assert_eq!(current.phase, FundingPhase::Complete);
-        assert!(!store.operation_pending(&job.operation_id).unwrap());
-        assert!(store.operation(&job.operation_id).is_err());
-        assert_eq!(store.destination_requirement(&job.id).unwrap().amount, "1");
     }
 
     #[test]
@@ -5087,7 +5467,10 @@ mod completion_tests {
             [&job.operation_id],
         )?;
         store.reauthorize_closed_funding_for_operation(&job.id, &job.operation_id)?;
-        assert_ne!(store.funding_current_operation(&job.id)?, job.operation_id);
+        assert_ne!(
+            store.funding_current_operation(&job.id)?.as_deref(),
+            Some(job.operation_id.as_str())
+        );
         assert_eq!(
             store
                 .funding_status_request(&job.id, &job.operation_id)?
@@ -5176,17 +5559,15 @@ mod completion_tests {
                 terminal != SwapStatus::Success,
                 "negative outcomes retain current-operation polling until refund receipt"
             );
-            assert_eq!(
+            assert!(
                 destination_obligation_pending(&store.db, &job.wallet_id).unwrap(),
-                terminal == SwapStatus::Success,
-                "only a successful delivery still awaits Base credit"
+                "editing the display state does not remove current claim eligibility"
             );
-            assert_eq!(
+            assert!(
                 store
                     .replaceable_blocked_job(&job.pool_id, "small")
                     .unwrap()
-                    .as_deref(),
-                (terminal != SwapStatus::Success).then_some(job.id.as_str()),
+                    .is_none()
             );
             assert_eq!(
                 store
@@ -5245,6 +5626,14 @@ mod completion_tests {
             )
             .unwrap();
 
+        store
+            .db
+            .execute(
+                "UPDATE funding_progress SET quote=X'00' WHERE job_id=?1",
+                [&current.id],
+            )
+            .unwrap();
+
         let work = store
             .funding_work_page("", store.funding_work_boundary().unwrap())
             .unwrap()
@@ -5262,12 +5651,95 @@ mod completion_tests {
                 .retirement_eligible(&current.pool_id, &current.wallet_id)
                 .unwrap()
         );
-        let observed = store.observation_page(&current.pool_id, -1, true).unwrap();
+        store
+            .db
+            .execute_batch("DROP TRIGGER immutable_allocation;")
+            .unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE funding_jobs SET target=X'FF' WHERE id=?1",
+                [&current.id],
+            )
+            .unwrap();
+        let work = store
+            .funding_work_page("", store.funding_work_boundary().unwrap())
+            .unwrap();
+        assert!(
+            work.iter()
+                .any(|(id, result)| id == &current.id && result.is_err())
+        );
+        assert!(
+            work.iter()
+                .any(|(id, result)| id != &current.id && result.is_ok())
+        );
+        let observed = store.observation_page(&current.pool_id, -1, false).unwrap();
         let recipient = observed
             .into_iter()
             .find(|row| row.wallet.as_deref() == Some(current.wallet_id.as_str()))
             .unwrap();
         assert!(recipient.work.unwrap().scalar_requested);
+        store
+            .finish_balance(&current.pool_id, &current.wallet_id, Some(U256::ONE))
+            .unwrap();
+        assert!(initial_credit_recorded(&store.db, &current.wallet_id).unwrap());
+        assert!(!store.operation_pending(&current.operation_id).unwrap());
+        assert!(store.operation(&current.operation_id).is_err());
+    }
+
+    #[test]
+    fn reconfirmed_failed_archive_resumes_status_and_credit_observation() -> Result<()> {
+        use crate::rotation::near::SwapStatus;
+
+        let (_dir, mut store, original) = fixture();
+        let current = expired_replacement(&mut store, &original);
+        store.db.execute(
+            "UPDATE wallets SET role='RETAINED',balance='0',low_balance=0 WHERE id=?1",
+            [&original.wallet_id],
+        )?;
+        store.db.execute(
+            "UPDATE reserve_claims SET wallet_id=NULL WHERE wallet_id=?1",
+            [&original.wallet_id],
+        )?;
+        store.apply_retirement_tolerance(&original.pool_name, 1_000)?;
+        store.record_provider_outcome(
+            &original.id,
+            &original.operation_id,
+            &SwapStatus::Failed,
+            2,
+        )?;
+        let observe_credit = |store: &mut Store| -> Result<bool> {
+            Ok(store
+                .observation_page(&original.pool_id, -1, false)?
+                .into_iter()
+                .find(|row| row.wallet.as_deref() == Some(original.wallet_id.as_str()))
+                .unwrap()
+                .work
+                .is_some_and(|work| work.scalar_requested))
+        };
+        assert!(store.retirement_eligible(&original.pool_id, &original.wallet_id)?);
+        assert!(!observe_credit(&mut store)?);
+        store.confirm_spend(&original.operation_id)?;
+        assert!(observe_credit(&mut store)?);
+        assert!(!store.retirement_eligible(&original.pool_id, &original.wallet_id)?);
+        store.db.execute(
+            "UPDATE pools SET name=X'FF' WHERE id=?1",
+            [&original.pool_id],
+        )?;
+        let requests = store.funding_status_page(
+            &(String::new(), String::new()),
+            store.funding_work_boundary()?,
+        )?;
+        let request = requests
+            .into_iter()
+            .find_map(|(_, row)| row.unwrap())
+            .unwrap();
+        assert_eq!(request.operation_id, original.operation_id);
+        assert_eq!(request.pool_name, original.pool_id);
+        assert_eq!(store.operation(&original.operation_id)?.attempts, 1);
+        assert!(!store.operation_pending(&current.operation_id)?);
+        assert!(store.operation(&current.operation_id).is_err());
+        Ok(())
     }
 
     #[test]

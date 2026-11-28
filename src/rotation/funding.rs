@@ -1156,11 +1156,8 @@ fn startup_funding_condition(error: &anyhow::Error) -> Option<super::error::Fund
     })
 }
 
-fn waiting_reason(error: &anyhow::Error, phase: &FundingPhase) -> Option<&'static str> {
-    if matches!(
-        phase,
-        FundingPhase::DepositPending | FundingPhase::Complete | FundingPhase::RecoveryRequired
-    ) && error.downcast_ref::<super::transaction::RecoveryEvidenceError>()
+fn waiting_reason(error: &anyhow::Error) -> Option<&'static str> {
+    if error.downcast_ref::<super::transaction::RecoveryEvidenceError>()
         == Some(&super::transaction::RecoveryEvidenceError::ConfirmationPending)
     {
         return Some("zcash_confirmations_pending");

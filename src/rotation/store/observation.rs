@@ -82,7 +82,7 @@ impl StoreHandle {
         let Ok(retired) = self
             .call(move |s| {
                 let mut query = s.db.prepare_cached(
-                    "SELECT role='RETIRED' AND NOT EXISTS(SELECT 1 FROM funding_completed_credit_due c
+                    "SELECT role='RETIRED' AND NOT EXISTS(SELECT 1 FROM funding_delivery_candidates c
                         WHERE c.pool_id=w.pool_id AND c.wallet_id=w.id) FROM wallets w WHERE id=?1",
                 )?;
                 let mut retired = Vec::new();

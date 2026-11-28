@@ -433,6 +433,7 @@ async fn refresh_rearms_when_late_credit_closes_the_only_vacancy() {
     )
     .unwrap();
     db.execute("UPDATE funding_progress SET phase='\"COMPLETE\"',last_error='settlement_unverified' WHERE job_id=?1", [&late.id]).unwrap();
+    crate::rotation::store::scheduling::migrate_legacy_fixture(&db).unwrap();
     store
         .finish_balance(&pool, &active.wallet_id, Some(U256::ZERO))
         .unwrap();

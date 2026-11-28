@@ -33,6 +33,7 @@ fn complete(store: &Store, job: &FundingJob) {
         )
         .unwrap();
     store.db.execute("UPDATE funding_progress SET phase='\"COMPLETE\"',last_error='settlement_unverified' WHERE job_id=?1", [&job.id]).unwrap();
+    scheduling::migrate_legacy_fixture(&store.db).unwrap();
 }
 fn prepare(store: &mut Store, job: &FundingJob) {
     prepare_at(store, job, 100, 10000);
@@ -565,7 +566,6 @@ fn never_credited_destination_closes_only_when_every_original_source_cannot_deli
         "unknown",
     ] {
         let (_dir, mut store, job) = fixture();
-        complete(&store, &job);
         if source == "accepted" {
             store
                 .accept_preparation(&job.operation_id, Some(&job.pool_id), 60, None)
@@ -608,6 +608,7 @@ fn never_credited_destination_closes_only_when_every_original_source_cannot_deli
                 _ => {}
             }
         }
+        complete(&store, &job);
         let closed = matches!(source, "unprepared" | "expired");
         assert_eq!(
             !funding::destination_obligation_pending(&store.db, &job.wallet_id).unwrap(),

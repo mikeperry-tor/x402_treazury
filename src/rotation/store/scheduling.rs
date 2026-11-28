@@ -4,25 +4,82 @@ use super::*;
 
 pub(crate) const PAGE_SIZE: usize = 64;
 
-/// Keep the credit exception scoped to completed jobs still missing their first
-/// credit. The same index is installed when opening existing schema-23 stores.
+pub(super) fn facts_layout_installed(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+                       WHERE type='view' AND name='funding_delivery_candidates')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?)
+}
+
+/// Replace the scheduling view once on schema-23 write-open.
 pub(super) fn initialize(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE INDEX IF NOT EXISTS funding_complete_uncredited ON funding_jobs(pool_id,id)
-         WHERE state='COMPLETE' AND readiness_requirement IS NULL;
-         CREATE INDEX IF NOT EXISTS funding_complete_uncredited_by_id ON funding_jobs(id)
-         WHERE state='COMPLETE' AND readiness_requirement IS NULL;
-         CREATE VIEW IF NOT EXISTS funding_completed_credit_due AS
+    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+    if facts_layout_installed(&tx)? {
+        return Ok(());
+    }
+    tx.execute_batch(
+        "UPDATE funding_jobs SET completion_outcome='LEGACY_UNCREDITED'
+         WHERE state='COMPLETE' AND readiness_requirement IS NULL AND completion_outcome IS NULL;
+         DROP VIEW IF EXISTS funding_completed_credit_due;
+         DROP INDEX IF EXISTS funding_complete_uncredited;
+         DROP INDEX IF EXISTS funding_complete_uncredited_by_id;
+         CREATE INDEX funding_uncredited_jobs ON funding_jobs(id)
+         WHERE readiness_requirement IS NULL;
+         CREATE INDEX funding_uncredited_pool ON funding_jobs(pool_id,id)
+         WHERE readiness_requirement IS NULL;
+         CREATE INDEX funding_pending_completion ON funding_jobs(id)
+         WHERE readiness_requirement IS NOT NULL AND completion_outcome IS NULL;
+         CREATE VIEW funding_delivery_candidates AS
          SELECT f.id,f.wallet_id,f.pool_id,f.rowid AS sequence
          FROM funding_jobs f
-         WHERE f.state='COMPLETE' AND f.readiness_requirement IS NULL AND (
+         WHERE f.readiness_requirement IS NULL AND (
              EXISTS(SELECT 1 FROM funding_progress j WHERE j.job_id=f.id AND j.quote IS NOT NULL
                  AND typeof(j.provider_success)='integer' AND j.provider_success!=0)
+             OR EXISTS(SELECT 1 FROM funding_progress j
+                 JOIN reserve_releases m ON m.job_id=j.job_id
+                 JOIN treasury_operations t ON t.id=j.operation_id
+                 WHERE j.job_id=f.id AND (t.submission='CONFIRMED' OR t.attempts>0))
              OR EXISTS(SELECT 1 FROM funding_recovery r WHERE r.job_id=f.id AND r.quote IS NOT NULL
                  AND typeof(r.provider_success)='integer' AND r.provider_success!=0)
+             OR EXISTS(SELECT 1 FROM funding_recovery r
+                 JOIN treasury_operations t ON t.id=r.operation_id
+                 WHERE r.job_id=f.id AND r.quote IS NOT NULL
+                   AND (t.submission='CONFIRMED'
+                        OR (t.attempts>0 AND EXISTS(SELECT 1 FROM outgoing x
+                                                    WHERE x.id=t.id AND x.state='PREPARED'))))
          );",
     )?;
+    tx.commit()?;
     Ok(())
+}
+
+/// Convert a fixture to the original schema-23 scheduling layout. Tests then
+/// exercise the same migration as the production Store write-open.
+#[cfg(test)]
+pub(crate) fn restore_legacy_fixture_layout(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "DROP VIEW funding_delivery_candidates;
+         DROP INDEX funding_uncredited_jobs;
+         DROP INDEX funding_uncredited_pool;
+         DROP INDEX funding_pending_completion;
+         CREATE INDEX IF NOT EXISTS funding_unfinished_jobs ON funding_jobs(id) WHERE state!='COMPLETE';
+         CREATE INDEX funding_complete_uncredited ON funding_jobs(pool_id,id)
+         WHERE state='COMPLETE' AND readiness_requirement IS NULL;
+         CREATE INDEX funding_complete_uncredited_by_id ON funding_jobs(id)
+         WHERE state='COMPLETE' AND readiness_requirement IS NULL;
+         CREATE VIEW funding_completed_credit_due AS
+         SELECT id,wallet_id,pool_id,rowid AS sequence
+         FROM funding_jobs WHERE state='COMPLETE' AND readiness_requirement IS NULL;",
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn migrate_legacy_fixture(db: &Connection) -> Result<()> {
+    restore_legacy_fixture_layout(db)?;
+    initialize(db)
 }
 
 /// One scheduling snapshot, captured entirely by the serialized store owner.
@@ -41,6 +98,15 @@ impl std::fmt::Display for FundingDecodeFailure {
     }
 }
 impl std::error::Error for FundingDecodeFailure {}
+
+pub(super) fn is_local_funding_error(error: &anyhow::Error) -> bool {
+    error.is::<FundingDecodeFailure>()
+        || error.is::<super::funding::FundingAttemptEvidenceError>()
+        || matches!(
+            error.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::InvalidColumnType(_, column, _)) if column == "target"
+        )
+}
 #[derive(Debug, Clone)]
 pub(crate) struct MalformedFunding {
     pub id: String,
@@ -91,32 +157,48 @@ impl Store {
              JOIN funding_jobs f ON f.pool_id=c.pool_id AND f.wallet_id=c.wallet_id
                AND f.allocation_kind=c.slot AND f.claim_generation=c.generation
              JOIN funding_progress j ON j.job_id=f.id
-             WHERE f.readiness_requirement IS NULL AND j.quote IS NOT NULL
+             WHERE f.readiness_requirement IS NULL AND j.quote IS NOT NULL AND typeof(j.operation_id)='text'
                AND NOT EXISTS(SELECT 1 FROM outgoing x WHERE x.id=j.operation_id)
                AND NOT EXISTS(SELECT 1 FROM operation_network n
                               WHERE n.operation_id=j.operation_id AND n.preparation IS NOT NULL)",
         )?;
         Ok(query
-            .query_map([], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))?
+            .query_map([], |row| {
+                row.get_ref(2)?
+                    .as_str()
+                    .ok()
+                    .map(|operation| Ok((row.get(0)?, (row.get(1)?, operation.to_owned()))))
+                    .transpose()
+            })?
+            .filter_map(|row| row.transpose())
             .collect::<rusqlite::Result<_>>()?)
     }
 
     pub(crate) fn funding_work_page(&self, after: &str, through: i64) -> Result<Vec<FundingEntry>> {
         #[cfg(test)]
         self.inventory_read_fault(super::inventory::Read::FundingPage)?;
-        let ids = self.db.prepare("SELECT id FROM funding_jobs INDEXED BY funding_unfinished_jobs WHERE state!='COMPLETE' AND id>?1 AND rowid<=?2
+        let ids = self.db.prepare("SELECT f.id FROM funding_jobs f INDEXED BY funding_uncredited_jobs
+            JOIN wallets w ON w.id=f.wallet_id
+            WHERE f.readiness_requirement IS NULL AND f.id>?1 AND f.rowid<=?2 AND w.role='ALLOCATED'
+              AND EXISTS(SELECT 1 FROM reserve_claims c WHERE c.pool_id=f.pool_id
+                         AND c.slot=f.allocation_kind AND c.generation=f.claim_generation
+                         AND c.wallet_id=f.wallet_id)
+              AND f.completion_outcome IS NULL
+            UNION SELECT f.id FROM funding_jobs f INDEXED BY funding_pending_completion
+            WHERE f.readiness_requirement IS NOT NULL AND f.completion_outcome IS NULL AND f.id>?1 AND f.rowid<=?2
             UNION SELECT f.id FROM outgoing x JOIN funding_progress j ON j.operation_id=x.id JOIN funding_jobs f ON f.id=j.job_id WHERE x.state='PREPARED' AND f.id>?1 AND f.rowid<=?2
-            UNION SELECT id FROM funding_completed_credit_due WHERE id>?1 AND sequence<=?2
+            UNION SELECT f.id FROM operation_network n JOIN funding_progress j ON j.operation_id=n.operation_id
+            JOIN funding_jobs f ON f.id=j.job_id WHERE n.preparation IS NOT NULL AND f.id>?1 AND f.rowid<=?2
+              AND NOT EXISTS(SELECT 1 FROM funding_quote_refreshes q WHERE q.operation_id=n.operation_id)
+            UNION SELECT id FROM funding_delivery_candidates WHERE id>?1 AND sequence<=?2
             ORDER BY id LIMIT ?3")?
             .query_map(params![after,through,PAGE_SIZE as i64], |r| r.get::<_,String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut jobs = Vec::with_capacity(ids.len());
         for id in ids {
             let result = (|| {
-                let job = self
-                    .funding_job(&id)?
-                    .context("funding inventory changed")?;
-                let facts = self.funding_facts(&id, &job.operation_id)?;
+                let job = self.funding_job(&id)?.context(FundingDecodeFailure)?;
+                let facts = self.funding_work_facts(&id, &job.operation_id)?;
                 Ok(FundingWork { job, facts })
             })();
             let payload = match result {
@@ -137,6 +219,7 @@ impl Store {
     ) -> Result<Vec<FundingStatusEntry>> {
         #[cfg(test)]
         self.inventory_read_fault(super::inventory::Read::FundingPage)?;
+        // The cursor preserves raw text bytes even when a request cannot decode.
         let mut query=self.db.prepare("WITH requests AS (
             SELECT j.job_id,j.operation_id FROM funding_progress j
             WHERE (j.quote IS NOT NULL AND NOT(typeof(j.provider_success)='integer' AND j.provider_success!=0))
@@ -146,42 +229,53 @@ impl Store {
              WHERE h.id=r.operation_id AND h.submission='EXPIRED' AND t.submission='CONFIRMED'))
              AND NOT(typeof(r.provider_refunded)='integer' AND r.provider_refunded!=0)
              AND NOT EXISTS(SELECT 1 FROM funding_progress j WHERE j.job_id=r.job_id AND j.operation_id=r.operation_id))
-            SELECT x.job_id,x.operation_id FROM requests x JOIN funding_jobs f ON f.id=x.job_id WHERE f.rowid<=?3 AND (x.job_id>?1 OR (x.job_id=?1 AND x.operation_id>?2)) ORDER BY x.job_id,x.operation_id LIMIT ?4")?;
+            SELECT x.job_id,hex(x.operation_id),x.operation_id FROM requests x JOIN funding_jobs f ON f.id=x.job_id WHERE typeof(x.operation_id)='text' AND f.rowid<=?3 AND (x.job_id>?1 OR (x.job_id=?1 AND x.operation_id COLLATE BINARY>CAST(unhex(?2) AS TEXT))) ORDER BY x.job_id,x.operation_id COLLATE BINARY LIMIT ?4")?;
         let ids = query
             .query_map(params![after.0, after.1, through, PAGE_SIZE as i64], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get_ref(2)?.as_str().ok().map(str::to_owned),
+                ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut page = Vec::with_capacity(ids.len());
-        for (id, operation) in ids {
+        for (id, cursor, decoded) in ids {
             let result = (|| -> Result<Option<FundingStatusRequest>> {
+                let operation = decoded.as_ref().context(FundingDecodeFailure)?;
                 // Status is an observational adapter. Mutable display phase and
                 // health cannot veto an exact accepted request's outcome.
                 let request = self.db.query_row(
-                    "SELECT f.id,p.name,f.wallet_id FROM funding_jobs f JOIN pools p ON p.id=f.pool_id
+                    "SELECT f.id,p.name,f.wallet_id,p.id FROM funding_jobs f JOIN pools p ON p.id=f.pool_id
                      JOIN wallets w ON w.id=f.wallet_id AND w.pool_id=f.pool_id WHERE f.id=?1",
                     [&id],
-                    |row| Ok(FundingStatusRequest {
-                        id: row.get(0)?,
-                        pool_name: row.get(1)?,
-                        wallet_id: row.get(2)?,
-                        operation_id: operation.clone(),
-                    }),
+                    |row| {
+                        let pool_name = match row.get_ref(1)?.as_str() {
+                            Ok(name) => name.to_owned(),
+                            Err(_) => row.get(3)?,
+                        };
+                        Ok(FundingStatusRequest {
+                            id: row.get(0)?,
+                            pool_name,
+                            wallet_id: row.get(2)?,
+                            operation_id: operation.clone(),
+                        })
+                    },
                 )?;
-                if !self.funding_status_needed(&id, &operation)? {
+                if !self.funding_status_needed(&id, operation)? {
                     return Ok(None);
                 }
                 Ok(Some(request))
             })();
             let result = match result {
                 Ok(job) => Ok(job),
-                Err(error) if error.is::<FundingDecodeFailure>() => Err(MalformedFunding {
+                Err(error) if is_local_funding_error(&error) => Err(MalformedFunding {
                     id: id.clone(),
-                    operation: operation.clone(),
+                    operation: decoded.unwrap_or_default(),
                 }),
                 Err(error) => return Err(error),
             };
-            page.push(((id, operation), result));
+            page.push(((id, cursor), result));
         }
         Ok(page)
     }
@@ -194,45 +288,21 @@ impl Store {
         expected: &str,
         error: anyhow::Error,
     ) -> Result<Option<MalformedFunding>> {
-        if error.downcast_ref::<FundingDecodeFailure>().is_none() {
-            return Err(error);
-        }
-        let current: String = self.db.query_row(
-            "SELECT operation_id FROM funding_progress WHERE job_id=?1",
-            [id],
-            |r| r.get(0),
-        )?;
-        if current != expected {
-            return Ok(None);
-        }
-        self.scope_funding_decode_failure(id, error).map(Some)
+        let fault = self.scope_funding_decode_failure(id, error)?;
+        Ok((fault.operation == expected).then_some(fault))
     }
 
-    /// Decode faults are local only after ownership and source correspondence
-    /// are established. This read never repairs or releases financial records.
+    /// Scope typed evidence failures to the captured job. No diagnosis from
+    /// this observational read can repair, release, or replace source work.
     pub(crate) fn scope_funding_decode_failure(
         &self,
         id: &str,
         error: anyhow::Error,
     ) -> Result<MalformedFunding> {
-        if error.downcast_ref::<FundingDecodeFailure>().is_none() {
+        if !is_local_funding_error(&error) {
             return Err(error);
         }
-        let (operation, pool, ownership): (String, String, bool) = self.db.query_row(
-            "SELECT j.operation_id,f.pool_id,EXISTS(SELECT 1 FROM wallets w JOIN pools p ON p.id=w.pool_id WHERE w.id=f.wallet_id AND w.pool_id=f.pool_id) FROM funding_jobs f JOIN funding_progress j ON j.job_id=f.id WHERE f.id=?1",
-            [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-        ensure!(
-            !id.is_empty() && !operation.is_empty() && ownership,
-            "unknown_funding_ownership"
-        );
-        let (outgoing,source,accepted):(bool,bool,bool)=self.db.query_row("SELECT EXISTS(SELECT 1 FROM outgoing WHERE id=?1),EXISTS(SELECT 1 FROM treasury_operations WHERE id=?1),EXISTS(SELECT 1 FROM operation_network WHERE operation_id=?1 AND preparation IS NOT NULL)",[&operation],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-        ensure!(outgoing == source, "unknown_funding_source_correspondence");
-        if outgoing || accepted {
-            ensure!(
-                self.preparation_intent(&operation)?.pool.as_deref() == Some(pool.as_str()),
-                "funding_source_pool_mismatch"
-            );
-        }
+        let operation = self.funding_current_operation(id)?.unwrap_or_default();
         Ok(MalformedFunding {
             id: id.to_owned(),
             operation,
@@ -289,11 +359,23 @@ impl Store {
         error: Option<&str>,
     ) -> Result<()> {
         let tx = self.db.transaction()?;
-        let changed=tx.execute("UPDATE funding_progress SET next_poll=CASE WHEN phase='\"COMPLETE\"' THEN 0 ELSE ?3 END,last_error=CASE WHEN phase='\"COMPLETE\"' THEN NULL ELSE ?4 END WHERE job_id=?1 AND operation_id=?2",params![job,operation,i64::try_from(next)?,error])?;
+        let completed: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM funding_jobs WHERE id=?1 AND completion_outcome IS NOT NULL AND readiness_requirement IS NOT NULL)",
+            [job], |row| row.get(0),
+        )?;
+        let next = if completed { 0 } else { next };
+        let error = if completed { None } else { error };
+        let changed = tx.execute("UPDATE funding_progress SET next_poll=?3,last_error=?4 WHERE job_id=?1 AND operation_id=?2",params![job,operation,i64::try_from(next)?,error])?;
         if changed == 1 {
-            tx.execute("INSERT INTO funding_health(job_id,error_streak) SELECT ?1,CASE WHEN phase='\"COMPLETE\"' THEN 0 ELSE ?2 END FROM funding_progress WHERE job_id=?1 ON CONFLICT(job_id) DO UPDATE SET error_streak=excluded.error_streak",params![job,streak])?;
+            let streak = if completed { 0 } else { streak };
+            tx.execute("INSERT INTO funding_health(job_id,error_streak) VALUES(?1,?2) ON CONFLICT(job_id) DO UPDATE SET error_streak=excluded.error_streak",params![job,streak])?;
         }
-        tx.execute("UPDATE funding_health SET timed_out=0 WHERE job_id=?1 AND EXISTS(SELECT 1 FROM funding_jobs WHERE id=?1 AND state='COMPLETE')",[job])?;
+        if completed {
+            tx.execute(
+                "UPDATE funding_health SET timed_out=0 WHERE job_id=?1",
+                [job],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }

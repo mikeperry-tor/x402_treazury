@@ -87,7 +87,7 @@ impl Store {
                     SELECT 1 FROM outgoing x JOIN treasury_operations t ON t.id=x.id
                     JOIN funding_jobs f ON f.id=j.job_id
                     WHERE x.id=j.operation_id AND x.state='RESOLVED' AND t.submission='CONFIRMED'
-                      AND f.state!='COMPLETE' AND f.readiness_requirement IS NULL
+                      AND f.readiness_requirement IS NULL
                 ) AS check_source FROM funding_progress j
                 LEFT JOIN reserve_releases m ON m.job_id=j.job_id
                 LEFT JOIN funding_recovery archived_copy ON archived_copy.job_id=j.job_id
@@ -117,11 +117,7 @@ impl Store {
                       OR EXISTS(SELECT 1 FROM source_disposition_history h WHERE h.id=x.id AND h.submission='EXPIRED')))
                       OR (
                         x.state='RESOLVED' AND source.submission='CONFIRMED'
-                        AND f.state!='COMPLETE' AND f.readiness_requirement IS NULL
-                        AND NOT EXISTS(SELECT 1 FROM funding_progress s WHERE s.job_id=f.id AND s.quote IS NOT NULL
-                            AND typeof(s.provider_success)='integer' AND s.provider_success!=0)
-                        AND NOT EXISTS(SELECT 1 FROM funding_recovery s WHERE s.job_id=f.id AND s.quote IS NOT NULL
-                            AND typeof(s.provider_success)='integer' AND s.provider_success!=0)
+                        AND f.readiness_requirement IS NULL
                         AND ((replacement.id IS NULL AND pending.id IS NULL)
                              OR (pending.state='PREPARED' AND replacement.submission='PREPARED'
                                  AND typeof(replacement.attempts)='integer' AND replacement.attempts=0))
@@ -162,7 +158,9 @@ impl Store {
                         if !facts.provider_success
                             && (facts.provider_failed || facts.provider_refunded) =>
                     {
-                        authenticated.push(item)
+                        if include_passive || !item.archived || !facts.claim_fulfilled {
+                            authenticated.push(item);
+                        }
                     }
                     Ok(_) => {}
                     Err(error) if error.is::<funding::FundingAttemptEvidenceError>() => {}

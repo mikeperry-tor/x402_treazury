@@ -44,23 +44,20 @@ impl Store {
             && self.reserve_recovery_policies.contains_key(pool)
             && self.needs_ready_probe(pool)?;
         let rows = self.db.prepare("WITH observed AS (
-            SELECT sequence,id,role,refresh_pending=1 OR low_balance=1 AS scalar,0 AS retired_credit
+            SELECT sequence,id,role,refresh_pending=1 OR low_balance=1 AS scalar
             FROM wallets WHERE pool_id=?1 AND role!='RETIRED' AND sequence>?2
             UNION ALL
-            SELECT w.sequence,w.id,w.role,0,1 FROM funding_completed_credit_due c
+            SELECT w.sequence,w.id,w.role,0 FROM funding_delivery_candidates c
             CROSS JOIN wallets w ON w.id=c.wallet_id AND w.pool_id=c.pool_id
-            WHERE ?3 AND c.pool_id=?1 AND w.role='RETIRED' AND w.sequence>?2
+            WHERE c.pool_id=?1 AND w.role='RETIRED' AND w.sequence>?2
             ORDER BY sequence LIMIT 64
         )
-            SELECT w.sequence,w.id,w.scalar,j.job_id,j.operation_id,
+            SELECT w.sequence,w.id,w.scalar,f.id,j.operation_id,
                 EXISTS(SELECT 1 FROM reserve_releases m WHERE m.job_id=f.id),w.role
             FROM observed w
             LEFT JOIN funding_jobs f ON f.wallet_id=w.id AND f.pool_id=?1 AND (
-                (?3 AND (
-                    (f.state!='COMPLETE' AND (w.role='ALLOCATED' OR f.readiness_requirement IS NOT NULL))
-                    OR w.retired_credit=1
-                    OR EXISTS(SELECT 1 FROM funding_completed_credit_due c WHERE c.pool_id=f.pool_id AND c.id=f.id)
-                ))
+                (?3 AND (w.role='ALLOCATED' OR (f.readiness_requirement IS NOT NULL AND f.completion_outcome IS NULL)))
+                OR EXISTS(SELECT 1 FROM funding_delivery_candidates c WHERE c.id=f.id AND c.pool_id=f.pool_id)
                 OR (w.role='RETAINED' AND EXISTS(SELECT 1 FROM reserve_releases m WHERE m.job_id=f.id))
             )
             LEFT JOIN funding_progress j ON j.job_id=f.id
@@ -69,13 +66,14 @@ impl Store {
                 r.get::<_,i64>(0)?,
                 r.get_ref(1)?.as_str().ok().map(str::to_owned),
                 r.get::<_,bool>(2)?,
-                r.get::<_,Option<String>>(3)?.zip(r.get::<_,Option<String>>(4)?),
+                r.get::<_,Option<String>>(3)?,
+                r.get_ref(4)?.as_str().ok().map(str::to_owned),
                 r.get::<_,bool>(5)?,
                 r.get::<_,String>(6)?,
             )))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut work = Vec::with_capacity(rows.len());
-        for (sequence, id, scalar, funding, released, role) in rows {
+        for (sequence, id, scalar, job, operation, released, role) in rows {
             let reserve_probe = if ready_needed && role == "READY" {
                 match id.as_deref() {
                     Some(wallet) => self.reserve_probe_needed(pool, wallet)?,
@@ -84,23 +82,24 @@ impl Store {
             } else {
                 false
             };
-            let credit = if let Some((job, operation)) = funding {
+            let credit = if let Some(job) = job {
                 let released_credit = if released {
                     self.released_credit_pending(&job)?
                 } else {
                     false
                 };
-                let read = self.funding_facts(&job, &operation).and_then(|facts| {
-                    if facts.credited_source_settlement_due() {
-                        self.finish_funding_if_proven(&job, &operation)?;
-                    }
-                    Ok(if released {
-                        released_credit
-                    } else {
-                        facts.credit_needed()
-                    })
-                });
-                match read {
+                let read = match operation.as_deref().filter(|_| observe_credit || released) {
+                    Some(operation) => self.funding_work_facts(&job, operation).and_then(|facts| {
+                        if facts.credited_source_settlement_due() {
+                            self.finish_funding_if_proven(&job, operation)?;
+                        }
+                        Ok(facts.credit_needed())
+                    }),
+                    None => self
+                        .archived_credit_facts(&job, operation.as_deref())
+                        .map(|facts| facts.credit_needed()),
+                };
+                let current_credit = match read {
                     Ok(needed) => needed,
                     Err(error) => {
                         let fault = self.scope_funding_decode_failure(&job, error)?;
@@ -110,9 +109,10 @@ impl Store {
                             category="malformed_funding_inventory",
                             "The saved funding record could not be read while checking Base credit"
                         );
-                        released_credit
+                        false
                     }
-                }
+                };
+                released_credit || (!released && current_credit)
             } else {
                 false
             };

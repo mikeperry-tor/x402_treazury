@@ -26,6 +26,105 @@ fn allocate(store: &mut Store, name: &str) {
 }
 
 #[test]
+fn missing_attempt_only_obstructs_its_wallet() -> Result<()> {
+    let (_dir, mut store) = fixture();
+    allocate(&mut store, "pool");
+    let mut jobs = store.funding_jobs()?;
+    let broken = jobs.remove(0);
+    let healthy = jobs.remove(0);
+    store
+        .db
+        .execute("DELETE FROM funding_progress WHERE job_id=?1", [&broken.id])?;
+
+    let work = store.funding_work_page("", store.funding_work_boundary()?)?;
+    assert!(
+        work.iter()
+            .any(|(id, result)| id == &broken.id && result.is_err())
+    );
+    assert!(work.iter().any(|(id, result)| {
+        id == &healthy.id
+            && result
+                .as_ref()
+                .is_ok_and(|item| item.facts.new_funding_allowed)
+    }));
+    Ok(())
+}
+
+#[test]
+fn legacy_write_open_consumes_no_credit_and_never_reclassifies_projection_edits() -> Result<()> {
+    let (dir, mut store) = fixture();
+    allocate(&mut store, "legacy");
+    let mut jobs = store.funding_jobs()?;
+    let legacy = jobs.remove(0);
+    let current = jobs.remove(0);
+    let id = store.id().to_owned();
+
+    let quote = crate::test_funding_quote::bound(&legacy.target, &legacy.recipient, "legacy");
+    store.save_funding_quote(&legacy.id, &quote)?;
+    store.accept_preparation(&legacy.operation_id, Some(&legacy.pool_id), 60, None)?;
+    let revision = store.snapshot()?.0;
+    let raw = crate::rotation::store::test_support::transaction_raw(100);
+    store.prepare_with_facts(
+        &legacy.operation_id,
+        revision,
+        b"accepted SDK bytes",
+        raw.as_slice(),
+        Some(TransactionFacts {
+            txid: crate::rotation::store::test_support::transaction_txid(100),
+            expiry_height: 100,
+            amount_zatoshis: 50,
+            fee_zatoshis: 10,
+            deadline: Some(10000),
+        }),
+    )?;
+
+    restore_legacy_fixture_layout(&store.db)?;
+    store.db.execute(
+        "UPDATE funding_jobs SET state='COMPLETE' WHERE id=?1",
+        [&legacy.id],
+    )?;
+    drop(store);
+    let mut store = Store::open(&dir.path().join("state"), &dir.path().join("key"), &id)?;
+    assert!(store.current_funding_claim(&legacy.id).is_err());
+    assert!(!funding::initial_credit_recorded(
+        &store.db,
+        &legacy.wallet_id
+    )?);
+    assert!(
+        store
+            .request_broadcast(&legacy.operation_id, 1, 1, false)
+            .is_err()
+    );
+    assert_eq!(store.operation(&legacy.operation_id)?.attempts, 0);
+    assert_eq!(
+        store.prepared_bytes(&legacy.operation_id)?.as_slice(),
+        raw.as_slice()
+    );
+    assert!(
+        store
+            .funding_work_page("", store.funding_work_boundary()?)?
+            .into_iter()
+            .any(|(id, row)| id == legacy.id && row.is_ok_and(|work| work.facts.source_pending))
+    );
+    store.db.execute(
+        "UPDATE funding_jobs SET state='COMPLETE' WHERE id=?1",
+        [&current.id],
+    )?;
+    drop(store);
+
+    let store = Store::open(&dir.path().join("state"), &dir.path().join("key"), &id)?;
+    assert!(store.current_funding_claim(&legacy.id).is_err());
+    assert!(store.current_funding_claim(&current.id).is_ok());
+    assert_eq!(
+        store
+            .db
+            .query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))?,
+        23
+    );
+    Ok(())
+}
+
+#[test]
 fn jobless_prepared_owner_stays_observable_when_new_submission_is_disabled() {
     let (_dir, mut store) = fixture();
     let id = uuid::Uuid::new_v4().to_string();
@@ -445,11 +544,12 @@ fn malformed_phase_routes_recovery_without_releasing_or_replacing_jobs() {
             .is_err(),
         "an existing accepted pool identity cannot be replaced"
     );
-    assert!(
-        store
-            .scope_funding_decode_failure(&job.id, FundingDecodeFailure.into())
-            .is_err(),
-        "scoped required-payload failures still validate original source ownership"
+    let fault = store
+        .scope_funding_decode_failure(&job.id, FundingDecodeFailure.into())
+        .unwrap();
+    assert_eq!(
+        (fault.id, fault.operation),
+        (job.id.clone(), job.operation_id.clone())
     );
     let preserved: Vec<u8> = store
         .db
@@ -475,7 +575,8 @@ fn malformed_phase_routes_recovery_without_releasing_or_replacing_jobs() {
             [&job.wallet_id],
         )
         .unwrap();
-    assert!(store.funding_work_page("", through).is_err());
+    let page = store.funding_work_page("", through).unwrap();
+    assert!(page.iter().any(|(id, work)| id == &job.id && work.is_err()));
 }
 
 #[test]

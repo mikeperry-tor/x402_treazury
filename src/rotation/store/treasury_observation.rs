@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 // Keep this lookup rooted in current slots, followed by the unique wallet/job
 // binding. Historical allocations must not grow the serialized demand check.
 // CROSS JOIN preserves that access order even as the funding journal grows.
-const CURRENT_DEMAND: &str = "SELECT f.id,j.operation_id,p.id FROM pools p CROSS JOIN reserve_claims c ON c.pool_id=p.id CROSS JOIN funding_jobs f ON f.wallet_id=c.wallet_id AND f.pool_id=c.pool_id AND f.allocation_kind=c.slot AND f.claim_generation=c.generation CROSS JOIN funding_progress j ON j.job_id=f.id WHERE p.name=?1 AND p.enabled=1 AND c.enabled=1 AND f.state!='COMPLETE' AND f.readiness_requirement IS NULL";
+const CURRENT_DEMAND: &str = "SELECT f.id,j.operation_id,p.id FROM pools p CROSS JOIN reserve_claims c ON c.pool_id=p.id CROSS JOIN funding_jobs f ON f.wallet_id=c.wallet_id AND f.pool_id=c.pool_id AND f.allocation_kind=c.slot AND f.claim_generation=c.generation CROSS JOIN funding_progress j ON j.job_id=f.id WHERE p.name=?1 AND p.enabled=1 AND c.enabled=1 AND f.readiness_requirement IS NULL";
 
 const MAX_LOGGED_WALLETS: usize = 5;
 
@@ -291,7 +291,7 @@ impl Store {
                         demand.reasons.insert(reason);
                         demand.wallets.insert(name.clone());
                     }
-                    Err(error) if error.is::<scheduling::FundingDecodeFailure>() => {
+                    Err(error) if scheduling::is_local_funding_error(&error) => {
                         // The funding owner reports this row's scoped payload
                         // failure. It cannot hide independent valid claims.
                         self.scope_funding_decode_failure(&id, error)?;
@@ -377,13 +377,13 @@ impl Store {
 
     fn pool_has_settling_claim(&self, pool_id: &str) -> Result<bool> {
         let mut jobs = self.db.prepare(
-            "SELECT f.id FROM funding_jobs f JOIN wallets w ON w.id=f.wallet_id WHERE f.pool_id=?1 AND w.role='ALLOCATED' AND f.state!='COMPLETE' AND f.readiness_requirement IS NULL ORDER BY f.id",
+            "SELECT f.id FROM funding_jobs f JOIN wallets w ON w.id=f.wallet_id WHERE f.pool_id=?1 AND w.role='ALLOCATED' AND f.readiness_requirement IS NULL ORDER BY f.id",
         )?;
         for entry in jobs.query_map([pool_id], |r| r.get::<_, String>(0))? {
             let id = entry?;
             let path = match self.startup_path(&id) {
                 Ok(path) => path,
-                Err(error) if error.is::<scheduling::FundingDecodeFailure>() => {
+                Err(error) if scheduling::is_local_funding_error(&error) => {
                     self.scope_funding_decode_failure(&id, error)?;
                     continue;
                 }
@@ -417,7 +417,7 @@ impl Store {
             return Ok(None);
         }
         let mut jobs = self.db.prepare(
-            "SELECT f.id, c.wallet_id IS NOT NULL FROM funding_jobs f JOIN wallets w ON w.id=f.wallet_id LEFT JOIN reserve_claims c ON c.pool_id=f.pool_id AND c.slot=f.allocation_kind AND c.generation=f.claim_generation AND c.wallet_id=f.wallet_id AND c.enabled=1 WHERE f.pool_id=?1 AND w.role='ALLOCATED' AND f.state!='COMPLETE' AND f.readiness_requirement IS NULL ORDER BY f.id",
+            "SELECT f.id, c.wallet_id IS NOT NULL FROM funding_jobs f JOIN wallets w ON w.id=f.wallet_id LEFT JOIN reserve_claims c ON c.pool_id=f.pool_id AND c.slot=f.allocation_kind AND c.generation=f.claim_generation AND c.wallet_id=f.wallet_id AND c.enabled=1 WHERE f.pool_id=?1 AND w.role='ALLOCATED' AND f.readiness_requirement IS NULL ORDER BY f.id",
         )?;
         let mut obstructed: Option<&'static str> = None;
         for entry in jobs.query_map([pool_id], |r| {
@@ -426,7 +426,7 @@ impl Store {
             let (id, claim_enabled) = entry?;
             let path = match self.startup_path(&id) {
                 Ok(path) => path,
-                Err(error) if error.is::<scheduling::FundingDecodeFailure>() => {
+                Err(error) if scheduling::is_local_funding_error(&error) => {
                     self.scope_funding_decode_failure(&id, error)?;
                     if claim_enabled {
                         obstructed.get_or_insert("funding_data_requires_review");
@@ -452,6 +452,7 @@ impl Store {
                 && (path.facts.source_submission.is_some() || path.facts.source_attempts > 0);
             if !path.destination_ready
                 && !path.facts.claim_fulfilled
+                && !path.facts.archived_credit_pending
                 && disclosed_spend
                 && !path.facts.provider_refunded
                 && (path.facts.provider_failed || path.facts.provider_incomplete)
@@ -518,6 +519,7 @@ fn check_or_keep<T>(demand: &TreasuryObservationDemand, result: Result<T>) -> Re
 fn is_settling_claim(path: &super::bootstrap::StartupPath) -> bool {
     path.destination_ready
         || path.facts.claim_fulfilled
+        || path.facts.archived_credit_pending
         || (path.facts.credit_needed()
             && !path.facts.provider_failed
             && !path.facts.provider_refunded
@@ -702,6 +704,8 @@ mod tests {
                 [&job.id],
             )
             .unwrap();
+        assert!(store.treasury_observation_needed(&groups).unwrap());
+        scheduling::migrate_legacy_fixture(&store.db).unwrap();
         assert!(!store.treasury_observation_needed(&groups).unwrap());
         assert!(
             store
@@ -717,8 +721,18 @@ mod tests {
         );
         assert!(store.prepared_bytes(&job.operation_id).is_err());
 
-        // Completion labels cannot abandon validated signed liabilities.
+        // A separate old store can have signed work before the upgrade.
+        let (_dir, mut store) = fixture();
+        let job = allocate(&mut store);
         prepared(&mut store, &job, true);
+        store
+            .db
+            .execute(
+                "UPDATE funding_jobs SET state='COMPLETE' WHERE id=?1",
+                [&job.id],
+            )
+            .unwrap();
+        scheduling::migrate_legacy_fixture(&store.db).unwrap();
         assert!(store.treasury_observation_needed(&[]).unwrap());
         assert_eq!(
             store.prepared_bytes(&job.operation_id).unwrap().as_slice(),
@@ -1093,12 +1107,8 @@ mod tests {
                 [&small.id],
             )
             .unwrap();
+        scheduling::migrate_legacy_fixture(&store.db).unwrap();
         assert!(store.pool_funding_obstruction(&pool).unwrap().is_none());
-        prepared(&mut store, small, true);
-        assert_eq!(
-            store.pool_funding_obstruction(&pool).unwrap(),
-            Some("funding_policy_requires_review")
-        );
     }
 
     #[test]

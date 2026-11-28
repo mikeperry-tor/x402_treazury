@@ -434,22 +434,12 @@ groups).
 
 ## Funding and source safety
 
-Allocations and operation journals commit atomically. `rotation/funding.rs`
-tracks durable outbox phases:
-
-```text
-ALLOCATED -> QUOTED -> PREPARING -> PREPARED -> DEPOSIT_PENDING
-                                                      |
-                                                      v
-                                                   SWAPPING
-                                                      |
-                                                      v
-                                           VERIFYING_CREDIT -> COMPLETE
-```
-
-Confirmed Base credit can skip `SWAPPING`. Refund and ambiguous states retain
-`REFUND_PENDING` or `RECOVERY_REQUIRED` without discarding the operation or
-auto-creating another transfer.
+Allocations and operation journals commit atomically. The Store uses exact
+current and archived attempts, canonical confirmations, provider outcomes, and
+recorded Base credit to decide what work can continue. Phase labels summarize
+that work in reports. When opening an older schema-23 store for writing, the
+Store records completed, uncredited jobs so they remain ineligible for a new
+deposit. The original operations remain available for observation.
 
 ### Source ownership, settlement, and closure
 
@@ -461,8 +451,9 @@ auto-creating another transfer.
   manifest stops new preparation until the original can be identified or
   closed, while observation and publication of accepted work continue.
 - **Unpublished calculation recovery:** After exclusive offline SDK
-  reconstruction with no live calculation owned, a calculation with neither
-  outgoing nor factual transaction journals closes automatically and archives a
+  reconstruction with no live calculation owned, a calculation without an
+  outgoing journal, factual transaction, or prior source disposition closes
+  automatically and archives a
   nondisclosure marker so a new attempt can use a fresh operation ID. A factual
   record without outgoing bytes is treated as scoped corruption, not
   nondisclosure.
@@ -608,7 +599,7 @@ shortening the cooldown.
 | Serving startup (Tor waits on 5s SOCKS check first) | One finite Base pass over eligible managed wallets and active funding recipients; one background ZEC scan when SDK is available | Captured pass finishes; creates no idle recurring watcher |
 | New initial-funding preparation | One scalar Base check in the credit lane before SDK input selection, reusing a recent check for that wallet | The quoted operation reuses its check while it waits for Ironwood. Positive credit consumes the claim, and an advisory RPC error lets preparation proceed. |
 | Unfilled enabled reserve claim waiting for ZEC | Shared ZEC scans (60s after completion; 90s, 180s, and 300s backoff) | Stops when no enabled claim can advance. Rejected quote authentication pauses the unsigned claim's scans while quote retries continue |
-| Accepted initial funding awaiting Base credit | Shared scalar Base recipient check (60s completion floor). The group balance observer checks accepted recipients if the funding worker stops or is absent. | First positive credit permanently finishes the credit check |
+| Accepted initial funding awaiting Base credit | Shared scalar Base recipient check (60s completion floor). The group balance observer checks accepted recipients when the funding worker stops. It also checks archived deliveries and swaps with bound `SUCCESS` while the worker runs. | First positive credit permanently finishes the credit check |
 | Queued refresh after a recognized signed insufficient-funds `402` | Coalesced asynchronous scalar Base refresh per wallet (60s floor) | Success (including zero) finishes the request; errors retain follow-up |
 | `READY` reserves in a group with no healthy payer or refill vacancy | Wallet-scoped finalized and latest Base balance checks (60s completion floor with error backoff) | A healthy `ACTIVE` payer, a `READY` payer with a usable signer, a positive estimate, and compatible positive evidence, or a refill vacancy ends demand |
 | Eligible `RETAINED` retirement | Candidate-scoped canonical authorization pages and dual balance proof (60s floor with error backoff) | Retirement or verified `latest` above tolerance finishes demand; unresolved obligations defer checks |

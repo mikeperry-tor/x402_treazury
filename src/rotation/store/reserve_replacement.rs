@@ -241,13 +241,32 @@ fn occupied_reserves(db: &Connection, pool: &str) -> Result<Vec<OccupiedReserve>
 }
 
 // Root the lookup in the exact current slot, not historical completions.
-const BLOCKED_JOB: &str = "SELECT f.id FROM reserve_claims c JOIN pools p ON p.id=c.pool_id JOIN wallets w ON w.id=c.wallet_id AND w.pool_id=c.pool_id JOIN funding_jobs f ON f.wallet_id=w.id AND f.pool_id=c.pool_id AND f.allocation_kind=c.slot AND f.claim_generation=c.generation WHERE c.pool_id=?1 AND c.slot=?2 AND p.enabled=1 AND c.enabled=1 AND w.role='ALLOCATED' AND f.state='COMPLETE' AND f.readiness_requirement IS NULL
-    AND NOT EXISTS(SELECT 1 FROM funding_progress j WHERE j.job_id=f.id AND j.quote IS NOT NULL AND typeof(j.provider_success)='integer' AND j.provider_success!=0)
-    AND NOT EXISTS(SELECT 1 FROM funding_recovery r WHERE r.job_id=f.id AND r.quote IS NOT NULL AND typeof(r.provider_success)='integer' AND r.provider_success!=0)";
+const BLOCKED_SLOT: &str = "SELECT f.id FROM reserve_claims c JOIN pools p ON p.id=c.pool_id JOIN wallets w ON w.id=c.wallet_id AND w.pool_id=c.pool_id JOIN funding_jobs f ON f.wallet_id=w.id AND f.pool_id=c.pool_id AND f.allocation_kind=c.slot AND f.claim_generation=c.generation WHERE c.pool_id=?1 AND c.slot=?2 AND p.enabled=1 AND c.enabled=1 AND w.role='ALLOCATED' AND f.readiness_requirement IS NULL";
 
 pub(super) fn blocked_job(db: &Connection, pool: &str, slot: &str) -> Result<Option<String>> {
     Ok(db
-        .query_row(BLOCKED_JOB, params![pool, slot], |r| r.get(0))
+        .query_row(
+            &format!("{BLOCKED_SLOT} AND f.completion_outcome IS NOT NULL"),
+            params![pool, slot],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+pub(super) fn reported_blocked_job(
+    db: &Connection,
+    pool: &str,
+    slot: &str,
+) -> Result<Option<String>> {
+    if scheduling::facts_layout_installed(db)? {
+        return blocked_job(db, pool, slot);
+    }
+    Ok(db
+        .query_row(
+            &format!("{BLOCKED_SLOT} AND f.state='COMPLETE'"),
+            params![pool, slot],
+            |row| row.get(0),
+        )
         .optional()?)
 }
 
@@ -359,7 +378,7 @@ impl Store {
             match self.stalled_reserve_attempt(&reserve.job, credited) {
                 Ok(None) if !self.reserve_source_work_pending(&reserve.job)? => {}
                 Ok(_) => continue,
-                Err(error) if error.is::<scheduling::FundingDecodeFailure>() => continue,
+                Err(error) if scheduling::is_local_funding_error(&error) => continue,
                 Err(error) => return Err(error),
             }
             retain_and_vacate(&tx, &reserve.slot)?;
@@ -675,7 +694,7 @@ impl Store {
             }
             let unresolved = match self.stalled_reserve_attempt(&job, false) {
                 Ok(stall) => stall.is_some(),
-                Err(error) if error.is::<scheduling::FundingDecodeFailure>() => true,
+                Err(error) if scheduling::is_local_funding_error(&error) => true,
                 Err(error) => return Err(error),
             };
             if unresolved {
@@ -719,7 +738,7 @@ impl Store {
         let replaceable = match self.stalled_reserve_attempt(&job, false) {
             Ok(None) => !self.reserve_source_work_pending(&job)?,
             Ok(Some(_)) => false,
-            Err(error) if error.is::<scheduling::FundingDecodeFailure>() => false,
+            Err(error) if scheduling::is_local_funding_error(&error) => false,
             Err(error) => return Err(error),
         };
         Ok(replaceable.then_some(job))

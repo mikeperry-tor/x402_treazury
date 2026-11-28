@@ -3238,6 +3238,9 @@ impl FundingBackend for LocalHandoff {
         Ok(quote(job))
     }
     async fn prepare(&mut self, job: &FundingJob, _: &Quote) -> Result<()> {
+        if !self.store.call(|s| s.funding_source_ready()).await? {
+            return Ok(());
+        }
         self.events.lock().unwrap().push("prepare");
         if !self.commit_preparation {
             return Ok(());
@@ -3554,7 +3557,10 @@ async fn bootstrap_observes_scoped_original_without_first_disclosure_or_reauthor
     assert_eq!(*recovered.lock().unwrap(), [false, false]);
     store
         .call(move |s| {
-            assert_eq!(s.funding_current_operation(&job.id)?, job.operation_id);
+            assert_eq!(
+                s.funding_current_operation(&job.id)?.as_deref(),
+                Some(job.operation_id.as_str())
+            );
             assert_eq!(s.operation(&job.operation_id)?.attempts, 0);
             assert_eq!(s.prepared_bytes(&job.operation_id)?, signed);
             Ok(())

@@ -1,6 +1,6 @@
 //! Bounded startup reads over configured groups and their destination paths.
 //! No partial Status, full wallet inventory, refund history, or new readiness ledger.
-pub(super) const STARTUP_CLAIM_SQL: &str = "SELECT f.id,f.state='COMPLETE' AND f.readiness_requirement IS NULL AND w.role='RETAINED' FROM funding_jobs f JOIN wallets w ON w.id=f.wallet_id WHERE f.pool_id=?1 AND f.allocation_kind=?2 AND f.claim_generation=?3";
+pub(super) const STARTUP_CLAIM_SQL: &str = "SELECT f.id,f.readiness_requirement IS NULL AND w.role IN ('RETAINED','RETIRED') FROM funding_jobs f JOIN wallets w ON w.id=f.wallet_id WHERE f.pool_id=?1 AND f.allocation_kind=?2 AND f.claim_generation=?3";
 
 use super::funding::{FundingFacts, FundingJob};
 use super::*;
@@ -60,6 +60,7 @@ impl StartupPath {
         // Original accepted bytes/outcomes remain observed even if permission to
         // start another attempt has since been disabled.
         if self.facts.claim_fulfilled
+            || self.facts.archived_credit_pending
             || (!never_disclosed
                 && !closed_expired
                 && (self.facts.preparation_accepted
@@ -341,8 +342,10 @@ impl Store {
     }
 
     pub(super) fn startup_path(&self, id: &str) -> Result<StartupPath> {
-        let job = self.funding_job(id)?.context("funding job missing")?;
-        let facts = self.funding_facts(id, &job.operation_id)?;
+        let job = self
+            .funding_job(id)?
+            .context(scheduling::FundingDecodeFailure)?;
+        let facts = self.funding_work_facts(id, &job.operation_id)?;
         let destination_ready = funding::initial_credit_recorded(&self.db, &job.wallet_id)?;
         Ok(StartupPath {
             condition: match self.funding_restriction {

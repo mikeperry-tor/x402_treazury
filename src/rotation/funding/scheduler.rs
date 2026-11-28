@@ -1423,8 +1423,7 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
     ) -> Result<Option<(FundingJob, FundingFacts)>> {
         // A credit can commit before completion publication encounters contention.
         // Rediscover the unfinished operation even if no network lane needs it.
-        if facts.provider_success && facts.source_pending
-            || facts.credited_source_settlement_due() && job.phase != FundingPhase::Complete
+        if facts.provider_success && facts.source_pending || facts.credited_source_settlement_due()
         {
             let (id, operation) = (job.id.clone(), job.operation_id.clone());
             let settled = self
@@ -1791,11 +1790,11 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
         let current = self
             .store
             .call_retrying(move |s| {
-                if s.funding_current_operation(&id)? != operation {
+                if s.funding_current_operation(&id)?.as_deref() != Some(operation.as_str()) {
                     return Ok(None);
                 }
                 let job = s.funding_job(&id)?.context("funding job missing")?;
-                let facts = s.funding_facts(&id, &operation)?;
+                let facts = s.funding_work_facts(&id, &operation)?;
                 Ok(Some((job, facts)))
             })
             .await?;
@@ -1889,7 +1888,7 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
                 // belong to this shared serialized owner.
                 s.finish_funding_if_proven(&id, &operation)?;
                 let current = s.funding_job(&id)?.context("funding job missing")?;
-                let facts = s.funding_facts(&id, &operation)?;
+                let facts = s.funding_work_facts(&id, &operation)?;
                 let needs_credit = preparation_credit_needed(&facts, new_funding_selected);
                 let prepared_for_submission = successful
                     && prepared
@@ -1910,9 +1909,7 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
         let checked_preparation = preparing && successful && needs_credit;
         let quoted_for_credit = kind == Kind::Quote && successful && needs_credit;
         let failure = result.err();
-        let wait = failure
-            .as_ref()
-            .and_then(|error| waiting_reason(error, &phase));
+        let wait = failure.as_ref().and_then(waiting_reason);
         if let Some(reason) = wait {
             tracing::debug!(job_id=%job.id,pool_id=%job.pool_id,phase=?phase,reason,"funding awaiting chain confirmation; polling automatically");
         }
@@ -2057,7 +2054,7 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
         let phase = self
             .store
             .call_retrying(move |s| {
-                if s.funding_current_operation(&id)? != operation {
+                if s.funding_current_operation(&id)?.as_deref() != Some(operation.as_str()) {
                     return Ok(None);
                 }
                 s.record_funding_observation_health(
