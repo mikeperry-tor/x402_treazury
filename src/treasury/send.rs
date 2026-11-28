@@ -598,7 +598,11 @@ impl Treasury {
         let operation = id.clone();
         let durable = self
             .store
-            .call(move |s| PreparedTransaction::load(s, &operation))
+            .call(move |s| {
+                let transaction = PreparedTransaction::load(s, &operation)?;
+                s.require_supported_source(&operation, transaction.bytes())?;
+                Ok(transaction)
+            })
             .await?;
         tokio::select! {
             biased;
@@ -743,6 +747,14 @@ impl Treasury {
         if expiry_buried {
             // A lookup cannot establish more than the next canonical input
             // proof. Unknown grants no absence, release or submission authority.
+            return Ok(TransactionPresence::Unknown);
+        }
+        let operation = id.clone();
+        let supported = self
+            .store
+            .call(move |s| Ok(s.require_supported_source(&operation, &raw).is_ok()))
+            .await?;
+        if !supported {
             return Ok(TransactionPresence::Unknown);
         }
         let operation = id.clone();

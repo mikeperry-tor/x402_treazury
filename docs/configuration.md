@@ -777,10 +777,7 @@ startup failure disables only dependent waiting endpoints.
 ## Direct swap control
 
 All Zcash operations (both direct swaps and managed funding) follow the
-[Ironwood-only policy](zingo-integration.md#ironwood-only-policy). The sole
-transparent-output exception is a NEAR-issued deposit address paid from
-Ironwood under its saved quote; wallet transparent receiving, shielding, and
-transparent-address RPC queries are unsupported.
+[Ironwood-only policy](zingo-integration.md#ironwood-only-policy).
 
 Enable direct native ZEC and foreign-asset tools per authenticated listener
 (`auth = true`) with an initialized `[treasury]`:
@@ -836,6 +833,10 @@ send = true
   `payment_instructions`, `current_time_utc`, UTC-Z timestamps, and nonnegative
   `seconds_until_*` countdowns (`deposit_address_cold_at_utc` and
   `seconds_until_deposit_address_cold` signal slower processing, not expiry).
+  For saved operations with a Zcash address outside the
+  [Ironwood-only policy](zingo-integration.md#ironwood-only-policy), status
+  preserves the operation and source state and omits the unsupported address,
+  quote, provider outcome, and payment instructions.
   See [native send status](wallet-rotation.md#direct-send-ownership) for how
   Zcash confirmation appears after a reorg.
 - **`x402_treazury_swap_preview`:** Non-executable (`executable = false`,

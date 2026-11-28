@@ -53,18 +53,14 @@ to its existing rules; it does not promise secret destruction or prove that nobo
 can send future funds to the public address.
 
 The treasury already imports a mnemonic and derives account zero. The maintained
-[refund contract](../wallet-rotation.md#refunds-state-and-recovery) uses shielded-only
-UAs for new quotes and preserves existing transparent bindings. Legacy transparent
-mnemonic-only recovery still has discovery gaps: Pepper normally stops after 10
-unused addresses, or 20 in recovery. Known snapshot addresses are queried
-independently. The remaining Zcash recovery work is explicit legacy range recovery
-and a complete CLI coverage contract, not another address derivation scheme.
+[refund contract](../wallet-rotation.md#refunds-state-and-recovery) uses
+Ironwood Unified Addresses for new quotes. The
+[Ironwood-only policy](../zingo-integration.md#ironwood-only-policy) governs
+Zcash recovery and preservation of accepted journals.
 
-Pinned Zingolib is `bfb0a2156819ea7f75a9b09b1724abfd06c8925e`. Its existing
-`generate_unified_address` and transparent-address APIs supply both receiver types;
-legacy range recovery should reuse them. `bip0039` is already used by
-the application; `bip32` is locked transitively. Review its current backend/API
-before choosing a direct dependency. Enabling Alloy's optional mnemonic support
+The application uses `bip0039`, and the lockfile includes `bip32` transitively.
+Review the `bip32` backend and API before choosing a direct dependency.
+Enabling Alloy's optional mnemonic support
 could add another derivation stack. Do not vendor a dependency merely for this work.
 
 Reference Zodl Android `9f4e719e` uses `RequestSwapQuoteUseCase` and
@@ -124,8 +120,8 @@ to avoid deciding the recovery promise.
 
 ## Proposed recovery contract if HD is selected
 
-The Zcash refund/discovery work in points 4–5 and S3 is independently useful with
-the existing random Base keys. It does not depend on choosing HD or ratcheting.
+The Ironwood discovery in point 5 applies to existing random Base keys and
+to accounts derived from a seed.
 
 1. Allocate future Base wallets under the immutable, versioned path
    `m/44'/60'/0'/0/i`, using one global monotonically allocated index per Base root,
@@ -191,15 +187,14 @@ Before substantive code, an independent reviewer challenges necessity, complete
 call chains, and opportunities to delete responsibilities. Resolve material
 findings before building on the decision. IDs below are stable plan boundaries;
 the gate may select independent keys and cancel the HD-specific commits.
-S1 precedes S2. S3 can proceed independently after its own SDK/NEAR design review,
-without waiting for S1/S2. S4 integrates whichever recovery scope was selected.
-Keep stable IDs when that dependency order changes.
+S1 precedes S2, and S4 integrates the selected recovery scope. S3 is superseded.
+Keep stable IDs when the dependency order changes.
 
 | ID | Coherent change and consumers | Acceptance evidence and permanent documentation |
 | --- | --- | --- |
 | S1 | Decide recovery versus erasure; if HD chosen, introduce versioned derivation/root storage and explicit recovery descriptor using existing encryption/ownership. No managed allocation switches yet. | Independent design review; standard vectors and exact addresses/signatures, passphrase behavior, wrong-root/network rejection, backup/restore interoperability and dependency assessment. Update wallet CLI backup/seed contract, configuration and wallet rotation; current random-key behavior remains accurately described. |
 | S2 | Enable atomic future Base allocation and mixed legacy/HD restore, with its complete backup/frontier path in the same commit. Consumers: capacity, assignment, funding, payer loading, backup/CLI. | Concurrent allocations across pools, crash before/after commit/disclosure, no disclosed index reuse, stale-backup/seed restore cannot allocate over a higher issued-but-unfunded index, explicit cloned-root ownership scope, migration preserving legacy keys and accepted journals byte-for-byte, multiple pools/restores without UUID-derived paths. Update wallet rotation, wallet CLI and configuration. |
-| S3 | Add explicit legacy transparent index-range recovery through existing SDK generation and import/scan APIs, preserving ordinary discovery and current refund bindings. | Recover a legacy receipt after more than 20 unused transparent addresses using an explicit range; report incomplete coverage when no range/frontier is known; preserve shielded account recovery, old quotes and strict source-deposit format. Update Zingo integration, wallet rotation and wallet CLI. |
+| S3 | Superseded by the [Ironwood-only policy](../zingo-integration.md#ironwood-only-policy). | Zcash recovery in S4 uses supported Ironwood discovery. |
 | S4 | Expose explicit fund/key recovery and coverage reporting, with no implicit financial resumption. Consumers: CLI, SDK import/scan, Base history, backup descriptor and network constructors. | Widely separated USDC indices, spent-to-zero history, token receipt at ETH nonce zero, stale/missing frontier, unknown birthday fallback, cancellation/restart, reorg/finality changes, partial provider outage and independent sibling progress. Assert no signatures, funding or broadcasts; report missing legacy keys/journals and incomplete ranges clearly. Update wallet CLI, configuration and relevant network/observation guides. |
 
 Do not add a generic operator-repair registry, workflow ledger, global readiness
@@ -210,14 +205,12 @@ authority or actual liability; derived state should be reconstructed instead.
 
 - **G1 before S2, after S1:** independently settle the key-lifecycle choice, path,
   discovery coverage, backup rollback/frontier semantics, legacy migration and
-  dependency API qualification. Review S1 and its fixups alongside the existing recovery call chains. If the
-  choice remains open, stop HD rollout here; Zcash refund work can proceed independently.
-- **G2 after S3:** review all selected S1–S3 changes and fixups, complete allocation/disclosure,
-  backup/restore, NEAR quote/refund and SDK scan/shielding chains. Compare actual
-  pinned reference implementations. Repeated fixups require identifying the
-  mistaken assumption and deciding whether a wider simplification/audit is needed.
-  If S3 precedes the HD work, review its complete independent chains first and
-  reopen this combined gate when S2 is added; cancelled HD scope is not a blocker.
+  dependency API qualification. Review S1 and its fixups alongside the existing
+  recovery call chains. If the choice remains open, stop HD rollout here.
+- **G2 before S4:** Review the selected S1 and S2 changes and fixups, including
+  allocation, disclosure, backup, and restore. Check the Ironwood discovery and
+  refund paths against the pinned SDK. For repeated fixups, identify the
+  mistaken assumption and check whether it recurs elsewhere.
 - **G3 after S4:** independently review the combined branch and every prior fixup,
   concurrency, cancellation/crash boundaries, financial ownership, finality,
   network isolation, recovery coverage, logs and documentation. Seed restoration

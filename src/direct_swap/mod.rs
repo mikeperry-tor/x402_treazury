@@ -331,6 +331,7 @@ impl Service {
                 .call(move |s| {
                     let operation = s.direct_operation(&saved_owner, &saved_id)?;
                     let revision = if operation.route == DirectRoute::Native
+                        && s.supports_status_details(&operation)
                         && (operation.kind == "receive"
                             || s.source_observation(&saved_id)?.is_some())
                     {
@@ -361,14 +362,23 @@ impl Service {
         let id = id.to_owned();
         let now = crate::rotation::base::now().ok();
         self.store.call(move |s| {
-            let operation = s.direct_operation(&owner,&id)?;
+            let mut operation = s.direct_operation(&owner,&id)?;
+            let native_receive = operation.route == DirectRoute::Native && operation.kind == "receive";
+            let supported = s.supports_status_details(&operation);
+            if !supported {
+                operation.address = None;
+                operation.quote = None;
+                if operation.kind == "send" && operation.route == DirectRoute::Native {
+                    operation.terms["recipient"] = Value::Null;
+                }
+                operation.status = None;
+            }
             let saved = s.treasury_sync_state()?;
             let receipt = if operation.route == DirectRoute::Native { operation.status.as_ref().map(|s| s["receipt"].clone()).unwrap_or(Value::Null) } else { json!({"attribution":"unknown"}) };
             let matches_snapshot = receipt["snapshot_revision"].as_i64() == Some(saved.snapshot_revision);
-            let native_receive = operation.route == DirectRoute::Native && operation.kind == "receive";
-            let instructions = receive::instructions(&operation, now);
+            let instructions = if supported { receive::instructions(&operation, now) } else { Value::Null };
             let source = if operation.kind == "send" {
-                let canonical = source_confirmation.filter(|(revision, _)| *revision == saved.snapshot_revision);
+                let canonical = source_confirmation.filter(|(revision, _)| supported && *revision == saved.snapshot_revision);
                 s.project_direct_source_status(&operation, canonical).unwrap_or_else(|_| json!({"unavailable":true}))
             } else { Value::Null };
             Ok(json!({"current_time_utc":now.and_then(receive::utc),"source":source,"operation":operation,"zec_receipt":receipt,"receipt_matches_saved_snapshot":native_receive.then_some(matches_snapshot),"receipt_refresh_unavailable":native_receive.then_some(refresh_unavailable && !matches_snapshot),"payment_instructions":instructions,"treasury_observation":saved.sync}))
@@ -510,7 +520,7 @@ impl Service {
         let id = operation.id.clone();
         let status = json!({"provider":status,"observed_at":crate::rotation::base::now().ok()});
         self.store
-            .call(move |s| s.save_direct_status(&id, status))
+            .call_retrying(move |s| s.save_direct_status(&id, status))
             .await?;
         Ok(terminal)
     }

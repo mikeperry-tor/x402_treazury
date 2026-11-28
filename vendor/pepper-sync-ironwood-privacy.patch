@@ -1,0 +1,126 @@
+diff --git a/pepper-sync/src/scan.rs b/pepper-sync/src/scan.rs
+index 36e74eaf..e1ab6c8d 100644
+--- a/pepper-sync/src/scan.rs
++++ b/pepper-sync/src/scan.rs
+@@ -267 +267,2 @@ where
+-        transparent_inuse_addresses,
++        (transparent_scan_floor != BlockHeight::from_u32(u32::MAX))
++            .then_some(transparent_inuse_addresses),
+diff --git a/pepper-sync/src/scan/transactions.rs b/pepper-sync/src/scan/transactions.rs
+index e02fcdda..01500b2e 100644
+--- a/pepper-sync/src/scan/transactions.rs
++++ b/pepper-sync/src/scan/transactions.rs
+@@ -101 +101 @@ pub(crate) async fn scan_transactions(
+-    transparent_inuse_addresses: HashMap<String, TransparentAddressId>,
++    transparent_inuse_addresses: Option<HashMap<String, TransparentAddressId>>,
+@@ -177 +177 @@ pub(crate) async fn scan_transactions(
+-            &transparent_inuse_addresses,
++            transparent_inuse_addresses.as_ref(),
+@@ -209 +209 @@ pub(crate) fn scan_transaction(
+-    transparent_inuse_addresses: &HashMap<String, TransparentAddressId>,
++    transparent_inuse_addresses: Option<&HashMap<String, TransparentAddressId>>,
+@@ -287 +287,3 @@ pub(crate) fn scan_transaction(
+-    if let Some(bundle) = transaction.transparent_bundle() {
++    if let (Some(addresses), Some(bundle)) =
++        (transparent_inuse_addresses, transaction.transparent_bundle())
++    {
+@@ -293 +295 @@ pub(crate) fn scan_transaction(
+-            transparent_inuse_addresses,
++            addresses,
+@@ -751 +753 @@ mod tests {
+-            HashMap::new(),
++            Some(HashMap::new()),
+diff --git a/pepper-sync/src/sync.rs b/pepper-sync/src/sync.rs
+index 8600a7c6..ac295cc2 100644
+--- a/pepper-sync/src/sync.rs
++++ b/pepper-sync/src/sync.rs
+@@ -1369,6 +1369,7 @@ where
+-    let transparent_addresses: HashMap<String, TransparentAddressId> = wallet
+-        .get_transparent_addresses()
+-        .map_err(SyncError::WalletError)?
+-        .iter()
+-        .map(|(id, address)| (address.clone(), *id))
+-        .collect();
++    let track_transparent = wallet.get_sync_state().map_err(SyncError::WalletError)?.track_transparent;
++    let transparent_addresses: HashMap<String, TransparentAddressId> = if track_transparent {
++        wallet.get_transparent_addresses().map_err(SyncError::WalletError)?
++            .iter().map(|(id, address)| (address.clone(), *id)).collect()
++    } else {
++        HashMap::new()
++    };
+@@ -1384 +1385 @@ where
+-        &transparent_addresses,
++        track_transparent.then_some(&transparent_addresses),
+@@ -1391,4 +1392,6 @@ where
+-    let transparent_output_ids =
+-        spend::collect_transparent_output_ids(wallet_transactions.values());
+-    let transparent_spend_scan_targets =
+-        spend::detect_spends(&pending_transaction_outpoints, &transparent_output_ids);
++    let transparent_spend_scan_targets = if track_transparent {
++        let transparent_output_ids = spend::collect_transparent_output_ids(wallet_transactions.values());
++        spend::detect_spends(&pending_transaction_outpoints, &transparent_output_ids)
++    } else {
++        BTreeMap::new()
++    };
+diff --git a/pepper-sync/src/sync/spend.rs b/pepper-sync/src/sync/spend.rs
+index 41759a29..e2f9084a 100644
+--- a/pepper-sync/src/sync/spend.rs
++++ b/pepper-sync/src/sync/spend.rs
+@@ -240 +240 @@ where
+-        HashMap::new(), // no need to scan transparent bundles as all relevant txs will not be evaded during scanning
++        None, // Spend targets are already known, and this pass uses a dummy outpoint map.
+@@ -433,0 +434,3 @@ where
++    if !wallet.get_sync_state().map_err(SyncError::WalletError)?.track_transparent {
++        return Ok(BTreeMap::new());
++    }
+@@ -511,0 +515,4 @@ pub(super) fn update_spent_coins(
++    if transparent_spend_scan_targets.is_empty() {
++        return;
++    }
++
+diff --git a/pepper-sync/src/sync/state.rs b/pepper-sync/src/sync/state.rs
+index 0c7e41b1..563b1341 100644
+--- a/pepper-sync/src/sync/state.rs
++++ b/pepper-sync/src/sync/state.rs
+@@ -202,0 +203 @@ pub(super) fn truncate_scan_ranges(
++        let track_transparent = sync_state.track_transparent;
+@@ -203,0 +205 @@ pub(super) fn truncate_scan_ranges(
++        sync_state.track_transparent = track_transparent;
+@@ -925,4 +927,6 @@ where
+-        let transparent_scan_floor = wallet
+-            .get_sync_state()?
+-            .transparent_scan_floor
+-            .expect("transparent scan floor should be set before scanning");
++        let state = wallet.get_sync_state()?;
++        let transparent_scan_floor = if state.track_transparent {
++            state.transparent_scan_floor.expect("transparent scan floor should be set before scanning")
++        } else {
++            BlockHeight::from_u32(u32::MAX)
++        };
+diff --git a/pepper-sync/src/wallet.rs b/pepper-sync/src/wallet.rs
+index ad443308..a23402f1 100644
+--- a/pepper-sync/src/wallet.rs
++++ b/pepper-sync/src/wallet.rs
+@@ -290,0 +291,2 @@ pub struct SyncState {
++    // Runtime policy. The serialized SDK wallet format is unchanged.
++    pub(crate) track_transparent: bool,
+@@ -304,0 +307 @@ impl SyncState {
++            track_transparent: true,
+@@ -307,0 +311,7 @@ impl SyncState {
++    /// Disable transparent tracking for this wallet owner. Ambiguous txid hints
++    /// are rebuilt by compact shielded discovery, not fetched by txid.
++    pub fn disable_transparent_tracking(&mut self) {
++        self.track_transparent = false;
++        self.scan_targets.retain(|target| target.txid.is_none() || !target.pools.is_empty());
++    }
++
+@@ -392,0 +403,3 @@ impl SyncState {
++        if !self.track_transparent && scan_target.txid.is_some() && scan_target.pools.is_empty() {
++            return;
++        }
+diff --git a/pepper-sync/src/wallet/serialization.rs b/pepper-sync/src/wallet/serialization.rs
+index 528cfb2e..87f33e36 100644
+--- a/pepper-sync/src/wallet/serialization.rs
++++ b/pepper-sync/src/wallet/serialization.rs
+@@ -259,0 +260 @@ impl SyncState {
++            track_transparent: true,

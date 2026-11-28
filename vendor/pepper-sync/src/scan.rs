@@ -264,7 +264,8 @@ where
         decrypted_note_data,
         &wallet_blocks,
         &mut outpoints,
-        transparent_inuse_addresses,
+        (transparent_scan_floor != BlockHeight::from_u32(u32::MAX))
+            .then_some(transparent_inuse_addresses),
     )
     .await?;
 

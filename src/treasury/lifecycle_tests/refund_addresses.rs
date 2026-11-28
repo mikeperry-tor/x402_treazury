@@ -461,6 +461,65 @@ async fn unsupported_refund_binding_is_rejected_before_sync_or_preparation() {
 }
 
 #[tokio::test]
+async fn reopened_wallet_does_not_fetch_an_ambiguous_saved_transaction_hint() {
+    let dir = tempfile::tempdir().unwrap();
+    let net = MockNet::launch().await;
+    let stop = CancellationToken::new();
+    let state = dir.path().join("state");
+    let key = dir.path().join("key");
+    let mut owner = Treasury::create_with_network(
+        state.clone(),
+        key.clone(),
+        1,
+        None,
+        TreasuryNetwork::Synthetic,
+    )
+    .await
+    .unwrap();
+    let height = {
+        let mut chain = net.chain.write().await;
+        chain.mine_empty_blocks(5);
+        chain.faults.inject(
+            Rpc::Transaction,
+            Fault::Fail(
+                tonic::Code::PermissionDenied,
+                "unexpected transaction lookup".into(),
+            ),
+        );
+        chain.tip()
+    };
+    let client = owner.client.as_ref().unwrap();
+    {
+        let mut wallet = client.wallet().write().await;
+        // Simulate a snapshot produced before the treasury set a runtime policy.
+        wallet.sync_state = pepper_sync::wallet::SyncState::new();
+        pepper_sync::add_scan_targets(
+            &mut wallet.sync_state,
+            &[pepper_sync::wallet::ScanTarget::new(
+                height.into(),
+                Some(zcash_protocol::TxId::from_bytes([9; 32])),
+            )],
+        );
+    }
+    let bytes = snapshot(client).await.unwrap();
+    let previous = owner.revision;
+    owner.revision = owner
+        .store
+        .call(move |s| s.save_snapshot(previous, &bytes))
+        .await
+        .unwrap();
+    let identity = owner.status().await.unwrap().treasury_id;
+    owner.close().await.unwrap();
+    let mut owner = Treasury::open_with_network(state, key, identity, TreasuryNetwork::Synthetic)
+        .await
+        .unwrap();
+    owner.configure_sync(SyncSettings::new(net.indexer_uri().to_string(), 2).unwrap());
+    owner.sync_once(&stop).await.unwrap();
+    assert_eq!(net.chain.read().await.faults.pending(Rpc::Transaction), 1);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn fresh_shielded_wallet_skips_transparent_rpc_and_reopens_receive_policy() {
     let dir = tempfile::tempdir().unwrap();
     let net = MockNet::launch().await;

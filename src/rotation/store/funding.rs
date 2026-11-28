@@ -588,6 +588,72 @@ impl Store {
         Ok(())
     }
 
+    /// Options retained for local evidence cannot grant a network identity.
+    pub(crate) fn supports_signed_network_source(&self, operation: &str, raw: &[u8]) -> bool {
+        crate::treasury::submission::decode(raw).is_ok_and(|tx| {
+            tx.sapling_bundle().is_none()
+                && tx.orchard_bundle().is_none()
+                && (tx.transparent_bundle().is_none()
+                    || self.require_supported_source(operation, raw).is_ok())
+        })
+    }
+
+    pub(crate) fn require_supported_source(&self, operation: &str, raw: &[u8]) -> Result<()> {
+        use zcash_keys::address::Address;
+        let tx = crate::treasury::submission::decode(raw)?;
+        ensure!(
+            tx.sapling_bundle().is_none()
+                && tx.orchard_bundle().is_none()
+                && tx.ironwood_bundle().is_some(),
+            "source network operations require Ironwood inputs"
+        );
+        let Some(bundle) = tx.transparent_bundle() else {
+            return Ok(());
+        };
+        ensure!(
+            bundle.vin.is_empty() && bundle.vout.len() == 1,
+            "source contains unsupported transparent inputs or outputs"
+        );
+        let (recipient, principal) = if let Some(binding) = self.direct_send_binding(operation)? {
+            ensure!(
+                binding.deadline.is_some(),
+                "native source contains a transparent output"
+            );
+            (binding.recipient, binding.principal)
+        } else {
+            let job: String = self
+                .db
+                .query_row(
+                    "SELECT job_id FROM funding_progress WHERE operation_id=?1
+                 UNION SELECT job_id FROM funding_recovery WHERE operation_id=?1",
+                    [operation],
+                    |row| row.get(0),
+                )
+                .context("transparent output requires an accepted swap quote")?;
+            let (raw_quote, _) = self.funding_status_request(&job, operation)?;
+            let quote: super::super::near::Quote = serde_json::from_slice(&raw_quote)?;
+            super::super::near::require_shielded_refund(
+                &self.network().chain(),
+                quote.request["refundTo"]
+                    .as_str()
+                    .context("saved refund receiver missing")?,
+            )?;
+            (quote.deposit.context("saved deposit missing")?, quote.input)
+        };
+        let Some(Address::Transparent(receiver)) =
+            Address::decode(&self.network().chain(), &recipient)
+        else {
+            anyhow::bail!("saved swap deposit is not a transparent address on this network");
+        };
+        let output = &bundle.vout[0];
+        ensure!(
+            output.value().into_u64() == principal
+                && *output.script_pubkey() == receiver.script().into(),
+            "source output differs from the accepted swap deposit"
+        );
+        Ok(())
+    }
+
     pub(crate) fn funding_sync_observation(&self) -> Result<SyncObservation> {
         let observation: String = self.db.query_row(
             "SELECT observation FROM treasury_sync WHERE singleton=1",

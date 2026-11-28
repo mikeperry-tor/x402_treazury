@@ -158,40 +158,6 @@ impl Store {
         preparation_pending(&self.db)
     }
 
-    pub(crate) fn shielding_identity(
-        &self,
-        id: &str,
-        facts: Option<&TransactionFacts>,
-    ) -> Result<Option<crate::network::IsolationId>> {
-        let Some(facts) = facts else {
-            return Ok(None);
-        };
-        if facts.amount_zatoshis != 0 || facts.deadline.is_some() {
-            return Ok(None);
-        }
-        let intent = self.preparation_intent(id)?;
-        let Some(calculation) = intent.calculation else {
-            return Ok(None);
-        };
-        if intent.pool.is_some()
-            || intent.cost_zatoshis != facts.fee_zatoshis
-            || calculation.inputs.is_empty()
-            || calculation
-                .inputs
-                .iter()
-                .any(|i| i.pool != InputPool::Transparent)
-        {
-            return Ok(None);
-        }
-        // Invalid completed facts must not prevent retaining exact local bytes.
-        Ok(crate::network::IsolationId::transparent_treasury(
-            self.network,
-            &self.id,
-            &calculation.destination,
-        )
-        .ok())
-    }
-
     #[cfg(test)]
     pub(crate) fn prepared_inputs(&self, id: &str) -> Result<Vec<OwnedInput>> {
         self.preparation_intent(id)?
@@ -279,8 +245,7 @@ mod shielding_identity_tests {
     use super::*;
     use crate::rotation::transaction::PreparedTransaction;
     #[test]
-    fn shielding_identity_reloads_unchanged_and_explicit_recipient_takes_precedence() -> Result<()>
-    {
+    fn historical_shielding_has_no_network_identity_after_reopen() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let state = dir.path().join("state");
         let key = dir.path().join("key");
@@ -313,24 +278,17 @@ mod shielding_identity_tests {
                 deadline: None,
             }),
         )?;
-        let original = PreparedTransaction::load(&store, "shield")?.network_identity()?;
+        assert!(
+            PreparedTransaction::load(&store, "shield")?
+                .network_identity()
+                .is_err()
+        );
         drop(store);
-        let mut store = Store::open(&state, &key, &owner)?;
-        assert_eq!(
-            PreparedTransaction::load(&store, "shield")?.network_identity()?,
-            original
-        );
-        let recipient = format!("0x{:040x}", 1);
-        store.bind_operation_recipient("shield", &recipient)?;
-        let explicit = PreparedTransaction::load(&store, "shield")?;
-        assert_eq!(
-            explicit.network_identity()?,
-            crate::network::IsolationId::evm(&recipient)?
-        );
-        assert_ne!(explicit.network_identity()?, original);
-        assert_eq!(
-            explicit.bytes(),
-            crate::rotation::store::test_support::transaction_raw(100).as_slice()
+        let store = Store::open(&state, &key, &owner)?;
+        assert!(
+            PreparedTransaction::load(&store, "shield")?
+                .network_identity()
+                .is_err()
         );
         Ok(())
     }

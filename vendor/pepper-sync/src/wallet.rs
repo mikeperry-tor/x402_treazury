@@ -288,6 +288,8 @@ pub struct SyncState {
     /// Blocks mined during a sync session are above the floor and may still be unscanned when the session ends, so
     /// the transparent address discovery of the next sync session searches from the block above the floor.
     pub(crate) transparent_scan_floor: Option<BlockHeight>,
+    // Runtime policy. The serialized SDK wallet format is unchanged.
+    pub(crate) track_transparent: bool,
 }
 
 impl SyncState {
@@ -302,7 +304,15 @@ impl SyncState {
             scan_targets: BTreeSet::new(),
             initial_sync_state: InitialSyncState::new(),
             transparent_scan_floor: None,
+            track_transparent: true,
         }
+    }
+
+    /// Disable transparent tracking for this wallet owner. Ambiguous txid hints
+    /// are rebuilt by compact shielded discovery, not fetched by txid.
+    pub fn disable_transparent_tracking(&mut self) {
+        self.track_transparent = false;
+        self.scan_targets.retain(|target| target.txid.is_none() || !target.pools.is_empty());
     }
 
     /// Scan ranges
@@ -390,6 +400,9 @@ impl SyncState {
 
     /// - Inserts `scan_target`, merged into the target already held for the same block height and txid if any.
     pub(crate) fn insert_scan_target(&mut self, scan_target: ScanTarget) {
+        if !self.track_transparent && scan_target.txid.is_some() && scan_target.pools.is_empty() {
+            return;
+        }
         let merged = self
             .scan_targets
             .take(&scan_target)

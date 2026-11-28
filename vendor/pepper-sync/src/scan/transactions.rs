@@ -98,7 +98,7 @@ pub(crate) async fn scan_transactions(
     decrypted_note_data: DecryptedNoteData,
     wallet_blocks: &BTreeMap<BlockHeight, WalletBlock>,
     outpoint_map: &mut BTreeMap<OutputId, ScanTarget>,
-    transparent_inuse_addresses: HashMap<String, TransparentAddressId>,
+    transparent_inuse_addresses: Option<HashMap<String, TransparentAddressId>>,
 ) -> Result<ScannedTransactions, ScanError> {
     let mut transactions = HashMap::with_capacity(scan_targets.len());
     let mut dropped_targets = BTreeSet::new();
@@ -174,7 +174,7 @@ pub(crate) async fn scan_transactions(
             Some(&decrypted_note_data),
             &mut NullifierMap::new(),
             outpoint_map,
-            &transparent_inuse_addresses,
+            transparent_inuse_addresses.as_ref(),
             wallet_block.time(),
         )?;
         transactions.insert(txid, wallet_transaction);
@@ -206,7 +206,7 @@ pub(crate) fn scan_transaction(
     decrypted_note_data: Option<&DecryptedNoteData>,
     nullifier_map: &mut NullifierMap,
     outpoint_map: &mut BTreeMap<OutputId, ScanTarget>,
-    transparent_inuse_addresses: &HashMap<String, TransparentAddressId>,
+    transparent_inuse_addresses: Option<&HashMap<String, TransparentAddressId>>,
     datetime: u32,
 ) -> Result<WalletTransaction, ScanError> {
     let block_height = status.get_height();
@@ -284,13 +284,15 @@ pub(crate) fn scan_transaction(
         }
     }
 
-    if let Some(bundle) = transaction.transparent_bundle() {
+    if let (Some(addresses), Some(bundle)) =
+        (transparent_inuse_addresses, transaction.transparent_bundle())
+    {
         let transparent_outputs = &bundle.vout;
         scan_incoming_coins(
             consensus_parameters,
             &mut transparent_coins,
             txid,
-            transparent_inuse_addresses,
+            addresses,
             transparent_outputs,
         );
 
@@ -748,7 +750,7 @@ mod tests {
             DecryptedNoteData::new(),
             &BTreeMap::new(),
             &mut BTreeMap::new(),
-            HashMap::new(),
+            Some(HashMap::new()),
         )
         .await
     }

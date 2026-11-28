@@ -27,8 +27,12 @@ async fn direct_invoice_receipt_survives_reopen_and_finishes_observation_after_s
     assert!(receivers.orchard().is_some() && receivers.sapling().is_none());
     assert!(receivers.transparent().is_none());
     let saved = operation.clone();
+    let recipient = address.clone();
     owner.store.call(move |s| {
-        s.save_direct_quote(&saved, serde_json::json!({"depositAddress":"foreign-chain-deposit"}))?;
+        s.save_direct_quote(&saved, serde_json::json!({
+            "deposit": "foreign-chain-deposit",
+            "request": { "recipient": recipient },
+        }))?;
         s.save_direct_status(&saved, serde_json::json!({"provider":{"status":"SUCCESS"},"observed_at":crate::rotation::base::now()?}))?;
         assert!(s.treasury_observation_needed(&[])?);
         Ok(())

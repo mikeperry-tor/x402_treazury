@@ -322,29 +322,6 @@ impl IsolationId {
     pub fn treasury(id: &str) -> Self {
         Self::fields("treasury", &[id.as_bytes()])
     }
-    /// Owned transparent shielding has no EVM recipient. Keep each address in
-    /// its own stable network/treasury scope, including after journal reload.
-    pub(crate) fn transparent_treasury(
-        network: crate::rotation::store::TreasuryNetwork,
-        treasury: &str,
-        address: &str,
-    ) -> Result<Self> {
-        let chain = network.chain();
-        let Some(zcash_keys::address::Address::Transparent(receiver)) =
-            zcash_keys::address::Address::decode(&chain, address)
-        else {
-            anyhow::bail!("invalid transparent network identity")
-        };
-        let canonical = zcash_keys::address::Address::Transparent(receiver).encode(&chain);
-        Ok(Self::fields(
-            "zcash-transparent",
-            &[
-                network.name().as_bytes(),
-                treasury.as_bytes(),
-                canonical.as_bytes(),
-            ],
-        ))
-    }
     /// Stable identity retained for every request belonging to a direct swap.
     pub fn direct_swap(treasury: &str, operation: &str) -> Self {
         Self::fields("direct-swap", &[treasury.as_bytes(), operation.as_bytes()])

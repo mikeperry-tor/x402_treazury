@@ -200,7 +200,9 @@ pub(super) fn truncate_scan_ranges(
     sync_state: &mut SyncState,
 ) -> bool {
     if truncate_height == zcash_protocol::consensus::H0 {
+        let track_transparent = sync_state.track_transparent;
         *sync_state = SyncState::new();
+        sync_state.track_transparent = track_transparent;
         return true;
     }
     let mut changed = false;
@@ -922,10 +924,12 @@ where
         wallet.get_sync_state_mut()?,
         nullifier_map_limit_exceeded,
     ) {
-        let transparent_scan_floor = wallet
-            .get_sync_state()?
-            .transparent_scan_floor
-            .expect("transparent scan floor should be set before scanning");
+        let state = wallet.get_sync_state()?;
+        let transparent_scan_floor = if state.track_transparent {
+            state.transparent_scan_floor.expect("transparent scan floor should be set before scanning")
+        } else {
+            BlockHeight::from_u32(u32::MAX)
+        };
         let highest_scanned_height = wallet
             .get_sync_state()?
             .highest_scanned_height()

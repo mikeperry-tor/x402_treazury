@@ -257,6 +257,7 @@ impl SyncState {
             scan_targets,
             initial_sync_state: InitialSyncState::new(),
             transparent_scan_floor,
+            track_transparent: true,
         })
     }
 

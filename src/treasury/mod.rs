@@ -155,6 +155,15 @@ fn disable_transparent_discovery(settings: &mut WalletSettings) {
         pepper_sync::config::TransparentAddressDiscovery::disabled();
 }
 
+fn enforce_ironwood_wallet(wallet: &mut zingolib::wallet::LightWallet) -> Result<()> {
+    use pepper_sync::wallet::traits::SyncWallet;
+    disable_transparent_discovery(&mut wallet.wallet_settings);
+    // Disabling discovery alone leaves Pepper's legacy tracking active.
+    wallet.get_transparent_addresses_mut()?.clear();
+    wallet.sync_state.disable_transparent_tracking();
+    Ok(())
+}
+
 impl Treasury {
     pub async fn create(
         dir: PathBuf,
@@ -203,6 +212,7 @@ impl Treasury {
             client.indexer_uri().is_none(),
             "offline treasury must not connect to an indexer"
         );
+        enforce_ironwood_wallet(&mut *client.wallet().write().await)?;
         tracing::info!("wallet init: offline wallet created; deriving shielded receive address");
         client
             .generate_unified_address(ReceiverSelection::orchard_only(), zip32::AccountId::ZERO)
@@ -301,7 +311,7 @@ impl Treasury {
             client.indexer_uri().is_none(),
             "offline treasury must not connect to an indexer"
         );
-        disable_transparent_discovery(&mut client.wallet().write().await.wallet_settings);
+        enforce_ironwood_wallet(&mut *client.wallet().write().await)?;
         // No prior SDK capability or completed publisher exists here. A missing
         // outgoing AND factual operation is proof no result could be disclosed.
         let store = tokio::task::spawn_blocking(move || {
@@ -427,39 +437,33 @@ impl Treasury {
     /// Persist a shielded receive address and its job binding before a quote
     /// can expose it. Stored bindings are preserved but transparent reuse is rejected.
     pub async fn refund_address(&mut self, job: String) -> Result<String> {
-        self.drain_calculation().await;
         let lookup = job.clone();
-        if let Some(address) = self.store.call(move |s| s.refund_address(&lookup)).await? {
-            crate::rotation::near::require_shielded_refund(&self.network.chain(), &address)?;
-            return Ok(address);
-        }
-        ensure!(self.healthy, "treasury requires reopen");
-        self.healthy = false;
-        let client = self
-            .client
-            .as_mut()
-            .context("treasury client unavailable")?;
-        let (_, address) = client
-            .generate_unified_address(ReceiverSelection::orchard_only(), zip32::AccountId::ZERO)
-            .await
-            .map_err(|_| anyhow::anyhow!("refund derivation failed"))?;
-        let address = address.encode(&self.network.chain());
-        let bytes = snapshot(client).await?;
-        let expected = self.revision;
-        let saved = address.clone();
-        self.revision = self
-            .store
-            .call(move |s| s.save_refund_address(&job, &saved, expected, &bytes))
-            .await?;
-        self.address_snapshot_saved(expected);
-        Ok(address)
+        self.derive_and_save_shielded_address(
+            move |s| s.refund_address(&lookup),
+            move |s, saved, expected, bytes| s.save_refund_address(&job, saved, expected, bytes),
+            "refund derivation failed",
+        )
+        .await
     }
     /// Persist a shielded receive address and its direct-operation binding before a quote
     /// can expose it. Stored bindings are preserved but transparent reuse is rejected.
     pub async fn direct_address(&mut self, id: String) -> Result<String> {
-        self.drain_calculation().await;
         let lookup = id.clone();
-        if let Some(address) = self.store.call(move |s| s.direct_address(&lookup)).await? {
+        self.derive_and_save_shielded_address(
+            move |s| s.direct_address(&lookup),
+            move |s, saved, expected, bytes| s.save_direct_address(&id, saved, expected, bytes),
+            "direct address derivation failed",
+        )
+        .await
+    }
+    async fn derive_and_save_shielded_address(
+        &mut self,
+        lookup: impl FnOnce(&mut Store) -> Result<Option<String>> + Send + 'static,
+        save: impl FnOnce(&mut Store, &str, i64, &[u8]) -> Result<i64> + Send + 'static,
+        derivation_error: &'static str,
+    ) -> Result<String> {
+        self.drain_calculation().await;
+        if let Some(address) = self.store.call(lookup).await? {
             crate::rotation::near::require_shielded_refund(&self.network.chain(), &address)?;
             return Ok(address);
         }
@@ -472,14 +476,14 @@ impl Treasury {
         let (_, address) = client
             .generate_unified_address(ReceiverSelection::orchard_only(), zip32::AccountId::ZERO)
             .await
-            .map_err(|_| anyhow::anyhow!("direct address derivation failed"))?;
+            .map_err(|_| anyhow::anyhow!(derivation_error))?;
         let address = address.encode(&self.network.chain());
         let bytes = snapshot(client).await?;
         let expected = self.revision;
         let saved = address.clone();
         self.revision = self
             .store
-            .call(move |s| s.save_direct_address(&id, &saved, expected, &bytes))
+            .call(move |s| save(s, &saved, expected, &bytes))
             .await?;
         self.address_snapshot_saved(expected);
         Ok(address)
@@ -987,7 +991,14 @@ impl SyncSession {
 async fn address_info(client: &LightClient) -> Result<serde_json::Value> {
     let mut addresses: serde_json::Value =
         serde_json::from_str(&client.unified_addresses_json().await.to_string())?;
-    for address in addresses.as_array_mut().context("invalid address list")? {
+    let chain = client.wallet().read().await.chain_type();
+    let rows = addresses.as_array_mut().context("invalid address list")?;
+    rows.retain(|address| {
+        address["encoded_address"]
+            .as_str()
+            .is_some_and(|encoded| send::native_recipient(&chain, encoded).is_ok())
+    });
+    for address in rows {
         let address = address.as_object_mut().context("invalid address record")?;
         let orchard = address.remove("has_orchard").unwrap_or(false.into());
         address.remove("has_sapling");

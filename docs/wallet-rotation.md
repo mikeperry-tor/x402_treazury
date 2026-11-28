@@ -503,8 +503,8 @@ auto-creating another transfer.
   height is past the required confirmation margin, managed funding can start
   a fresh attempt even if 1Click reports `REFUNDED`. The treasury keeps the
   original signed transaction, quote, and refund receiver. It checks the
-  saved receiver after a reported failure or refund when another task
-  scans Zcash. The expired attempt alone creates no refund scan demand.
+  eligible saved receiver after a reported failure or refund when another
+  task scans Zcash. The expired attempt alone creates no refund scan demand.
   If storage is busy after a scan, the treasury retries receipt observation
   from the saved wallet snapshot.
   Before preparing or first broadcasting a replacement, the treasury checks

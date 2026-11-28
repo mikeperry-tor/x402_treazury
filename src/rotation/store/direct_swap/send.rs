@@ -158,6 +158,13 @@ impl Store {
                         && quote.request["refundTo"].as_str() == record.address.as_deref(),
                     "direct quote destination or refund binding mismatch"
                 );
+                crate::rotation::near::require_shielded_refund(
+                    &self.network.chain(),
+                    record
+                        .address
+                        .as_deref()
+                        .context("direct refund receiver missing")?,
+                )?;
                 let principal = quote
                     .input
                     .parse::<u64>()

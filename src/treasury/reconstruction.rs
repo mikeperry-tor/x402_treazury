@@ -32,7 +32,7 @@ impl Treasury {
             client.indexer_uri().is_none(),
             "reconstructed SDK must be offline"
         );
-        disable_transparent_discovery(&mut client.wallet().write().await.wallet_settings);
+        enforce_ironwood_wallet(&mut *client.wallet().write().await)?;
         ensure!(!stop.is_cancelled(), "treasury stopping");
         self.store
             .call(|s| s.close_unpublished_preparations())

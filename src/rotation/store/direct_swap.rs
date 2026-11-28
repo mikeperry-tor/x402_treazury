@@ -396,6 +396,33 @@ impl Store {
             .address
             .context("native receive address is unavailable")
     }
+    pub(crate) fn supported_receive(&self, record: &DirectOperation) -> bool {
+        let Some(address) = record.address.as_deref() else {
+            return false;
+        };
+        crate::treasury::native_recipient(&self.network().chain(), address).is_ok()
+            && (record.route == DirectRoute::Native
+                || record
+                    .quote
+                    .as_ref()
+                    .and_then(|quote| quote["request"]["recipient"].as_str())
+                    == Some(address))
+    }
+    pub(crate) fn supports_status_details(&self, record: &DirectOperation) -> bool {
+        if record.kind == "receive" {
+            return self.supported_receive(record);
+        }
+        let chain = self.network().chain();
+        match record.route {
+            DirectRoute::Near => record.address.as_deref().is_none_or(|address| {
+                crate::rotation::near::require_shielded_refund(&chain, address).is_ok()
+            }),
+            DirectRoute::Native => record.terms["recipient"]
+                .as_str()
+                .is_none_or(|address| crate::treasury::native_recipient(&chain, address).is_ok()),
+        }
+    }
+
     /// Exact remote operations still awaiting a provider outcome, or native receipt.
     pub fn direct_pending(&self) -> Result<Vec<DirectOperation>> {
         let mut statement = self
@@ -406,6 +433,9 @@ impl Store {
             let Some(record) = self.direct_inventory_record(&id?)? else {
                 continue;
             };
+            if record.kind == "receive" && !self.supported_receive(&record) {
+                continue;
+            }
             if (record.kind == "send"
                 && record.authority.is_some()
                 && !matches!(
@@ -414,7 +444,6 @@ impl Store {
                 ))
                 || (record.route == DirectRoute::Native
                     && record.kind == "receive"
-                    && record.address.is_some()
                     && record.state != "confirmed")
                 || (record.route == DirectRoute::Near
                     && record.quote.is_some()
@@ -442,8 +471,11 @@ impl Store {
             let Some(record) = self.direct_inventory_record(&id)? else {
                 continue;
             };
+            if !self.supported_receive(&record) {
+                continue;
+            }
             if record.route == DirectRoute::Native {
-                needed |= record.address.is_some() && record.state != "confirmed";
+                needed |= record.state != "confirmed";
                 continue;
             }
             let observed = record
@@ -662,6 +694,7 @@ mod tests {
     fn address_snapshot_commit_is_atomic_encrypted_and_survives_restart() {
         let (dir, mut store) = fixture();
         let treasury = store.id().to_owned();
+        let address = crate::rotation::near::test_shielded_refund(&store.network().chain());
         let (op, _) = store
             .reserve_direct(
                 "owner",
@@ -672,16 +705,19 @@ mod tests {
             .unwrap();
         assert!(
             store
-                .save_direct_address(&op.id, "shielded", 0, b"new")
+                .save_direct_address(&op.id, &address, 0, b"new")
                 .is_err()
         );
         assert_eq!(store.snapshot().unwrap().0, 1);
         assert!(store.direct_address(&op.id).unwrap().is_none());
         store
-            .save_direct_address(&op.id, "shielded", 1, b"new")
+            .save_direct_address(&op.id, &address, 1, b"new")
             .unwrap();
         store
-            .save_direct_quote(&op.id, json!({"depositAddress":"foreign"}))
+            .save_direct_quote(
+                &op.id,
+                json!({"depositAddress":"foreign","request":{"recipient":address}}),
+            )
             .unwrap();
         assert!(store.treasury_observation_needed(&[]).unwrap());
         let encrypted: Vec<u8> = store
@@ -707,7 +743,7 @@ mod tests {
                 .unwrap()
                 .address
                 .as_deref(),
-            Some("shielded")
+            Some(address.as_str())
         );
         assert_eq!(store.direct_pending().unwrap().len(), 1);
         store
@@ -745,11 +781,15 @@ mod tests {
         let (op, _) = store
             .reserve_direct("owner", "receive", "same-second", json!({"amount":"1"}))
             .unwrap();
+        let address = crate::rotation::near::test_shielded_refund(&store.network().chain());
         store
-            .save_direct_address(&op.id, "shielded", 1, b"address")
+            .save_direct_address(&op.id, &address, 1, b"address")
             .unwrap();
         store
-            .save_direct_quote(&op.id, json!({"deposit":"foreign"}))
+            .save_direct_quote(
+                &op.id,
+                json!({"deposit":"foreign","request":{"recipient":address}}),
+            )
             .unwrap();
         assert!(store.direct_receive_needed(true).unwrap());
         assert!(!store.direct_receive_needed(false).unwrap());
@@ -886,6 +926,52 @@ mod tests {
         assert!(direct_operation_owners(&state, Some("different-treasury")).is_err());
     }
     #[test]
+    fn foreign_invoice_with_legacy_address_is_retained_without_observation() {
+        let (_dir, mut store) = fixture();
+        let (invoice, _) = store
+            .reserve_direct("owner", "receive", "old-foreign", json!({"amount":"1"}))
+            .unwrap();
+        let address = "t1XVXWCvpMgBvUaed4XDqWtgQgJSu1Ghz7F";
+        store
+            .save_direct_address(&invoice.id, address, 1, b"address")
+            .unwrap();
+        store
+            .save_direct_quote(
+                &invoice.id,
+                json!({"deposit":"foreign","request":{"recipient":address}}),
+            )
+            .unwrap();
+        assert!(store.direct_pending().unwrap().is_empty());
+        assert!(!store.direct_receive_needed(true).unwrap());
+        assert_eq!(
+            store
+                .direct_operation("owner", &invoice.id)
+                .unwrap()
+                .address
+                .as_deref(),
+            Some(address)
+        );
+    }
+
+    #[test]
+    fn saved_transparent_native_receive_does_not_create_observation_demand() {
+        let (_dir, mut store) = fixture();
+        let (record, _) = store
+            .reserve_native("owner", "receive", "old", json!({"amount":"1"}))
+            .unwrap();
+        let address = "t1XVXWCvpMgBvUaed4XDqWtgQgJSu1Ghz7F";
+        store
+            .save_direct_address(&record.id, address, 1, b"address")
+            .unwrap();
+        assert!(store.direct_pending().unwrap().is_empty());
+        assert!(!store.direct_receive_needed(true).unwrap());
+        assert_eq!(
+            store.direct_address(&record.id).unwrap().as_deref(),
+            Some(address)
+        );
+    }
+
+    #[test]
     fn native_reservation_address_and_partial_receipt_are_durable_without_provider_quotes() {
         let (dir, mut store) = fixture();
         let id = store.id().to_owned();
@@ -909,13 +995,11 @@ mod tests {
                 .reserve_direct("owner", "receive", "native", terms)
                 .is_err()
         );
+        let address = crate::rotation::near::test_shielded_refund(&store.network().chain());
         store
-            .save_direct_address(&reserved.id, "shielded-native", 1, b"native-address")
+            .save_direct_address(&reserved.id, &address, 1, b"native-address")
             .unwrap();
-        assert_eq!(
-            store.native_receive_binding(&reserved.id).unwrap(),
-            "shielded-native"
-        );
+        assert_eq!(store.native_receive_binding(&reserved.id).unwrap(), address);
         assert_eq!(store.direct_pending().unwrap().len(), 1);
         assert!(store.treasury_observation_needed(&[]).unwrap());
         assert!(store.save_direct_quote(&reserved.id, json!({})).is_err());
@@ -951,8 +1035,9 @@ mod tests {
         let (op, _) = store
             .reserve_native("owner", "receive", "ordered", json!({"amount":"40000"}))
             .unwrap();
+        let address = crate::rotation::near::test_shielded_refund(&store.network().chain());
         store
-            .save_direct_address(&op.id, "shielded", 1, b"address")
+            .save_direct_address(&op.id, &address, 1, b"address")
             .unwrap();
         let partial = json!({"confirmed_zatoshis":20000,"snapshot_revision":4});
         store.save_native_status(&op.id, partial.clone()).unwrap();
@@ -1004,8 +1089,9 @@ mod tests {
         let (valid, _) = store
             .reserve_native("owner", "receive", "valid", json!({"amount":"1"}))
             .unwrap();
+        let address = crate::rotation::near::test_shielded_refund(&store.network().chain());
         store
-            .save_direct_address(&valid.id, "valid-address", 2, b"valid-address")
+            .save_direct_address(&valid.id, &address, 2, b"valid-address")
             .unwrap();
         store
             .db

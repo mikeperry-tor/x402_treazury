@@ -1366,12 +1366,13 @@ where
 
     let mut pending_transaction_nullifiers = NullifierMap::new();
     let mut pending_transaction_outpoints = BTreeMap::new();
-    let transparent_addresses: HashMap<String, TransparentAddressId> = wallet
-        .get_transparent_addresses()
-        .map_err(SyncError::WalletError)?
-        .iter()
-        .map(|(id, address)| (address.clone(), *id))
-        .collect();
+    let track_transparent = wallet.get_sync_state().map_err(SyncError::WalletError)?.track_transparent;
+    let transparent_addresses: HashMap<String, TransparentAddressId> = if track_transparent {
+        wallet.get_transparent_addresses().map_err(SyncError::WalletError)?
+            .iter().map(|(id, address)| (address.clone(), *id)).collect()
+    } else {
+        HashMap::new()
+    };
     let pending_transaction = scan_transaction(
         consensus_parameters,
         ufvks,
@@ -1381,17 +1382,19 @@ where
         None,
         &mut pending_transaction_nullifiers,
         &mut pending_transaction_outpoints,
-        &transparent_addresses,
+        track_transparent.then_some(&transparent_addresses),
         datetime,
     )?;
 
     let wallet_transactions = wallet
         .get_wallet_transactions()
         .map_err(SyncError::WalletError)?;
-    let transparent_output_ids =
-        spend::collect_transparent_output_ids(wallet_transactions.values());
-    let transparent_spend_scan_targets =
-        spend::detect_spends(&pending_transaction_outpoints, &transparent_output_ids);
+    let transparent_spend_scan_targets = if track_transparent {
+        let transparent_output_ids = spend::collect_transparent_output_ids(wallet_transactions.values());
+        spend::detect_spends(&pending_transaction_outpoints, &transparent_output_ids)
+    } else {
+        BTreeMap::new()
+    };
     let (sapling_derived_nullifiers, orchard_derived_nullifiers, ironwood_derived_nullifiers) =
         spend::collect_derived_nullifiers(wallet_transactions.values());
     let shielded_spend_scan_targets = spend::detect_shielded_spends(

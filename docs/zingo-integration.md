@@ -53,15 +53,20 @@ swaps, and wallet administration.
   shielding, and address-based discovery. This applies to imported and
   reopened wallets, saved refund bindings, and returned balances. Older data
   grants no compatibility path. Retain accepted signed bytes and records for
-  reconciliation without querying or using those addresses.
+  local confirmation and expiry checks. Submission and rebroadcast require
+  supported signed inputs and outputs.
 - **Address format:** New addresses are Unified Addresses containing only the
   Orchard-format receiver used by Ironwood (no Sapling or transparent
   receivers). Transaction proposals use the backend's Ironwood-only policy and
   validate Ironwood outputs and fees before accepting input ownership.
 - **Sole transparent-output exception:** A NEAR-issued transparent deposit
   address bound to an accepted swap quote, paid from Ironwood inputs. All six
-  `TransparentIndexer` methods fail locally, and wallet transparent discovery
-  is disabled across creation, import, reopen, and reconstruction.
+  `TransparentIndexer` methods fail locally. Creation, import, reopen, and
+  reconstruction disable gap discovery, clear the runtime address index, and
+  disable Pepper's transparent tracking. This omits transparent compact data
+  and skips address and outpoint tracking in full transactions. The SDK
+  ignores saved transparent spend matches, retains shielded
+  targets and rediscovers ambiguous transaction targets from compact blocks.
 - **No runtime Sapling prover:** Backend transaction APIs require Sapling
   prover trait types, so a parameter-free adapter supplies those types and
   fails closed if ever called. The application has no runtime Sapling parameter

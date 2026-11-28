@@ -123,22 +123,23 @@ impl PreparedTransaction {
             "transaction is not pending"
         );
         let facts = store.operation_facts(operation_id)?;
-        let identity = match store.direct_operation_identity(operation_id)? {
-            Some(identity) => Some(identity),
-            None => store
-                .operation_recipient(operation_id)?
-                .as_deref()
-                .map(crate::network::IsolationId::evm)
-                .transpose()?,
-        };
-        let identity = match identity {
-            Some(identity) => Some(identity),
-            None => store.shielding_identity(operation_id, facts.as_ref())?,
+        let raw = store.prepared_bytes(operation_id)?;
+        let identity = if store.supports_signed_network_source(operation_id, &raw) {
+            match store.direct_operation_identity(operation_id)? {
+                Some(identity) => Some(identity),
+                None => store
+                    .operation_recipient(operation_id)?
+                    .as_deref()
+                    .map(crate::network::IsolationId::evm)
+                    .transpose()?,
+            }
+        } else {
+            None
         };
         Ok(Self {
             operation_id: operation_id.into(),
             identity,
-            raw: store.prepared_bytes(operation_id)?,
+            raw,
             facts,
         })
     }

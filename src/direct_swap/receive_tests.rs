@@ -3,14 +3,16 @@ use super::receive::{Receive, instructions, refund_deadline};
 use super::*;
 
 fn foreign() -> DirectOperation {
+    let address =
+        crate::rotation::near::test_shielded_refund(&zingolib::config::ChainType::Mainnet);
     serde_json::from_value(json!({
         "id":"operation","route":"near","owner":"owner","kind":"receive",
         "request_id":"original","state":"pending",
         "terms":{"asset_id":"token:source","chain":"stellar","amount":"12345",
             "refund_address":"payer-refund","request_id":"original"},
-        "address":"treasury-shielded-receiver",
+        "address":address,
         "quote":{"deposit":"foreign-deposit","deposit_memo":"memo-7","input":"12345",
-            "deadline":1500,"request":{"deadline":"1970-01-01T01:20:00+01:00"},
+            "deadline":1500,"request":{"deadline":"1970-01-01T01:20:00+01:00","recipient":address},
             "response":{"quote":{"timeWhenInactive":"1970-01-01T00:30:00Z"}}},
         "status":null
     }))
@@ -99,7 +101,7 @@ fn optional_timing_is_unknown_and_native_partials_have_no_expiry() {
     operation.quote = None;
     let native = operation.clone();
     let display = instructions(&operation, Some(1000));
-    assert_eq!(display["recipient"], "treasury-shielded-receiver");
+    assert_eq!(display["recipient"], operation.address.as_deref().unwrap());
     assert_eq!(display["amount_zatoshis"], "12345");
     assert_eq!(display["partial_payments_accepted"], true);
     assert_eq!(display["exact_amount_required"], false);
@@ -147,6 +149,68 @@ fn relative_refund_preference_is_checked_and_absence_preserves_historical_terms(
 }
 
 #[tokio::test]
+async fn status_uses_the_quote_committed_after_its_initial_lookup() {
+    use futures_util::FutureExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = crate::rotation::store::Store::create(
+        &dir.path().join("state"),
+        &dir.path().join("key"),
+        1,
+        b"wallet",
+    )
+    .unwrap();
+    let fixture = foreign();
+    let (operation, _) = state
+        .reserve_direct("owner", "receive", "original", fixture.terms)
+        .unwrap();
+    let (store, worker) = StoreHandle::spawn(state);
+    let (treasury, _commands) = crate::treasury::actor::channel();
+    let service = Service::native(store.clone(), treasury, 5);
+    let (entered, blocked) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let blocker = tokio::spawn({
+        let store = store.clone();
+        async move {
+            store
+                .call(move |_| {
+                    entered.send(()).unwrap();
+                    wait.recv().unwrap();
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+    });
+    blocked.await.unwrap();
+
+    let reply = {
+        let status = service.status("owner", &operation.id);
+        tokio::pin!(status);
+        assert!(status.as_mut().now_or_never().is_none());
+        release.send(()).unwrap();
+        let id = operation.id.clone();
+        store
+            .call(move |s| {
+                s.save_direct_address(&id, fixture.address.as_deref().unwrap(), 1, b"address")?;
+                s.save_direct_quote(&id, fixture.quote.unwrap())
+            })
+            .await
+            .unwrap();
+        status.await.unwrap()
+    };
+    assert_eq!(reply["operation"]["state"], "pending");
+    assert_eq!(
+        reply["payment_instructions"]["recipient"],
+        "foreign-deposit"
+    );
+    blocker.await.unwrap();
+    drop(service);
+    drop(store);
+    worker.await.unwrap();
+}
+
+#[tokio::test]
 async fn status_without_backend_retains_quote_and_owner_at_zero_countdown() {
     let dir = tempfile::tempdir().unwrap();
     let mut state = crate::rotation::store::Store::create(
@@ -161,7 +225,12 @@ async fn status_without_backend_retains_quote_and_owner_at_zero_countdown() {
         .reserve_direct("owner", "receive", "original", fixture.terms.clone())
         .unwrap();
     state
-        .save_direct_address(&operation.id, "treasury-shielded-receiver", 1, b"address")
+        .save_direct_address(
+            &operation.id,
+            fixture.address.as_deref().unwrap(),
+            1,
+            b"address",
+        )
         .unwrap();
     state
         .save_direct_quote(&operation.id, fixture.quote.clone().unwrap())
@@ -294,7 +363,12 @@ async fn identical_create_retry_returns_original_without_renewal_or_sdk_provider
             .reserve_direct("owner", "receive", "original", terms.clone())
             .unwrap();
         state
-            .save_direct_address(&operation.id, "treasury-shielded-receiver", 1, b"address")
+            .save_direct_address(
+                &operation.id,
+                fixture.address.as_deref().unwrap(),
+                1,
+                b"address",
+            )
             .unwrap();
         state
             .save_direct_quote(&operation.id, fixture.quote.clone().unwrap())
@@ -374,7 +448,12 @@ async fn exact_foreign_receive_retry_succeeds_without_near_while_new_work_and_mi
         .reserve_direct("owner", "receive", "original", terms.clone())
         .unwrap();
     state
-        .save_direct_address(&operation.id, "treasury-shielded-receiver", 1, b"address")
+        .save_direct_address(
+            &operation.id,
+            fixture.address.as_deref().unwrap(),
+            1,
+            b"address",
+        )
         .unwrap();
     state
         .save_direct_quote(&operation.id, fixture.quote.clone().unwrap())

@@ -660,23 +660,12 @@ fn accepted_jobless_bytes_retain_identity_but_job_permits_cannot_authorize_discl
             Some(facts),
         )
         .unwrap();
-    let identity = PreparedTransaction::load(&store, "shield")
-        .unwrap()
-        .network_identity()
-        .unwrap();
-    assert_eq!(
-        identity,
-        crate::network::IsolationId::transparent_treasury(store.network(), store.id(), address)
-            .unwrap()
-    );
-    assert_ne!(
-        identity,
-        crate::network::IsolationId::transparent_treasury(
-            store.network(),
-            "another treasury",
-            address
-        )
-        .unwrap()
+    let retained = PreparedTransaction::load(&store, "shield").unwrap();
+    assert!(retained.network_identity().is_err());
+    assert!(
+        store
+            .require_supported_source("shield", retained.bytes())
+            .is_err()
     );
     store
         .install_funding_permits(Arc::new(TestPermits::new(store.id())))
@@ -688,7 +677,7 @@ fn accepted_jobless_bytes_retain_identity_but_job_permits_cannot_authorize_discl
         retained.bytes(),
         crate::rotation::store::test_support::transaction_raw(100).as_slice()
     );
-    assert_eq!(retained.network_identity().unwrap(), identity);
+    assert!(retained.network_identity().is_err());
     assert!(
         store
             .accept_preparation("duplicate", None, 1, None)

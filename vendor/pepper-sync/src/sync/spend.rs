@@ -237,7 +237,7 @@ where
         DecryptedNoteData::new(),
         &wallet_blocks,
         &mut outpoint_map,
-        HashMap::new(), // no need to scan transparent bundles as all relevant txs will not be evaded during scanning
+        None, // Spend targets are already known, and this pass uses a dummy outpoint map.
     )
     .await?;
 
@@ -431,6 +431,9 @@ where
     P: consensus::Parameters,
     W: SyncBlocks + SyncTransactions + SyncOutPoints,
 {
+    if !wallet.get_sync_state().map_err(SyncError::WalletError)?.track_transparent {
+        return Ok(BTreeMap::new());
+    }
     let transparent_output_ids = collect_transparent_output_ids(transactions_with_scanned(
         wallet
             .get_wallet_transactions()
@@ -509,6 +512,10 @@ pub(super) fn update_spent_coins(
     wallet_transactions: &mut HashMap<TxId, WalletTransaction>,
     transparent_spend_scan_targets: BTreeMap<OutputId, ScanTarget>,
 ) {
+    if transparent_spend_scan_targets.is_empty() {
+        return;
+    }
+
     wallet_transactions
         .values_mut()
         .flat_map(|tx| tx.transparent_coins_mut())
