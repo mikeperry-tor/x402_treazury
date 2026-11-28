@@ -1150,10 +1150,24 @@ fn funding_condition(error: &anyhow::Error) -> Option<super::error::FundingCondi
 /// also reject funds before a scan completes or while owned funds are pending.
 fn startup_funding_condition(error: &anyhow::Error) -> Option<super::error::FundingCondition> {
     use super::error::{FundingCondition, TreasuryFunds};
-    funding_condition(error).filter(|condition| {
-        *condition != FundingCondition::InsufficientFunds
-            || TreasuryFunds::from_error(error) == TreasuryFunds::Shortfall
-    })
+    if matches!(
+        error.downcast_ref::<super::store::preparation::InputFenceError>(),
+        Some(super::store::preparation::InputFenceError::UnreadableManifest)
+    ) {
+        return Some(FundingCondition::SourceFence(
+            error
+                .downcast_ref::<super::error::SourceFenceOwner>()
+                .map(|owner| owner.0),
+        ));
+    }
+    match funding_condition(error)? {
+        FundingCondition::InsufficientFunds => match TreasuryFunds::from_error(error) {
+            TreasuryFunds::Shortfall => Some(FundingCondition::InsufficientFunds),
+            TreasuryFunds::Waiting => Some(FundingCondition::Confirming),
+            TreasuryFunds::Unavailable => None,
+        },
+        condition => Some(condition),
+    }
 }
 
 fn waiting_reason(error: &anyhow::Error) -> Option<&'static str> {

@@ -536,12 +536,15 @@ async fn base_configuration_failure_preserves_static_service_and_refuses_managed
             .await;
         assert!(strict.is_err());
         // Inspect the same client binding used by tool/raw/documentation paths.
-        let initialized = match deployment.initialized.take() {
-            Some(initialized) => initialized,
-            None => deployment
-                .initialize_wallets_mode(&env, Default::default(), None, &BTreeSet::new(), true)
-                .await
-                .unwrap(),
+        let (initialized, from_deployment) = match deployment.initialized.take() {
+            Some(initialized) => (initialized, true),
+            None => (
+                deployment
+                    .initialize_wallets_mode(&env, Default::default(), None, &BTreeSet::new(), true)
+                    .await
+                    .unwrap(),
+                false,
+            ),
         };
         assert!(initialized.managed_pools.is_empty());
         let payer = initialized.wallets["selected"].clone();
@@ -568,7 +571,11 @@ async fn base_configuration_failure_preserves_static_service_and_refuses_managed
             Some(crate::rotation::error::AdmissionError::WalletNotReady(_))
         ));
         drop(payer);
-        initialized.shutdown().await.unwrap();
+        if from_deployment {
+            deployment.initialized = Some(initialized);
+        } else {
+            initialized.shutdown().await.unwrap();
+        }
         let running = deployment.bind(&env).await.unwrap();
         assert!(running.managed_pools.is_empty());
         assert!(!running.runtime.funding_available());

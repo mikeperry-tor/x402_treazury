@@ -135,18 +135,31 @@ impl Store {
         let tx = self.db.transaction()?;
         let mut refill_changed = false;
         let mut reserve_became_ready = false;
+        let mut payer_restored = false;
+        let mut wallet_address = None;
         match result {
             Some(value) => {
                 let previous = tx
                     .query_row(
-                        "SELECT role,balance FROM wallets WHERE pool_id=?1 AND id=?2",
+                        "SELECT role,balance,low_balance,address FROM wallets WHERE pool_id=?1 AND id=?2",
                         params![pool, wallet],
-                        |row| Ok((row.get::<_, String>(0)?, advisory_balance(row, 1)?)),
+                        |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                advisory_balance(row, 1)?,
+                                row.get_ref(2)?.as_i64().ok() == Some(1),
+                                row.get_ref(3)?.as_str().ok().map(str::to_owned),
+                            ))
+                        },
                     )
                     .optional()?;
-                refill_changed = previous.as_ref().is_some_and(|(role, balance)| {
+                refill_changed = previous.as_ref().is_some_and(|(role, balance, _, _)| {
                     matches!(role.as_str(), "ACTIVE" | "READY") && *balance != Some(value)
                 });
+                payer_restored = previous.as_ref().is_some_and(|(role, balance, low, _)| {
+                    positive_capacity_restored(role, *balance, value) || *low && value > U256::ZERO
+                });
+                wallet_address = previous.and_then(|(_, _, _, address)| address);
                 tx.execute("UPDATE wallets SET balance=?3,low_balance=refresh_pending,balance_refresh_error=NULL WHERE pool_id=?1 AND id=?2",params![pool,wallet,value.to_string()])?;
                 let initial_claim: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM funding_jobs WHERE wallet_id=?1)",
@@ -167,13 +180,23 @@ impl Store {
             }
         }
         tx.commit()?;
-        self.note_refill_balance_change(pool, reserve_became_ready, refill_changed);
+        if payer_restored {
+            self.note_restored_payer(pool, wallet);
+        }
+        let usable_ready = reserve_became_ready
+            && self.usable_managed_signer(pool, wallet, wallet_address.as_deref())?;
+        self.note_refill_balance_change(pool, usable_ready, refill_changed || reserve_became_ready);
         if result.is_some() {
             self.request_retirement_after_scalar(wallet);
         }
         self.notify_capacity_changed(pool);
         Ok(())
     }
+}
+
+/// An allocated wallet can become eligible on its first published credit.
+pub(super) fn positive_capacity_restored(role: &str, before: Option<U256>, after: U256) -> bool {
+    after > U256::ZERO && (role == "ALLOCATED" || before.unwrap_or_default() == U256::ZERO)
 }
 
 pub(super) fn advisory_balance(

@@ -228,7 +228,9 @@ positive initial USDC credit.
 - The trusted API boundary validates arguments and permissions, requests
   first-use demand for the group's saved ID (even on free calls or cache hits),
   and captures one wallet group before unsigned dispatch. Discovery, catalogs,
-  pricing, registration, and help do not activate demand.
+  pricing, registration, and help do not activate demand. Payment outage
+  reports use the group captured for the failing call. See
+  [Funding diagnostics](wallet-rotation.md#funding-diagnostics).
 - Saving first-use demand wakes the background funding owner to arm a
   [refill timer](wallet-rotation.md#early-rotation-and-refill-opportunities).
   The [first-use policy](wallet-rotation.md#first-use-bootstrap-participants)

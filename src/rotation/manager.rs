@@ -255,6 +255,17 @@ impl ManagedPool {
                 );
             })
     }
+    pub(crate) async fn report_funding_outage(
+        &self,
+        rejected: Vec<String>,
+        trigger: crate::rotation::store::HealthTrigger,
+    ) {
+        let pool = self.pool.clone();
+        let _ = self
+            .store
+            .call(move |s| s.report_group_health(&pool, &rejected, trigger))
+            .await;
+    }
     pub(crate) fn notify_funding_changes(&self) {
         self.store.funding_changes().notify_one();
     }

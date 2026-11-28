@@ -151,6 +151,13 @@ mod relay_tests;
 mod saturation_tests;
 
 #[derive(Clone)]
+struct UnavailableGroup {
+    store: crate::rotation::store::StoreHandle,
+    pool: String,
+    bootstrap: Option<String>,
+}
+
+#[derive(Clone)]
 pub struct PaidClient {
     work: crate::server::work::Work,
     source_identity: Arc<str>,
@@ -162,6 +169,7 @@ pub struct PaidClient {
     relay_purpose: crate::discovery_relay::Purpose,
     attempt_capacity: Vec<Arc<crate::network::DiscoveryCapacity>>,
     unavailable: Option<crate::rotation::error::AdmissionError>,
+    unavailable_group: Option<UnavailableGroup>,
     selection: crate::network::SelectionPolicy,
     transport: crate::network::HttpPolicy,
     x402_version: Option<X402Version>,
@@ -232,6 +240,9 @@ impl PaidClient {
     pub(crate) fn without_bootstrap(mut self) -> Self {
         self.bootstrap = None;
         self.bootstrap_demand = None;
+        if let Some(group) = self.unavailable_group.as_mut() {
+            group.bootstrap = None;
+        }
         self
     }
 
@@ -244,13 +255,40 @@ impl PaidClient {
                 self.relay_purpose,
                 crate::discovery_relay::Purpose::ApiRequests
             );
-        if activate && let Some((store, pool)) = &self.bootstrap_demand {
+        if let Some(group) = client.unavailable_group.as_mut() {
+            let destination = group.pool.clone();
+            let bootstrap = group.bootstrap.take();
+            let activate_demand = activate && self.bootstrap_demand.is_some();
+            if bootstrap.is_some() || activate_demand {
+                let credited = group
+                    .store
+                    .call(move |s| {
+                        let credited = s.has_initial_credit(&destination)?;
+                        if activate_demand && !credited {
+                            s.activate_bootstrap_demand(&destination)?;
+                        }
+                        Ok(credited)
+                    })
+                    .await?;
+                if !credited && let Some(bootstrap) = bootstrap {
+                    group.pool = bootstrap;
+                }
+            }
+            client.bootstrap_demand = None;
+        } else if activate && let Some((store, pool)) = &self.bootstrap_demand {
             let pool = pool.clone();
             store
-                .call(move |state| state.activate_bootstrap_demand(&pool))
+                .call(move |state| {
+                    if !state.has_initial_credit(&pool)? {
+                        state.activate_bootstrap_demand(&pool)?;
+                    }
+                    Ok(())
+                })
                 .await?;
+            client.bootstrap_demand = None;
+        } else {
+            client.bootstrap_demand = None;
         }
-        client.bootstrap_demand = None;
         if let (Some(destination), Some(bootstrap)) = (&self.managed, &self.bootstrap) {
             client.managed = Some(destination.capture_effective(bootstrap, activate).await?);
             client.bootstrap = None;
@@ -293,6 +331,7 @@ impl PaidClient {
             relay_purpose: Default::default(),
             attempt_capacity: Vec::new(),
             unavailable: None,
+            unavailable_group: None,
             selection: crate::network::SelectionPolicy::Participating,
             transport: Default::default(),
             x402_version: None,
@@ -319,6 +358,7 @@ impl PaidClient {
             relay_purpose: Default::default(),
             attempt_capacity: Vec::new(),
             unavailable: None,
+            unavailable_group: None,
             selection: crate::network::SelectionPolicy::Participating,
             transport: Default::default(),
             x402_version: None,
@@ -346,6 +386,7 @@ impl PaidClient {
             relay_purpose: Default::default(),
             attempt_capacity: Vec::new(),
             unavailable: None,
+            unavailable_group: None,
             selection: crate::network::SelectionPolicy::Participating,
             transport: Default::default(),
             x402_version: None,
@@ -369,6 +410,47 @@ impl PaidClient {
         client.unavailable = Some(reason);
         client
     }
+    pub(crate) fn with_unavailable_group(
+        mut self,
+        store: crate::rotation::store::StoreHandle,
+        pool: String,
+    ) -> Self {
+        self.unavailable_group = Some(UnavailableGroup {
+            store,
+            pool,
+            bootstrap: None,
+        });
+        self
+    }
+    pub(crate) fn with_unavailable_bootstrap(mut self, bootstrap: &Self) -> Self {
+        if let Some(group) = self.unavailable_group.as_mut() {
+            group.bootstrap = bootstrap
+                .unavailable_group
+                .as_ref()
+                .map(|group| group.pool.clone());
+        }
+        self
+    }
+
+    async fn report_funding_outage(
+        &self,
+        rejected: Vec<String>,
+        trigger: crate::rotation::store::HealthTrigger,
+    ) {
+        if crate::qualification::active() {
+            return;
+        }
+        if let Some(pool) = &self.managed {
+            pool.report_funding_outage(rejected, trigger).await;
+        } else if let Some(group) = &self.unavailable_group {
+            let pool = group.pool.clone();
+            let _ = group
+                .store
+                .call(move |s| s.report_group_health(&pool, &rejected, trigger))
+                .await;
+        }
+    }
+
     fn require_available(&self) -> Result<()> {
         if let Some(error) = self.unavailable {
             return Err(error.into());
@@ -769,7 +851,13 @@ impl PaidClient {
         )>,
         Option<ResponseFacts>,
     )> {
-        self.require_available()?;
+        use crate::rotation::store::HealthTrigger;
+
+        if let Err(error) = self.require_available() {
+            self.report_funding_outage(Vec::new(), HealthTrigger::Exhausted)
+                .await;
+            return Err(error);
+        }
         // Pin static signer before any I/O; replacement affects only later calls.
         let payer = self
             .payer
@@ -781,28 +869,34 @@ impl PaidClient {
             _ => 0,
         };
         let mut attempted = Vec::new();
+        let mut rejected_wallets = Vec::new();
         let mut paid_submission = false;
         let mut extensions_omitted = false;
         // Each new payer must get its own challenge on its own transport.
         let signer_fallback =
             !private && matches!(request.method().as_str(), "GET" | "HEAD" | "POST");
         let mut candidate = match &self.managed {
-            Some(pool) if !unsigned_only => Some(
-                pool.next_candidate(
-                    operation
-                        .as_ref()
-                        .and_then(|key| key.get())
-                        .or(self.initial_price),
-                    through,
-                    &[],
-                )
-                .await?
-                .context(
-                    crate::rotation::error::AdmissionError::WalletNotReady(
+            Some(pool) if !unsigned_only => {
+                let candidate = pool
+                    .next_candidate(
+                        operation
+                            .as_ref()
+                            .and_then(|key| key.get())
+                            .or(self.initial_price),
+                        through,
+                        &[],
+                    )
+                    .await?;
+                let Some(candidate) = candidate else {
+                    self.report_funding_outage(Vec::new(), HealthTrigger::Exhausted)
+                        .await;
+                    return Err(crate::rotation::error::AdmissionError::WalletNotReady(
                         "no eligible payment identity",
-                    ),
-                )?,
-            ),
+                    )
+                    .into());
+                };
+                Some(candidate)
+            }
             _ => None,
         };
         let (response, mut cover, unsigned_promotion, _attempt_capacity) = loop {
@@ -922,16 +1016,31 @@ impl PaidClient {
                                     insufficient_funds: true,
                                     ..ResponseFacts::provider(status)
                                 };
+                                rejected_wallets.push(failed.clone());
                                 let _ = pool.note_insufficient(failed.clone()).await;
-                                ensure!(
-                                    !private,
-                                    anyhow::Error::new(PrivatePayerHandoff).context(rejected)
-                                );
+                                if private {
+                                    self.report_funding_outage(
+                                        rejected_wallets,
+                                        HealthTrigger::Exhausted,
+                                    )
+                                    .await;
+                                    return Err(
+                                        anyhow::Error::new(PrivatePayerHandoff).context(rejected)
+                                    );
+                                }
                                 attempted.push(failed);
-                                candidate=Some(pool.next_candidate(Some(cost),through,&attempted).await
-                                    .context(rejected)?
-                                    .context("insufficient_funds: captured eligible wallets exhausted; earlier authorizations may still charge or execute")
-                                    .context(rejected)?);
+                                candidate = pool
+                                    .next_candidate(Some(cost), through, &attempted)
+                                    .await
+                                    .context(rejected)?;
+                                if candidate.is_none() {
+                                    self.report_funding_outage(
+                                        rejected_wallets,
+                                        HealthTrigger::Exhausted,
+                                    )
+                                    .await;
+                                    return Err(anyhow::anyhow!("insufficient_funds: captured eligible wallets exhausted; earlier authorizations may still charge or execute").context(rejected));
+                                }
                                 continue;
                             }
                             response = paid;
@@ -958,12 +1067,17 @@ impl PaidClient {
                             continue;
                         }
                         Err(error) => {
-                            let Some(reason) = error
-                                .downcast_ref::<WalletSignerFailure>()
-                                .filter(|_| signer_fallback)
-                            else {
+                            let Some(reason) = error.downcast_ref::<WalletSignerFailure>() else {
                                 return Err(error);
                             };
+                            if !signer_fallback {
+                                self.report_funding_outage(
+                                    rejected_wallets,
+                                    HealthTrigger::DamagedSigner,
+                                )
+                                .await;
+                                return Err(error);
+                            }
                             attempt_capacity.clear();
                             let failed = candidate.as_ref().expect("managed candidate");
                             attempted.push(failed.wallet.clone());
@@ -976,6 +1090,11 @@ impl PaidClient {
                                 .await
                                 .context(challenge_facts)?;
                             let Some(next) = next else {
+                                self.report_funding_outage(
+                                    rejected_wallets,
+                                    HealthTrigger::DamagedSigner,
+                                )
+                                .await;
                                 return Err(error);
                             };
                             pool.notify_funding_changes();

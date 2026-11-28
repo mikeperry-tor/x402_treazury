@@ -187,9 +187,9 @@ local USD conversion-overhead gate:
   and unconfirmed owned Ironwood notes (excluding spent outputs and ignoring
   transparent coins): incomplete scans report unavailable assessment at `INFO`,
   sufficient owned Ironwood awaiting confirmation logs a spendability wait at
-  `DEBUG`, and an assessed Ironwood shortage prints the shielded receive address
-  at `INFO` for reserve refills or `WARN` for degraded groups. Repeated
-  identical reports stay at `DEBUG`; see
+  `DEBUG`, and an assessed Ironwood shortage logs progress at `INFO`. Repeated
+  assessments stay at `DEBUG`. See [Funding diagnostics](#funding-diagnostics)
+  for group outages and
   [diagnostic context](development.md#diagnostic-context) for full log fields.
 - **Structured sync errors:** Interruption reports include `category`, fixed
   `reason`, numeric `grpc_code` and `grpc_status` (for example, code `4`
@@ -507,8 +507,15 @@ deposit. The original operations remain available for observation.
 - Terminal provider outcomes log at `INFO` after persistence with safe parsed
   refund metadata (noting that `REFUNDED` is a provider claim, not SDK
   receipt).
-- Operator-required outcomes log at `WARN` once per episode (repeated identical
-  checks stay `DEBUG` until cleared).
+- A blocked refill logs at `WARN` when the group risks losing payment capacity.
+  An exhausted paid call logs at `ERROR` when the effective group has neither a
+  viable payer nor advancing refill. These events identify the group, cause,
+  saved operation when available, and operator remedy. A swap can still settle
+  while its group has no advancing refill.
+- Serving deduplicates the warning and error by group, cause, and operation.
+  Restored capacity, advancing refill, or restart lets a future outage log
+  again. `wallet status --config FILE` shows the current treasury receive
+  address for an Ironwood shortfall.
 
 ## Recovery and reconciliation policy
 

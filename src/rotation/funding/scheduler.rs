@@ -444,6 +444,16 @@ fn read_refill_page(
             continue;
         }
         let state = s.reconcile_refill_with_recovery(&name, epoch, policy);
+        if let Ok(ref state) = state
+            && let Some(pool) = state.pool.as_deref()
+        {
+            let _ = s.report_group_health_at(
+                pool,
+                &[],
+                crate::rotation::store::HealthTrigger::Refill,
+                epoch,
+            );
+        }
         let busy = match &state {
             Ok(state) => state
                 .promotion_error
@@ -710,31 +720,14 @@ fn report_observation_failure(
         == Some(super::super::error::FundingCondition::InsufficientFunds)
     {
         use super::super::error::TreasuryFunds;
-        let address = error
-            .downcast_ref::<super::super::error::TreasuryDepositAddress>()
-            .map(|address| address.0.as_str());
         match TreasuryFunds::from_error(error) {
             TreasuryFunds::Waiting if new_requirement => {
                 tracing::debug!(wallet=%job.pool_name,size=wallet_type,observation=?kind,phase=?phase,category,
                 "Wallet funding is waiting for existing ZEC to become spendable; pending funds may still be insufficient; synchronization and funding retry automatically")
             }
-            TreasuryFunds::Shortfall if new_treasury_notice && degraded => {
-                if let Some(address) = address {
-                    tracing::warn!(wallet=%job.pool_name,size=wallet_type,category=category_code,
-                "Observed ZEC is insufficient to fund a wallet group with no funded USDC wallets; add ZEC to {address} and allow confirmations; synchronization and funding retry automatically");
-                } else {
-                    tracing::warn!(wallet=%job.pool_name,size=wallet_type,category=category_code,
-                "Observed ZEC is insufficient to fund a wallet group with no funded USDC wallets; run wallet status --config FILE with the serving configuration to find the deposit address; add ZEC and allow confirmations; synchronization and funding retry automatically");
-                }
-            }
             TreasuryFunds::Shortfall if new_treasury_notice => {
-                if let Some(address) = address {
-                    tracing::info!(wallet=%job.pool_name,size=wallet_type,category=category_code,
-                "Observed ZEC is insufficient for the next wallet funding deposit and fee; add ZEC to {address} and allow confirmations; synchronization and funding retry automatically");
-                } else {
-                    tracing::info!(wallet=%job.pool_name,size=wallet_type,category=category_code,
-                "Observed ZEC is insufficient for the next wallet funding deposit and fee; run wallet status --config FILE with the serving configuration to find the deposit address; add ZEC and allow confirmations; synchronization and funding retry automatically");
-                }
+                tracing::info!(wallet=%job.pool_name,size=wallet_type,category=category_code,
+                    "Observed ZEC is insufficient for the next wallet funding deposit and fee. Run wallet status --config FILE with the serving configuration to find the deposit address, add ZEC, and allow confirmations. Funding retries automatically");
             }
             TreasuryFunds::Unavailable if new_treasury_notice => {
                 tracing::info!(wallet=%job.pool_name,size=wallet_type,category="treasury_funds_unavailable",
@@ -2066,7 +2059,7 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
                 )?;
                 match condition {
                     Some(condition) => s.observe_funding_condition(&id, &operation, condition)?,
-                    None => s.clear_non_shortfall_funding_condition(&id, &operation)?,
+                    None => s.clear_non_source_funding_condition(&id, &operation)?,
                 }
                 let current = s.funding_job(&id)?.context("funding job missing")?;
                 Ok(Some((current.phase, s.funding_wallet_type(&id)?)))
@@ -2303,7 +2296,7 @@ impl State {
     ) -> Option<Option<super::super::error::FundingCondition>> {
         use super::super::error::FundingCondition;
         let mut first = None;
-        let mut has_source_shortfall = false;
+        let mut source_assessment = false;
         for kind in [Kind::Source, Kind::Quote, Kind::Status, Kind::Credit] {
             if !applicable[kind as usize] {
                 continue;
@@ -2329,14 +2322,19 @@ impl State {
             }
             if !source_publication
                 && kind == Kind::Source
-                && condition == FundingCondition::InsufficientFunds
+                && matches!(
+                    condition,
+                    FundingCondition::InsufficientFunds
+                        | FundingCondition::Confirming
+                        | FundingCondition::SourceFence(_)
+                )
             {
-                has_source_shortfall = true;
+                source_assessment = true;
                 continue;
             }
             first.get_or_insert(condition);
         }
-        if first.is_none() && has_source_shortfall {
+        if first.is_none() && source_assessment {
             None
         } else {
             Some(first)

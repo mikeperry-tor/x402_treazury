@@ -1248,6 +1248,9 @@ impl Store {
         let reserve_became_ready =
             super::funding::publish_observed_credit(&tx, wallet, available, &self.funding_changes)?;
         tx.commit()?;
+        if balances::positive_capacity_restored(&role, previous, available) {
+            self.note_restored_payer(&pool, wallet);
+        }
         let refill_changed =
             matches!(role.as_str(), "ACTIVE" | "READY") && previous != Some(available);
         let usable_ready = reserve_became_ready

@@ -266,7 +266,9 @@ Core severity rules:
   immediate `ERROR` (without formatting panic payloads into the event);
   completed unpublished transactions emit `ERROR` noting that exact bytes stay
   retained and graceful shutdown cannot finish. Retried local SDK
-  reconstruction and publication stay at `DEBUG`.
+  reconstruction and publication stay at `DEBUG`. See
+  [funding diagnostics](wallet-rotation.md#funding-diagnostics) for group
+  warnings and payment outages.
 - **Fix encountered violations:** Fix excessive `INFO`, unclear messages, and
   inadequate failure detail in touched code, updating owning docs and tests.
 

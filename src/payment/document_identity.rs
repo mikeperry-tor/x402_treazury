@@ -63,6 +63,7 @@ impl PaidClient {
             client.managed = payer.managed.clone();
             client.cover = payer.cover.clone();
             client.unavailable = payer.unavailable;
+            client.unavailable_group = payer.unavailable_group.clone();
             client.unsigned_only = payer.unsigned_only;
             client.bootstrap = None;
             client.bootstrap_demand = None;

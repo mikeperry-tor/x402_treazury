@@ -646,7 +646,7 @@ mod tests {
         );
         assert!(changed.notified().now_or_never().is_some());
         store
-            .clear_non_shortfall_funding_condition(&job.id, &job.operation_id)
+            .clear_non_source_funding_condition(&job.id, &job.operation_id)
             .unwrap();
         assert!(changed.notified().now_or_never().is_some());
         assert!(store.treasury_observation_needed(&group).unwrap());

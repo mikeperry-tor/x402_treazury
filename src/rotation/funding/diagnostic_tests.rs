@@ -233,12 +233,10 @@ async fn retrying_observations_are_debug_and_operator_requirements_warn_without_
         (
             anyhow::Error::new(FundingCondition::InsufficientFunds)
                 .context(TreasuryFunds::Shortfall)
-                .context(crate::rotation::error::TreasuryDepositAddress(
-                    "public-receive-address".into(),
-                ))
+                .context("public-receive-address")
                 .context("private upstream shortage"),
-            "WARN",
-            "add ZEC to public-receive-address and allow confirmations",
+            "INFO",
+            "category=\"treasury_insufficient_spendable_funds\"",
         ),
         (
             anyhow::Error::new(FundingCondition::InsufficientFunds)
@@ -467,13 +465,10 @@ async fn retrying_observations_are_debug_and_operator_requirements_warn_without_
             );
         }
         assert!(!logged.contains("private"), "{logged}");
+        assert!(!logged.contains("public-receive-address"), "{logged}");
         assert!(!category.contains("public-receive-address"));
         if condition == Some(FundingCondition::InsufficientFunds) {
-            assert!(
-                logged.contains("synchronization and funding retry automatically"),
-                "{logged}"
-            );
-            if assessment != TreasuryFunds::Waiting && !logged.contains("public-receive-address") {
+            if assessment != TreasuryFunds::Waiting {
                 assert!(logged.contains("wallet status --config FILE"), "{logged}");
             }
             if assessment != TreasuryFunds::Shortfall {
@@ -482,9 +477,7 @@ async fn retrying_observations_are_debug_and_operator_requirements_warn_without_
             }
             let repeated = anyhow::Error::new(FundingCondition::InsufficientFunds)
                 .context(assessment)
-                .context(crate::rotation::error::TreasuryDepositAddress(
-                    "public-receive-address".into(),
-                ));
+                .context("public-receive-address");
             let previous_notice = lease.state.lock().unwrap().treasury_notice;
             tracing::dispatcher::with_default(&subscriber, || {
                 report_observation_failure(
@@ -541,8 +534,11 @@ async fn retrying_observations_are_debug_and_operator_requirements_warn_without_
                     );
                     assert_eq!(
                         startup_condition,
-                        (assessment == TreasuryFunds::Shortfall)
-                            .then_some(FundingCondition::InsufficientFunds)
+                        match assessment {
+                            TreasuryFunds::Shortfall => Some(FundingCondition::InsufficientFunds),
+                            TreasuryFunds::Waiting => Some(FundingCondition::Confirming),
+                            TreasuryFunds::Unavailable => None,
+                        }
                     );
                     // Normal discovery can finish the original claim after the
                     // failure, without allocating or preparing another deposit.
@@ -972,7 +968,7 @@ async fn shared_treasury_notices_deduplicate_across_wallets_and_use_short_catego
         "{after_unavailable}"
     );
 
-    // Transitioning to Shortfall on degraded pools emits one WARN with a short machine category.
+    // Transitioning to a verified shortfall emits one progress event.
     for job in &jobs {
         worker
             .publish_observation(
@@ -991,14 +987,16 @@ async fn shared_treasury_notices_deduplicate_across_wallets_and_use_short_catego
     }
     let after_shortfall = std::fs::read_to_string(log.path()).unwrap();
     let delta = &after_shortfall[after_unavailable.len()..];
-    let warn_lines: Vec<_> = delta.lines().filter(|line| line.contains("WARN")).collect();
-    assert_eq!(warn_lines.len(), 1, "{delta}");
+    let shortfall: Vec<_> = delta
+        .lines()
+        .filter(|line| line.contains("category=\"treasury_insufficient_spendable_funds\""))
+        .filter(|line| line.contains("INFO"))
+        .collect();
+    assert_eq!(shortfall.len(), 1, "{delta}");
     assert!(
-        warn_lines[0].contains("Observed ZEC is insufficient")
-            && warn_lines[0].contains("category=\"treasury_insufficient_spendable_funds\"")
-            && !warn_lines[0].contains("category=\"treasury_insufficient_spendable_funds;"),
+        shortfall[0].contains("wallet status --config FILE"),
         "{}",
-        warn_lines[0]
+        shortfall[0]
     );
 
     // Quote prerequisites, confirmation waits, and transient sync outages do
@@ -1102,7 +1100,8 @@ async fn shared_treasury_notices_deduplicate_across_wallets_and_use_short_catego
     assert_eq!(
         recurrence
             .lines()
-            .filter(|line| line.contains("WARN") && line.contains("Observed ZEC is insufficient"))
+            .filter(|line| line.contains("INFO")
+                && line.contains("category=\"treasury_insufficient_spendable_funds\""))
             .count(),
         1,
         "{recurrence}"
@@ -1115,9 +1114,9 @@ async fn shared_treasury_notices_deduplicate_across_wallets_and_use_short_catego
 }
 
 #[tokio::test(start_paused = true)]
-async fn shortfall_promotes_from_info_to_warn_after_bootstrap_handoff() {
+async fn shortfall_progress_preserves_address_redaction_across_bootstrap_handoff() {
     if crate::test_log_capture::run_in_child(
-        "rotation::funding::scheduler::tests::diagnostics::shortfall_promotes_from_info_to_warn_after_bootstrap_handoff",
+        "rotation::funding::scheduler::tests::diagnostics::shortfall_progress_preserves_address_redaction_across_bootstrap_handoff",
     ) {
         return;
     }
@@ -1230,9 +1229,7 @@ async fn shortfall_promotes_from_info_to_warn_after_bootstrap_handoff() {
                 kind: Kind::Source,
                 result: Err(anyhow::Error::new(FundingCondition::InsufficientFunds)
                     .context(TreasuryFunds::Shortfall)
-                    .context(crate::rotation::error::TreasuryDepositAddress(
-                        "u1bootstrapdeposit".into(),
-                    ))),
+                    .context("u1bootstrapdeposit")),
             },
             &clock,
         )
@@ -1240,9 +1237,10 @@ async fn shortfall_promotes_from_info_to_warn_after_bootstrap_handoff() {
         .await
         .unwrap();
     let before_handoff = std::fs::read_to_string(log.path()).unwrap();
+    assert!(!before_handoff.contains("u1bootstrapdeposit"));
     assert!(
         before_handoff.lines().any(|line| line.contains("INFO")
-            && line.contains("u1bootstrapdeposit")
+            && line.contains("wallet status --config FILE")
             && line.contains("wallet=financial")),
         "{before_handoff}"
     );
@@ -1253,7 +1251,7 @@ async fn shortfall_promotes_from_info_to_warn_after_bootstrap_handoff() {
 
     // 2. Financial completes its first initial credit (ending bootstrap fallback),
     //    its own wallet is later depleted (low_balance), and a new refill job hits
-    //    shortfall while general still has a funded wallet: promotes directly to WARN.
+    //    shortfall while general still has a funded wallet.
     let financial_id = financial.clone();
     let first_wallet = fin_job_1.wallet_id.clone();
     store
@@ -1284,9 +1282,7 @@ async fn shortfall_promotes_from_info_to_warn_after_bootstrap_handoff() {
                 kind: Kind::Source,
                 result: Err(anyhow::Error::new(FundingCondition::InsufficientFunds)
                     .context(TreasuryFunds::Shortfall)
-                    .context(crate::rotation::error::TreasuryDepositAddress(
-                        "u1bootstrapdeposit".into(),
-                    ))),
+                    .context("u1bootstrapdeposit")),
             },
             &clock,
         )
@@ -1295,11 +1291,12 @@ async fn shortfall_promotes_from_info_to_warn_after_bootstrap_handoff() {
         .unwrap();
     let after_handoff = std::fs::read_to_string(log.path()).unwrap();
     let delta = &after_handoff[before_handoff.len()..];
+    assert!(!delta.contains("u1bootstrapdeposit"));
     assert_eq!(
         delta
             .lines()
-            .filter(|line| line.contains("WARN")
-                && line.contains("u1bootstrapdeposit")
+            .filter(|line| line.contains("INFO")
+                && line.contains("wallet status --config FILE")
                 && line.contains("wallet=financial"))
             .count(),
         1,

@@ -98,6 +98,8 @@ impl StartupPath {
             ) => "funding_policy_requires_review",
             Some(Condition::EvidenceInvalid) => "funding_evidence_requires_review",
             Some(Condition::InsufficientFunds) => "treasury_insufficient_spendable_funds",
+            Some(Condition::Confirming) => return Waiting,
+            Some(Condition::SourceFence(_)) => "funding_source_inputs_unavailable",
             _ => {
                 return if !never_disclosed && !closed_expired && self.facts.accepted_quote {
                     Waiting
@@ -143,6 +145,7 @@ impl Store {
             use super::super::error::FundingCondition::AuthenticationRequired;
 
             self.capacity_changes(&pool).notify_waiters();
+            self.funding_changes.notify_one();
             if previous == Some(AuthenticationRequired) || condition == Some(AuthenticationRequired)
             {
                 self.treasury_changes.notify_one();
@@ -151,21 +154,27 @@ impl Store {
         Ok(())
     }
 
-    /// Clear any non-shortfall funding condition for `(job, operation)` while
-    /// leaving an active or already-cleared `InsufficientFunds` untouched.
-    pub(crate) fn clear_non_shortfall_funding_condition(
+    /// Clear a condition from a different observation lane while preserving the
+    /// source owner's assessment of funds, confirmations, and input evidence.
+    pub(crate) fn clear_non_source_funding_condition(
         &mut self,
         job: &str,
         operation: &str,
     ) -> Result<()> {
-        let is_shortfall = self
-            .funding_conditions
-            .get(job)
-            .is_some_and(|(recorded, condition)| {
-                recorded == operation
-                    && *condition == super::super::error::FundingCondition::InsufficientFunds
-            });
-        if !is_shortfall {
+        use super::super::error::FundingCondition;
+        let source_assessment =
+            self.funding_conditions
+                .get(job)
+                .is_some_and(|(recorded, condition)| {
+                    recorded == operation
+                        && matches!(
+                            condition,
+                            FundingCondition::InsufficientFunds
+                                | FundingCondition::Confirming
+                                | FundingCondition::SourceFence(_)
+                        )
+                });
+        if !source_assessment {
             self.observe_funding_condition(job, operation, None)?;
         }
         Ok(())
@@ -176,7 +185,13 @@ impl Store {
     /// resolved) and wake parked capacity waiters to re-evaluate.
     pub(super) fn note_spendability_changed(&mut self) {
         self.funding_conditions.retain(|_, (_, condition)| {
-            *condition != super::super::error::FundingCondition::InsufficientFunds
+            use super::super::error::FundingCondition;
+            !matches!(
+                condition,
+                FundingCondition::InsufficientFunds
+                    | FundingCondition::Confirming
+                    | FundingCondition::SourceFence(_)
+            )
         });
         self.notify_all_capacity_changed();
         self.funding_changes.notify_one();
@@ -197,16 +212,7 @@ impl Store {
                 )
                 .optional()?
                 .context("bootstrap pool missing from state")?;
-            let mut slots = self.db.prepare("SELECT slot,generation FROM reserve_claims WHERE pool_id=?1 AND enabled=1 ORDER BY slot")?;
-            let claims = slots
-                .query_map([&pool], |r| {
-                    Ok(StartupClaim {
-                        slot: r.get(0)?,
-                        generation: r.get(1)?,
-                    })
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            ensure!(claims.len() <= 2, "startup claim inventory conflict");
+            let claims = self.startup_claims(&pool)?;
             let identity = capacity::default_identity(&self.db, &pool)?;
             let serving_ready = identity.is_some();
             let mut inventory_ready = !claims.is_empty();
@@ -233,6 +239,22 @@ impl Store {
             });
         }
         Ok(result)
+    }
+
+    pub(super) fn startup_claims(&self, pool: &str) -> Result<Vec<StartupClaim>> {
+        let mut slots = self.db.prepare(
+            "SELECT slot,generation FROM reserve_claims WHERE pool_id=?1 AND enabled=1 ORDER BY slot",
+        )?;
+        let claims = slots
+            .query_map([pool], |r| {
+                Ok(StartupClaim {
+                    slot: r.get(0)?,
+                    generation: r.get(1)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        ensure!(claims.len() <= 2, "startup claim inventory conflict");
+        Ok(claims)
     }
 
     /// Recheck the small current path set in one serialized read before an

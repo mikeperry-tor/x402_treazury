@@ -131,6 +131,13 @@ impl OccupiedReserve {
     }
 }
 
+pub(super) struct ReserveStall {
+    pub(super) job: String,
+    pub(super) operation: String,
+    pub(super) aged: bool,
+    pub(super) release_available: bool,
+}
+
 fn retain_and_vacate(db: &rusqlite::Transaction<'_>, slot: &ReserveSlot) -> Result<()> {
     let next = slot
         .generation
@@ -705,6 +712,32 @@ impl Store {
             }
         }
         Ok(true)
+    }
+
+    pub(super) fn reserve_stalls(&self, pool: &str, now: u64) -> Result<Vec<ReserveStall>> {
+        let Some((_, policy)) = self.reserve_recovery_policies.get(pool) else {
+            return Ok(Vec::new());
+        };
+        let mut stalls = Vec::new();
+        for reserve in occupied_reserves(&self.db, pool)? {
+            let Some(credited) = self.reserve_stall_credit(pool, &reserve, true)? else {
+                continue;
+            };
+            let Some((operation, _)) = self.stall_for_reserve(&reserve, credited)? else {
+                continue;
+            };
+            let started = reserve.stall_started(now);
+            let aged = now >= reserve.stall_due(started, *policy);
+            stalls.push(ReserveStall {
+                job: reserve.job,
+                operation,
+                aged,
+                release_available: policy.max_unresolved > 0
+                    && self.funding_permits.is_none()
+                    && self.reserve_release_available(pool, policy.max_unresolved)?,
+            });
+        }
+        Ok(stalls)
     }
 
     /// One startup notice per blocked current slot; polling does not repeat it.

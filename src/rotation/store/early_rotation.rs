@@ -65,9 +65,9 @@ pub(crate) struct RefillReconciliation {
     pub(crate) stall_due: Option<u64>,
 }
 
-struct ActiveHealth {
+pub(super) struct ActiveHealth {
     wallet: String,
-    low: bool,
+    pub(super) low: bool,
     used: bool,
     usable: bool,
 }
@@ -78,7 +78,7 @@ struct FundedReady {
 }
 
 impl Store {
-    fn active_wallet_health(&self, pool: &str) -> Result<Option<ActiveHealth>> {
+    pub(super) fn active_wallet_health(&self, pool: &str) -> Result<Option<ActiveHealth>> {
         type Active = (
             String,
             Option<String>,
@@ -237,10 +237,12 @@ impl Store {
         now: u64,
         policy: ReserveRecoveryPolicy,
     ) -> Result<RefillReconciliation> {
+        if let Some(pool) = enabled_pool(&self.db, name)? {
+            self.reserve_recovery_policies
+                .insert(pool, (name.to_owned(), policy));
+        }
         let stall_due = match self.refill_pool(name)? {
             Some(pool) => {
-                self.reserve_recovery_policies
-                    .insert(pool.clone(), (name.to_owned(), policy));
                 self.repair_damaged_ready_reserves(name, &pool)?;
                 self.release_stalled_reserves(name, &pool, now, policy)?
             }
@@ -381,6 +383,7 @@ impl Store {
             if let Some(ownership) = capacity::payment_ownership(&tx, &pool, &ready)? {
                 capacity::promote_ready(&tx, &pool, &ready, ownership)?;
                 tx.commit()?;
+                self.note_restored_payer(&pool, &ready);
                 self.active_insufficient_funds.remove(&pool);
                 if notify_funding {
                     self.funding_changes.notify_one();

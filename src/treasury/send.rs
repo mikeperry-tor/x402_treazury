@@ -4,7 +4,7 @@ mod proving_tests;
 use super::{SyncPhase, Treasury, TreasuryObservationDemand, TreasurySyncReason, prover};
 use crate::rotation::{
     base::now,
-    store::preparation::{InputExclusions, InputFenceError},
+    store::preparation::InputExclusions,
     transaction::{
         BroadcastTransaction, PrepareRequest, PreparedTransaction, SubmissionOutcome,
         TransactionFacts, TransactionPreparer, TransactionPresence, TransactionSubmission,
@@ -576,10 +576,9 @@ impl Treasury {
             .call(|store| store.input_exclusions())
             .await
             .map_err(|error| error.context(crate::rotation::transaction::PreparationDeferred))?;
-        if exclusions.unknown {
-            return Err(anyhow::Error::new(InputFenceError::UnreadableManifest)
-                .context(crate::rotation::transaction::PreparationDeferred));
-        }
+        exclusions
+            .require_readable()
+            .context(crate::rotation::transaction::PreparationDeferred)?;
         // SyncSession returns an offline client after stopping its isolated
         // runtime; create/open/reconstruction also restore offline clients.
         // Only that session launches SDK sync, so no scan can race selection.
@@ -616,19 +615,11 @@ impl Treasury {
                     required.into_u64(),
                     &exclusions,
                 );
-                let mut error =
-                    anyhow::Error::new(crate::rotation::error::FundingCondition::InsufficientFunds)
-                        .context(assessment);
-                if let Ok(addresses) = super::address_info(client).await
-                    && let Some(address) = addresses
-                        .get(0)
-                        .and_then(|address| address["encoded_address"].as_str())
-                {
-                    error = error.context(crate::rotation::error::TreasuryDepositAddress(
-                        address.to_owned(),
-                    ));
-                }
-                return Err(error.context(crate::rotation::transaction::PreparationDeferred));
+                return Err(anyhow::Error::new(
+                    crate::rotation::error::FundingCondition::InsufficientFunds,
+                )
+                .context(assessment)
+                .context(crate::rotation::transaction::PreparationDeferred));
             }
             Err(_) => {
                 return Err(anyhow::anyhow!("treasury proposal failed")

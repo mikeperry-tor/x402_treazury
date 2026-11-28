@@ -1004,7 +1004,8 @@ fn automatic_release_budget_rearms_after_late_credit_and_never_replays_originals
         }))?;
         store.save_funding_quote(&job.id, &quote)?;
         prepare(&mut store, job);
-        store.request_broadcast(&job.operation_id, 1, 1, false)?;
+        let first_submission = if job.id == small.id { 1 } else { 2 };
+        store.request_broadcast(&job.operation_id, first_submission, 1, false)?;
         store.confirm_spend(&job.operation_id)?;
         store.record_provider_outcome(&job.id, &job.operation_id, &status, 2)?;
     }
@@ -1028,7 +1029,7 @@ fn automatic_release_budget_rearms_after_late_credit_and_never_replays_originals
     assert!(store.status()?.reserve_releases.is_empty());
     assert_eq!(
         store.release_stalled_reserves("pool", pool, 6, enabled)?,
-        None
+        Some(7)
     );
     let status = store.status()?;
     assert_eq!(status.reserve_releases.len(), 1);
@@ -1042,6 +1043,11 @@ fn automatic_release_budget_rearms_after_late_credit_and_never_replays_originals
     assert_eq!(store.operation(&small.operation_id)?.attempts, 1);
     assert_eq!(store.operation(&large.operation_id)?.attempts, 1);
 
+    assert_eq!(
+        store.release_stalled_reserves("pool", pool, 7, enabled)?,
+        None
+    );
+    assert_eq!(store.status()?.reserve_releases.len(), 1);
     store.finish_balance(pool, &small.wallet_id, Some(U256::ONE))?;
     assert_eq!(
         store.release_stalled_reserves("pool", pool, 7, enabled)?,

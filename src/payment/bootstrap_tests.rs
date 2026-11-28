@@ -118,6 +118,37 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn unavailable_base_keeps_the_effective_bootstrap_group_for_diagnostics() {
+    let fixture = Fixture::new("1", "0.5");
+    let bootstrap = fixture.bootstrap.group_name().to_owned();
+    let destination = fixture.job.pool_id.clone();
+    let unavailable = |pool| {
+        PaidClient::unavailable(crate::rotation::error::AdmissionError::WalletNotReady(
+            "fixture",
+        ))
+        .with_unavailable_group(fixture.store.clone(), pool)
+    };
+    let client = unavailable(destination.clone())
+        .with_unavailable_bootstrap(&unavailable(bootstrap.clone()));
+    let captured = client.capture_effective(false).await.unwrap();
+    assert!(captured.require_available().is_err());
+    assert_eq!(captured.unavailable_group.as_ref().unwrap().pool, bootstrap);
+    assert!(!fixture.demand().await);
+    drop(captured);
+
+    fixture.credit(1).await;
+    let captured = client.capture_effective(true).await.unwrap();
+    assert!(captured.require_available().is_err());
+    assert_eq!(
+        captured.unavailable_group.as_ref().unwrap().pool,
+        destination
+    );
+    assert!(!fixture.demand().await);
+    drop((captured, client));
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn first_use_captures_bootstrap_without_waiting_for_a_contending_writer() {
     let fixture = Fixture::new("1", "0.5");
     let writer =

@@ -857,6 +857,7 @@ impl Deployment {
         .await;
         if let Err(error) = loaded {
             if let Some(initialized) = deployment.initialized.take() {
+                drop(deployment);
                 initialized.shutdown().await?;
             }
             return Err(error);
@@ -1083,7 +1084,8 @@ impl Deployment {
             Ok(source) => Some(source),
             Err(error) => {
                 tracing::warn!(
-                    category = "funding_configuration_unavailable", reason = %error,
+                    category = "funding_configuration_unavailable",
+                    reason = %error,
                     "NEAR swap configuration unavailable; foreign asset swaps and managed funding are unavailable; native Zcash tools do not require NEAR; correct NEAR configuration and restart"
                 );
                 None
@@ -1148,6 +1150,11 @@ impl Deployment {
             let mut capabilities = self.wallet_setup(env, true, allow_store_only).await?;
             let store = capabilities.store();
             let setup: Result<()> = async {
+            let funding_service = capabilities.funding_service();
+            store.call(move |s| {
+                s.set_funding_service(funding_service);
+                Ok(())
+            }).await?;
             let auto_fund = self.config.funding.as_ref().is_some_and(|f| f.auto_fund) && capabilities.funding_available();
             if let ManagedSetup::Treasury(treasury) = &mut capabilities {
                 treasury.owner.configure_sync(treasury.source.sync_settings.clone());
@@ -1215,7 +1222,8 @@ impl Deployment {
                         PaidClient::managed(manager)
                     } else {
                         let client = PaidClient::unavailable(crate::rotation::error::AdmissionError::WalletNotReady(
-                            "managed Base configuration unavailable; correct configuration and restart"));
+                            "managed Base configuration unavailable; correct configuration and restart"))
+                            .with_unavailable_group(store.clone(), pool.clone());
                         if !crate::qualification::active()
                             && self.wallet_resolution.bootstrap.as_ref().is_some_and(|policy| policy.deferred_groups.contains(name))
                         {
@@ -1229,11 +1237,15 @@ impl Deployment {
             }
             // Qualification retains named destination authority and reviewed allocations.
             if !crate::qualification::active() && let Some(policy) = &self.wallet_resolution.bootstrap {
-                let bootstrap = wallets.get(&policy.bootstrap_group).and_then(PaidClient::managed_pool);
+                let bootstrap = wallets.get(&policy.bootstrap_group).cloned();
                 if let Some(bootstrap) = bootstrap {
                     for name in &policy.deferred_groups {
                         if let Some(client) = wallets.get_mut(name) {
-                            *client = client.clone().with_bootstrap(bootstrap.clone());
+                            *client = if let Some(pool) = bootstrap.managed_pool() {
+                                client.clone().with_bootstrap(pool)
+                            } else {
+                                client.clone().with_unavailable_bootstrap(&bootstrap)
+                            };
                         }
                     }
                 }
@@ -1357,6 +1369,8 @@ impl Deployment {
         with_base: bool,
         best_effort: bool,
     ) -> Result<ManagedSetup> {
+        use crate::rotation::store::FundingService;
+
         let t = self.config.treasury.as_ref().unwrap();
         let direct_admission = self
             .listeners
@@ -1398,7 +1412,8 @@ impl Deployment {
                 Ok(base) => Some(base),
                 Err(error) => {
                     tracing::warn!(
-                        category = "base_configuration_unavailable", reason = %error,
+                        category = "base_configuration_unavailable",
+                        reason = %error,
                         "Managed Base configuration unavailable; independent tools remain available; correct Base configuration and restart"
                     );
                     None
@@ -1408,20 +1423,25 @@ impl Deployment {
             None
         };
         if base.is_none() && !self.direct_required() {
-            return Ok(self.store_only_setup(shared, base));
+            return Ok(self.store_only_setup(shared, base, FundingService::BaseUnavailable));
         }
         let near = self.optional_near_source(env);
         if near.is_none() && !self.direct_required() {
-            return Ok(self.store_only_setup(shared, base));
+            return Ok(self.store_only_setup(shared, base, FundingService::NearUnavailable));
         }
         let source = match self.treasury_connection_preflight(env) {
             Ok(source) => source,
             Err(error) => {
                 tracing::warn!(
-                    category = "funding_configuration_unavailable", reason = %error,
+                    category = "funding_configuration_unavailable",
+                    reason = %error,
                     "Treasury connection configuration unavailable; new funding and Zcash operations are unavailable; independent Base payments and saved status remain available; correct treasury connections and restart"
                 );
-                return Ok(self.store_only_setup(shared, base));
+                return Ok(self.store_only_setup(
+                    shared,
+                    base,
+                    FundingService::TreasuryUnavailable,
+                ));
             }
         };
         match crate::treasury::Treasury::reconstruct(shared).await? {
@@ -1438,7 +1458,7 @@ impl Deployment {
                     category = "treasury_snapshot_unavailable",
                     "Treasury SDK unavailable; new funding and direct swaps are unavailable; existing Base payments and saved status retain shared ownership"
                 );
-                Ok(self.store_only_setup(*shared, base))
+                Ok(self.store_only_setup(*shared, base, FundingService::SnapshotUnavailable))
             }
         }
     }
@@ -1447,6 +1467,7 @@ impl Deployment {
         &self,
         store: crate::rotation::store::Store,
         base: Option<crate::rotation::base::BaseRpc>,
+        funding_service: crate::rotation::store::FundingService,
     ) -> ManagedSetup {
         let mut owner = StoreOnlyOwner::new(store);
         if self.direct_required() {
@@ -1456,6 +1477,7 @@ impl Deployment {
         }
         ManagedSetup::StoreOnly {
             owner,
+            funding_service,
             base: base.map(Box::new),
         }
     }
@@ -2277,6 +2299,7 @@ enum ManagedSetup {
     StoreOnly {
         owner: StoreOnlyOwner,
         base: Option<Box<crate::rotation::base::BaseRpc>>,
+        funding_service: crate::rotation::store::FundingService,
     },
     Treasury(Box<TreasurySetup>),
 }
@@ -2301,6 +2324,17 @@ impl ManagedSetup {
     }
     fn funding_available(&self) -> bool {
         matches!(self, Self::Treasury(t) if t.base.is_some() && t.near.is_some())
+    }
+    fn funding_service(&self) -> crate::rotation::store::FundingService {
+        use crate::rotation::store::FundingService;
+        match self {
+            Self::StoreOnly {
+                funding_service, ..
+            } => *funding_service,
+            Self::Treasury(treasury) if treasury.base.is_none() => FundingService::BaseUnavailable,
+            Self::Treasury(treasury) if treasury.near.is_none() => FundingService::NearUnavailable,
+            Self::Treasury(_) => FundingService::Available,
+        }
     }
     async fn close(self) -> Result<()> {
         match self {
@@ -2439,6 +2473,14 @@ impl RunningDeployment {
                 } = *treasury;
                 drop(direct);
                 let funding_stop = stop.child_token();
+                let lifetime = funding_stop.clone();
+                owner
+                    .store_handle()
+                    .call(move |s| {
+                        s.set_funding_worker(lifetime);
+                        Ok(())
+                    })
+                    .await?;
                 (
                     Some(tokio::spawn({
                         let stopped = stop.clone();

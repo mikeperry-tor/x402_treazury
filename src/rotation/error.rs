@@ -75,6 +75,8 @@ pub enum FundingCondition {
     AmountLimit,
     AuthenticationRequired,
     InsufficientFunds,
+    Confirming,
+    SourceFence(Option<uuid::Uuid>),
     EvidenceInvalid,
 }
 impl std::fmt::Display for FundingCondition {
@@ -86,22 +88,24 @@ impl std::fmt::Display for FundingCondition {
             Self::AmountLimit => "funding_amount_limit_exceeded",
             Self::AuthenticationRequired => "near_authentication_required",
             Self::InsufficientFunds => "treasury_insufficient_spendable_funds",
+            Self::Confirming => "treasury_confirmations_pending",
+            Self::SourceFence(_) => "treasury_input_manifest_unreadable",
             Self::EvidenceInvalid => "funding_integrity_conflict",
         })
     }
 }
 impl std::error::Error for FundingCondition {}
 
-/// Read-only receive information for an operator-facing capital shortage message.
-/// Display stays fixed so generic error chains do not disclose the address.
 #[derive(Debug)]
-pub(crate) struct TreasuryDepositAddress(pub String);
-impl std::fmt::Display for TreasuryDepositAddress {
+pub(crate) struct SourceFenceOwner(pub uuid::Uuid);
+
+impl std::fmt::Display for SourceFenceOwner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("treasury deposit address available")
+        f.write_str("unreadable outgoing input manifest")
     }
 }
-impl std::error::Error for TreasuryDepositAddress {}
+
+impl std::error::Error for SourceFenceOwner {}
 
 /// Explains an SDK rejection and distinguishes a bootstrap capital obstruction
 /// from recoverable waiting. Never spending or retry authority.

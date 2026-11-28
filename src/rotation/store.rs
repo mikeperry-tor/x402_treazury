@@ -39,6 +39,8 @@ mod early_rotation;
 #[cfg(test)]
 pub(crate) use early_rotation::RefillBalances;
 pub(crate) use early_rotation::{RefillReconciliation, RefillTier};
+mod group_health;
+pub(crate) use group_health::{FundingService, HealthTrigger};
 mod expiry;
 pub mod funding;
 pub(crate) mod history;
@@ -262,6 +264,7 @@ pub struct Store {
     // must be retried by this owner before they can obstruct startup.
     funding_conditions:
         std::collections::BTreeMap<String, (String, super::error::FundingCondition)>,
+    group_health: group_health::HealthReports,
     refund_observations: std::collections::BTreeMap<String, refunds::RefundSnapshot>,
     reserve_recovery_policies: std::collections::BTreeMap<String, (String, ReserveRecoveryPolicy)>,
     group_gates: GroupGates,
@@ -465,6 +468,7 @@ impl Store {
             evidence_order: 0,
             source_input_reconciliation: Some(Default::default()),
             funding_conditions: Default::default(),
+            group_health: Default::default(),
             refund_observations: Default::default(),
             reserve_recovery_policies: Default::default(),
             retirement_work: Default::default(),
@@ -537,6 +541,7 @@ impl Store {
             evidence_order: 0,
             source_input_reconciliation: Some(Default::default()),
             funding_conditions: Default::default(),
+            group_health: Default::default(),
             refund_observations: Default::default(),
             reserve_recovery_policies: Default::default(),
             retirement_work: Default::default(),
@@ -779,11 +784,7 @@ impl Store {
     pub fn require_preparation_available(&self) -> Result<()> {
         self.funding_restriction
             .require_new_funding("treasury_preparation")?;
-        ensure!(
-            !self.input_exclusions()?.unknown,
-            preparation::InputFenceError::UnreadableManifest
-        );
-        Ok(())
+        self.input_exclusions()?.require_readable()
     }
     pub fn disable_pool(&mut self, name: &str) -> Result<()> {
         ensure!(
@@ -1712,6 +1713,9 @@ impl Store {
             retirement_allowed.then_some(&incompatible),
         )?;
         commit_chain_view(tx, pool, &view, &depleted, &mut self.retirement_work)?;
+        for wallet in &depleted.restored_payers {
+            self.note_restored_payer(pool, wallet);
+        }
         self.note_refill_balance_change(
             pool,
             depleted.reserve_became_ready,
@@ -1811,6 +1815,9 @@ impl Store {
             retirement_allowed.then_some(&incompatible),
         )?;
         commit_chain_view(tx, pool, &view, &depleted, &mut self.retirement_work)?;
+        for wallet in &depleted.restored_payers {
+            self.note_restored_payer(pool, wallet);
+        }
         self.note_refill_balance_change(
             pool,
             depleted.reserve_became_ready,
@@ -2012,6 +2019,7 @@ impl Store {
         }
         tx.commit()?;
         if promoted {
+            self.note_restored_payer(&admission.pool, &admission.wallet);
             self.active_insufficient_funds.remove(&admission.pool);
         }
         if promoted || ownership.role == "ACTIVE" {
@@ -2309,6 +2317,7 @@ impl Store {
 #[derive(Default)]
 struct ChainPublication {
     depleted: Vec<String>,
+    restored_payers: Vec<String>,
     refill_balance_changed: bool,
     reserve_became_ready: bool,
     retired_remainders: Vec<(String, U256, U256, U256)>,
@@ -2491,6 +2500,7 @@ fn publish_chain_balances(
     rows: &[(String, String, String)],
 ) -> Result<ChainPublication> {
     let mut depleted = ChainPublication::default();
+    let track_restoration = store.has_group_health_incident(pool);
     for (id, role, _target) in rows {
         let Some(balance) = view.balances.get(id) else {
             ensure!(role == "RETIRED", "incomplete Base view");
@@ -2501,6 +2511,9 @@ fn publish_chain_balances(
         })?;
         depleted.refill_balance_changed |=
             matches!(role.as_str(), "ACTIVE" | "READY") && previous != Some(*balance);
+        if track_restoration && balances::positive_capacity_restored(role, previous, *balance) {
+            depleted.restored_payers.push(id.clone());
+        }
         if *balance == U256::ZERO && previous.is_some_and(|value| value > U256::ZERO) {
             depleted.depleted.push(id.clone());
         }

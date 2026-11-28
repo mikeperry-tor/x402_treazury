@@ -53,6 +53,15 @@ pub(crate) struct InputExclusions {
     pub(crate) unknown: bool,
 }
 
+impl InputExclusions {
+    pub(crate) fn require_readable(&self) -> Result<()> {
+        if !self.unknown {
+            return Ok(());
+        }
+        Err(InputFenceError::UnreadableManifest.into())
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum InputFenceError {
     UnreadableManifest,
@@ -295,7 +304,7 @@ impl Store {
                 .is_some_and(|binding| binding.deadline.is_none());
         // Read exclusions in the same write transaction that acquires ownership.
         let exclusions = self.input_exclusions()?;
-        ensure!(!exclusions.unknown, InputFenceError::UnreadableManifest);
+        exclusions.require_readable()?;
         if let Some(manifest) = &intent.calculation {
             ensure!(
                 !manifest.inputs.is_empty(),
