@@ -363,8 +363,10 @@ groups).
   until the first positive Base credit.
 - **Execution and effect:** Candidate work pages outstanding authorizations (64
   per page, no total-history cap) to verify used nonces or confirmed-chain-time
-  expiry, then commits exact amounts, anchors, endpoint, and evidence
-  atomically with the role change. Retired wallets leave keys and any dust in
+  expiry. Each attempt reads fresh canonical balances before committing exact
+  amounts, anchors, endpoint, and evidence atomically with the role change. The
+  Store can use compatible evidence that advances the anchors without moving
+  either backwards. Retired wallets leave keys and any dust in
   place, stop routine polling and selection, never transfer funds, and stay
   retired (marked disputed if later contradicted). The balance observer can
   record the first Base credit from an accepted successful delivery to a

@@ -104,40 +104,6 @@ impl Store {
         Ok(work)
     }
 
-    pub(crate) fn retirement_cached_view(
-        &self,
-        pool: &str,
-        wallet: &str,
-    ) -> Result<Option<super::super::base::ChainView>> {
-        let Some((_, certificate)) = self.evidence_cache.get(wallet) else {
-            return Ok(None);
-        };
-        let Ok(support) = evidence::check_balance(&self.db, self.evidence_namespace, certificate)
-        else {
-            return Ok(None);
-        };
-        let (_, tolerance) = self.db_retirement_status(pool, wallet)?;
-        let saved: String =
-            self.db
-                .query_row("SELECT balance FROM wallets WHERE id=?1", [wallet], |r| {
-                    r.get(0)
-                })?;
-        let observation = support.observation;
-        if observation.remainder() > tolerance
-            || amount(&saved).ok() != Some(observation.available())
-        {
-            return Ok(None);
-        }
-        Ok(Some(super::super::base::ChainView {
-            anchor: observation.confirmed.anchor.clone(),
-            balances: [(wallet.to_owned(), observation.available())].into(),
-            observations: [(wallet.to_owned(), observation)].into(),
-            balance_certificates: [(wallet.to_owned(), certificate.clone())].into(),
-            resolution_certificates: Default::default(),
-            released: vec![],
-            resolutions: Default::default(),
-        }))
-    }
     pub(crate) fn apply_retirement_tolerance(&mut self, name: &str, tolerance: u64) -> Result<()> {
         ensure!(
             tolerance <= i64::MAX as u64,

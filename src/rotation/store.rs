@@ -1675,17 +1675,20 @@ impl Store {
     /// Chain-only reconciliation. Never admits a payment or promotes a payer.
     pub fn reconcile_pool(&mut self, pool: &str, view: super::base::ChainView) -> Result<()> {
         let retirement_allowed = self.automatic_retirement_allowed();
-        let view = self.prepare_evidence_view(view)?;
-        let tx = self
-            .db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let (view, incompatible) = self.prepare_scoped_evidence(view, false, retirement_allowed)?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.db,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         let depleted = apply_chain_view(
             &tx,
             pool,
             &view,
             self.evidence_namespace,
             true,
-            retirement_allowed,
+            retirement_allowed.then_some(RetirementChecks {
+                incompatible: &incompatible,
+            }),
             &self.funding_changes,
         )?;
         commit_chain_view(tx, pool, &view, &depleted, &mut self.retirement_work)?;
@@ -1753,7 +1756,7 @@ impl Store {
         pool: &str,
         view: super::base::ChainView,
     ) -> Result<()> {
-        self.publish_scoped_view(pool, view).map(|_| ())
+        self.commit_scoped_view(pool, view, false).map(|_| ())
     }
 
     /// Return the effective committed evidence, which may supersede the incoming
@@ -1763,18 +1766,31 @@ impl Store {
         pool: &str,
         view: super::base::ChainView,
     ) -> Result<super::base::ChainView> {
+        self.commit_scoped_view(pool, view, true)
+    }
+
+    fn commit_scoped_view(
+        &mut self,
+        pool: &str,
+        view: super::base::ChainView,
+        retiring: bool,
+    ) -> Result<super::base::ChainView> {
         let retirement_allowed = self.automatic_retirement_allowed();
-        let view = self.prepare_evidence_view(view)?;
-        let tx = self
-            .db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let (view, incompatible) =
+            self.prepare_scoped_evidence(view, retiring, retirement_allowed)?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.db,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         let depleted = apply_chain_view(
             &tx,
             pool,
             &view,
             self.evidence_namespace,
             false,
-            retirement_allowed,
+            retirement_allowed.then_some(RetirementChecks {
+                incompatible: &incompatible,
+            }),
             &self.funding_changes,
         )?;
         commit_chain_view(tx, pool, &view, &depleted, &mut self.retirement_work)?;
@@ -2286,13 +2302,17 @@ fn commit_chain_view(
     Ok(())
 }
 
+struct RetirementChecks<'a> {
+    incompatible: &'a std::collections::BTreeSet<String>,
+}
+
 fn apply_chain_view(
     tx: &Connection,
     pool: &str,
     view: &super::base::ChainView,
     namespace: Uuid,
     complete: bool,
-    retire: bool,
+    retirement: Option<RetirementChecks<'_>>,
     funding_changes: &tokio::sync::Notify,
 ) -> Result<ChainPublication> {
     validate_chain_balances(tx, pool, view, namespace)?;
@@ -2313,7 +2333,15 @@ fn apply_chain_view(
             })
             .collect::<rusqlite::Result<_>>()?
     };
-    publish_chain_balances(tx, pool, view, namespace, retire, &rows, funding_changes)
+    publish_chain_balances(
+        tx,
+        pool,
+        view,
+        namespace,
+        retirement,
+        &rows,
+        funding_changes,
+    )
 }
 
 fn validate_chain_balances(
@@ -2429,7 +2457,7 @@ fn publish_chain_balances(
     pool: &str,
     view: &super::base::ChainView,
     namespace: Uuid,
-    retire: bool,
+    retirement: Option<RetirementChecks<'_>>,
     rows: &[(String, String, String)],
     funding_changes: &tokio::sync::Notify,
 ) -> Result<ChainPublication> {
@@ -2481,7 +2509,9 @@ fn publish_chain_balances(
                 support.observation.available(),
                 funding_changes,
             )?;
-            if retire && capacity::retire_with_support(tx, pool, id, &support, super::base::now()?)?
+            if let Some(checks) = retirement.as_ref()
+                && !checks.incompatible.contains(id)
+                && capacity::retire_with_support(tx, pool, id, &support, super::base::now()?)?
             {
                 let tolerance: String = tx.query_row(
                     "SELECT retirement_tolerance FROM pools WHERE id=?1",

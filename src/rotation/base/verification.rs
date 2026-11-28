@@ -1,6 +1,10 @@
 //! Opaque runtime verification values. Only completed Base acquisition constructs proofs.
 use super::{Anchor, AuthorizationOutcome, PendingAuthorization, evidence::BalanceObservation};
 use std::collections::BTreeMap;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct EvidenceCapture {
@@ -18,6 +22,7 @@ pub struct BalanceCertificate {
     observation: BalanceObservation,
     verified_resolution_anchor: Anchor,
     endpoint_generation: u64,
+    retirement_attempted: Arc<AtomicBool>,
 }
 #[derive(Clone)]
 pub struct ResolutionCertificate {
@@ -53,7 +58,11 @@ impl BalanceCertificate {
             observation,
             verified_resolution_anchor,
             endpoint_generation,
+            retirement_attempted: Arc::new(AtomicBool::new(false)),
         }
+    }
+    pub(crate) fn take_retirement_attempt(&self) -> bool {
+        !self.retirement_attempted.swap(true, Ordering::Relaxed)
     }
     pub(crate) fn capture(&self) -> &EvidenceCapture {
         &self.capture

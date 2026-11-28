@@ -796,9 +796,14 @@ async fn newer_latest_credit_prevents_retirement_during_finality_lag_and_late_pu
         .store
         .scoped_chain_query(&f.pool, vec![job.wallet_id.clone()], vec![])
         .unwrap();
-    let old = f.rpc.view(query.clone()).await.unwrap();
+    let old = f.rpc.view(query).await.unwrap();
+    f.store.prepare_evidence_view(old.clone()).unwrap();
     *f.chain.lock().unwrap() = (101, 7, None);
-    let newer = f.rpc.view(query).await.unwrap();
+    let refreshed = f
+        .store
+        .scoped_chain_query(&f.pool, vec![job.wallet_id.clone()], vec![])
+        .unwrap();
+    let newer = f.rpc.view(refreshed).await.unwrap();
     assert_eq!(
         old.observations[&job.wallet_id].confirmed,
         newer.observations[&job.wallet_id].confirmed
@@ -807,9 +812,6 @@ async fn newer_latest_credit_prevents_retirement_during_finality_lag_and_late_pu
         newer.observations[&job.wallet_id].latest.amount,
         U256::from(7)
     );
-    // Cache publication is independent of the later retirement transaction.
-    // Seed the old zero certificate so an Equal comparison would reuse it.
-    f.store.prepare_evidence_view(old.clone()).unwrap();
     f.store
         .publish_scoped_evidence(&f.pool, newer.clone())
         .unwrap();
@@ -840,6 +842,58 @@ async fn newer_latest_credit_prevents_retirement_during_finality_lag_and_late_pu
             .unwrap(),
         0
     );
+}
+
+#[tokio::test]
+async fn retirement_defers_when_concurrent_proofs_do_not_establish_lineage() -> Result<()> {
+    for newer_height in [101, 112] {
+        let mut f = Fixture::new().await;
+        let job = f.store.funding_jobs()?.remove(0);
+        f.store.record_funding_balance(
+            &job.id,
+            &job.operation_id,
+            &job.wallet_id,
+            &job.recipient,
+            U256::ONE,
+        )?;
+        f.store.db.execute(
+            "UPDATE wallets SET role='RETAINED' WHERE id=?1",
+            [&job.wallet_id],
+        )?;
+        f.store.db.execute(
+            "UPDATE reserve_claims SET wallet_id=NULL WHERE wallet_id=?1",
+            [&job.wallet_id],
+        )?;
+        let query = f.query();
+        *f.chain.lock().unwrap() = (100, 1, None);
+        let earlier = f.rpc.view(query.clone()).await?;
+        *f.chain.lock().unwrap() = (newer_height, 0, Some(100));
+        let later = f.rpc.view(query).await?;
+        f.store.prepare_evidence_view(later)?;
+
+        let error = match f.store.publish_scoped_view(&f.pool, earlier.clone()) {
+            Err(error) => error,
+            Ok(_) => panic!("retirement used evidence without a common verified tip"),
+        };
+        assert_eq!(
+            error.downcast_ref::<EvidenceFailure>(),
+            Some(&EvidenceFailure::CompatibilityRequired)
+        );
+        // Shared publishers can still apply balances and resolutions.
+        f.store.publish_scoped_evidence(&f.pool, earlier.clone())?;
+        f.store.reconcile_pool(&f.pool, earlier.clone())?;
+        f.store.evidence_cache.remove(&job.wallet_id);
+        f.store.publish_scoped_evidence(&f.pool, earlier)?;
+        assert_eq!(
+            f.store
+                .db
+                .query_row("SELECT COUNT(*) FROM wallet_retirements", [], |row| {
+                    row.get::<_, u32>(0)
+                })?,
+            0
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -908,6 +962,23 @@ async fn committed_retirement_discards_demand_from_each_publisher_and_late_compl
             f.store.publish_scoped_evidence(&f.pool, view).unwrap();
         } else {
             f.store.reconcile_pool(&f.pool, view).unwrap();
+        }
+        assert_eq!(
+            f.store.db_retirement_status(&f.pool, &wallet).unwrap().0,
+            "RETAINED"
+        );
+        let query = if scoped {
+            f.store
+                .scoped_chain_query(&f.pool, vec![wallet.clone()], vec![])
+                .unwrap()
+        } else {
+            f.store.chain_query(&f.pool).unwrap()
+        };
+        let fresh = f.rpc.view(query).await.unwrap();
+        if scoped {
+            f.store.publish_scoped_evidence(&f.pool, fresh).unwrap();
+        } else {
+            f.store.reconcile_pool(&f.pool, fresh).unwrap();
         }
         assert_eq!(
             f.store

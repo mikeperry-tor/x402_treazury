@@ -114,15 +114,7 @@ impl ManagedPool {
         let Some(query) = query else {
             return Ok(Progress::Complete);
         };
-        let (pool, id) = (self.pool.clone(), wallet.to_owned());
-        let cached = self
-            .store
-            .call(move |s| s.retirement_cached_view(&pool, &id))
-            .await?;
-        let view = match cached {
-            Some(view) => view,
-            None => self.acquire_view(query).await?,
-        };
+        let view = self.acquire_view(query).await?;
         let (pool, id) = (self.pool.clone(), wallet.to_owned());
         let guard = Arc::new(self.gate.clone().lock_owned().await);
         self.store

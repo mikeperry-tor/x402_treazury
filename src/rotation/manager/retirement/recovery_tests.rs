@@ -48,8 +48,7 @@ async fn concurrent_canonical_publication_owns_retirement_completion_in_both_dir
             let wallet = f.wallet.clone();
             tokio::spawn(async move { pool.retire_wallet(wallet).await })
         };
-        // The response owns the old exact amount before another canonical caller
-        // publishes a newer coherent pair. Scalar demand is deliberately absent.
+        // Both acquisitions capture the same checkpoint before either publishes.
         f.rpc.started.notified().await;
         {
             let mut rpc = f.rpc.state.lock().unwrap();
@@ -74,15 +73,18 @@ async fn concurrent_canonical_publication_owns_retirement_completion_in_both_dir
             .await
             .unwrap();
         f.rpc.release.add_permits(1);
-        assert_eq!(retirement.await.unwrap().unwrap(), newer_latest_high);
+        let error = retirement.await.unwrap().unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<crate::rotation::base::evidence::EvidenceFailure>(),
+            Some(&crate::rotation::base::evidence::EvidenceFailure::CompatibilityRequired)
+        );
         assert_eq!(f.role(), "RETAINED");
         let wallet = f.wallet.clone();
-        assert_eq!(
+        assert!(
             f.store
                 .call(move |s| Ok(s.retirement_requested(&wallet)))
                 .await
-                .unwrap(),
-            !newer_latest_high
+                .unwrap()
         );
 
         tokio::time::pause();
@@ -95,11 +97,8 @@ async fn concurrent_canonical_publication_owns_retirement_completion_in_both_dir
         if newer_latest_high {
             let calls = f.counts();
             assert!(f.pool.retire_wallet(f.wallet.clone()).await.unwrap());
-            assert_eq!(
-                f.counts(),
-                calls,
-                "newer latest-high evidence completed demand"
-            );
+            assert_eq!(f.role(), "RETAINED");
+            assert_eq!(f.counts().1, calls.1 + 2);
         } else {
             {
                 let mut rpc = f.rpc.state.lock().unwrap();
@@ -341,6 +340,61 @@ async fn transient_publication_lock_retains_original_authorization_and_retry() {
     );
     drop(db);
     f.close().await;
+}
+
+#[tokio::test]
+async fn retry_after_blocked_retirement_write_checks_for_intervening_credit() {
+    for credited in [true, false] {
+        let f = Fixture::new(1_000, true, true, 0).await;
+        let (group, wallet) = (f.pool.pool.clone(), f.wallet.clone());
+        f.store
+            .call(move |s| s.finish_balance(&group, &wallet, Some(U256::ZERO)))
+            .await
+            .unwrap();
+        f.rpc.state.lock().unwrap().block_latest_balance = true;
+        let retirement = {
+            let pool = f.pool.clone();
+            let wallet = f.wallet.clone();
+            tokio::spawn(async move { pool.retire_wallet(wallet).await })
+        };
+        f.rpc.started.notified().await;
+        let db = f.db();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        f.rpc.state.lock().unwrap().block_latest_balance = false;
+        f.rpc.release.add_permits(1);
+        let error = retirement.await.unwrap().unwrap_err();
+        assert!(crate::rotation::store::inventory::transient_read(&error));
+        db.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(f.role(), "RETAINED");
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM wallet_retirements", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+
+        let calls = f.counts();
+        {
+            let mut rpc = f.rpc.state.lock().unwrap();
+            rpc.head = 300;
+            rpc.latest = if credited { 2_000 } else { 0 };
+        }
+        let due = proof_due(&f).await;
+        tokio::time::pause();
+        tokio::time::advance(due.saturating_duration_since(tokio::time::Instant::now())).await;
+        assert!(f.pool.retire_wallet(f.wallet.clone()).await.unwrap());
+        assert_eq!(f.counts().1, calls.1 + 2);
+        assert_eq!(f.role(), if credited { "RETAINED" } else { "RETIRED" });
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM wallet_retirements", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            i64::from(!credited)
+        );
+        tokio::time::resume();
+        drop(db);
+        f.close().await;
+    }
 }
 
 #[tokio::test]

@@ -957,8 +957,22 @@ impl Store {
     /// financial support is separately committed with each durable disposition.
     pub(crate) fn prepare_evidence_view(
         &mut self,
-        mut view: crate::rotation::base::ChainView,
+        view: crate::rotation::base::ChainView,
     ) -> Result<crate::rotation::base::ChainView> {
+        self.prepare_scoped_evidence(view, false, false)
+            .map(|(view, _)| view)
+    }
+
+    pub(super) fn prepare_scoped_evidence(
+        &mut self,
+        mut view: crate::rotation::base::ChainView,
+        retiring: bool,
+        claim_retirement: bool,
+    ) -> Result<(
+        crate::rotation::base::ChainView,
+        std::collections::BTreeSet<String>,
+    )> {
+        let mut incompatible = std::collections::BTreeSet::new();
         // Validate all cross-map bindings before any contradiction can invalidate
         // durable evidence. A malformed view is not proof of a chain conflict.
         for (attempt, certificate) in &view.resolution_certificates {
@@ -996,6 +1010,9 @@ impl Store {
                 "balance_certificate_binding_mismatch"
             );
             check_balance_integrity(&self.db, self.evidence_namespace, incoming)?;
+            if claim_retirement && !incoming.take_retirement_attempt() {
+                incompatible.insert(wallet.clone());
+            }
 
             let saved = self
                 .evidence_cache
@@ -1011,15 +1028,34 @@ impl Store {
                     .is_ok()
                 })
                 .cloned();
+            let mut comparator = None;
             if let Some((_, saved)) = saved {
                 let order = self.compare_cached_balance_or_invalidate(
                     wallet,
                     observation,
                     saved.observation(),
                 )?;
-                if order != std::cmp::Ordering::Greater
-                    && check_balance(&self.db, self.evidence_namespace, &saved).is_ok()
+                if !retirement_compatible(order, incoming, &saved) {
+                    ensure!(!retiring, EvidenceFailure::CompatibilityRequired);
+                    incompatible.insert(wallet.clone());
+                    let incoming_tip = incoming.observation().latest.anchor.height;
+                    let saved_tip = saved.observation().latest.anchor.height;
+                    // Keep the highest observed latest anchor for the next
+                    // acquisition, even when balance publication uses finality order.
+                    comparator = Some(if incoming_tip > saved_tip {
+                        incoming.clone()
+                    } else {
+                        saved.clone()
+                    });
+                }
+                let use_saved = order.is_lt();
+                if use_saved
+                    && (retiring
+                        || check_balance(&self.db, self.evidence_namespace, &saved).is_ok())
                 {
+                    if claim_retirement && !saved.take_retirement_attempt() {
+                        incompatible.insert(wallet.clone());
+                    }
                     *incoming = saved;
                     view.observations
                         .insert(wallet.clone(), incoming.observation().clone());
@@ -1028,9 +1064,10 @@ impl Store {
                 }
             }
             check_balance(&self.db, self.evidence_namespace, incoming)?;
+            let comparator = comparator.unwrap_or_else(|| incoming.clone());
             self.evidence_order = self.evidence_order.saturating_add(1);
             self.evidence_cache
-                .insert(wallet.clone(), (self.evidence_order, incoming.clone()));
+                .insert(wallet.clone(), (self.evidence_order, comparator));
             // A wakeup grants no authority; the waiter rechecks under its group
             // gate after this accepted store job has finished.
             let pool: String =
@@ -1049,8 +1086,43 @@ impl Store {
                 self.evidence_cache.remove(&oldest);
             }
         }
-        Ok(view)
+        Ok((view, incompatible))
     }
+}
+
+fn retirement_compatible(
+    order: std::cmp::Ordering,
+    incoming: &crate::rotation::base::BalanceCertificate,
+    saved: &crate::rotation::base::BalanceCertificate,
+) -> bool {
+    let observation = incoming.observation();
+    let previous = saved.observation();
+    let latest_order = observation
+        .latest
+        .anchor
+        .height
+        .cmp(&previous.latest.anchor.height);
+    if order.is_lt() && latest_order.is_gt() || order.is_gt() && latest_order.is_lt() {
+        return false;
+    }
+    let (newer, older) = if order.is_lt() {
+        (saved, incoming)
+    } else {
+        (incoming, saved)
+    };
+    let older_tip = &older.observation().latest.anchor;
+    let newer_confirmation = &newer.observation().confirmed.anchor;
+    if newer_confirmation.height == older_tip.height && newer_confirmation != older_tip {
+        return false;
+    }
+    let capture = newer.capture();
+    &newer.observation().latest.anchor == older_tip
+        || newer_confirmation == older_tip
+        || capture.checkpoint.as_ref() == Some(older_tip)
+        || capture
+            .previous
+            .as_ref()
+            .is_some_and(|view| &view.latest.anchor == older_tip)
 }
 
 fn bump_generation(db: &Connection, kind: &str, scope: &str) -> Result<()> {
