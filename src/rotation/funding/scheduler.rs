@@ -963,11 +963,14 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
             std::time::Duration::from_secs(rand::rng().random_range(range.clone()))
         };
         let poll_interval = std::time::Duration::from_secs(self.poll_seconds.max(1));
-        let mut explicit_due = matches!(mode, Mode::Bootstrap | Mode::Explicit)
-            .then(|| tokio::time::Instant::now() + poll_interval);
+        let mut explicit_due =
+            (mode == Mode::Explicit).then(|| tokio::time::Instant::now() + poll_interval);
         // Configuration is immutable for this owner. Current store restrictions,
         // group enablement, cap and exact claim are rechecked on every commit.
-        for name in allocation_groups.iter().filter(|_| mode != Mode::Serving) {
+        for name in allocation_groups
+            .iter()
+            .filter(|_| matches!(mode, Mode::Once | Mode::Explicit))
+        {
             if stop.is_cancelled() {
                 return Ok(());
             }
@@ -975,11 +978,7 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
             if self
                 .store
                 .call_retrying(move |s| {
-                    let allocation = match mode {
-                        Mode::Serving => Ok(()),
-                        Mode::Bootstrap => s.fill_bootstrap_vacancies(&name),
-                        Mode::Once | Mode::Explicit => s.fill_funding_vacancies(&name),
-                    };
+                    let allocation = s.fill_funding_vacancies(&name);
                     let report = s.report_blocked_reserves(&name);
                     allocation.and(report)
                 })
@@ -1034,10 +1033,7 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
                     let name = name.clone();
                     if self
                         .store
-                        .call_retrying(move |s| match mode {
-                            Mode::Bootstrap => s.fill_bootstrap_vacancies(&name),
-                            _ => s.fill_funding_vacancies(&name),
-                        })
+                        .call_retrying(move |s| s.fill_funding_vacancies(&name))
                         .await
                         .is_err()
                     {
@@ -1172,8 +1168,12 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
                                 &job,
                             )?
                         {
-                            source.cursor.0.clear();
-                            source.exhausted = false;
+                            if once {
+                                source.cursor.0.clear();
+                                source.exhausted = false;
+                            } else {
+                                source.exhausted = true;
+                            }
                             source.pass_due = clock.now();
                         }
                     }
@@ -1329,7 +1329,21 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
             let upper = lane.through;
             let page = self
                 .store
-                .call_retrying(move |s| s.funding_work_page(&after, upper))
+                .call_retrying(move |s| {
+                    s.funding_work_page(&after, upper)?
+                        .into_iter()
+                        .map(|entry| {
+                            let selected = match &entry.1 {
+                                Ok(work) if s.bootstrap_group_selected(&work.job.pool_name) => {
+                                    s.bootstrap_job_selected(&work.job.id)?
+                                }
+                                Ok(_) => false,
+                                Err(_) => false,
+                            };
+                            Ok((entry, selected))
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })
                 .await;
             let Some(page) = read_result(page, &mut lane.read_failure)? else {
                 lane.pass_due = clock.after_poll(self.poll_seconds.max(1));
@@ -1355,13 +1369,13 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
         &self,
         lane: &mut LaneInventory,
         pending: &mut VecDeque<Pending>,
-        page: Vec<crate::rotation::store::scheduling::FundingEntry>,
+        page: Vec<(crate::rotation::store::scheduling::FundingEntry, bool)>,
         refills: &ServingRefills,
         clock: &TickClock,
         (health_after, once): (u64, bool),
     ) -> Result<()> {
         let kind = lane.kind;
-        for (id, entry) in page {
+        for ((id, entry), bootstrap_selected) in page {
             let FundingWork { job, facts } = match entry {
                 Ok(work) => work,
                 Err(fault) => {
@@ -1385,6 +1399,7 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
             };
             if let Some((job, facts)) = work {
                 let selected = self.new_funding_selected(&job.pool_name)
+                    && bootstrap_selected
                     && !matches!(
                         refills.groups.get(&job.pool_name),
                         Some(GroupRefill::Deferred)
@@ -1570,15 +1585,34 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
                 Pending::Credit(job, preparing) => {
                     flight.credit_active += 1;
                     let reader = reader.clone();
+                    let store = self.store.clone();
                     let stop = stop.clone();
+                    let scoped = self.allocation_selection.is_some();
                     flight.reads.push(
                         async move {
-                            let observation = reader
-                                .credit_observation_until(job.clone(), preparing, stop)
-                                .await;
-                            let result = Ok(observation.map_or(Observation::None, |observed| {
-                                Observation::Credit(observed, preparing)
-                            }));
+                            let result = async {
+                                if scoped && preparing {
+                                    let (id, operation) =
+                                        (job.id.clone(), job.operation_id.clone());
+                                    let observe = store
+                                        .call_retrying(move |s| {
+                                            Ok(s.bootstrap_job_selected(&id)?
+                                                || s.funding_work_facts(&id, &operation)?
+                                                    .credit_needed())
+                                        })
+                                        .await?;
+                                    if !observe {
+                                        return Err(crate::rotation::store::bootstrap::BootstrapFundingPaused.into());
+                                    }
+                                }
+                                Ok(reader
+                                    .credit_observation_until(job.clone(), preparing, stop)
+                                    .await
+                                    .map_or(Observation::None, |observed| {
+                                        Observation::Credit(observed, preparing)
+                                    }))
+                            }
+                            .await;
                             Completed::Work(Box::new(Completion { job, kind, result }))
                         }
                         .boxed(),
@@ -1785,6 +1819,8 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
             &details,
         );
         let (id, operation) = (request.id.clone(), request.operation_id.clone());
+        let selected_pool = self.new_funding_selected(&request.pool_name);
+        let deferred_participant = self.bootstrap_participants.contains(&request.pool_name);
         let current = self
             .store
             .call_retrying(move |s| {
@@ -1793,15 +1829,18 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
                 }
                 let job = s.funding_job(&id)?.context("funding job missing")?;
                 let facts = s.funding_work_facts(&id, &operation)?;
-                Ok(Some((job, facts)))
+                let selected = selected_pool
+                    && s.bootstrap_job_selected(&id)?
+                    && (!deferred_participant || s.bootstrap_funding_active(&job.pool_id)?);
+                Ok(Some((job, facts, selected)))
             })
             .await?;
-        if let Some((job, facts)) = current {
+        if let Some((job, facts, selected)) = current {
             self.publish_health(
                 lease,
                 &job,
                 Kind::Status,
-                applicable_work(&facts, self.new_funding_selected(&job.pool_name)),
+                applicable_work(&facts, selected),
                 instant,
             )
             .await?;
@@ -1858,6 +1897,19 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
             }
             Err(error) => Err(error),
         };
+        if result.as_ref().is_err_and(|error| {
+            error.is::<crate::rotation::store::bootstrap::BootstrapFundingPaused>()
+        }) {
+            lease.state.lock().expect("funding schedule lock").complete(
+                (&job.id, &job.operation_id),
+                kind,
+                clock.ceil_epoch(tokio::time::Instant::now()),
+                RetrySchedule::Poll(self.poll_seconds, false),
+                None,
+                None,
+            );
+            return Ok(None);
+        }
         let phase = match kind {
             Kind::Credit if preparing => FundingPhase::Quoted,
             Kind::Credit => FundingPhase::VerifyingCredit,
@@ -1873,6 +1925,7 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
             job.wallet_id.clone(),
         );
         let new_funding_selected = self.new_funding_selected(&job.pool_name);
+        let deferred_participant = self.bootstrap_participants.contains(&job.pool_name);
         let completion = self
             .store
             .call_retrying(move |s| {
@@ -1887,6 +1940,9 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
                 s.finish_funding_if_proven(&id, &operation)?;
                 let current = s.funding_job(&id)?.context("funding job missing")?;
                 let facts = s.funding_work_facts(&id, &operation)?;
+                let new_funding_selected = new_funding_selected
+                    && s.bootstrap_job_selected(&id)?
+                    && (!deferred_participant || s.bootstrap_funding_active(&current.pool_id)?);
                 let needs_credit = preparation_credit_needed(&facts, new_funding_selected);
                 let prepared_for_submission = successful
                     && prepared

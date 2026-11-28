@@ -1,8 +1,8 @@
 //! Catalog-free initial funding, using the ordinary durable worker and owner.
 use super::*;
 use crate::rotation::store::{
-    StoreHandle,
-    bootstrap::{GROUP_PAGE, StartupClaim, StartupDisposition},
+    AllocationKind, Store, StoreHandle,
+    bootstrap::{GROUP_PAGE, StartupClaim, StartupDisposition, StartupPath, startup_local_error},
 };
 
 #[derive(Serialize)]
@@ -22,45 +22,78 @@ pub struct BootstrapBalance {
     pub balance_estimate_usdc: String,
 }
 
+type CapturedClaims = BTreeMap<String, Vec<StartupClaim>>;
+
+#[derive(Default)]
+struct StartupProgress {
+    pending: CapturedClaims,
+    completed: Vec<String>,
+    obstructed: BTreeMap<String, GroupObstruction>,
+}
+
+#[derive(Debug)]
+enum GroupObstruction {
+    Disabled,
+    Damaged,
+    Funding(Vec<(String, &'static str)>),
+}
+
 async fn bootstrap_summary(
     store: &StoreHandle,
-    names: &BTreeSet<String>,
-    captured: &BTreeMap<String, Vec<StartupClaim>>,
+    captured: &CapturedClaims,
+    mut progress: StartupProgress,
 ) -> Result<BootstrapSummary> {
     let mut summary = BootstrapSummary {
         schema_version: 3,
         serving_ready_groups: Vec::new(),
         inventory_ready_groups: Vec::new(),
-        captured_completed_groups: names.iter().cloned().collect(),
+        captured_completed_groups: Vec::new(),
         incomplete_captured_jobs: Vec::new(),
         balance_estimates: Vec::new(),
     };
-    let names: Vec<_> = names.iter().cloned().collect();
-    for page in names.chunks(GROUP_PAGE) {
-        let page = page.to_vec();
-        for group in store.call(move |s| s.startup_groups(&page)).await? {
-            let claims = captured
-                .get(&group.name)
-                .context("bootstrap captured claims missing")?
-                .clone();
-            let pool = group.pool.clone();
-            for (wallet_type, balance_estimate_usdc) in store
-                .call(move |s| s.startup_claim_balances(&pool, &claims))
-                .await?
-            {
-                summary.balance_estimates.push(BootstrapBalance {
-                    wallet_name: group.name.clone(),
-                    wallet_type,
-                    balance_estimate_usdc,
-                });
+    for name in progress.completed {
+        let claims = captured[&name].clone();
+        let query = name.clone();
+        let result = store
+            .call(move |s| {
+                let group = s.startup_group(&query)?;
+                let balances = s.startup_claim_balances(&group.pool, &claims)?;
+                Ok((group, balances))
+            })
+            .await;
+        let (group, balances) = match result {
+            Ok(result) => result,
+            Err(error) if startup_local_error(&error) => {
+                progress.obstructed.insert(name, GroupObstruction::Damaged);
+                continue;
             }
-            if group.serving_ready {
-                summary.serving_ready_groups.push(group.name.clone());
-            }
-            if group.inventory_ready {
-                summary.inventory_ready_groups.push(group.name);
-            }
+            Err(error) => return Err(error),
+        };
+        if !group.enabled {
+            progress.obstructed.insert(name, GroupObstruction::Disabled);
+            continue;
         }
+        for (wallet_type, balance_estimate_usdc) in balances {
+            summary.balance_estimates.push(BootstrapBalance {
+                wallet_name: name.clone(),
+                wallet_type,
+                balance_estimate_usdc,
+            });
+        }
+        if group.serving_ready {
+            summary.serving_ready_groups.push(name.clone());
+        }
+        if group.inventory_ready {
+            summary.inventory_ready_groups.push(name.clone());
+        }
+        summary.captured_completed_groups.push(name);
+    }
+    if !progress.obstructed.is_empty() {
+        return Err(StartupObstructed {
+            completed: summary.captured_completed_groups,
+            obstructed: progress.obstructed,
+        }
+        .into());
     }
     Ok(summary)
 }
@@ -142,7 +175,13 @@ impl Deployment {
             "wallet bootstrap requires at least one managed wallet"
         );
         let initialized = self
-            .initialize_wallets(env, Default::default(), Some(&names), &BTreeSet::new())
+            .initialize_wallets_for(
+                env,
+                Default::default(),
+                Some(&names),
+                &BTreeSet::new(),
+                WalletInitMode::Bootstrap,
+            )
             .await?;
         let stop = CancellationToken::new();
         let _cancel_on_drop = stop.clone().drop_guard();
@@ -161,6 +200,7 @@ impl InitializedWallets {
             wallets,
             runtime,
             managed_pools,
+            ..
         } = self;
         drop(wallets);
         drop(managed_pools);
@@ -177,6 +217,7 @@ async fn supervise(
         wallets,
         runtime,
         managed_pools,
+        bootstrap_obstructions,
     } = initialized;
     // No paid clients or pool gates are needed. Drop their store handles before
     // closing the owner, whose close waits for the store worker to drain.
@@ -190,7 +231,9 @@ async fn supervise(
         }
     };
     let store = treasury.owner.store_handle();
-    let captured = match capture_startup(&store, &names).await {
+    // Keep failed setup names in the report and outside the captured funding set.
+    let capturable = names.difference(&bootstrap_obstructions).cloned().collect();
+    let captured = match capture_startup(&store, &capturable).await {
         Ok(captured) => captured,
         Err(error) => {
             drop(store);
@@ -198,22 +241,24 @@ async fn supervise(
             return Err(error);
         }
     };
-    let initial = check_startup(&store, &names, &captured, true).await;
-    if !matches!(initial, Ok(false)) {
-        let summary = match initial {
-            Ok(_) => bootstrap_summary(&store, &names, &captured).await,
-            Err(error) => Err(error),
-        };
-        drop(store);
-        ManagedRuntime::Treasury(treasury).close().await?;
-        if summary.is_ok() {
-            tracing::info!(
-                wallets = names.len(),
-                "Initial managed capacity bootstrap already complete"
-            );
+    match poll_startup(&store, &names, &captured, true, Some(&stop)).await {
+        Ok(initial) if !initial.pending.is_empty() => {}
+        result => {
+            let summary = match result {
+                Ok(progress) => bootstrap_summary(&store, &captured, progress).await,
+                Err(error) => Err(error),
+            };
+            drop(store);
+            ManagedRuntime::Treasury(treasury).close().await?;
+            if summary.is_ok() {
+                tracing::info!(
+                    wallets = names.len(),
+                    "Initial managed capacity bootstrap already complete"
+                );
+            }
+            return summary;
         }
-        return summary;
-    }
+    };
     let TreasuryRuntime {
         owner,
         funding: (commands, sender, worker),
@@ -225,12 +270,33 @@ async fn supervise(
         "Explicit wallet bootstrap waiting for captured initial USDC credit"
     );
     let monitored_names = names.clone();
+    let monitor_stop = stop.clone();
     let monitor = async move {
         let mut next_progress = tokio::time::Instant::now();
         loop {
             let progress = tokio::time::Instant::now() >= next_progress;
-            if check_startup(&store, &monitored_names, &captured, progress).await? {
-                return bootstrap_summary(&store, &monitored_names, &captured).await;
+            let status = poll_startup(
+                &store,
+                &monitored_names,
+                &captured,
+                progress,
+                Some(&monitor_stop),
+            )
+            .await?;
+            if status.pending.is_empty() {
+                // A parked group can gain credit or a new path while the
+                // remaining groups finish. Read it again before stopping workers.
+                let final_status = poll_startup(
+                    &store,
+                    &monitored_names,
+                    &captured,
+                    false,
+                    Some(&monitor_stop),
+                )
+                .await?;
+                if final_status.pending.is_empty() {
+                    return bootstrap_summary(&store, &captured, final_status).await;
+                }
             }
             if progress {
                 next_progress = tokio::time::Instant::now() + Duration::from_secs(60);
@@ -254,160 +320,289 @@ async fn supervise(
     Ok(summary)
 }
 
-async fn capture_startup(
-    store: &StoreHandle,
-    names: &BTreeSet<String>,
-) -> Result<BTreeMap<String, Vec<StartupClaim>>> {
+async fn capture_startup(store: &StoreHandle, names: &BTreeSet<String>) -> Result<CapturedClaims> {
     let mut captured = BTreeMap::new();
     let names: Vec<_> = names.iter().cloned().collect();
     for page in names.chunks(GROUP_PAGE) {
         let page = page.to_vec();
-        for group in store.call(move |s| s.startup_groups(&page)).await? {
-            captured.insert(group.name, group.claims);
-        }
+        captured.extend(
+            store
+                .call(move |s| {
+                    let mut captured = Vec::with_capacity(page.len());
+                    for name in page {
+                        match s
+                            .startup_pool(&name)
+                            .and_then(|(pool, _)| s.startup_claims(&pool))
+                        {
+                            Ok(claims) => captured.push((name, claims)),
+                            Err(error) if startup_local_error(&error) => {}
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    Ok(captured)
+                })
+                .await?,
+        );
     }
     Ok(captured)
 }
 
-/// Explicit bootstrap checks only its captured destination jobs, without waiting
-/// for their source-only backlog.
+enum GroupProgress {
+    Pending {
+        pool: String,
+        claims: Vec<StartupClaim>,
+        vacancies: Vec<AllocationKind>,
+    },
+    Completed,
+    Obstructed(GroupObstruction),
+}
+
+async fn poll_startup(
+    store: &StoreHandle,
+    names: &BTreeSet<String>,
+    captured: &CapturedClaims,
+    log_progress: bool,
+    funding: Option<&CancellationToken>,
+) -> Result<StartupProgress> {
+    let mut progress = StartupProgress::default();
+    let names: Vec<_> = names.iter().collect();
+    for page in names.chunks(GROUP_PAGE) {
+        let page: Vec<_> = page
+            .iter()
+            .map(|&name| (name.clone(), captured.get(name).cloned()))
+            .collect();
+        let funding = funding.cloned();
+        let statuses = store
+            .call_retrying(move |s| {
+                let mut statuses = page
+                    .into_iter()
+                    .map(|(name, claims)| {
+                        let status =
+                            match assess_startup_group(s, &name, claims.as_deref(), log_progress) {
+                                Ok(status) => status,
+                                Err(error) if startup_local_error(&error) => {
+                                    GroupProgress::Obstructed(GroupObstruction::Damaged)
+                                }
+                                Err(error) => return Err(error),
+                            };
+                        Ok((name, status))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                if let Some(stop) = funding {
+                    s.update_bootstrap_selection(statuses.iter().map(|(name, status)| {
+                        (
+                            name.as_str(),
+                            match status {
+                                GroupProgress::Pending { claims, .. } => Some(claims.as_slice()),
+                                _ => None,
+                            },
+                        )
+                    }));
+                    for (name, status) in &mut statuses {
+                        let GroupProgress::Pending { pool, vacancies, .. } = status else {
+                            continue;
+                        };
+                        let allocation = vacancies.iter().try_for_each(|&kind| {
+                            ensure!(!stop.is_cancelled(), "wallet bootstrap interrupted. Funding progress remains saved");
+                            s.allocate_capacity_kind(pool, kind, true).map(|_| ())
+                        });
+                        match allocation {
+                            Ok(()) => {}
+                            Err(error) if crate::rotation::store::database_busy(&error) => {
+                                tracing::debug!(wallet=%name, "Bootstrap reserve allocation is waiting for wallet storage");
+                                break;
+                            }
+                            Err(error) if startup_local_error(&error) => {
+                                s.update_bootstrap_selection([(name.as_str(), None)]);
+                                *status = GroupProgress::Obstructed(GroupObstruction::Damaged);
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                }
+                Ok(statuses)
+            })
+            .await?;
+        for (name, status) in statuses {
+            match status {
+                GroupProgress::Completed => progress.completed.push(name),
+                GroupProgress::Pending { claims, .. } => {
+                    progress.pending.insert(name, claims);
+                }
+                GroupProgress::Obstructed(reason) => {
+                    progress.obstructed.insert(name, reason);
+                }
+            }
+        }
+    }
+    Ok(progress)
+}
+
+fn assess_startup_group(
+    store: &Store,
+    name: &str,
+    claims: Option<&[StartupClaim]>,
+    log_progress: bool,
+) -> Result<GroupProgress> {
+    let Some(claims) = claims else {
+        return Ok(GroupProgress::Obstructed(GroupObstruction::Damaged));
+    };
+    let (pool, enabled) = store.startup_pool(name)?;
+    if !enabled {
+        return Ok(GroupProgress::Obstructed(GroupObstruction::Disabled));
+    }
+    let mut pending = Vec::new();
+    let mut vacancies = Vec::new();
+    let mut blocked = Vec::new();
+    let mut viable = false;
+    for claim in claims {
+        let (effective, job) = store.startup_claim_resolution(&pool, claim)?;
+        if let Some(job) = job {
+            let path = store.startup_resolved_path(&pool, &effective.slot, &job)?;
+            match path.disposition() {
+                StartupDisposition::DestinationReady => continue,
+                StartupDisposition::Obstructed(reason) => blocked.push((job, reason)),
+                StartupDisposition::Actionable
+                    if !path.facts.accepted_quote
+                        && path
+                            .job
+                            .recipient
+                            .parse::<alloy_primitives::Address>()
+                            .is_err() =>
+                {
+                    blocked.push((job, "destination_support_requires_review"));
+                    continue;
+                }
+                _ => viable = true,
+            }
+            if log_progress {
+                log_startup_path(name, &path);
+            }
+        } else {
+            viable = true;
+            let kind = match effective.slot.as_str() {
+                "small" => AllocationKind::Small,
+                "large" => AllocationKind::Large,
+                _ => unreachable!("validated reserve slot"),
+            };
+            vacancies.push(kind);
+        }
+        pending.push(effective);
+    }
+    Ok(if viable {
+        GroupProgress::Pending {
+            pool,
+            claims: pending,
+            vacancies,
+        }
+    } else if !blocked.is_empty() {
+        GroupProgress::Obstructed(GroupObstruction::Funding(blocked))
+    } else {
+        GroupProgress::Completed
+    })
+}
+
+#[cfg(test)]
 async fn check_startup(
     store: &StoreHandle,
     names: &BTreeSet<String>,
-    captured: &BTreeMap<String, Vec<StartupClaim>>,
+    captured: &CapturedClaims,
     progress: bool,
 ) -> Result<bool> {
-    let names: Vec<_> = names.iter().cloned().collect();
-    let mut all_ready = true;
-    for page in names.chunks(GROUP_PAGE) {
-        let page = page.to_vec();
-        let groups = store.call(move |s| s.startup_groups(&page)).await?;
-        for group in groups {
-            ensure!(group.enabled, "bootstrap group disabled");
-            let claims = captured.get(&group.name).unwrap_or(&group.claims).clone();
-            let pool = group.pool.clone();
-            let query_claims = claims.clone();
-            let paths = store
-                .call(move |s| s.startup_claim_paths(&pool, &query_claims))
-                .await?;
-            let PathAssessment {
-                path_count,
-                pending,
-                actionable,
-            } = assess_startup_paths(paths, &group, progress);
-            if path_count == claims.len() && pending == 0 {
-                continue;
-            }
-            all_ready = false;
-            if !actionable && pending > 0 {
-                let name = group.name.clone();
-                if let Some(obstructions) = store
-                    .call(move |s| s.startup_obstruction(&name, &claims))
-                    .await?
-                {
-                    return Err(StartupObstructed {
-                        group: group.name,
-                        obstructions,
-                    }
-                    .into());
-                }
-            }
-            // No job rows is incomplete, never an impossibility proof. Enabled
-            // vacant claims remain part of this structural query.
-        }
+    let status = poll_startup(store, names, captured, progress, None).await?;
+    if !status.pending.is_empty() {
+        return Ok(false);
     }
-    Ok(all_ready)
-}
-struct PathAssessment {
-    path_count: usize,
-    pending: usize,
-    actionable: bool,
+    if status.obstructed.is_empty() {
+        return Ok(true);
+    }
+    Err(StartupObstructed {
+        completed: status.completed,
+        obstructed: status.obstructed,
+    }
+    .into())
 }
 
-fn assess_startup_paths(
-    paths: Vec<crate::rotation::store::bootstrap::StartupPath>,
-    group: &crate::rotation::store::bootstrap::StartupGroup,
-    progress: bool,
-) -> PathAssessment {
-    let mut path_count = 0;
-    let mut pending = 0;
-    let mut actionable = false;
-    let mut logged = 0;
-    for path in paths {
-        path_count += 1;
-        let disposition = path.disposition();
-        if disposition == StartupDisposition::DestinationReady {
-            continue;
-        }
-        pending += 1;
-        actionable |= !matches!(disposition, StartupDisposition::Obstructed(_));
-        if progress && logged < 8 {
-            logged += 1;
-            let waiting_for = if path.facts.source_closed
-                && path.facts.source_submission.as_deref() == Some("EXPIRED")
-            {
-                "replacement funding after verified source expiry"
-            } else if path.facts.refund_observation_needed() {
-                "Zcash source and refund evidence"
-            } else if path.facts.provider_refunded {
-                "replacement funding under current authority"
-            } else if path.facts.provider_failed {
-                "NEAR refund outcome; provider checks continue"
-            } else {
-                "initial USDC credit"
-            };
-            tracing::info!(wallet=%group.name,size=%path.wallet_type,status=?path.job.phase,waiting_for,"Bootstrap funding in progress");
-            tracing::debug!(wallet=%group.name,job_id=%path.job.id,phase=?path.job.phase,disposition=?disposition,source_submission=path.facts.source_submission.as_deref(),"Bootstrap funding observation details");
-        }
-    }
-    PathAssessment {
-        path_count,
-        pending,
-        actionable,
-    }
+fn log_startup_path(name: &str, path: &StartupPath) {
+    let waiting_for =
+        if path.facts.source_closed && path.facts.source_submission.as_deref() == Some("EXPIRED") {
+            "replacement funding after verified source expiry"
+        } else if path.facts.refund_observation_needed() {
+            "Zcash source and refund evidence"
+        } else if path.facts.provider_refunded {
+            "replacement funding under current authority"
+        } else if path.facts.provider_failed {
+            "NEAR refund outcome"
+        } else {
+            "initial USDC credit"
+        };
+    tracing::info!(wallet=%name,size=%path.wallet_type,status=?path.job.phase,waiting_for,"Bootstrap funding in progress");
+    tracing::debug!(wallet=%name,job_id=%path.job.id,phase=?path.job.phase,disposition=?path.disposition(),source_submission=path.facts.source_submission.as_deref(),"Bootstrap funding observation details");
 }
 
 #[derive(Debug)]
 struct StartupObstructed {
-    group: String,
-    obstructions: Vec<(String, &'static str)>,
+    completed: Vec<String>,
+    obstructed: BTreeMap<String, GroupObstruction>,
 }
 impl std::fmt::Display for StartupObstructed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "wallet {}: startup incomplete;", self.group)?;
-        for (job, reason) in &self.obstructions {
-            let explanation = match *reason {
-                "treasury_insufficient_spendable_funds" => {
-                    "the treasury has insufficient spendable ZEC; fund it and allow confirmations before retrying"
+        let completed = if self.completed.is_empty() {
+            "none".to_owned()
+        } else {
+            self.completed.join(", ")
+        };
+        write!(
+            f,
+            "Wallet bootstrap incomplete. Completed groups are {completed}. The following groups are obstructed."
+        )?;
+        for (group, obstruction) in &self.obstructed {
+            write!(f, " {group}.")?;
+            let obstructions = match obstruction {
+                GroupObstruction::Disabled => {
+                    write!(f, " The bootstrap group is disabled.")?;
+                    continue;
                 }
-                "funding_disabled" | "funding_group_disabled" => {
-                    "funding is disabled; check the deployment funding and wallet settings"
+                GroupObstruction::Damaged => {
+                    write!(f, " Saved wallet or funding records require review.")?;
+                    continue;
                 }
-                "qualification_funding_denied" => {
-                    "this qualification run does not authorize funding"
-                }
-                "funding_policy_requires_review" => {
-                    "funding was blocked by cost, amount or authentication policy; review the configured funding limits and credentials"
-                }
-                "funding_evidence_requires_review" | "destination_support_requires_review" => {
-                    "saved funding evidence is inconsistent and requires operator review"
-                }
-                "funding_outcome_requires_review" => {
-                    "the swap failed, was refunded or has an uncertain outcome; operator review is required"
-                }
-                "preparation_or_swap_requires_review" => {
-                    "transaction preparation or swap completion is unresolved; operator review is required"
-                }
-                "completed_uncredited_reserve_requires_replacement" => {
-                    "a completed reserve has no USDC credit; start serve to allow automatic reserve replacement"
-                }
-                _ => "funding cannot proceed; inspect the saved funding state",
+                GroupObstruction::Funding(obstructions) => obstructions,
             };
-            write!(f, " {explanation} (job={job}, reason={reason});")?;
+            for (job, reason) in obstructions {
+                let explanation = match *reason {
+                    "treasury_insufficient_spendable_funds" => {
+                        "The treasury has insufficient spendable ZEC. Fund it and allow confirmations before retrying"
+                    }
+                    "funding_disabled" | "funding_group_disabled" => {
+                        "Funding is disabled. Check the deployment funding and wallet settings"
+                    }
+                    "qualification_funding_denied" => {
+                        "This qualification run does not authorize funding"
+                    }
+                    "funding_policy_requires_review" => {
+                        "Funding was blocked by cost, amount, or authentication policy. Review the configured limits and credentials"
+                    }
+                    "funding_evidence_requires_review" | "destination_support_requires_review" => {
+                        "Saved funding evidence is inconsistent and requires operator review"
+                    }
+                    "funding_outcome_requires_review" => {
+                        "The swap failed, was refunded, or has an uncertain outcome. Review the saved swap"
+                    }
+                    "preparation_or_swap_requires_review" => {
+                        "Transaction preparation or swap completion is unresolved. Review the saved operation"
+                    }
+                    "completed_uncredited_reserve_requires_replacement" => {
+                        "A completed reserve has no USDC credit. Start serve to allow automatic reserve replacement"
+                    }
+                    _ => "Funding cannot proceed. Inspect the saved funding state",
+                };
+                write!(f, " {explanation} (job={job}, reason={reason}).")?;
+            }
         }
         write!(
             f,
-            " accepted work and reservations retained; inspect wallet recover --config FILE"
+            " Accepted work and reservations are saved. Inspect them with wallet recover --config FILE."
         )
     }
 }
@@ -514,7 +709,9 @@ mod tests {
             .finish();
         {
             let _guard = tracing::subscriber::set_default(subscriber);
-            assess_startup_paths(paths, &group, true);
+            for path in &paths {
+                log_startup_path(&group.name, path);
+            }
         }
         let text = std::fs::read_to_string(log.path()).unwrap();
         assert!(text.contains("wallet=web"), "{text}");
@@ -540,6 +737,7 @@ mod tests {
             wallets: BTreeMap::new(),
             runtime: ManagedRuntime::StoreOnly(StoreOnlyOwner::new(state)),
             managed_pools: Vec::new(),
+            bootstrap_obstructions: BTreeSet::new(),
         };
         let error = supervise(initialized, BTreeSet::new(), CancellationToken::new())
             .await
@@ -617,15 +815,18 @@ mod tests {
         let error = check_startup(&store, &names, &captured, false)
             .await
             .unwrap_err();
-        assert!(error.is::<StartupObstructed>());
+        let issue = error.downcast_ref::<StartupObstructed>().unwrap();
+        let GroupObstruction::Funding(reasons) = &issue.obstructed["web"] else {
+            panic!("expected saved funding obstructions");
+        };
+        assert!(reasons.contains(&(jobs[0].id.clone(), "treasury_insufficient_spendable_funds")));
+        assert!(reasons.contains(&(jobs[1].id.clone(), "funding_policy_requires_review")));
         let message = error.to_string();
         for job in &jobs {
             assert!(message.contains(&job.id));
             assert!(!message.contains(&job.recipient));
         }
         assert!(!message.contains("private fixture prose"));
-        assert!(message.contains("insufficient spendable ZEC"));
-        assert!(message.contains("cost, amount or authentication policy"));
         store
             .call(move |s| {
                 for job in jobs {

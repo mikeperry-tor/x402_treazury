@@ -252,13 +252,19 @@ impl Store {
             let mut needs_activation =
                 bootstrap.is_some_and(|policy| policy.deferred_groups.contains(name));
             for entry in query.query_map([name], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
+                let id = r.get_ref(0)?.as_str().ok();
+                let operation = r.get_ref(1)?.as_str().ok();
+                let pool = r.get_ref(2)?.as_str().ok();
+                Ok(match (id, operation, pool) {
+                    (Some(id), Some(operation), Some(pool)) => {
+                        Some((id.to_owned(), operation.to_owned(), pool.to_owned()))
+                    }
+                    _ => None,
+                })
             })? {
-                let (id, operation, pool) = entry?;
+                let Some((id, operation, pool)) = entry? else {
+                    continue;
+                };
                 if needs_activation {
                     if !self.bootstrap_funding_active(&pool)? {
                         break;
@@ -929,6 +935,39 @@ mod tests {
         // Valid signed ownership is observed independently of malformed provider flags.
         prepared(&mut store, &malformed, true);
         assert!(store.treasury_observation_needed(&[]).unwrap());
+    }
+
+    #[test]
+    fn damaged_current_operation_preserves_sibling_funding_and_signed_observation() {
+        let (_dir, mut store) = fixture();
+        let damaged = allocate(&mut store);
+        prepared(&mut store, &damaged, true);
+        store
+            .db
+            .execute(
+                "UPDATE funding_progress SET operation_id=X'00' WHERE job_id=?1",
+                [&damaged.id],
+            )
+            .unwrap();
+        crate::rotation::test_capacity::declare_and_allocate!(
+            store,
+            "sibling",
+            crate::rotation::test_capacity::small_reserve("5"),
+            Some(U256::from(1_000_000u64)),
+            0
+        )
+        .unwrap();
+        let demand = store
+            .treasury_observation_demand(&["pool".into(), "sibling".into()], None)
+            .unwrap();
+        assert!(demand.reasons.contains(&TreasurySyncReason::WalletFunding));
+        assert!(
+            demand
+                .reasons
+                .contains(&TreasurySyncReason::OutgoingTransaction)
+        );
+        assert!(demand.wallets.contains("sibling"));
+        assert!(store.operation_pending(&damaged.operation_id).unwrap());
     }
     #[tokio::test]
     async fn capacity_notification_retains_a_wakeup_before_the_waiter_registers() {

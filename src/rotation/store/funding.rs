@@ -379,15 +379,6 @@ impl Store {
     /// One configured group, two independent vacancy commits. Failure in one
     /// slot never rolls back another or changes an existing operation.
     pub(crate) fn fill_funding_vacancies(&mut self, name: &str) -> Result<()> {
-        self.fill_vacancies(name, true)
-    }
-
-    /// Bootstrap retries vacancies without replacing its captured generations.
-    pub(crate) fn fill_bootstrap_vacancies(&mut self, name: &str) -> Result<()> {
-        self.fill_vacancies(name, false)
-    }
-
-    fn fill_vacancies(&mut self, name: &str, replace_completed: bool) -> Result<()> {
         let pool: Option<String> = self
             .db
             .query_row(
@@ -401,13 +392,9 @@ impl Store {
         };
         let mut failure = None;
         for kind in [super::AllocationKind::Small, super::AllocationKind::Large] {
-            let replacement = if replace_completed {
-                self.replace_completed_reserve(&pool, kind)
-            } else {
-                Ok(())
-            };
-            if let Err(error) =
-                replacement.and_then(|()| self.allocate_capacity_kind(&pool, kind, true))
+            if let Err(error) = self
+                .replace_completed_reserve(&pool, kind)
+                .and_then(|()| self.allocate_capacity_kind(&pool, kind, true))
             {
                 let busy = super::database_busy(&error);
                 failure.get_or_insert(error);
@@ -534,9 +521,12 @@ impl Store {
                  LEFT JOIN outgoing x ON x.id=?2 LEFT JOIN treasury_operations o ON o.id=?2
                  WHERE f.id=?1",
                 params![job,operation],
-                |row| Ok((row.get(0)?,row.get::<_,bool>(1)?,row.get::<_,bool>(2)?,row.get(3)?,
-                    observation_disclosure(row,4,5,row.get(6)?,row.get(7)?)?)),
-            ).optional()?.context(FundingAttemptEvidenceError::Missing)?;
+                |row| Ok((|| -> rusqlite::Result<_> {
+                    Ok((row.get(0)?,row.get::<_,bool>(1)?,row.get::<_,bool>(2)?,row.get(3)?,
+                        observation_disclosure(row,4,5,row.get(6)?,row.get(7)?)?))
+                })()),
+            ).optional()?.context(FundingAttemptEvidenceError::Missing)?
+                .context(super::scheduling::FundingDecodeFailure)?;
         let source_closed = attempt.archived && source_attempt_closed(&self.db, job, operation)?;
         let (provider_success, provider_failed, provider_refunded, provider_incomplete) =
             attempt.flags;
@@ -852,6 +842,10 @@ impl Store {
     pub fn require_funding_attempt(&self, job: &str) -> Result<()> {
         self.funding_restriction
             .require_new_funding("funding_attempt_start")?;
+        ensure!(
+            self.bootstrap_job_selected(job)?,
+            super::bootstrap::BootstrapFundingPaused
+        );
         self.check_job_permit(job)
     }
     pub(crate) fn current_funding_claim(&self, job: &str) -> Result<super::capacity::FundingClaim> {
@@ -1143,6 +1137,10 @@ impl Store {
     ) -> Result<(U256, U256, U256)> {
         self.funding_restriction
             .require_new_funding("funding_quote_start")?;
+        ensure!(
+            self.bootstrap_job_selected(job)?,
+            super::bootstrap::BootstrapFundingPaused
+        );
         self.check_job_permit(job)?;
         let floor = amount(floor)?;
         let preferred = amount(preferred)?;
@@ -1995,9 +1993,7 @@ impl Store {
         job: &str,
         expected_operation: &str,
     ) -> Result<()> {
-        self.funding_restriction
-            .require_new_funding("funding_attempt_start")?;
-        self.check_job_permit(job)?;
+        self.require_funding_attempt(job)?;
         ensure!(
             self.funding_retry_allowed(job, expected_operation)?,
             "swap_outcome_pending"
@@ -2064,6 +2060,10 @@ impl Store {
     ) -> Result<()> {
         self.funding_restriction
             .require_new_funding("funding_attempt_reset")?;
+        ensure!(
+            self.bootstrap_job_selected(job)?,
+            super::bootstrap::BootstrapFundingPaused
+        );
         self.check_job_permit(job)?;
         let tx = self
             .db

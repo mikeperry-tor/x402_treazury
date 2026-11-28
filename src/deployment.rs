@@ -1134,36 +1134,52 @@ impl Deployment {
         relay_wallets: &BTreeSet<String>,
         allow_store_only: bool,
     ) -> Result<InitializedWallets> {
-        let direct = self.listeners.values().any(|s| s.swap_control.is_some());
-        ensure!(
-            !direct || !crate::qualification::active(),
-            "qualification forbids swap control"
-        );
-        self.validate_static_identities(only_wallets).await?;
-        let mut wallets = self.static_wallets(env, only_wallets, relay_wallets)?;
-        let mut runtime = ManagedRuntime::None;
-        let mut managed_pools = Vec::new();
-        if self.wallet_resolution.wallets.iter().any(|(name, wallet)| {
-            only_wallets.is_none_or(|selected| selected.contains(name)) && wallet.managed()
-        }) {
-            use crate::rotation::manager::ManagedPool;
-            let mut capabilities = self.wallet_setup(env, true, allow_store_only).await?;
-            let store = capabilities.store();
-            let setup: Result<()> = async {
+        let mode = if allow_store_only {
+            WalletInitMode::AllowStoreOnly
+        } else {
+            WalletInitMode::Strict
+        };
+        self.initialize_wallets_for(env, restriction, only_wallets, relay_wallets, mode)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn initialize_managed_wallets(
+        &self,
+        env: &BTreeMap<String, String>,
+        restriction: crate::rotation::restriction::FundingRestriction,
+        only_wallets: Option<&BTreeSet<String>>,
+        mode: WalletInitMode,
+        wallets: &mut BTreeMap<String, PaidClient>,
+        managed_pools: &mut Vec<std::sync::Arc<crate::rotation::manager::ManagedPool>>,
+        bootstrap_obstructions: &mut BTreeSet<String>,
+    ) -> Result<ManagedRuntime> {
+        use crate::rotation::manager::ManagedPool;
+        let allow_store_only = mode == WalletInitMode::AllowStoreOnly;
+        let mut capabilities = self.wallet_setup(env, true, allow_store_only).await?;
+        let store = capabilities.store();
+        let setup: Result<()> = async {
             let funding_service = capabilities.funding_service();
-            store.call(move |s| {
-                s.set_funding_service(funding_service);
-                Ok(())
-            }).await?;
-            let auto_fund = self.config.funding.as_ref().is_some_and(|f| f.auto_fund) && capabilities.funding_available();
+            store
+                .call(move |s| {
+                    s.set_funding_service(funding_service);
+                    Ok(())
+                })
+                .await?;
+            let auto_fund = self.config.funding.as_ref().is_some_and(|f| f.auto_fund)
+                && capabilities.funding_available();
             if let ManagedSetup::Treasury(treasury) = &mut capabilities {
-                treasury.owner.configure_sync(treasury.source.sync_settings.clone());
+                treasury
+                    .owner
+                    .configure_sync(treasury.source.sync_settings.clone());
                 treasury.owner.configure_confirmed_source_recheck(
-                    self.config.funding.as_ref().map(|funding| funding.swap_timeout_seconds),
+                    self.config
+                        .funding
+                        .as_ref()
+                        .map(|funding| funding.swap_timeout_seconds),
                 );
             }
-            install_funding_restrictions(&store, restriction, auto_fund)
-                .await?;
+            install_funding_restrictions(&store, restriction, auto_fund).await?;
             let managed = self
                 .wallet_resolution
                 .wallets
@@ -1185,8 +1201,9 @@ impl Deployment {
                 let selected = only_wallets.is_none_or(|selected| selected.contains(name));
                 // Explicit bootstrap still processes existing jobs outside its
                 // allocation selection. Those jobs need current claim policy.
-                if !selected && !(auto_fund
-                    && restriction == crate::rotation::restriction::FundingRestriction::Ordinary)
+                if !selected
+                    && !(auto_fund
+                        && restriction == crate::rotation::restriction::FundingRestriction::Ordinary)
                 {
                     continue;
                 }
@@ -1207,25 +1224,51 @@ impl Deployment {
                     let pool = store
                         .call(move |s| {
                             if selected {
-                                return s.ensure_capacity_group(&group_name, &reserves, cap, retirement).map(Some);
+                                return s
+                                    .ensure_capacity_group(&group_name, &reserves, cap, retirement)
+                                    .map(Some);
                             }
                             if let Some(pool) = s.advisory_pools(&[group_name])?.first() {
                                 s.configure_capacity_group(pool, cap, retirement, &reserves)?;
                             }
                             Ok(None)
                         })
-                        .await?;
+                        .await;
+                    let pool = match pool {
+                        Err(error)
+                            if mode == WalletInitMode::Bootstrap
+                                && crate::rotation::store::bootstrap::startup_local_error(
+                                    &error,
+                                ) =>
+                        {
+                            bootstrap_obstructions.insert(name.clone());
+                            continue;
+                        }
+                        result => result?,
+                    };
                     let Some(pool) = pool else { continue };
                     let client = if let Some(base) = capabilities.base() {
-                        let manager = std::sync::Arc::new(ManagedPool::new(store.clone(), pool, base.clone(), policy)?);
+                        let manager = std::sync::Arc::new(ManagedPool::new(
+                            store.clone(),
+                            pool,
+                            base.clone(),
+                            policy,
+                        )?);
                         managed_pools.push(manager.clone());
                         PaidClient::managed(manager)
                     } else {
-                        let client = PaidClient::unavailable(crate::rotation::error::AdmissionError::WalletNotReady(
-                            "managed Base configuration unavailable; correct configuration and restart"))
-                            .with_unavailable_group(store.clone(), pool.clone());
+                        let client = PaidClient::unavailable(
+                            crate::rotation::error::AdmissionError::WalletNotReady(
+                                "managed Base configuration unavailable; correct configuration and restart",
+                            ),
+                        )
+                        .with_unavailable_group(store.clone(), pool.clone());
                         if !crate::qualification::active()
-                            && self.wallet_resolution.bootstrap.as_ref().is_some_and(|policy| policy.deferred_groups.contains(name))
+                            && self
+                                .wallet_resolution
+                                .bootstrap
+                                .as_ref()
+                                .is_some_and(|policy| policy.deferred_groups.contains(name))
                         {
                             client.with_bootstrap_demand(store.clone(), pool)
                         } else {
@@ -1236,7 +1279,9 @@ impl Deployment {
                 }
             }
             // Qualification retains named destination authority and reviewed allocations.
-            if !crate::qualification::active() && let Some(policy) = &self.wallet_resolution.bootstrap {
+            if !crate::qualification::active()
+                && let Some(policy) = &self.wallet_resolution.bootstrap
+            {
                 let bootstrap = wallets.get(&policy.bootstrap_group).cloned();
                 if let Some(bootstrap) = bootstrap {
                     for name in &policy.deferred_groups {
@@ -1250,86 +1295,124 @@ impl Deployment {
                     }
                 }
             }
-            configure_metadata_payer(self.wallet_resolution.bootstrap.as_ref(), &mut wallets);
+            configure_metadata_payer(self.wallet_resolution.bootstrap.as_ref(), wallets);
             Ok(())
-            }.await;
-            if let Err(error) = setup {
-                drop(managed_pools);
-                drop(wallets);
-                drop(store);
-                capabilities.close().await?;
-                return Err(error);
-            }
-            runtime = match capabilities {
-                ManagedSetup::StoreOnly { owner, .. } => ManagedRuntime::StoreOnly(owner),
-                ManagedSetup::Treasury(treasury) => {
-                    let TreasurySetup {
-                        mut owner,
-                        base,
-                        source,
-                        near,
-                    } = *treasury;
-                    let (handle, commands) = crate::treasury::actor::channel();
-                    let direct = self.direct_service(store.clone(), handle.clone(), near.as_ref());
-                    let (Some(base), Some(near)) = (base, near) else {
-                        runtime = ManagedRuntime::Direct(Box::new(DirectRuntime {
-                            owner,
-                            commands,
-                            sender: source.sender,
-                            service: direct.expect(
-                                "SDK opened without managed funding only for direct Zcash work",
-                            ),
-                        }));
-                        return Ok(InitializedWallets {
-                            wallets,
-                            runtime,
-                            managed_pools,
-                        });
-                    };
-                    let NearSource {
-                        client: near,
-                        funding: f,
-                    } = near;
-                    if restriction
-                        != crate::rotation::restriction::FundingRestriction::DenyNewFunding
-                    {
-                        tracing::info!(target: "x402_treazury::startup", auto_fund = f.auto_fund,
-                            "{}", if f.auto_fund { "Automatic wallet funding enabled; new transfers use spendable treasury funds" } else { "Automatic wallet funding disabled; new funding transfers are paused" });
-                    }
-                    let backend = crate::rotation::funding::Backend {
-                        treasury: handle,
-                        store: store.clone(),
-                        near,
-                        base,
-                        wallets: self.wallet_resolution.wallets.clone(),
-                        funding: f.clone(),
-                    };
-                    let mut funding_groups =
-                        crate::rotation::funding::FundingBackend::allocation_groups(&backend);
-                    funding_groups
-                        .retain(|name| only_wallets.is_none_or(|selected| selected.contains(name)));
-                    owner.configure_funding_discovery(funding_groups);
-                    let bootstrap_policy = (!crate::qualification::active())
-                        .then(|| self.wallet_resolution.bootstrap.clone())
-                        .flatten();
-                    owner.configure_bootstrap_policy(bootstrap_policy.clone());
-                    ManagedRuntime::Treasury(Box::new(TreasuryRuntime {
-                        direct,
+        }
+        .await;
+        if let Err(error) = setup {
+            managed_pools.clear();
+            wallets.clear();
+            drop(store);
+            capabilities.close().await?;
+            return Err(error);
+        }
+        Ok(match capabilities {
+            ManagedSetup::StoreOnly { owner, .. } => ManagedRuntime::StoreOnly(owner),
+            ManagedSetup::Treasury(treasury) => {
+                let TreasurySetup {
+                    mut owner,
+                    base,
+                    source,
+                    near,
+                } = *treasury;
+                let (handle, commands) = crate::treasury::actor::channel();
+                let direct = self.direct_service(store.clone(), handle.clone(), near.as_ref());
+                let (Some(base), Some(near)) = (base, near) else {
+                    return Ok(ManagedRuntime::Direct(Box::new(DirectRuntime {
                         owner,
-                        funding: (
-                            commands,
-                            source.sender,
-                            crate::rotation::funding::FundingWorker::new(
-                                store.clone(),
-                                backend,
-                                f.poll_seconds,
-                            )
-                            .with_bootstrap_policy(bootstrap_policy)
-                            .with_refill_delays(f.refill_delays()),
+                        commands,
+                        sender: source.sender,
+                        service: direct.expect(
+                            "SDK opened without managed funding only for direct Zcash work",
                         ),
-                    }))
+                    })));
+                };
+                let NearSource {
+                    client: near,
+                    funding: f,
+                } = near;
+                if restriction != crate::rotation::restriction::FundingRestriction::DenyNewFunding {
+                    tracing::info!(target: "x402_treazury::startup", auto_fund = f.auto_fund,
+                        "{}", if f.auto_fund { "Automatic wallet funding enabled; new transfers use spendable treasury funds" } else { "Automatic wallet funding disabled; new funding transfers are paused" });
                 }
-            };
+                let backend = crate::rotation::funding::Backend {
+                    treasury: handle,
+                    store: store.clone(),
+                    near,
+                    base,
+                    wallets: self.wallet_resolution.wallets.clone(),
+                    funding: f.clone(),
+                };
+                let mut funding_groups =
+                    crate::rotation::funding::FundingBackend::allocation_groups(&backend);
+                funding_groups.retain(|name| {
+                    only_wallets.is_none_or(|selected| selected.contains(name))
+                        && !bootstrap_obstructions.contains(name)
+                });
+                owner.configure_funding_discovery(funding_groups);
+                let bootstrap_policy = (!crate::qualification::active())
+                    .then(|| self.wallet_resolution.bootstrap.clone())
+                    .flatten();
+                owner.configure_bootstrap_policy(bootstrap_policy.clone());
+                ManagedRuntime::Treasury(Box::new(TreasuryRuntime {
+                    direct,
+                    owner,
+                    funding: (
+                        commands,
+                        source.sender,
+                        crate::rotation::funding::FundingWorker::new(
+                            store.clone(),
+                            backend,
+                            f.poll_seconds,
+                        )
+                        .with_bootstrap_policy(bootstrap_policy),
+                    ),
+                }))
+            }
+        })
+    }
+
+    async fn initialize_wallets_for(
+        &self,
+        env: &BTreeMap<String, String>,
+        restriction: crate::rotation::restriction::FundingRestriction,
+        only_wallets: Option<&BTreeSet<String>>,
+        relay_wallets: &BTreeSet<String>,
+        mode: WalletInitMode,
+    ) -> Result<InitializedWallets> {
+        let allow_store_only = mode == WalletInitMode::AllowStoreOnly;
+        let direct = self.listeners.values().any(|s| s.swap_control.is_some());
+        ensure!(
+            !direct || !crate::qualification::active(),
+            "qualification forbids swap control"
+        );
+        self.validate_static_identities(only_wallets).await?;
+        let mut wallets = self.static_wallets(env, only_wallets, relay_wallets)?;
+        let mut runtime = ManagedRuntime::None;
+        let mut managed_pools = Vec::new();
+        let mut bootstrap_obstructions = BTreeSet::new();
+        if self.wallet_resolution.wallets.iter().any(|(name, wallet)| {
+            only_wallets.is_none_or(|selected| selected.contains(name)) && wallet.managed()
+        }) {
+            runtime = self
+                .initialize_managed_wallets(
+                    env,
+                    restriction,
+                    only_wallets,
+                    mode,
+                    &mut wallets,
+                    &mut managed_pools,
+                    &mut bootstrap_obstructions,
+                )
+                .await?;
+            if matches!(runtime, ManagedRuntime::Direct(_)) {
+                return Ok(InitializedWallets {
+                    wallets,
+                    runtime,
+                    managed_pools,
+                    bootstrap_obstructions,
+                });
+            }
         }
         if matches!(runtime, ManagedRuntime::None) && self.direct_required() {
             runtime = match self.wallet_setup(env, false, allow_store_only).await? {
@@ -1359,6 +1442,7 @@ impl Deployment {
             wallets,
             runtime,
             managed_pools,
+            bootstrap_obstructions,
         })
     }
 
@@ -1849,6 +1933,7 @@ impl Deployment {
                 .collect(),
             runtime: ManagedRuntime::None,
             managed_pools: Vec::new(),
+            bootstrap_obstructions: BTreeSet::new(),
         })
     }
 
@@ -2421,10 +2506,18 @@ impl ManagedRuntime {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WalletInitMode {
+    Strict,
+    AllowStoreOnly,
+    Bootstrap,
+}
+
 struct InitializedWallets {
     wallets: BTreeMap<String, PaidClient>,
     runtime: ManagedRuntime,
     managed_pools: Vec<std::sync::Arc<crate::rotation::manager::ManagedPool>>,
+    bootstrap_obstructions: BTreeSet<String>,
 }
 type FundingRuntime = (
     crate::treasury::actor::TreasuryCommands,
@@ -2886,7 +2979,6 @@ bearer_token_env="TOKEN"
         let base = crate::rotation::base::BaseRpc::new(&rpc_url).unwrap();
         let direct = crate::direct_swap::Service::native(store.clone(), handle.clone(), 5);
         let backend = crate::rotation::funding::Backend {
-            route_minimum: Default::default(),
             treasury: handle,
             store: store.clone(),
             near: crate::rotation::near::NearClient::new(None).unwrap(),

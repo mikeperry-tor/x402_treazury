@@ -82,9 +82,18 @@ pub(super) fn payment_ownership(
         role,
         slot,
         claim_generation: generation,
-        payment_limit: amount(&limit)?,
+        payment_limit: amount(&limit).context(MalformedPaymentLimit)?,
     }))
 }
+
+#[derive(Debug)]
+pub(super) struct MalformedPaymentLimit;
+impl std::fmt::Display for MalformedPaymentLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("invalid atomic amount")
+    }
+}
+impl std::error::Error for MalformedPaymentLimit {}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct ConsumedReserve {
@@ -355,23 +364,41 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let enabled: bool = tx.query_row(
-            "SELECT enabled=1 AND payment_limit IS NOT NULL FROM pools WHERE id=?1",
+        let (enabled, name): (bool, String) = tx.query_row(
+            "SELECT enabled=1 AND payment_limit IS NOT NULL,name FROM pools WHERE id=?1",
             [pool],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         ensure!(enabled, "capacity_group_disabled");
 
         let slot = kind.as_str();
-        let claim:Option<(i64,String)>=tx.query_row("SELECT generation,target FROM reserve_claims WHERE pool_id=?1 AND slot=?2 AND enabled=1 AND wallet_id IS NULL",params![pool,slot],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-        let Some((generation, target)) = claim else {
+        let claim:Option<(i64,String,String)>=tx.query_row("SELECT generation,target,maximum_output FROM reserve_claims WHERE pool_id=?1 AND slot=?2 AND enabled=1 AND wallet_id IS NULL",params![pool,slot],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        let Some((generation, target, maximum)) = claim else {
             return Ok(None);
         };
-        let sequence: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(sequence),-1)+1 FROM wallets WHERE pool_id=?1",
+        if !super::bootstrap::claim_selected(
+            self.bootstrap_selection.as_ref(),
+            &name,
+            slot,
+            generation,
+        ) {
+            return Ok(None);
+        }
+        let minimum = amount(&target).context(super::bootstrap::StartupInventoryError)?;
+        let maximum = amount(&maximum).context(super::bootstrap::StartupInventoryError)?;
+        ensure!(
+            minimum > U256::ZERO && maximum >= minimum,
+            super::bootstrap::StartupInventoryError
+        );
+        let last_sequence: Option<i64> = tx.query_row(
+            "SELECT MAX(sequence) FROM wallets WHERE pool_id=?1",
             [pool],
             |r| r.get(0),
         )?;
+        let sequence = last_sequence
+            .unwrap_or(-1)
+            .checked_add(1)
+            .context(super::bootstrap::StartupInventoryError)?;
         let job = allocation_jobs(
             self.funding_permits.as_ref(),
             &tx,
@@ -402,6 +429,15 @@ impl Store {
 const ROLE_IDENTITY_SQL: &str = "SELECT w.id,w.role,w.address FROM wallets w JOIN pools p ON p.id=w.pool_id WHERE p.id=?1 AND p.enabled=1 AND p.payment_limit IS NOT NULL AND w.role=?2 ORDER BY w.sequence";
 const READY_IDENTITY_SQL: &str = "SELECT w.id,w.role,w.address FROM wallets w JOIN reserve_claims c ON c.wallet_id=w.id WHERE w.pool_id=?1 AND w.role=?2 AND c.enabled=1 ORDER BY CASE c.slot WHEN 'small' THEN 0 ELSE 1 END,w.sequence";
 
+#[derive(Debug)]
+pub(super) struct MalformedWalletIdentity;
+impl std::fmt::Display for MalformedWalletIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("wallet identity unavailable; malformed wallet address and no healthy eligible alternative")
+    }
+}
+impl std::error::Error for MalformedWalletIdentity {}
+
 /// Read-only default identity selection, also used by startup. A malformed
 /// wallet cannot hide independent funded capacity; retain its diagnostic when
 /// there is no eligible alternative. No balance acquisition or role change.
@@ -429,10 +465,7 @@ pub(super) fn default_identity(db: &Connection, pool: &str) -> Result<Option<(St
             }
         }
     }
-    ensure!(
-        !malformed_address,
-        "wallet identity unavailable; malformed wallet address and no healthy eligible alternative"
-    );
+    ensure!(!malformed_address, MalformedWalletIdentity);
     Ok(None)
 }
 

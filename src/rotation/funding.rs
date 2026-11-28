@@ -285,8 +285,8 @@ impl<B: FundingBackend> FundingWorker<B> {
         )
         .await
     }
-    /// Explicit bootstrap allocates promptly, without early rotation or following
-    /// replacement generations. Its monitor owns captured-claim completeness.
+    /// The bootstrap monitor allocates captured vacancies. The worker processes
+    /// eligible funding and accepted source or destination observations.
     pub(crate) async fn run_bootstrap(self, stop: CancellationToken) -> Result<()> {
         self.run_mode(stop, scheduler::Mode::Bootstrap).await
     }
@@ -364,12 +364,15 @@ impl<B: FundingBackend> FundingWorker<B> {
         let selected = self.new_funding_selected(&job.pool_name);
         let deferred = self.allocation_selection.is_none()
             && self.bootstrap_participants.contains(&job.pool_name);
-        let (original, new_funding_selected) = self
+        let (original, new_funding_selected, bootstrap_selected) = self
             .store
             .call_retrying(move |s| {
                 let facts = s.funding_facts(&id, &operation)?;
-                let selected = selected && (!deferred || s.bootstrap_funding_active(&pool)?);
-                Ok((facts, selected))
+                let bootstrap_selected = s.bootstrap_job_selected(&id)?;
+                let selected = selected
+                    && bootstrap_selected
+                    && (!deferred || s.bootstrap_funding_active(&pool)?);
+                Ok((facts, selected, bootstrap_selected))
             })
             .await?;
         if original.provider_success
@@ -513,6 +516,9 @@ impl<B: FundingBackend> FundingWorker<B> {
                 result?;
             }
             return observation_error.map_or(Ok(Observation::None), Err);
+        }
+        if !bootstrap_selected && !source_observed && !phase_reconciliation_due {
+            return Err(super::store::bootstrap::BootstrapFundingPaused.into());
         }
         let progress = if !facts.new_funding_allowed || !new_funding_selected {
             Observation::None
@@ -867,8 +873,9 @@ impl Observations {
         clock: impl Fn() -> Result<u64> + Send,
     ) -> Result<Quote> {
         let (job, operation) = (request.job.id.clone(), request.job.operation_id.clone());
-        // Recheck before outbound acquisition: a completed prerequisite cannot
-        // revive a closed operation or bypass a newly installed funding pause.
+        // The Store admits the queued quote against the current operation and
+        // funding selection before any network read. Later policy changes gate
+        // preparation and first disclosure separately.
         self.store
             .call(move |s| {
                 s.require_funding_attempt(&job)?;

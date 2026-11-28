@@ -714,7 +714,7 @@ async fn serving_refresh_shortens_a_lazy_vacancy_after_active_insufficient_funds
 }
 
 #[tokio::test(start_paused = true)]
-async fn serving_defers_new_allocations_but_resumes_jobs_and_bootstrap_is_prompt() {
+async fn serving_defers_new_allocations_and_bootstrap_resumes_existing_jobs() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::create(
         &dir.path().join("state"),
@@ -788,7 +788,7 @@ async fn serving_defers_new_allocations_but_resumes_jobs_and_bootstrap_is_prompt
     .await;
     stop.cancel();
     local(task).await.unwrap().unwrap();
-    // Explicit mode fills a new vacant group immediately, without a serving delay.
+    // Bootstrap processes an allocation saved by its monitor without a serving delay.
     local(store.call(move |s| {
         s.ensure_capacity_group(
             "explicit",
@@ -796,7 +796,7 @@ async fn serving_defers_new_allocations_but_resumes_jobs_and_bootstrap_is_prompt
             Some(alloy_primitives::U256::from(1_000_000)),
             0,
         )?;
-        Ok(())
+        s.fill_funding_vacancies("explicit")
     }))
     .await
     .unwrap();
@@ -834,7 +834,7 @@ async fn serving_defers_new_allocations_but_resumes_jobs_and_bootstrap_is_prompt
 }
 
 #[tokio::test(start_paused = true)]
-async fn explicit_bootstrap_selection_funds_only_selected_groups() {
+async fn explicit_bootstrap_worker_starts_new_work_only_for_selected_groups() {
     let dir = tempfile::tempdir().unwrap();
     let mut state = Store::create(
         &dir.path().join("state"),
@@ -861,6 +861,7 @@ async fn explicit_bootstrap_selection_funds_only_selected_groups() {
     // An allocation predating the command carries no source acceptance.
     state.fill_funding_vacancies("existing").unwrap();
     let original = state.funding_jobs().unwrap().remove(0);
+    state.fill_funding_vacancies("selected").unwrap();
     let (store, actor) = StoreHandle::spawn(state);
     let (requested, mut requests) = tokio::sync::mpsc::unbounded_channel();
     let worker = FundingWorker::new(
@@ -881,7 +882,7 @@ async fn explicit_bootstrap_selection_funds_only_selected_groups() {
     assert_eq!(
         tokio::time::Instant::now(),
         started,
-        "explicit allocations are prompt, without a serving opportunity"
+        "selected allocations start work without a serving opportunity"
     );
     local(store.call(move |s| {
         let jobs = s.funding_jobs()?;
@@ -949,76 +950,74 @@ impl crate::rotation::restriction::FundingPermits for FailFirstAllocation {
 }
 
 #[tokio::test(start_paused = true)]
-async fn bootstrap_and_qualification_retry_failed_allocation_without_random_delay() {
-    for mode in [Mode::Bootstrap, Mode::Explicit] {
-        let dir = tempfile::tempdir().unwrap();
-        let mut store = Store::create(
-            &dir.path().join("state"),
-            &dir.path().join("key"),
-            1,
-            b"fixture",
+async fn qualification_retries_failed_allocation_without_random_delay() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::create(
+        &dir.path().join("state"),
+        &dir.path().join("key"),
+        1,
+        b"fixture",
+    )
+    .unwrap();
+    let (failed, mut failures) = tokio::sync::mpsc::unbounded_channel();
+    store
+        .install_funding_permits(Arc::new(FailFirstAllocation {
+            first: std::sync::atomic::AtomicBool::new(true),
+            failed,
+        }))
+        .unwrap();
+    store
+        .ensure_capacity_group(
+            "pool",
+            &crate::rotation::test_capacity::small_reserve("4"),
+            Some(alloy_primitives::U256::from(1_000_000)),
+            0,
         )
         .unwrap();
-        let (failed, mut failures) = tokio::sync::mpsc::unbounded_channel();
-        store
-            .install_funding_permits(Arc::new(FailFirstAllocation {
-                first: std::sync::atomic::AtomicBool::new(true),
-                failed,
-            }))
-            .unwrap();
-        store
-            .ensure_capacity_group(
-                "pool",
-                &crate::rotation::test_capacity::small_reserve("4"),
-                Some(alloy_primitives::U256::from(1_000_000)),
-                0,
-            )
-            .unwrap();
-        let (store, actor) = super::super::StoreHandle::spawn(store);
-        let (requested, _requests) = tokio::sync::mpsc::unbounded_channel();
-        let worker = FundingWorker::new(
-            store.clone(),
-            EmptyBackend {
-                groups: vec!["pool".into()],
-                requested,
-            },
-            5,
-        );
-        let stop = CancellationToken::new();
-        let task = tokio::spawn({
-            let stop = stop.clone();
-            async move { worker.schedule_mode(1000, stop, mode).await }
-        });
-        local(failures.recv()).await.unwrap();
-        local(store.call(|s| {
-            assert!(s.funding_jobs()?.is_empty());
-            Ok(())
-        }))
-        .await
-        .unwrap();
-        // The retry instant is captured before allocation starts. Failure
-        // notification therefore proves its clock is already armed.
-        tokio::time::advance(Duration::from_secs(5)).await;
-        local(async {
-            loop {
-                if local(store.call(|s| Ok(s.funding_jobs()?.len())))
-                    .await
-                    .unwrap()
-                    == 1
-                {
-                    break;
-                }
-                tokio::task::yield_now().await;
+    let (store, actor) = super::super::StoreHandle::spawn(store);
+    let (requested, _requests) = tokio::sync::mpsc::unbounded_channel();
+    let worker = FundingWorker::new(
+        store.clone(),
+        EmptyBackend {
+            groups: vec!["pool".into()],
+            requested,
+        },
+        5,
+    );
+    let stop = CancellationToken::new();
+    let task = tokio::spawn({
+        let stop = stop.clone();
+        async move { worker.schedule_mode(1000, stop, Mode::Explicit).await }
+    });
+    local(failures.recv()).await.unwrap();
+    local(store.call(|s| {
+        assert!(s.funding_jobs()?.is_empty());
+        Ok(())
+    }))
+    .await
+    .unwrap();
+    // The retry instant is captured before allocation starts. Failure
+    // notification therefore proves its clock is already armed.
+    tokio::time::advance(Duration::from_secs(5)).await;
+    local(async {
+        loop {
+            if local(store.call(|s| Ok(s.funding_jobs()?.len())))
+                .await
+                .unwrap()
+                == 1
+            {
+                break;
             }
-        })
-        .await;
-        // Allocation is the completion contract here; accepted-work dispatch is
-        // covered independently and need not await a new inventory pass.
-        stop.cancel();
-        local(task).await.unwrap().unwrap();
-        drop(store);
-        local(actor).await.unwrap();
-    }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    // Allocation is the completion contract here; accepted-work dispatch is
+    // covered independently and need not await a new inventory pass.
+    stop.cancel();
+    local(task).await.unwrap().unwrap();
+    drop(store);
+    local(actor).await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]

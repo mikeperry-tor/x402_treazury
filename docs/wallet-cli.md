@@ -175,9 +175,13 @@ listeners or loading catalogs. Requires `funding.auto_fund = true` and stopping
   accepted source transactions and starts new spends only for the selected
   group. Without `[wallet_bootstrap]`, funds every declared managed group.
 - **Behavior:** Allocates promptly without proactive early-rotation swaps.
-  Prints each group's small and large reserve readiness on success (`--json`
-  emits `schema_version: 3`), exiting nonzero if obstructed or canceled while
-  preserving persisted work.
+  If a group is blocked, bootstrap pauses new funding for that group while
+  other groups continue. Bootstrap rechecks blocked groups before exiting.
+  Temporary storage contention leaves the reserve pending. A shared storage
+  failure stops the command.
+  It prints current reserve readiness on success (`--json` emits
+  `schema_version: 3`). If any group is still blocked, bootstrap names the
+  completed and obstructed groups and exits nonzero. Accepted work stays saved.
 - **Interrupts:** One `SIGINT` or `SIGTERM` drains accepted work; a second
   signal exits immediately with unfinished obligations preserved for recovery.
 
@@ -282,8 +286,8 @@ x402_treazury wallet recover-expired --config deployment.toml --operation-id UUI
 ```
 
 - **`wallet recover`:** Uses the same classifier as serving and bootstrap.
-  Resets proven-unprepared jobs, closes verified expired or NEAR-settled source
-  work, preserves unresolved `PENDING_DEPOSIT` requests and ambiguous
+  Assesses saved unprepared closures, closes verified expired or NEAR-settled
+  source work, preserves unresolved `PENDING_DEPOSIT` requests and ambiguous
   submissions, and reports damaged metadata or unrecoverable records as
   `operator_required` while continuing recovery for other jobs. If a job ID
   is unreadable, the report identifies its database row with `job_rowid`.
@@ -406,6 +410,6 @@ Key JSON field semantics:
   automatic retirement, separating automatic counts, manual counts, and legacy
   unknowns (`null` rather than invented zeros).
 - **Bootstrap tracking:** `wallet bootstrap` tracks its initial slot
-  generations (following an automatic replacement of an uncredited completed
-  generation once) and stops following a generation as soon as it receives
-  credit.
+  generations. If a slot is replaced before its first USDC credit, bootstrap
+  follows the successor. First credit completes the captured goal even if the
+  wallet later becomes active or spends the balance.

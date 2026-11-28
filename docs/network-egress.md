@@ -369,7 +369,7 @@ see [local resource limits](local-resource-limits.md).
 | NEAR quote deadline (`funding.quote_deadline_seconds`) | 1,800s (managed and send); 7,200s (foreign receive) | Requested quote window; returned provider deadline governs preparation and first send. |
 | Zcash consensus transaction expiry | 40 blocks pre-NU7, 120 blocks post-NU7 | Signed consensus height; inclusive at height N. |
 | x402 authorization validity | `min(provider_timeout, 300s)` | Bounds newly signed EIP-3009 and Permit2 transfer authority; expiry never permits replay. |
-| `wallet bootstrap` progress polling | 1s claim check and 60s progress `INFO` | Reports pending bootstrap jobs; no total-work deadline. |
+| `wallet bootstrap` progress polling | 1s claim check and 60s progress `INFO` | Checks captured claims and retries allocation after storage contention. No total-work deadline. |
 | Local Tor control and qualification probes | 10s (Tor control) and 2s (qualification probes) | Diagnostic and qualification control-port checks only; `WARN` on expiry. |
 
 ### Source contract and upload limits

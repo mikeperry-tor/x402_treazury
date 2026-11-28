@@ -4,26 +4,78 @@ pub(super) const STARTUP_CLAIM_SQL: &str = "SELECT f.id,f.readiness_requirement 
 
 use super::funding::{FundingFacts, FundingJob};
 use super::*;
+use std::collections::BTreeMap;
 
 pub(crate) const GROUP_PAGE: usize = 16;
 
 #[derive(Debug)]
 pub(crate) struct StartupGroup {
     pub pool: String,
+    #[cfg(test)]
     pub name: String,
     pub enabled: bool,
     /// Role ownership and validated immutable D; not fresh payment capacity.
     pub serving_ready: bool,
     /// Enabled current claims are funded and structurally bound.
     pub inventory_ready: bool,
+    #[cfg(test)]
     pub claims: Vec<StartupClaim>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StartupClaim {
     pub slot: String,
     pub generation: i64,
 }
+
+pub(super) fn claim_selected(
+    selection: Option<&BTreeMap<String, Vec<StartupClaim>>>,
+    name: &str,
+    slot: &str,
+    generation: i64,
+) -> bool {
+    selection.is_none_or(|groups| {
+        groups.get(name).is_some_and(|claims| {
+            claims
+                .iter()
+                .any(|claim| claim.slot == slot && claim.generation == generation)
+        })
+    })
+}
+
+#[derive(Debug)]
+pub(super) struct StartupInventoryError;
+impl std::fmt::Display for StartupInventoryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("bootstrap group inventory is missing or inconsistent")
+    }
+}
+impl std::error::Error for StartupInventoryError {}
+
+pub(crate) fn startup_local_error(error: &anyhow::Error) -> bool {
+    error.is::<StartupInventoryError>()
+        || error.is::<capacity::MalformedWalletIdentity>()
+        || error.is::<capacity::MalformedPaymentLimit>()
+        || error.is::<scheduling::MalformedFunding>()
+        || matches!(
+            error.downcast_ref::<rusqlite::Error>(),
+            Some(
+                rusqlite::Error::InvalidColumnType(..)
+                    | rusqlite::Error::FromSqlConversionFailure(..)
+                    | rusqlite::Error::IntegralValueOutOfRange(..)
+                    | rusqlite::Error::Utf8Error(..)
+            )
+        )
+}
+
+#[derive(Debug)]
+pub(crate) struct BootstrapFundingPaused;
+impl std::fmt::Display for BootstrapFundingPaused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("funding is outside the bootstrap command's pending reserve claims")
+    }
+}
+impl std::error::Error for BootstrapFundingPaused {}
 
 #[derive(Debug)]
 pub(crate) struct StartupPath {
@@ -113,6 +165,47 @@ impl StartupPath {
 }
 
 impl Store {
+    pub(crate) fn update_bootstrap_selection<'a>(
+        &mut self,
+        groups: impl IntoIterator<Item = (&'a str, Option<&'a [StartupClaim]>)>,
+    ) {
+        let selection = self.bootstrap_selection.get_or_insert_with(BTreeMap::new);
+        let mut changed = false;
+        for (name, claims) in groups {
+            if selection.get(name).map(Vec::as_slice) != claims {
+                changed = true;
+                if let Some(claims) = claims {
+                    selection.insert(name.to_owned(), claims.to_vec());
+                } else {
+                    selection.remove(name);
+                }
+            }
+        }
+        if changed {
+            self.funding_changes.notify_one();
+        }
+    }
+
+    pub(crate) fn bootstrap_group_selected(&self, name: &str) -> bool {
+        self.bootstrap_selection
+            .as_ref()
+            .is_none_or(|groups| groups.contains_key(name))
+    }
+
+    pub(crate) fn bootstrap_job_selected(&self, job: &str) -> Result<bool> {
+        if self.bootstrap_selection.is_none() {
+            return Ok(true);
+        }
+        let claim: Option<(String, String, i64)> = self.db.query_row(
+            "SELECT p.name,c.slot,c.generation FROM funding_jobs f JOIN pools p ON p.id=f.pool_id JOIN reserve_claims c ON c.pool_id=p.id AND c.slot=f.allocation_kind AND c.generation=f.claim_generation AND c.wallet_id=f.wallet_id WHERE f.id=?1 AND f.readiness_requirement IS NULL AND p.enabled=1 AND c.enabled=1",
+            [job],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).optional()?;
+        Ok(claim.is_some_and(|(name, slot, generation)| {
+            claim_selected(self.bootstrap_selection.as_ref(), &name, &slot, generation)
+        }))
+    }
+
     pub(crate) fn observe_funding_condition(
         &mut self,
         job: &str,
@@ -199,49 +292,55 @@ impl Store {
 
     /// Caller pages its immutable configured name set, at most GROUP_PAGE per turn.
     /// Each group has at most one ACTIVE and two enabled reserve claims.
+    #[cfg(test)]
     pub(crate) fn startup_groups(&self, names: &[String]) -> Result<Vec<StartupGroup>> {
         ensure!(names.len() <= GROUP_PAGE, "startup group page too large");
-        let mut result = Vec::with_capacity(names.len());
-        for name in names {
-            let (pool, enabled): (String, bool) = self
-                .db
-                .query_row(
-                    "SELECT id,enabled FROM pools WHERE name=?1",
-                    [name],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?
-                .context("bootstrap pool missing from state")?;
-            let claims = self.startup_claims(&pool)?;
-            let identity = capacity::default_identity(&self.db, &pool)?;
-            let serving_ready = identity.is_some();
-            let mut inventory_ready = !claims.is_empty();
-            for claim in &claims {
-                let wallet:Option<String> = self.db.query_row("SELECT wallet_id FROM reserve_claims WHERE pool_id=?1 AND slot=?2 AND generation=?3 AND enabled=1",params![pool,claim.slot,claim.generation],|r|r.get(0))?;
-                let ready = if let Some(wallet) = wallet {
-                    capacity::payment_ownership(&self.db, &pool, &wallet)?.is_some_and(|owner| {
-                        owner.role == "READY"
-                            && owner.slot.as_deref() == Some(claim.slot.as_str())
-                            && owner.claim_generation == Some(claim.generation)
-                    })
-                } else {
-                    false
-                };
-                inventory_ready &= ready;
-            }
-            result.push(StartupGroup {
-                pool,
-                name: name.clone(),
-                enabled,
-                serving_ready: enabled && serving_ready,
-                inventory_ready: enabled && inventory_ready,
-                claims,
-            });
-        }
-        Ok(result)
+        names.iter().map(|name| self.startup_group(name)).collect()
     }
 
-    pub(super) fn startup_claims(&self, pool: &str) -> Result<Vec<StartupClaim>> {
+    pub(crate) fn startup_pool(&self, name: &str) -> Result<(String, bool)> {
+        self.db
+            .query_row(
+                "SELECT id,enabled FROM pools WHERE name=?1",
+                [name],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .context(StartupInventoryError)
+    }
+
+    pub(crate) fn startup_group(&self, name: &str) -> Result<StartupGroup> {
+        let (pool, enabled) = self.startup_pool(name)?;
+        let claims = self.startup_claims(&pool)?;
+        let identity = capacity::default_identity(&self.db, &pool)?;
+        let serving_ready = identity.is_some();
+        let mut inventory_ready = !claims.is_empty();
+        for claim in &claims {
+            let wallet:Option<String> = self.db.query_row("SELECT wallet_id FROM reserve_claims WHERE pool_id=?1 AND slot=?2 AND generation=?3 AND enabled=1",params![pool,claim.slot,claim.generation],|r|r.get(0))?;
+            let ready = if let Some(wallet) = wallet {
+                capacity::payment_ownership(&self.db, &pool, &wallet)?.is_some_and(|owner| {
+                    owner.role == "READY"
+                        && owner.slot.as_deref() == Some(claim.slot.as_str())
+                        && owner.claim_generation == Some(claim.generation)
+                })
+            } else {
+                false
+            };
+            inventory_ready &= ready;
+        }
+        Ok(StartupGroup {
+            pool,
+            #[cfg(test)]
+            name: name.to_owned(),
+            enabled,
+            serving_ready: enabled && serving_ready,
+            inventory_ready: enabled && inventory_ready,
+            #[cfg(test)]
+            claims,
+        })
+    }
+
+    pub(crate) fn startup_claims(&self, pool: &str) -> Result<Vec<StartupClaim>> {
         let mut slots = self.db.prepare(
             "SELECT slot,generation FROM reserve_claims WHERE pool_id=?1 AND enabled=1 ORDER BY slot",
         )?;
@@ -253,13 +352,21 @@ impl Store {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        ensure!(claims.len() <= 2, "startup claim inventory conflict");
+        ensure!(
+            claims.len() <= 2
+                && claims
+                    .iter()
+                    .all(|claim| matches!(claim.slot.as_str(), "small" | "large")
+                        && claim.generation >= 0),
+            StartupInventoryError
+        );
         Ok(claims)
     }
 
     /// Recheck the small current path set in one serialized read before an
     /// operator obstruction escapes. Saturated pages are incomplete, never proof
     /// that every path is blocked. No source/history scan is performed.
+    #[cfg(test)]
     pub(crate) fn startup_obstruction(
         &self,
         name: &str,
@@ -293,12 +400,13 @@ impl Store {
     ) -> Result<Vec<(String, String)>> {
         ensure!(claims.len() <= 2, "startup claim inventory too large");
         claims.iter().map(|claim| {
-            let job = self.startup_claim_job(pool, claim)?.context("bootstrap replacement allocation pending")?;
+            let (_, job) = self.startup_claim_resolution(pool, claim)?;
+            let job = job.context(StartupInventoryError)?;
             let balance: String = self.db.query_row(
                 "SELECT w.balance FROM funding_jobs j JOIN wallets w ON w.id=j.wallet_id WHERE j.id=?1",
                 [&job],
                 |row| row.get(0),
-            ).context("bootstrap wallet estimate unavailable")?;
+            ).optional()?.context(StartupInventoryError)?;
             let display = amount(&balance).ok()
                 .map(|value| alloy_primitives::utils::format_units(value, 6))
                 .transpose()?.unwrap_or_else(|| "unknown".into());
@@ -314,50 +422,61 @@ impl Store {
         ensure!(claims.len() <= 2, "startup claim inventory too large");
         let mut result = Vec::new();
         for claim in claims {
-            if let Some(id) = self.startup_claim_job(pool, claim)? {
-                let mut path = match self.startup_path(&id) {
-                    Ok(path) => path,
-                    Err(error) => {
-                        let error = match error.downcast_ref::<rusqlite::Error>() {
-                            Some(rusqlite::Error::InvalidColumnType(_, column, _))
-                                if column == "target" =>
-                            {
-                                error.context(super::scheduling::FundingDecodeFailure)
-                            }
-                            _ => error,
-                        };
-                        return Err(self.scope_funding_decode_failure(&id, error)?.into());
-                    }
-                };
-                path.replaceable_completed = !path.destination_ready
-                    && self.replaceable_blocked_job(pool, &claim.slot)?.as_deref()
-                        == Some(id.as_str());
-                result.push(path);
+            if let Some(id) = self.startup_claim_resolution(pool, claim)?.1 {
+                result.push(self.startup_resolved_path(pool, &claim.slot, &id)?);
             }
         }
         Ok(result)
     }
 
+    pub(crate) fn startup_resolved_path(
+        &self,
+        pool: &str,
+        slot: &str,
+        id: &str,
+    ) -> Result<StartupPath> {
+        let mut path = match self.startup_path(id) {
+            Ok(path) => path,
+            Err(error) => return Err(self.scope_funding_decode_failure(id, error)?.into()),
+        };
+        path.replaceable_completed = !path.destination_ready
+            && self.replaceable_blocked_job(pool, slot)?.as_deref() == Some(id);
+        Ok(path)
+    }
+
     /// Follow only replaced, never-credited inventory. A credited generation
     /// satisfies this finite goal even if payments have since consumed it.
-    fn startup_claim_job(&self, pool: &str, claim: &StartupClaim) -> Result<Option<String>> {
-        let mut generation = claim.generation;
+    pub(crate) fn startup_claim_resolution(
+        &self,
+        pool: &str,
+        claim: &StartupClaim,
+    ) -> Result<(StartupClaim, Option<String>)> {
+        let mut effective = claim.clone();
         loop {
             let row: Option<(String, bool)> = self
                 .db
                 .query_row(
                     STARTUP_CLAIM_SQL,
-                    params![pool, claim.slot, generation],
+                    params![pool, claim.slot, effective.generation],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
             match row {
-                None => return Ok(None),
-                Some((id, false)) => return Ok(Some(id)),
+                None => {
+                    let vacant: bool = self.db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM reserve_claims WHERE pool_id=?1 AND slot=?2 AND generation=?3 AND enabled=1 AND wallet_id IS NULL)",
+                        params![pool, claim.slot, effective.generation],
+                        |row| row.get(0),
+                    )?;
+                    ensure!(vacant, StartupInventoryError);
+                    return Ok((effective, None));
+                }
+                Some((id, false)) => return Ok((effective, Some(id))),
                 Some((_, true)) => {
-                    generation = generation
+                    effective.generation = effective
+                        .generation
                         .checked_add(1)
-                        .context("reserve_generation_overflow")?
+                        .context(StartupInventoryError)?
                 }
             }
         }

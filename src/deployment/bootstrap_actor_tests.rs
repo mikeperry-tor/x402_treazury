@@ -398,6 +398,7 @@ async fn pending_bootstrap_completes_captured_credit_while_source_stays_owned() 
     let initialized = InitializedWallets {
         wallets: BTreeMap::new(),
         managed_pools: Vec::new(),
+        bootstrap_obstructions: BTreeSet::new(),
         runtime: ManagedRuntime::Treasury(Box::new(TreasuryRuntime {
             direct: None,
             owner,

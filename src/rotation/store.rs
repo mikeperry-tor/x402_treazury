@@ -264,6 +264,7 @@ pub struct Store {
     // must be retried by this owner before they can obstruct startup.
     funding_conditions:
         std::collections::BTreeMap<String, (String, super::error::FundingCondition)>,
+    bootstrap_selection: Option<std::collections::BTreeMap<String, Vec<bootstrap::StartupClaim>>>,
     group_health: group_health::HealthReports,
     refund_observations: std::collections::BTreeMap<String, refunds::RefundSnapshot>,
     reserve_recovery_policies: std::collections::BTreeMap<String, (String, ReserveRecoveryPolicy)>,
@@ -469,6 +470,7 @@ impl Store {
             evidence_order: 0,
             source_input_reconciliation: Some(Default::default()),
             funding_conditions: Default::default(),
+            bootstrap_selection: None,
             group_health: Default::default(),
             refund_observations: Default::default(),
             reserve_recovery_policies: Default::default(),
@@ -542,6 +544,7 @@ impl Store {
             evidence_order: 0,
             source_input_reconciliation: Some(Default::default()),
             funding_conditions: Default::default(),
+            bootstrap_selection: None,
             group_health: Default::default(),
             refund_observations: Default::default(),
             reserve_recovery_policies: Default::default(),
@@ -2283,6 +2286,10 @@ impl Store {
                 ensure!(
                     !reserve_replacement::job_released(&self.db, &job)?,
                     "released funding job cannot start source submission"
+                );
+                ensure!(
+                    self.bootstrap_job_selected(&job)?,
+                    bootstrap::BootstrapFundingPaused
                 );
                 self.check_job_permit(&job)?;
                 ensure!(
