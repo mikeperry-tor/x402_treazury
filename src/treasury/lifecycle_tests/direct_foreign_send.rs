@@ -324,3 +324,182 @@ async fn foreign_preview_acceptance_and_native_only_source_recovery_preserve_bou
     actor.await.unwrap().unwrap();
     http.abort();
 }
+
+#[tokio::test]
+async fn direct_refund_status_checks_exact_receiver_amount_owner_and_scan() {
+    use crate::direct_swap::route::{Asset, SwapType, ZEC, request_on, validate_quote_on};
+    use crate::rotation::store::{DirectSendAuthority, SyncPhase};
+
+    let (_dir, net, mut owner, endpoint) = funded_fixture(2).await;
+    let stop = CancellationToken::new();
+    let store = owner.store_handle();
+    let (id, unrelated_id) = store.call(|s| {
+        let send = s.reserve_direct(
+            "owner", "send", "refund", json!({"asset_id":"foreign:usd","chain":"foreign","amount":"1000","recipient":"destination"})
+        )?.0;
+        let unrelated = s.reserve_native("other", "receive", "unrelated", json!({"amount":"20000"}))?.0;
+        Ok((send.id, unrelated.id))
+    }).await.unwrap();
+    let refund = owner.direct_address(id.clone()).await.unwrap();
+    let unrelated = owner.direct_address(unrelated_id).await.unwrap();
+    let start = now().unwrap();
+    let deadline = start + 3600;
+    let origin = Asset {
+        asset_id: ZEC.into(),
+        blockchain: "zec".into(),
+        decimals: 8,
+        symbol: "ZEC".into(),
+        metadata: Default::default(),
+    };
+    let destination = Asset {
+        asset_id: "foreign:usd".into(),
+        blockchain: "foreign".into(),
+        decimals: 6,
+        symbol: "USD".into(),
+        metadata: Default::default(),
+    };
+    let chain = owner.network.chain();
+    let request = request_on(
+        &chain,
+        &origin,
+        &destination,
+        "destination",
+        &refund,
+        "1000",
+        SwapType::ExactOutput,
+        100,
+        deadline,
+        false,
+    )
+    .unwrap();
+    let response = json!({"quoteRequest":request,"quote":{"amountIn":"50000","minAmountIn":"49500","amountOut":"1000","minAmountOut":"1000","depositAddress":DEPOSIT,"deadline":request["deadline"]}});
+    let quote = validate_quote_on(&chain, request, response, start).unwrap();
+    let saved_id = id.clone();
+    store
+        .call(move |s| {
+            s.accept_direct_send(
+                &saved_id,
+                Some(serde_json::to_value(quote)?),
+                DirectSendAuthority {
+                    max_debit_zatoshis: None,
+                },
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let prepared = owner
+        .prepare(PrepareRequest {
+            managed_funding: None,
+            operation_id: id.clone(),
+            pool_id: None,
+            recipient: DEPOSIT.into(),
+            amount_zatoshis: 50_000,
+            deadline: Some(deadline),
+        })
+        .await
+        .unwrap();
+    let height = u64::from(net.chain.read().await.tip());
+    let saved_id = id.clone();
+    store
+        .call(move |s| {
+            s.request_broadcast(&saved_id, start, height, false)?;
+            s.save_direct_status(
+                &saved_id,
+                json!({"provider":{"status":"REFUNDED","swapDetails":{"refundedAmount":"20000"}}}),
+            )
+        })
+        .await
+        .unwrap();
+    assert!(
+        owner
+            .direct_refund_receipt("other".into(), id.clone())
+            .await
+            .is_err()
+    );
+
+    for (address, amount, confirmed, status) in [
+        (&unrelated, 20_000, 0, "unverified"),
+        (&refund, 20_000, 20_000, "confirmed"),
+    ] {
+        let tx = net.funding_transaction(vec![(address, amount, None)]).await;
+        {
+            let mut chain = net.chain.write().await;
+            chain.mine_block(vec![tx]);
+            chain.mine_empty_blocks(1);
+        }
+        owner.sync_once(&stop).await.unwrap();
+        let result = owner
+            .direct_refund_receipt("owner".into(), id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.evidence["status"], status);
+        assert_eq!(result.evidence["confirmed_zatoshis"], confirmed);
+    }
+    let saved_id = id.clone();
+    store
+        .call(move |s| {
+            s.save_direct_status(
+                &saved_id,
+                json!({"provider":{"status":"REFUNDED","swapDetails":{"refundedAmount":"21000"}}}),
+            )
+        })
+        .await
+        .unwrap();
+    let mismatched = owner
+        .direct_refund_receipt("owner".into(), id.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(mismatched.evidence["status"], "unverified");
+    assert_eq!(mismatched.evidence["expected_zatoshis"], 21_000);
+    store
+        .call(|s| s.set_sync_phase(SyncPhase::Syncing))
+        .await
+        .unwrap();
+    assert!(
+        owner
+            .direct_refund_receipt("owner".into(), id.clone())
+            .await
+            .is_err()
+    );
+    let saved_id = id.clone();
+    store
+        .call(move |s| {
+            assert_eq!(s.operation(&saved_id)?.attempts, 1);
+            assert_eq!(s.prepared_bytes(&saved_id)?.as_slice(), prepared.bytes());
+            assert!(s.funding_jobs()?.is_empty());
+            s.save_direct_status(
+                &saved_id,
+                json!({"provider":{"status":"REFUNDED","swapDetails":{"refundedAmount":"20000"}}}),
+            )
+        })
+        .await
+        .unwrap();
+    assert!(net.chain.read().await.taddr_request_log().is_empty());
+    owner.sync_once(&stop).await.unwrap();
+    let (treasury, commands) = super::super::actor::channel();
+    let sender = submission::GrpcSubmission::with_network(
+        endpoint.clone(),
+        endpoint,
+        TreasuryNetwork::Synthetic,
+    )
+    .unwrap();
+    let actor = tokio::spawn(owner.run_commands(commands, sender, stop.clone()));
+    let service = Service::native(store.clone(), treasury, 1);
+    let result = service
+        .invoke(
+            "owner",
+            &Config::default(),
+            "x402_treazury_swap_status",
+            json!({"operation_id":id,"refresh_provider":true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["provider_refresh"], "unavailable");
+    assert_eq!(result["zec_refund"]["status"], "confirmed");
+    stop.cancel();
+    drop((service, store));
+    actor.await.unwrap().unwrap();
+}

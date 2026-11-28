@@ -164,6 +164,17 @@ async fn request_id_recovers_owned_status_without_admission_or_backend() {
             .await
             .unwrap();
         assert_eq!(result["operation"]["id"], id);
+        let refreshed = service
+            .invoke(
+                "owner",
+                &Config::default(),
+                STATUS,
+                json!({"operation_id":id,"refresh_provider":true}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(refreshed["provider_refresh"], "unavailable");
+        assert_eq!(refreshed["operation"], result["operation"]);
         assert!(
             service
                 .invoke(
@@ -539,9 +550,19 @@ async fn committed_quote_is_observed_without_foreground_acknowledgment() {
     tokio::time::timeout(Duration::from_secs(10), entered.notified())
         .await
         .expect("committed quote was not acquired by its observation owner");
+    let status = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let status = service.status("owner", &operation.id).await.unwrap();
+            if status["operation"]["status"]["provider"]["status"] == "SUCCESS" {
+                break status;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("provider progress was not committed");
     stop.cancel();
     task.await.unwrap().unwrap();
-    let status = service.status("owner", &operation.id).await.unwrap();
     assert_eq!(
         status["operation"]["status"]["provider"]["status"],
         "SUCCESS"
@@ -554,6 +575,167 @@ async fn committed_quote_is_observed_without_foreground_acknowledgment() {
     http.abort();
     drop((service, store, commands));
     worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn direct_provider_poll_and_explicit_refresh_join_and_cancel_held_reads() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::{Notify, Semaphore};
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("state");
+    let key_path = dir.path().join("key");
+    let state =
+        crate::rotation::store::Store::create(&state_path, &key_path, 1, b"wallet").unwrap();
+    let treasury_id = state.id().to_owned();
+    let (store, worker) = StoreHandle::spawn(state);
+    let address = crate::rotation::near::PUBLIC_REFUND_UA;
+    let origin = route::Asset {
+        asset_id: "foreign".into(),
+        blockchain: "eth".into(),
+        decimals: 18,
+        symbol: "TEST".into(),
+        metadata: Default::default(),
+    };
+    let now = crate::rotation::base::now().unwrap();
+    let request = route::request(
+        &origin,
+        &native_asset(),
+        address,
+        "payer-refund",
+        "100",
+        route::SwapType::ExactInput,
+        100,
+        now + 1800,
+        false,
+    )
+    .unwrap();
+    let response = json!({"quoteRequest":request,"quote":{"amountIn":"100","amountOut":"90","minAmountOut":"89","depositAddress":"foreign-deposit","depositMemo":"required","deadline":request["deadline"]}});
+    let quote = route::validate_quote(request, response.clone(), now).unwrap();
+    let operation = store
+        .call(move |s| {
+            let (op, _) =
+                s.reserve_direct("owner", "receive", "request", json!({"amount":"100"}))?;
+            s.save_direct_address(&op.id, address, 1, b"receiver")?;
+            s.save_direct_quote(&op.id, serde_json::to_value(quote)?)?;
+            s.direct_operation("owner", &op.id)
+        })
+        .await
+        .unwrap();
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Semaphore::new(0));
+    let count = Arc::new(AtomicUsize::new(0));
+    let app = axum::Router::new().route(
+        "/v0/status",
+        axum::routing::get({
+            let (entered, release, count) = (entered.clone(), release.clone(), count.clone());
+            move || {
+                let (entered, release, count) = (entered.clone(), release.clone(), count.clone());
+                let response = response.clone();
+                async move {
+                    let attempt = count.fetch_add(1, Ordering::SeqCst);
+                    entered.notify_one();
+                    release.acquire().await.unwrap().forget();
+                    let status = if attempt == 0 { "SUCCESS" } else { "REFUNDED" };
+                    axum::Json(json!({"status":status,"quoteResponse":response}))
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let near = NearClient::test_at(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let http = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (treasury, commands) = crate::treasury::actor::channel();
+    let service = Service::new(
+        store.clone(),
+        treasury,
+        near,
+        serde_json::from_value(json!({})).unwrap(),
+    );
+    let status = |service: Service, args: Value| {
+        tokio::spawn(async move {
+            service
+                .invoke("owner", &Config::default(), STATUS, args)
+                .await
+                .unwrap()
+        })
+    };
+    let poll = |service: Service, operation: DirectOperation| {
+        tokio::spawn(async move { service.observe_once(&operation).await })
+    };
+    let reference = json!({"operation_id":operation.id,"refresh_provider":true});
+    let by_request = json!({"kind":"receive","request_id":"request","refresh_provider":true});
+    for attempt in 0..3 {
+        let mut explicit = None;
+        let mut background = None;
+        if attempt == 1 {
+            explicit = Some(status(service.clone(), by_request.clone()));
+        } else {
+            background = Some(poll(service.clone(), operation.clone()));
+        }
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .unwrap();
+        assert!(
+            service
+                .invoke("other", &Config::default(), STATUS, reference.clone())
+                .await
+                .is_err()
+        );
+        if attempt == 1 {
+            background = Some(poll(service.clone(), operation.clone()));
+        } else {
+            explicit = Some(status(service.clone(), reference.clone()));
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while service.provider_waiters(&operation.id) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), attempt + 1);
+        if attempt == 2 {
+            service.stop_provider_reads();
+            tokio::time::timeout(Duration::from_secs(10), service.drain_provider_writes())
+                .await
+                .unwrap();
+        } else {
+            release.add_permits(1);
+        }
+        let display = explicit.unwrap().await.unwrap();
+        let observed = background.unwrap().await.unwrap();
+        assert_eq!(observed.is_ok(), attempt != 2);
+        assert_eq!(
+            display["provider_refresh"],
+            if attempt == 2 {
+                "unavailable"
+            } else {
+                "updated"
+            }
+        );
+        assert_eq!(
+            display["operation"]["status"]["provider"]["status"],
+            if attempt == 0 { "SUCCESS" } else { "REFUNDED" }
+        );
+        assert!(commands.test_is_empty());
+    }
+    drop((service, store));
+    worker.await.unwrap();
+    let reopened =
+        crate::rotation::store::Store::open(&state_path, &key_path, &treasury_id).unwrap();
+    assert_eq!(
+        reopened
+            .direct_operation("owner", &operation.id)
+            .unwrap()
+            .status
+            .unwrap()["provider"]["status"],
+        "REFUNDED"
+    );
+    assert!(!reopened.status().unwrap().outgoing_pending);
+    assert!(reopened.funding_jobs().unwrap().is_empty());
+    http.abort();
 }
 
 #[tokio::test]

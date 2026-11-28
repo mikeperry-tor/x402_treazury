@@ -20,6 +20,7 @@ mod publication;
 mod reconstruction;
 pub mod recovery;
 mod refunds;
+pub(crate) use refunds::DirectRefundObservation;
 #[cfg(all(test, feature = "zcash-regtest"))]
 mod regtest;
 mod send;

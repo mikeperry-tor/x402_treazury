@@ -71,6 +71,12 @@ impl DirectSourceJournal {
     }
 }
 
+pub(crate) struct DirectRefundProbe {
+    pub(crate) address: String,
+    pub(crate) provider: Value,
+    pub(crate) expected_zatoshis: Option<u64>,
+}
+
 impl Store {
     fn optional_direct(&self, id: &str) -> Result<Option<DirectOperation>> {
         let exists: bool = self.db.query_row(
@@ -230,6 +236,14 @@ impl Store {
                 None
             }
         }
+    }
+
+    pub(super) fn direct_send_observes(&self, record: &DirectOperation) -> Result<bool> {
+        Ok(record.authority.is_some()
+            && !provider_terminal(record)
+            && (record.source_closure.is_none()
+                || (record.route == DirectRoute::Near
+                    && DirectSourceJournal::read(&self.db, &record.id)?.has_transaction())))
     }
 
     /// Only a persisted closure can release a direct input owner.
@@ -567,9 +581,7 @@ impl Store {
         let Some(record) = self.optional_direct(id)? else {
             return Ok(false);
         };
-        let succeeded = record.kind == "send"
-            && record.route == DirectRoute::Near
-            && provider_state(&record) == Some("SUCCESS");
+        let succeeded = record.send_succeeded();
         if succeeded && record.authority.is_some() {
             self.binding_for_record(&record)?;
         }
@@ -587,12 +599,53 @@ impl Store {
             result => result?,
         };
         Ok(record.is_some_and(|record| {
-            record.kind == "send"
-                && record.route == DirectRoute::Near
-                && provider_state(&record) == Some("SUCCESS")
+            record.send_succeeded()
                 && (record.authority.is_none() || self.direct_inventory_binding(&record).is_some())
         }))
     }
+    pub(crate) fn direct_refund_probe(
+        &self,
+        owner: &str,
+        id: &str,
+    ) -> Result<Option<DirectRefundProbe>> {
+        let record = self.direct_operation(owner, id)?;
+        let Some(provider) = record.status.as_ref().map(|status| &status["provider"]) else {
+            return Ok(None);
+        };
+        if record.kind != "send"
+            || record.route != DirectRoute::Near
+            || provider["status"] != "REFUNDED"
+        {
+            return Ok(None);
+        }
+        let binding = self.binding_for_record(&record)?;
+        let Some(address) = record.address else {
+            return Ok(None);
+        };
+        let details = &provider["swapDetails"];
+        let submitted_amount = if self
+            .source_observation(id)?
+            .is_some_and(|(_, attempts)| attempts > 0)
+        {
+            Some(self.operation(id)?.facts.amount_zatoshis)
+        } else {
+            None
+        };
+        let expected_zatoshis = details["refundedAmount"]
+            .as_str()
+            .and_then(|amount| crate::direct_swap::route::atomic(amount).ok())
+            .and_then(|amount| u64::try_from(amount).ok())
+            .filter(|amount| *amount > 0)
+            .filter(|amount| {
+                *amount <= binding.principal && submitted_amount == Some(binding.principal)
+            });
+        Ok(Some(DirectRefundProbe {
+            address,
+            provider: provider.clone(),
+            expected_zatoshis,
+        }))
+    }
+
     pub(crate) fn direct_source_needed(&self) -> Result<bool> {
         let ids = self
             .db
@@ -1272,6 +1325,244 @@ mod tests {
         assert!(store.direct_pending().is_err());
         assert!(store.direct_source_needed().is_err());
         assert!(store.close_unpublished_direct_sources(None).is_err());
+    }
+
+    #[tokio::test]
+    async fn direct_watcher_repairs_legacy_resolved_index_and_cancels_held_read() {
+        use crate::direct_swap::{Config, Service};
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+        use tokio_util::sync::CancellationToken;
+
+        let (dir, mut store) = fixture();
+        let treasury_id = store.id().to_owned();
+        let mut operation = near(&mut store, "legacy-resolved");
+        let binding = store.direct_send_binding(&operation.id).unwrap().unwrap();
+        store
+            .accept_preparation(&operation.id, None, 60, Some(inputs(&binding.recipient)))
+            .unwrap();
+        let raw = crate::rotation::store::test_support::transaction_raw(100);
+        let revision = store.snapshot().unwrap().0;
+        store
+            .prepare_with_facts(
+                &operation.id,
+                revision,
+                b"journal",
+                raw.as_slice(),
+                Some(facts(10, binding.deadline)),
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE outgoing SET state='RESOLVED' WHERE id=?1",
+                [&operation.id],
+            )
+            .unwrap();
+        operation.close_source(DirectSourceClosure::InterruptedBeforePublication);
+        store.save_direct(&operation).unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE direct_operations SET observe_receive=0 WHERE id=?1",
+                [&operation.id],
+            )
+            .unwrap();
+        assert!(store.direct_pending().unwrap().is_empty());
+        drop(store);
+        let state_path = dir.path().join("state");
+        let key_path = dir.path().join("key");
+        let store = Store::open(&state_path, &key_path, &treasury_id).unwrap();
+        let (handle, worker) = StoreHandle::spawn(store);
+        let entered = Arc::new(Notify::new());
+        let app = axum::Router::new().route(
+            "/v0/status",
+            axum::routing::get({
+                let entered = entered.clone();
+                move || {
+                    let entered = entered.clone();
+                    async move {
+                        entered.notify_one();
+                        std::future::pending::<axum::Json<Value>>().await
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let near = crate::rotation::near::NearClient::test_at(&format!(
+            "http://{}",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let http = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (treasury, commands) = crate::treasury::actor::channel();
+        let service = Service::new(
+            handle.clone(),
+            treasury,
+            near,
+            serde_json::from_value(json!({})).unwrap(),
+        );
+        let stop = CancellationToken::new();
+        let watcher = tokio::spawn({
+            let (service, stop) = (service.clone(), stop.clone());
+            async move { service.run(stop).await }
+        });
+        let timeout = std::time::Duration::from_secs(10);
+        tokio::time::timeout(timeout, entered.notified())
+            .await
+            .unwrap();
+        let id = operation.id.clone();
+        assert!(
+            handle
+                .call(move |s| Ok(s.direct_pending()?.remove(0).id == id))
+                .await
+                .unwrap()
+        );
+        service.stop_provider_reads();
+        tokio::time::timeout(timeout, service.drain_provider_writes())
+            .await
+            .unwrap();
+        let result = service
+            .invoke(
+                "owner",
+                &Config::default(),
+                "x402_treazury_swap_status",
+                json!({"operation_id":operation.id,"refresh_provider":true}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["provider_refresh"], "unavailable");
+        assert!(result["operation"]["status"].is_null());
+        assert!(result["source"]["never_disclosed"].is_null());
+        assert_eq!(result["source"]["operation"]["attempts"], 0);
+        assert!(commands.test_is_empty());
+        stop.cancel();
+        tokio::time::timeout(timeout, watcher)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        drop((service, handle));
+        worker.await.unwrap();
+        let reopened = Store::open(&state_path, &key_path, &treasury_id).unwrap();
+        assert_eq!(
+            reopened.prepared_bytes(&operation.id).unwrap().as_slice(),
+            raw.as_slice()
+        );
+        assert!(!reopened.operation_pending(&operation.id).unwrap());
+        http.abort();
+    }
+
+    #[test]
+    fn direct_success_keeps_accepted_bytes_closed_after_correction_and_restart() {
+        let (dir, mut store) = fixture();
+        let treasury = store.id().to_owned();
+        let operation = near(&mut store, "success-before-bytes");
+        let binding = store.direct_send_binding(&operation.id).unwrap().unwrap();
+        store
+            .accept_preparation(&operation.id, None, 60, Some(inputs(&binding.recipient)))
+            .unwrap();
+        for uncertain in ["SUCCESS", "REFUNDED"] {
+            store
+                .save_direct_status(&operation.id, json!({"provider":{"status":uncertain}}))
+                .unwrap();
+        }
+        let raw = crate::rotation::store::test_support::transaction_raw(100);
+        let revision = store.snapshot().unwrap().0;
+        store
+            .prepare_with_facts(
+                &operation.id,
+                revision,
+                b"after correction",
+                raw.as_slice(),
+                Some(facts(10, binding.deadline)),
+            )
+            .unwrap();
+        drop(store);
+        let mut store = Store::open(
+            &dir.path().join("state"),
+            &dir.path().join("key"),
+            &treasury,
+        )
+        .unwrap();
+        assert_eq!(
+            store
+                .direct_operation("owner", &operation.id)
+                .unwrap()
+                .status
+                .unwrap()["provider"]["status"],
+            "REFUNDED"
+        );
+        assert_eq!(
+            store.prepared_bytes(&operation.id).unwrap().as_slice(),
+            raw.as_slice()
+        );
+        assert!(!store.operation_pending(&operation.id).unwrap());
+        assert!(
+            store
+                .request_broadcast(&operation.id, binding.deadline.unwrap() - 1, 1, false)
+                .is_err()
+        );
+        assert_eq!(store.operation(&operation.id).unwrap().attempts, 0);
+    }
+
+    #[test]
+    fn direct_status_and_signed_source_closure_roll_back_together() {
+        let (_dir, mut store) = fixture();
+        let operation = near(&mut store, "contradictory-closure");
+        let binding = store.direct_send_binding(&operation.id).unwrap().unwrap();
+        store
+            .accept_preparation(&operation.id, None, 60, Some(inputs(&binding.recipient)))
+            .unwrap();
+        let raw = crate::rotation::store::test_support::transaction_raw(100);
+        let revision = store.snapshot().unwrap().0;
+        store
+            .prepare_with_facts(
+                &operation.id,
+                revision,
+                b"signed",
+                raw.as_slice(),
+                Some(facts(10, binding.deadline)),
+            )
+            .unwrap();
+        let mut record = store.direct_by_id(&operation.id).unwrap();
+        record.close_source(DirectSourceClosure::InterruptedBeforePublication);
+        store.save_direct(&record).unwrap();
+        assert_eq!(store.direct_pending().unwrap(), vec![record.clone()]);
+        assert!(!store.direct_source_never_disclosed(&operation.id).unwrap());
+        assert!(matches!(
+            store
+                .direct_send_action(&operation.id, Some(binding.deadline.unwrap() - 1))
+                .unwrap(),
+            DirectSendAction::NoAutomaticAction
+        ));
+        assert!(
+            store
+                .request_broadcast(&operation.id, binding.deadline.unwrap() - 1, 1, false)
+                .is_err()
+        );
+
+        store.db.execute_batch("CREATE TEMP TRIGGER fail_closure BEFORE UPDATE OF state ON outgoing BEGIN SELECT RAISE(ABORT, 'fixture'); END;").unwrap();
+        let success = json!({"provider":{"status":"SUCCESS"}});
+        assert!(
+            store
+                .save_direct_status(&operation.id, success.clone())
+                .is_err()
+        );
+        assert_eq!(store.direct_by_id(&operation.id).unwrap(), record);
+        assert!(store.operation_pending(&operation.id).unwrap());
+        assert_eq!(
+            store.prepared_bytes(&operation.id).unwrap().as_slice(),
+            raw.as_slice()
+        );
+        store
+            .db
+            .execute_batch("DROP TRIGGER fail_closure;")
+            .unwrap();
+        store.save_direct_status(&operation.id, success).unwrap();
+        assert!(!store.operation_pending(&operation.id).unwrap());
+        assert!(store.direct_pending().unwrap().is_empty());
+        assert_eq!(store.operation(&operation.id).unwrap().attempts, 0);
     }
 
     #[test]

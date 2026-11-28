@@ -64,6 +64,10 @@ pub struct DirectOperation {
     pub(crate) source_closure: Option<DirectSourceClosure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) first_disclosure_veto: Option<DirectDisclosureVeto>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) bound_send_success: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) first_receive_success: Option<DirectReceiveSuccess>,
     pub address: Option<String>,
     pub quote: Option<Value>,
     pub status: Option<Value>,
@@ -85,10 +89,29 @@ pub(crate) enum DirectDisclosureVeto {
     Refunded,
 }
 
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub(crate) struct DirectReceiveSuccess {
+    revision: Option<i64>,
+    observed_at: Option<u64>,
+    completed: bool,
+}
+
 impl DirectOperation {
     fn close_source(&mut self, reason: DirectSourceClosure) {
         self.source_closure = Some(reason);
         self.source_error = None;
+    }
+
+    fn send_succeeded(&self) -> bool {
+        self.kind == "send"
+            && self.route == DirectRoute::Near
+            && (self.bound_send_success
+                || self.first_disclosure_veto == Some(DirectDisclosureVeto::Success)
+                || provider_state(self) == Some("SUCCESS"))
     }
 
     fn disclosure_veto(&self) -> Option<DirectDisclosureVeto> {
@@ -112,6 +135,26 @@ impl std::fmt::Display for DirectDecodeFailure {
 impl std::error::Error for DirectDecodeFailure {}
 
 impl StoreHandle {
+    pub(crate) async fn publish_direct_status(
+        &self,
+        operation: DirectOperation,
+        status: Value,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> Result<bool> {
+        let (work, reply) = Self::work(
+            move |s| s.publish_direct_status(&operation, status),
+            FailureDisposition::Retrying,
+        );
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => anyhow::bail!("direct provider observation stopped"),
+            result = crate::limits::send_capacity(&self.sender, work, "store_queue_full", 32) => {
+                result.map_err(|_| WorkerStopped)?;
+            }
+        }
+        // Admission transfers the write to the Store, even during shutdown.
+        reply.await.map_err(|_| WorkerStopped)?
+    }
     pub(crate) fn direct_changes(&self) -> std::sync::Arc<tokio::sync::Notify> {
         self.direct_changes.clone()
     }
@@ -275,6 +318,8 @@ impl Store {
             source_error: None,
             source_closure: None,
             first_disclosure_veto: None,
+            bound_send_success: false,
+            first_receive_success: None,
             address: None,
             quote: None,
             status: None,
@@ -307,18 +352,23 @@ impl Store {
             &serde_json::to_vec(record)?,
         )?;
         let terminal = matches!(provider_state(record), Some("FAILED" | "REFUNDED"));
-        // Legacy column name now indexes both receive and direct source work.
+        // Legacy column name now indexes receive, direct source, and direct send refund work.
         let observe = if record.kind == "send" {
-            record.authority.is_some()
-                && record.source_closure.is_none()
-                && !matches!(
-                    provider_state(record),
-                    Some("SUCCESS" | "FAILED" | "REFUNDED")
-                )
+            self.direct_send_observes(record)?
+                || record
+                    .first_receive_success
+                    .as_ref()
+                    .is_some_and(|first| !first.completed)
         } else {
             record.kind == "receive"
                 && match record.route {
-                    DirectRoute::Near => record.quote.is_some() && !terminal,
+                    DirectRoute::Near => {
+                        record.quote.is_some()
+                            && record
+                                .first_receive_success
+                                .as_ref()
+                                .map_or(!terminal, |first| !first.completed)
+                    }
                     DirectRoute::Native => record.address.is_some() && record.state != "confirmed",
                 }
         };
@@ -348,47 +398,105 @@ impl Store {
         self.direct_changes.notify_one();
         Ok(())
     }
-    pub fn save_direct_status(&mut self, id: &str, mut status: Value) -> Result<()> {
-        let mut record = self.direct_by_id(id)?;
+    pub fn save_direct_status(&mut self, id: &str, status: Value) -> Result<()> {
+        let record = self.direct_by_id(id)?;
+        self.publish_direct_status(&record, status).map(|_| ())
+    }
+
+    fn publish_direct_status(
+        &mut self,
+        captured: &DirectOperation,
+        mut status: Value,
+    ) -> Result<bool> {
+        let tx = self.db.unchecked_transaction()?;
+        let mut record = self.direct_operation(&captured.owner, &captured.id)?;
         ensure!(
-            record.route == DirectRoute::Near,
-            "native operations have no provider status"
+            record.route == DirectRoute::Near
+                && record.quote.is_some()
+                && record.quote == captured.quote,
+            "direct provider binding changed"
         );
-        ensure!(
-            record.quote.is_some(),
-            "direct operation has no saved quote"
-        );
-        if matches!(
-            provider_state(&record),
-            Some("SUCCESS" | "FAILED" | "REFUNDED")
-        ) {
-            return Ok(());
-        }
+        let id = &record.id;
+        let previously_terminal = provider_terminal(&record);
+        let previously_owed_scan = record.first_receive_success.is_some()
+            || (record.kind == "receive" && provider_state(&record) == Some("SUCCESS"));
+        let previous_veto = record.disclosure_veto();
+        let previous_success = record.send_succeeded();
         if record.kind == "send" && record.authority.is_some() {
             self.binding_for_record(&record)?;
         }
-        if status
-            .get("provider")
-            .and_then(|provider| provider.get("status"))
-            .and_then(Value::as_str)
-            == Some("SUCCESS")
+        if record.kind == "receive" && record.first_receive_success.is_none() {
+            if let Some(mut first) = legacy_receive_success(&record) {
+                first.completed = !tx.query_row(
+                    "SELECT observe_receive FROM direct_operations WHERE id=?1",
+                    [id],
+                    |row| row.get::<_, bool>(0),
+                )?;
+                record.first_receive_success = Some(first);
+            } else if status["provider"]["status"] == "SUCCESS" {
+                record.first_receive_success = Some(DirectReceiveSuccess {
+                    revision: Some(tx.query_row(
+                        "SELECT revision FROM snapshots ORDER BY revision DESC LIMIT 1",
+                        [],
+                        |row| row.get(0),
+                    )?),
+                    observed_at: status["observed_at"].as_u64(),
+                    completed: false,
+                });
+            }
+        }
+        if record.kind == "send"
+            && record.route == DirectRoute::Near
+            && record.first_receive_success.is_none()
+            && status["provider"]["status"] == "REFUNDED"
         {
-            let baseline = self.treasury_sync_state()?.snapshot_revision;
+            record.first_receive_success = Some(DirectReceiveSuccess {
+                revision: Some(tx.query_row(
+                    "SELECT revision FROM snapshots ORDER BY revision DESC LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )?),
+                observed_at: status["observed_at"].as_u64(),
+                completed: false,
+            });
+        }
+        if let Some(revision) = record
+            .first_receive_success
+            .as_ref()
+            .and_then(|first| first.revision)
+        {
             status
                 .as_object_mut()
                 .context("invalid direct status")?
-                .insert("after_snapshot_revision".into(), baseline.into());
+                .insert("after_snapshot_revision".into(), revision.into());
         }
-        let previous_veto = record.disclosure_veto();
         record.status = Some(status);
         if record.kind == "send" {
             record.first_disclosure_veto = previous_veto.or_else(|| record.disclosure_veto());
+            record.bound_send_success = previous_success || record.send_succeeded();
         }
-        self.save_direct(&record)?;
-        if self.direct_source_succeeded(id)? {
-            self.funding_operation_fulfilled(id)?;
+        let terminal = provider_terminal(&record);
+        let observe = self.write_direct(&record)?;
+        let resolved = record.send_succeeded()
+            && tx.execute(
+                "UPDATE outgoing SET state='RESOLVED' WHERE id=?1 AND state='PREPARED'",
+                [id],
+            )? > 0;
+        tx.commit()?;
+        if resolved {
+            self.note_spendability_changed();
         }
-        Ok(())
+        let newly_owed_scan = !previously_owed_scan && record.first_receive_success.is_some();
+        if resolved
+            || newly_owed_scan
+            || (record.kind == "receive" && terminal != previously_terminal)
+        {
+            self.treasury_changes.notify_one();
+        }
+        if observe && previously_terminal && !terminal {
+            self.direct_changes.notify_one();
+        }
+        Ok(terminal)
     }
     pub fn save_native_status(&mut self, id: &str, receipt: Value) -> Result<()> {
         self.record_native_status(id, receipt).map(|_| ())
@@ -476,25 +584,84 @@ impl Store {
         }
     }
 
+    pub(crate) fn direct_provider_capture(
+        &self,
+        owner: &str,
+        id: &str,
+    ) -> Result<(DirectOperation, crate::network::IsolationId)> {
+        let record = self.direct_operation(owner, id)?;
+        ensure!(
+            record.route == DirectRoute::Near
+                && record.quote.is_some()
+                && self.supports_status_details(&record),
+            "saved swap has no supported provider binding"
+        );
+        Ok((
+            record,
+            crate::network::IsolationId::direct_swap(self.id(), id),
+        ))
+    }
+
+    /// Repair the existing observation index from exact journal rows on watcher startup.
+    pub(crate) fn restore_direct_observer_demand(&self) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        let ids = {
+            let mut statement = tx.prepare(
+                "SELECT d.id FROM direct_operations d WHERE d.kind='send' AND d.observe_receive=0
+                 AND (EXISTS(SELECT 1 FROM outgoing x WHERE x.id=d.id)
+                    OR EXISTS(SELECT 1 FROM treasury_operations t WHERE t.id=d.id))",
+            )?;
+            statement
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for id in ids {
+            let Some(record) = self.direct_inventory_record(&id)? else {
+                continue;
+            };
+            if record.route == DirectRoute::Near
+                && record.source_closure.is_some()
+                && self.direct_send_observes(&record)?
+                && self.direct_inventory_binding(&record).is_some()
+            {
+                tx.execute(
+                    "UPDATE direct_operations SET observe_receive=1 WHERE id=?1",
+                    [&id],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Exact remote operations still awaiting a provider outcome, or native receipt.
     pub fn direct_pending(&self) -> Result<Vec<DirectOperation>> {
         let mut statement = self
             .db
-            .prepare("SELECT id FROM direct_operations WHERE observe_receive=1 UNION SELECT d.id FROM outgoing x JOIN treasury_operations t ON t.id=x.id JOIN direct_operations d ON d.id=x.id WHERE x.state='PREPARED' AND t.submission='PREPARED' AND t.attempts=0 AND d.kind='send'")?;
+            .prepare(
+                "SELECT id,1 FROM direct_operations WHERE observe_receive=1
+                 UNION SELECT d.id,d.observe_receive=1 OR EXISTS(
+                     SELECT 1 FROM treasury_operations t
+                     WHERE t.id=x.id AND t.submission='PREPARED' AND t.attempts=0)
+                 FROM outgoing x INDEXED BY outgoing_pending
+                 CROSS JOIN direct_operations d ON d.id=x.id WHERE x.state='PREPARED' AND d.kind='send'",
+            )?;
         let mut records = Vec::new();
-        for id in statement.query_map([], |row| row.get::<_, String>(0))? {
-            let Some(record) = self.direct_inventory_record(&id?)? else {
+        for entry in statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+        })? {
+            let (id, observes_or_awaits_first_broadcast) = entry?;
+            let Some(record) = self.direct_inventory_record(&id)? else {
                 continue;
             };
+            if !observes_or_awaits_first_broadcast && record.route == DirectRoute::Native {
+                continue;
+            }
             if record.kind == "receive" && !self.supported_receive(&record) {
                 continue;
             }
             if record.kind == "send" && record.authority.is_some() {
-                if record.source_closure.is_none()
-                    && !matches!(
-                        provider_state(&record),
-                        Some("SUCCESS" | "FAILED" | "REFUNDED")
-                    )
+                if self.direct_send_observes(&record)?
                     && self.direct_inventory_binding(&record).is_some()
                 {
                     records.push(record);
@@ -520,7 +687,7 @@ impl Store {
         let sync = self.treasury_sync_state()?.sync;
         let ready = sync.as_ref().filter(|sync| sync.phase == SyncPhase::Ready);
         let mut statement = self.db.prepare(
-            "SELECT id FROM direct_operations WHERE observe_receive=1 AND kind='receive'",
+            "SELECT id FROM direct_operations WHERE observe_receive=1 AND kind IN ('receive','send')",
         )?;
         let ids = statement
             .query_map([], |row| row.get::<_, String>(0))?
@@ -530,6 +697,23 @@ impl Store {
             let Some(record) = self.direct_inventory_record(&id)? else {
                 continue;
             };
+            if record.kind == "send" {
+                if let Some(first) = record.first_receive_success.clone() {
+                    if first.completed {
+                        continue;
+                    }
+                    if ready.is_some_and(|scan| first.completed_by(scan)) {
+                        if let Err(error) = self.clear_completed_receive(record, first)
+                            && !database_busy(&error)
+                        {
+                            return Err(error);
+                        }
+                    } else {
+                        needed = true;
+                    }
+                }
+                continue;
+            }
             if !self.supported_receive(&record) {
                 continue;
             }
@@ -537,50 +721,33 @@ impl Store {
                 needed |= record.state != "confirmed";
                 continue;
             }
-            let observed = record
-                .status
-                .as_ref()
-                .and_then(|s| s.get("observed_at"))
-                .and_then(Value::as_u64);
-            let baseline = record
-                .status
-                .as_ref()
-                .and_then(|status| status.get("after_snapshot_revision"))
-                .and_then(Value::as_i64);
-            let completed_after = ready.is_some_and(|sync| match baseline {
-                Some(revision) => sync
-                    .started_snapshot_revision
-                    .is_some_and(|start| start > revision),
-                None => observed
-                    .zip(sync.checked_at)
-                    .is_some_and(|(seen, scanned)| scanned > seen),
-            });
-            if provider_state(&record) == Some("SUCCESS") && completed_after {
-                if let Err(error) = self.clear_completed_receive(&id)
-                    && !database_busy(&error)
-                {
-                    return Err(error);
+            let first = record
+                .first_receive_success
+                .clone()
+                .or_else(|| legacy_receive_success(&record));
+            match first {
+                Some(first) if first.completed => {}
+                Some(first) if ready.is_some_and(|scan| first.completed_by(scan)) => {
+                    if let Err(error) = self.clear_completed_receive(record, first)
+                        && !database_busy(&error)
+                    {
+                        return Err(error);
+                    }
                 }
-            } else if provider_state(&record) == Some("SUCCESS") || foreign_observer {
-                needed = true;
+                Some(_) => needed = true,
+                None => needed |= foreign_observer && !provider_terminal(&record),
             }
         }
         Ok(needed)
     }
-    fn clear_completed_receive(&self, id: &str) -> Result<()> {
-        let completed = self.db.unchecked_transaction()?;
-        let observed: bool = completed.query_row(
-            "SELECT observe_receive FROM direct_operations WHERE id=?1",
-            [id],
-            |row| row.get(0),
-        )?;
-        if observed {
-            completed.execute(
-                "UPDATE direct_operations SET observe_receive=0 WHERE id=?1",
-                [id],
-            )?;
-        }
-        completed.commit()?;
+    fn clear_completed_receive(
+        &self,
+        mut record: DirectOperation,
+        mut first: DirectReceiveSuccess,
+    ) -> Result<()> {
+        first.completed = true;
+        record.first_receive_success = Some(first);
+        self.write_direct(&record)?;
         Ok(())
     }
     pub(crate) fn direct_address(&self, id: &str) -> Result<Option<String>> {
@@ -631,6 +798,36 @@ fn native_amount(terms: &Value) -> Result<u64> {
     zcash_protocol::value::Zatoshis::from_u64(amount)
         .context("native amount exceeds SDK monetary range")?;
     Ok(amount)
+}
+
+impl DirectReceiveSuccess {
+    fn completed_by(&self, scan: &SyncObservation) -> bool {
+        match self.revision {
+            Some(revision) => scan
+                .started_snapshot_revision
+                .is_some_and(|start| start > revision),
+            None => self
+                .observed_at
+                .zip(scan.checked_at)
+                .is_some_and(|(seen, scanned)| scanned > seen),
+        }
+    }
+}
+
+fn legacy_receive_success(record: &DirectOperation) -> Option<DirectReceiveSuccess> {
+    let status = record.status.as_ref()?;
+    (provider_state(record) == Some("SUCCESS")).then(|| DirectReceiveSuccess {
+        revision: status["after_snapshot_revision"].as_i64(),
+        observed_at: status["observed_at"].as_u64(),
+        completed: false,
+    })
+}
+
+fn provider_terminal(record: &DirectOperation) -> bool {
+    matches!(
+        provider_state(record),
+        Some("SUCCESS" | "FAILED" | "REFUNDED")
+    )
 }
 
 fn provider_state(record: &DirectOperation) -> Option<&str> {
@@ -836,7 +1033,8 @@ mod tests {
     }
     #[test]
     fn receive_success_requires_a_completed_later_snapshot_even_with_same_second_timestamps() {
-        let (_dir, mut store) = fixture();
+        let (dir, mut store) = fixture();
+        let treasury = store.id().to_owned();
         let (op, _) = store
             .reserve_direct("owner", "receive", "same-second", json!({"amount":"1"}))
             .unwrap();
@@ -877,6 +1075,20 @@ mod tests {
             store.direct_receive_needed(false).unwrap(),
             "same-second earlier scan cannot finish receive observation"
         );
+        store
+            .save_direct_status(
+                &op.id,
+                json!({"provider":{"status":"REFUNDED"},"observed_at":101}),
+            )
+            .unwrap();
+        drop(store);
+        let mut store = Store::open(
+            &dir.path().join("state"),
+            &dir.path().join("key"),
+            &treasury,
+        )
+        .unwrap();
+        assert!(store.direct_receive_needed(false).unwrap());
         let old_completion = store
             .save_sync_snapshot(
                 before,
@@ -910,6 +1122,34 @@ mod tests {
             .save_sync_snapshot(failed, b"post-success completed", Some(newer_scan))
             .unwrap();
         assert!(!store.direct_receive_needed(true).unwrap());
+        store
+            .save_direct_status(
+                &op.id,
+                json!({"provider":{"status":"SUCCESS"},"observed_at":102}),
+            )
+            .unwrap();
+        store
+            .save_direct_status(
+                &op.id,
+                json!({"provider":{"status":"REFUNDED"},"observed_at":103}),
+            )
+            .unwrap();
+        drop(store);
+        let store = Store::open(
+            &dir.path().join("state"),
+            &dir.path().join("key"),
+            &treasury,
+        )
+        .unwrap();
+        assert!(!store.direct_receive_needed(true).unwrap());
+        assert_eq!(
+            store
+                .direct_operation("owner", &op.id)
+                .unwrap()
+                .status
+                .unwrap()["after_snapshot_revision"],
+            before
+        );
     }
     #[test]
     fn historical_sync_observation_decodes_without_scan_start_revision() {
@@ -1268,5 +1508,55 @@ mod tests {
         drop(store);
         let restored = Store::open(&backup, &backup.join("key"), &treasury).unwrap();
         assert_eq!(restored.direct_operation("owner", &op.id).unwrap(), op);
+    }
+
+    #[test]
+    fn refunded_direct_near_send_requests_one_completed_scan_without_reentering_pending() {
+        let (_dir, mut store) = fixture();
+        let (op, _) = store
+            .reserve_direct("owner", "send", "refunded-send", json!({"amount":"1"}))
+            .unwrap();
+        let refund = crate::rotation::near::test_shielded_refund(&store.network().chain());
+        store
+            .save_direct_address(&op.id, &refund, 1, b"refund-address")
+            .unwrap();
+        store
+            .save_direct_quote(&op.id, json!({"depositAddress":"t1deposit"}))
+            .unwrap();
+        store
+            .save_direct_status(
+                &op.id,
+                json!({"provider":{"status":"REFUNDED"},"observed_at":100}),
+            )
+            .unwrap();
+        assert!(store.direct_receive_needed(false).unwrap());
+        assert!(store.direct_pending().unwrap().is_empty());
+        assert!(!store.direct_source_needed().unwrap());
+
+        let revision = store.snapshot().unwrap().0;
+        let next = revision + 1;
+        store
+            .save_sync_snapshot(
+                revision,
+                b"synced",
+                Some(SyncObservation {
+                    phase: SyncPhase::Ready,
+                    last_error: None,
+                    snapshot_revision: next,
+                    started_snapshot_revision: Some(next),
+                    checked_at: Some(120),
+                    checkpoint_at: 120,
+                    scanned_blocks: 1,
+                    target_height: Some(10),
+                    height: Some(10),
+                    observed_tip_height: Some(10),
+                    confirmations: 1,
+                    confirmed_pool_balances_zatoshis: None,
+                    confirmed_shielded_zatoshis: 0,
+                    spendable_shielded_zatoshis: 0,
+                }),
+            )
+            .unwrap();
+        assert!(!store.direct_receive_needed(false).unwrap());
     }
 }

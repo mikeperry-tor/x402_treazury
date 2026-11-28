@@ -2542,7 +2542,7 @@ impl RunningDeployment {
             runtime => (None, None, None, runtime),
         };
         let mut reconciliation = JoinSet::new();
-        if let Some(service) = direct_service {
+        if let Some(service) = direct_service.clone() {
             let stopped = reconciliation_stop.clone();
             let observer = direct_observer.map(CancellationToken::drop_guard);
             reconciliation.spawn(async move {
@@ -2661,6 +2661,9 @@ impl RunningDeployment {
             work.close();
         }
         listener_stop.cancel();
+        if let Some(service) = &direct_service {
+            service.stop_provider_reads();
+        }
         if let Some(engine) = &crate::network::global().cover {
             engine.stop_ranges().await;
         }
@@ -2690,6 +2693,9 @@ impl RunningDeployment {
             relay.drain().await;
         }
         drop(deferred_owner);
+        if let Some(service) = direct_service {
+            service.drain_provider_writes().await;
+        }
         stop.cancel();
         reconciliation_stop.cancel();
         while reconciliation.join_next().await.is_some() {}

@@ -777,9 +777,12 @@ progress reports and no fixed drain deadline. A second `SIGINT` or `SIGTERM`
 forces exit with an unknown-outcome warning without releasing reservations or
 replaying signed work.
 
-Client disconnects and stdio EOF stop response delivery without abandoning
-in-flight calls. A listener failure stops sibling listeners; a required catalog
-startup failure disables only dependent waiting endpoints.
+During HTTP shutdown, pending direct swap provider reads return saved status.
+The server finishes writes already accepted by the Store and the treasury
+finishes accepted Zcash work. Client disconnects and stdio EOF stop response
+delivery without abandoning in-flight calls. A listener failure stops sibling
+listeners. A required catalog startup failure disables only dependent waiting
+endpoints.
 
 ## Direct swap control
 
@@ -836,8 +839,19 @@ send = true
 - **`x402_treazury_swap_status`:** Accepts `operation_id` or `kind` and
   `request_id`. Reports native SDK receipts (using `receipt_matches_saved_snapshot`
   when refreshing from a newer snapshot without triggering a scan) or saved
-  foreign quotes, provider outcomes, and separate wallet observations. Includes
-  `payment_instructions`, `current_time_utc`, UTC-Z timestamps, and nonnegative
+  foreign quotes, provider outcomes, and separate wallet observations. For a
+  foreign swap, set `refresh_provider = true` to query NEAR for that operation.
+  The result shows the swap outcome and available settlement hashes in
+  recognized formats.
+  If the provider is unavailable or disabled, the tool returns saved status and
+  `provider_refresh: "unavailable"`. For a refunded foreign send, the refresh
+  also checks the saved shielded refund receiver against the completed Zcash
+  snapshot and reports `zec_refund` separately. A confirmed receipt requires
+  the reported refund amount in confirmed Ironwood funds at that receiver.
+  The refresh uses the existing quote and returns without waiting for a Zcash
+  scan. The first provider success for a foreign receive schedules a follow-up
+  scan. Status includes `payment_instructions`, `current_time_utc`, UTC-Z
+  timestamps, and nonnegative
   `seconds_until_*` countdowns (`deposit_address_cold_at_utc` and
   `seconds_until_deposit_address_cold` signal slower processing, not expiry).
   For saved operations with a Zcash address outside the

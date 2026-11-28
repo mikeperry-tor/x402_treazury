@@ -457,6 +457,19 @@ pub(crate) async fn quote(
 }
 
 pub(crate) fn validate_status(quote: &DirectQuote, value: &Value) -> Result<()> {
+    let status = value["status"]
+        .as_str()
+        .context("missing direct provider status")?;
+    ensure!(
+        status
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_uppercase)
+            && status
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_'),
+        "invalid direct provider status"
+    );
     let deposit = quote
         .deposit
         .as_deref()
@@ -497,7 +510,82 @@ pub(crate) async fn status(
         .direct_request(identity, reqwest::Method::GET, "/v0/status", None, &query)
         .await?;
     validate_status(quote, &response)?;
-    Ok(response)
+    Ok(project_status(&response))
+}
+
+fn settlement_hash(value: &Value) -> Option<&str> {
+    let value = value.as_str()?;
+    let hex = value.strip_prefix("0x").unwrap_or(value);
+    let is_hex = hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit());
+    let is_base58 = (32..=88).contains(&value.len())
+        && value.bytes().all(|byte| {
+            b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz".contains(&byte)
+        });
+    (is_hex || is_base58).then_some(value)
+}
+
+fn project_status(response: &Value) -> Value {
+    use crate::rotation::near::{diagnostic_id, diagnostic_time, refund_reason};
+    let status = match response["status"].as_str() {
+        Some("KNOWN_DEPOSIT_TX") => "KNOWN_DEPOSIT_TX",
+        Some("PENDING_DEPOSIT") => "PENDING_DEPOSIT",
+        Some("INCOMPLETE_DEPOSIT") => "INCOMPLETE_DEPOSIT",
+        Some("PROCESSING") => "PROCESSING",
+        Some("SUCCESS") => "SUCCESS",
+        Some("REFUNDED") => "REFUNDED",
+        Some("FAILED") => "FAILED",
+        _ => "UNKNOWN",
+    };
+    let mut projected = json!({"status":status});
+    if let Some(id) = diagnostic_id(&response["correlationId"]) {
+        projected["correlationId"] = id.into();
+    }
+    if let Some(time) = diagnostic_time(&response["updatedAt"]) {
+        projected["updatedAt"] = time.into();
+    }
+    let details = &response["swapDetails"];
+    let mut amounts = serde_json::Map::new();
+    for field in [
+        "amountIn",
+        "amountOut",
+        "refundedAmount",
+        "depositedAmount",
+        "withdrawFee",
+    ] {
+        if let Some(amount) = details[field].as_str().and_then(|value| atomic(value).ok()) {
+            amounts.insert(field.into(), amount.to_string().into());
+        }
+    }
+    if let Some(reason) = refund_reason(&details["refundReason"]) {
+        amounts.insert("refundReason".into(), reason.into());
+    }
+    for field in [
+        "intentHashes",
+        "nearTxHashes",
+        "originChainTxHashes",
+        "destinationChainTxHashes",
+    ] {
+        let Some(entries) = details[field].as_array() else {
+            continue;
+        };
+        let hashes: Vec<_> = entries
+            .iter()
+            .filter_map(|entry| {
+                if entry.is_object() {
+                    settlement_hash(&entry["hash"]).map(|hash| json!({"hash":hash}))
+                } else {
+                    settlement_hash(entry).map(Value::from)
+                }
+            })
+            .collect();
+        if !hashes.is_empty() {
+            amounts.insert(field.into(), Value::Array(hashes));
+        }
+    }
+    if !amounts.is_empty() {
+        projected["swapDetails"] = amounts.into();
+    }
+    projected
 }
 
 #[cfg(test)]
@@ -558,6 +646,36 @@ mod tests {
     }
 
     #[test]
+    fn direct_status_rejects_malformed_outcomes_and_keeps_structured_evidence() {
+        let request = receive(false);
+        let response = response(&request);
+        let quote = validate_quote(request, response.clone(), 1000).unwrap();
+        assert!(validate_status(&quote, &json!({"quoteResponse":response})).is_err());
+        for status in [
+            json!(1),
+            json!(""),
+            json!("arbitrary prose"),
+            json!(" REFUNDED"),
+        ] {
+            assert!(
+                validate_status(&quote, &json!({"quoteResponse":response,"status":status}))
+                    .is_err()
+            );
+        }
+        let hash = format!("0x{}", "de3f".repeat(16));
+        let reply = json!({"quoteResponse":response,"status":"FUTURE_STATUS","updatedAt":"private prose",
+            "message":"private prose","swapDetails":{"refundedAmount":"123","depositedAmount":"private prose",
+            "refundReason":"private prose","other":"private prose", "intentHashes":[hash,"private prose"],
+            "originChainTxHashes":[{"hash":hash,"explorerUrl":"https://user:secret@example.test"}]}});
+        assert!(validate_status(&quote, &reply).is_ok());
+        assert_eq!(
+            project_status(&reply),
+            json!({"status":"UNKNOWN","swapDetails":{"refundedAmount":"123","refundReason":"UNKNOWN",
+                "intentHashes":[hash],"originChainTxHashes":[{"hash":hash}]}})
+        );
+    }
+
+    #[test]
     fn quote_wait_is_checked_at_acceptance_and_ignored_at_status() {
         let request = receive(false);
         assert_eq!(request["quoteWaitingTimeMs"], 3000);
@@ -566,13 +684,25 @@ mod tests {
         let quote = validate_quote(request.clone(), echo.clone(), 1000).unwrap();
         echo["quoteRequest"]["quoteWaitingTimeMs"] = json!(0);
         assert!(validate_quote(request.clone(), echo.clone(), 1000).is_err());
-        assert!(validate_status(&quote, &json!({"quoteResponse":echo})).is_ok());
+        assert!(
+            validate_status(
+                &quote,
+                &json!({"status":"PENDING_DEPOSIT","quoteResponse":echo})
+            )
+            .is_ok()
+        );
         echo["quoteRequest"]
             .as_object_mut()
             .unwrap()
             .remove("quoteWaitingTimeMs");
         assert!(validate_quote(request, echo.clone(), 1000).is_err());
-        assert!(validate_status(&quote, &json!({"quoteResponse":echo})).is_ok());
+        assert!(
+            validate_status(
+                &quote,
+                &json!({"status":"PENDING_DEPOSIT","quoteResponse":echo})
+            )
+            .is_ok()
+        );
     }
 
     #[test]

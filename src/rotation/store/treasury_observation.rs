@@ -2027,6 +2027,8 @@ mod tests {
             source_error: None,
             source_closure: None,
             first_disclosure_veto: None,
+            bound_send_success: false,
+            first_receive_success: None,
             address: None,
             quote: None,
             status: Some(serde_json::json!({ "provider": { "status": "SUCCESS" } })),

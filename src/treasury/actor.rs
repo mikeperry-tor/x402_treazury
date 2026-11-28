@@ -27,6 +27,11 @@ enum Command {
         oneshot::Sender<Result<super::FeePreview>>,
     ),
     NativeReceipt(String, oneshot::Sender<Result<serde_json::Value>>),
+    DirectRefundReceipt(
+        String,
+        String,
+        oneshot::Sender<Result<Option<super::DirectRefundObservation>>>,
+    ),
     NativeSource(String, oneshot::Sender<Result<(i64, Option<u64>)>>),
     Sync(oneshot::Sender<Result<()>>),
     Prepare(
@@ -93,6 +98,14 @@ impl TreasuryHandle {
     }
     pub async fn native_receipt(&self, id: String) -> Result<serde_json::Value> {
         self.call(|reply| Command::NativeReceipt(id, reply)).await
+    }
+    pub(crate) async fn direct_refund_receipt(
+        &self,
+        owner: String,
+        id: String,
+    ) -> Result<Option<super::DirectRefundObservation>> {
+        self.call(|reply| Command::DirectRefundReceipt(owner, id, reply))
+            .await
     }
     pub(crate) async fn native_source_confirmation(
         &self,
@@ -365,6 +378,11 @@ impl Treasury {
                         Command::PreviewAddress(reply) => { let _ = reply.send(self.preview_address().await); }
                         Command::PreviewFee(target, amount, reply) => { let _ = reply.send(self.preview_fee(target, amount).await); }
                         Command::NativeReceipt(id, reply) => { let _ = reply.send(self.native_receipt(id).await); }
+                        Command::DirectRefundReceipt(owner, id, reply) => {
+                            if !reply.is_closed() {
+                                let _ = reply.send(self.direct_refund_receipt(owner, id).await);
+                            }
+                        }
                         Command::NativeSource(id, reply) => { let _ = reply.send(self.native_source_confirmation(id).await); }
                         Command::Sync(reply) => { let _ = reply.send(self.sync_once(stop).await); }
                         Command::Prepare(request, reply) => {

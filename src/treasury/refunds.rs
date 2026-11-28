@@ -3,6 +3,26 @@ use super::*;
 use crate::rotation::store::{RefundProbe, RefundReceipt};
 use crate::rotation::transaction::PreparedTransaction;
 
+pub(crate) struct DirectRefundObservation {
+    provider: serde_json::Value,
+    revision: i64,
+    pub(crate) evidence: serde_json::Value,
+}
+
+impl DirectRefundObservation {
+    pub(crate) fn matches(
+        &self,
+        record: &crate::rotation::store::direct_swap::DirectOperation,
+        revision: i64,
+    ) -> bool {
+        self.revision == revision
+            && record
+                .status
+                .as_ref()
+                .is_some_and(|status| status["provider"] == self.provider)
+    }
+}
+
 impl Treasury {
     /// Rebuild visibility from the existing persisted SDK snapshot. Network
     /// discovery remains owned by the ordinary consensus-paced scan scheduler.
@@ -124,6 +144,49 @@ impl Treasury {
             }
         }
         Ok(Some(receipt))
+    }
+
+    pub(super) async fn direct_refund_receipt(
+        &self,
+        owner: String,
+        operation: String,
+    ) -> Result<Option<DirectRefundObservation>> {
+        use serde_json::json;
+
+        ensure!(self.healthy, "treasury requires reopen");
+        let (probe, saved) = self
+            .store
+            .call(move |s| {
+                Ok((
+                    s.direct_refund_probe(&owner, &operation)?,
+                    s.treasury_sync_state()?,
+                ))
+            })
+            .await?;
+        let Some(probe) = probe else {
+            return Ok(None);
+        };
+        let Some(scan) = saved.sync else {
+            return Ok(None);
+        };
+        ensure!(
+            saved.snapshot_revision == self.revision && scan.is_ready_at(self.revision),
+            "treasury_snapshot_changed"
+        );
+        super::coverage::require_current_tip(&scan)?;
+        let receipt = self.refund_receipt(&probe.address).await?;
+        let confirmed = receipt.confirmed_zatoshis;
+        let matching = probe.expected_zatoshis == Some(confirmed);
+        Ok(Some(DirectRefundObservation {
+            provider: probe.provider,
+            revision: self.revision,
+            evidence: json!({
+                "status": if matching { "confirmed" } else { "unverified" },
+                "expected_zatoshis": probe.expected_zatoshis,
+                "confirmed_zatoshis": confirmed,
+                "snapshot_revision": self.revision,
+            }),
+        }))
     }
 
     async fn refund_receipt(&self, address: &str) -> Result<notes::NativeReceipt> {

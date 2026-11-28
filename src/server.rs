@@ -273,6 +273,9 @@ impl ServerHandler for Server {
             if !config.enabled() {
                 instructions.push_str("\n\nInspect saved Zcash payments with x402_treazury_swap_status. Status separates provider progress from Zcash receipt and spendability. Disclosed payment routes may receive late payments.");
             }
+            if service.supports_foreign() {
+                instructions.push_str(" Use refresh_provider with x402_treazury_swap_status to check a foreign swap and its ZEC refund receipt.");
+            }
         }
         if self.catalog.publication_failed() {
             instructions.push_str("\n\nDeferred catalog publication has stopped. Sources listed as PENDING are unavailable until restart.");

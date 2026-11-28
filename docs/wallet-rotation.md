@@ -81,9 +81,10 @@ managed Base pools and funding claims.
 - **Status and observation:** Status returns `current_time_utc`, UTC-Z
   timestamps, and nonnegative `seconds_until_*` countdowns (zero never creates
   a local terminal state or authorizes replacement). Disclosed unsettled
-  receives request 60-second ZEC scans; a provider `SUCCESS` requests one
-  subsequent completed scan starting after the snapshot revision recorded with
-  `SUCCESS`. Corrupt direct-operation payloads isolate during inventory scans
+  receives request 60-second ZEC scans. The first bound provider `SUCCESS`
+  requests one completed scan starting after the saved snapshot revision. Later
+  provider corrections and restarts preserve this scan requirement and its
+  completion. Corrupt direct-operation payloads isolate during inventory scans
   while siblings continue (direct lookup fails explicitly). Receive operations
   never spend ZEC, allocate Base wallets, or trigger transparent discovery.
 
@@ -121,6 +122,9 @@ signed-byte journal with managed funding.
   request ID and any saved quote. Valid unstarted sends can resume after
   restart. The first bound terminal provider outcome blocks input acceptance
   and first disclosure even if the provider later reports a pending status.
+  A bound `SUCCESS` also closes signed source submission. When an accepted
+  calculation finishes after that outcome, the treasury saves the exact bytes
+  as resolved, including after a later provider correction.
   If a later scan removes a direct send's confirmation, the source journal
   retains its confirmation history and the original inputs stay reserved
   until the transaction is confirmed again or verified past signed expiry.

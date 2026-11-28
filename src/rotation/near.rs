@@ -835,17 +835,17 @@ fn validate_output_limit(quote: &Quote, limits: &Limits) -> Result<()> {
 fn diagnostic_atomic(value: &Value) -> Option<u64> {
     atomic(value.as_str()?).ok()
 }
-fn diagnostic_id(value: &Value) -> Option<String> {
+pub(crate) fn diagnostic_id(value: &Value) -> Option<String> {
     uuid::Uuid::parse_str(value.as_str()?)
         .ok()
         .map(|id| id.to_string())
 }
-fn diagnostic_time(value: &Value) -> Option<String> {
+pub(crate) fn diagnostic_time(value: &Value) -> Option<String> {
     chrono::DateTime::parse_from_rfc3339(value.as_str()?)
         .ok()
         .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
 }
-fn refund_reason(value: &Value) -> Option<&'static str> {
+pub(crate) fn refund_reason(value: &Value) -> Option<&'static str> {
     Some(match value.as_str()? {
         "AMOUNT_LESS_THAN_MIN_AMOUNT_OUT" => "AMOUNT_LESS_THAN_MIN_AMOUNT_OUT",
         "AMOUNT_MORE_THAN_BALANCE" => "AMOUNT_MORE_THAN_BALANCE",
