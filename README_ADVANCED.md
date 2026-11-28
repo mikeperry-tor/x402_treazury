@@ -99,11 +99,9 @@ export X402_TREAZURY_CONFIG="examples/deployments/research_desk.local.toml"
 target/release/x402_treazury wallet status
 ```
 
-Send ZEC to the shielded receive address. Initial setup needs one $2-3 nominal
-allocation for `general` plus network and bridge fees; funding all four groups
-eventually needs $8-12 nominal before fees, relays, and replacements. Start with
-about $5 of ZEC for a light trial, or around $20 for sustained use across all
-groups.
+Send ZEC to the shielded receive address. Start with about $5 of ZEC for a light
+trial (covering `general`'s initial wallet plus fees), or around $20 for
+sustained use across all four groups, relay calls, and replacements.
 
 | Group | Endpoints | Payment cap |
 | --- | --- | --- |
@@ -171,12 +169,10 @@ export X402_TREAZURY_MCP_TOKEN="replace_with_a_secret_bearer_token"
 target/release/x402_treazury serve
 ```
 
-Initial setup funds one $2-3 nominal small wallet for `web`. Funding both
-`web` and `company` takes $4-6 nominal total before fees, and a single group's
-first wallet plus its first replacement also spans $4-6 nominal (around $5 on
-average; allow up to $6 for randomization and fees). If a bridge minimum
-exceeds the $3 ceiling, `x402_treazury` refuses the route rather than silently
-raising the ceiling.
+Initial setup funds one small wallet for `web`. Start with about $5 of ZEC for
+`web` plus fees, or around $10 to fund both `web` and `company` with room for
+replacements. See
+[reserve settings](docs/configuration.md#managed-reserves-and-funding).
 
 Because `[wallet_bootstrap]` sets `bootstrap_group = "web"` and
 `deferred_groups = ["company"]`, you can optionally run `wallet bootstrap` after

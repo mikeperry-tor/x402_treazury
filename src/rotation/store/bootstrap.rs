@@ -182,6 +182,7 @@ impl Store {
             *condition != super::super::error::FundingCondition::InsufficientFunds
         });
         self.notify_all_capacity_changed();
+        self.funding_changes.notify_one();
     }
 
     /// Caller pages its immutable configured name set, at most GROUP_PAGE per turn.

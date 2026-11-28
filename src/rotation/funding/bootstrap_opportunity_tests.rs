@@ -373,7 +373,7 @@ async fn credit_of_existing_undemanded_work_arms_ordinary_refill() {
     // Let the owner observe credit while the original accepted operation is
     // still pending, then cross the entire ordinary opportunity window.
     let mut epoch = 1000;
-    for seconds in [11, 11, 120, 11] {
+    for seconds in [11, 11, 172_800, 11] {
         tokio::time::advance(Duration::from_secs(seconds)).await;
         epoch += seconds;
         let due = tokio::time::Instant::now();
@@ -452,7 +452,11 @@ async fn busy_dormant_discovery_does_not_gate_armed_allocations() {
         // Keep the existing discovery retry beyond both armed opportunities.
         300,
     )
-    .with_bootstrap_participants(["existing".into(), "dormant".into()].into());
+    .with_bootstrap_participants(["existing".into(), "dormant".into()].into())
+    .with_refill_delays(crate::rotation::config::RefillDelays {
+        urgent: 30..=30,
+        lazy: 90..=90,
+    });
     let stop = CancellationToken::new();
     let task = tokio::spawn({
         let stop = stop.clone();

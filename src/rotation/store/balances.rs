@@ -22,13 +22,16 @@ impl Store {
         Ok(pools)
     }
     pub(crate) fn low_balance(&mut self, pool: &str, wallet: &str) -> Result<()> {
-        ensure!(
-            self.db.execute(
-                "UPDATE wallets SET low_balance=1,refresh_pending=1 WHERE pool_id=?1 AND id=?2",
-                params![pool, wallet]
-            )? == 1,
-            "missing payment wallet"
-        );
+        let active: bool = self.db.query_one(
+            "UPDATE wallets SET low_balance=1,refresh_pending=1 WHERE pool_id=?1 AND id=?2 RETURNING role='ACTIVE'",
+            params![pool, wallet],
+            |row| row.get(0),
+        ).optional()?.context("missing payment wallet")?;
+        if active {
+            self.active_insufficient_funds
+                .insert(pool.into(), wallet.into());
+            self.funding_changes.notify_one();
+        }
         self.notify_capacity_changed(pool);
         Ok(())
     }
@@ -99,8 +102,28 @@ impl Store {
         result: Option<U256>,
     ) -> Result<()> {
         let tx = self.db.transaction()?;
+        let mut refill_changed = false;
+        let mut reserve_became_ready = false;
         match result {
             Some(value) => {
+                let previous = tx
+                    .query_row(
+                        "SELECT role,balance FROM wallets WHERE pool_id=?1 AND id=?2",
+                        params![pool, wallet],
+                        |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get_ref(1)?
+                                    .as_str()
+                                    .ok()
+                                    .and_then(|balance| amount(balance).ok()),
+                            ))
+                        },
+                    )
+                    .optional()?;
+                refill_changed = previous.as_ref().is_some_and(|(role, balance)| {
+                    matches!(role.as_str(), "ACTIVE" | "READY") && *balance != Some(value)
+                });
                 tx.execute("UPDATE wallets SET balance=?3,low_balance=refresh_pending,balance_refresh_error=NULL WHERE pool_id=?1 AND id=?2",params![pool,wallet,value.to_string()])?;
                 let initial_claim: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM funding_jobs WHERE wallet_id=?1)",
@@ -108,7 +131,7 @@ impl Store {
                     |r| r.get(0),
                 )?;
                 if initial_claim {
-                    super::funding::publish_observed_credit(
+                    reserve_became_ready = super::funding::publish_observed_credit(
                         &tx,
                         wallet,
                         value,
@@ -121,6 +144,7 @@ impl Store {
             }
         }
         tx.commit()?;
+        self.note_refill_balance_change(pool, reserve_became_ready, refill_changed);
         if result.is_some() {
             self.request_retirement_after_scalar(wallet);
         }

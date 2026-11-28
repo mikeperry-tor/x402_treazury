@@ -257,17 +257,17 @@ fn record_initial_credit(
     initial_credit_recorded(db, wallet)
 }
 
+/// Publish a consumed claim and report whether the group gains a READY reserve.
 pub(super) fn publish_observed_credit(
     db: &Connection,
     wallet: &str,
     balance: U256,
     funding_changes: &tokio::sync::Notify,
 ) -> Result<bool> {
-    let credited = record_initial_credit(db, wallet, balance, funding_changes)?;
-    if credited {
-        publish_initial_credit(db, wallet)?;
+    if record_initial_credit(db, wallet, balance, funding_changes)? {
+        return publish_initial_credit(db, wallet);
     }
-    Ok(credited)
+    Ok(false)
 }
 pub(crate) fn initial_credit_recorded(db: &Connection, wallet: &str) -> Result<bool> {
     Ok(db.query_row(
@@ -324,8 +324,11 @@ impl Store {
             "initial credit recipient changed"
         );
         tx.execute("UPDATE wallets SET balance=?2,low_balance=refresh_pending,balance_refresh_error=NULL WHERE id=?1",params![wallet,balance.to_string()])?;
-        publish_observed_credit(&tx, wallet, balance, &self.funding_changes)?;
+        let new_reserve = publish_observed_credit(&tx, wallet, balance, &self.funding_changes)?;
         tx.commit()?;
+        let usable_ready =
+            new_reserve && self.usable_managed_signer(&pool, wallet, Some(&address))?;
+        self.note_refill_balance_change(&pool, usable_ready, new_reserve);
         self.notify_capacity_changed(&pool);
         Ok(())
     }
@@ -933,6 +936,7 @@ impl Store {
         if resolved_outgoing {
             self.note_spendability_changed();
         } else if outcome_changed {
+            self.funding_changes.notify_one();
             self.notify_all_capacity_changed();
         }
         Ok(())
@@ -1067,16 +1071,15 @@ pub(super) fn finish_if_proven(
 
 /// Publication is driven by destination readiness, never financial completion.
 /// Exact configured claims govern publication of funded roles.
-fn publish_initial_credit(db: &Connection, wallet: &str) -> Result<()> {
+fn publish_initial_credit(db: &Connection, wallet: &str) -> Result<bool> {
     let job: String = db.query_row(
         "SELECT id FROM funding_jobs WHERE wallet_id=?1 AND readiness_requirement IS NOT NULL",
         [wallet],
         |r| r.get(0),
     )?;
-    super::capacity::publish_funded_role(db, &job)?;
     // Source completion is observed separately; it cannot roll back an initial
     // credit or leave that consumed claim available for a second deposit.
-    Ok(())
+    super::capacity::publish_funded_role(db, &job)
 }
 
 fn derive_operation_phase(db: &Connection, job: &str, operation: &str) -> Result<bool> {

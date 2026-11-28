@@ -71,6 +71,7 @@ pub trait FundingBackend: Send + 'static {
         &mut self,
         job: &FundingJob,
     ) -> impl Future<Output = Result<<Self::Observations as FundingObservations>::QuoteRequest>> + Send;
+    #[cfg(test)]
     fn quote(&mut self, job: &FundingJob) -> impl Future<Output = Result<Quote>> + Send {
         async move {
             let request = self.quote_prerequisite(job).await?;
@@ -84,11 +85,13 @@ pub trait FundingBackend: Send + 'static {
     ) -> impl Future<Output = Result<()>> + Send;
     fn submit(&mut self, job: &FundingJob) -> impl Future<Output = Result<()>> + Send;
     fn reconcile(&mut self, job: &FundingJob) -> impl Future<Output = Result<bool>> + Send;
+    #[cfg(test)]
     fn status(&mut self, quote: &Quote) -> impl Future<Output = Result<SwapStatus>> + Send {
         let reader = self.observations();
         let quote = quote.clone();
         async move { reader.status(quote).await }
     }
+    #[cfg(test)]
     fn credit(&mut self, job: &FundingJob) -> impl Future<Output = Result<()>> + Send {
         let reader = self.observations();
         let job = job.clone();
@@ -155,6 +158,7 @@ pub struct FundingWorker<B> {
     pub store: StoreHandle,
     pub backend: std::sync::Arc<tokio::sync::Mutex<B>>,
     pub poll_seconds: u64,
+    refill_delays: super::config::RefillDelays,
     bootstrap_participants: std::collections::BTreeSet<String>,
     bootstrap_policy: Option<super::assignment::BootstrapPolicy>,
     allocation_selection: Option<std::collections::BTreeSet<String>>,
@@ -167,6 +171,7 @@ impl<B> Clone for FundingWorker<B> {
             store: self.store.clone(),
             backend: self.backend.clone(),
             poll_seconds: self.poll_seconds,
+            refill_delays: self.refill_delays.clone(),
             bootstrap_participants: self.bootstrap_participants.clone(),
             bootstrap_policy: self.bootstrap_policy.clone(),
             allocation_selection: self.allocation_selection.clone(),
@@ -181,6 +186,7 @@ impl<B: FundingBackend> FundingWorker<B> {
             store,
             backend: std::sync::Arc::new(tokio::sync::Mutex::new(backend)),
             poll_seconds,
+            refill_delays: Default::default(),
             bootstrap_participants: Default::default(),
             bootstrap_policy: None,
             allocation_selection: None,
@@ -196,6 +202,12 @@ impl<B: FundingBackend> FundingWorker<B> {
         self.bootstrap_participants = groups;
         self
     }
+    #[cfg(test)]
+    pub(crate) fn with_refill_delays(mut self, delays: super::config::RefillDelays) -> Self {
+        self.refill_delays = delays;
+        self
+    }
+
     pub(crate) fn with_bootstrap_policy(
         mut self,
         policy: Option<super::assignment::BootstrapPolicy>,
@@ -494,7 +506,7 @@ impl<B: FundingBackend> FundingWorker<B> {
             .await?;
         // Refresh assigns a new operation identity. Its first step is already
         // eligible; the obsolete completion must not accelerate or publish it.
-        if !suitable {
+        if !suitable || quote.deadline <= clock.now() {
             let id = job.id.clone();
             let operation = job.operation_id.clone();
             return self
@@ -507,15 +519,6 @@ impl<B: FundingBackend> FundingWorker<B> {
             tracing::debug!(wallet=%job.pool_name,operation=%job.operation_id,
                 "Further wallet funding is waiting for an existing ZEC transaction to resolve; checks continue automatically");
             return Ok(Observation::None);
-        }
-        if quote.deadline <= clock.now() {
-            let id = job.id.clone();
-            let operation = job.operation_id.clone();
-            return self
-                .store
-                .call(move |s| s.refresh_unprepared_quote_for_operation(&id, &operation))
-                .await
-                .map(|()| Observation::None);
         }
         // The treasury owner commits PREPARING with selected input ownership
         // after read-only proposal checks and a current-authority recheck.
@@ -568,25 +571,41 @@ impl Backend {
         );
         Ok(())
     }
-    async fn sizing_policy(&self, job: &FundingJob) -> Result<super::config::SizingPolicy> {
-        let super::config::WalletConfig::ZcashRotation { reserves, .. } = self
-            .wallets
-            .get(&job.pool_name)
-            .context("funding pool disabled")?
+    fn configured_reserves(
+        &self,
+        job: &FundingJob,
+    ) -> Result<(&super::config::ReservesConfig, &str)> {
+        let Some(super::config::WalletConfig::ZcashRotation {
+            reserves,
+            max_api_payment_usdc,
+            ..
+        }) = self.wallets.get(&job.pool_name)
         else {
             anyhow::bail!("funding pool disabled")
         };
+        Ok((reserves, max_api_payment_usdc))
+    }
+
+    #[cfg(test)]
+    async fn sizing_policy(&self, job: &FundingJob) -> Result<super::config::SizingPolicy> {
+        let (reserves, cap) = self.configured_reserves(job)?;
         let id = job.id.clone();
         let slot = self.store.call(move |s| s.funding_wallet_type(&id)).await?;
-        let config = match slot.as_str() {
-            "small" => &reserves.small,
-            "large" => reserves
-                .large
-                .as_ref()
-                .context("funding reserve slot disabled")?,
-            _ => anyhow::bail!("unknown funding reserve slot"),
-        };
-        config.policy()
+        reserve_sizing(reserves, cap, &slot)
+    }
+}
+
+fn reserve_sizing(
+    reserves: &super::config::ReservesConfig,
+    cap: &str,
+    slot: &str,
+) -> Result<super::config::SizingPolicy> {
+    match slot {
+        "small" => reserves.small_policy(crate::payment::SpendPolicy::dollars(cap)?.max_atomic),
+        "large" => reserves
+            .large_policy()?
+            .context("funding reserve slot disabled"),
+        _ => anyhow::bail!("unknown funding reserve slot"),
     }
 }
 impl FundingBackend for Backend {
@@ -628,14 +647,19 @@ impl FundingBackend for Backend {
     }
     async fn quote_prerequisite(&mut self, job: &FundingJob) -> Result<QuoteRequest> {
         self.require_auto_funding()?;
-        let policy = self.sizing_policy(job).await?;
-        let preferred = policy.draw_initial(&mut rand::rng());
+        let (reserves, cap) = self.configured_reserves(job)?;
+        let (reserves, cap) = (reserves.clone(), cap.to_owned());
         let id = job.id.clone();
         let operation = job.operation_id.clone();
-        let terms = self
+        let (policy, terms) = self
             .store
             .call(move |s| {
-                s.select_quote_terms_for_attempt(&id, &operation, &preferred.to_string())
+                let slot = s.funding_wallet_type(&id)?;
+                let policy = reserve_sizing(&reserves, &cap, &slot)?;
+                let preferred = policy.draw_from_floor(policy.minimum(), &mut rand::rng());
+                let terms =
+                    s.select_quote_terms_for_attempt(&id, &operation, &preferred.to_string())?;
+                Ok((policy, terms))
             })
             .await?;
         let target = terms.target.to_string();
@@ -782,6 +806,8 @@ pub struct Observations {
     base: super::base::BaseRpc,
 }
 impl Observations {
+    const MAX_PREVIEW_REDRAWS: usize = 8;
+
     async fn quote_with_clock(
         &self,
         request: QuoteRequest,
@@ -820,8 +846,9 @@ impl Observations {
             .target
             .parse::<u64>()
             .context("invalid selected funding target")?;
-        let mut floor = request.sizing.minimum();
-        loop {
+        let mut ceiling_fallback = false;
+        let mut redraws = 0usize;
+        let preview = loop {
             let attempt_now = clock()?;
             ensure!(deadline > attempt_now, super::near::QuoteWindowExpired);
             let quote_request = self.near.request(
@@ -834,65 +861,114 @@ impl Observations {
                 deadline,
                 true,
             )?;
-            let preview = match self
+            let result = self
                 .near
                 .sizing_preview(quote_request, &request.limits, attempt_now)
-                .await
-            {
-                Ok(preview) => preview,
-                Err(error) => {
-                    let Some(minimum) = error.downcast_ref::<super::near::BridgeMinimum>() else {
-                        return Err(error.context(NearStage("quote")));
-                    };
-                    ensure!(minimum.0 > chosen, "near_bridge_minimum_not_increasing");
-                    let previous = chosen;
-                    floor = floor.max(minimum.0);
-                    ensure!(
-                        floor <= request.limits.max_output,
-                        super::error::FundingCondition::AmountLimit
-                    );
-                    let next = request.sizing.draw_from_floor(floor, &mut rand::rng());
-                    let (store, id, operation) = (
-                        self.store.clone(),
-                        request.job.id.clone(),
-                        request.job.operation_id.clone(),
-                    );
-                    let terms = store
-                        .call(move |s| {
-                            s.reselect_quote_terms(
-                                &id,
-                                &operation,
-                                &floor.to_string(),
-                                &next.to_string(),
-                            )
-                        })
-                        .await?;
-                    chosen = u64::try_from(terms.target)
-                        .context("funding output exceeds route amount range")?;
-                    tracing::debug!(
-                        wallet=%request.job.pool_name,
-                        job_id=%request.job.id,
-                        operation=%request.job.operation_id,
-                        previous_atomic = previous,
-                        minimum_atomic = minimum.0,
-                        "NEAR bridge minimum raised the operation's sizing floor; a fresh sizing choice was persisted"
-                    );
-                    continue;
+                .await;
+            if ceiling_fallback {
+                tracing::debug!(
+                    wallet = %request.job.pool_name,
+                    job_id = %request.job.id,
+                    operation = %request.job.operation_id,
+                    category = "automatic_small_reserve_ceiling",
+                    fallback_atomic = chosen,
+                    http_status = 400,
+                    ceiling_preview_accepted = result.is_ok(),
+                    "1Click rejected automatic small reserve sizing with HTTP 400; funding retried at the reserve ceiling"
+                );
+            }
+            match result {
+                Ok(preview) => {
+                    if ceiling_fallback {
+                        let id = request.job.id.clone();
+                        let operation = request.job.operation_id.clone();
+                        let ceiling = chosen.to_string();
+                        self.store
+                            .call(move |s| {
+                                s.reselect_quote_terms(&id, &operation, &ceiling, &ceiling)
+                            })
+                            .await?;
+                    }
+                    break preview;
                 }
-            };
-            let executable_now = clock()?;
-            let quote = self
-                .near
-                .executable_quote(
-                    &preview,
-                    &request.limits,
-                    executable_now,
-                    request.slippage_bps,
+                Err(error) => {
+                    (chosen, ceiling_fallback) = self
+                        .redraw_preview(&request, chosen, error, &mut redraws)
+                        .await?
+                }
+            }
+        };
+        self.near
+            .executable_quote(&preview, &request.limits, clock()?, request.slippage_bps)
+            .await
+            .context(NearStage("quote"))
+    }
+
+    async fn redraw_preview(
+        &self,
+        request: &QuoteRequest,
+        chosen: u64,
+        error: anyhow::Error,
+        redraws: &mut usize,
+    ) -> Result<(u64, bool)> {
+        use super::near::{BridgeMinimum, HttpStatus};
+        let automatic = matches!(
+            request.sizing,
+            super::config::SizingPolicy::AutoSmall { .. }
+        );
+        let maximum = request.limits.max_output;
+        let (floor, next) = match error.downcast_ref::<BridgeMinimum>() {
+            Some(BridgeMinimum(minimum)) => {
+                ensure!(*minimum > chosen, "near_bridge_minimum_not_increasing");
+                ensure!(
+                    *minimum <= maximum,
+                    super::error::FundingCondition::AmountLimit
+                );
+                ensure!(
+                    *redraws < Self::MAX_PREVIEW_REDRAWS,
+                    "near_preview_redraw_limit_exceeded"
+                );
+                *redraws += 1;
+                let floor = request.sizing.minimum().max(*minimum);
+                (
+                    floor,
+                    request.sizing.draw_from_floor(floor, &mut rand::rng()),
                 )
-                .await
-                .context(NearStage("quote"))?;
-            return Ok(quote);
-        }
+            }
+            None if automatic
+                && chosen < maximum
+                && error
+                    .downcast_ref::<HttpStatus>()
+                    .is_some_and(|status| status.0 == 400) =>
+            {
+                ensure!(
+                    *redraws < Self::MAX_PREVIEW_REDRAWS,
+                    "near_preview_redraw_limit_exceeded"
+                );
+                *redraws += 1;
+                return Ok((maximum, true));
+            }
+            None => return Err(error.context(NearStage("quote"))),
+        };
+        let id = request.job.id.clone();
+        let operation = request.job.operation_id.clone();
+        let terms = self
+            .store
+            .call(move |s| {
+                s.reselect_quote_terms(&id, &operation, &floor.to_string(), &next.to_string())
+            })
+            .await?;
+        let target =
+            u64::try_from(terms.target).context("funding output exceeds route amount range")?;
+        tracing::debug!(
+            wallet = %request.job.pool_name,
+            job_id = %request.job.id,
+            operation = %request.job.operation_id,
+            previous_atomic = chosen,
+            minimum_atomic = floor,
+            "NEAR bridge minimum raised the operation's sizing floor; a fresh sizing choice was persisted"
+        );
+        Ok((target, false))
     }
 }
 

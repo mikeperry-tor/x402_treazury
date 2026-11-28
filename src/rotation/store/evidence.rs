@@ -1152,22 +1152,36 @@ impl Store {
             ensure!(bound, "funding operation binding changed");
         }
         let support = check_balance(&tx, self.evidence_namespace, certificate)?;
+        let (pool, role, previous): (String, String, Option<U256>) = tx.query_row(
+            "SELECT pool_id,role,balance FROM wallets WHERE id=?1",
+            [wallet],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get_ref(2)?
+                        .as_str()
+                        .ok()
+                        .and_then(|balance| amount(balance).ok()),
+                ))
+            },
+        )?;
+        let available = support.observation.available();
         tx.execute(
             "UPDATE wallets SET balance=?2,block_hash=?3,block_height=?4 WHERE id=?1",
             params![
                 wallet,
-                support.observation.available().to_string(),
+                available.to_string(),
                 support.observation.confirmed.anchor.hash,
                 i64::try_from(support.observation.confirmed.anchor.height)?
             ],
         )?;
-        super::funding::publish_observed_credit(
-            &tx,
-            wallet,
-            support.observation.available(),
-            &self.funding_changes,
-        )?;
+        let reserve_became_ready =
+            super::funding::publish_observed_credit(&tx, wallet, available, &self.funding_changes)?;
         tx.commit()?;
+        let refill_changed =
+            matches!(role.as_str(), "ACTIVE" | "READY") && previous != Some(available);
+        self.note_refill_balance_change(&pool, reserve_became_ready, refill_changed);
         Ok(support)
     }
 }

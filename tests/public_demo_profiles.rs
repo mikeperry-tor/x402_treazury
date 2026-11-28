@@ -48,12 +48,14 @@ async fn public_demo_profiles_expose_one_bounded_tool_without_credentials() {
                 "0"
             );
             assert_eq!(
-                shown["wallets"]["demo"]["reserves"]["small"]["min_funding_amount_usdc"],
-                "2.00"
+                shown["wallets"]["demo"]["reserves"]["small"],
+                serde_json::json!({})
             );
             assert_eq!(
-                shown["wallets"]["demo"]["reserves"]["small"]["max_funding_amount_usdc"],
-                "3.00"
+                shown["wallet_summary"]["small_reserve_bounds"]["demo"],
+                serde_json::json!({
+                    "initial_target_atomic":"50000","ceiling_atomic":"3000000"
+                })
             );
             assert!(
                 shown["treasury"]

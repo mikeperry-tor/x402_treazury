@@ -81,6 +81,34 @@ impl Fixture {
 }
 
 #[test]
+fn preview_reports_automatic_small_bounds_with_empty_requested_policy() {
+    let mut fixture = Fixture::new();
+    fixture.declare("current");
+    let mut config = fixture.config();
+    config["wallets"]["current"]["reserves"] = json!({});
+    config["wallets"]["current"]["max_api_payment_usdc"] = json!("0.10");
+    let before = fixture.logical_state();
+    let report = fixture.report(&config).unwrap();
+    let value = serde_json::to_value(&report).unwrap();
+    assert_eq!(
+        value["managed"]["current"]["requested_policy"]["reserves"]["small"],
+        json!({})
+    );
+    assert_eq!(
+        value["summary"]["small_reserve_bounds"]["current"],
+        json!({
+            "initial_target_atomic": "100000", "ceiling_atomic": "3000000",
+        })
+    );
+    assert!(
+        report.managed["current"]
+            .changed_saved_policy_fields
+            .contains(&"reserves.small".to_owned())
+    );
+    assert_eq!(fixture.logical_state(), before);
+}
+
+#[test]
 fn bootstrap_preview_separates_setup_from_eventual_inventory_without_demand() {
     let mut fixture = Fixture::new();
     fixture.declare("current");

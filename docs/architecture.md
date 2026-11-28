@@ -229,8 +229,9 @@ positive initial USDC credit.
   UUID-bound first-use demand (even on free calls or cache hits), and captures
   one effective wallet group before unsigned dispatch. Discovery, catalogs,
   pricing, registration, and help do not activate demand.
-- Activation wakes the background funding owner to arm an independent 30-120
-  second funding opportunity without blocking the API call.
+- Activation wakes the background funding owner to arm a
+  [refill timer](wallet-rotation.md#early-rotation-and-refill-opportunities)
+  while the API call proceeds.
 - Once a destination group records any positive initial credit (even partial or
   on a now-retired wallet), it switches permanently to its own wallet and cap
   across restarts; depletion or refunds never revert it to bootstrap.

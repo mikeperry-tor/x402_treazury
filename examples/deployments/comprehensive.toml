@@ -23,8 +23,8 @@
 version = 1
 
 # Fund web first. The first valid company/social/toolbox API call records demand;
-# company prepares later at randomized 30-120-second opportunities, without making
-# calls wait for swaps. Cap refusals still record demand. Even tiny first credit
+# company starts funding after the urgent refill delay while calls proceed.
+# Cap refusals still record demand. Even tiny first credit
 # permanently hands later calls to company; depletion never returns them to web.
 # A company group credited in an earlier run uses its own payer immediately.
 # Comment out this entire table to fund both groups normally and avoid payer sharing
@@ -72,12 +72,8 @@ confidentiality = "public"
 # Leave BASE_RPC_URL unset to use the built-in Base RPC failover list.
 base_rpc_url_env = "BASE_RPC_URL"
 
-# Initial setup: web's one default $2-3 small allocation; allow the $3 upper bound
-# plus source fees and bridge costs. Eventual configured initial inventory across
-# both groups is $4-6 nominal (also the initial range with this policy disabled).
-# Keep extra capital for company preparation, relay payments and replacements.
-# One group's first wallet plus its later replacement average about $5 nominal
-# across two $2-3 allocations ($4-6 before bridge floors/fees), not $5 at startup.
+# Initial setup funds web first. Allow up to $3 nominal per small wallet,
+# plus Zcash fees, bridge costs, relay payments, and later replacements.
 # The first payment makes a READY payer ACTIVE and opens its replacement vacancy.
 # max_api_payment_usdc caps one payment, not the total research budget.
 [wallets.web]
@@ -86,7 +82,7 @@ max_retirement_remainder_usdc = "0.001" # default per-group retirement tolerance
 max_api_payment_usdc = "0.10"
 
 [wallets.web.reserves.small]
-# Default randomized nominal funding: $2-3.
+# Use automatic small reserve sizing.
 
 # Social, company and toolbox share this intended group after its first credit.
 # Until then, web's $0.10 cap can refuse some selected calls; activation still stands.
@@ -98,7 +94,7 @@ max_retirement_remainder_usdc = "0.001" # default per-group retirement tolerance
 max_api_payment_usdc = "0.50"
 
 [wallets.company.reserves.small]
-# Default randomized nominal funding: $2-3.
+# Use automatic small reserve sizing.
 
 # Source instructions_text is agent-facing guidance. Each MCP server listener
 # combines instructions from sources with selected tools into the MCP server's

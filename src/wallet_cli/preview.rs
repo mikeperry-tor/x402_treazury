@@ -146,10 +146,8 @@ fn changed_policy(pool: &PoolStatus, requested: &WalletConfig) -> Result<Vec<Str
         return Ok(Vec::new());
     };
     let mut changed = Vec::new();
-    let limit = SpendPolicy::dollars(max_api_payment_usdc)?
-        .max_atomic
-        .unwrap_or(U256::MAX)
-        .to_string();
+    let cap = SpendPolicy::dollars(max_api_payment_usdc)?.max_atomic;
+    let limit = cap.unwrap_or(U256::MAX).to_string();
     if pool.payment_limit_atomic.as_ref() != Some(&limit) {
         changed.push("payment_limit_atomic".into());
     }
@@ -157,24 +155,25 @@ fn changed_policy(pool: &PoolStatus, requested: &WalletConfig) -> Result<Vec<Str
     if pool.retirement_tolerance_atomic.as_ref() != Some(&tolerance) {
         changed.push("retirement_tolerance_atomic".into());
     }
-    changed_reserves(pool, reserves, &mut changed)?;
+    changed_reserves(pool, reserves, cap, &mut changed)?;
     Ok(changed)
 }
 
 fn changed_reserves(
     pool: &PoolStatus,
     requested: &ReservesConfig,
+    cap: Option<U256>,
     changed: &mut Vec<String>,
 ) -> Result<()> {
     for (slot, requested) in [
-        ("small", Some(&requested.small)),
-        ("large", requested.large.as_ref()),
+        ("small", Some(requested.small_policy(cap)?)),
+        ("large", requested.large_policy()?),
     ] {
         let saved = pool.reserve_claims.iter().find(|claim| claim.slot == slot);
         match requested {
             Some(reserve) => {
-                let minimum = reserve.minimum_atomic()?.to_string();
-                let maximum = reserve.maximum_atomic()?.to_string();
+                let minimum = reserve.minimum().to_string();
+                let maximum = reserve.maximum().to_string();
                 if !saved.is_some_and(|claim| {
                     claim.enabled
                         && claim.target_atomic == minimum
@@ -248,6 +247,14 @@ impl Report {
                     text,
                     "  Requested reserves: {}",
                     serde_json::to_string(reserves).unwrap()
+                )
+                .unwrap();
+            }
+            if let Some(small) = self.summary.small_reserve_bounds.get(name) {
+                writeln!(
+                    text,
+                    "  Small reserve target begins at {} atomic USDC with ceiling {} atomic USDC",
+                    small.initial_target_atomic, small.ceiling_atomic
                 )
                 .unwrap();
             }

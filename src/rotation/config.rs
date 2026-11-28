@@ -45,8 +45,8 @@ fn deadline() -> u64 {
 fn quote_window() -> u64 {
     1800
 }
-const DEFAULT_SMALL_MINIMUM_USDC: &str = "2.00";
-const DEFAULT_SMALL_MAXIMUM_USDC: &str = "3.00";
+const DEFAULT_SMALL_SEED: u64 = 2_000_000;
+const DEFAULT_SMALL_CEILING: u64 = 3_000_000;
 const DEFAULT_LARGE_MINIMUM_USDC: &str = "10.00";
 const DEFAULT_LARGE_MAXIMUM_USDC: &str = "25.00";
 
@@ -59,7 +59,7 @@ enum SizingSlot {
 impl SizingSlot {
     fn defaults(self) -> ReserveConfig {
         let (minimum, maximum) = match self {
-            Self::Small => (DEFAULT_SMALL_MINIMUM_USDC, DEFAULT_SMALL_MAXIMUM_USDC),
+            Self::Small => return ReserveConfig::default(),
             Self::Large => (DEFAULT_LARGE_MINIMUM_USDC, DEFAULT_LARGE_MAXIMUM_USDC),
         };
         ReserveConfig {
@@ -82,26 +82,20 @@ impl SizingSlot {
 pub enum SizingPolicy {
     Fixed { target: u64, maximum: u64 },
     Range { minimum: u64, maximum: u64 },
+    AutoSmall { seed: u64, maximum: u64 },
 }
 impl SizingPolicy {
     pub fn minimum(self) -> u64 {
         match self {
             Self::Fixed { target, .. } => target,
             Self::Range { minimum, .. } => minimum,
+            Self::AutoSmall { seed, .. } => seed,
         }
     }
     pub fn maximum(self) -> u64 {
         match self {
             Self::Fixed { maximum, .. } => maximum,
-            Self::Range { maximum, .. } => maximum,
-        }
-    }
-    /// First nominal choice for a fresh operation: the fixed target or one
-    /// unbiased inclusive draw from the configured range.
-    pub fn draw_initial(self, rng: &mut impl rand::Rng) -> u64 {
-        match self {
-            Self::Fixed { target, .. } => target,
-            Self::Range { minimum, maximum } => inclusive_draw(minimum, maximum, rng),
+            Self::Range { maximum, .. } | Self::AutoSmall { maximum, .. } => maximum,
         }
     }
     /// Draw again after a provider floor increase. Fixed mode keeps its existing
@@ -111,6 +105,10 @@ impl SizingPolicy {
             Self::Fixed { target, maximum } => target.max(floor).min(maximum),
             Self::Range { minimum, maximum } => {
                 inclusive_draw(minimum.max(floor).min(maximum), maximum, rng)
+            }
+            Self::AutoSmall { seed, maximum } => {
+                let floor = seed.max(floor).min(maximum);
+                inclusive_draw(floor, floor.saturating_mul(2).min(maximum), rng)
             }
         }
     }
@@ -125,7 +123,7 @@ fn inclusive_draw(minimum: u64, maximum: u64, rng: &mut impl rand::Rng) -> u64 {
 }
 
 /// Funding preferences for one reserve slot; never payment authority.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ReserveConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -159,7 +157,7 @@ impl ReserveConfig {
             ),
         }
     }
-    pub fn policy(&self) -> Result<SizingPolicy> {
+    fn explicit_policy(&self) -> Result<SizingPolicy> {
         match (
             &self.funding_amount_usdc,
             &self.min_funding_amount_usdc,
@@ -195,16 +193,6 @@ impl ReserveConfig {
             ),
         }
     }
-    pub fn minimum_atomic(&self) -> Result<u64> {
-        Ok(self.policy()?.minimum())
-    }
-    pub fn maximum_atomic(&self) -> Result<u64> {
-        Ok(self.policy()?.maximum())
-    }
-    pub fn validate(&self) -> Result<()> {
-        self.policy()?;
-        Ok(())
-    }
 }
 /// Raw shape used to resolve absent or empty tables to slot-specific defaults.
 #[derive(Deserialize)]
@@ -227,7 +215,7 @@ impl<'de> Deserialize<'de> for ReservesConfig {
         let raw = ReservesShape::deserialize(d)?;
         let small = raw
             .small
-            .unwrap_or_else(|| SizingSlot::Small.defaults())
+            .unwrap_or_default()
             .resolved(SizingSlot::Small)
             .map_err(serde::de::Error::custom)?;
         let large = raw
@@ -248,33 +236,52 @@ impl Default for ReservesConfig {
 }
 impl ReservesConfig {
     pub fn validate(&self) -> Result<()> {
-        self.small.validate().context("invalid reserves.small")?;
-        if let Some(large) = &self.large {
-            large.validate().context("invalid reserves.large")?;
-        }
+        self.small_policy(None).context("invalid reserves.small")?;
+        self.large_policy().context("invalid reserves.large")?;
         Ok(())
     }
+    pub(crate) fn explicit_small(&self) -> bool {
+        self.small != ReserveConfig::default()
+    }
+
+    pub fn small_policy(&self, cap: Option<U256>) -> Result<SizingPolicy> {
+        if self.explicit_small() {
+            return self.small.explicit_policy();
+        }
+        let maximum = DEFAULT_SMALL_CEILING;
+        let ceiling = U256::from(maximum);
+        let seed = match cap {
+            Some(cap) if cap != U256::ZERO && (self.large.is_none() || cap <= ceiling) => {
+                cap.min(ceiling).to::<u64>()
+            }
+            _ => DEFAULT_SMALL_SEED,
+        };
+        Ok(SizingPolicy::AutoSmall { seed, maximum })
+    }
+
+    pub(crate) fn large_policy(&self) -> Result<Option<SizingPolicy>> {
+        self.large
+            .as_ref()
+            .map(ReserveConfig::explicit_policy)
+            .transpose()
+    }
+
+    pub(crate) fn largest_ceiling(&self) -> Result<U256> {
+        let small = self.small_policy(None)?.maximum();
+        let large = self.large_policy()?.map_or(0, SizingPolicy::maximum);
+        Ok(U256::from(small.max(large)))
+    }
+
     /// Configured reserve inventory before the first payment, not current usable capacity.
     /// A randomized range has separate nominal lower and upper totals.
-    pub fn initial_inventory_minimum_atomic(&self) -> Result<U256> {
-        Ok(U256::from(self.small.minimum_atomic()?)
-            + U256::from(
-                self.large
-                    .as_ref()
-                    .map(ReserveConfig::minimum_atomic)
-                    .transpose()?
-                    .unwrap_or(0),
-            ))
+    pub fn initial_inventory_minimum_atomic_for_cap(&self, cap: Option<U256>) -> Result<U256> {
+        Ok(U256::from(self.small_policy(cap)?.minimum())
+            + U256::from(self.large_policy()?.map_or(0, SizingPolicy::minimum)))
     }
+
     pub fn initial_inventory_maximum_atomic(&self) -> Result<U256> {
-        Ok(U256::from(self.small.maximum_atomic()?)
-            + U256::from(
-                self.large
-                    .as_ref()
-                    .map(ReserveConfig::maximum_atomic)
-                    .transpose()?
-                    .unwrap_or(0),
-            ))
+        Ok(U256::from(self.small_policy(None)?.maximum())
+            + U256::from(self.large_policy()?.map_or(0, SizingPolicy::maximum)))
     }
 }
 /// Explicit finite nonnegative tolerance, including zero. Unlike API caps,
@@ -529,6 +536,24 @@ impl TreasuryConfig {
         }
     }
 }
+const URGENT_REFILL: std::ops::RangeInclusive<u64> = 30..=120;
+const LAZY_REFILL: std::ops::RangeInclusive<u64> = 30..=172_800;
+
+#[derive(Clone)]
+pub(crate) struct RefillDelays {
+    pub urgent: std::ops::RangeInclusive<u64>,
+    pub lazy: std::ops::RangeInclusive<u64>,
+}
+
+impl Default for RefillDelays {
+    fn default() -> Self {
+        Self {
+            urgent: URGENT_REFILL,
+            lazy: LAZY_REFILL,
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FundingConfig {
@@ -622,6 +647,7 @@ impl FundingConfig {
         self.validate_base()?;
         self.validate_swap()
     }
+
     /// Direct deposit-funded swaps do not use Base RPC.
     pub(crate) fn validate_swap(&self) -> Result<()> {
         if let Some(s) = &self.near_user_session_env {
@@ -655,6 +681,58 @@ mod tests {
     use rand::{SeedableRng, rngs::StdRng};
 
     #[test]
+    fn default_small_reserves_preserve_empty_config_and_use_the_payment_cap() {
+        let reserves = ReservesConfig::default();
+        assert_eq!(
+            serde_json::to_value(&reserves).unwrap(),
+            serde_json::json!({"small":{}})
+        );
+        let encoded = toml::to_string(&reserves).unwrap();
+        assert_eq!(
+            toml::from_str::<ReservesConfig>(&encoded).unwrap(),
+            reserves
+        );
+        assert!(reserves.validate().is_ok());
+        let invalid_large = ReservesConfig {
+            small: ReserveConfig::default(),
+            large: Some(ReserveConfig::default()),
+        };
+        assert!(invalid_large.validate().is_err());
+        for (cap, seed) in [
+            (None, 2_000_000),
+            (Some(U256::ZERO), 2_000_000),
+            (Some(U256::ONE), 1),
+            (Some(U256::from(100_000)), 100_000),
+            (Some(U256::MAX), 3_000_000),
+        ] {
+            assert_eq!(
+                reserves.small_policy(cap).unwrap(),
+                SizingPolicy::AutoSmall {
+                    seed,
+                    maximum: 3_000_000
+                }
+            );
+        }
+        let large: ReservesConfig = toml::from_str("[large]").unwrap();
+        assert_eq!(
+            large.small_policy(Some(U256::MAX)).unwrap().minimum(),
+            2_000_000
+        );
+        assert_eq!(large.largest_ceiling().unwrap(), U256::from(25_000_000));
+    }
+
+    #[test]
+    fn default_refill_delays_use_the_expected_tiers() {
+        let defaults = RefillDelays::default();
+        assert_eq!(defaults.urgent, 30..=120);
+        assert_eq!(defaults.lazy, 30..=172_800);
+        assert!(
+            toml::from_str::<FundingConfig>("urgent_refill_min_seconds=3").is_err(),
+            "refill delay overrides are internal-only"
+        );
+    }
+
+    #[test]
     fn range_draws_are_inclusive_and_fixed_sizing_never_randomizes() {
         let mut rng = StdRng::seed_from_u64(7);
         let range = SizingPolicy::Range {
@@ -662,7 +740,7 @@ mod tests {
             maximum: 2,
         };
         let draws = (0..256)
-            .map(|_| range.draw_initial(&mut rng))
+            .map(|_| range.draw_from_floor(range.minimum(), &mut rng))
             .collect::<Vec<_>>();
         assert!(draws.iter().all(|draw| (1..=2).contains(draw)));
         assert!(draws.contains(&1) && draws.contains(&2));
@@ -671,14 +749,14 @@ mod tests {
                 minimum: 3,
                 maximum: 3
             }
-            .draw_initial(&mut rng),
+            .draw_from_floor(3, &mut rng),
             3
         );
         let fixed = SizingPolicy::Fixed {
             target: 2,
             maximum: 5,
         };
-        assert_eq!(fixed.draw_initial(&mut rng), 2);
+        assert_eq!(fixed.draw_from_floor(fixed.minimum(), &mut rng), 2);
         assert_eq!(fixed.draw_from_floor(4, &mut rng), 4);
         assert_eq!(fixed.draw_from_floor(6, &mut rng), 5);
         assert_eq!(range.draw_from_floor(2, &mut rng), 2);
@@ -687,22 +765,18 @@ mod tests {
     #[test]
     fn empty_or_absent_slots_resolve_their_own_defaults() {
         let empty: ReservesConfig = toml::from_str("").unwrap();
-        assert_eq!(empty.small.minimum_atomic().unwrap(), 2_000_000);
-        assert_eq!(empty.small.maximum_atomic().unwrap(), 3_000_000);
+        assert_eq!(empty.small_policy(None).unwrap().minimum(), 2_000_000);
+        assert_eq!(empty.small_policy(None).unwrap().maximum(), 3_000_000);
         let explicit_empty: ReservesConfig = toml::from_str("[small]").unwrap();
         assert_eq!(explicit_empty, empty);
         assert!(empty.large.is_none());
         let large: ReservesConfig = toml::from_str("[large]").unwrap();
+        assert_eq!(large.large_policy().unwrap().unwrap().minimum(), 10_000_000);
+        assert_eq!(large.large_policy().unwrap().unwrap().maximum(), 25_000_000);
         assert_eq!(
-            large.large.as_ref().unwrap().minimum_atomic().unwrap(),
-            10_000_000
-        );
-        assert_eq!(
-            large.large.as_ref().unwrap().maximum_atomic().unwrap(),
-            25_000_000
-        );
-        assert_eq!(
-            large.initial_inventory_minimum_atomic().unwrap(),
+            large
+                .initial_inventory_minimum_atomic_for_cap(None)
+                .unwrap(),
             U256::from(12_000_000)
         );
         assert_eq!(

@@ -43,7 +43,7 @@ impl Store {
     }
 
     /// Current configuration selects participation; durable facts only determine
-    /// eligibility for the uniform opportunity cadence. Disabled groups retain work.
+    /// eligibility for the serving refill schedule. Disabled groups retain work.
     pub(crate) fn bootstrap_allocation_groups(
         &self,
         participants: &[String],

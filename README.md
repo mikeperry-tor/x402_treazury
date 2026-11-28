@@ -5,14 +5,15 @@
 
 **Privacy-enhanced x402 payments for AI agents.**
 
-[x402 micropayments](https://x402.org/) have a privacy problem. When you reuse a
-payment wallet across multiple agents, that wallet address lists all their API
-calls on the public Base blockchain. Connecting directly to API services also
-exposes your network address to API providers and to Coinbase infrastructure.
+[x402 micropayments](https://x402.org/) that settle in Base USDC expose the
+payer's address on the public blockchain. Reusing one wallet across multiple
+agents or topics lets observers link all of those API calls together. Connecting
+directly to API services also exposes your network address to API providers and
+to Coinbase infrastructure.
 
 **x402_treazury** reduces that linkability with **Zcash-funded rotating wallets**
-and **Tor isolation tied to each payment identity**. You choose which providers
-share a wallet and which stay separate.
+and optional **Tor isolation tied to each payment identity**. You choose which
+providers share a wallet group and which stay separate.
 
 The `x402_treazury` CLI loads x402 provider API catalogs, converts them into MCP
 tools, handles x402 payments, and replenishes Base USDC wallets without giving
@@ -31,56 +32,62 @@ custom financial limits on all of these transactions.
 
 > **NOTE: Payments are not invisible**
 >
-> `x402_treazury` reduces wallet and network linkability; it does not make
-> payments invisible. The Zcash-to-USDC funding path uses **public NEAR swaps
-> and public Base transactions**. These are visible on-chain, though unlinkable
-> to your Zcash shielded address.
+> `x402_treazury` reduces wallet, timing, and network linkability; it does not
+> make payments invisible. Zcash hides the shielded sender address on chain,
+> while 1Click receives a single-use shielded refund address and the Base
+> destination details. Those public NEAR swaps and Base transactions are
+> visible on chain, though unlinkable to your primary Zcash shielded address.
 >
-> Because of the NEAR Intents ~$2 minimum swap size, each wallet makes multiple
-> API calls before rotation. Timing correlation and identifying request contents
-> across wallet rotations can also link activity. `x402_treazury` schedules
-> wallet rotation swaps to decouple them from prior transactions, but correlation
-> betweem separate USDC addresses may still be accurate whenever NEAR Intents
-> USDC swap volume is extremely low. On the flip side, the more users of
-> x402_treazury there are, the lower this linkability will be, even if
-> other NEAR USDC swap volume is low.
+> Timing correlation of these swaps can still link wallets when NEAR
+> Intents USDC swap volume is very low. To minimize this, `x402_treazury`
+> varies swap sizes, rotates early, and staggers refill delays
+> to decouple new wallets from prior activity. As more people use
+> `x402_treazury`, that anonymity set grows even when other
+> NEAR USDC swap volume is low.
 >
-> To reduce content linkability, bind independent wallet groups to separate
-> API collections. The
+> Each wallet funds multiple API calls before rotating, and
+> identifying request contents can also link activity across wallet rotations.
+> To reduce linkability on the same wallet, `x402_treazury` sizes the
+> USDC wallets based on your maximim allowed payment size. To reduce
+> content linkability across unrelated topics, bind independent wallet
+> groups to separate API collections, as in the
 > [Research Desk](./README_ADVANCED.md#research-desk-walkthrough) example
-> deployment uses wallet group separation to isolate research categories.
+> deployment.
 
-Each managed wallet group uses a small (~$2.50 USDC) wallet pair and an optional
-custom-denomination large wallet pair.
+Each managed wallet group uses an
+[automatically sized small reserve](docs/configuration.md#managed-reserves-and-funding)
+by default, with an optional large reserve for expensive calls. Small swaps are
+randomized above the group's per-call cap and current bridge minimum so
+replacement wallets do not cluster around identical amounts.
 
-An initial bootstrap starts with one funded wallet, and first use triggers the
-second. In steady state, every active wallet group maintains at two or more USDC
-addresses: one active USDC wallet, one funded reserve USDC wallet, and
-previously used low-balance wallets. API catalog pricing and cached API prices
-guide selection of the smallest sufficient USDC wallet in a group for each paid
-x402 request.
+In steady state, each active wallet group keeps an active USDC wallet, a
+pre-funded reserve wallet, and previously used low-balance wallets that remain
+available for smaller calls until they qualify for retirement. Catalog pricing
+and cached prices help match each request to an affordable retained low-balance
+wallet before using the active wallet or reserve. Because the reserve is already
+funded ahead of time, your agent does not wait on multi-minute NEAR Intents
+swaps.
 
-This ensures that x402 calls are never blocked or delayed by refill swaps. Even
-though NEAR Intents swaps take several minutes to settle, your agent does not
-wait on them.
+To reduce rotation and timing linkability, `x402_treazury` rotates early --
+promoting the funded reserve before the active wallet runs dry, at a randomized
+threshold based on its initial credit and per-call cap -- and staggers
+replacement swaps in the background. When a group still has a healthy active
+wallet or a funded reserve, serving waits a randomized 30 seconds to 48 hours
+before allocating a replacement; if the group runs low (or a deferred group
+needs its first wallet), serving shortens that delay to 30-120 seconds. Keep
+`serve` running between calls so pending delays can finish (restarting `serve`
+re-schedules pending refill delays). See
+[wallet rotation](docs/wallet-rotation.md#early-rotation-and-refill-opportunities).
 
-The ZEC-to-USDC wallet fill swaps also run on a randomized 30-120 second timer
-to fund a replacement address once a wallet drops below a randomized 5-25%
-threshold of its initial value. This early swap trigger combined with a delay
-helps to reduce linkability between a new wallet fill and previous wallet use.
-
-> **NOTE:** I have not yet done analysis of Near USDC swap volume; if it
-> is extremely low in the $2-3 range, these delays may need to be increased.
-> Conversely, the more users of x402_treazury exist, the shorter these delays
-> will need to be.
-
-When Tor is enabled, payment requests, wallet-specific balance checks, and swap
-jobs all use the payer wallet address as their Tor circuit isolation identity,
-so switching payers switches circuits. API catalog fetches and LLM help text use
-separate Tor identities isolated by destination domain, and Zcash treasury sync
-uses its own Tor identity. Tor mode uses remote DNS with no direct fallback. If
-you [enable direct Zcash payments and swap tools](docs/configuration.md#direct-swap-control),
-each swap uses its own Tor circuit.
+When Tor is enabled, payment requests, wallet-specific balance checks, and
+managed swap quotes all use the payer wallet address as their Tor circuit
+isolation identity, so switching payers switches circuits. API catalog fetches
+and help text use separate Tor identities isolated by destination domain, and
+Zcash treasury sync uses its own Tor identity. Tor mode resolves hostnames
+remotely with no direct fallback. If you
+[enable direct Zcash payments and swap tools](docs/configuration.md#direct-swap-control),
+each swap uses its own Tor circuit. See
+[network isolation](docs/network-egress.md#outbound-caller-identity-inventory).
 
 The CLI provides explicit subcommands:
 
@@ -98,17 +105,17 @@ Run `x402_treazury` with no arguments for help, or see the
 | Path | Best for | Network | Starting cost |
 | --- | --- | --- | --- |
 | [Managed starter](examples/deployments/managed.toml) | Learning the model and making a first paid call | Direct | One $5 ZEC deposit |
-| [Research desk](examples/deployments/research_desk.toml) | Multi-domain research with task-oriented endpoints | Tor | One $5 ZEC deposit to start; funding all four wallet groups takes ~$20 |
-| [Private Hermes](https://github.com/mikeperry-tor/private-hermes-agent) | A complete packaged private Hermes Agent stack | Tor-routed, TEE-verified private agent use | Same as Research Desk (uses this config by default) |
+| [Research desk](examples/deployments/research_desk.toml) | Multi-domain research with task-oriented endpoints | Tor | One $5 ZEC deposit to start; ~$20 for sustained use across all four groups |
+| [Private Hermes](https://github.com/mikeperry-tor/private-hermes-agent) | A complete packaged private Hermes Agent stack | Tor-routed, TEE-verified private agent use | [Packaged Research Desk funding guide](https://github.com/mikeperry-tor/private-hermes-agent/blob/main/docs/x402_treazury.md#upstream-pin-and-deferred-funding-policy) |
 
 The managed starter is the smallest deployment: one listener, one wallet group,
 and one source. The research desk is the full multi-endpoint setup covered in
 [README_ADVANCED.md](README_ADVANCED.md), which also documents the smaller
 `comprehensive.toml` multi-listener example.
 
-For the research desk, "$5 to start" covers the initial bootstrap allocation;
-all APIs work right away, sharing the bootstrap wallet until each group funds
-its own wallet on first use.
+For the research desk, "$5 to start" covers the initial bootstrap wallet and
+fees; all APIs work right away, sharing the bootstrap group's wallet and payment
+cap until each deferred group funds its own wallet on first use.
 
 [Private Hermes](https://github.com/mikeperry-tor/private-hermes-agent) is
 maintained in a separate repository. It packages Hermes Agent, Tor-routed
@@ -152,12 +159,13 @@ whitespace-only values fail startup. To disable authentication, set
 checking enabled when authentication is off so web pages in your browser cannot
 reach local MCP endpoints.
 
-Send $5 of ZEC to the shielded receive address printed by `wallet init`. That
-covers the $3 upper nominal USDC target plus network and bridge fees; add more
-ZEC for later rotations. Each x402 API payment is capped at $0.50.
+Send about $5 of ZEC to the shielded receive address printed by `wallet init`.
+That covers the initial small wallet plus network and bridge fees; add more ZEC
+for later rotations. Each x402 API payment is capped at $0.50.
 
-Background funding starts after the listener binds, so tools remain visible
-while funding completes. Connect your MCP client with
+The listener binds before background funding starts. Tools become available once
+the Exa catalog loads, and paid calls succeed once the first wallet is funded.
+Connect your MCP client with
 `Authorization: Bearer <your X402_TREAZURY_MCP_TOKEN>`.
 
 ### Running over Tor

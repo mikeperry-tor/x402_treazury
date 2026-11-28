@@ -1,6 +1,6 @@
 //! One retained funding owner; observations never borrow the source backend.
 use super::*;
-use crate::rotation::store::inventory::read_result;
+use crate::rotation::store::{RefillTier, inventory::read_result};
 use crate::rotation::store::{
     funding::FundingFacts,
     scheduling::{FundingStatusRequest, FundingWork, MalformedFunding},
@@ -29,72 +29,398 @@ pub(super) enum Mode {
     Once,
 }
 
-fn draw_interval() -> std::time::Duration {
-    use rand::RngExt;
-    std::time::Duration::from_secs(rand::rng().random_range(30..=120))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Opportunity {
+    tier: RefillTier,
+    due: tokio::time::Instant,
 }
 
-struct Opportunities(BTreeMap<String, tokio::time::Instant>);
-impl Opportunities {
-    fn new(
-        groups: Vec<String>,
-        now: tokio::time::Instant,
-        mut draw: impl FnMut() -> std::time::Duration,
-    ) -> Self {
-        Self(
-            groups
-                .into_iter()
-                .map(|name| (name, now + draw()))
-                .collect(),
-        )
+enum GroupRefill {
+    Deferred,
+    Admitted(Option<Opportunity>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DrawnRefill {
+    tier: RefillTier,
+    delay: std::time::Duration,
+    shortened: bool,
+}
+
+fn format_refill_delay(delay: std::time::Duration) -> String {
+    let total = delay.as_secs();
+    let (hours, rem) = (total / 3600, total % 3600);
+    let (minutes, seconds) = (rem / 60, rem % 60);
+    if hours > 0 {
+        format!("{hours}h {minutes}m {seconds}s")
+    } else if minutes > 0 {
+        format!("{minutes}m {seconds}s")
+    } else {
+        format!("{seconds}s")
+    }
+}
+
+fn format_usdc_balance(value: Option<alloy_primitives::U256>) -> String {
+    value
+        .and_then(|amount| alloy_primitives::utils::format_units(amount, 6).ok())
+        .unwrap_or_else(|| "unknown".into())
+}
+
+impl GroupRefill {
+    fn timer(&self) -> Option<Opportunity> {
+        match self {
+            Self::Admitted(timer) => *timer,
+            Self::Deferred => None,
+        }
     }
 
-    /// Durable demand or historical credit admits a group for this owner's lifetime.
-    fn admit(
+    fn disarm(&mut self) {
+        if let Self::Admitted(timer) = self {
+            *timer = None;
+        }
+    }
+
+    fn reconcile(
         &mut self,
-        groups: &BTreeSet<String>,
+        tier: Option<RefillTier>,
         now: tokio::time::Instant,
-        mut draw: impl FnMut() -> std::time::Duration,
-    ) {
-        for name in groups {
-            self.0.entry(name.clone()).or_insert_with(|| now + draw());
+        draw: impl FnOnce(RefillTier) -> std::time::Duration,
+    ) -> Option<DrawnRefill> {
+        let Self::Admitted(timer) = self else {
+            return None;
+        };
+        match (tier, timer.as_mut()) {
+            (None, _) => {
+                *timer = None;
+                None
+            }
+            (Some(tier), None) => {
+                let delay = draw(tier);
+                *timer = now.checked_add(delay).map(|due| Opportunity { tier, due });
+                timer.map(|_| DrawnRefill {
+                    tier,
+                    delay,
+                    shortened: false,
+                })
+            }
+            (Some(tier), Some(opportunity)) => {
+                let mut drawn = None;
+                if opportunity.tier == RefillTier::Lazy && tier == RefillTier::Urgent {
+                    let delay = draw(tier);
+                    if let Some(due) = now.checked_add(delay)
+                        && due < opportunity.due
+                    {
+                        opportunity.due = due;
+                        drawn = Some(DrawnRefill {
+                            tier,
+                            delay,
+                            shortened: true,
+                        });
+                    }
+                }
+                opportunity.tier = tier;
+                drawn
+            }
+        }
+    }
+}
+
+struct ServingRefills {
+    groups: BTreeMap<String, GroupRefill>,
+    refresh: bool,
+    cursor: Option<String>,
+    discover: bool,
+    report_startup: bool,
+    discovery_retry: Option<tokio::time::Instant>,
+    health_retry: Option<tokio::time::Instant>,
+}
+
+impl ServingRefills {
+    fn new(deferred: Vec<String>, admitted: Vec<String>) -> Self {
+        Self {
+            groups: deferred
+                .into_iter()
+                .map(|name| (name, GroupRefill::Deferred))
+                .chain(
+                    admitted
+                        .into_iter()
+                        .map(|name| (name, GroupRefill::Admitted(None))),
+                )
+                .collect(),
+            refresh: true,
+            cursor: None,
+            discover: false,
+            report_startup: true,
+            discovery_retry: None,
+            health_retry: None,
         }
     }
 
     fn next_due(&self) -> Option<tokio::time::Instant> {
-        self.0.values().copied().min()
+        self.groups
+            .values()
+            .filter_map(GroupRefill::timer)
+            .map(|timer| timer.due)
+            .chain(self.discovery_retry)
+            .chain(self.health_retry)
+            .min()
     }
 
-    async fn discover(
+    fn next_due_group(&self, now: tokio::time::Instant) -> Option<String> {
+        self.groups
+            .iter()
+            .filter_map(|(name, group)| group.timer().map(|timer| (timer.due, name)))
+            .min()
+            .filter(|(due, _)| *due <= now)
+            .map(|(_, name)| name.clone())
+    }
+
+    async fn refresh(
         &mut self,
-        read: impl Future<Output = Result<BTreeSet<String>>>,
-        retry_interval: std::time::Duration,
+        store: &StoreHandle,
+        stop: &CancellationToken,
+        poll: std::time::Duration,
+        draw: impl Fn(RefillTier) -> std::time::Duration,
         first_error: &mut Option<anyhow::Error>,
-    ) -> Result<Option<tokio::time::Instant>> {
-        let eligible = read_result(read.await, first_error)?;
-        let observed = tokio::time::Instant::now();
-        let Some(eligible) = eligible else {
-            return Ok(Some(observed + retry_interval));
-        };
-        self.admit(&eligible, observed, draw_interval);
-        Ok(None)
+    ) -> Result<()> {
+        if stop.is_cancelled() || self.groups.is_empty() {
+            return Ok(());
+        }
+        let now = tokio::time::Instant::now();
+        if self.cursor.is_none() {
+            let changed = std::mem::take(&mut self.refresh);
+            let retry_discovery = self.discovery_retry.is_some_and(|due| due <= now);
+            let retry_health = self.health_retry.is_some_and(|due| due <= now);
+            if !changed && !retry_discovery && !retry_health {
+                return Ok(());
+            }
+            if retry_discovery {
+                self.discovery_retry = None;
+            }
+            if retry_health {
+                self.health_retry = None;
+            }
+            self.discover = self.discovery_retry.is_none();
+        }
+
+        use std::ops::Bound::{Excluded, Unbounded};
+        let bound = self.cursor.as_ref().map_or(Unbounded, Excluded);
+        let mut groups = self.groups.range::<String, _>((bound, Unbounded));
+        let page: Vec<_> = groups
+            .by_ref()
+            .take(crate::rotation::store::bootstrap::GROUP_PAGE)
+            .map(|(name, state)| (name.clone(), matches!(state, GroupRefill::Deferred)))
+            .collect();
+        let has_more = groups.next().is_some();
+        let discover = self.discover;
+        let report_startup = self.report_startup;
+        let RefillPage {
+            eligible,
+            states,
+            cursor,
+        } = store
+            .call(move |s| {
+                Ok(read_refill_page(
+                    s,
+                    page,
+                    has_more,
+                    discover,
+                    report_startup,
+                ))
+            })
+            .await?;
+        self.cursor = cursor;
+        self.report_startup &= self.cursor.is_some();
+        if let Some(eligible) = read_result(eligible, first_error)? {
+            for name in eligible {
+                self.groups.insert(name, GroupRefill::Admitted(None));
+            }
+        } else {
+            self.discovery_retry = self
+                .discovery_retry
+                .or_else(|| tokio::time::Instant::now().checked_add(poll));
+        }
+        for (name, state) in states {
+            self.update_health(name, state, poll, &draw);
+        }
+        Ok(())
     }
 
-    fn take_due(
+    fn update_health(
         &mut self,
-        now: tokio::time::Instant,
-        mut draw: impl FnMut() -> std::time::Duration,
-    ) -> Vec<String> {
-        self.0
-            .iter_mut()
-            .filter_map(|(name, due)| {
-                if *due > now {
-                    return None;
+        name: String,
+        state: Result<crate::rotation::store::RefillReconciliation>,
+        poll: std::time::Duration,
+        draw: impl FnOnce(RefillTier) -> std::time::Duration,
+    ) {
+        let now = tokio::time::Instant::now();
+        let reconciliation = state.and_then(|state| {
+            if state.opened_vacancy {
+                self.groups.get_mut(&name).expect("admitted group").disarm();
+            }
+            if let Some(error) = state.promotion_error {
+                self.retry_health(&name, "reserve_promotion", &error, now, poll);
+            }
+            let balances = state.balances;
+            state.tier.map(|tier| (tier, balances))
+        });
+        match reconciliation {
+            Ok((tier, balances)) => {
+                if let Some(drawn) = self
+                    .groups
+                    .get_mut(&name)
+                    .expect("admitted group")
+                    .reconcile(tier, now, draw)
+                {
+                    let tier_name = match drawn.tier {
+                        RefillTier::Urgent => "urgent",
+                        RefillTier::Lazy => "lazy",
+                    };
+                    let delay = format_refill_delay(drawn.delay);
+                    let active_balance_usdc =
+                        format_usdc_balance(balances.and_then(|balances| balances.active));
+                    let ready_balance_usdc =
+                        format_usdc_balance(balances.map(|balances| balances.ready));
+                    let retained_balance_usdc =
+                        format_usdc_balance(balances.map(|balances| balances.retained));
+                    if drawn.shortened {
+                        tracing::info!(
+                            wallet = %name,
+                            tier = tier_name,
+                            shortened = true,
+                            delay_seconds = drawn.delay.as_secs(),
+                            active_balance_usdc = %active_balance_usdc,
+                            ready_balance_usdc = %ready_balance_usdc,
+                            retained_balance_usdc = %retained_balance_usdc,
+                            "Shortened pending reserve refill swap delay to {delay} ({tier_name}); restarting serve will re-schedule pending refill swaps"
+                        );
+                    } else {
+                        tracing::info!(
+                            wallet = %name,
+                            tier = tier_name,
+                            shortened = false,
+                            delay_seconds = drawn.delay.as_secs(),
+                            active_balance_usdc = %active_balance_usdc,
+                            ready_balance_usdc = %ready_balance_usdc,
+                            retained_balance_usdc = %retained_balance_usdc,
+                            "Scheduled {tier_name} reserve refill swap in {delay}; restarting serve will re-schedule pending refill swaps"
+                        );
+                    }
                 }
-                *due = now + draw();
-                Some(name.clone())
-            })
-            .collect()
+            }
+            Err(error) => self.retry_health(&name, "refill_eligibility", &error, now, poll),
+        }
+    }
+
+    fn retry_health(
+        &mut self,
+        name: &str,
+        category: &'static str,
+        error: &anyhow::Error,
+        now: tokio::time::Instant,
+        poll: std::time::Duration,
+    ) {
+        tracing::debug!(
+            wallet = name,
+            category,
+            busy = crate::rotation::store::inventory::transient_read(error),
+            "Reserve reconciliation will retry after the funding poll interval"
+        );
+        self.health_retry = self.health_retry.or_else(|| now.checked_add(poll));
+    }
+
+    async fn fill_due(
+        &mut self,
+        store: &StoreHandle,
+        stop: &CancellationToken,
+        poll: std::time::Duration,
+    ) -> Result<()> {
+        if !stop.is_cancelled()
+            && let Some(name) = self.next_due_group(tokio::time::Instant::now())
+        {
+            let group = name.clone();
+            let result = store.call(move |s| Ok(s.fill_due_refill(&group))).await?;
+            let now = tokio::time::Instant::now();
+            let GroupRefill::Admitted(timer) = self.groups.get_mut(&name).expect("due group")
+            else {
+                unreachable!("due group is admitted")
+            };
+            *timer = match result {
+                Ok(()) => None,
+                Err(error) => {
+                    tracing::debug!(
+                        wallet = name,
+                        category = "reserve_refill",
+                        busy = crate::rotation::store::inventory::transient_read(&error),
+                        "Reserve refill could not complete; existing funding work remains recorded"
+                    );
+                    let prior = timer.expect("due timer");
+                    now.checked_add(poll)
+                        .map(|due| Opportunity { due, ..prior })
+                }
+            };
+        }
+        Ok(())
+    }
+}
+
+struct RefillPage {
+    eligible: Result<BTreeSet<String>>,
+    states: Vec<(String, Result<crate::rotation::store::RefillReconciliation>)>,
+    cursor: Option<String>,
+}
+
+fn read_refill_page(
+    s: &mut crate::rotation::store::Store,
+    page: Vec<(String, bool)>,
+    has_more: bool,
+    discover: bool,
+    report_startup: bool,
+) -> RefillPage {
+    let deferred: Vec<_> = page
+        .iter()
+        .filter(|(_, deferred)| discover && *deferred)
+        .map(|(name, _)| name.clone())
+        .collect();
+    let eligible = if deferred.is_empty() {
+        Ok(BTreeSet::new())
+    } else {
+        s.bootstrap_allocation_groups(&deferred)
+    };
+    let mut states = Vec::new();
+    let mut cursor = None;
+    let mut names = page.into_iter().peekable();
+    while let Some((name, deferred)) = names.next() {
+        if report_startup && s.report_blocked_reserves(&name).is_err() {
+            tracing::debug!(wallet = name, "Could not read blocked reserves at startup");
+        }
+        let more = has_more || names.peek().is_some();
+        cursor = more.then(|| name.clone());
+        if deferred
+            && !eligible
+                .as_ref()
+                .is_ok_and(|eligible| eligible.contains(&name))
+        {
+            continue;
+        }
+        let state = s.reconcile_refill(&name);
+        let busy = state.as_ref().is_ok_and(|state| {
+            state
+                .promotion_error
+                .as_ref()
+                .is_some_and(crate::rotation::store::database_busy)
+        });
+        states.push((name, state));
+        // One contended write has already used the Store's busy
+        // wait. Yield this turn before trying another promotion.
+        if busy {
+            break;
+        }
+    }
+    RefillPage {
+        eligible,
+        states,
+        cursor,
     }
 }
 
@@ -548,7 +874,7 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
         if let Some(selected) = &self.allocation_selection {
             allocation_groups.retain(|name| selected.contains(name));
         }
-        let (mut deferred_groups, ordinary_groups): (Vec<_>, Vec<_>) = if mode == Mode::Serving {
+        let (deferred_groups, ordinary_groups): (Vec<_>, Vec<_>) = if mode == Mode::Serving {
             allocation_groups
                 .iter()
                 .cloned()
@@ -556,14 +882,24 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
         } else {
             Default::default()
         };
-        let mut opportunities =
-            Opportunities::new(ordinary_groups, tokio::time::Instant::now(), draw_interval);
+        let mut refills = ServingRefills::new(deferred_groups, ordinary_groups);
+        let draw = |tier| {
+            use rand::RngExt;
+            let range = match tier {
+                RefillTier::Lazy => &self.refill_delays.lazy,
+                RefillTier::Urgent => &self.refill_delays.urgent,
+            };
+            std::time::Duration::from_secs(rand::rng().random_range(range.clone()))
+        };
         let poll_interval = std::time::Duration::from_secs(self.poll_seconds.max(1));
         let mut explicit_due = matches!(mode, Mode::Bootstrap | Mode::Explicit)
             .then(|| tokio::time::Instant::now() + poll_interval);
         // Configuration is immutable for this owner. Current store restrictions,
         // group enablement, cap and exact claim are rechecked on every commit.
-        for name in &allocation_groups {
+        for name in allocation_groups.iter().filter(|_| mode != Mode::Serving) {
+            if stop.is_cancelled() {
+                return Ok(());
+            }
             let name = name.clone();
             if self
                 .store
@@ -606,38 +942,26 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
         let mut inventory = [Kind::Credit, Kind::Status, Kind::Source, Kind::Quote]
             .map(|kind| LaneInventory::new(kind, boundary, pass_due));
         let allocation_changes = self.store.funding_changes();
+        let schedules_refills = !refills.groups.is_empty();
         let mut stopping = false;
-        let mut refresh_eligibility = !deferred_groups.is_empty();
-        let mut allocation_retry = None;
         loop {
             stopping |= stop.is_cancelled();
-            if !stopping {
-                // Rearm all due groups before any Store/source work. Completion
-                // traffic and payment wakes cannot advance or redraw this schedule.
-                let now = tokio::time::Instant::now();
-                let groups = if explicit_due.is_some_and(|due| due <= now) {
-                    explicit_due = Some(now + poll_interval);
-                    allocation_groups.clone()
-                } else {
-                    opportunities.take_due(now, draw_interval)
-                };
-                for name in groups {
+            if !stopping && schedules_refills {
+                refills.refresh |= allocation_changes.notified().now_or_never().is_some();
+                refills
+                    .refresh(&self.store, &stop, poll_interval, draw, &mut first_error)
+                    .await?;
+                refills.fill_due(&self.store, &stop, poll_interval).await?;
+            }
+            if !stopping && explicit_due.is_some_and(|due| due <= tokio::time::Instant::now()) {
+                explicit_due = Some(tokio::time::Instant::now() + poll_interval);
+                for name in &allocation_groups {
+                    let name = name.clone();
                     if self
                         .store
-                        .call(move |s| {
-                            // Promotion is advisory; a local failure must not suppress
-                            // independent vacancy work for this group or its siblings.
-                            if mode == Mode::Bootstrap {
-                                return s.fill_bootstrap_vacancies(&name);
-                            }
-                            let promotion = if mode == Mode::Serving {
-                                s.promote_low_active(&name).map(|_| ())
-                            } else {
-                                Ok(())
-                            };
-                            let refill = s.fill_funding_vacancies(&name);
-                            promotion?;
-                            refill
+                        .call(move |s| match mode {
+                            Mode::Bootstrap => s.fill_bootstrap_vacancies(&name),
+                            _ => s.fill_funding_vacancies(&name),
                         })
                         .await
                         .is_err()
@@ -648,32 +972,13 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
                     }
                 }
             }
-            if !stopping && !deferred_groups.is_empty() {
-                refresh_eligibility |= allocation_changes.notified().now_or_never().is_some();
-                let eligibility_due = allocation_retry.map_or(refresh_eligibility, |due| {
-                    due <= tokio::time::Instant::now()
-                });
-                if eligibility_due {
-                    let names = deferred_groups.clone();
-                    allocation_retry = opportunities
-                        .discover(
-                            async {
-                                // Discovery only admits unarmed groups; due work ran first.
-                                self.store
-                                    .call(move |s| Ok(s.bootstrap_allocation_groups(&names)))
-                                    .await?
-                            },
-                            poll_interval,
-                            &mut first_error,
-                        )
-                        .await?;
-                    deferred_groups.retain(|name| !opportunities.0.contains_key(name));
-                    refresh_eligibility = false;
-                }
-            }
+            stopping |= stop.is_cancelled();
             if !stopping {
                 self.collect_inventory(&mut inventory, &mut pending, &clock, health_after, once)
                     .await?;
+                stopping |= stop.is_cancelled();
+            }
+            if !stopping {
                 for lane in &mut inventory {
                     if let Some(error) = lane.decode_failure.take() {
                         first_error.get_or_insert(error.into());
@@ -703,11 +1008,13 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
             {
                 return first_error.map_or(Ok(()), Err);
             }
-            let needs_page = inventory.iter().any(|lane| {
-                !lane.exhausted
-                    && clock.now() >= lane.pass_due
-                    && !pending.iter().any(|item| item.lane() == lane.kind)
-            });
+            let needs_page = refills.cursor.is_some()
+                || refills.refresh && schedules_refills
+                || inventory.iter().any(|lane| {
+                    !lane.exhausted
+                        && clock.now() >= lane.pass_due
+                        && !pending.iter().any(|item| item.lane() == lane.kind)
+                });
             let retry_due = if !pending.is_empty() || flight.quote_pending.is_some() {
                 lease
                     .state
@@ -726,11 +1033,7 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
                 &pending,
                 retry_due,
                 &clock,
-                opportunities
-                    .next_due()
-                    .into_iter()
-                    .chain(allocation_retry)
-                    .min(),
+                refills.next_due(),
                 once,
                 explicit_due,
             );
@@ -739,8 +1042,8 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
             } else {
                 tokio::select! {
                     completion = flight.reads.next(), if !flight.reads.is_empty() => completion,
-                    _ = allocation_changes.notified(), if !stopping && !deferred_groups.is_empty() => {
-                        refresh_eligibility = true;
+                    _ = allocation_changes.notified(), if !stopping && schedules_refills => {
+                        refills.refresh = true;
                         None
                     },
                     _ = stop.cancelled(), if !stopping => {

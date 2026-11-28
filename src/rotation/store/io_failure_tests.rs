@@ -41,6 +41,57 @@ fn reservation(store: &Store, id: &str) -> i64 {
     }
 }
 
+#[tokio::test]
+async fn failed_low_balance_write_returns_error_without_publishing_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::create(
+        &dir.path().join("state"),
+        &dir.path().join("key"),
+        1,
+        b"initial",
+    )
+    .unwrap();
+    let id = store.id().to_owned();
+    let pool = test_support::declare_two_reserves(&mut store, "pool", "2", Some(U256::from(1)), 0)
+        .unwrap();
+    let wallet = store.funding_jobs().unwrap().remove(0).wallet_id;
+    store
+        .db
+        .execute("UPDATE wallets SET role='ACTIVE' WHERE id=?1", [&wallet])
+        .unwrap();
+    install(&mut store);
+    let capacity = store.capacity_changes(&pool);
+    let changed = capacity.notified();
+    tokio::pin!(changed);
+    changed.as_mut().enable();
+
+    let fault = arm(&dir.path().join("state/state.sqlite-wal"), Failure::Write);
+    let error = store.low_balance(&pool, &wallet).unwrap_err();
+    assert!(fault.fired());
+    assert_eq!(
+        error
+            .downcast_ref::<rusqlite::Error>()
+            .unwrap()
+            .sqlite_error_code(),
+        Some(rusqlite::ErrorCode::SystemIoFailure)
+    );
+    assert!(!store.active_insufficient_funds.contains_key(&pool));
+    assert!(futures_util::poll!(&mut changed).is_pending());
+    drop(fault);
+    drop(store);
+
+    let store = reopen(dir.path(), &id);
+    let flags: (bool, bool) = store
+        .db
+        .query_one(
+            "SELECT low_balance,refresh_pending FROM wallets WHERE id=?1",
+            [&wallet],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(flags, (false, false));
+}
+
 #[test]
 fn failed_wal_write_or_sync_never_partially_prepares_or_releases_reservation() {
     for kind in [Failure::Write, Failure::Sync] {

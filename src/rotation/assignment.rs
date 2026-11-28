@@ -1,6 +1,6 @@
 //! Pure wallet assignment: inspectable without keys, state, catalogs or networking.
 use super::config::WalletConfig;
-use crate::deployment::MetaConfig;
+use crate::{deployment::MetaConfig, payment::SpendPolicy};
 use alloy_primitives::U256;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -73,6 +73,8 @@ pub struct GeneratedWallet {
 #[derive(Serialize)]
 pub struct WalletSummary {
     pub managed_pool_count: usize,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub small_reserve_bounds: BTreeMap<String, SmallReserveBounds>,
     pub generated_pool_count: usize,
     /// Nominal lower bound; exact for fixed sizing, not a guaranteed credit.
     pub initial_inventory_target_atomic: String,
@@ -83,6 +85,12 @@ pub struct WalletSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bootstrap_setup: Option<BootstrapSetup>,
 }
+#[derive(Serialize)]
+pub struct SmallReserveBounds {
+    pub initial_target_atomic: String,
+    pub ceiling_atomic: String,
+}
+
 #[derive(Serialize)]
 pub struct BootstrapSetup {
     pub group: String,
@@ -237,10 +245,27 @@ pub(crate) fn resolve_with_bindings(
     let mut minimum = U256::ZERO;
     let mut maximum = U256::ZERO;
     let mut count = 0;
-    for wallet in wallets.values() {
-        if let WalletConfig::ZcashRotation { reserves, .. } = wallet {
+    let mut small_reserve_bounds = BTreeMap::new();
+    for (name, wallet) in &wallets {
+        if let WalletConfig::ZcashRotation {
+            reserves,
+            max_api_payment_usdc,
+            ..
+        } = wallet
+        {
+            let cap = SpendPolicy::dollars(max_api_payment_usdc)?.max_atomic;
+            if !reserves.explicit_small() {
+                let small = reserves.small_policy(cap)?;
+                small_reserve_bounds.insert(
+                    name.clone(),
+                    SmallReserveBounds {
+                        initial_target_atomic: small.minimum().to_string(),
+                        ceiling_atomic: small.maximum().to_string(),
+                    },
+                );
+            }
             minimum = minimum
-                .checked_add(reserves.initial_inventory_minimum_atomic()?)
+                .checked_add(reserves.initial_inventory_minimum_atomic_for_cap(cap)?)
                 .context("combined minimum funding target overflow")?;
             maximum = maximum
                 .checked_add(reserves.initial_inventory_maximum_atomic()?)
@@ -257,10 +282,11 @@ pub(crate) fn resolve_with_bindings(
         ))
     };
     let bootstrap_setup = bootstrap.as_ref().map(|policy| -> Result<BootstrapSetup> {
-        let WalletConfig::ZcashRotation { reserves, .. } = &wallets[&policy.bootstrap_group] else {
+        let WalletConfig::ZcashRotation { reserves, max_api_payment_usdc, .. } = &wallets[&policy.bootstrap_group] else {
             unreachable!("validated managed bootstrap group")
         };
-        let minimum = reserves.initial_inventory_minimum_atomic()?;
+        let cap = SpendPolicy::dollars(max_api_payment_usdc)?.max_atomic;
+        let minimum = reserves.initial_inventory_minimum_atomic_for_cap(cap)?;
         let maximum = reserves.initial_inventory_maximum_atomic()?;
         Ok(BootstrapSetup {
             group: policy.bootstrap_group.clone(),
@@ -273,6 +299,7 @@ pub(crate) fn resolve_with_bindings(
     }).transpose()?;
     let summary = WalletSummary {
         managed_pool_count: count,
+        small_reserve_bounds,
         generated_pool_count: generated.len(),
         initial_inventory_target_atomic: minimum.to_string(),
         initial_inventory_target_usdc: usdc(minimum)?,

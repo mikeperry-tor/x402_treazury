@@ -1,4 +1,4 @@
-//! Advisory early rotation at ordinary refill opportunities. No network work.
+//! Advisory early rotation and refill eligibility. No network work.
 use super::*;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
@@ -42,54 +42,222 @@ fn threshold(key: &[u8; 32], ids: [&str; 3], credit: U256, cap: U256) -> Result<
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RefillTier {
+    Lazy,
+    Urgent,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RefillBalances {
+    pub(crate) active: Option<U256>,
+    pub(crate) ready: U256,
+    pub(crate) retained: U256,
+}
+
+pub(crate) struct RefillReconciliation {
+    pub(crate) tier: Result<Option<RefillTier>>,
+    pub(crate) balances: Option<RefillBalances>,
+    pub(crate) opened_vacancy: bool,
+    pub(crate) promotion_error: Option<anyhow::Error>,
+}
+
+struct ActiveHealth {
+    wallet: String,
+    low: bool,
+    used: bool,
+    usable: bool,
+}
+
+fn active_wallet_health(
+    db: &Connection,
+    key: &[u8; 32],
+    treasury: &str,
+    pool: &str,
+) -> Result<Option<ActiveHealth>> {
+    type Active = (String, Option<String>, Option<String>, String, bool, bool);
+    let active: Option<Active> = db.query_row(
+        "SELECT w.id,w.balance,f.readiness_requirement,p.payment_limit,EXISTS(SELECT 1 FROM payment_attempts a WHERE a.wallet_id=w.id AND a.pool_id=p.id),w.address FROM pools p JOIN wallets w ON w.pool_id=p.id LEFT JOIN funding_jobs f ON f.wallet_id=w.id WHERE p.id=?1 AND p.enabled=1 AND p.payment_limit IS NOT NULL AND w.role='ACTIVE'",
+        [pool], |r| Ok((r.get(0)?,r.get_ref(1)?.as_str().ok().map(str::to_owned),r.get_ref(2)?.as_str().ok().map(str::to_owned),r.get(3)?,r.get(4)?,valid_address(r.get_ref(5)?)))
+    ).optional()?;
+    let Some((wallet, balance, credit, cap, used, usable)) = active else {
+        return Ok(None);
+    };
+    let (Some(balance), Some(credit)) = (
+        balance.as_deref().and_then(|v| amount(v).ok()),
+        credit
+            .as_deref()
+            .and_then(|v| amount(v).ok())
+            .filter(|v| *v > U256::ZERO),
+    ) else {
+        return Ok(None);
+    };
+    let low = balance <= threshold(key, [treasury, pool, &wallet], credit, amount(&cap)?)?;
+    Ok(Some(ActiveHealth {
+        wallet,
+        low,
+        used,
+        usable,
+    }))
+}
+
 impl Store {
+    pub(super) fn note_refill_balance_change(
+        &mut self,
+        pool: &str,
+        reserve_ready: bool,
+        balance_changed: bool,
+    ) {
+        if reserve_ready {
+            self.active_insufficient_funds.remove(pool);
+        }
+        if reserve_ready || balance_changed {
+            self.funding_changes.notify_one();
+        }
+    }
+
+    fn refill_pool(&self, name: &str) -> Result<Option<String>> {
+        if self.funding_restriction != super::super::restriction::FundingRestriction::Ordinary {
+            return Ok(None);
+        }
+        enabled_pool(&self.db, name)
+    }
+
+    fn refill_wallet_health(&self, pool: &str) -> Result<(RefillTier, bool)> {
+        let active = active_wallet_health(&self.db, &self.key, &self.id, pool)?;
+        let has_ready = funded_ready_candidates(&self.db, pool)?
+            .into_iter()
+            .any(|(_, address_valid)| address_valid);
+        let promote = has_ready
+            && active
+                .as_ref()
+                .is_some_and(|active| active.low && active.used);
+        let healthy = has_ready
+            || active.as_ref().is_some_and(|active| {
+                active.usable
+                    && !active.low
+                    && self.active_insufficient_funds.get(pool) != Some(&active.wallet)
+            });
+        let tier = if healthy {
+            RefillTier::Lazy
+        } else {
+            RefillTier::Urgent
+        };
+        Ok((tier, promote))
+    }
+
+    /// Preserve vacancy eligibility when the advisory promotion fails.
+    pub(crate) fn reconcile_refill(&mut self, name: &str) -> Result<RefillReconciliation> {
+        let Some(pool) = self.refill_pool(name)? else {
+            return Ok(RefillReconciliation {
+                tier: Ok(None),
+                balances: None,
+                opened_vacancy: false,
+                promotion_error: None,
+            });
+        };
+        let vacancy = has_refill_vacancy(&self.db, &pool)?;
+        let (tier, promote) = self.refill_wallet_health(&pool)?;
+        let promotion = if promote {
+            self.promote_low_active_inner(name, false)
+        } else {
+            Ok(false)
+        };
+        let promoted = matches!(promotion, Ok(true));
+        let tier = if promoted {
+            has_refill_vacancy(&self.db, &pool).and_then(|vacancy| {
+                vacancy
+                    .then(|| self.refill_wallet_health(&pool).map(|(tier, _)| tier))
+                    .transpose()
+            })
+        } else {
+            Ok(vacancy.then_some(tier))
+        };
+        let balances = if matches!(tier, Ok(Some(_))) {
+            self.refill_balances(&pool).ok()
+        } else {
+            None
+        };
+        Ok(RefillReconciliation {
+            tier,
+            balances,
+            opened_vacancy: promoted && !vacancy,
+            promotion_error: promotion.err(),
+        })
+    }
+
+    fn refill_balances(&self, pool: &str) -> Result<RefillBalances> {
+        let mut statement = self.db.prepare(
+            "SELECT role, balance FROM wallets WHERE pool_id=?1 AND role IN ('ACTIVE','READY','RETAINED')",
+        )?;
+        let rows = statement.query_map([pool], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get_ref(1)?.as_str().ok().map(str::to_owned),
+            ))
+        })?;
+        let mut balances = RefillBalances::default();
+        for row in rows {
+            let (role, balance) = row?;
+            let Some(value) = balance.as_deref().and_then(|raw| amount(raw).ok()) else {
+                continue;
+            };
+            match role.as_str() {
+                "ACTIVE" => balances.active = Some(value),
+                "READY" => balances.ready = balances.ready.saturating_add(value),
+                "RETAINED" => balances.retained = balances.retained.saturating_add(value),
+                _ => {}
+            }
+        }
+        Ok(balances)
+    }
+
+    pub(crate) fn fill_due_refill(&mut self, name: &str) -> Result<()> {
+        let Some(pool) = self.refill_pool(name)? else {
+            return Ok(());
+        };
+        // Late credit may have filled the vacancy that armed this timer.
+        if has_refill_vacancy(&self.db, &pool)? {
+            if let Err(error) = self.promote_low_active_inner(name, false) {
+                tracing::debug!(
+                    wallet = name,
+                    category = "early_rotation",
+                    busy = super::database_busy(&error),
+                    "Early wallet rotation could not complete before refill allocation; existing wallets remain usable"
+                );
+            }
+            self.fill_funding_vacancies(name)?;
+        }
+        Ok(())
+    }
+
     /// One current ACTIVE transition only; its replacement must first be used
-    /// before it can qualify at a later opportunity. Estimates grant no authority.
+    /// before it can qualify for early rotation. Estimates grant no authority.
+    #[cfg(test)]
     pub(crate) fn promote_low_active(&mut self, name: &str) -> Result<bool> {
+        self.promote_low_active_inner(name, true)
+    }
+
+    fn promote_low_active_inner(&mut self, name: &str, notify_funding: bool) -> Result<bool> {
         if self.funding_restriction != super::super::restriction::FundingRestriction::Ordinary {
             return Ok(false);
         }
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        type Active = (String, String, Option<String>, Option<String>, String);
-        let active: Option<Active> = tx.query_row(
-            "SELECT p.id,w.id,w.balance,f.readiness_requirement,p.payment_limit FROM pools p JOIN wallets w ON w.pool_id=p.id LEFT JOIN funding_jobs f ON f.wallet_id=w.id WHERE p.name=?1 AND p.enabled=1 AND p.payment_limit IS NOT NULL AND w.role='ACTIVE' AND EXISTS(SELECT 1 FROM payment_attempts a WHERE a.wallet_id=w.id AND a.pool_id=p.id)",
-            [name], |r| Ok((r.get(0)?,r.get(1)?,r.get_ref(2)?.as_str().ok().map(str::to_owned),r.get_ref(3)?.as_str().ok().map(str::to_owned),r.get(4)?))
-        ).optional()?;
-        let Some((pool, wallet, balance, credit, cap)) = active else {
+        let Some(pool) = enabled_pool(&tx, name)? else {
             return Ok(false);
         };
-        let (Some(balance), Some(credit)) = (
-            balance.as_deref().and_then(|v| amount(v).ok()),
-            credit
-                .as_deref()
-                .and_then(|v| amount(v).ok())
-                .filter(|v| *v > U256::ZERO),
-        ) else {
-            return Ok(false);
-        };
-        if balance > threshold(&self.key, [&self.id, &pool, &wallet], credit, amount(&cap)?)? {
+        if !active_wallet_health(&tx, &self.key, &self.id, &pool)?
+            .is_some_and(|active| active.used && active.low)
+        {
             return Ok(false);
         }
         // payment_ownership verifies the enabled exact claim/generation. The
         // transaction prevents another admission from consuming it concurrently.
-        let mut query = tx.prepare("SELECT w.id,w.address FROM reserve_claims c JOIN wallets w ON w.id=c.wallet_id WHERE c.pool_id=?1 AND c.enabled=1 AND w.role='READY' ORDER BY CASE c.slot WHEN 'small' THEN 0 ELSE 1 END")?;
-        let candidates = query
-            .query_map([&pool], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get_ref(1)?.as_str().ok().map(str::to_owned),
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(query);
-        for (ready, address) in candidates {
-            if address
-                .as_deref()
-                .is_none_or(|value| value.parse::<alloy_primitives::Address>().is_err())
-            {
-                tracing::warn!(
+        for (ready, address_valid) in funded_ready_candidates(&tx, &pool)? {
+            if !address_valid {
+                tracing::debug!(
                     wallet = name,
                     category = "malformed_advisory_wallet_address",
                     "A reserve identity is unreadable; early rotation will try another funded reserve"
@@ -99,16 +267,66 @@ impl Store {
             if let Some(ownership) = capacity::payment_ownership(&tx, &pool, &ready)? {
                 capacity::promote_ready(&tx, &pool, &ready, ownership)?;
                 tx.commit()?;
+                self.active_insufficient_funds.remove(&pool);
+                if notify_funding {
+                    self.funding_changes.notify_one();
+                }
                 self.notify_capacity_changed(&pool);
                 tracing::info!(
                     wallet = name,
-                    "A funded reserve became active; the previous payer remains available for affordable calls"
+                    "A funded reserve became active and the previous wallet moved to retained inventory"
                 );
                 return Ok(true);
             }
         }
         Ok(false)
     }
+}
+
+fn funded_ready_candidates(db: &Connection, pool: &str) -> Result<Vec<(String, bool)>> {
+    let mut query = db.prepare(
+        "SELECT w.id,w.address,w.balance FROM reserve_claims c JOIN wallets w ON w.id=c.wallet_id AND w.pool_id=c.pool_id JOIN funding_jobs f ON f.wallet_id=w.id AND f.pool_id=c.pool_id AND f.allocation_kind=c.slot AND f.claim_generation=c.generation WHERE c.pool_id=?1 AND c.enabled=1 AND w.role='READY' AND f.readiness_requirement IS NOT NULL ORDER BY CASE c.slot WHEN 'small' THEN 0 ELSE 1 END",
+    )?;
+    let mut rows = query.query([pool])?;
+    let mut candidates = Vec::new();
+    while let Some(row) = rows.next()? {
+        let balance = row
+            .get_ref(2)?
+            .as_str()
+            .ok()
+            .and_then(|value| amount(value).ok());
+        if balance.is_some_and(|balance| balance > U256::ZERO) {
+            let address_valid = valid_address(row.get_ref(1)?);
+            candidates.push((row.get(0)?, address_valid));
+        }
+    }
+    Ok(candidates)
+}
+
+pub(super) fn valid_address(address: rusqlite::types::ValueRef<'_>) -> bool {
+    address
+        .as_str()
+        .is_ok_and(|address| address.parse::<alloy_primitives::Address>().is_ok())
+}
+
+fn has_refill_vacancy(db: &Connection, pool: &str) -> Result<bool> {
+    let vacant: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM reserve_claims WHERE pool_id=?1 AND enabled=1 AND wallet_id IS NULL)",
+            [pool], |r| r.get(0),
+        )?;
+    Ok(vacant
+        || reserve_replacement::is_replaceable_blocked_job(db, pool, "small")?
+        || reserve_replacement::is_replaceable_blocked_job(db, pool, "large")?)
+}
+
+fn enabled_pool(db: &Connection, name: &str) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT id FROM pools WHERE name=?1 AND enabled=1 AND payment_limit IS NOT NULL",
+            [name],
+            |row| row.get(0),
+        )
+        .optional()?)
 }
 
 #[cfg(test)]
@@ -171,6 +389,261 @@ mod tests {
                 U256::from(balance),
             )
             .unwrap();
+    }
+
+    #[test]
+    fn refill_urgency_tracks_current_active_and_survives_rpc_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::create(
+            &dir.path().join("state"),
+            &dir.path().join("key"),
+            1,
+            b"fixture",
+        )
+        .unwrap();
+        let pool = store
+            .ensure_capacity_group(
+                "pool",
+                &crate::rotation::test_capacity::small_reserve("4"),
+                Some(U256::from(1_000_000)),
+                0,
+            )
+            .unwrap();
+        assert_eq!(
+            store.reconcile_refill("pool").unwrap().tier.unwrap(),
+            Some(RefillTier::Urgent)
+        );
+        store.fill_funding_vacancies("pool").unwrap();
+        let first = store.funding_jobs().unwrap().pop().unwrap();
+        assert_eq!(store.reconcile_refill("pool").unwrap().tier.unwrap(), None);
+        funded(&mut store, &first, 4_000_000);
+        let tx = store.db.transaction().unwrap();
+        capacity::consume_reserve(&tx, &pool, &first.wallet_id).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(
+            store.reconcile_refill("pool").unwrap().tier.unwrap(),
+            Some(RefillTier::Lazy)
+        );
+
+        store.low_balance(&pool, &first.wallet_id).unwrap();
+        store.begin_balance(&pool, &first.wallet_id).unwrap();
+        store
+            .finish_balance(&pool, &first.wallet_id, Some(U256::from(4_000_000)))
+            .unwrap();
+        assert_eq!(
+            store.reconcile_refill("pool").unwrap().tier.unwrap(),
+            Some(RefillTier::Urgent)
+        );
+
+        store.fill_funding_vacancies("pool").unwrap();
+        let second = store.funding_jobs().unwrap().pop().unwrap();
+        funded(&mut store, &second, 4_000_000);
+        store.low_balance(&pool, &first.wallet_id).unwrap();
+        let admission = store
+            .prepare_advisory_payment(
+                &pool,
+                U256::ONE,
+                "fixture",
+                &crate::rotation::manager::PaymentCandidateHandle {
+                    wallet: second.wallet_id,
+                    address: second.recipient,
+                },
+            )
+            .unwrap();
+        let now = crate::rotation::base::now().unwrap();
+        store
+            .journal_authorization(
+                &admission,
+                Authorization {
+                    payer: admission.address.clone(),
+                    payee: "0x1111111111111111111111111111111111111111".into(),
+                    nonce: "fixture".into(),
+                    valid_after: now,
+                    valid_before: now + 100,
+                },
+                None,
+            )
+            .unwrap();
+        store.low_balance(&pool, &first.wallet_id).unwrap();
+        assert_eq!(
+            store.reconcile_refill("pool").unwrap().tier.unwrap(),
+            Some(RefillTier::Lazy)
+        );
+    }
+
+    #[test]
+    fn credit_to_an_unusable_reserve_keeps_active_insufficient_funds() {
+        for disabled in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::create(
+                &dir.path().join("state"),
+                &dir.path().join("key"),
+                1,
+                b"fixture",
+            )
+            .unwrap();
+            let cap = Some(U256::from(1_000_000));
+            let pool = crate::rotation::test_capacity::declare_and_allocate!(
+                store,
+                "pool",
+                crate::rotation::test_capacity::two_reserves("4"),
+                cap,
+                0
+            )
+            .unwrap();
+            let jobs = store.funding_jobs().unwrap();
+            let small = jobs
+                .iter()
+                .find(|job| store.funding_wallet_type(&job.id).unwrap() == "small")
+                .unwrap();
+            let large = jobs.iter().find(|job| job.id != small.id).unwrap();
+            funded(&mut store, small, 4_000_000);
+            let tx = store.db.transaction().unwrap();
+            capacity::consume_reserve(&tx, &pool, &small.wallet_id).unwrap();
+            tx.commit().unwrap();
+            if disabled {
+                store
+                    .configure_capacity_group(
+                        &pool,
+                        cap,
+                        0,
+                        &crate::rotation::test_capacity::small_reserve("4"),
+                    )
+                    .unwrap();
+            } else {
+                store
+                    .db
+                    .execute(
+                        "UPDATE wallets SET address='unreadable' WHERE id=?1",
+                        [&large.wallet_id],
+                    )
+                    .unwrap();
+            }
+            store.low_balance(&pool, &small.wallet_id).unwrap();
+            store
+                .finish_balance(&pool, &large.wallet_id, Some(U256::from(4_000_000)))
+                .unwrap();
+
+            let role: String = store
+                .db
+                .query_row(
+                    "SELECT role FROM wallets WHERE id=?1",
+                    [&large.wallet_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(role, if disabled { "RETAINED" } else { "READY" });
+            assert_eq!(
+                store.reconcile_refill("pool").unwrap().tier.unwrap(),
+                Some(RefillTier::Urgent)
+            );
+        }
+    }
+
+    #[test]
+    fn proactive_rotation_skips_a_depleted_ready_for_the_funded_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::create(
+            &dir.path().join("state"),
+            &dir.path().join("key"),
+            1,
+            b"fixture",
+        )
+        .unwrap();
+        let pool = crate::rotation::test_capacity::declare_and_allocate!(
+            store,
+            "pool",
+            crate::rotation::test_capacity::two_reserves("4"),
+            Some(U256::from(1_000_000)),
+            0
+        )
+        .unwrap();
+        let jobs = store.funding_jobs().unwrap();
+        let active = jobs
+            .iter()
+            .find(|job| store.funding_wallet_type(&job.id).unwrap() == "small")
+            .unwrap();
+        let large = jobs.iter().find(|job| job.id != active.id).unwrap();
+        for job in &jobs {
+            funded(&mut store, job, 4_000_000);
+        }
+        let tx = store.db.transaction().unwrap();
+        capacity::consume_reserve(&tx, &pool, &active.wallet_id).unwrap();
+        tx.commit().unwrap();
+        store.fill_funding_vacancies("pool").unwrap();
+        let depleted = store
+            .funding_jobs()
+            .unwrap()
+            .into_iter()
+            .find(|job| !jobs.iter().any(|prior| prior.id == job.id))
+            .unwrap();
+        funded(&mut store, &depleted, 4_000_000);
+        store
+            .finish_balance(&pool, &depleted.wallet_id, Some(U256::ZERO))
+            .unwrap();
+        store
+            .finish_balance(&pool, &active.wallet_id, Some(U256::ZERO))
+            .unwrap();
+        store.db.execute("INSERT INTO payment_attempts(id,pool_id,wallet_id,generation,amount,requirements_hash,state) VALUES ('used',?1,?2,0,'1','fixture','POSSIBLY_SUBMITTED')", params![pool,active.wallet_id]).unwrap();
+
+        assert_eq!(
+            store.reconcile_refill("pool").unwrap().tier.unwrap(),
+            Some(RefillTier::Lazy)
+        );
+        let payer: String = store
+            .db
+            .query_row(
+                "SELECT id FROM wallets WHERE pool_id=?1 AND role='ACTIVE'",
+                [&pool],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(payer, large.wallet_id);
+        assert_eq!(store.funding_jobs().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn due_refill_preserves_vacancy_after_a_busy_promotion() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state");
+        let mut store = Store::create(&path, &dir.path().join("key"), 1, b"fixture").unwrap();
+        let pool = crate::rotation::test_capacity::declare_and_allocate!(
+            store,
+            "pool",
+            crate::rotation::test_capacity::two_reserves("4"),
+            Some(U256::from(1_000_000)),
+            0
+        )
+        .unwrap();
+        let jobs = store.funding_jobs().unwrap();
+        for job in &jobs {
+            funded(&mut store, job, 4_000_000);
+        }
+        let active = &jobs[0];
+        let reserve = &jobs[1];
+        let tx = store.db.transaction().unwrap();
+        capacity::consume_reserve(&tx, &pool, &active.wallet_id).unwrap();
+        tx.commit().unwrap();
+        store
+            .finish_balance(&pool, &active.wallet_id, Some(U256::ZERO))
+            .unwrap();
+        store.db.execute("INSERT INTO payment_attempts(id,pool_id,wallet_id,generation,amount,requirements_hash,state) VALUES ('used',?1,?2,0,'1','fixture','POSSIBLY_SUBMITTED')", params![pool,active.wallet_id]).unwrap();
+
+        store.db.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let writer = rusqlite::Connection::open(path.join("state.sqlite")).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let allocation = store.fill_due_refill("pool");
+        assert!(super::super::database_busy(&allocation.unwrap_err()));
+        assert_eq!(store.funding_jobs().unwrap().len(), 2);
+
+        writer.execute_batch("ROLLBACK").unwrap();
+        assert!(store.reconcile_refill("pool").unwrap().promotion_error.is_none());
+        store.fill_due_refill("pool").unwrap();
+        assert_eq!(
+            store.payment_candidate(&pool).unwrap().wallet,
+            reserve.wallet_id
+        );
+        assert_eq!(store.funding_jobs().unwrap().len(), 4);
     }
 
     #[test]
@@ -644,5 +1117,68 @@ mod tests {
             worker.await.unwrap();
             checked.unwrap();
         }
+    }
+
+    #[test]
+    fn reconcile_refill_reports_active_and_total_retained_balances() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::create(
+            &dir.path().join("state"),
+            &dir.path().join("key"),
+            1,
+            b"fixture",
+        )
+        .unwrap();
+        let pool = store
+            .ensure_capacity_group(
+                "pool",
+                &crate::rotation::test_capacity::small_reserve("4"),
+                Some(U256::from(1_000_000)),
+                0,
+            )
+            .unwrap();
+        store.fill_funding_vacancies("pool").unwrap();
+        let active = store.funding_jobs().unwrap().pop().unwrap();
+        funded(&mut store, &active, 4_000_000);
+        let tx = store.db.transaction().unwrap();
+        capacity::consume_reserve(&tx, &pool, &active.wallet_id).unwrap();
+        tx.commit().unwrap();
+        // Create two RETAINED wallets with cached balances plus the healthy ACTIVE wallet
+        // while the small reserve slot remains vacant.
+        store
+            .db
+            .execute(
+                "INSERT INTO wallets(id,pool_id,sequence,address,key,target,role,balance) VALUES(?1,?2,90,'0x1111111111111111111111111111111111111111',X'01','4000000','RETAINED','750000'),(?3,?2,91,'0x2222222222222222222222222222222222222222',X'02','4000000','RETAINED','500000')",
+                rusqlite::params!["ret-1", &pool, "ret-2"],
+            )
+            .unwrap();
+        let state = store.reconcile_refill("pool").unwrap();
+        assert_eq!(state.tier.unwrap(), Some(RefillTier::Lazy));
+        assert_eq!(
+            state.balances,
+            Some(RefillBalances {
+                active: Some(U256::from(4_000_000)),
+                ready: U256::ZERO,
+                retained: U256::from(1_250_000),
+            })
+        );
+        // A populated READY wallet is also summed alongside ACTIVE and RETAINED.
+        store
+            .db
+            .execute(
+                "INSERT INTO wallets(id,pool_id,sequence,address,key,target,role,balance) VALUES(?1,?2,92,'0x3333333333333333333333333333333333333333',X'03','4000000','READY','3000000')",
+                rusqlite::params!["ready-1", &pool],
+            )
+            .unwrap();
+        let state = store.reconcile_refill("pool").unwrap();
+        assert_eq!(state.tier.unwrap(), Some(RefillTier::Lazy));
+        assert_eq!(
+            state.balances,
+            Some(RefillBalances {
+                active: Some(U256::from(4_000_000)),
+                ready: U256::from(3_000_000),
+                retained: U256::from(1_250_000),
+            })
+        );
     }
 }

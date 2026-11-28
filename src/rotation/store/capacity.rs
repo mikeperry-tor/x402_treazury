@@ -143,15 +143,15 @@ pub(super) fn promote_ready(
 }
 
 /// Shared role publication after immutable destination readiness has been
-/// recorded in this same transaction. Financial completion is independent.
-pub(super) fn publish_funded_role(db: &Connection, job: &str) -> Result<()> {
-    let (wallet,pool,kind,generation,role,ready): (String,String,String,i64,String,bool) = db.query_row(
-        "SELECT w.id,w.pool_id,f.allocation_kind,f.claim_generation,w.role,f.readiness_requirement IS NOT NULL FROM funding_jobs f JOIN wallets w ON w.id=f.wallet_id WHERE f.id=?1",
-        [job], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))?;
+/// recorded in this transaction. Reports whether a usable reserve becomes READY.
+pub(super) fn publish_funded_role(db: &Connection, job: &str) -> Result<bool> {
+    let (wallet,pool,kind,generation,role,ready,usable): (String,String,String,i64,String,bool,bool) = db.query_row(
+        "SELECT w.id,w.pool_id,f.allocation_kind,f.claim_generation,w.role,f.readiness_requirement IS NOT NULL,w.address,w.balance FROM funding_jobs f JOIN wallets w ON w.id=f.wallet_id WHERE f.id=?1",
+        [job], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,super::early_rotation::valid_address(r.get_ref(6)?) && r.get_ref(7)?.as_str().ok().and_then(|value| amount(value).ok()).is_some_and(|balance| balance > U256::ZERO))))?;
     ensure!(ready, "destination_readiness_missing");
     // Repeat completion cannot restore consumed inventory or overwrite retirement.
     if role != "ALLOCATED" {
-        return Ok(());
+        return Ok(false);
     }
     let claim: Option<(bool,i64)> = db.query_row("SELECT c.enabled=1 AND p.enabled=1,c.generation FROM reserve_claims c JOIN pools p ON p.id=c.pool_id WHERE c.pool_id=?1 AND c.slot=?2 AND c.wallet_id=?3",params![pool,kind,wallet],|r| Ok((r.get(0)?,r.get(1)?))).optional()?;
     let (enabled, current) = claim.context("funded_reserve_claim_missing")?;
@@ -165,11 +165,11 @@ pub(super) fn publish_funded_role(db: &Connection, job: &str) -> Result<()> {
         db.execute("UPDATE reserve_claims SET wallet_id=NULL,generation=?4 WHERE pool_id=?1 AND slot=?2 AND wallet_id=?3",params![pool,kind,wallet,next])?;
         "RETAINED"
     };
-    db.execute(
+    let updated = db.execute(
         "UPDATE wallets SET role=?2 WHERE id=?1 AND role='ALLOCATED'",
         params![wallet, next_role],
     )?;
-    Ok(())
+    Ok(enabled && usable && updated != 0)
 }
 
 /// Reopen-only slot configuration changes affect new work. Incomplete allocations
@@ -178,14 +178,14 @@ pub(super) fn configure_reserves(
     db: &Connection,
     pool: &str,
     reserves: &ReservesConfig,
+    limit: Option<U256>,
 ) -> Result<()> {
-    reserves.validate()?;
     for (slot, config) in [
-        ("small", Some(&reserves.small)),
-        ("large", reserves.large.as_ref()),
+        ("small", Some(reserves.small_policy(limit)?)),
+        ("large", reserves.large_policy()?),
     ] {
         if let Some(config) = config {
-            db.execute("INSERT INTO reserve_claims(pool_id,slot,enabled,target,maximum_output) VALUES (?1,?2,1,?3,?4) ON CONFLICT(pool_id,slot) DO UPDATE SET enabled=1,target=excluded.target,maximum_output=excluded.maximum_output",params![pool,slot,config.minimum_atomic()?.to_string(),config.maximum_atomic()?.to_string()])?;
+            db.execute("INSERT INTO reserve_claims(pool_id,slot,enabled,target,maximum_output) VALUES (?1,?2,1,?3,?4) ON CONFLICT(pool_id,slot) DO UPDATE SET enabled=1,target=excluded.target,maximum_output=excluded.maximum_output",params![pool,slot,config.minimum().to_string(),config.maximum().to_string()])?;
         } else {
             let ready: Option<(String,i64)>=db.query_row("SELECT c.wallet_id,c.generation FROM reserve_claims c JOIN wallets w ON w.id=c.wallet_id WHERE c.pool_id=?1 AND c.slot=?2 AND w.role='READY'",params![pool,slot],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
             if let Some((wallet, generation)) = ready {
@@ -282,7 +282,7 @@ impl Store {
             .optional()?;
         let id = existing.unwrap_or_else(|| Uuid::new_v4().to_string());
         tx.execute("INSERT INTO pools(id,name,payment_limit,retirement_tolerance) VALUES (?1,?2,?3,?4) ON CONFLICT(name) DO UPDATE SET enabled=1,payment_limit=excluded.payment_limit,retirement_tolerance=excluded.retirement_tolerance",params![id,name,limit.unwrap_or(U256::MAX).to_string(),retirement.to_string()])?;
-        configure_reserves(&tx, &id, reserves)?;
+        configure_reserves(&tx, &id, reserves, limit)?;
         tx.commit()?;
         Ok(id)
     }
@@ -335,7 +335,7 @@ impl Store {
             )? == 1,
             "missing capacity group"
         );
-        configure_reserves(&tx, pool, reserves)?;
+        configure_reserves(&tx, pool, reserves, limit)?;
         tx.commit()?;
         Ok(())
     }
@@ -550,7 +550,7 @@ mod tests {
         db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
         db.execute_batch(include_str!("schema.sql")).unwrap();
         db.execute("INSERT INTO pools(id,name,payment_limit,retirement_tolerance) VALUES ('pool','pool','100000000','0')",[]).unwrap();
-        configure_reserves(&db, "pool", &reserves(true)).unwrap();
+        configure_reserves(&db, "pool", &reserves(true), None).unwrap();
         db
     }
     fn allocation(db: &Connection, kind: &str) -> String {
@@ -712,7 +712,7 @@ mod tests {
         let payer = wallet(&db, &large);
         db.execute("UPDATE wallets SET balance='3000000' WHERE id=?1", [&payer])
             .unwrap();
-        configure_reserves(&db, "pool", &reserves(false)).unwrap();
+        configure_reserves(&db, "pool", &reserves(false), None).unwrap();
         assert_eq!(role(&db, &large), "ALLOCATED");
         assert!(payment_ownership(&db, "pool", &payer).unwrap().is_none());
         assert_eq!(
@@ -724,7 +724,7 @@ mod tests {
             .unwrap(),
             payer
         );
-        configure_reserves(&db, "pool", &reserves(true)).unwrap();
+        configure_reserves(&db, "pool", &reserves(true), None).unwrap();
         assert_eq!(
             db.query_row(
                 "SELECT generation FROM reserve_claims WHERE slot='large'",
@@ -736,7 +736,7 @@ mod tests {
         );
         funded(&db, &large);
         let tx = db.transaction().unwrap();
-        configure_reserves(&tx, "pool", &reserves(false)).unwrap();
+        configure_reserves(&tx, "pool", &reserves(false), None).unwrap();
         tx.commit().unwrap();
         assert_eq!(role(&db, &large), "RETAINED");
         assert!(
@@ -747,7 +747,7 @@ mod tests {
             )
             .unwrap()
         );
-        configure_reserves(&db, "pool", &reserves(true)).unwrap();
+        configure_reserves(&db, "pool", &reserves(true), None).unwrap();
         let next = allocation(&db, "large");
         assert_ne!(next, large);
         funded(&db, &large);
@@ -757,7 +757,7 @@ mod tests {
     fn disabled_completion_retains_and_unconfigured_authority_never_pays() {
         let db = database();
         let large = allocation(&db, "large");
-        configure_reserves(&db, "pool", &reserves(false)).unwrap();
+        configure_reserves(&db, "pool", &reserves(false), None).unwrap();
         funded(&db, &large);
         assert_eq!(role(&db, &large), "RETAINED");
         let payer = wallet(&db, &large);
@@ -918,11 +918,11 @@ mod tests {
             current_funding_claim(&db, &large).unwrap().unwrap().target,
             U256::from(10_000_000)
         );
-        configure_reserves(&db, "pool", &reserves(false)).unwrap();
+        configure_reserves(&db, "pool", &reserves(false), None).unwrap();
         assert!(current_funding_claim(&db, &large).unwrap().is_none());
         let mut changed = reserves(true);
         changed.large.as_mut().unwrap().funding_amount_usdc = Some("20".into());
-        configure_reserves(&db, "pool", &changed).unwrap();
+        configure_reserves(&db, "pool", &changed, None).unwrap();
         assert_eq!(
             current_funding_claim(&db, &large).unwrap().unwrap().target,
             U256::from(20_000_000)
@@ -941,6 +941,45 @@ mod tests {
         db.execute("UPDATE pools SET enabled=0", []).unwrap();
         assert!(current_funding_claim(&db, &small).unwrap().is_none());
     }
+    #[test]
+    fn automatic_small_target_survives_reopen_until_claim_floor_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state");
+        let key = dir.path().join("key");
+        let reserves = ReservesConfig::default();
+        let mut store = Store::create(&path, &key, 1, b"fixture").unwrap();
+        let pool = store
+            .ensure_capacity_group("pool", &reserves, Some(U256::from(100_000)), 0)
+            .unwrap();
+        let id = store
+            .allocate_capacity_kind(&pool, AllocationKind::Small, true)
+            .unwrap()
+            .unwrap();
+        let job = store.funding_job(&id).unwrap().unwrap();
+        assert_eq!(job.target, "100000");
+        let chosen = store
+            .select_quote_terms_for_attempt(&id, &job.operation_id, "175000")
+            .unwrap();
+        assert_eq!(chosen.target, U256::from(175_000));
+        let treasury = store.id.clone();
+        drop(store);
+
+        let mut store = Store::open(&path, &key, &treasury).unwrap();
+        let resumed = store
+            .select_quote_terms_for_attempt(&id, &job.operation_id, "200000")
+            .unwrap();
+        assert_eq!(resumed.target, chosen.target);
+        store
+            .configure_capacity_group(&pool, Some(U256::from(500_000)), 0, &reserves)
+            .unwrap();
+        let new_terms = store
+            .select_quote_terms_for_attempt(&id, &job.operation_id, "600000")
+            .unwrap();
+        assert_eq!(new_terms.target, U256::from(600_000));
+        assert_eq!(new_terms.ceiling, U256::from(3_000_000));
+        assert_eq!(store.funding_job(&id).unwrap().unwrap().target, "100000");
+    }
+
     #[test]
     fn independent_allocations_keep_committed_siblings_when_another_slot_fails() {
         let dir = tempfile::tempdir().unwrap();

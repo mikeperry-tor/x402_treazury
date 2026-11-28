@@ -364,7 +364,7 @@ async fn production_worker_bootstraps_groups_and_retries_refunded_ready_wallet_r
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let base = BaseRpc::new(&format!("{origin}/base")).unwrap();
     let (handle, commands) = actor::channel();
-    let backend = Backend { treasury: handle.clone(), store: store.clone(), near: NearClient::synthetic_at(&origin).unwrap(), base: base.clone(),
+    let backend = Backend {treasury: handle.clone(), store: store.clone(), near: NearClient::synthetic_at(&origin).unwrap(), base: base.clone(),
         wallets: ["alpha", "beta"].into_iter().map(|name| (name.into(), serde_json::from_value(json!({"mode":"zcash_rotation","reserves":{"small":{"funding_amount_usdc":"5"}},"max_api_payment_usdc":"1"})).unwrap())).collect(),
         funding: serde_json::from_value(json!({"base_rpc_url_env":"BASE","confidentiality":"public"})).unwrap(), };
     let worker = FundingWorker::new(store.clone(), backend, 1);
@@ -764,7 +764,7 @@ async fn unstarted_sdk_failures_keep_the_original_quote_until_funded() {
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let (handle, commands) = actor::channel();
     let backend = Backend {
-        treasury: handle.clone(), store: store.clone(),
+treasury: handle.clone(), store: store.clone(),
         near: NearClient::synthetic_at(&origin).unwrap(),
         base: BaseRpc::new(&format!("{origin}/base")).unwrap(),
         wallets: BTreeMap::from([("alpha".into(), serde_json::from_value(json!({"mode":"zcash_rotation","reserves":{"small":{"funding_amount_usdc":"5"}},"max_api_payment_usdc":"1"})).unwrap())]),

@@ -196,7 +196,7 @@ Managed groups enable a small reserve by default:
 
 ```toml
 [wallets.research.reserves.small]
-# Default randomized nominal target: $2-$3.
+# Use automatic small reserve sizing.
 ```
 
 Add a large reserve for occasional expensive calls:
@@ -226,10 +226,10 @@ rotating while the large reserve handles expensive calls. Reserve targets set
 nominal USDC sizing only; spendable ZEC and network and bridge fees govern
 transfers.
 
-In a small-only group, the first wallet plus its first replacement draw $4-6
-nominal total (about $5 on average before bridge minimums and fees). Funding
-runs in the background after listeners bind, so tools stay visible while a
-wallet prepares.
+For automatic small reserves, allow up to $3 per allocation and add room for
+network and bridge fees. The initial target depends on the payment cap and
+the bridge minimum. Listeners bind before funding begins. See
+[reserve settings](../configuration.md#managed-reserves-and-funding).
 
 ### Reusing one policy across many groups
 
@@ -266,9 +266,9 @@ deferred_groups = ["personal", "health", "financial"]
 ```
 
 The first validated API call on a deferred group's endpoint records demand for
-that group, which then receives a funding slot on a randomized 30-120 second
-timer. Until that group receives its first credit, its calls use the bootstrap
-group's wallet and cap.
+that group and schedules its first allocation on the
+[urgent refill tier](../wallet-rotation.md#early-rotation-and-refill-opportunities).
+Until the first credit, its calls use the bootstrap group's wallet and cap.
 
 Bootstrap lowers upfront funding costs, though calls made during bootstrap
 share a visible payer and timing, amounts, and request contents can still link

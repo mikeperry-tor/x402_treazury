@@ -242,6 +242,12 @@ Core severity rules:
   first transition to failing) or `DEBUG` (for individual attempts and repeats).
   Only the owner that knows the final outcome emits the terminal warning or
   error.
+- **Small reserve sizing:** Funding records the fallback preview at `DEBUG`
+  when 1Click rejects an automatically selected size below the ceiling with a
+  generic HTTP 400. The event carries the group, job, operation, status code,
+  fallback amount, and preview result. Startup warns when a group's payment cap
+  exceeds the largest reserve ceiling because a payment near the cap may
+  exceed every funded wallet's balance.
 - **CLI exit diagnostics:** Failed `serve` emits `ERROR`; other failed CLI
   commands emit `WARN`, alongside the human-readable `error:` cause chain on
   stderr. Forced second-signal shutdown emits `WARN` with unknown-outcome

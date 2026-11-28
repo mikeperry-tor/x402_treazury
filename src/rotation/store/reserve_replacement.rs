@@ -10,6 +10,20 @@ pub(super) fn blocked_job(db: &Connection, pool: &str, slot: &str) -> Result<Opt
         .optional()?)
 }
 
+fn replacement_allowed(db: &Connection, job: &str) -> Result<bool> {
+    Ok(!db.query_row(
+            "WITH operations AS (SELECT operation_id FROM funding_progress WHERE job_id=?1 UNION SELECT operation_id FROM funding_recovery WHERE job_id=?1) SELECT EXISTS(SELECT 1 FROM operation_network n JOIN operations o ON o.operation_id=n.operation_id WHERE n.preparation IS NOT NULL) OR EXISTS(SELECT 1 FROM outgoing x JOIN operations o ON o.operation_id=x.id WHERE x.state!='RESOLVED' OR NOT (EXISTS(SELECT 1 FROM treasury_operations t WHERE t.id=x.id AND t.submission='CONFIRMED') OR EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=x.id)))",
+            [job], |r| r.get::<_, bool>(0),
+    )?)
+}
+
+pub(super) fn is_replaceable_blocked_job(db: &Connection, pool: &str, slot: &str) -> Result<bool> {
+    match blocked_job(db, pool, slot)? {
+        Some(job) => replacement_allowed(db, &job),
+        None => Ok(false),
+    }
+}
+
 impl Store {
     /// One startup notice per blocked current slot; polling does not repeat it.
     pub(crate) fn report_blocked_reserves(&self, name: &str) -> Result<()> {
@@ -53,11 +67,7 @@ impl Store {
         // Include prior attempts of this job, without blocking unrelated pools.
         // Confirmation closes source ownership even when bridge delivery remains
         // unknown. Unlike reattempting an old job, replacement uses a new payer.
-        let unresolved: bool = tx.query_row(
-            "WITH operations AS (SELECT operation_id FROM funding_progress WHERE job_id=?1 UNION SELECT operation_id FROM funding_recovery WHERE job_id=?1) SELECT EXISTS(SELECT 1 FROM operation_network n JOIN operations o ON o.operation_id=n.operation_id WHERE n.preparation IS NOT NULL) OR EXISTS(SELECT 1 FROM outgoing x JOIN operations o ON o.operation_id=x.id WHERE x.state!='RESOLVED' OR NOT (EXISTS(SELECT 1 FROM treasury_operations t WHERE t.id=x.id AND t.submission='CONFIRMED') OR EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=x.id)))",
-            [&job], |r| r.get(0),
-        )?;
-        if unresolved {
+        if !replacement_allowed(&tx, &job)? {
             tracing::debug!(
                 pool_id = pool,
                 slot = kind.as_str(),

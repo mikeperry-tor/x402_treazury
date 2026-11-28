@@ -16,12 +16,13 @@ source.
 
 | Example | Shape | Network | Initial funding |
 | --- | --- | --- | --- |
-| [managed.toml](deployments/managed.toml) | One listener, one wallet group, Exa, and agent-added APIs | Direct | One $2-3 small wallet; first wallet plus replacement spans $4-6 nominal |
-| [comprehensive.toml](deployments/comprehensive.toml) | Four listeners, two wallet groups, curated sources, relay fallback, and persistent agent-added APIs | Tor | `web` starts at $2-3; both groups eventually span $4-6 nominal |
-| [research_desk.toml](deployments/research_desk.toml) | Twelve task-oriented listeners, four wallet groups, broad research selection, and relay fallback | Tor | `general` starts at $2-3; all four groups eventually span $8-12 nominal |
+| [managed.toml](deployments/managed.toml) | One listener, one wallet group, Exa, and agent-added APIs | Direct | One small wallet, up to $3 nominal |
+| [comprehensive.toml](deployments/comprehensive.toml) | Four listeners, two wallet groups, curated sources, relay fallback, and persistent agent-added APIs | Tor | `web` starts first, with up to $6 nominal across both groups |
+| [research_desk.toml](deployments/research_desk.toml) | Twelve task-oriented listeners, four wallet groups, broad research selection, and relay fallback | Tor | `general` starts first, with up to $12 nominal across four groups |
 
-Nominal USDC targets are not ZEC quotes; budget extra for Zcash network fees,
-bridge minimums, relay calls, and later replacements. See
+Allow ZEC for the quoted principal and fees. Allow additional funds for relay
+calls and later replacements. A route minimum above $3 blocks funding for a
+default small reserve. See
 [README.md](../README.md) for the first-run walkthrough and
 [README_ADVANCED.md](../README_ADVANCED.md) for the multi-listener runbook.
 
@@ -35,8 +36,8 @@ catalog loads from its public OpenAPI spec, and agent-added APIs share the
 [README quickstart](../README.md#quickstart-z-cash-wallet-with-dynamically-managed-tools).
 
 The listener requires `X402_TREAZURY_MCP_TOKEN`, binds before background
-funding starts, draws a randomized $2-3 nominal reserve, and caps each payment
-at $0.50.
+funding starts, and caps each payment at $0.50. The small reserve uses
+[automatic sizing](../docs/configuration.md#managed-reserves-and-funding).
 
 ## Comprehensive example
 
@@ -50,11 +51,8 @@ for agent-added APIs. Its treasury state lives at `state/privacy`.
 funding for `company`; after `company`'s first credit, those three endpoints
 switch permanently to `company`'s wallet and $0.50 cap.
 
-Initial setup funds one $2-3 nominal wallet for `web`. Funding both `web` and
-`company` totals $4-6 nominal before fees, and a single group's first wallet
-plus its first replacement also spans $4-6 nominal (about $5 on average; allow
-headroom up to $6). If a bridge minimum exceeds the $3 ceiling, `x402_treazury`
-refuses the route rather than silently raising the ceiling.
+Initial setup needs one small wallet for `web`. Allow up to $3 nominal per
+small wallet, plus fees and any later replacements.
 
 ## Research desk
 
@@ -66,8 +64,7 @@ sources across twelve task-oriented endpoints and four wallet groups:
 - `health` ($0.50 cap): `health`
 - `financial` ($1.00 cap): `business`, `finance`, and `security`
 
-`general` serves as the initial shared payer ($2-3 nominal start; $8-12 nominal
-across all four groups before fees and replacements). First API use activates
+`general` serves as the initial shared payer. First API use activates
 each deferred group independently; once credited, each group keeps its own
 wallet permanently across restarts even if its balance later depletes.
 
@@ -101,9 +98,10 @@ randomized timers weaken that signal without guaranteeing unlinkability.
 
 Both multi-listener examples use `[wallet_bootstrap]` with `bootstrap_group`
 and `deferred_groups`. Deferred allocations wait for first API use and
-randomized 30-120 second funding timers; API calls never wait for swaps. Paid
-catalog and directory relay fees stay on the bootstrap group across cutover and
-never trigger deferred-group funding.
+the [serving refill delay](../docs/wallet-rotation.md#early-rotation-and-refill-opportunities).
+During deferred funding, the bootstrap payer can serve calls within its
+available balance and payment cap. Paid catalog and directory relay requests
+use the bootstrap group across cutover and leave first-use demand unchanged.
 
 Run `wallet init` to create the treasury, fund its shielded receive address,
 and optionally run `wallet bootstrap` before `serve` to fund only the bootstrap

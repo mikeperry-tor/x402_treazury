@@ -131,7 +131,7 @@ local USD conversion-overhead gate:
 | Control | Scope and purpose |
 | --- | --- |
 | `swap_control.max_send_zec` | Optional direct-send principal and fee cap (default unlimited); bound at acceptance. |
-| Reserve slot bounds | Nominal USDC sizing and bridge-minimum headroom (`$2-3` small default, optional `$10-25` large); never caps API payments or ZEC spend. |
+| Reserve slot bounds | Nominal USDC sizing and bridge-minimum headroom. See [quote sizing](#quote-sizing-and-initial-funding-claims). |
 | `max_api_payment_usdc` | Per-x402-payment USDC cap (required on managed groups; static default `$1.00`; `none` or `off` for unlimited). |
 | `max_retirement_remainder_usdc` | Automatic retirement remainder ceiling (default `$0.001`); never transfers funds. |
 | Spendable treasury ZEC | Operator's ZEC capital limit for enabled `auto_fund` (after confirmations, reservations, liabilities, and ZIP-317 fees). |
@@ -201,13 +201,30 @@ spendable remainders, and one `READY` wallet per fulfilled enabled reserve slot
 
 ### Quote sizing and initial funding claims
 
-- **Sizing:** Each operation draws its nominal USDC amount (fixed target or
-  uniform inclusive draw in `[min, max]`) and runs a zero-slippage dry
-  `EXACT_OUTPUT` preview. If NEAR reports a higher bridge minimum within the
-  slot maximum, the job raises its local floor, redraws within the remaining
-  range (or adjusts a fixed target), persists the choice, and retries while the
-  floor rises and the deadline stays valid. If the bridge minimum exceeds the
-  slot maximum, the round stops without silently raising the ceiling.
+- **Automatic small reserves:** For a fresh operation, the floor is the
+  payment-cap-based seed, clamped to the reserve ceiling. An automatic redraw
+  uses the higher minimum reported for that operation as its floor. Both
+  selections draw uniformly from `[floor, min(2 * floor, ceiling)]` in atomic
+  USDC. Smaller initial targets let a group cycle through payer addresses with
+  less API spending. See the
+  [small reserve settings](configuration.md#managed-reserves-and-funding).
+- **Quote preview:** Funding requests a dry `EXACT_OUTPUT` quote at the
+  selected target with zero slippage. A higher bridge floor within the slot's
+  ceiling raises the target before retry (up to a bounded number of redraws per
+  quote attempt so persistent increases yield to normal backoff). The job
+  persists the new target before making the next request. A bridge floor above
+  the ceiling returns an amount-limit error and the job retries on normal
+  backoff.
+- **Explicit reserve sizes:** A fixed size starts at its configured target
+  and rises directly to a higher bridge minimum within its headroom. A
+  configured range draws uniformly across its remaining bounds after a higher
+  bridge minimum.
+- **Solver refusal:** A bridge minimum describes the bridge's floor. Solver
+  liquidity can still prevent a quote at that amount. If a dry preview for an
+  automatically sized small reserve returns a generic HTTP 400 below the
+  ceiling, funding retries at the ceiling, persists the ceiling target only
+  when that preview succeeds, and records the preview result at `DEBUG`.
+  Explicit reserve settings keep their chosen sizing policy.
 - **Executable quote:** The preview's ZEC principal becomes the fixed input of
   an executable `EXACT_INPUT` quote with `funding.slippage_bps` applied once to
   expected output. Accepted quote terms and signed bytes stay immutable;
@@ -255,9 +272,8 @@ exists).
 
 - Each API call captures one effective group before unsigned dispatch and stays
   within that group through signing, cover, and cancellation.
-- First-use demand admits the group to the standard 30-120 second refill
-  opportunity schedule (retaining its armed instant across wakes; restart
-  redraws volatile timers).
+- First-use demand admits the group to the serving refill schedule. A group
+  without a funded payer starts on the urgent tier.
 - Any historical positive initial USDC credit permanently hands the group over
   to its own wallet and cap across restarts; depletion or refunds never revert
   it to bootstrap. Disabling `auto_fund` pauses allocations without deleting
@@ -265,14 +281,35 @@ exists).
 
 ### Early rotation and refill opportunities
 
-Automatic funding gives each enabled eligible group an independent uniform
-integer interval of 30-120 seconds (mean 75 seconds) rather than allocating
-immediately on startup or exhaustion.
+Serving arms one refill timer per eligible wallet group with a vacancy. The
+timer can cover multiple reserve slots.
+It draws a lazy delay of 30 seconds to 48 hours when the group has a funded
+`READY` wallet with a usable address and a positive balance estimate, or a
+healthy `ACTIVE` wallet. It draws an urgent delay of 30-120 seconds when the
+group has no such `READY` wallet and its `ACTIVE` wallet is unavailable, has
+crossed its private threshold, or returned a structured insufficient-funds
+response.
+The signal clears when the payer changes or a usable reserve becomes `READY`.
+Allocation, swap failure or refund, and higher Base balance estimates leave
+the signal in place.
 
-- **Proactive rotation:** At a due opportunity, a used `ACTIVE` wallet (with
+An urgent transition can shorten an armed deadline. The scheduler disarms the
+timer when it observes that all vacancies are filled. A promotion that the
+scheduler makes after observing a full group starts a fresh delay. If a payment
+opens a new vacancy before the scheduler observes that the group was full, the
+group can keep its existing deadline. Serving logs an `INFO` message whenever
+it draws or shortens a refill delay, including the tier (`lazy` or `urgent`),
+target wallet group, and cached `ACTIVE`, `READY`, and `RETAINED` USDC
+balances. A restart draws a fresh delay for each group with a vacancy and
+promptly resumes already allocated work. The lazy delay reduces the timing
+correlation between spending Base USDC and funding the next wallet with a ZEC
+swap.
+
+- **Proactive rotation:** After a payment or balance change, a used `ACTIVE` wallet (with
   at least one payment journal entry) may rotate to `RETAINED` while promoting
   a funded `READY` reserve (small slot first) if its saved estimate is at or
-  below a private threshold.
+  below a private threshold. A promotion failure leaves allocation for other
+  eligible slots available.
 - **Private threshold:** For immutable first positive credit `F` and current
   cap `M`, integer micro-USDC bounds are `U = min(M, floor(F / 4))` (or
   `floor(F / 4)` when unlimited) and `L = floor(U / 5)`. The threshold is an

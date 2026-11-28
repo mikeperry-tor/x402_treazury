@@ -440,7 +440,7 @@ impl NearClient {
             {
                 return Err(BridgeMinimum(minimum).into());
             }
-            anyhow::bail!("near_http_400");
+            return Err(HttpStatus(400).into());
         }
         serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid NEAR JSON"))
     }

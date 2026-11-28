@@ -35,6 +35,9 @@ mod evidence;
 pub use evidence::BalanceSupport;
 pub(crate) mod bootstrap;
 mod early_rotation;
+#[cfg(test)]
+pub(crate) use early_rotation::RefillBalances;
+pub(crate) use early_rotation::{RefillReconciliation, RefillTier};
 mod expiry;
 pub mod funding;
 pub(crate) mod history;
@@ -243,6 +246,7 @@ pub struct Store {
     group_gates: GroupGates,
     treasury_changes: std::sync::Arc<tokio::sync::Notify>,
     funding_changes: std::sync::Arc<tokio::sync::Notify>,
+    active_insufficient_funds: std::collections::BTreeMap<String, String>,
     direct_changes: std::sync::Arc<tokio::sync::Notify>,
     db: Connection,
     // Keep ownership until SQLite has closed (fields drop in declaration order).
@@ -441,6 +445,7 @@ impl Store {
             group_gates: Default::default(),
             treasury_changes: Default::default(),
             funding_changes: Default::default(),
+            active_insufficient_funds: Default::default(),
             direct_changes: Default::default(),
             db,
             _lock: std::sync::Arc::new(owner),
@@ -508,6 +513,7 @@ impl Store {
             group_gates: Default::default(),
             treasury_changes: Default::default(),
             funding_changes: Default::default(),
+            active_insufficient_funds: Default::default(),
             direct_changes: Default::default(),
             db,
             _lock: std::sync::Arc::new(owner),
@@ -761,16 +767,29 @@ impl Store {
                 i64::try_from(height)?
             ],
         )?;
+        let new_reserve = funding::publish_observed_credit(
+            &tx,
+            wallet,
+            support.observation.available(),
+            &self.funding_changes,
+        )?;
         ensure!(
-            funding::publish_observed_credit(
-                &tx,
-                wallet,
-                support.observation.available(),
-                &self.funding_changes
-            )?,
+            funding::initial_credit_recorded(&tx, wallet)?,
             "insufficient confirmed credit"
         );
+        let ready_pool = if new_reserve {
+            Some(
+                tx.query_row("SELECT pool_id FROM wallets WHERE id=?1", [wallet], |row| {
+                    row.get::<_, String>(0)
+                })?,
+            )
+        } else {
+            None
+        };
         tx.commit()?;
+        if let Some(pool) = ready_pool {
+            self.note_refill_balance_change(&pool, true, false);
+        }
         Ok(())
     }
     /// Persist exact prepared bytes and the corresponding wallet snapshot in one commit.
@@ -1500,6 +1519,11 @@ impl Store {
             &self.funding_changes,
         )?;
         commit_chain_view(tx, pool, &view, &depleted, &mut self.retirement_work)?;
+        self.note_refill_balance_change(
+            pool,
+            depleted.reserve_became_ready,
+            depleted.refill_balance_changed,
+        );
         Ok(())
     }
     /// Capture a bounded explicit wallet or authorization page. Historical work
@@ -1584,6 +1608,11 @@ impl Store {
             &self.funding_changes,
         )?;
         commit_chain_view(tx, pool, &view, &depleted, &mut self.retirement_work)?;
+        self.note_refill_balance_change(
+            pool,
+            depleted.reserve_became_ready,
+            depleted.refill_balance_changed,
+        );
         self.notify_capacity_changed(pool);
         Ok(view)
     }
@@ -1743,7 +1772,8 @@ impl Store {
         tx.execute(
             "INSERT INTO payment_admission_evidence(attempt_id,balance,payer_role,reserve_slot,claim_generation) VALUES (?1,?2,?3,?4,?5)",
             params![admission.id,estimate.map(|v| v.to_string()),ownership.role,ownership.slot,ownership.claim_generation])?;
-        capacity::consume_reserve(&tx, &admission.pool, &admission.wallet)?;
+        let promoted =
+            capacity::consume_reserve(&tx, &admission.pool, &admission.wallet)?.is_some();
         if let Some(context) = qualification {
             // The separate qualification journal claims this case before the
             // financial commit can dispatch. A crash between databases keeps
@@ -1759,6 +1789,12 @@ impl Store {
             );
         }
         tx.commit()?;
+        if promoted {
+            self.active_insufficient_funds.remove(&admission.pool);
+        }
+        if promoted || ownership.role == "ACTIVE" {
+            self.funding_changes.notify_one();
+        }
         Ok(())
     }
 }
@@ -1994,6 +2030,8 @@ impl Store {
 #[derive(Default)]
 struct ChainPublication {
     depleted: Vec<String>,
+    refill_balance_changed: bool,
+    reserve_became_ready: bool,
     retired_remainders: Vec<(String, U256, U256, U256)>,
 }
 
@@ -2185,6 +2223,8 @@ fn publish_chain_balances(
             tx.query_row("SELECT balance FROM wallets WHERE id=?1", [id], |r| {
                 r.get(0)
             })?;
+        depleted.refill_balance_changed |=
+            matches!(role.as_str(), "ACTIVE" | "READY") && amount(&previous).ok() != Some(*balance);
         if *balance == U256::ZERO
             && amount(&previous)
                 .ok()
@@ -2215,7 +2255,7 @@ fn publish_chain_balances(
         )?;
         if let Some(certificate) = view.balance_certificates.get(id) {
             let support = evidence::check_balance(tx, namespace, certificate)?;
-            funding::publish_observed_credit(
+            depleted.reserve_became_ready |= funding::publish_observed_credit(
                 tx,
                 id,
                 support.observation.available(),
@@ -2273,7 +2313,7 @@ fn publish_chain_balances(
                     confirmations: 1,
                 },
             };
-            funding::publish_observed_credit(
+            depleted.reserve_became_ready |= funding::publish_observed_credit(
                 tx,
                 id,
                 support.observation.available(),

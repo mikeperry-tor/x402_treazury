@@ -42,8 +42,8 @@
 version = 1
 
 # Prepare general first; other groups activate only on a validated API invocation,
-# including a free response or cache hit. Calls do not wait for swaps. Initial
-# funding opportunities are independently drawn from 30-120 seconds.
+# including a free response or cache hit. Calls proceed while each group's
+# first allocation waits for its urgent refill timer.
 # Previously credited groups route directly; depletion never returns to general.
 # Comment out the entire table for ordinary funding and separate groups from the
 # beginning; this does not move funds or erase historical links.
@@ -84,9 +84,8 @@ indexer_url = "https://na.zec.rocks:443"
 confidentiality = "public"
 base_rpc_url_env = "BASE_RPC_URL"
 
-# Initial setup is general's one $2-3 small allocation, plus fees and bridge costs.
-# Eventual initial inventory across four groups is $8-12 nominal; keep additional
-# capital for later group preparation, relays and ongoing replacements.
+# Initial setup funds general first. Allow up to $3 nominal per small wallet,
+# plus Zcash fees, bridge costs, relay payments, and later replacements.
 # General research has the largest API surface and rotates most often.
 # LoneStar CrownBlock region/report calls advertise $1.00 pricing.
 [wallets.general]
@@ -94,7 +93,7 @@ mode = "zcash_rotation"
 max_api_payment_usdc = "1.00"
 
 [wallets.general.reserves.small]
-# Default randomized nominal funding: $2-3.
+# Use automatic small reserve sizing.
 # To set an explicit range, uncomment and adjust:
 # min_funding_amount_usdc = "2.00"
 # max_funding_amount_usdc = "4.00"
@@ -109,7 +108,7 @@ mode = "zcash_rotation"
 max_api_payment_usdc = "1.00"
 
 [wallets.personal.reserves.small]
-# Default randomized nominal funding: $2-3.
+# Use automatic small reserve sizing.
 # To set an explicit range, uncomment and adjust:
 # min_funding_amount_usdc = "2.00"
 # max_funding_amount_usdc = "4.00"
@@ -124,7 +123,7 @@ mode = "zcash_rotation"
 max_api_payment_usdc = "0.50"
 
 [wallets.health.reserves.small]
-# Default randomized nominal funding: $2-3.
+# Use automatic small reserve sizing.
 # To set an explicit range, uncomment and adjust:
 # min_funding_amount_usdc = "2.00"
 # max_funding_amount_usdc = "4.00"
@@ -139,7 +138,7 @@ mode = "zcash_rotation"
 max_api_payment_usdc = "1.00"
 
 [wallets.financial.reserves.small]
-# Default randomized nominal funding: $2-3.
+# Use automatic small reserve sizing.
 # To set an explicit range, uncomment and adjust:
 # min_funding_amount_usdc = "2.00"
 # max_funding_amount_usdc = "4.00"

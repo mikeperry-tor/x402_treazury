@@ -88,8 +88,8 @@ deferred_groups = ["personal", "health", "financial"]
   or allocating wallets.
 - **First-use activation:** The first validated API call targeting a deferred
   group (including a free call, cache hit, or cap refusal) records durable
-  UUID-bound demand and wakes the funding owner to arm an independent 30-120
-  second funding opportunity (uniform integer seconds). Invalid or denied
+  UUID-bound demand and wakes the funding owner to arm the group's
+  [refill timer](wallet-rotation.md#early-rotation-and-refill-opportunities). Invalid or denied
   calls, discovery, catalogs, pricing, registration, help, and warming never
   activate deferred funding.
 - **Permanent handoff:** Calls use the bootstrap group's wallet, cap, and
@@ -445,7 +445,7 @@ max_api_payment_usdc = "1.00" # Required per-payment cap.
 max_retirement_remainder_usdc = "0.001" # Default per group; "0" requires exact zero.
 
 [wallet_templates.small.reserves.small]
-# Default randomized nominal funding: $2-3.
+# Use automatic small reserve sizing.
 
 # Optional large reserve (default $10-25 when declared):
 # [wallet_templates.small.reserves.large]
@@ -481,29 +481,28 @@ template = "small"
 
 ### Managed reserves and funding
 
-- **Reserve slots:** `reserves.small` defaults to a randomized $2-3 nominal
-  range when omitted or empty. `reserves.large` is disabled when omitted and
-  defaults to a randomized $10-25 range when declared empty. Each slot accepts
-  either a fixed `funding_amount_usdc` (with optional `max_funding_amount_usdc`
-  headroom for bridge minimums) or both `min_funding_amount_usdc` and
-  `max_funding_amount_usdc` (inclusive exact micro-USDC range). Do not combine
-  `funding_amount_usdc` with `min_funding_amount_usdc`.
+- **Small reserve:** Omit `reserves.small` or leave the table empty to size
+  the reserve automatically up to $3. The initial seed is the group's positive
+  payment cap, clamped to $3. The seed is $2 when the cap is unlimited, zero,
+  or above $3 with a large reserve enabled. `config show` displays an empty
+  small table and reports the effective seed and ceiling in `wallet_summary`.
+  `wallet preview` reports these values offline.
+- **Explicit reserve bounds:** Each slot accepts a fixed `funding_amount_usdc`
+  with optional `max_funding_amount_usdc` headroom, or an inclusive range
+  using `min_funding_amount_usdc` and `max_funding_amount_usdc`. A fixed
+  amount and a range minimum are mutually exclusive. Omitting `reserves.large`
+  disables it. Declaring it empty selects the default $10-25 range. Startup
+  reports explicit small sizing at `INFO` and warns when a finite payment cap
+  exceeds the largest configured reserve ceiling.
 - **Lifecycle:** New groups fund only their enabled reserve slots (small first
   when both are vacant). The first journaled payment promotes a `READY` wallet
   to `ACTIVE` and opens its slot for refill; displaced `ACTIVE` wallets become
   `RETAINED` and remain spendable without top-ups. A wallet's first positive
   USDC credit (even partial) permanently consumes its initial funding claim.
-- **Quote sizing and bridge floors:** Each funding job draws its nominal USDC
-  amount (fixed target or uniform draw in range) and previews the ZEC principal
-  via a dry `EXACT_OUTPUT` quote with zero slippage. If NEAR reports a higher
-  bridge minimum within the configured maximum, the job raises its local floor,
-  redraws within the remaining authorized range (or adjusts a fixed target),
-  and persists the choice before retrying. If the bridge minimum exceeds the
-  configured maximum, the job stops that round with an amount-limit error and
-  retries on normal backoff without silently raising the ceiling. The
-  executable `EXACT_INPUT` quote locks that ZEC principal and applies
-  `funding.slippage_bps` (default `500`, range `0` to `10000`) once to its
-  expected output.
+- **Quote sizing and bridge floors:** See
+  [quote sizing](wallet-rotation.md#quote-sizing-and-initial-funding-claims)
+  for how funding draws a nominal target, learns a bridge floor, and applies
+  `funding.slippage_bps` to the executable quote.
 
 #### Retired-wallet tolerance
 
@@ -571,10 +570,11 @@ groups and disables absent groups while keeping their keys and history intact.
 
 `config show` and `config check` include `resolved_wallets`,
 `generated_wallets`, and `wallet_summary` with combined nominal lower and upper
-bounds across distinct managed pools (for example, $12-$28 for one group with
-default small and large reserves). The `initial_inventory_target_*` fields hold
-the nominal lower bound for compatibility. None of these inspection commands
-opens keys or allocates funds.
+bounds across distinct managed pools. For example, the bounds are $12-$28
+for a group with a $2 payment cap, automatic small sizing, and an empty
+`reserves.large` table. The `initial_inventory_target_*` fields hold the
+nominal lower bound for compatibility. Both inspection commands run offline
+and leave wallet keys and funds untouched.
 
 Refunded managed swaps keep polling NEAR and scanning Zcash until confirmed
 Ironwood receipt arrives at the saved refund receiver. Only a bound `REFUNDED`
@@ -584,6 +584,11 @@ swap under an unused initial claim. See
 
 ### Funding timing and observation cadence
 
+- **Serving refill delays:** Serving uses built-in randomized refill delays of
+  `30` to `120` seconds (urgent) and `30` seconds to `48` hours (lazy), drawing
+  uniform integer seconds per eligible group with a vacancy. Supervised
+  qualification uses explicit funding cadence. See
+  [early rotation and refill opportunities](wallet-rotation.md#early-rotation-and-refill-opportunities).
 - **`funding.poll_seconds`:** Default `5` (range `1` to `60`). Controls local
   funding scheduling and successful recurring source and NEAR status checks
   (with per-job jitter). Failed observations back off from a 60-second floor up
@@ -616,12 +621,9 @@ large reserve.
   prices and under 25% for mixed prices (early rotation or pending
   authorizations can leave larger remainders, which later smaller calls can
   still use).
-- **Small-reserve capital planning:** A default $2-3 small allocation averages
-  $2.50 nominal. Funding a group's first wallet plus its first replacement
-  spans two allocations ($4-6 nominal, about $5 on average before bridge
-  minimums and fees). Allow headroom up to $6 plus fees, ongoing refills, and
-  any large reserves. If a bridge minimum exceeds $3, `x402_treazury` refuses
-  the route rather than silently raising the $3 ceiling.
+- **Small-reserve capital planning:** Funding a first wallet and its
+  replacement can use up to $6 nominal across two default small allocations.
+  Allow additional funds for fees, ongoing refills, and any large reserves.
 - **Payer selection summary:** Before the first unsigned request, managed
   selection checks a fresh observed offer, then a valid advertised per-call
   price. With a hint, it prefers estimated-affordable `RETAINED` wallets
@@ -635,13 +637,6 @@ Serving binds listener sockets before starting background funding, and MCP
 availability follows each listener's `wait_for_catalogs` setting independently
 of wallet readiness.
 
-- **Refill opportunities:** Eligible groups wait for an independent 30-120
-  second refill opportunity (uniform integer seconds, mean 75) rather than
-  allocating immediately on startup or exhaustion. Already allocated work
-  resumes promptly on restart. At an opportunity, a used `ACTIVE` wallet that
-  dropped to its private 5%-25% initial-credit threshold (scaled by the current
-  cap) can promote a funded `READY` reserve; see
-  [early rotation](wallet-rotation.md#early-rotation-and-refill-opportunities).
 - **Serving with `READY` wallets:** A funded `READY` wallet serves immediately
   without needing a preexisting `ACTIVE` wallet; unsigned requests never
   promote wallets. An empty managed pool returns a typed unavailable error

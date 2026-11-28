@@ -105,8 +105,8 @@ no application commission or local USD overhead gate is applied.
 
 4. **Fund the shielded receive address:** Give the operator the printed
    shielded receive address and agree on a ZEC amount from a fresh quote for
-   one $2-3 nominal USDC deposit, plus Zcash network fees and any planned
-   replacement. Spendable treasury ZEC and SDK-calculated transaction fees
+   one automatic small reserve up to $3 nominal USDC, plus Zcash network fees
+   and any planned replacement. Spendable treasury ZEC and SDK-calculated transaction fees
    govern the transfer; there is no separate per-transfer ZEC budget or
    USD overhead gate.
 
@@ -152,8 +152,10 @@ This single-call test verifies funding and one paid call; it does not spend
 down the wallet to trigger rotation (offline lifecycle tests cover promotion
 and refill). To test rotation on mainnet, separately approve useful paid calls
 and their total cost, then observe depletion, promotion to the `READY` wallet,
-and one replacement funding job. Never edit balances, force readiness, export
-managed keys, or fabricate chain state.
+and one replacement funding job. Allow for the
+[serving refill delay](configuration.md#funding-timing-and-observation-cadence)
+after promotion. Never edit balances, force readiness, export managed keys, or
+fabricate chain state.
 
 ## Funded EVM-key alternative
 

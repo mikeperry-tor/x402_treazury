@@ -661,3 +661,216 @@ async fn bridge_floor_equal_to_the_ceiling_redraws_to_the_ceiling() {
         ["EXACT_OUTPUT", "EXACT_OUTPUT", "EXACT_INPUT"]
     );
 }
+
+#[tokio::test]
+async fn automatic_redraw_and_ceiling_fallback_persist_only_valid_targets() {
+    use axum::{Json, http::StatusCode};
+    use std::sync::{Arc, Mutex};
+    if crate::test_log_capture::run_in_child(
+        "rotation::funding::redraw_tests::automatic_redraw_and_ceiling_fallback_persist_only_valid_targets",
+    ) {
+        return;
+    }
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(log.reopen().unwrap())
+        .finish();
+    let _logging = tracing::subscriber::set_default(subscriber);
+    for (rejection, chosen, sizing, expected) in [
+        (
+            Some("Amount is too low for bridge, try at least 900000"),
+            100_000,
+            SizingPolicy::AutoSmall {
+                seed: 100_000,
+                maximum: 3_000_000,
+            },
+            Some((900_000, 1_800_000)),
+        ),
+        (
+            Some("Amount is too low for bridge, try at least 3000001"),
+            100_000,
+            SizingPolicy::AutoSmall {
+                seed: 100_000,
+                maximum: 3_000_000,
+            },
+            None,
+        ),
+        (
+            Some("solver unavailable PRIVATE_PROVIDER_DETAIL"),
+            100_000,
+            SizingPolicy::AutoSmall {
+                seed: 100_000,
+                maximum: 3_000_000,
+            },
+            Some((3_000_000, 3_000_000)),
+        ),
+        (
+            Some("solver unavailable PRIVATE_PROVIDER_DETAIL"),
+            3_000_000,
+            SizingPolicy::AutoSmall {
+                seed: 100_000,
+                maximum: 3_000_000,
+            },
+            None,
+        ),
+        (
+            Some("solver unavailable PRIVATE_PROVIDER_DETAIL"),
+            100_000,
+            SizingPolicy::Fixed {
+                target: 100_000,
+                maximum: 3_000_000,
+            },
+            None,
+        ),
+        (
+            Some("solver unavailable PRIVATE_PROVIDER_DETAIL"),
+            100_000,
+            SizingPolicy::Range {
+                minimum: 100_000,
+                maximum: 3_000_000,
+            },
+            None,
+        ),
+        (
+            None,
+            2_000_000,
+            SizingPolicy::AutoSmall {
+                seed: 100_000,
+                maximum: 3_000_000,
+            },
+            None,
+        ),
+    ] {
+        let amounts = Arc::new(Mutex::new(Vec::new()));
+        let captured = amounts.clone();
+        let app = tokens(axum::Router::new().route(
+            "/v0/quote",
+            axum::routing::post(move |Json(request): Json<Value>| {
+                assert_eq!(request["quoteWaitingTimeMs"], 3000);
+                let previews = captured.clone();
+                async move {
+                    if request["swapType"] == "EXACT_INPUT" {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({
+                                "message": "Amount is too low for bridge, try at least 321001"
+                            })),
+                        );
+                    }
+                    let mut previews = previews.lock().unwrap();
+                    previews.push(request["amount"].as_str().unwrap().parse::<u64>().unwrap());
+                    if previews.len() == 1
+                        && let Some(message) = rejection
+                    {
+                        return (StatusCode::BAD_REQUEST, Json(json!({"message":message})));
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({"quoteRequest":request,"quote":{
+                            "amountIn":"321000","amountOut":request["amount"]
+                        }})),
+                    )
+                }
+            }),
+        ));
+        let fixture = start("0.10", "3", app).await;
+        let error = fixture
+            .quote(request(&fixture.job, chosen, 3_000_000, sizing))
+            .await
+            .err()
+            .expect("fixture returns an error");
+        let actual = amounts.lock().unwrap().clone();
+        assert_eq!(actual[0], chosen);
+        if let Some((min, max)) = expected {
+            assert_eq!(actual.len(), 2);
+            assert!((min..=max).contains(&actual[1]));
+            assert_eq!(fixture.saved().await.unwrap().0, actual[1].to_string());
+        } else {
+            assert_eq!(actual.len(), 1);
+        }
+        if rejection.is_some_and(|message| message.ends_with("3000001")) {
+            assert!(error.is::<crate::rotation::error::FundingCondition>());
+        }
+        assert!(!format!("{error:#}").contains("PRIVATE_PROVIDER_DETAIL"));
+    }
+    let logs = std::fs::read_to_string(log.path()).unwrap();
+    assert_eq!(logs.matches("automatic_small_reserve_ceiling").count(), 1);
+    assert!(logs.contains("fallback_atomic=3000000"));
+    assert!(logs.contains("ceiling_preview_accepted=true"));
+    assert!(!logs.contains("PRIVATE_PROVIDER_DETAIL"));
+}
+
+#[tokio::test]
+async fn failed_generic_400_ceiling_preview_does_not_pin_saved_target() {
+    use axum::{Json, http::StatusCode};
+    let app = tokens(axum::Router::new().route(
+        "/v0/quote",
+        axum::routing::post(move |Json(_request): Json<Value>| async move {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"message": "temporary solver refusal"})),
+            )
+        }),
+    ));
+    let fixture = start("0.10", "3", app).await;
+    let err = fixture
+        .quote(request(
+            &fixture.job,
+            100_000,
+            3_000_000,
+            SizingPolicy::AutoSmall {
+                seed: 100_000,
+                maximum: 3_000_000,
+            },
+        ))
+        .await
+        .err()
+        .expect("ceiling preview failure returns error");
+    assert!(!format!("{err:#}").is_empty());
+    assert_eq!(fixture.saved().await, None);
+}
+
+#[tokio::test]
+async fn bridge_minimum_redraw_loop_is_bounded_per_quote_attempt() {
+    use axum::{Json, http::StatusCode};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+    let calls = Arc::new(AtomicU64::new(0));
+    let counter = calls.clone();
+    let app = tokens(axum::Router::new().route(
+        "/v0/quote",
+        axum::routing::post(move |Json(request): Json<Value>| {
+            let counter = counter.clone();
+            async move {
+                let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                let amount = request["amount"].as_str().unwrap().parse::<u64>().unwrap();
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "message": format!("Amount is too low for bridge, try at least {}", amount + 10_000 + n)
+                    })),
+                )
+            }
+        }),
+    ));
+    let fixture = start("0.10", "3", app).await;
+    let err = fixture
+        .quote(request(
+            &fixture.job,
+            100_000,
+            3_000_000,
+            SizingPolicy::Fixed {
+                target: 100_000,
+                maximum: 3_000_000,
+            },
+        ))
+        .await
+        .err()
+        .expect("redraw loop must terminate at the per-attempt cap");
+    assert!(format!("{err:#}").contains("near_preview_redraw_limit_exceeded"));
+    assert_eq!(calls.load(Ordering::SeqCst), 9);
+}

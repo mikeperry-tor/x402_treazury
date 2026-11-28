@@ -301,7 +301,7 @@ async fn comprehensive_example_exposes_reserves_without_obsolete_fee_preferences
     assert_eq!(shown["wallet_summary"]["bootstrap_setup"]["group"], "web");
     assert_eq!(
         shown["wallet_summary"]["bootstrap_setup"]["initial_inventory_target_atomic"],
-        "2000000"
+        "100000"
     );
     assert_eq!(
         shown["wallet_summary"]["bootstrap_setup"]["initial_inventory_maximum_atomic"],
@@ -314,7 +314,7 @@ async fn comprehensive_example_exposes_reserves_without_obsolete_fee_preferences
     );
     assert_eq!(
         shown["wallet_summary"]["initial_inventory_target_atomic"],
-        "4000000"
+        "600000"
     );
     assert_eq!(
         shown["wallet_summary"]["initial_inventory_maximum_atomic"],
@@ -322,14 +322,18 @@ async fn comprehensive_example_exposes_reserves_without_obsolete_fee_preferences
     );
     assert_eq!(shown["wallets"]["web"]["max_api_payment_usdc"], "0.10");
     assert_eq!(shown["wallets"]["company"]["max_api_payment_usdc"], "0.50");
-    for name in ["web", "company"] {
+    for (name, seed) in [("web", "100000"), ("company", "500000")] {
         assert_eq!(
-            shown["wallets"][name]["reserves"]["small"]["min_funding_amount_usdc"],
-            "2.00"
+            shown["wallets"][name]["reserves"]["small"],
+            serde_json::json!({})
         );
         assert_eq!(
-            shown["wallets"][name]["reserves"]["small"]["max_funding_amount_usdc"],
-            "3.00"
+            shown["wallet_summary"]["small_reserve_bounds"][name]["initial_target_atomic"],
+            seed
+        );
+        assert_eq!(
+            shown["wallet_summary"]["small_reserve_bounds"][name]["ceiling_atomic"],
+            "3000000"
         );
         assert_eq!(
             shown["wallets"][name]["max_retirement_remainder_usdc"],
@@ -377,11 +381,22 @@ fn example_bootstrap_policies_preserve_destination_groups_and_opt_out() {
         assert_eq!(policy.bootstrap_group, bootstrap);
         assert_eq!(policy.deferred_groups, participants);
         let setup = resolution.summary.bootstrap_setup.as_ref().unwrap();
-        assert_eq!(setup.initial_inventory_target_atomic, "2000000");
+        assert_eq!(
+            setup.initial_inventory_target_atomic,
+            if bootstrap == "web" {
+                "100000"
+            } else {
+                "1000000"
+            }
+        );
         assert_eq!(setup.initial_inventory_maximum_atomic, "3000000");
         assert_eq!(
             resolution.summary.initial_inventory_target_atomic,
-            (U256::from(2_000_000u64) * U256::from(group_count)).to_string()
+            if bootstrap == "web" {
+                "600000"
+            } else {
+                "3500000"
+            }
         );
         assert_eq!(
             resolution.summary.initial_inventory_maximum_atomic,
@@ -474,7 +489,7 @@ fn reserve_shape_resolves_fixed_ranges_and_slot_defaults() {
         reserves.validate().unwrap();
         assert_eq!(
             reserves
-                .initial_inventory_minimum_atomic()
+                .initial_inventory_minimum_atomic_for_cap(None)
                 .unwrap()
                 .to_string(),
             minimum,

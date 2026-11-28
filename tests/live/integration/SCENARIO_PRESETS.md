@@ -38,7 +38,7 @@ separately by reviewed job counts, reserve sizes, spendable ZEC, and SDK fees.
   and exposure before depletion, stops on natural `READY` consumption (marking
   unused suffix cases `SKIPPED_TARGET_REACHED`), dispatches service calls while
   refill is pending, and verifies independent credit and source confirmation.
-- Twelve depletion calls are a finite candidate list for a $2-$3 reserve range.
+- Twelve depletion calls are a finite candidate list for a small reserve with a $3 nominal ceiling.
   If a wallet's starting balance or live price needs more calls, expand the
   explicit case list and reservations **before preparation** rather than
   editing balances or stalling funding.

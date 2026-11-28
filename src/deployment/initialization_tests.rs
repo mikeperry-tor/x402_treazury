@@ -95,6 +95,73 @@ async fn reopen(state: &Path, key: &Path, id: &str) -> crate::treasury::Treasury
 }
 
 #[tokio::test]
+async fn reserve_diagnostics_follow_resolved_managed_startup_only() {
+    if crate::test_log_capture::run_in_child(
+        "deployment::initialization_tests::reserve_diagnostics_follow_resolved_managed_startup_only",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::rotation::store::Store::create(
+        &dir.path().join("state"),
+        &dir.path().join("key"),
+        1,
+        b"unavailable SDK fixture",
+    )
+    .unwrap();
+    drop(store);
+    write_spec(dir.path());
+    let path = dir.path().join("deployment.toml");
+    let fixed = "max_api_payment_usdc='5'\nreserves={small={funding_amount_usdc='5'}}";
+    let text = managed_config()
+        .replacen(fixed, "max_api_payment_usdc='4'", 1)
+        .replacen(
+            fixed,
+            "max_api_payment_usdc='7'\nreserves={small={funding_amount_usdc='2'},large={}}",
+            1,
+        );
+    std::fs::write(&path, text).unwrap();
+
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(log.reopen().unwrap())
+        .finish();
+    let _logging = tracing::subscriber::set_default(subscriber);
+    Deployment::show_config(&path).await.unwrap();
+    let deployment = Deployment::load(&path).await.unwrap();
+    let before = std::fs::read_to_string(log.path()).unwrap();
+    assert!(!before.contains("explicit_small_reserve"));
+    assert!(!before.contains("payment_cap_above_reserve_ceiling"));
+    let initialized = deployment
+        .initialize_wallets_mode(
+            &env(),
+            FundingRestriction::Ordinary,
+            None,
+            &BTreeSet::new(),
+            true,
+        )
+        .await
+        .unwrap();
+    initialized.shutdown().await.unwrap();
+    let output = std::fs::read_to_string(log.path()).unwrap();
+    let explicit: Vec<_> = output
+        .lines()
+        .filter(|line| line.contains("explicit_small_reserve"))
+        .collect();
+    assert_eq!(explicit.len(), 1);
+    assert!(explicit[0].contains(r#"wallet="unselected""#));
+    let warnings: Vec<_> = output
+        .lines()
+        .filter(|line| line.contains("payment_cap_above_reserve_ceiling"))
+        .collect();
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("payment_cap_atomic=4000000"));
+    assert!(warnings[0].contains("reserve_ceiling_atomic=3000000"));
+}
+
+#[tokio::test]
 async fn serving_preflight_rejects_credentials_and_providers_before_state_or_requests() {
     use std::sync::{
         Arc,

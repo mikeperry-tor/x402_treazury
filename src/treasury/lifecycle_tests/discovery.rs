@@ -491,6 +491,7 @@ async fn credit_reuses_destination_observation_without_restoring_a_journal_debit
         .unwrap();
     let (handle, _commands) = actor::channel();
     let mut backend = Backend {
+        route_minimum: Default::default(),
         treasury: handle,
         store: store.clone(),
         near: NearClient::synthetic_at("http://127.0.0.1:1").unwrap(),

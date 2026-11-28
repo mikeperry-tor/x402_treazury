@@ -35,6 +35,10 @@ fn complete(store: &Store, job: &FundingJob) {
     store.db.execute("UPDATE funding_progress SET phase='\"COMPLETE\"',last_error='settlement_unverified' WHERE job_id=?1", [&job.id]).unwrap();
 }
 fn prepare(store: &mut Store, job: &FundingJob) {
+    prepare_at(store, job, 100, 10000);
+}
+
+fn prepare_at(store: &mut Store, job: &FundingJob, expiry: u32, deadline: u64) {
     store
         .accept_preparation(&job.operation_id, Some(&job.pool_id), 60, None)
         .unwrap();
@@ -44,13 +48,13 @@ fn prepare(store: &mut Store, job: &FundingJob) {
             &job.operation_id,
             revision,
             b"next",
-            crate::rotation::store::test_support::transaction_raw(100).as_slice(),
+            crate::rotation::store::test_support::transaction_raw(expiry).as_slice(),
             Some(TransactionFacts {
-                txid: crate::rotation::store::test_support::transaction_txid(100),
-                expiry_height: 100,
+                txid: crate::rotation::store::test_support::transaction_txid(expiry),
+                expiry_height: expiry,
                 amount_zatoshis: 50,
                 fee_zatoshis: 10,
-                deadline: Some(10000),
+                deadline: Some(deadline),
             }),
         )
         .unwrap();
@@ -132,6 +136,9 @@ fn original_source_must_resolve_before_replacement_and_signed_bytes_survive() {
     let (_dir, mut store, job) = fixture();
     prepare(&mut store, &job);
     complete(&store, &job);
+    assert_eq!(store.reconcile_refill("pool").unwrap().tier.unwrap(), None);
+    let wake = store.funding_changes.clone();
+    assert!(futures_util::FutureExt::now_or_never(wake.notified()).is_none());
     let before = binding(&store, &job);
     store.fill_funding_vacancies("pool").unwrap();
     assert_eq!(binding(&store, &job), before);
@@ -141,6 +148,11 @@ fn original_source_must_resolve_before_replacement_and_signed_bytes_survive() {
     );
     assert!(store.status().unwrap().pools[0].funding_degraded);
     store.confirm_spend(&job.operation_id).unwrap();
+    assert!(futures_util::FutureExt::now_or_never(wake.notified()).is_some());
+    assert_eq!(
+        store.reconcile_refill("pool").unwrap().tier.unwrap(),
+        Some(RefillTier::Urgent)
+    );
     let original = serde_json::to_value(store.operation(&job.operation_id).unwrap()).unwrap();
     store.fill_funding_vacancies("pool").unwrap();
     assert_ne!(binding(&store, &job).0, before.0);
@@ -151,6 +163,154 @@ fn original_source_must_resolve_before_replacement_and_signed_bytes_survive() {
     assert_eq!(
         store.prepared_bytes(&job.operation_id).unwrap().as_slice(),
         crate::rotation::store::test_support::transaction_raw(100).as_slice()
+    );
+}
+
+#[test]
+fn refund_does_not_remove_urgency_for_a_newly_replaceable_slot() {
+    use crate::rotation::near::{Quote, SwapStatus};
+
+    let (_dir, mut store, blocked) = fixture();
+    prepare(&mut store, &blocked);
+    complete(&store, &blocked);
+    // A legacy resolved record can still lack canonical closure evidence.
+    store
+        .db
+        .execute(
+            "UPDATE outgoing SET state='RESOLVED' WHERE id=?1",
+            [&blocked.operation_id],
+        )
+        .unwrap();
+    let pool = &blocked.pool_id;
+    store
+        .configure_capacity_group(
+            pool,
+            Some(U256::from(1_000_000)),
+            0,
+            &crate::rotation::test_capacity::two_reserves("2"),
+        )
+        .unwrap();
+    let initial = store
+        .allocate_capacity_kind(pool, AllocationKind::Large, true)
+        .unwrap()
+        .unwrap();
+    let initial = store.funding_job(&initial).unwrap().unwrap();
+    store
+        .finish_balance(pool, &initial.wallet_id, Some(U256::from(4_000_000)))
+        .unwrap();
+    let tx = store.db.transaction().unwrap();
+    capacity::consume_reserve(&tx, pool, &initial.wallet_id).unwrap();
+    tx.commit().unwrap();
+    store.low_balance(pool, &initial.wallet_id).unwrap();
+    store.begin_balance(pool, &initial.wallet_id).unwrap();
+    store
+        .finish_balance(pool, &initial.wallet_id, Some(U256::from(4_000_000)))
+        .unwrap();
+    assert_eq!(
+        store.reconcile_refill("pool").unwrap().tier.unwrap(),
+        Some(RefillTier::Urgent)
+    );
+
+    store.fill_due_refill("pool").0.unwrap();
+    let replacement = store
+        .funding_jobs()
+        .unwrap()
+        .into_iter()
+        .find(|job| job.id != blocked.id && job.id != initial.id)
+        .unwrap();
+    let quote = Quote {
+        sizing_preview: None,
+        request: serde_json::json!({"amount":replacement.target,"recipient":replacement.recipient}),
+        response: serde_json::json!({}),
+        input: 50,
+        deadline: u64::MAX,
+        deposit: Some("fixture-deposit".into()),
+    };
+    store
+        .save_funding_quote(&replacement.id, &serde_json::to_vec(&quote).unwrap())
+        .unwrap();
+    prepare_at(&mut store, &replacement, 101, u64::MAX);
+    store
+        .request_broadcast(&replacement.operation_id, 1, 1, false)
+        .unwrap();
+    for status in [SwapStatus::Failed, SwapStatus::Refunded] {
+        store
+            .record_provider_outcome(&replacement.id, &replacement.operation_id, &status, 2)
+            .unwrap();
+        assert!(
+            !store
+                .funding_retry_allowed(&replacement.id, &replacement.operation_id)
+                .unwrap()
+        );
+        assert_eq!(store.reconcile_refill("pool").unwrap().tier.unwrap(), None);
+    }
+    store.confirm_spend(&blocked.operation_id).unwrap();
+    assert_eq!(
+        store.reconcile_refill("pool").unwrap().tier.unwrap(),
+        Some(RefillTier::Urgent)
+    );
+    assert!(store.operation_pending(&replacement.operation_id).unwrap());
+
+    store
+        .finish_balance(pool, &replacement.wallet_id, Some(U256::ONE))
+        .unwrap();
+    store
+        .finish_balance(pool, &replacement.wallet_id, Some(U256::ZERO))
+        .unwrap();
+    assert_eq!(
+        store.reconcile_refill("pool").unwrap().tier.unwrap(),
+        Some(RefillTier::Lazy)
+    );
+}
+
+#[test]
+fn late_credit_does_not_spend_an_obsolete_refill_timer() {
+    let (_dir, mut store, blocked) = fixture();
+    complete(&store, &blocked);
+    let pool = &blocked.pool_id;
+    store
+        .configure_capacity_group(
+            pool,
+            Some(U256::from(1_000_000)),
+            0,
+            &crate::rotation::test_capacity::two_reserves("2"),
+        )
+        .unwrap();
+    let active = store
+        .allocate_capacity_kind(pool, AllocationKind::Large, true)
+        .unwrap()
+        .unwrap();
+    let active = store.funding_job(&active).unwrap().unwrap();
+    store
+        .finish_balance(pool, &active.wallet_id, Some(U256::from(4_000_000)))
+        .unwrap();
+    let tx = store.db.transaction().unwrap();
+    capacity::consume_reserve(&tx, pool, &active.wallet_id).unwrap();
+    tx.commit().unwrap();
+    store
+        .allocate_capacity_kind(pool, AllocationKind::Large, true)
+        .unwrap()
+        .unwrap();
+    store
+        .finish_balance(pool, &active.wallet_id, Some(U256::ZERO))
+        .unwrap();
+    store.db.execute("INSERT INTO payment_attempts(id,pool_id,wallet_id,generation,amount,requirements_hash,state) VALUES ('used',?1,?2,0,'1','fixture','POSSIBLY_SUBMITTED')",params![pool, active.wallet_id]).unwrap();
+    assert_eq!(
+        store.reconcile_refill("pool").unwrap().tier.unwrap(),
+        Some(RefillTier::Urgent)
+    );
+
+    store
+        .finish_balance(pool, &blocked.wallet_id, Some(U256::from(2_000_000)))
+        .unwrap();
+    let (allocation, promotion_error) = store.fill_due_refill("pool");
+    allocation.unwrap();
+    assert!(promotion_error.is_none());
+    assert_eq!(store.funding_jobs().unwrap().len(), 3);
+    assert_eq!(binding(&store, &blocked), (None, 1));
+    assert_eq!(
+        store.reconcile_refill("pool").unwrap().tier.unwrap(),
+        Some(RefillTier::Lazy)
     );
 }
 

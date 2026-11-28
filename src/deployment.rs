@@ -483,6 +483,34 @@ fn validate_selected_cover(
     Ok(())
 }
 
+fn managed_wallet_policy(
+    name: &str,
+    reserves: &crate::rotation::config::ReservesConfig,
+    max_api_payment_usdc: &str,
+) -> Result<SpendPolicy> {
+    let policy = SpendPolicy::dollars(max_api_payment_usdc)?;
+    if reserves.explicit_small() {
+        tracing::info!(
+            target: "x402_treazury::startup",
+            wallet = name,
+            category = "explicit_small_reserve",
+            "Explicit small reserve bounds disable automatic sizing and can keep API calls on one payer for longer"
+        );
+    }
+    let maximum = reserves.largest_ceiling()?;
+    if let Some(cap) = policy.max_atomic.filter(|cap| *cap > maximum) {
+        tracing::warn!(
+            target: "x402_treazury::startup",
+            wallet = name,
+            category = "payment_cap_above_reserve_ceiling",
+            payment_cap_atomic = %cap,
+            reserve_ceiling_atomic = %maximum,
+            "This group's API payment cap exceeds its largest reserve ceiling; a new reserve may have too little USDC for calls near the cap"
+        );
+    }
+    Ok(policy)
+}
+
 impl Deployment {
     pub async fn show_config(path: &Path) -> Result<serde_json::Value> {
         Self::show_config_with_network(path, None).await
@@ -1159,7 +1187,7 @@ impl Deployment {
                     ..
                 } = w
                 {
-                    let policy = SpendPolicy::dollars(max_api_payment_usdc)?;
+                    let policy = managed_wallet_policy(name, reserves, max_api_payment_usdc)?;
                     let group_name = name.clone();
                     let reserves = reserves.clone();
                     let retirement = crate::rotation::config::retirement_remainder(
@@ -1279,7 +1307,8 @@ impl Deployment {
                                 backend,
                                 f.poll_seconds,
                             )
-                            .with_bootstrap_policy(bootstrap_policy),
+                            .with_bootstrap_policy(bootstrap_policy)
+                            .with_refill_delays(f.refill_delays()),
                         ),
                     }))
                 }

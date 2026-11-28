@@ -740,7 +740,7 @@ async fn quote_http_is_independent_only_after_the_owned_refund_prerequisite() {
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let (treasury, commands) = actor::channel();
     let backend = Backend {
-        treasury, store: store.clone(), near: super::super::near::NearClient::test_at(&origin).unwrap(),
+treasury, store: store.clone(), near: super::super::near::NearClient::test_at(&origin).unwrap(),
         base: super::super::base::BaseRpc::new("http://127.0.0.1:1").unwrap(),
         wallets: [("pool".into(), serde_json::from_value(json!({"mode":"zcash_rotation","reserves":{"small":{"funding_amount_usdc":"5"}},"max_api_payment_usdc":"1"})).unwrap())].into(),
         funding: serde_json::from_value(json!({"base_rpc_url_env":"BASE","confidentiality":"public"})).unwrap(),
@@ -970,7 +970,7 @@ async fn sizing_policy_resolves_the_job_slot_range() {
     let (store, _owner) = StoreHandle::spawn(store);
     let (treasury, _commands) = actor::channel();
     let backend = Backend {
-        treasury,
+treasury,
         store,
         near: super::super::near::NearClient::new(None).unwrap(),
         base: super::super::base::BaseRpc::new("http://127.0.0.1:1").unwrap(),
@@ -1039,16 +1039,40 @@ async fn quote_prerequisite_draws_and_persists_within_the_configured_slot_range(
         .allocate_capacity_kind(pool, AllocationKind::Small, true)
         .await
         .unwrap();
+    for (name, cap) in [
+        ("higher", 2_000_000),
+        ("lower", 100_000),
+        ("expired", 100_000),
+    ] {
+        let group = owner
+            .ensure_capacity_group(
+                name.into(),
+                ReservesConfig::default(),
+                Some(alloy_primitives::U256::from(cap)),
+                0,
+            )
+            .await
+            .unwrap();
+        owner
+            .allocate_capacity_kind(group, AllocationKind::Small, true)
+            .await
+            .unwrap();
+    }
     let store = owner.store_handle();
     let job = store
-        .call(|s| Ok(s.funding_jobs()?.remove(0)))
+        .call(|s| {
+            Ok(s.funding_jobs()?
+                .into_iter()
+                .find(|job| job.pool_name == "pool")
+                .unwrap())
+        })
         .await
         .unwrap();
     let (treasury, commands) = actor::channel();
     let mut backend = Backend {
-        treasury,
+treasury,
         store: store.clone(),
-        near: super::super::near::NearClient::new(None).unwrap(),
+        near: super::super::near::NearClient::test_at("http://127.0.0.1:1").unwrap(),
         base: super::super::base::BaseRpc::new("http://127.0.0.1:1").unwrap(),
         wallets: [(
             "pool".into(),
@@ -1060,6 +1084,15 @@ async fn quote_prerequisite_draws_and_persists_within_the_configured_slot_range(
         )
         .unwrap(),
         };
+    for (name, cap) in [("higher", "2"), ("lower", "0.10"), ("expired", "0.10")] {
+        backend.wallets.insert(
+            name.into(),
+            serde_json::from_value(json!({
+                "mode":"zcash_rotation", "max_api_payment_usdc":cap
+            }))
+            .unwrap(),
+        );
+    }
     let stop = CancellationToken::new();
     let actor = tokio::spawn(
         owner.run_commands(
@@ -1102,6 +1135,16 @@ async fn quote_prerequisite_draws_and_persists_within_the_configured_slot_range(
         .call(move |s| s.quote_terms_snapshot(&id))
         .await
         .unwrap();
+    let jobs = store.call(|s| s.funding_jobs()).await.unwrap();
+    let job = |name| jobs.iter().find(|job| job.pool_name == name).unwrap();
+    for (group, range) in [
+        ("higher", 2_000_000..=3_000_000),
+        ("lower", 100_000..=200_000),
+        ("expired", 100_000..=200_000),
+    ] {
+        let request = backend.quote_prerequisite(job(group)).await.unwrap();
+        assert!(range.contains(&request.target.parse::<u64>().unwrap()));
+    }
     drop(backend);
     drop(store);
     stop.cancel();
@@ -1135,6 +1178,7 @@ async fn sizing_policy_uses_the_default_small_range_when_reserves_are_omitted() 
         .allocate_capacity_kind(&pool, crate::rotation::store::AllocationKind::Small, true)
         .unwrap();
     let job = store.funding_jobs().unwrap().remove(0);
+    assert_eq!(job.target, "1000000");
     let (store, _owner) = StoreHandle::spawn(store);
     let (treasury, _commands) = actor::channel();
     let backend = Backend {
@@ -1155,8 +1199,8 @@ async fn sizing_policy_uses_the_default_small_range_when_reserves_are_omitted() 
     };
     assert_eq!(
         backend.sizing_policy(&job).await.unwrap(),
-        crate::rotation::config::SizingPolicy::Range {
-            minimum: 2_000_000,
+        crate::rotation::config::SizingPolicy::AutoSmall {
+            seed: 1_000_000,
             maximum: 3_000_000,
         }
     );
