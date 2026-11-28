@@ -572,11 +572,18 @@ pub struct FundingConfig {
     pub slippage_bps: u32,
     #[serde(default = "poll")]
     pub poll_seconds: u64,
-    /// Health reporting only; reconciliation and its independent polling continue.
+    /// Health reporting and the minimum age for automatic release of a stalled reserve.
     #[serde(default = "deadline")]
     pub swap_timeout_seconds: u64,
+    /// Unresolved automatic reserve releases per wallet group.
+    #[serde(default = "one_unresolved_stalled_swap")]
+    pub max_unresolved_stalled_swaps: u32,
     #[serde(default = "quote_window")]
     pub quote_deadline_seconds: u64,
+}
+
+const fn one_unresolved_stalled_swap() -> u32 {
+    1
 }
 
 impl FundingConfig {

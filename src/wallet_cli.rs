@@ -96,7 +96,14 @@ enum Action {
         rebroadcast: bool,
     },
     /// Classify existing funding jobs and perform one guarded recovery pass; never submits funds.
-    Recover,
+    Recover {
+        /// Release the reserve held by a current or archived managed operation.
+        #[arg(long, requires = "operation_id")]
+        replace_reserve: bool,
+        /// Operation that holds the reserve slot.
+        #[arg(long, requires = "replace_reserve", value_name = "UUID")]
+        operation_id: Option<uuid::Uuid>,
+    },
     /// Release an expired operation after proving canonical absence and unspent inputs.
     #[command(hide = true)]
     RecoverExpired {
@@ -118,6 +125,15 @@ enum Action {
 }
 
 fn network_override(args: &WalletArgs) -> Result<Option<crate::network::NetworkConfig>> {
+    if matches!(
+        args.command,
+        Action::Recover {
+            replace_reserve: true,
+            ..
+        }
+    ) {
+        return Ok(None);
+    }
     anyhow::ensure!(
         args.network_config.is_none()
             || !matches!(
@@ -161,6 +177,16 @@ fn resolve_args_with_network(
                 .config
                 .context("wallet preview requires --config FILE")?,
         });
+    }
+    if matches!(
+        args.command,
+        Action::Recover {
+            replace_reserve: true,
+            ..
+        }
+    ) {
+        return configured_command(&args.command, args.config.as_ref())?
+            .context("missing reserve release operation");
     }
     let settings = load_wallet_settings(args.config.as_ref(), policy, &args.command)?;
     if let Some(command) = configured_command(&args.command, args.config.as_ref())? {
@@ -315,9 +341,20 @@ fn configured_command(action: &Action, config: Option<&PathBuf>) -> Result<Optio
                 rebroadcast: *rebroadcast,
             }));
         }
-        Action::Recover => {
-            return Ok(Some(Command::Recover {
-                meta_config: configured_path()?,
+        Action::Recover {
+            replace_reserve,
+            operation_id,
+        } => {
+            let meta_config = configured_path()?;
+            return Ok(Some(if *replace_reserve {
+                Command::ReplaceReserve {
+                    meta_config,
+                    operation_id: operation_id
+                        .context("missing reserve operation ID")?
+                        .to_string(),
+                }
+            } else {
+                Command::Recover { meta_config }
             }));
         }
         Action::RecoverExpired { operation_id } => {
@@ -404,6 +441,10 @@ enum Command {
     },
     Recover {
         meta_config: PathBuf,
+    },
+    ReplaceReserve {
+        meta_config: PathBuf,
+        operation_id: String,
     },
     Bootstrap {
         meta_config: PathBuf,
@@ -566,6 +607,13 @@ async fn run_args(
     }
     if let Command::Recover { meta_config } = command {
         return recover_funding(meta_config, network, policy.as_ref()).await;
+    }
+    if let Command::ReplaceReserve {
+        meta_config,
+        operation_id,
+    } = command
+    {
+        return replace_reserve(meta_config, operation_id, network).await;
     }
     if let Command::Status {
         state_dir,
@@ -737,6 +785,7 @@ async fn execute_wallet_command(
         | Command::Status { .. }
         | Command::Backup { .. }
         | Command::RecoverUnprepared { .. }
+        | Command::ReplaceReserve { .. }
         | Command::Recover { .. } => {
             unreachable!()
         }
@@ -749,18 +798,13 @@ async fn recover_funding(
     network: crate::rotation::store::TreasuryNetwork,
     policy: Option<&crate::network::NetworkConfig>,
 ) -> Result<()> {
-    let config = crate::deployment::MetaConfig::parse_with_network(
-        &tokio::fs::read_to_string(&path).await.with_context(|| {
-            format!("failed to read deployment config file '{}'", path.display())
-        })?,
-        policy,
-    )?;
+    let config = read_deployment(&path, policy).await?;
     let allow_new_attempt = config
         .funding
         .as_ref()
         .is_some_and(|funding| funding.auto_fund);
     let wallets = config.validate()?.wallets;
-    let (mut treasury, settings) = configured(&path, network, policy).await?;
+    let (mut treasury, settings) = configured_from_deployment(&path, network, &config).await?;
     let indexer = settings.indexer_endpoint(|name| std::env::var(name).ok())?;
     let mut sender = crate::treasury::submission::GrpcSubmission::with_network(
         indexer.clone(),
@@ -796,6 +840,44 @@ async fn recover_funding(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({"recovery":result?}))?
     );
+    Ok(())
+}
+
+async fn replace_reserve(
+    path: PathBuf,
+    operation_id: String,
+    network: crate::rotation::store::TreasuryNetwork,
+) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    struct OfflineConfig {
+        version: u32,
+        treasury: crate::rotation::config::TreasuryConfig,
+    }
+    let result = tokio::task::spawn_blocking(move || {
+        let config: OfflineConfig =
+            toml::from_str(&std::fs::read_to_string(&path)?).context("invalid meta-config")?;
+        anyhow::ensure!(config.version == 1, "unsupported deployment version");
+        let mut settings = config.treasury;
+        settings.validate_shared()?;
+        settings.resolve(&path);
+        let mut store = crate::rotation::store::Store::open_with_network(
+            &settings.state_dir,
+            &settings.key_file,
+            &settings.runtime_id()?,
+            network,
+        )?;
+        let (receipt, pool_name, status) = store.release_reserve(&operation_id)?;
+        Ok::<_, anyhow::Error>(serde_json::json!({
+            "operation_id": operation_id,
+            "released_operation_id": receipt.operation_id,
+            "job_id": receipt.job_id,
+            "pool_name": pool_name,
+            "status": status,
+            "message": "The original swap and a future replacement can both settle and consume treasury funds.",
+        }))
+    })
+    .await??;
+    println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())
 }
 
@@ -946,15 +1028,21 @@ async fn configured(
     crate::treasury::Treasury,
     crate::rotation::config::TreasuryConfig,
 )> {
-    let config = crate::deployment::MetaConfig::parse_with_network(
-        &tokio::fs::read_to_string(path).await.with_context(|| {
-            format!("failed to read deployment config file '{}'", path.display())
-        })?,
-        policy,
-    )?;
+    let config = read_deployment(path, policy).await?;
+    configured_from_deployment(path, network, &config).await
+}
+
+async fn configured_from_deployment(
+    path: &std::path::Path,
+    network: crate::rotation::store::TreasuryNetwork,
+    config: &crate::deployment::MetaConfig,
+) -> Result<(
+    crate::treasury::Treasury,
+    crate::rotation::config::TreasuryConfig,
+)> {
     crate::network::install(config.network.clone())?;
     anyhow::ensure!(config.version == 1, "unsupported deployment version");
-    let mut settings = config.treasury.context("missing [treasury]")?;
+    let mut settings = config.treasury.clone().context("missing [treasury]")?;
     settings.validate()?;
     settings.resolve(path);
     let endpoint = settings.indexer_endpoint(|name| std::env::var(name).ok())?;
@@ -968,6 +1056,18 @@ async fn configured(
     .await?;
     treasury.configure_sync(sync);
     Ok((treasury, settings))
+}
+
+async fn read_deployment(
+    path: &std::path::Path,
+    policy: Option<&crate::network::NetworkConfig>,
+) -> Result<crate::deployment::MetaConfig> {
+    crate::deployment::MetaConfig::parse_with_network(
+        &tokio::fs::read_to_string(path).await.with_context(|| {
+            format!("failed to read deployment config file '{}'", path.display())
+        })?,
+        policy,
+    )
 }
 
 pub(crate) async fn finish_on_shutdown<T>(

@@ -244,8 +244,22 @@ impl Store {
                 .context("direct source cost below principal")?;
             self.require_direct_source_cost(id, binding.principal, fee)?;
         }
-        let job:Option<(String,String)>=self.db.query_row("SELECT j.job_id,f.pool_id FROM funding_progress j JOIN funding_jobs f ON f.id=j.job_id WHERE j.operation_id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-        if let Some((job, owner_pool)) = job {
+        if let Some(job) = funding::operation_job(&self.db, id)? {
+            ensure!(
+                !reserve_replacement::job_released(&self.db, &job)?,
+                "released funding job cannot prepare source inputs"
+            );
+            let owner_pool: String = self
+                .db
+                .query_row(
+                    "SELECT f.pool_id FROM funding_jobs f
+                 JOIN funding_progress j ON j.job_id=f.id AND j.operation_id=?1
+                 WHERE f.id=?2",
+                    params![id, job],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .context("archived funding attempt cannot prepare source inputs")?;
             let archived: bool = self.db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM funding_recovery WHERE operation_id=?1)",
                 [id],

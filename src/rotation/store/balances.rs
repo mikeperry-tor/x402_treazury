@@ -141,15 +141,7 @@ impl Store {
                     .query_row(
                         "SELECT role,balance FROM wallets WHERE pool_id=?1 AND id=?2",
                         params![pool, wallet],
-                        |row| {
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get_ref(1)?
-                                    .as_str()
-                                    .ok()
-                                    .and_then(|balance| amount(balance).ok()),
-                            ))
-                        },
+                        |row| Ok((row.get::<_, String>(0)?, advisory_balance(row, 1)?)),
                     )
                     .optional()?;
                 refill_changed = previous.as_ref().is_some_and(|(role, balance)| {
@@ -182,6 +174,17 @@ impl Store {
         self.notify_capacity_changed(pool);
         Ok(())
     }
+}
+
+pub(super) fn advisory_balance(
+    row: &rusqlite::Row<'_>,
+    column: usize,
+) -> rusqlite::Result<Option<U256>> {
+    Ok(row
+        .get_ref(column)?
+        .as_str()
+        .ok()
+        .and_then(|value| amount(value).ok()))
 }
 
 #[cfg(test)]

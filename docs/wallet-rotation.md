@@ -305,7 +305,7 @@ reconcile any source transactions that were already disclosed.
 Serving arms one refill timer per eligible wallet group with a vacancy. The
 timer can cover multiple reserve slots.
 It draws a lazy delay of 30 seconds to 48 hours when the group has a funded
-`READY` wallet with a usable address and a positive balance estimate, or a
+`READY` wallet with a usable signer and a positive balance estimate, or a
 healthy `ACTIVE` wallet. It draws an urgent delay of 30-120 seconds when the
 group has no such `READY` wallet and its `ACTIVE` wallet is unavailable, has
 crossed its private threshold, or was flagged after a structured
@@ -337,6 +337,39 @@ swap.
   unbiased integer in `[L, U]` derived via HMAC-SHA256 with the Store key over
   a versioned, length-framed treasury, pool, and wallet domain (never persisted
   or logged; preserved across renames and restarts; recomputed if `M` changes).
+- **Stalled reserve release:** When an enabled group needs capacity and has no
+  funded `READY` reserve, serving can retain the wallet behind an uncredited
+  reserve after `swap_timeout_seconds`. The first broadcast sets the clock in
+  `funding_health.started_at`. For older records without that time, the first
+  stall check persists the earliest saved provider observation or the current
+  time in `funding_health.started_at` so stall age survives restarts. The group
+  can have up to `max_unresolved_stalled_swaps` automatic releases awaiting
+  settlement. A late Base credit on an uncredited wallet, conclusive expiry or
+  refund of all outstanding attempts, or manual acknowledgment frees room for
+  another automatic release. An automatic release of a previously credited
+  `READY` wallet stays counted against the limit until its unsettled swap or
+  source closes conclusively or the operator acknowledges it manually. The
+  original wallet keeps its source records and refund receivers, and serving
+  fills the vacancy on the normal refill cadence. An automatic release whose
+  job binding is unreadable counts toward the limit until stored ownership can
+  be recovered or the release settled.
+  - **Corrupt funding rows (liveness policy):** If a local funding
+    record on an occupied reserve slot cannot be decoded, serving still routes
+    that slot through the bounded automatic stall release rather than failing
+    closed on a single bad row and bricking the group. Each such release emits
+    a `WARN` (`reserve_corrupt_funding_released`) noting possible wallet
+    database corruption, while `max_unresolved_stalled_swaps` bounds automatic
+    spending and escalates to `ERROR` if corruption fills the allowance. Do not
+    re-add a fail-closed gate that skips corrupt funding rows here.
+- **Vanished reserve credit:** [Base balance maintenance](#wallet-observation-policy)
+  can release an untouched `READY` slot when a verified zero balance in both
+  finalized and latest views confirms the credit disappeared and the original
+  swap can no longer deliver. An unsettled swap uses the stalled-swap allowance.
+  The original claim stays consumed.
+- **Damaged reserve signer:** If the key for a `READY` reserve cannot be used
+  and the swap has no unsettled delivery, serving retains the wallet and
+  opens a refill without using the stalled-swap allowance. A damaged reserve
+  with an unsettled swap uses the bounded stalled-swap rule.
 - **Refill and bootstrap distinction:** The new `ACTIVE` wallet must be used at
   least once before another proactive rotation. Immediate `READY` promotion on
   first payment still works whenever calls outpace funding. Explicit
@@ -534,12 +567,20 @@ auto-creating another transfer.
   earlier signed attempts on the same claim against the current Zcash scan.
   A source that the scan finds confirmed requires the refund evidence below.
 - **Confirmed source refunds:** When the source transaction confirmed,
-  replacement requires a bound `REFUNDED` outcome, source closure, and a
-  confirmed positive Ironwood receipt at the saved receiver. A partial or
-  already spent receipt counts. If a reorg removes the receipt and the deposit
-  remains confirmed, an undisclosed replacement waits for the receipt to
-  reconfirm. The SDK separately determines whether the treasury has enough
-  spendable Ironwood. Direct sends have their own recovery rules.
+  automatic retry of its claim requires a bound `REFUNDED` outcome, source
+  closure, and a confirmed positive Ironwood receipt at the saved receiver. A
+  partial or already spent receipt counts. If a reorg removes the receipt and
+  the deposit remains confirmed, an undisclosed replacement waits for the
+  receipt to reconfirm. The SDK separately determines whether the treasury has
+  enough spendable Ironwood. Direct sends have their own recovery rules.
+- **Offline operator release:** After stopping serving, an operator can
+  [release the exact reserve slot](wallet-cli.md#recovery-commands) held by a
+  current or archived managed operation. The release retains the wallet,
+  source journal, and refund binding and closes the job to new input
+  preparation and first broadcast. Serving can fund the vacancy through its
+  normal scheduler. Both swaps can settle and consume treasury funds. Late
+  USDC credit belongs to the original wallet, and scans requested by other
+  work still check its saved refund receivers.
 - **No transparent shielding:** Returned Ironwood receipts become spendable
   under normal SDK confirmation rules. Transparent-input shielding and
   `wallet shield-refunds` are unsupported and fail closed.
@@ -569,11 +610,12 @@ shortening the cooldown.
 | Unfilled enabled reserve claim waiting for ZEC | Shared ZEC scans (60s after completion; 90s, 180s, and 300s backoff) | Stops when no enabled claim can advance. Rejected quote authentication pauses the unsigned claim's scans while quote retries continue |
 | Accepted initial funding awaiting Base credit | Shared scalar Base recipient check (60s completion floor). The group balance observer checks accepted recipients if the funding worker stops or is absent. | First positive credit permanently finishes the credit check |
 | Queued refresh after a recognized signed insufficient-funds `402` | Coalesced asynchronous scalar Base refresh per wallet (60s floor) | Success (including zero) finishes the request; errors retain follow-up |
+| `READY` reserves in a group with no healthy payer or refill vacancy | Wallet-scoped finalized and latest Base balance checks (60s completion floor with error backoff) | A healthy `ACTIVE` payer, a `READY` payer with a usable signer, a positive estimate, and compatible positive evidence, or a refill vacancy ends demand |
 | Eligible `RETAINED` retirement | Candidate-scoped canonical authorization pages and dual balance proof (60s floor with error backoff) | Retirement or verified `latest` above tolerance finishes demand; unresolved obligations defer checks |
 | Validated pending source transaction or stale expiry proof on an eligible funding attempt | Shared 60s ZEC scans; source checks on `poll_seconds` with jitter | Bound NEAR `SUCCESS`, canonical confirmation, or verified finite expiry closes source work |
 | Unresolved managed source with a saved confirmation | Completed ZEC scans recheck the original. The treasury requests one shared scan at `swap_timeout_seconds` from first broadcast request if it would otherwise be idle. | A scan whose starting tip is acquired at or after the threshold completes the aged check for that operation. If a reorg removes confirmation, the treasury restores pending input ownership or records buried signed expiry. |
 | Submitted swap awaiting NEAR outcome (including archived) | Independent per-operation NEAR status (`poll_seconds` with jitter; 60-300s error backoff) | `SUCCESS` stops; current `FAILED` keeps polling; current `REFUNDED` stops after confirmed receiver receipt. An archived `FAILED` swap resumes polling if Zcash confirms the source that was superseded on expiry |
-| Managed `FAILED` or `REFUNDED` with an eligible refund receiver and a source that can still settle or has confirmed | Shared 60s ZEC scans for current sources and confirmed sources that gate an undisclosed replacement | A confirmed positive Ironwood receipt or verified source expiry stops refund scan demand |
+| Managed `FAILED` or `REFUNDED` with an eligible refund receiver and a source that can still settle or has confirmed | Shared 60s ZEC scans for current sources and confirmed sources that gate an undisclosed replacement | A confirmed Ironwood receipt, verified expiry, or operator reserve release stops that operation's scan demand |
 | Disclosed native ZEC receive request | Shared 60s ZEC scans (no NEAR status calls) | Confirmed Ironwood receipts reaching the requested amount stop scans |
 | Disclosed foreign direct receive invoice | Shared 60s ZEC scans while a provider observer is available; provider status on `poll_seconds` with jitter | Terminal provider failure or refund stops; a saved `SUCCESS` requests one subsequent completed ZEC scan even if the provider is unavailable |
 | Explicit `wallet sync` | One ZEC scan, one managed Base pass, and one retirement attempt | Reports results and exits; no background watcher |

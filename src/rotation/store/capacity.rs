@@ -447,12 +447,26 @@ fn documentation_address(db: &Connection, pool: &str) -> Result<String> {
     .map_err(Into::into)
 }
 
+#[cfg(test)]
 pub(super) fn retire_with_support(
     db: &Connection,
     pool: &str,
     wallet: &str,
     support: &evidence::BalanceSupport,
     now: u64,
+) -> Result<bool> {
+    retire_with_verified_delivery(db, pool, wallet, support, now, || {
+        funding::destination_obligation_pending(db, wallet)
+    })
+}
+
+pub(super) fn retire_with_verified_delivery(
+    db: &Connection,
+    pool: &str,
+    wallet: &str,
+    support: &evidence::BalanceSupport,
+    now: u64,
+    delivery_pending: impl FnOnce() -> Result<bool>,
 ) -> Result<bool> {
     let observation = &support.observation;
     ensure!(
@@ -478,7 +492,7 @@ pub(super) fn retire_with_support(
         [wallet],
         |r| r.get(0),
     )?;
-    if pending || owns_claim || funding::destination_obligation_pending(db, wallet)? {
+    if pending || owns_claim || delivery_pending()? {
         return Ok(false);
     }
     ensure!(

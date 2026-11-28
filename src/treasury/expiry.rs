@@ -2,6 +2,11 @@
 use super::*;
 use crate::rotation::transaction::RecoveryEvidenceError;
 
+enum ExpiryObservation {
+    Ordinary,
+    AfterScan { ordinary: bool },
+}
+
 impl Treasury {
     pub async fn recover_expired(&mut self, id: String, stop: &CancellationToken) -> Result<()> {
         if self.signed_source_work_fulfilled(&id).await? {
@@ -59,7 +64,7 @@ impl Treasury {
         Ok(())
     }
 
-    async fn current_source_observation(&self) -> Result<SyncObservation> {
+    pub(super) async fn current_source_observation(&self) -> Result<SyncObservation> {
         let status = self.store.call(|s| s.treasury_sync_state()).await?;
         let sync = status.sync.context(RecoveryEvidenceError::StaleSync)?;
         coverage::require_current_tip(&sync)?;
@@ -102,7 +107,7 @@ impl Treasury {
                 .call(move |s| s.superseded_source_refunded(&id))
                 .await?
                 .context("Earlier Zcash deposit confirmed and is awaiting its swap refund")?;
-            self.observe_funding_refund(job, operation.to_owned(), wallet)
+            self.observe_funding_refund(job, operation.to_owned(), wallet, true)
                 .await?;
             let id = operation.to_owned();
             ensure!(
@@ -143,19 +148,29 @@ impl Treasury {
             if page.is_empty() {
                 break;
             }
-            for (operation, started_at, was_confirmed) in page {
+            for source in page {
                 if stop.is_cancelled() {
                     return Ok(());
                 }
-                match self.observe_expiry_source(&operation).await {
+                let operation = source.operation;
+                cursor = operation.clone();
+                match self
+                    .observe_expiry_source_for(
+                        &operation,
+                        ExpiryObservation::AfterScan {
+                            ordinary: source.ordinary,
+                        },
+                    )
+                    .await
+                {
                     Ok(true) => {
-                        if let (Some(started), Some(checked)) = (started_at, tip_checked) {
+                        if let (Some(started), Some(checked)) = (source.started_at, tip_checked) {
                             self.confirmed_source_rechecks
                                 .acknowledge(&operation, started, checked);
                         }
                     }
                     Err(error) => {
-                        if was_confirmed
+                        if source.was_confirmed
                             && !matches!(
                                 error.downcast_ref::<RecoveryEvidenceError>(),
                                 Some(
@@ -177,7 +192,6 @@ impl Treasury {
                     }
                     _ => {}
                 }
-                cursor = operation;
             }
         }
         if stop.is_cancelled() {
@@ -193,8 +207,17 @@ impl Treasury {
     }
 
     pub(super) async fn observe_expiry_source(&self, operation: &str) -> Result<bool> {
+        self.observe_expiry_source_for(operation, ExpiryObservation::Ordinary)
+            .await
+    }
+
+    async fn observe_expiry_source_for(
+        &self,
+        operation: &str,
+        observation: ExpiryObservation,
+    ) -> Result<bool> {
         let id = operation.to_owned();
-        let Some((bytes, was_confirmed)) = self
+        let Some((bytes, was_confirmed, refresh)) = self
             .store
             .call_retrying(move |s| {
                 let confirmed = s
@@ -203,13 +226,23 @@ impl Treasury {
                 if !confirmed && s.source_provider_fulfilled_for_scan(&id)? {
                     return Ok(None);
                 }
-                Ok(Some((s.prepared_bytes(&id)?, confirmed)))
+                let refresh = match observation {
+                    ExpiryObservation::Ordinary => false,
+                    ExpiryObservation::AfterScan { ordinary } => {
+                        let refresh = !confirmed && s.reserve_expiry_refresh_needed(&id)?;
+                        if !ordinary && !refresh {
+                            return Ok(None);
+                        }
+                        refresh
+                    }
+                };
+                Ok(Some((s.prepared_bytes(&id)?, confirmed, refresh)))
             })
             .await?
         else {
             return Ok(false);
         };
-        self.reconcile_source_expiry(operation, &bytes, was_confirmed, false)
+        self.reconcile_source_expiry(operation, &bytes, was_confirmed, refresh)
             .await
     }
 

@@ -203,6 +203,11 @@ fn read_lifecycle(db: &Connection, runtime: Option<&Store>) -> Result<Value> {
     ensure!(instance_version == 1, "unsupported state schema");
     let mut pools = reporting::read_pools(db)?;
     let jobs = lifecycle_jobs(db)?;
+    let reserve_releases = super::reserve_replacement::read_releases(db)?;
+    let released_jobs: std::collections::BTreeSet<_> = reserve_releases
+        .iter()
+        .map(|release| release.job_id.as_str())
+        .collect();
     for pool in &mut pools {
         pool.funding_degraded = pool
             .reserve_claims
@@ -210,6 +215,7 @@ fn read_lifecycle(db: &Connection, runtime: Option<&Store>) -> Result<Value> {
             .any(|claim| claim.blocked_funding_job_id.is_some())
             || jobs.iter().any(|job| {
                 job.pool_id == pool.id
+                    && !released_jobs.contains(job.id.as_str())
                     && (job.timed_out
                         || matches!(
                             job.phase,
@@ -228,6 +234,7 @@ fn read_lifecycle(db: &Connection, runtime: Option<&Store>) -> Result<Value> {
         &pools,
         &jobs,
         &reporting::read_operations(db)?,
+        &reserve_releases,
     )
 }
 
@@ -257,6 +264,7 @@ fn lifecycle(db: &Connection, status: &Status) -> Result<Value> {
         &status.pools,
         &jobs,
         &status.treasury_operations,
+        &status.reserve_releases,
     )
 }
 fn lifecycle_parts(
@@ -266,15 +274,18 @@ fn lifecycle_parts(
     pools: &[PoolStatus],
     jobs: &[LifecycleJob],
     metadata: &[OperationStatus],
+    reserve_releases: &[ReserveRelease],
 ) -> Result<Value> {
     let hashes = prepared_record_hashes(db)?;
     let operations = metadata.iter().map(|operation| -> Result<Value> {
         let digest = hashes.get(&operation.operation_id).context("source operation prepared record missing")?;
         Ok(json!({"operation_id":operation.operation_id,"submission":operation.submission,"attempts":operation.attempts,"facts":operation.facts,"prepared_record_sha256":digest}))
     }).collect::<Result<Vec<_>>>()?;
-    Ok(
-        json!({"schema_version":2,"state_schema_version":version,"treasury_id":treasury,"pools":pools,"funding_jobs":jobs,"source_operations":operations}),
-    )
+    let mut snapshot = json!({"schema_version":2,"state_schema_version":version,"treasury_id":treasury,"pools":pools,"funding_jobs":jobs,"source_operations":operations});
+    if !reserve_releases.is_empty() {
+        snapshot["reserve_releases"] = json!(reserve_releases);
+    }
+    Ok(snapshot)
 }
 
 pub fn qualification_state(dir: &Path) -> Result<Value> {

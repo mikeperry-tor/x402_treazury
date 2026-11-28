@@ -72,8 +72,9 @@ responses.
 | Dynamic mutation jobs | 16 concurrent mutations | Dynamic registration saturation logs `WARN` and rejects; static publication logs `DEBUG` and waits. |
 | Base RPC resource pool | 64 query owners, 32 active RPCs, 128 RPC callers | Bounds concurrent Base reads; active permits release during retry backoff. |
 | Base and funding inventory pages | 64 rows per page (no total-history cap) | Pages wallet, authorization, and funding scans with keyset cursors. Passive refund history is read after a completed treasury scan. |
+| Stalled reserve release | `max_unresolved_stalled_swaps` per wallet group (default `1`) | Bounds unresolved automatic releases. The refill scheduler can wake at the configured stall age without asking an idle treasury to scan. [Reserve replacement](wallet-rotation.md#early-rotation-and-refill-opportunities). |
 | Saved source confirmation recheck | One check per unresolved current operation after `swap_timeout_seconds` | Coalesces idle wakeups with the existing [Zcash scan schedule](network-egress.md#remaining-timers-and-budgets). |
-| Advisory and retirement maintenance | 4 wallet acquisitions per group | Bounds concurrent background Base balance and retirement proof checks. |
+| Advisory and retirement maintenance | 4 wallet acquisitions per group | Bounds concurrent background Base balance, reserve, and retirement proof checks. |
 | Funding observation lanes (per store) | 4 credit, 4 status, 4 unsigned quotes, 1 source step, 1 quote prerequisite | Serializes treasury source mutations while keeping independent observations concurrent. |
 | URL discovery probes (`base_url`) | 4 concurrent GET probes | Bounds speculative OpenAPI and help path checks. |
 | Search and browse pagination | Default 25 (`x402_treazury_tools_search` and local browse); 1-20 per remote directory (default 5); `tools/list` unpaginated | `tools/list` warns above 500 advertised definitions suggesting `discover_on_demand = true`. |

@@ -569,17 +569,21 @@ fn prepare_challenge(
     Ok((challenge, offer, omitted))
 }
 
+pub(super) fn managed_signer(key: &[u8], address: &str) -> Result<EvmSigner> {
+    let signer = EvmSigner::from_slice(key).context(WalletSignerFailure::InvalidKey)?;
+    ensure!(
+        signer.address().to_string() == address,
+        WalletSignerFailure::AddressMismatch
+    );
+    Ok(signer)
+}
+
 async fn sign_authorization(
     prepared: &super::store::PreparedPayment,
     offer: &Offer,
     challenge: &x402_types::proto::PaymentRequired,
 ) -> Result<(String, Authorization)> {
-    let signer = EvmSigner::from_slice(&prepared.key).context(WalletSignerFailure::InvalidKey)?;
-    ensure!(
-        signer.address().to_string() == prepared.address,
-        WalletSignerFailure::AddressMismatch
-    );
-    let signer = Arc::new(signer);
+    let signer = Arc::new(managed_signer(&prepared.key, &prepared.address)?);
     let candidates = if offer.version == 1 {
         crate::payment::BoundedClient(crate::payment::V1ExactClient::new(signer)).accept(challenge)
     } else {

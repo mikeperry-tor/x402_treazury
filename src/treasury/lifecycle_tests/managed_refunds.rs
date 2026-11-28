@@ -338,6 +338,354 @@ async fn confirmed_source_refund_reorg_keeps_shortfall_observation_active() {
 }
 
 #[tokio::test]
+async fn manual_refund_release_survives_reopen_and_late_refund() {
+    check_manual_refund_release(false).await;
+}
+
+#[tokio::test]
+async fn manual_refund_release_allows_refill_with_independent_ironwood() {
+    check_manual_refund_release(true).await;
+}
+
+async fn check_manual_refund_release(independent_capital: bool) {
+    let amount = if independent_capital {
+        1_000_000
+    } else {
+        90_000
+    };
+    let (dir, net, mut owner, endpoint) = funded_fixture_amount(2, amount).await;
+    let stop = CancellationToken::new();
+    let group = "manual_refund".to_owned();
+    owner.configure_funding_discovery(vec![group.clone()]);
+    let pool = owner
+        .ensure_capacity_group(
+            group.clone(),
+            crate::rotation::test_capacity::small_reserve("5"),
+            Some(alloy_primitives::U256::from(1_000_000)),
+            0,
+        )
+        .await
+        .unwrap();
+    owner
+        .allocate_capacity_kind(pool.clone(), AllocationKind::Small, true)
+        .await
+        .unwrap();
+    let active = owner
+        .store
+        .call(|s| {
+            let job = s.funding_jobs()?.remove(0);
+            s.record_funding_balance(
+                &job.id,
+                &job.operation_id,
+                &job.wallet_id,
+                &job.recipient,
+                alloy_primitives::U256::from(5_000_000),
+            )?;
+            Ok(job.wallet_id)
+        })
+        .await
+        .unwrap();
+    {
+        let mut db = rusqlite::Connection::open(dir.path().join("state/state.sqlite")).unwrap();
+        let tx = db.transaction().unwrap();
+        tx.execute(
+            "UPDATE wallets SET role='ACTIVE',balance='0' WHERE id=?1",
+            [&active],
+        )
+        .unwrap();
+        tx.execute(
+            "UPDATE reserve_claims SET wallet_id=NULL,generation=generation+1 WHERE wallet_id=?1",
+            [&active],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    owner
+        .allocate_capacity_kind(pool.clone(), AllocationKind::Small, true)
+        .await
+        .unwrap();
+    let old = owner
+        .store
+        .call(move |s| {
+            s.funding_jobs()?
+                .into_iter()
+                .find(|job| job.wallet_id != active)
+                .context("replacement fixture missing")
+        })
+        .await
+        .unwrap();
+    let deadline = now().unwrap() + 7200;
+    let refund = save_refund_quote(&mut owner, &old, deadline).await;
+    let prepared = owner.prepare(request(&old, deadline)).await.unwrap();
+    let signed = prepared.bytes().to_vec();
+    let mut sender = submission::GrpcSubmission::with_network(
+        endpoint.clone(),
+        endpoint.clone(),
+        TreasuryNetwork::Synthetic,
+    )
+    .unwrap();
+    owner
+        .submit_prepared(old.operation_id.clone(), &mut sender, false, &stop)
+        .await
+        .unwrap();
+    {
+        let mut chain = net.chain.write().await;
+        chain.mine_mempool();
+        chain.mine_empty_blocks(1);
+    }
+    owner
+        .reconcile_prepared(old.operation_id.clone(), &mut sender, &stop)
+        .await
+        .unwrap();
+    let original = old.clone();
+    owner
+        .store
+        .call(move |s| {
+            s.record_provider_outcome(
+                &original.id,
+                &original.operation_id,
+                &crate::rotation::near::SwapStatus::Refunded,
+                now()?,
+            )?;
+            assert!(
+                s.funding_refund_scan_pools(std::slice::from_ref(&original.pool_name), None)?
+                    .contains(&original.pool_name)
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    owner.sync_once(&stop).await.unwrap();
+    let operation = old.operation_id.clone();
+    assert_eq!(
+        owner
+            .store
+            .call(move |s| s.release_reserve(&operation))
+            .await
+            .unwrap()
+            .1,
+        group
+    );
+    let original = old.clone();
+    let original_bytes = signed.clone();
+    owner
+        .store
+        .call(move |s| {
+            assert!(
+                s.funding_refund_scan_pools(std::slice::from_ref(&original.pool_name), None)?
+                    .is_empty()
+            );
+            assert_eq!(
+                s.prepared_bytes(&original.operation_id)?.as_slice(),
+                original_bytes
+            );
+            assert_eq!(s.operation(&original.operation_id)?.attempts, 1);
+            assert_eq!(s.funding_jobs()?.len(), 2);
+            assert!(
+                !s.status()?
+                    .pools
+                    .into_iter()
+                    .find(|p| p.name == original.pool_name)
+                    .unwrap()
+                    .funding_degraded
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let identity = owner.status().await.unwrap().treasury_id;
+    owner.close().await.unwrap();
+    let mut owner = Treasury::open_with_network(
+        dir.path().join("state"),
+        dir.path().join("key"),
+        identity,
+        TreasuryNetwork::Synthetic,
+    )
+    .await
+    .unwrap();
+    owner
+        .allocate_capacity_kind(pool, AllocationKind::Small, true)
+        .await
+        .unwrap();
+    let operation = old.operation_id.clone();
+    assert_eq!(
+        owner
+            .store
+            .call(move |s| s.release_reserve(&operation))
+            .await
+            .unwrap()
+            .2,
+        "already_released"
+    );
+    let original = old.clone();
+    let replacement = owner
+        .store
+        .call(move |s| {
+            assert_eq!(s.funding_jobs()?.len(), 3);
+            let group = s
+                .startup_groups(std::slice::from_ref(&original.pool_name))?
+                .remove(0);
+            let mut paths = s.startup_claim_paths(&group.pool, &group.claims)?;
+            assert_eq!(paths.len(), 1);
+            let replacement = paths.remove(0).job;
+            assert_ne!(replacement.operation_id, original.operation_id);
+            Ok(replacement)
+        })
+        .await
+        .unwrap();
+    owner.configure_sync(SyncSettings::new(endpoint, 2).unwrap());
+    save_refund_quote(&mut owner, &replacement, deadline).await;
+    let prepared = owner.prepare(request(&replacement, deadline)).await;
+    if independent_capital {
+        prepared.unwrap();
+        owner
+            .submit_prepared(replacement.operation_id.clone(), &mut sender, false, &stop)
+            .await
+            .unwrap();
+    } else {
+        let error = prepared.err().unwrap();
+        assert_eq!(
+            error.downcast_ref::<crate::rotation::error::FundingCondition>(),
+            Some(&crate::rotation::error::FundingCondition::InsufficientFunds)
+        );
+    }
+    let receipt = net.funding_transaction(vec![(&refund, 60_000, None)]).await;
+    mine_confirmed_refund(&net, receipt).await;
+    owner.sync_once(&stop).await.unwrap();
+    let original = old.clone();
+    owner
+        .store
+        .call(move |s| {
+            assert!(s.funding_refund_observed(&original.operation_id)?);
+            assert!(
+                s.funding_refund_scan_pools(std::slice::from_ref(&original.pool_name), None)?
+                    .is_empty()
+            );
+            assert_eq!(s.prepared_bytes(&original.operation_id)?.as_slice(), signed);
+            assert_eq!(s.operation(&original.operation_id)?.attempts, 1);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    if !independent_capital {
+        owner
+            .prepare(request(&replacement, deadline))
+            .await
+            .unwrap();
+    }
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn pending_provider_does_not_hide_an_orphaned_confirmed_source() {
+    let (_dir, net, mut owner, endpoint) = funded_fixture(2).await;
+    let stop = CancellationToken::new();
+    let pool = owner
+        .ensure_capacity_group(
+            "pending_provider".into(),
+            crate::rotation::test_capacity::small_reserve("5"),
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+    owner
+        .allocate_capacity_kind(pool, AllocationKind::Small, true)
+        .await
+        .unwrap();
+    let job = owner
+        .store
+        .call(|s| Ok(s.funding_jobs()?.remove(0)))
+        .await
+        .unwrap();
+    let deadline = now().unwrap() + 7200;
+    save_refund_quote(&mut owner, &job, deadline).await;
+    let prepared = owner.prepare(request(&job, deadline)).await.unwrap();
+    let mut sender = submission::GrpcSubmission::with_network(
+        endpoint.clone(),
+        endpoint,
+        TreasuryNetwork::Synthetic,
+    )
+    .unwrap();
+    owner
+        .submit_prepared(job.operation_id.clone(), &mut sender, false, &stop)
+        .await
+        .unwrap();
+    let before_source = net.chain.read().await.tip();
+    {
+        let mut chain = net.chain.write().await;
+        chain.mine_mempool();
+        chain.mine_empty_blocks(1);
+    }
+    owner
+        .reconcile_prepared(job.operation_id.clone(), &mut sender, &stop)
+        .await
+        .unwrap();
+    let id = job.operation_id.clone();
+    owner
+        .store
+        .call(move |s| {
+            assert_eq!(s.operation(&id)?.submission, "CONFIRMED");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    {
+        let mut chain = net.chain.write().await;
+        assert_eq!(chain.reorg_to(before_source).len(), 1);
+        chain.mine_empty_blocks(3);
+    }
+    owner.configure_confirmed_source_recheck(Some(0));
+    owner.startup_discovery = false;
+    let store = owner.store_handle();
+    let (handle, commands) = actor::channel();
+    let funding_stopped = CancellationToken::new();
+    funding_stopped.cancel();
+    tokio::time::pause();
+    let actor = tokio::spawn(owner.run_commands_with_funding_stop(
+        commands,
+        NoReplay,
+        stop.clone(),
+        Some(funding_stopped),
+    ));
+    tokio::time::advance(Duration::from_secs(60)).await;
+    // An address preview has no scan authority. The due scan must precede it.
+    handle.preview_address().await.unwrap();
+    let id = job.operation_id.clone();
+    let expected = prepared.facts().unwrap().expiry_height;
+    store
+        .call(move |s| {
+            assert!(s.operation_pending(&id)?);
+            let operation = s.operation(&id)?;
+            assert_eq!(operation.submission, "UNKNOWN");
+            assert_eq!(operation.attempts, 1);
+            assert_eq!(operation.facts.expiry_height, expected);
+            assert!(s.request_broadcast_checked(&id, 1, 1, false).is_err());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    {
+        let mut chain = net.chain.write().await;
+        let blocks = expected + 2 - chain.tip();
+        chain.mine_empty_blocks(blocks);
+    }
+    handle.sync().await.unwrap();
+    handle.preview_address().await.unwrap();
+    store
+        .call(move |s| {
+            assert_eq!(s.operation(&job.operation_id)?.submission, "EXPIRED");
+            assert!(s.funding_retry_allowed(&job.id, &job.operation_id)?);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    stop.cancel();
+    drop(store);
+    actor.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn orphaned_confirmed_source_stops_waiting_for_refund_at_signed_expiry() {
     let (_dir, net, mut owner, endpoint) = funded_fixture(2).await;
     let stop = CancellationToken::new();

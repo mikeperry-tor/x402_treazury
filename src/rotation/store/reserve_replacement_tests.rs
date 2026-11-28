@@ -59,6 +59,46 @@ fn prepare_at(store: &mut Store, job: &FundingJob, expiry: u32, deadline: u64) {
         )
         .unwrap();
 }
+fn save_expiry(store: &mut Store, job: &FundingJob) {
+    let revision = store.snapshot().unwrap().0;
+    let revision = store
+        .save_sync_snapshot(
+            revision,
+            b"canonical expiry fixture",
+            Some(SyncObservation {
+                phase: SyncPhase::Ready,
+                last_error: None,
+                snapshot_revision: revision,
+                started_snapshot_revision: None,
+                checked_at: Some(1),
+                checkpoint_at: 1,
+                scanned_blocks: 102,
+                target_height: Some(102),
+                observed_tip_height: Some(102),
+                height: Some(102),
+                confirmations: 2,
+                confirmed_pool_balances_zatoshis: None,
+                confirmed_shielded_zatoshis: 0,
+                spendable_shielded_zatoshis: 0,
+            }),
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE outgoing SET state='RESOLVED' WHERE id=?1",
+            [&job.operation_id],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO expired_operations(id,height,revision) VALUES (?1,102,?2)",
+            params![job.operation_id, revision],
+        )
+        .unwrap();
+}
+
 fn binding(store: &Store, job: &FundingJob) -> (Option<String>, i64) {
     store
         .db
@@ -189,8 +229,34 @@ fn original_source_must_resolve_before_replacement_and_signed_bytes_survive() {
     assert!(store.status().unwrap().pools[0].funding_degraded);
     store.confirm_spend(&job.operation_id).unwrap();
     assert!(futures_util::FutureExt::now_or_never(wake.notified()).is_some());
+    assert_eq!(store.reconcile_refill("pool").unwrap().tier.unwrap(), None);
     assert_eq!(
-        store.reconcile_refill("pool").unwrap().tier.unwrap(),
+        store
+            .reconcile_refill_with_recovery(
+                "pool",
+                10,
+                ReserveRecoveryPolicy {
+                    timeout: 5,
+                    max_unresolved: 1,
+                }
+            )
+            .unwrap()
+            .stall_due,
+        Some(15)
+    );
+    assert_eq!(
+        store
+            .reconcile_refill_with_recovery(
+                "pool",
+                15,
+                ReserveRecoveryPolicy {
+                    timeout: 5,
+                    max_unresolved: 1,
+                }
+            )
+            .unwrap()
+            .tier
+            .unwrap(),
         Some(RefillTier::Urgent)
     );
     let original = serde_json::to_value(store.operation(&job.operation_id).unwrap()).unwrap();
@@ -251,7 +317,7 @@ fn refund_does_not_remove_urgency_for_a_newly_replaceable_slot() {
         Some(RefillTier::Urgent)
     );
 
-    store.fill_due_refill("pool").0.unwrap();
+    store.fill_due_refill("pool").unwrap();
     let replacement = store
         .funding_jobs()
         .unwrap()
@@ -284,7 +350,14 @@ fn refund_does_not_remove_urgency_for_a_newly_replaceable_slot() {
         );
         assert_eq!(store.reconcile_refill("pool").unwrap().tier.unwrap(), None);
     }
-    store.confirm_spend(&blocked.operation_id).unwrap();
+    save_expiry(&mut store, &blocked);
+    assert!(store.funding_expiry_scan_current().unwrap());
+    assert!(funding::verified_funding_source_expiry(&store.db, &blocked.operation_id).unwrap());
+    assert_eq!(
+        store.stalled_reserve_attempt(&blocked.id, false).unwrap(),
+        None
+    );
+    assert!(!store.reserve_source_work_pending(&blocked.id).unwrap());
     assert_eq!(
         store.reconcile_refill("pool").unwrap().tier.unwrap(),
         Some(RefillTier::Urgent)
@@ -343,15 +416,13 @@ fn late_credit_does_not_spend_an_obsolete_refill_timer() {
     store
         .finish_balance(pool, &blocked.wallet_id, Some(U256::from(2_000_000)))
         .unwrap();
-    let (allocation, promotion_error) = store.fill_due_refill("pool");
-    allocation.unwrap();
-    assert!(promotion_error.is_none());
+    store.fill_due_refill("pool").unwrap();
     assert_eq!(store.funding_jobs().unwrap().len(), 3);
-    assert_eq!(binding(&store, &blocked), (None, 1));
     assert_eq!(
         store.reconcile_refill("pool").unwrap().tier.unwrap(),
         Some(RefillTier::Lazy)
     );
+    assert_eq!(binding(&store, &blocked), (None, 1));
 }
 
 #[test]
@@ -469,22 +540,7 @@ fn proven_expired_source_can_be_replaced_without_erasing_expiry_or_bytes() {
     let (_dir, mut store, job) = fixture();
     prepare(&mut store, &job);
     complete(&store, &job);
-    // Faithful final journal facts after the existing canonical expiry proof.
-    let revision = store.snapshot().unwrap().0;
-    store
-        .db
-        .execute(
-            "UPDATE outgoing SET state='RESOLVED' WHERE id=?1",
-            [&job.operation_id],
-        )
-        .unwrap();
-    store
-        .db
-        .execute(
-            "INSERT INTO expired_operations(id,height,revision) VALUES (?1,101,?2)",
-            params![job.operation_id, revision],
-        )
-        .unwrap();
+    save_expiry(&mut store, &job);
     let before = binding(&store, &job);
     store.fill_funding_vacancies("pool").unwrap();
     assert_ne!(binding(&store, &job).0, before.0);
@@ -603,7 +659,7 @@ fn replacement_logs_recovery_once_and_pending_source_as_delay() {
     let _guard = tracing::subscriber::set_default(subscriber);
     store.fill_funding_vacancies("pool").unwrap();
     store.report_blocked_reserves("pool").unwrap();
-    store.confirm_spend(&job.operation_id).unwrap();
+    save_expiry(&mut store, &job);
     store.fill_funding_vacancies("pool").unwrap();
     store.fill_funding_vacancies("pool").unwrap();
     let logged = std::fs::read_to_string(log.path()).unwrap();
@@ -670,7 +726,7 @@ fn closed_source_startup_notice_reports_pending_checks_without_mutating_inventor
         "CONFIRMED"
     );
     store.fill_funding_vacancies("pool").unwrap();
-    assert_ne!(binding(&store, &job).0, before.0);
+    assert_eq!(binding(&store, &job), before);
 }
 
 #[test]
@@ -842,4 +898,610 @@ fn original_late_credit_can_complete_bootstrap_without_reclaiming_replacement() 
         vec![("small".into(), "1.000000".into())]
     );
     assert_eq!(binding(&store, &job), replacement);
+}
+
+#[test]
+fn offline_release_uses_exact_job_and_acknowledges_without_touching_successor() -> Result<()> {
+    let (dir, mut store, job) = fixture();
+    prepare(&mut store, &job);
+    let next_operation = Uuid::new_v4().to_string();
+    store.db.execute(
+        "INSERT INTO funding_recovery(operation_id,job_id,phase)
+         SELECT operation_id,job_id,phase FROM funding_progress WHERE job_id=?1",
+        [&job.id],
+    )?;
+    store.db.execute(
+        "UPDATE funding_progress SET operation_id=?2 WHERE job_id=?1",
+        params![job.id, next_operation],
+    )?;
+    let before = binding(&store, &job);
+    store
+        .db
+        .execute("UPDATE reserve_claims SET enabled=0", [])?;
+    assert!(store.release_reserve(&job.operation_id).is_err());
+    assert_eq!(binding(&store, &job), before);
+    store
+        .db
+        .execute("UPDATE reserve_claims SET enabled=1", [])?;
+    store
+        .db
+        .execute("UPDATE wallets SET role='READY',key=x'00'", [])?;
+    store.db.execute(
+        "INSERT INTO funding_health(job_id,timed_out) VALUES (?1,1)",
+        [&job.id],
+    )?;
+    let original = store.prepared_bytes(&job.operation_id)?;
+    let (receipt, group, status) = store.release_reserve(&job.operation_id)?;
+    assert_eq!(status, "released");
+    assert_eq!(group, job.pool_name);
+    assert_eq!(receipt.operation_id, job.operation_id);
+    assert_eq!(receipt.job_id, job.id);
+    assert_eq!(binding(&store, &job), (None, before.1 + 1));
+    assert_eq!(store.funding_jobs()?.len(), 1);
+    assert!(!store.status()?.pools[0].funding_degraded);
+    assert!(
+        store
+            .request_broadcast_checked(&job.operation_id, 1, 1, true)
+            .is_err()
+    );
+    assert!(
+        store
+            .accept_preparation(&next_operation, Some(&job.pool_id), 60, None)
+            .is_err()
+    );
+    assert_eq!(
+        store.prepared_bytes(&job.operation_id)?.as_slice(),
+        original.as_slice()
+    );
+    assert!(store.operation_pending(&job.operation_id)?);
+    assert_eq!(store.operation(&job.operation_id)?.attempts, 0);
+
+    // A prior automatic release of this job can be acknowledged through an alias.
+    store
+        .db
+        .execute("UPDATE reserve_releases SET kind='automatic'", [])?;
+    store.allocate_capacity_kind(&job.pool_id, AllocationKind::Small, true)?;
+    let successor = binding(&store, &job);
+    let id = store.id().to_owned();
+    drop(store);
+    let mut store = Store::open(&dir.path().join("state"), &dir.path().join("key"), &id)?;
+    let (acknowledged, _, status) = store.release_reserve(&next_operation)?;
+    assert_eq!(status, "acknowledged");
+    assert_eq!(acknowledged, receipt);
+    assert_eq!(
+        store.release_reserve(&job.operation_id)?.2,
+        "already_released"
+    );
+    assert_eq!(binding(&store, &job), successor);
+    assert!(store.status()?.reserve_releases.contains(&receipt));
+    Ok(())
+}
+
+#[test]
+fn automatic_release_budget_rearms_after_late_credit_and_never_replays_originals() -> Result<()> {
+    use crate::rotation::near::SwapStatus;
+
+    let (_dir, mut store, small) = fixture();
+    let pool = &small.pool_id;
+    store.configure_capacity_group(
+        pool,
+        Some(U256::from(1_000_000)),
+        0,
+        &crate::rotation::test_capacity::two_reserves("2"),
+    )?;
+    let second = store
+        .allocate_capacity_kind(pool, AllocationKind::Large, true)?
+        .unwrap();
+    let large = store.funding_job(&second)?.unwrap();
+    for (job, status) in [
+        (&small, SwapStatus::Refunded),
+        (&large, SwapStatus::Processing),
+    ] {
+        let quote = serde_json::to_vec(&serde_json::json!({
+            "request": {"amount":job.target,"recipient":job.recipient},
+            "response": {}, "input": 50, "deadline": 1000,
+        }))?;
+        store.save_funding_quote(&job.id, &quote)?;
+        prepare(&mut store, job);
+        store.request_broadcast(&job.operation_id, 1, 1, false)?;
+        store.confirm_spend(&job.operation_id)?;
+        store.record_provider_outcome(&job.id, &job.operation_id, &status, 2)?;
+    }
+    let disabled = ReserveRecoveryPolicy {
+        timeout: 5,
+        max_unresolved: 0,
+    };
+    assert_eq!(
+        store.release_stalled_reserves("pool", pool, 100, disabled)?,
+        None
+    );
+    assert!(store.status()?.reserve_releases.is_empty());
+    let enabled = ReserveRecoveryPolicy {
+        timeout: 5,
+        max_unresolved: 1,
+    };
+    assert_eq!(
+        store.release_stalled_reserves("pool", pool, 5, enabled)?,
+        Some(6)
+    );
+    assert!(store.status()?.reserve_releases.is_empty());
+    assert_eq!(
+        store.release_stalled_reserves("pool", pool, 6, enabled)?,
+        None
+    );
+    let status = store.status()?;
+    assert_eq!(status.reserve_releases.len(), 1);
+    assert_eq!(status.reserve_releases[0].job_id, small.id);
+    assert_eq!(status.reserve_releases[0].kind, "automatic");
+    assert_eq!(
+        status.pools[0].reserve_claims[1].wallet_id.as_deref(),
+        Some(large.wallet_id.as_str())
+    );
+    assert_eq!(store.funding_jobs()?.len(), 2);
+    assert_eq!(store.operation(&small.operation_id)?.attempts, 1);
+    assert_eq!(store.operation(&large.operation_id)?.attempts, 1);
+
+    store.finish_balance(pool, &small.wallet_id, Some(U256::ONE))?;
+    assert_eq!(
+        store.release_stalled_reserves("pool", pool, 7, enabled)?,
+        None
+    );
+    let status = store.status()?;
+    assert_eq!(status.reserve_releases.len(), 2);
+    assert!(
+        status.pools[0]
+            .reserve_claims
+            .iter()
+            .all(|claim| claim.wallet_id.is_none())
+    );
+    assert_eq!(store.funding_jobs()?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn automatic_release_freezes_age_for_archived_disclosure_with_unsigned_current() -> Result<()> {
+    use crate::rotation::near::SwapStatus;
+
+    let (_dir, mut store, job) = fixture();
+    let quote = serde_json::to_vec(&serde_json::json!({
+        "request": {"amount":job.target,"recipient":job.recipient},
+        "response": {}, "input": 50, "deadline": 1000,
+    }))?;
+    store.save_funding_quote(&job.id, &quote)?;
+    prepare(&mut store, &job);
+    store.request_broadcast(&job.operation_id, 1, 1, false)?;
+    store.confirm_spend(&job.operation_id)?;
+    store.record_provider_outcome(&job.id, &job.operation_id, &SwapStatus::Processing, 2)?;
+    store.db.execute(
+        "INSERT INTO funding_recovery(operation_id,job_id,phase,quote,provider_observed_at)
+         SELECT operation_id,job_id,phase,quote,provider_observed_at FROM funding_progress WHERE job_id=?1",
+        [&job.id],
+    )?;
+    let alias = Uuid::new_v4().to_string();
+    store.db.execute(
+        "UPDATE funding_progress SET operation_id=?2,quote=NULL,provider_observed_at=NULL WHERE job_id=?1",
+        params![job.id,alias],
+    )?;
+    store
+        .db
+        .execute("UPDATE funding_health SET started_at=NULL", [])?;
+    let policy = ReserveRecoveryPolicy {
+        timeout: 10,
+        max_unresolved: 1,
+    };
+    assert_eq!(
+        store.release_stalled_reserves("pool", &job.pool_id, 3, policy)?,
+        Some(12)
+    );
+    store.record_provider_outcome(&job.id, &job.operation_id, &SwapStatus::Processing, 10)?;
+    assert_eq!(
+        store.release_stalled_reserves("pool", &job.pool_id, 11, policy)?,
+        Some(12)
+    );
+    store.release_stalled_reserves("pool", &job.pool_id, 12, policy)?;
+    assert_eq!(
+        store.status()?.reserve_releases[0].operation_id,
+        job.operation_id
+    );
+    assert!(
+        store
+            .accept_preparation(&alias, Some(&job.pool_id), 60, None)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn damaged_ready_signer_does_not_block_automatic_release_of_another_reserve() -> Result<()> {
+    let (_dir, mut store, ready) = fixture();
+    let pool = &ready.pool_id;
+    store.configure_capacity_group(
+        pool,
+        Some(U256::from(1_000_000)),
+        0,
+        &crate::rotation::test_capacity::two_reserves("2"),
+    )?;
+    let job = store
+        .allocate_capacity_kind(pool, AllocationKind::Large, true)?
+        .unwrap();
+    let stalled = store.funding_job(&job)?.unwrap();
+    store.finish_balance(pool, &ready.wallet_id, Some(U256::ONE))?;
+    store.db.execute(
+        "UPDATE wallets SET key=x'00' WHERE id=?1",
+        [&ready.wallet_id],
+    )?;
+    prepare(&mut store, &stalled);
+    store.request_broadcast(&stalled.operation_id, 1, 1, false)?;
+
+    assert_eq!(store.refill_wallet_health(pool)?.0, RefillTier::Urgent);
+    let policy = ReserveRecoveryPolicy {
+        timeout: 5,
+        max_unresolved: 1,
+    };
+    store.release_stalled_reserves("pool", pool, 6, policy)?;
+    assert_eq!(store.status()?.reserve_releases[0].job_id, stalled.id);
+    assert_eq!(
+        binding(&store, &ready).0.as_deref(),
+        Some(ready.wallet_id.as_str())
+    );
+    Ok(())
+}
+
+#[test]
+fn unreadable_ready_reserve_fields_do_not_block_a_sibling_release() -> Result<()> {
+    for damage in [
+        "UPDATE funding_progress SET operation_id=X'FF' WHERE job_id=?1",
+        "UPDATE wallets SET balance=X'FF' WHERE id=(SELECT wallet_id FROM funding_jobs WHERE id=?1)",
+    ] {
+        let (_dir, mut store, ready) = fixture();
+        let pool = &ready.pool_id;
+        store.configure_capacity_group(
+            pool,
+            Some(U256::from(1_000_000)),
+            0,
+            &crate::rotation::test_capacity::two_reserves("2"),
+        )?;
+        let job = store
+            .allocate_capacity_kind(pool, AllocationKind::Large, true)?
+            .unwrap();
+        let stalled = store.funding_job(&job)?.unwrap();
+        prepare(&mut store, &stalled);
+        store.request_broadcast(&stalled.operation_id, 1, 1, false)?;
+        store.finish_balance(pool, &ready.wallet_id, Some(U256::ONE))?;
+        store.db.execute(
+            "UPDATE wallets SET key=X'00' WHERE id=?1",
+            [&ready.wallet_id],
+        )?;
+        store.db.execute(damage, [&ready.id])?;
+        let prior = binding(&store, &ready);
+
+        store.reconcile_refill_with_recovery(
+            "pool",
+            6,
+            ReserveRecoveryPolicy {
+                timeout: 5,
+                max_unresolved: 1,
+            },
+        )?;
+        let releases = read_releases(&store.db)?;
+        assert_eq!(releases.len(), 1);
+        assert_eq!(releases[0].job_id, stalled.id);
+        if damage.is_some_and(|sql| sql.contains("SET balance=")) {
+            assert_eq!(binding(&store, &ready), (None, 1));
+        } else {
+            assert_eq!(binding(&store, &ready), prior);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn damaged_funded_reserve_uses_the_stall_bound_until_closed_or_acknowledged() -> Result<()> {
+    let (_dir, mut store, job) = fixture();
+    prepare(&mut store, &job);
+    store.request_broadcast(&job.operation_id, 1, 1, false)?;
+    store.finish_balance(&job.pool_id, &job.wallet_id, Some(U256::from(100)))?;
+    store.finish_balance(&job.pool_id, &job.wallet_id, Some(U256::from(12)))?;
+    store
+        .db
+        .execute("UPDATE wallets SET key=x'00' WHERE id=?1", [&job.wallet_id])?;
+    let policy = ReserveRecoveryPolicy {
+        timeout: 5,
+        max_unresolved: 1,
+    };
+    store.reconcile_refill_with_recovery("pool", 6, policy)?;
+    assert_eq!(store.status()?.reserve_releases[0].job_id, job.id);
+    assert!(store.released_credit_pending(&job.id)?);
+    assert!(!store.reserve_release_available(&job.pool_id, 1)?);
+    assert_eq!(store.release_reserve(&job.operation_id)?.2, "acknowledged");
+    assert!(store.reserve_release_available(&job.pool_id, 1)?);
+    Ok(())
+}
+
+#[test]
+fn damaged_ready_signer_releases_exact_claim_with_automatic_stalls_disabled() -> Result<()> {
+    for mismatch in [false, true] {
+        let (_dir, mut store, job) = fixture();
+        store.finish_balance(&job.pool_id, &job.wallet_id, Some(U256::ONE))?;
+        let prior = binding(&store, &job);
+        assert_eq!(prior.0.as_deref(), Some(job.wallet_id.as_str()));
+        if mismatch {
+            let replacement = EvmSigner::random();
+            store.set_wallet_secret_for_test(
+                &job.pool_id,
+                &job.wallet_id,
+                replacement.to_bytes().as_slice(),
+            )?;
+        } else {
+            store
+                .db
+                .execute("UPDATE wallets SET key=x'00' WHERE id=?1", [&job.wallet_id])?;
+        }
+        let ciphertext: Vec<u8> = store.db.query_row(
+            "SELECT key FROM wallets WHERE id=?1",
+            [&job.wallet_id],
+            |r| r.get(0),
+        )?;
+        let disabled = ReserveRecoveryPolicy {
+            timeout: 10,
+            max_unresolved: 0,
+        };
+        let state = store.reconcile_refill_with_recovery("pool", 1, disabled)?;
+        assert_eq!(state.tier?, Some(RefillTier::Urgent));
+        assert_eq!(binding(&store, &job), (None, prior.1 + 1));
+        let saved: (String, Vec<u8>) = store.db.query_row(
+            "SELECT role,key FROM wallets WHERE id=?1",
+            [&job.wallet_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(saved, ("RETAINED".to_owned(), ciphertext));
+        assert!(funding::initial_credit_recorded(&store.db, &job.wallet_id)?);
+        assert!(store.status()?.reserve_releases.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn accepted_ready_preparation_blocks_deterministic_release_until_closed() -> Result<()> {
+    let (_dir, mut store, job) = fixture();
+    store.accept_preparation(&job.operation_id, Some(&job.pool_id), 60, None)?;
+    store.finish_balance(&job.pool_id, &job.wallet_id, Some(U256::ONE))?;
+    store
+        .db
+        .execute("UPDATE wallets SET key=x'00' WHERE id=?1", [&job.wallet_id])?;
+    let prior = binding(&store, &job);
+    store.repair_damaged_ready_reserves("pool", &job.pool_id)?;
+    assert_eq!(binding(&store, &job), prior);
+    assert!(store.reserve_source_work_pending(&job.id)?);
+
+    store.close_unpublished_preparations()?;
+    assert!(!store.reserve_source_work_pending(&job.id)?);
+    store.repair_damaged_ready_reserves("pool", &job.pool_id)?;
+    assert_eq!(binding(&store, &job), (None, prior.1 + 1));
+    Ok(())
+}
+
+#[test]
+fn expired_completed_reserve_requires_current_scan_before_deterministic_release() -> Result<()> {
+    let (_dir, mut store, job) = fixture();
+    prepare(&mut store, &job);
+    complete(&store, &job);
+    save_expiry(&mut store, &job);
+    assert!(
+        store
+            .replaceable_blocked_job(&job.pool_id, "small")?
+            .is_some()
+    );
+    store.set_sync_phase(SyncPhase::Preparing)?;
+    assert!(
+        store
+            .replaceable_blocked_job(&job.pool_id, "small")?
+            .is_none()
+    );
+    store.set_sync_phase(SyncPhase::Ready)?;
+    assert!(
+        store
+            .replaceable_blocked_job(&job.pool_id, "small")?
+            .is_some()
+    );
+    Ok(())
+}
+
+#[test]
+fn empty_attempt_inventory_cannot_prove_completed_reserve_safe_to_replace() -> Result<()> {
+    let (_dir, store, job) = fixture();
+    complete(&store, &job);
+    store
+        .db
+        .execute("DELETE FROM funding_progress WHERE job_id=?1", [&job.id])?;
+    let error = store.stalled_reserve_attempt(&job.id, false).unwrap_err();
+    assert!(error.is::<funding::FundingAttemptEvidenceError>());
+    assert!(error.is::<scheduling::FundingDecodeFailure>());
+    Ok(())
+}
+
+#[test]
+fn released_unpublished_job_is_retirement_eligible_without_completion_projection() -> Result<()> {
+    let (_dir, mut store, job) = fixture();
+    store.apply_retirement_tolerance(&job.pool_name, 1_000)?;
+    assert_eq!(store.release_reserve(&job.operation_id)?.2, "released");
+    store.finish_balance(&job.pool_id, &job.wallet_id, Some(U256::ZERO))?;
+    assert!(store.retirement_eligible(&job.pool_id, &job.wallet_id)?);
+    Ok(())
+}
+
+#[test]
+fn manual_ready_release_keeps_late_credit_observable_when_success_precedes_vanished_credit()
+-> Result<()> {
+    use crate::rotation::near::SwapStatus;
+
+    let (_dir, mut store, job) = fixture();
+    let quote = serde_json::to_vec(&serde_json::json!({
+        "request": {"amount":job.target,"recipient":job.recipient},
+        "response": {}, "input": 50, "deadline": 1000,
+    }))?;
+    store.save_funding_quote(&job.id, &quote)?;
+    prepare(&mut store, &job);
+    store.request_broadcast(&job.operation_id, 1, 1, false)?;
+    store.confirm_spend(&job.operation_id)?;
+    store.record_provider_outcome(&job.id, &job.operation_id, &SwapStatus::Success, 2)?;
+    store.finish_balance(&job.pool_id, &job.wallet_id, Some(U256::ONE))?;
+    store.finish_balance(&job.pool_id, &job.wallet_id, Some(U256::ZERO))?;
+    assert_eq!(store.release_reserve(&job.operation_id)?.2, "released");
+    assert!(store.released_credit_pending(&job.id)?);
+    assert!(store.wallet_retirement_delivery_pending(&job.wallet_id)?);
+    assert!(
+        store
+            .reserve_probe_query(&job.pool_id, &job.wallet_id, false)?
+            .is_none()
+    );
+    assert_eq!(store.status()?.reserve_releases[0].kind, "manual");
+    Ok(())
+}
+
+#[test]
+fn confirmed_legacy_refund_uses_deterministic_release_without_an_automatic_allowance() -> Result<()>
+{
+    use crate::rotation::near::{PUBLIC_REFUND_UA, SwapStatus};
+
+    let (_dir, mut store, job) = fixture();
+    let quote = serde_json::to_vec(&serde_json::json!({
+        "request": {"amount":job.target,"recipient":job.recipient,"refundTo":PUBLIC_REFUND_UA},
+        "response": {}, "input": 50, "deadline": 1000, "deposit":"saved-deposit",
+    }))?;
+    store.save_funding_quote(&job.id, &quote)?;
+    prepare(&mut store, &job);
+    store.request_broadcast(&job.operation_id, 1, 1, false)?;
+    store.confirm_spend(&job.operation_id)?;
+    store.record_provider_outcome(&job.id, &job.operation_id, &SwapStatus::Failed, 2)?;
+    complete(&store, &job);
+    let policy = ReserveRecoveryPolicy {
+        timeout: 5,
+        max_unresolved: 0,
+    };
+    assert_eq!(
+        store
+            .reconcile_refill_with_recovery("pool", 10, policy)?
+            .tier?,
+        None
+    );
+    let revision = store.snapshot()?.0;
+    store.observe_funding_refund(&job.id, &job.operation_id, revision, true)?;
+    assert!(store.funding_refund_observed(&job.operation_id)?);
+    assert!(store.stalled_reserve_attempt(&job.id, false)?.is_some());
+    store.record_provider_outcome(&job.id, &job.operation_id, &SwapStatus::Refunded, 3)?;
+    assert_eq!(
+        store
+            .reconcile_refill_with_recovery("pool", 10, policy)?
+            .tier?,
+        Some(RefillTier::Urgent)
+    );
+    store.fill_due_refill("pool")?;
+    assert_ne!(
+        binding(&store, &job).0.as_deref(),
+        Some(job.wallet_id.as_str())
+    );
+    assert!(store.status()?.reserve_releases.is_empty());
+    assert_eq!(store.operation(&job.operation_id)?.attempts, 1);
+    Ok(())
+}
+
+#[test]
+fn damaged_ready_signer_with_corrupt_funding_row_uses_bounded_stall_release() -> Result<()> {
+    let (_dir, mut store, job) = fixture();
+    store.finish_balance(&job.pool_id, &job.wallet_id, Some(U256::ONE))?;
+    store
+        .db
+        .execute("UPDATE wallets SET key=x'00' WHERE id=?1", [&job.wallet_id])?;
+    store.db.execute(
+        "UPDATE funding_progress SET quote=x'00' WHERE job_id=?1",
+        [&job.id],
+    )?;
+    store.db.execute(
+        "INSERT INTO funding_health(job_id,started_at) VALUES (?1,'bad')",
+        [&job.id],
+    )?;
+    let prior = binding(&store, &job);
+
+    // Deterministic repair stays fail-closed when the funding row is unreadable.
+    store.repair_damaged_ready_reserves("pool", &job.pool_id)?;
+    assert_eq!(binding(&store, &job), prior);
+
+    // With automatic detachment disabled, reserve_stalls still names the exact operation.
+    let disabled = ReserveRecoveryPolicy {
+        timeout: 5,
+        max_unresolved: 0,
+    };
+    store
+        .reserve_recovery_policies
+        .insert(job.pool_id.clone(), ("pool".to_owned(), disabled));
+    assert_eq!(
+        store.release_stalled_reserves("pool", &job.pool_id, 100, disabled)?,
+        Some(105)
+    );
+    let stalls = store.reserve_stalls(&job.pool_id, 105)?;
+    assert_eq!(stalls.len(), 1);
+    assert_eq!(stalls[0].operation, job.operation_id);
+    assert!(stalls[0].aged);
+    assert!(!stalls[0].release_available);
+    assert_eq!(binding(&store, &job), prior);
+
+    // With automatic detachment enabled, bounded release vacates the damaged slot.
+    let enabled = ReserveRecoveryPolicy {
+        timeout: 5,
+        max_unresolved: 1,
+    };
+    store.release_stalled_reserves("pool", &job.pool_id, 105, enabled)?;
+    assert_eq!(binding(&store, &job), (None, prior.1 + 1));
+    assert_eq!(store.status()?.reserve_releases.len(), 1);
+    assert_eq!(store.status()?.reserve_releases[0].kind, "automatic");
+    assert_eq!(
+        store.status()?.reserve_releases[0].operation_id,
+        job.operation_id
+    );
+    Ok(())
+}
+
+#[test]
+fn corrupt_allocated_funding_row_uses_bounded_stall_release_and_persists_age_across_restart()
+-> Result<()> {
+    let (dir, mut store, job) = fixture();
+    let owner = store.id().to_owned();
+    store.db.execute(
+        "UPDATE funding_progress SET quote=x'00' WHERE job_id=?1",
+        [&job.id],
+    )?;
+    store.db.execute(
+        "INSERT INTO funding_health(job_id,started_at) VALUES (?1,'bad')",
+        [&job.id],
+    )?;
+    let prior = binding(&store, &job);
+    let policy = ReserveRecoveryPolicy {
+        timeout: 10,
+        max_unresolved: 1,
+    };
+    assert_eq!(
+        store.release_stalled_reserves("pool", &job.pool_id, 100, policy)?,
+        Some(110)
+    );
+    assert_eq!(binding(&store, &job), prior);
+
+    // Reopen Store: stall age persisted in funding_health.started_at survives restart.
+    drop(store);
+    let mut store = Store::open(&dir.path().join("state"), &dir.path().join("key"), &owner)?;
+    assert_eq!(
+        store.release_stalled_reserves("pool", &job.pool_id, 105, policy)?,
+        Some(110)
+    );
+    assert_eq!(binding(&store, &job), prior);
+    store.release_stalled_reserves("pool", &job.pool_id, 110, policy)?;
+    assert_eq!(binding(&store, &job), (None, prior.1 + 1));
+    assert_eq!(store.status()?.reserve_releases.len(), 1);
+    assert_eq!(store.status()?.reserve_releases[0].kind, "automatic");
+    assert_eq!(
+        store.status()?.reserve_releases[0].operation_id,
+        job.operation_id
+    );
+    assert!(!store.reserve_release_available(&job.pool_id, 1)?);
+    Ok(())
 }

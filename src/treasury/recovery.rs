@@ -54,7 +54,7 @@ impl Treasury {
             .store
             .call(move |s| s.funding_facts(&id, &operation))
             .await?;
-        Ok(facts.source_pending || facts.recovery_due())
+        Ok(facts.source_pending || (!facts.refund_reserve_released && (facts.recovery_due())))
     }
 
     pub async fn recover_funding_job(
@@ -138,7 +138,7 @@ impl Treasury {
         if crate::qualification::active() {
             return Ok(OperatorRequired("qualification_recovery_requires_review"));
         }
-        let (job, source) = self.load_recovery_source(job_id).await?;
+        let (job, source, reserve_released) = self.load_recovery_source(job_id).await?;
         let completed_job = job.id.clone();
         let completed_operation = job.operation_id.clone();
         if self
@@ -154,6 +154,9 @@ impl Treasury {
             .await?
         {
             return Ok(Recovered);
+        }
+        if reserve_released {
+            return Ok(Waiting("reserve_slot_released"));
         }
         let Some((submission, attempts, expiry)) = source else {
             return self.recover_unprepared_job(&job, allow_new_attempt).await;
@@ -253,8 +256,8 @@ impl Treasury {
     async fn load_recovery_source(
         &self,
         job_id: String,
-    ) -> Result<(FundingJob, Option<(String, i64, u32)>)> {
-        let (job, source, refund_due) = self
+    ) -> Result<(FundingJob, Option<(String, i64, u32)>, bool)> {
+        let (job, source, refund_due, reserve_released) = self
             .store
             .call(move |s| {
                 let job = s.funding_job(&job_id)?.context("recovery job missing")?;
@@ -269,7 +272,12 @@ impl Treasury {
                     })
                     .transpose()?;
                 let facts = s.funding_facts(&job.id, &job.operation_id)?;
-                Ok((job, source, facts.refund_observation_needed()))
+                Ok((
+                    job,
+                    source,
+                    facts.refund_observation_needed(),
+                    facts.refund_reserve_released && !facts.source_pending,
+                ))
             })
             .await?;
         if refund_due
@@ -278,12 +286,13 @@ impl Treasury {
                     job.id.clone(),
                     job.operation_id.clone(),
                     job.pool_name.clone(),
+                    false,
                 )
                 .await
         {
             diagnostics::report_pending_source_failure(&error, Some(&job.operation_id));
         }
-        Ok((job, source))
+        Ok((job, source, reserve_released))
     }
 
     async fn recover_unprepared_job(

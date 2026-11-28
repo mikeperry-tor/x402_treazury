@@ -1008,3 +1008,283 @@ async fn committed_retirement_discards_demand_from_each_publisher_and_late_compl
         assert_eq!(f.store.retirement_due(&sibling), sibling_due);
     }
 }
+
+#[tokio::test]
+async fn released_wallet_with_damaged_quote_does_not_block_sibling_retirement() -> Result<()> {
+    let mut fixture = Fixture::new().await;
+    let jobs = fixture.store.funding_jobs()?;
+    let damaged = &jobs[0];
+    let sibling = &jobs[1];
+    fixture.store.apply_retirement_tolerance("preparation", 1)?;
+    fixture.store.db.execute(
+        "UPDATE funding_progress SET quote=x'00' WHERE job_id=?1",
+        [&damaged.id],
+    )?;
+    for job in &jobs {
+        fixture.store.release_reserve(&job.operation_id)?;
+    }
+    *fixture.chain.lock().unwrap() = (100, 0, None);
+    let view = fixture.rpc.view(fixture.query()).await?;
+    fixture.store.publish_scoped_evidence(&fixture.pool, view)?;
+    assert_eq!(
+        fixture
+            .store
+            .db_retirement_status(&fixture.pool, &damaged.wallet_id)?
+            .0,
+        "RETAINED"
+    );
+    assert_eq!(
+        fixture
+            .store
+            .db_retirement_status(&fixture.pool, &sibling.wallet_id)?
+            .0,
+        "RETIRED"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn ready_reorg_uses_dual_zero_and_counts_only_post_release_credit() -> Result<()> {
+    use crate::rotation::{store::ReserveRecoveryPolicy, transaction::TransactionFacts};
+
+    for unresolved in [false, true] {
+        let mut fixture = Fixture::new().await;
+        let wallet = fixture.wallets[0].clone();
+        let group = fixture.pool.clone();
+        let original = fixture
+            .store
+            .funding_jobs()?
+            .into_iter()
+            .find(|job| job.wallet_id == wallet)
+            .unwrap();
+        if unresolved {
+            fixture
+                .store
+                .accept_preparation(&original.operation_id, Some(&group), 60, None)?;
+            let revision = fixture.store.snapshot()?.0;
+            fixture.store.prepare_with_facts(
+                &original.operation_id,
+                revision,
+                b"prepared",
+                crate::rotation::store::test_support::transaction_raw(100).as_slice(),
+                Some(TransactionFacts {
+                    txid: crate::rotation::store::test_support::transaction_txid(100),
+                    expiry_height: 100,
+                    amount_zatoshis: 50,
+                    fee_zatoshis: 10,
+                    deadline: Some(1000),
+                }),
+            )?;
+            fixture
+                .store
+                .request_broadcast(&original.operation_id, 1, 1, false)?;
+            fixture.store.confirm_spend(&original.operation_id)?;
+        }
+        fixture
+            .store
+            .finish_balance(&group, &wallet, Some(U256::from(100)))?;
+        assert_eq!(
+            fixture
+                .store
+                .db
+                .query_row("SELECT role FROM wallets WHERE id=?1", [&wallet], |r| {
+                    r.get::<_, String>(0)
+                })?,
+            "READY"
+        );
+        let policy = ReserveRecoveryPolicy {
+            timeout: 5,
+            max_unresolved: u32::from(unresolved),
+        };
+        fixture
+            .store
+            .reconcile_refill_with_recovery("preparation", 10, policy)?;
+        assert!(
+            fixture
+                .store
+                .reserve_probe_query(&group, &wallet, true)?
+                .is_some()
+        );
+        let pre_release = fixture
+            .rpc
+            .view(
+                fixture
+                    .store
+                    .scoped_chain_query(&group, vec![wallet.clone()], vec![])?,
+            )
+            .await?;
+
+        fixture
+            .store
+            .publish_scoped_evidence(&group, pre_release.clone())?;
+        assert!(
+            fixture
+                .store
+                .reserve_probe_query(&group, &wallet, true)?
+                .is_none()
+        );
+
+        fixture.store.evidence_cache.remove(&wallet);
+        assert!(
+            fixture
+                .store
+                .reserve_probe_query(&group, &wallet, true)?
+                .is_some()
+        );
+        fixture
+            .store
+            .publish_scoped_evidence(&group, pre_release.clone())?;
+
+        // Changing the advisory estimate to zero cannot vacate a reserve.
+        fixture
+            .store
+            .finish_balance(&group, &wallet, Some(U256::ZERO))?;
+        assert!(
+            fixture
+                .store
+                .reserve_probe_query(&group, &wallet, true)?
+                .is_some()
+        );
+        fixture
+            .store
+            .reconcile_refill_with_recovery("preparation", 10, policy)?;
+        assert!(
+            fixture.store.status()?.pools[0]
+                .reserve_claims
+                .iter()
+                .any(|claim| claim.wallet_id.as_deref() == Some(wallet.as_str()))
+        );
+        *fixture.chain.lock().unwrap() = (114, 0, None);
+        let zero = fixture
+            .rpc
+            .view(
+                fixture
+                    .store
+                    .scoped_chain_query(&group, vec![wallet.clone()], vec![])?,
+            )
+            .await?;
+        assert_eq!(zero.observations[&wallet].remainder(), U256::ZERO);
+        let pending = fixture.authorization();
+        fixture.store.publish_reserve_probe(&group, &wallet, zero)?;
+        assert!(
+            fixture.store.status()?.pools[0]
+                .reserve_claims
+                .iter()
+                .any(|claim| claim.wallet_id.as_deref() == Some(wallet.as_str()))
+        );
+        fixture
+            .store
+            .db
+            .execute("DELETE FROM payment_attempts WHERE id=?1", [&pending.id])?;
+        fixture.store.db.execute(
+            "UPDATE wallets SET unresolved_exposure='0' WHERE id=?1",
+            [&wallet],
+        )?;
+        fixture
+            .store
+            .reconcile_refill_with_recovery("preparation", 10, policy)?;
+        assert!(
+            fixture.store.status()?.pools[0]
+                .reserve_claims
+                .iter()
+                .any(|claim| claim.wallet_id.as_deref() == Some(wallet.as_str()))
+        );
+        let fresh_zero = fixture
+            .rpc
+            .view(
+                fixture
+                    .store
+                    .scoped_chain_query(&group, vec![wallet.clone()], vec![])?,
+            )
+            .await?;
+        fixture
+            .store
+            .publish_reserve_probe(&group, &wallet, fresh_zero)?;
+
+        assert!(
+            fixture.store.status()?.pools[0]
+                .reserve_claims
+                .iter()
+                .all(|claim| claim.wallet_id.as_deref() != Some(wallet.as_str()))
+        );
+        assert!(funding::initial_credit_recorded(
+            &fixture.store.db,
+            &wallet
+        )?);
+        if unresolved {
+            assert!(fixture.store.db.query_row(
+                "SELECT prior_credit=1 FROM reserve_releases WHERE job_id=?1",
+                [&original.id],
+                |r| r.get::<_, bool>(0),
+            )?);
+            assert_eq!(
+                fixture.store.release_reserve(&original.operation_id)?.2,
+                "acknowledged"
+            );
+            assert!(
+                fixture
+                    .store
+                    .reserve_probe_query(&group, &wallet, true)?
+                    .is_none()
+            );
+            assert!(fixture.store.released_credit_pending(&original.id)?);
+            assert_eq!(fixture.store.operation(&original.operation_id)?.attempts, 1);
+        } else {
+            assert!(fixture.store.status()?.reserve_releases.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn proven_zero_ready_reserve_vacates_even_when_sibling_keeps_group_lazy() -> Result<()> {
+    use crate::rotation::store::{RefillTier, ReserveRecoveryPolicy};
+
+    let mut fixture = Fixture::new().await;
+    let group = fixture.pool.clone();
+    let small = fixture.wallets[0].clone();
+    let large = fixture.wallets[1].clone();
+    fixture
+        .store
+        .finish_balance(&group, &small, Some(U256::from(100)))?;
+    fixture
+        .store
+        .finish_balance(&group, &large, Some(U256::from(100)))?;
+    let policy = ReserveRecoveryPolicy {
+        timeout: 5,
+        max_unresolved: 1,
+    };
+    fixture
+        .store
+        .reconcile_refill_with_recovery("preparation", 10, policy)?;
+    assert_eq!(
+        fixture.store.refill_wallet_health(&group)?.0,
+        RefillTier::Lazy
+    );
+
+    *fixture.chain.lock().unwrap() = (114, 0, None);
+    let zero = fixture
+        .rpc
+        .view(
+            fixture
+                .store
+                .scoped_chain_query(&group, vec![small.clone()], vec![])?,
+        )
+        .await?;
+    fixture.store.publish_reserve_probe(&group, &small, zero)?;
+
+    assert!(
+        fixture.store.status()?.pools[0]
+            .reserve_claims
+            .iter()
+            .all(|claim| claim.wallet_id.as_deref() != Some(small.as_str()))
+    );
+    assert!(
+        fixture.store.status()?.pools[0]
+            .reserve_claims
+            .iter()
+            .any(|claim| claim.wallet_id.as_deref() == Some(large.as_str()))
+    );
+    assert!(fixture.store.status()?.reserve_releases.is_empty());
+    Ok(())
+}

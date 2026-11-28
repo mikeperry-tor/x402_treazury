@@ -131,6 +131,9 @@ impl ManagedPool {
             if stop.is_cancelled() {
                 break;
             }
+            let probe_reserves = funding_stopped
+                .as_ref()
+                .is_some_and(|stopped| !stopped.is_cancelled());
             let changed = changes.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
@@ -144,7 +147,14 @@ impl ManagedPool {
             {
                 if let Some((sequence, id)) = pass.page.pop_front() {
                     pass.cursor = sequence;
-                    self.schedule_balance(id, true, &mut active, &mut reads, &mut first_error);
+                    self.schedule_balance(
+                        id,
+                        true,
+                        probe_reserves,
+                        &mut active,
+                        &mut reads,
+                        &mut first_error,
+                    );
                     continue;
                 }
                 let pool = self.pool.clone();
@@ -173,7 +183,18 @@ impl ManagedPool {
                 let credit_ready = startup_ready && observe_credit;
                 let pending = read_result(
                     self.store
-                        .call(move |s| s.observation_page(&pool, pending_cursor, credit_ready))
+                        .call(move |s| {
+                            if probe_reserves {
+                                s.observation_page_with_reserve_probes(
+                                    &pool,
+                                    pending_cursor,
+                                    credit_ready,
+                                    true,
+                                )
+                            } else {
+                                s.observation_page(&pool, pending_cursor, credit_ready)
+                            }
+                        })
                         .await,
                     &mut first_error,
                 )?
@@ -226,7 +247,14 @@ impl ManagedPool {
                             continue;
                         }
                     }
-                    self.schedule_balance(id, scalar, &mut active, &mut reads, &mut first_error);
+                    self.schedule_balance(
+                        id,
+                        scalar,
+                        probe_reserves,
+                        &mut active,
+                        &mut reads,
+                        &mut first_error,
+                    );
                 }
                 if more && active.len() < BALANCE_READS {
                     wake = Instant::now();
@@ -311,6 +339,7 @@ impl ManagedPool {
         &'a self,
         id: Option<String>,
         scalar: bool,
+        probe_reserves: bool,
         active: &mut BTreeSet<String>,
         reads: &mut FuturesUnordered<BoxFuture<'a, Completion>>,
         first_error: &mut Option<anyhow::Error>,
@@ -329,7 +358,7 @@ impl ManagedPool {
             reads.push(
                 async move {
                     if scalar {
-                        self.read_balance(id).await
+                        self.read_balance(id, probe_reserves).await
                     } else {
                         let result = self
                             .retire_wallet(id.clone())
@@ -346,17 +375,16 @@ impl ManagedPool {
             );
         }
     }
-    async fn read_balance(&self, id: String) -> Completion {
+    async fn read_balance(&self, id: String, probe_reserves: bool) -> Completion {
         let result = self
             .store
-            .observe_managed_balance(
+            .observe_reserve_balance(
                 self.pool.clone(),
                 id.clone(),
                 self.base.clone(),
-                &CancellationToken::new(),
+                probe_reserves,
             )
             .await
-            .expect("the balance waiter was not cancelled")
             .result
             .map(|_| ());
         let retirement = self

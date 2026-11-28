@@ -292,14 +292,22 @@ impl Store {
         let mut result = Vec::new();
         for claim in claims {
             if let Some(id) = self.startup_claim_job(pool, claim)? {
-                let mut path = self.startup_path(&id)?;
+                let mut path = match self.startup_path(&id) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        let error = match error.downcast_ref::<rusqlite::Error>() {
+                            Some(rusqlite::Error::InvalidColumnType(_, column, _))
+                                if column == "target" =>
+                            {
+                                error.context(super::scheduling::FundingDecodeFailure)
+                            }
+                            _ => error,
+                        };
+                        return Err(self.scope_funding_decode_failure(&id, error)?.into());
+                    }
+                };
                 path.replaceable_completed = !path.destination_ready
-                    && super::reserve_replacement::replaceable_blocked_job(
-                        &self.db,
-                        pool,
-                        &claim.slot,
-                    )?
-                    .as_deref()
+                    && self.replaceable_blocked_job(pool, &claim.slot)?.as_deref()
                         == Some(id.as_str());
                 result.push(path);
             }

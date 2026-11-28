@@ -1,6 +1,6 @@
 //! One retained funding owner; observations never borrow the source backend.
 use super::*;
-use crate::rotation::store::{RefillTier, inventory::read_result};
+use crate::rotation::store::{RefillTier, ReserveRecoveryPolicy, inventory::read_result};
 use crate::rotation::store::{
     funding::FundingFacts,
     scheduling::{FundingStatusRequest, FundingWork, MalformedFunding},
@@ -133,10 +133,33 @@ struct ServingRefills {
     report_startup: bool,
     discovery_retry: Option<tokio::time::Instant>,
     health_retry: Option<tokio::time::Instant>,
+    reserve_recovery: (ReserveRecoveryPolicy, TickClock),
 }
 
 impl ServingRefills {
+    #[cfg(test)]
     fn new(deferred: Vec<String>, admitted: Vec<String>) -> Self {
+        Self::with_recovery(
+            deferred,
+            admitted,
+            (
+                ReserveRecoveryPolicy {
+                    timeout: 1_800,
+                    max_unresolved: 1,
+                },
+                TickClock {
+                    epoch: 0,
+                    started: tokio::time::Instant::now(),
+                },
+            ),
+        )
+    }
+
+    fn with_recovery(
+        deferred: Vec<String>,
+        admitted: Vec<String>,
+        reserve_recovery: (ReserveRecoveryPolicy, TickClock),
+    ) -> Self {
         Self {
             groups: deferred
                 .into_iter()
@@ -153,6 +176,7 @@ impl ServingRefills {
             report_startup: true,
             discovery_retry: None,
             health_retry: None,
+            reserve_recovery,
         }
     }
 
@@ -214,6 +238,8 @@ impl ServingRefills {
         let has_more = groups.next().is_some();
         let discover = self.discover;
         let report_startup = self.report_startup;
+        let (policy, clock) = self.reserve_recovery;
+        let epoch = clock.now();
         let RefillPage {
             eligible,
             states,
@@ -226,6 +252,8 @@ impl ServingRefills {
                     has_more,
                     discover,
                     report_startup,
+                    policy,
+                    epoch,
                 ))
             })
             .await?;
@@ -241,7 +269,7 @@ impl ServingRefills {
                 .or_else(|| tokio::time::Instant::now().checked_add(poll));
         }
         for (name, state) in states {
-            self.update_health(name, state, poll, &draw);
+            self.update_health(name, state, poll, epoch, &draw);
         }
         Ok(())
     }
@@ -251,10 +279,18 @@ impl ServingRefills {
         name: String,
         state: Result<crate::rotation::store::RefillReconciliation>,
         poll: std::time::Duration,
+        epoch: u64,
         draw: impl FnOnce(RefillTier) -> std::time::Duration,
     ) {
         let now = tokio::time::Instant::now();
         let reconciliation = state.and_then(|state| {
+            if let Some(due) = state.stall_due
+                && let Some(deadline) =
+                    now.checked_add(std::time::Duration::from_secs(due.saturating_sub(epoch)))
+            {
+                self.health_retry =
+                    Some(self.health_retry.map_or(deadline, |old| old.min(deadline)));
+            }
             if state.opened_vacancy {
                 self.groups.get_mut(&name).expect("admitted group").disarm();
             }
@@ -326,7 +362,9 @@ impl ServingRefills {
             busy = crate::rotation::store::inventory::transient_read(error),
             "Reserve reconciliation will retry after the funding poll interval"
         );
-        self.health_retry = self.health_retry.or_else(|| now.checked_add(poll));
+        if let Some(deadline) = now.checked_add(poll) {
+            self.health_retry = Some(self.health_retry.map_or(deadline, |old| old.min(deadline)));
+        }
     }
 
     async fn fill_due(
@@ -376,6 +414,8 @@ fn read_refill_page(
     has_more: bool,
     discover: bool,
     report_startup: bool,
+    policy: ReserveRecoveryPolicy,
+    epoch: u64,
 ) -> RefillPage {
     let deferred: Vec<_> = page
         .iter()
@@ -403,13 +443,14 @@ fn read_refill_page(
         {
             continue;
         }
-        let state = s.reconcile_refill(&name);
-        let busy = state.as_ref().is_ok_and(|state| {
-            state
+        let state = s.reconcile_refill_with_recovery(&name, epoch, policy);
+        let busy = match &state {
+            Ok(state) => state
                 .promotion_error
                 .as_ref()
-                .is_some_and(crate::rotation::store::database_busy)
-        });
+                .is_some_and(crate::rotation::store::database_busy),
+            Err(error) => crate::rotation::store::database_busy(error),
+        };
         states.push((name, state));
         // One contended write has already used the Store's busy
         // wait. Yield this turn before trying another promotion.
@@ -581,7 +622,8 @@ fn applicable_work(facts: &FundingFacts, new_funding_selected: bool) -> [bool; 4
         facts.status_needed(),
         !facts.provider_success
             && (facts.source_pending
-                || (!facts.claim_fulfilled
+                || (!facts.refund_reserve_released
+                    && !facts.claim_fulfilled
                     && (facts.recovery_due()
                         || new_funding_allowed
                         || facts.initial_credit_recorded))),
@@ -888,11 +930,12 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
             epoch: instant,
             started: tokio::time::Instant::now(),
         };
-        let (reader, health_after, mut allocation_groups) = {
+        let (reader, health_after, max_unresolved, mut allocation_groups) = {
             let backend = self.backend.lock().await;
             (
                 backend.observations(),
                 backend.swap_timeout_seconds(),
+                backend.max_unresolved_stalled_swaps(),
                 backend.allocation_groups(),
             )
         };
@@ -907,7 +950,17 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
         } else {
             Default::default()
         };
-        let mut refills = ServingRefills::new(deferred_groups, ordinary_groups);
+        let mut refills = ServingRefills::with_recovery(
+            deferred_groups,
+            ordinary_groups,
+            (
+                ReserveRecoveryPolicy {
+                    timeout: health_after,
+                    max_unresolved,
+                },
+                clock,
+            ),
+        );
         let draw = |tier| {
             use rand::RngExt;
             let range = match tier {
@@ -1383,9 +1436,10 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
             };
             (job, facts) = updated;
         }
-        if job
-            .started_at
-            .is_some_and(|started| clock.now().saturating_sub(started) >= health_after)
+        if !facts.refund_reserve_released
+            && job
+                .started_at
+                .is_some_and(|started| clock.now().saturating_sub(started) >= health_after)
             && !job.timed_out
         {
             let (id, operation) = (job.id.clone(), job.operation_id.clone());

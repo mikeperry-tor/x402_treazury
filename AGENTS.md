@@ -109,7 +109,16 @@ before changing estimation, polling, payment, funding, or recovery behavior.
   `REFUNDED` outcome. On scans triggered by other work, check the saved
   receiver of an expired attempt with a reported failure or refund. A
   confirmed source still requires a bound refund, source closure, and
-  confirmed receipt at the saved receiver. See the
+  confirmed receipt at the saved receiver for automatic retry.
+  Serving may release a stalled reserve slot within the configured unresolved
+  swap allowance. The original operation keeps its source and settlement work,
+  and the replacement uses a new reserve generation.
+  Offline `wallet recover --replace-reserve --operation-id UUID` may vacate the
+  exact enabled reserve generation owned by a current or archived managed
+  operation. Authenticate the local Store and preserve the displaced wallet,
+  accepted source work, and all settlement liabilities. The command cannot
+  allocate or fund a replacement. A released job cannot start a new source
+  calculation or first broadcast. See the
   [refund recovery policy](docs/wallet-rotation.md#refunds-state-and-recovery).
 - **Centralized outbound network policy:** All production outbound HTTP and gRPC
   constructors belong in `src/network.rs`. Preserve identity-bound transports,

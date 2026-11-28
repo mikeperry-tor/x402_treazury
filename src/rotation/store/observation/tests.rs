@@ -293,3 +293,58 @@ async fn stopping_while_begin_is_queued_drains_the_write_and_preserves_refresh_d
     drop(store);
     worker.await.unwrap();
 }
+
+#[tokio::test]
+async fn dropping_a_reserve_probe_releases_the_store_during_a_held_base_read() {
+    let (_dir, store, worker, wallets) = fixture();
+    let wallet = wallets[0].clone();
+    let id = wallet.clone();
+    let pool = store
+        .call(move |s| {
+            let pool = s.funding_jobs()?.remove(0).pool_id;
+            s.finish_balance(&pool, &id, Some(U256::ONE))?;
+            s.reconcile_refill_with_recovery(
+                "pool",
+                1,
+                crate::rotation::store::ReserveRecoveryPolicy {
+                    timeout: 60,
+                    max_unresolved: 1,
+                },
+            )?;
+            assert!(s.reserve_probe_query(&pool, &id, true)?.is_some());
+            Ok(pool)
+        })
+        .await
+        .unwrap();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let entered = started.clone();
+    let app = axum::Router::new().route(
+        "/",
+        axum::routing::post(move || {
+            let entered = entered.clone();
+            async move {
+                entered.notify_one();
+                std::future::pending::<axum::http::StatusCode>().await
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let caller = store.clone();
+    let observation = tokio::spawn(async move {
+        let base = crate::rotation::base::BaseRpc::new(&url).unwrap();
+        caller
+            .observe_reserve_balance(pool, wallet, base, true)
+            .await
+    });
+    started.notified().await;
+    observation.abort();
+    assert!(observation.await.is_err_and(|error| error.is_cancelled()));
+    drop(store);
+    tokio::time::timeout(std::time::Duration::from_secs(5), worker)
+        .await
+        .unwrap()
+        .unwrap();
+    server.abort();
+}

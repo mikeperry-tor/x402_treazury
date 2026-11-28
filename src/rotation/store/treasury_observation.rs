@@ -475,7 +475,7 @@ impl Store {
         if let Some(reason) = obstructed {
             if self.funding_restriction == super::super::restriction::FundingRestriction::Ordinary
                 && self.funding_permits.is_none()
-                && super::early_rotation::has_refill_vacancy(&self.db, pool_id)?
+                && self.has_refill_vacancy(pool_id)?
             {
                 return Ok(None);
             }
@@ -1308,6 +1308,7 @@ mod tests {
                 }),
             )
             .unwrap();
+        store.record_source_input_reconciliation(Some(Default::default()));
         crate::rotation::test_capacity::declare_and_allocate!(
             store,
             "policy_blocked",

@@ -600,9 +600,13 @@ refund before trying again. See
   Successful scans schedule the next recurring scan 60 seconds after completion;
   failures back off at 90, 180, and 300 seconds. Idle treasuries do not poll.
   See [wallet observation policy](wallet-rotation.md#wallet-observation-policy).
-- **`funding.swap_timeout_seconds`:** Default `1800` (from first durable
-  broadcast intent). Marks pool health degraded without abandoning accepted
-  work or authorizing a replacement swap.
+- **`funding.swap_timeout_seconds`:** Default `1800` from the first saved
+  broadcast intent. Marks pool health degraded while accepted work continues
+  and sets the minimum age for automatic release of a stalled reserve.
+- **`funding.max_unresolved_stalled_swaps`:** Default `1` per wallet group.
+  Limits automatic releases of stalled swaps with unsettled delivery. Set
+  `0` to disable these releases. See
+  [reserve replacement](wallet-rotation.md#early-rotation-and-refill-opportunities).
 - **`funding.quote_deadline_seconds`:** Default `1800`. Requests a quote window
   for preparation and disclosure independently of the Zcash SDK's block-height
   transaction expiry. Accepted deadlines and signed bytes remain immutable

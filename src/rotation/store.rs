@@ -13,6 +13,7 @@ mod preflight;
 #[cfg(test)]
 mod query_tests;
 mod refunds;
+pub(crate) use refunds::{RefundProbe, RefundReceipt};
 #[cfg(test)]
 mod rename_tests;
 pub(crate) mod retirement;
@@ -44,6 +45,7 @@ pub(crate) mod history;
 pub(crate) mod inventory;
 mod reporting;
 mod reserve_replacement;
+pub(crate) use reserve_replacement::ReserveRecoveryPolicy;
 pub(crate) mod source_reconciliation;
 pub use reporting::{BalancePointStatus, RetirementAccounting, RuntimeBalanceEvidence};
 pub mod preparation;
@@ -70,6 +72,7 @@ use zeroize::Zeroizing;
 
 mod qualification;
 pub use qualification::qualification_state;
+pub use reserve_replacement::ReserveRelease;
 
 const SCHEMA: &str = include_str!("store/schema.sql");
 #[derive(Serialize)]
@@ -85,6 +88,7 @@ pub struct Status {
     pub sync_complete: bool,
     pub treasury_operations: Vec<OperationStatus>,
     pub funding_jobs: Vec<funding::FundingJob>,
+    pub reserve_releases: Vec<ReserveRelease>,
 }
 /// Persisted observations, never an authorization to spend on their own.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -258,7 +262,8 @@ pub struct Store {
     // must be retried by this owner before they can obstruct startup.
     funding_conditions:
         std::collections::BTreeMap<String, (String, super::error::FundingCondition)>,
-    refund_observations: std::collections::BTreeMap<String, (i64, bool)>,
+    refund_observations: std::collections::BTreeMap<String, refunds::RefundSnapshot>,
+    reserve_recovery_policies: std::collections::BTreeMap<String, (String, ReserveRecoveryPolicy)>,
     group_gates: GroupGates,
     treasury_changes: std::sync::Arc<tokio::sync::Notify>,
     funding_changes: std::sync::Arc<tokio::sync::Notify>,
@@ -446,6 +451,8 @@ impl Store {
         source_reconciliation::initialize(&db)?;
         bootstrap_demand::initialize(&db)?;
         scheduling::initialize(&db)?;
+        direct_swap::initialize(&db)?;
+        reserve_replacement::initialize(&db)?;
         File::open(dir)?.sync_all()?;
         if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
             File::open(parent)?.sync_all()?;
@@ -459,6 +466,7 @@ impl Store {
             source_input_reconciliation: Some(Default::default()),
             funding_conditions: Default::default(),
             refund_observations: Default::default(),
+            reserve_recovery_policies: Default::default(),
             retirement_work: Default::default(),
             #[cfg(test)]
             inventory_failure: Default::default(),
@@ -530,6 +538,7 @@ impl Store {
             source_input_reconciliation: Some(Default::default()),
             funding_conditions: Default::default(),
             refund_observations: Default::default(),
+            reserve_recovery_policies: Default::default(),
             retirement_work: Default::default(),
             #[cfg(test)]
             inventory_failure: Default::default(),
@@ -553,6 +562,7 @@ impl Store {
         bootstrap_demand::initialize(&store.db)?;
         scheduling::initialize(&store.db)?;
         direct_swap::initialize(&store.db)?;
+        reserve_replacement::initialize(&store.db)?;
         if store.has_confirmed_source_for_reconciliation()? {
             store.record_source_input_reconciliation(None);
         }
@@ -847,18 +857,24 @@ impl Store {
             funding::initial_credit_recorded(&tx, wallet)?,
             "insufficient confirmed credit"
         );
-        let ready_pool = if new_reserve {
-            Some(
-                tx.query_row("SELECT pool_id FROM wallets WHERE id=?1", [wallet], |row| {
-                    row.get::<_, String>(0)
-                })?,
-            )
+        let ready_target = if new_reserve {
+            Some(tx.query_row(
+                "SELECT pool_id,address FROM wallets WHERE id=?1",
+                [wallet],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get_ref(1)?.as_str().ok().map(str::to_owned),
+                    ))
+                },
+            )?)
         } else {
             None
         };
         tx.commit()?;
-        if let Some(pool) = ready_pool {
-            self.note_refill_balance_change(&pool, true, false);
+        if let Some((pool, address)) = ready_target {
+            let usable_ready = self.usable_managed_signer(&pool, wallet, address.as_deref())?;
+            self.note_refill_balance_change(&pool, usable_ready, true);
         }
         Ok(())
     }
@@ -1289,6 +1305,11 @@ fn read_status(db: &Connection) -> Result<Status> {
     });
     let treasury_operations = reporting::read_operations(db)?;
     let funding_jobs = funding::read_jobs(db)?;
+    let reserve_releases = reserve_replacement::read_releases(db)?;
+    let released_jobs: std::collections::BTreeSet<_> = reserve_releases
+        .iter()
+        .map(|release| release.job_id.as_str())
+        .collect();
     for pool in &mut pools {
         pool.funding_degraded = pool
             .reserve_claims
@@ -1296,6 +1317,7 @@ fn read_status(db: &Connection) -> Result<Status> {
             .any(|c| c.blocked_funding_job_id.is_some())
             || funding_jobs.iter().any(|j| {
                 j.pool_id == pool.id
+                    && !released_jobs.contains(j.id.as_str())
                     && (j.timed_out
                         || matches!(
                             j.phase,
@@ -1308,6 +1330,7 @@ fn read_status(db: &Connection) -> Result<Status> {
         schema_version: 6,
         state_schema_version: version,
         funding_jobs,
+        reserve_releases,
         treasury_operations,
         sync_complete,
         sync,
@@ -1684,12 +1707,9 @@ impl Store {
             &tx,
             pool,
             &view,
-            self.evidence_namespace,
+            self,
             true,
-            retirement_allowed.then_some(RetirementChecks {
-                incompatible: &incompatible,
-            }),
-            &self.funding_changes,
+            retirement_allowed.then_some(&incompatible),
         )?;
         commit_chain_view(tx, pool, &view, &depleted, &mut self.retirement_work)?;
         self.note_refill_balance_change(
@@ -1786,12 +1806,9 @@ impl Store {
             &tx,
             pool,
             &view,
-            self.evidence_namespace,
+            self,
             false,
-            retirement_allowed.then_some(RetirementChecks {
-                incompatible: &incompatible,
-            }),
-            &self.funding_changes,
+            retirement_allowed.then_some(&incompatible),
         )?;
         commit_chain_view(tx, pool, &view, &depleted, &mut self.retirement_work)?;
         self.note_refill_balance_change(
@@ -1801,6 +1818,25 @@ impl Store {
         );
         self.notify_capacity_changed(pool);
         Ok(view)
+    }
+
+    fn write_chain_balance(
+        &self,
+        tx: &Connection,
+        wallet: &str,
+        balance: U256,
+        anchor: &super::base::Anchor,
+    ) -> Result<()> {
+        tx.execute(
+            "UPDATE wallets SET balance=?1,block_hash=?2,block_height=?3 WHERE id=?4",
+            params![
+                balance.to_string(),
+                anchor.hash,
+                i64::try_from(anchor.height)?,
+                wallet,
+            ],
+        )?;
+        Ok(())
     }
 
     /// Bind an operation's network identity before calculation; bindings are immutable.
@@ -2218,15 +2254,19 @@ impl Store {
         );
         if operation.attempts == 0 {
             self.require_operation_source_policy(id, "source_submission")?;
-            let job: Option<String> = self
-                .db
-                .query_row(
-                    "SELECT job_id FROM funding_progress WHERE operation_id=?1",
-                    [id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(job) = job {
+            if let Some(job) = funding::operation_job(&self.db, id)? {
+                let current: bool = self.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM funding_progress WHERE operation_id=?1 AND job_id=?2)",
+                    params![id,job], |row| row.get(0),
+                )?;
+                ensure!(
+                    current,
+                    "archived funding attempt cannot start source submission"
+                );
+                ensure!(
+                    !reserve_replacement::job_released(&self.db, &job)?,
+                    "released funding job cannot start source submission"
+                );
                 self.check_job_permit(&job)?;
                 ensure!(
                     capacity::funding_claim_present(&self.db, &job)?,
@@ -2253,8 +2293,11 @@ impl Store {
             .context("attempt overflow")?;
         let tx = self.db.transaction()?;
         tx.execute("UPDATE treasury_operations SET submission='BROADCAST_REQUESTED',attempts=?1 WHERE id=?2", params![attempt,id])?;
-        tx.execute("INSERT INTO funding_health(job_id,started_at) SELECT job_id,?2 FROM funding_progress WHERE operation_id=?1 ON CONFLICT(job_id) DO UPDATE SET started_at=COALESCE(started_at,excluded.started_at)",params![id,i64::try_from(now)?])?;
+        let managed = tx.execute("INSERT INTO funding_health(job_id,started_at) SELECT job_id,?2 FROM funding_progress WHERE operation_id=?1 ON CONFLICT(job_id) DO UPDATE SET started_at=COALESCE(started_at,excluded.started_at)",params![id,i64::try_from(now)?])? != 0;
         tx.commit()?;
+        if managed && attempt == 1 {
+            self.funding_changes.notify_one();
+        }
         Ok(attempt)
     }
     pub fn broadcast_result(&mut self, id: &str, attempt: i64, accepted: bool) -> Result<()> {
@@ -2302,21 +2345,16 @@ fn commit_chain_view(
     Ok(())
 }
 
-struct RetirementChecks<'a> {
-    incompatible: &'a std::collections::BTreeSet<String>,
-}
-
 fn apply_chain_view(
     tx: &Connection,
     pool: &str,
     view: &super::base::ChainView,
-    namespace: Uuid,
+    store: &Store,
     complete: bool,
-    retirement: Option<RetirementChecks<'_>>,
-    funding_changes: &tokio::sync::Notify,
+    retirement: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<ChainPublication> {
-    validate_chain_balances(tx, pool, view, namespace)?;
-    apply_chain_resolutions(tx, pool, view, namespace)?;
+    validate_chain_balances(tx, pool, view, store.evidence_namespace)?;
+    apply_chain_resolutions(tx, pool, view, store.evidence_namespace)?;
     let rows: Vec<(String, String, String)> = if complete {
         tx.prepare("SELECT id,role,target FROM wallets WHERE pool_id=?1 ORDER BY sequence")?
             .query_map([pool], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -2333,15 +2371,7 @@ fn apply_chain_view(
             })
             .collect::<rusqlite::Result<_>>()?
     };
-    publish_chain_balances(
-        tx,
-        pool,
-        view,
-        namespace,
-        retirement,
-        &rows,
-        funding_changes,
-    )
+    publish_chain_balances(tx, pool, view, store, retirement, &rows)
 }
 
 fn validate_chain_balances(
@@ -2456,10 +2486,9 @@ fn publish_chain_balances(
     tx: &Connection,
     pool: &str,
     view: &super::base::ChainView,
-    namespace: Uuid,
-    retirement: Option<RetirementChecks<'_>>,
+    store: &Store,
+    retirement: Option<&std::collections::BTreeSet<String>>,
     rows: &[(String, String, String)],
-    funding_changes: &tokio::sync::Notify,
 ) -> Result<ChainPublication> {
     let mut depleted = ChainPublication::default();
     for (id, role, _target) in rows {
@@ -2467,51 +2496,50 @@ fn publish_chain_balances(
             ensure!(role == "RETIRED", "incomplete Base view");
             continue;
         };
-        let previous: String =
-            tx.query_row("SELECT balance FROM wallets WHERE id=?1", [id], |r| {
-                r.get(0)
-            })?;
+        let previous = tx.query_row("SELECT balance FROM wallets WHERE id=?1", [id], |row| {
+            balances::advisory_balance(row, 0)
+        })?;
         depleted.refill_balance_changed |=
-            matches!(role.as_str(), "ACTIVE" | "READY") && amount(&previous).ok() != Some(*balance);
-        if *balance == U256::ZERO
-            && amount(&previous)
-                .ok()
-                .is_some_and(|value| value > U256::ZERO)
-        {
+            matches!(role.as_str(), "ACTIVE" | "READY") && previous != Some(*balance);
+        if *balance == U256::ZERO && previous.is_some_and(|value| value > U256::ZERO) {
             depleted.depleted.push(id.clone());
         }
-        tx.execute(
-            "UPDATE wallets SET balance=?1,block_hash=?2,block_height=?3 WHERE id=?4",
-            params![
-                balance.to_string(),
-                view.observations
-                    .get(id)
-                    .map_or(&view.anchor.hash, |observation| &observation
-                        .confirmed
-                        .anchor
-                        .hash),
-                i64::try_from(
-                    view.observations
-                        .get(id)
-                        .map_or(view.anchor.height, |observation| observation
-                            .confirmed
-                            .anchor
-                            .height)
-                )?,
-                id
-            ],
+        let observation = view.observations.get(id);
+        store.write_chain_balance(
+            tx,
+            id,
+            *balance,
+            observation.map_or(&view.anchor, |observation| &observation.confirmed.anchor),
         )?;
         if let Some(certificate) = view.balance_certificates.get(id) {
-            let support = evidence::check_balance(tx, namespace, certificate)?;
-            depleted.reserve_became_ready |= funding::publish_observed_credit(
+            let support = evidence::check_balance(tx, store.evidence_namespace, certificate)?;
+            if funding::publish_observed_credit(
                 tx,
                 id,
                 support.observation.available(),
-                funding_changes,
-            )?;
-            if let Some(checks) = retirement.as_ref()
-                && !checks.incompatible.contains(id)
-                && capacity::retire_with_support(tx, pool, id, &support, super::base::now()?)?
+                &store.funding_changes,
+            )? {
+                depleted.refill_balance_changed = true;
+                let address: Option<String> = tx
+                    .query_row("SELECT address FROM wallets WHERE id=?1", [id], |row| {
+                        Ok(row.get_ref(0)?.as_str().ok().map(str::to_owned))
+                    })
+                    .optional()?
+                    .flatten();
+                if store.usable_managed_signer(pool, id, address.as_deref())? {
+                    depleted.reserve_became_ready = true;
+                }
+            }
+            if let Some(incompatible) = retirement
+                && !incompatible.contains(id)
+                && capacity::retire_with_verified_delivery(
+                    tx,
+                    pool,
+                    id,
+                    &support,
+                    super::base::now()?,
+                    || store.wallet_retirement_delivery_pending(id),
+                )?
             {
                 let tolerance: String = tx.query_row(
                     "SELECT retirement_tolerance FROM pools WHERE id=?1",
@@ -2567,7 +2595,7 @@ fn publish_chain_balances(
                 tx,
                 id,
                 support.observation.available(),
-                funding_changes,
+                &store.funding_changes,
             )?;
         }
     }

@@ -105,6 +105,9 @@ pub trait FundingBackend: Send + 'static {
     fn swap_timeout_seconds(&self) -> u64 {
         1800
     }
+    fn max_unresolved_stalled_swaps(&self) -> u32 {
+        1
+    }
     fn quote_prerequisite(
         &mut self,
         job: &FundingJob,
@@ -138,6 +141,7 @@ pub trait FundingBackend: Send + 'static {
 }
 // Scheduling tests supply an epoch; elapsed work advances that same clock.
 // Every authority decision reads it again after awaited work.
+#[derive(Clone, Copy)]
 struct TickClock {
     epoch: u64,
     started: tokio::time::Instant,
@@ -369,6 +373,7 @@ impl<B: FundingBackend> FundingWorker<B> {
             })
             .await?;
         if original.provider_success
+            || (original.refund_reserve_released && !original.source_pending)
             || (original.claim_fulfilled
                 && !original.source_pending
                 && original.source_submission.is_none())
@@ -691,6 +696,9 @@ impl FundingBackend for Backend {
 
     fn swap_timeout_seconds(&self) -> u64 {
         self.funding.swap_timeout_seconds
+    }
+    fn max_unresolved_stalled_swaps(&self) -> u32 {
+        self.funding.max_unresolved_stalled_swaps
     }
     async fn quote_prerequisite(&mut self, job: &FundingJob) -> Result<QuoteRequest> {
         self.require_auto_funding()?;

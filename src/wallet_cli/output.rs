@@ -164,6 +164,14 @@ pub(super) fn status(
         )
         .unwrap();
     }
+    for release in &status.reserve_releases {
+        writeln!(
+            text,
+            "Reserve released ({}) for operation {} and funding job {}.",
+            release.kind, release.operation_id, release.job_id
+        )
+        .unwrap();
+    }
     for job in &status.funding_jobs {
         use crate::rotation::store::funding::FundingPhase;
         let progress = match job.phase {

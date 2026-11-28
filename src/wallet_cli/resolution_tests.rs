@@ -27,6 +27,10 @@ fn command_value(command: Command) -> Value {
             json!({"kind":"reconcile","config":meta_config,"operation":operation_id,"rebroadcast":rebroadcast})
         }
         Command::Recover { meta_config } => json!({"kind":"recover","config":meta_config}),
+        Command::ReplaceReserve {
+            meta_config,
+            operation_id,
+        } => json!({"kind":"replace-reserve","config":meta_config,"operation":operation_id}),
         Command::RecoverExpired {
             meta_config,
             operation_id,
@@ -198,6 +202,15 @@ fn configured_actions_return_exact_arguments_before_general_state_access() {
             json!({"kind":"recover","config":"deployment.toml"}),
         ),
         (
+            vec![
+                "recover",
+                "--replace-reserve",
+                "--operation-id",
+                "A97B577B-4254-42E7-81A4-94B423BFA6A1",
+            ],
+            json!({"kind":"replace-reserve","config":"deployment.toml","operation":"a97b577b-4254-42e7-81a4-94b423bfa6a1"}),
+        ),
+        (
             vec!["recover-expired", "--operation-id", "operation"],
             json!({"kind":"recover-expired","config":"deployment.toml","operation":"operation"}),
         ),
@@ -210,6 +223,41 @@ fn configured_actions_return_exact_arguments_before_general_state_access() {
         args.extend(["--config", "deployment.toml"]);
         assert_eq!(resolved(dir.path(), &args), json!({"ok":expected}));
         assert!(!dir.path().join("absent").exists());
+    }
+}
+
+#[test]
+fn reserve_replacement_requires_both_flags_and_a_uuid() {
+    use clap::error::ErrorKind;
+
+    let operation_id = "a97b577b-4254-42e7-81a4-94b423bfa6a1";
+    for (flags, expected) in [
+        (
+            vec!["--replace-reserve"],
+            ErrorKind::MissingRequiredArgument,
+        ),
+        (
+            vec!["--operation-id", operation_id],
+            ErrorKind::MissingRequiredArgument,
+        ),
+        (
+            vec!["--replace-reserve", "--operation-id", "invalid"],
+            ErrorKind::ValueValidation,
+        ),
+        (
+            vec![
+                "--replace-reserve",
+                "--operation-id",
+                operation_id,
+                "--rebroadcast",
+            ],
+            ErrorKind::UnknownArgument,
+        ),
+    ] {
+        let error = WalletArgs::try_parse_from(["wallet", "recover"].into_iter().chain(flags))
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), expected, "{error}");
     }
 }
 
@@ -617,6 +665,12 @@ fn external_policy_replaces_embedded_network_and_survives_wallet_reloads() {
     for action in [
         vec!["sync"],
         vec!["recover"],
+        vec![
+            "recover",
+            "--replace-reserve",
+            "--operation-id",
+            "a97b577b-4254-42e7-81a4-94b423bfa6a1",
+        ],
         vec!["recover-expired", "--operation-id", "unfunded"],
         vec!["reconcile", "--operation-id", "unfunded"],
     ] {
@@ -640,6 +694,65 @@ fn external_policy_replaces_embedded_network_and_survives_wallet_reloads() {
         assert_eq!(executed["default_install"], "ok");
         assert!(!dir.path().join("absent").exists());
     }
+}
+
+#[test]
+fn release_reserve_authenticates_state_without_loading_network_or_funding() {
+    use crate::rotation::store::{AllocationKind, Store};
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let key = dir.path().join("key");
+    let mut store = Store::create(&state, &key, 1, b"opaque snapshot fixture").unwrap();
+    let id = store.id().to_owned();
+    let pool = store
+        .ensure_capacity_group(
+            "pool",
+            &crate::rotation::test_capacity::small_reserve("2"),
+            Some(alloy_primitives::U256::ONE),
+            0,
+        )
+        .unwrap();
+    store
+        .allocate_capacity_kind(&pool, AllocationKind::Small, true)
+        .unwrap();
+    let job = store.funding_jobs().unwrap().remove(0);
+    std::fs::write(dir.path().join("deployment.toml"), format!(
+        "version=1\n[treasury]\nid='{id}'\nstate_dir='state'\nkey_file='key'\nindexer_url_env='MISSING_INDEXER'\n[funding]\nauto_fund=false\n[network]\nmode='tor'\n"
+    )).unwrap();
+    let args = [
+        "recover",
+        "--replace-reserve",
+        "--operation-id",
+        &job.operation_id,
+        "--config",
+        "deployment.toml",
+        "--network-config",
+        "unavailable.toml",
+    ];
+    let run = || {
+        resolve_in(
+            dir.path(),
+            &args,
+            &[("X402_RESOLUTION_EXECUTE", "1")],
+            false,
+            true,
+        )
+    };
+    assert_eq!(run()["result"]["error"], "state_in_use");
+    assert!(store.status().unwrap().reserve_releases.is_empty());
+    drop(store);
+
+    let executed = run();
+    assert_eq!(executed["result"]["ok"]["executed"], true);
+    assert_eq!(executed["default_install"], "ok");
+    let status = crate::rotation::store::status(&state).unwrap();
+    assert_eq!(status.snapshot_revision, 1);
+    assert_eq!(status.funding_jobs.len(), 1);
+    assert!(status.treasury_operations.is_empty());
+    assert_eq!(status.reserve_releases[0].operation_id, job.operation_id);
+    assert_eq!(status.reserve_releases[0].kind, "manual");
+    assert!(status.pools[0].reserve_claims[0].wallet_id.is_none());
 }
 
 #[test]

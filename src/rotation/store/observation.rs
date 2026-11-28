@@ -152,7 +152,7 @@ impl StoreHandle {
         wallet: String,
         base: super::super::base::BaseRpc,
     ) -> BalanceObservation {
-        self.run_balance_observation(pool, wallet, base, CancellationToken::new())
+        self.run_balance_observation(pool, wallet, base, CancellationToken::new(), None)
             .await
             .expect("the balance owner was not cancelled")
     }
@@ -166,7 +166,22 @@ impl StoreHandle {
     ) -> Option<BalanceObservation> {
         let stop = stop.child_token();
         let _cancel_waiter = stop.clone().drop_guard();
-        self.run_balance_observation(pool, wallet, base, stop).await
+        self.run_balance_observation(pool, wallet, base, stop, None)
+            .await
+    }
+
+    pub(crate) async fn observe_reserve_balance(
+        &self,
+        pool: String,
+        wallet: String,
+        base: super::super::base::BaseRpc,
+        probe_ready: bool,
+    ) -> BalanceObservation {
+        let stop = CancellationToken::new();
+        let _cancel_waiter = stop.clone().drop_guard();
+        self.run_balance_observation(pool, wallet, base, stop, Some(probe_ready))
+            .await
+            .expect("the balance owner was not cancelled")
     }
 
     async fn run_balance_observation(
@@ -175,12 +190,14 @@ impl StoreHandle {
         wallet: String,
         base: super::super::base::BaseRpc,
         stop: CancellationToken,
+        reserve_probe: Option<bool>,
     ) -> Option<BalanceObservation> {
         let store = self.clone();
-        let task =
-            tokio::spawn(
-                async move { store.observe_balance_until(pool, wallet, base, &stop).await },
-            );
+        let task = tokio::spawn(async move {
+            store
+                .observe_balance_until(pool, wallet, base, &stop, reserve_probe)
+                .await
+        });
         match task.await {
             Ok(observation) => observation,
             Err(error) => Some(BalanceObservation {
@@ -198,6 +215,7 @@ impl StoreHandle {
         wallet: String,
         base: super::super::base::BaseRpc,
         stop: &CancellationToken,
+        reserve_probe: Option<bool>,
     ) -> Option<BalanceObservation> {
         let mut observation = tokio::select! {
             biased;
@@ -220,13 +238,20 @@ impl StoreHandle {
         }
         let (group, id) = (pool.clone(), wallet.clone());
         let result = match self
-            .call_retrying(move |s| s.begin_balance(&group, &id))
+            .call_retrying(move |s| {
+                let query = if let Some(probe_ready) = reserve_probe {
+                    s.reserve_probe_query(&group, &id, probe_ready)?
+                } else {
+                    None
+                };
+                Ok((s.begin_balance(&group, &id)?, query))
+            })
             .await
         {
-            Ok(address) => tokio::select! {
+            Ok((address, query)) => tokio::select! {
                 biased;
                 _ = stop.cancelled() => return None,
-                result = base.current_balance(&address) => result,
+                result = self.acquire_balance(&base, &pool, &wallet, &address, query) => result,
             },
             Err(error) if error.is::<super::balances::AdvisoryIdentityUnavailable>() => Err(error),
             Err(error) => Err(error.context(BalanceStoreUnavailable)),
@@ -271,5 +296,40 @@ impl StoreHandle {
                 .and(result),
             next_due: observation.due,
         })
+    }
+    async fn acquire_balance(
+        &self,
+        base: &super::super::base::BaseRpc,
+        pool: &str,
+        wallet: &str,
+        address: &str,
+        query: Option<super::super::base::ChainQuery>,
+    ) -> Result<U256> {
+        let Some(query) = query else {
+            return base.current_balance(address).await;
+        };
+        let view = base.view(query).await;
+        let gate = self.group_gate(pool).context(BalanceStoreUnavailable)?;
+        let (pool, wallet) = (pool.to_owned(), wallet.to_owned());
+        let guard = Arc::new(gate.lock_owned().await);
+        self.call_with_guard(guard, move |s| match view {
+            Ok(view) => {
+                let published = s
+                    .publish_reserve_probe(&pool, &wallet, view)
+                    .context(BalanceStoreUnavailable)?;
+                let value = *published
+                    .balances
+                    .get(&wallet)
+                    .context(BalanceStoreUnavailable)?;
+                s.funding_changes.notify_one();
+                Ok(value)
+            }
+            Err(error) => {
+                s.record_base_failure(&error)
+                    .context(BalanceStoreUnavailable)?;
+                Err(error)
+            }
+        })
+        .await
     }
 }

@@ -1125,7 +1125,7 @@ fn retirement_compatible(
             .is_some_and(|view| &view.latest.anchor == older_tip)
 }
 
-fn bump_generation(db: &Connection, kind: &str, scope: &str) -> Result<()> {
+pub(super) fn bump_generation(db: &Connection, kind: &str, scope: &str) -> Result<()> {
     let next = generation(db, kind, scope)?
         .checked_add(1)
         .context("evidence generation exhausted")?;
@@ -1216,44 +1216,47 @@ impl Store {
             .balance_certificates
             .get(wallet)
             .context("missing verified funding evidence")?;
-        let tx = self
-            .db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.db,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         if let Some((job, operation)) = operation {
             let bound: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM funding_jobs f JOIN funding_progress j ON j.job_id=f.id WHERE f.id=?1 AND f.wallet_id=?2 AND j.operation_id=?3)",params![job,wallet,operation],|r|r.get(0))?;
             ensure!(bound, "funding operation binding changed");
         }
         let support = check_balance(&tx, self.evidence_namespace, certificate)?;
-        let (pool, role, previous): (String, String, Option<U256>) = tx.query_row(
-            "SELECT pool_id,role,balance FROM wallets WHERE id=?1",
-            [wallet],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get_ref(2)?
-                        .as_str()
-                        .ok()
-                        .and_then(|balance| amount(balance).ok()),
-                ))
-            },
-        )?;
+        let (pool, role, previous, address): (String, String, Option<U256>, Option<String>) = tx
+            .query_row(
+                "SELECT pool_id,role,balance,address FROM wallets WHERE id=?1",
+                [wallet],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        balances::advisory_balance(row, 2)?,
+                        row.get_ref(3)?.as_str().ok().map(str::to_owned),
+                    ))
+                },
+            )?;
         let available = support.observation.available();
-        tx.execute(
-            "UPDATE wallets SET balance=?2,block_hash=?3,block_height=?4 WHERE id=?1",
-            params![
-                wallet,
-                available.to_string(),
-                support.observation.confirmed.anchor.hash,
-                i64::try_from(support.observation.confirmed.anchor.height)?
-            ],
+        self.write_chain_balance(
+            &tx,
+            wallet,
+            available,
+            &support.observation.confirmed.anchor,
         )?;
         let reserve_became_ready =
             super::funding::publish_observed_credit(&tx, wallet, available, &self.funding_changes)?;
         tx.commit()?;
         let refill_changed =
             matches!(role.as_str(), "ACTIVE" | "READY") && previous != Some(available);
-        self.note_refill_balance_change(&pool, reserve_became_ready, refill_changed);
+        let usable_ready = reserve_became_ready
+            && self.usable_managed_signer(&pool, wallet, address.as_deref())?;
+        self.note_refill_balance_change(
+            &pool,
+            usable_ready,
+            refill_changed || reserve_became_ready,
+        );
         Ok(support)
     }
 }

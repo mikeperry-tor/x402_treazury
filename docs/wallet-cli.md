@@ -265,6 +265,9 @@ authority; `wallet recover` itself never quotes, prepares, or broadcasts funds.
 # Assess and run one recovery pass (prints JSON: recovered, waiting, operator_required, check_failed):
 x402_treazury wallet recover --config deployment.toml
 
+# Release the reserve bound to a current or archived managed operation (prints JSON):
+x402_treazury wallet recover --config deployment.toml --replace-reserve --operation-id UUID
+
 # Reconcile one source transaction by operation ID (read-only lookup and sync; prints JSON):
 x402_treazury wallet reconcile --config deployment.toml --operation-id UUID
 
@@ -281,6 +284,13 @@ x402_treazury wallet recover-expired --config deployment.toml --operation-id UUI
   submissions, and reports damaged metadata or unrecoverable records as
   `operator_required`. Run `wallet bootstrap` or `serve` afterward to continue
   funding.
+- **`wallet recover --replace-reserve`:** Stop serving and supply a current or
+  archived managed operation ID. The command authenticates the local wallet and
+  releases the job's exact reserve slot, even if auto-funding is paused or the
+  backends are unavailable. Serving can fund the vacancy after restart when
+  auto-funding is enabled. Both swaps can settle and consume treasury funds.
+  JSON reports `released`, `already_released`, or `acknowledged` for a prior
+  automatic release. See [refund recovery](wallet-rotation.md#refunds-state-and-recovery).
 - **`wallet reconcile`:** Derives txid and signed expiry from authenticated
   original bytes (even if plaintext projections are stale). Confirms via SDK
   scan at configured depth; `--rebroadcast` resubmits only the identical saved
@@ -365,7 +375,7 @@ Output schema versions are independent of database schema 23, SDK wallet format
 
 | Command or output | JSON `schema_version` | Key fields |
 | --- | --- | --- |
-| `wallet status --json` | `6` | `state_schema_version: 23`, per-pool `reserve_claims`, `payment_limit_atomic`, `retirement_tolerance_atomic`, `retirement_accounting`, `funding_jobs` (`provider_observed_at`, `selected_output`, `accepted_output`), `treasury_operations`, `sync_complete` |
+| `wallet status --json` | `6` | `state_schema_version: 23`, per-pool `reserve_claims`, `payment_limit_atomic`, `retirement_tolerance_atomic`, `retirement_accounting`, `funding_jobs` (`provider_observed_at`, `selected_output`, `accepted_output`), `treasury_operations`, `reserve_releases`, `sync_complete` |
 | `wallet bootstrap --json` | `3` | `serving_ready_groups`, `inventory_ready_groups`, `captured_completed_groups`, `incomplete_captured_jobs` |
 | Qualification lifecycle observations | `2` | Independent qualification evidence schema |
 
