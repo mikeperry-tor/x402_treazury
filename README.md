@@ -48,7 +48,7 @@ custom financial limits on all of these transactions.
 > Each wallet funds multiple API calls before rotating, and
 > identifying request contents can also link activity across wallet rotations.
 > To reduce linkability on the same wallet, `x402_treazury` sizes the
-> USDC wallets based on your maximim allowed payment size. To reduce
+> USDC wallets based on your maximum allowed payment size. To reduce
 > content linkability across unrelated topics, bind independent wallet
 > groups to separate API collections, as in the
 > [Research Desk](./README_ADVANCED.md#research-desk-walkthrough) example
