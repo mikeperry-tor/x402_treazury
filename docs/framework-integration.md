@@ -72,8 +72,7 @@ whether the command completed.
 
 | Level | Source result |
 | --- | --- |
-| `ERROR` | Warming cannot acquire or accept a selected remote catalog. The source entry includes a failure reason. |
-| `WARN` | The catalog is accepted with reduced or empty tool coverage, discarded overrides, unavailable optional pricing, or incomplete cache storage. |
+| `WARN` | Warming cannot acquire or accept a selected remote catalog (the source entry includes a failure reason), or accepts it with reduced or empty tool coverage, discarded overrides, unavailable optional pricing, or incomplete cache storage. |
 | `INFO` | The source finishes with no degradation in the summary. |
 
 The command also logs start and completion at `INFO`. Completion follows

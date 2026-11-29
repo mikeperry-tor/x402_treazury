@@ -1408,10 +1408,13 @@ async fn catalog_relay_diagnostics_identify_each_failure_and_fallback_outcome() 
                 "source=\"fixture_source\"".into(),
                 "possible_submission=true".into(),
                 "catalog is unavailable".into(),
-                "do not automatically repeat".into(),
             ] {
                 assert!(warning.contains(&expected), "missing {expected}: {warning}");
             }
+            assert!(
+                !warning.contains("do not automatically repeat"),
+                "{warning}"
+            );
             if service_status.is_some() || advanced {
                 assert!(warning.contains("http_status=503"), "{warning}");
             }
@@ -1614,4 +1617,34 @@ async fn uncertain_failures_exhaust_the_authored_list_and_preserve_all_possible_
         (2, true),
     ]);
     assert_eq!(state.lock().await.outcomes.len(), 3);
+}
+
+#[test]
+fn catalog_contract_uses_blocking_status_for_relay_advancement() {
+    let decoded = |status| adapters::Decoded {
+        status,
+        headers: reqwest::header::HeaderMap::new(),
+        body: Vec::new(),
+        final_url: reqwest::Url::parse(TARGET).unwrap(),
+        delivery_failed: false,
+        truncated: false,
+    };
+    for status in [402, 404, 410, 422] {
+        assert!(
+            matches!(
+                Contract::Catalog.decision(&decoded(status)),
+                sequence::Decision::Terminal(_)
+            ),
+            "catalog status {status} must be terminal"
+        );
+    }
+    for status in [401, 405, 406, 407, 409, 417, 421, 423, 428, 451, 503] {
+        assert!(
+            matches!(
+                Contract::Catalog.decision(&decoded(status)),
+                sequence::Decision::Next("http_status")
+            ),
+            "catalog status {status} must advance"
+        );
+    }
 }

@@ -1806,7 +1806,7 @@ trusted_ca_files=[{:?}]
     assert_eq!(events.len(), 2, "{stderr}");
     for (index, event) in events.iter().enumerate() {
         for field in [
-            "ERROR",
+            "WARN",
             "status=\"unavailable\"",
             "reason=\"http_status\"",
             "http_status=502",
@@ -1819,6 +1819,7 @@ trusted_ca_files=[{:?}]
             "{stderr}"
         );
     }
+    assert!(!stderr.contains("ERROR"), "{stderr}");
     for forbidden in [
         "PRIVATE_UPSTREAM_RESPONSE_SENTINEL",
         "stack backtrace",

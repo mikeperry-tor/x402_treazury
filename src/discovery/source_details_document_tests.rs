@@ -522,7 +522,7 @@ async fn paid_document_fixture() {
                     "/paid-help" | "/paid-invalid" | "/relayed-402" | "/retained"
                     | "/openapi.json" | "/llms.txt" => StatusCode::FORBIDDEN.into_response(),
                     "/.well-known/openapi.json" | "/gone" => StatusCode::GONE.into_response(),
-                    "/.well-known/x402" => StatusCode::UNAUTHORIZED.into_response(),
+                    "/.well-known/x402" => StatusCode::UNPROCESSABLE_ENTITY.into_response(),
                     "/swagger.json" => {
                         ([("content-type", "application/json")], "not JSON").into_response()
                     }
@@ -710,7 +710,7 @@ async fn paid_document_fixture() {
     let probe_logs = &all_logs[explicit_logs.len()..];
     assert!(!probe_logs.contains("WARN"), "{probe_logs}");
     assert!(!probe_logs.contains("INFO"), "{probe_logs}");
-    for status in [401, 403, 404, 410] {
+    for status in [403, 404, 410, 422] {
         assert!(
             probe_logs.lines().any(|line| line.contains("DEBUG")
                 && line.contains(&format!("http_status={status}"))

@@ -200,7 +200,7 @@ async fn origin(
         "body-stall" => stalled(StatusCode::OK),
         "body-reset" => interrupted(StatusCode::OK),
         "terminal404-stall" => stalled(StatusCode::NOT_FOUND),
-        "terminal401-reset" => interrupted(StatusCode::UNAUTHORIZED),
+        "terminal410-reset" => interrupted(StatusCode::GONE),
         "recover" if fixture.events(&case).len() == 1 => StatusCode::FORBIDDEN.into_response(),
         "recover" => ([("content-type", "text/plain")], "origin recovered").into_response(),
         "header-stall" => std::future::pending().await,
@@ -874,7 +874,7 @@ async fn fixture(mode: &str) {
             assert!(encoded["headers"].get("payment-signature").is_none());
             assert!(encoded["headers"].get("authorization").is_none());
         }
-        for status in [401, 404, 405, 410, 422, 302, 307] {
+        for status in [404, 410, 422, 302, 307] {
             let kind = format!("status{status}");
             assert!(client.execute_response(route(method, &kind)).await.is_err());
             let events = fixture.events(&format!("{method}-{kind}"));
@@ -986,7 +986,7 @@ async fn fixture(mode: &str) {
                 "unsigned transport failures use the shared count before fallback"
             );
         }
-        for kind in ["terminal404-stall", "terminal401-reset"] {
+        for kind in ["terminal404-stall", "terminal410-reset"] {
             let progress = SubmissionProgress::default();
             assert!(
                 timed

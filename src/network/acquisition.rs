@@ -3,17 +3,36 @@ use super::{HttpTransport, NetworkContext, RetryAfter, SelectionPolicy};
 use reqwest::{StatusCode, header::HeaderMap};
 use std::{future::Future, sync::Arc};
 
-/// Static discovery preserves its broader remote HTTP/content fallback contract.
-/// Runtime documents and API reads fall back only after blocking delivery failures.
+/// Static discovery allows paid fallback on complete non-catalog content (such
+/// as HTML challenge pages). Runtime documents and API reads fall back only on
+/// blocking delivery failures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FallbackPolicy {
     RemoteFailures,
     BlockingFailures,
 }
 
-/// Runtime fallback is broader than the explicit fresh-origin retry status set.
+/// HTTP statuses eligible for paid relay fallback and relay-list advancement.
+/// Broader than `eligible_retry_status` (unsigned fresh-Tor-circuit retries):
+///
+/// - `400`, `403`, `408`, `429`, `500..=599`: standard blocking, rate-limit,
+///   timeout, and server or edge errors (including CDN `520`-`530`).
+/// - `451`: geo-blocking by Tor exit or relay jurisdiction.
+/// - `405`, `406`, `409`: commonly returned by WAFs and bot-protection rules
+///   (such as Cloudflare Bot Fight Mode, ModSecurity, or custom DNSRBLs).
+/// - `401`, `407`: occasionally returned by IP or WAF gates and intermediary
+///   proxy auth challenges on unauthenticated endpoints.
+/// - `417`, `421`, `423`, `428`: proxy `Expect` handling, CDN HTTP/2 edge
+///   misrouting, custom rate-limit locks, and bot-challenge precondition gates.
+///
+/// Definitive non-blocking client errors (`402`, `404`, `410`, `422`, and
+/// request-shape `4xx`) remain terminal and never pay a relay.
 pub(crate) fn blocking_status(status: u16) -> bool {
-    matches!(status, 400 | 403 | 408 | 429 | 500..=599)
+    matches!(
+        status,
+        400 | 401 | 403 | 405 | 406 | 407 | 408 | 409 | 417 | 421 | 423 | 428 | 429 | 451 | 500
+            ..=599
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,13 +79,13 @@ impl Failure {
         error: anyhow::Error,
         status: StatusCode,
         headers: &HeaderMap,
-        policy: FallbackPolicy,
+        _policy: FallbackPolicy,
     ) -> Self {
         Self {
             error,
             kind: FailureKind::HttpStatus(status),
             retry: super::eligible_retry_status(status),
-            fallback: policy == FallbackPolicy::RemoteFailures || blocking_status(status.as_u16()),
+            fallback: blocking_status(status.as_u16()),
             retry_after: super::parse_retry_after(status, headers).map(RetryAfter::after),
         }
     }
@@ -325,14 +344,25 @@ mod tests {
             let failure = status(code, FallbackPolicy::BlockingFailures);
             assert!(failure.retry && failure.fallback, "{code}");
         }
-        for code in [501, 505, 520] {
-            let failure = status(code, FallbackPolicy::BlockingFailures);
-            assert!(!failure.retry && failure.fallback, "{code}");
+        for code in [
+            401, 405, 406, 407, 409, 417, 421, 423, 428, 451, 501, 505, 520,
+        ] {
+            for policy in [
+                FallbackPolicy::BlockingFailures,
+                FallbackPolicy::RemoteFailures,
+            ] {
+                let failure = status(code, policy);
+                assert!(!failure.retry && failure.fallback, "{code}");
+            }
         }
-        for code in [200, 204, 206, 302, 401, 402, 404, 405, 410, 422] {
-            let failure = status(code, FallbackPolicy::BlockingFailures);
-            assert!(!failure.retry && !failure.fallback, "{code}");
-            assert!(status(code, FallbackPolicy::RemoteFailures).fallback);
+        for code in [200, 204, 206, 302, 402, 404, 410, 422] {
+            for policy in [
+                FallbackPolicy::BlockingFailures,
+                FallbackPolicy::RemoteFailures,
+            ] {
+                let failure = status(code, policy);
+                assert!(!failure.retry && !failure.fallback, "{code}");
+            }
         }
         for policy in [
             FallbackPolicy::RemoteFailures,

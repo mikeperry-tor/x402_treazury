@@ -107,12 +107,28 @@ followed by ordered paid relay fallback (`[relay_fallback.relays]` `GET`,
 - **Categories:** `source_discovery` (default `true`), `provider_metadata`
   (default `true`), and `api_requests` (default `false`). Mixed workflows
   classify each request by trusted purpose rather than method or hostname.
-- **Origin handoff:** Direct mode hands off after 1 origin attempt, Tor mode
-  hands off after exhausting its configured scopes on retryable failures, and
-  HTTP `501`, `505`, and `520` hand off immediately without fresh Tor retries.
-  Local policy, destination, and size errors, unsolicited `206` on complete
-  catalogs, and terminal `4xx` never pay a relay. Built-in directory reads
-  require [complete results](agent-sources.md#external-directory-matching).
+- **Origin handoff and blocking statuses:** Direct mode hands off after 1
+  origin attempt, and Tor mode hands off after exhausting its configured scopes
+  on retryable failures (`400`, `403`, `408`, `429`, `500`, `502`, `503`, and
+  `504`). Paid relay fallback and relay-list advancement share a broader
+  blocking-status set across catalogs, documents, directories, searches, and
+  opt-in API calls:
+  - `400`, `403`, `408`, `429`, and `500`-`599`: standard blocking, rate-limit,
+    timeout, and server or CDN edge errors (including `501`, `505`, and
+    `520`-`530`, which hand off immediately without extra Tor retries).
+  - `451`: geo-blocking by Tor exit or relay jurisdiction.
+  - `405`, `406`, and `409`: commonly returned by WAFs, bot-protection rules,
+    and custom DNSRBLs.
+  - `401` and `407`: occasionally returned by IP or WAF gates and intermediary
+    proxy authentication challenges.
+  - `417`, `421`, `423`, and `428`: proxy `Expect` handling, CDN HTTP/2 edge
+    misrouting, custom rate-limit locks, and bot-challenge precondition gates.
+  - Local policy, destination, and size errors, unsolicited `206` on complete
+    catalogs, and non-blocking `4xx` responses (such as `402`, `404`, `410`,
+    and `422`) are terminal and never pay a relay. Complete non-catalog content
+    (such as an HTML challenge returned with `200`, `302`, or `307`) still
+    falls back for static catalogs. Built-in directory reads require
+    [complete results](agent-sources.md#external-directory-matching).
 - **Traversal and liability:** Each listed relay runs at most once using its
   own `relay_format` (`curl`, `agproxy`, `horizonpulse`, `readfetch`) and
   unsigned Tor retry count, with recursive fallback disabled. Adapters skip

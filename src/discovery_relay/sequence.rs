@@ -129,12 +129,13 @@ impl Contract {
         {
             return Decision::Terminal("partial_response");
         }
-        // Terminal runtime statuses remain terminal even when the relay also
-        // reports failed delivery. Such metadata grants no second paid read.
-        if matches!(self, Self::Document | Self::Api | Self::Directory)
-            && !(200..300).contains(&status)
-            && !crate::network::acquisition::blocking_status(status)
-        {
+        // Terminal statuses remain terminal even when the relay also reports
+        // failed delivery. Such metadata grants no second paid read.
+        let non_success = match self {
+            Self::Search(_) => status != 200,
+            _ => !(200..300).contains(&status),
+        };
+        if non_success && !crate::network::acquisition::blocking_status(status) {
             return Decision::Terminal("http_status");
         }
         if response.delivery_failed || response.truncated {

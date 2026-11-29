@@ -896,12 +896,7 @@ pub(crate) fn log_failure(cfg: &Config, stage: &str, error: &anyhow::Error) {
         resource = limit.map(|limit| limit.kind),
         setting = limit.map(|limit| limit.setting),
         limit_bytes = limit.map(|limit| limit.limit),
-        "{}",
-        if possible_submission {
-            "Configured paid relay fallback failed; the catalog is unavailable; a payment authorization may still charge; do not automatically repeat"
-        } else {
-            "Configured paid relay fallback failed; the catalog is unavailable; correct the cause and restart to retry"
-        }
+        "Configured paid relay fallback failed; the catalog is unavailable"
     );
 }
 
@@ -1416,10 +1411,10 @@ pub(crate) mod tests {
                 "http_status=503",
                 "possible_submission=true",
                 "catalog is unavailable",
-                "payment authorization may still charge; do not automatically repeat",
             ] {
                 assert!(logs.contains(expected), "missing {expected}: {logs}");
             }
+            assert!(!logs.contains("do not automatically repeat"), "{logs}");
             assert!(!logs.contains("restart to retry"), "{logs}");
         }
     }
@@ -1668,7 +1663,8 @@ pub(crate) mod tests {
             return;
         }
         for status in [
-            400, 403, 408, 429, 500, 502, 503, 504, 501, 404, 200, 302, 307,
+            400, 401, 403, 405, 406, 407, 408, 409, 417, 421, 423, 428, 429, 451, 500, 502, 503,
+            504, 501, 200, 302, 307,
         ] {
             let log = tempfile::NamedTempFile::new().unwrap();
             let subscriber = tracing_subscriber::fmt()

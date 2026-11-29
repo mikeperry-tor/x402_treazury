@@ -143,8 +143,9 @@ direct-swap tools, after listener filters and duplicate-name suppression).
   documentation paths (`/openapi.json`, `/swagger.json`, `/docs/openapi.json`,
   `/.well-known/openapi.json`, `/llms.txt`, `/llms-full.txt`, and related
   locations) using up to four concurrent validated GET requests under normal
-  `max_spec_bytes` and `max_help_bytes` limits. Origin `401`, `404`, `410`, and
-  target `402` probe responses never trigger a paid relay read. When probing
+  `max_spec_bytes` and `max_help_bytes` limits. Non-blocking `4xx` responses
+  (such as `404`, `410`, `422`, and target `402`) never trigger a paid relay
+  read; see [relay fallback](network-egress.md#relay-fallback). When probing
   from a resource URL with no documented base path, start with the origin root
   (`https://host/`) and keep in mind that specs hosted under a deeper subpath
   or separate host may require a documented base URL.

@@ -1549,8 +1549,10 @@ HEAD = ["../../providers/readfetch.toml", "../../providers/curl/provider.toml", 
   fresh Tor scopes, retrying eligible transport errors and HTTP `400`, `403`,
   `408`, `429`, `500`, `502`, `503`, and `504` (honoring `Retry-After` on `429`
   and `503`). Local policy, destination, and size rejections, unsolicited `206`
-  on complete catalogs, and other `4xx` responses are terminal and never
-  trigger paid fallback.
+  on complete catalogs, and non-blocking `4xx` responses (such as `402`, `404`,
+  `410`, and `422`) are terminal and never trigger paid fallback; see
+  [relay fallback](network-egress.md#relay-fallback) for the full blocking
+  status set.
 - **Relay traversal:** After origin fails, each configured provider for that
   method runs at most once (using the same Tor retry count for its unsigned
   relay-service leg). Adapters skip requests whose method, body, or required

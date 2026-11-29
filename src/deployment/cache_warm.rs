@@ -39,7 +39,7 @@ impl CacheWarmSource {
         let status = self.status;
         let category = "catalog_warm_source";
         if let Some(failure) = &self.failure {
-            tracing::error!(target: "x402_treazury::startup", category, source, status, completed, total, degraded = true,
+            tracing::warn!(target: "x402_treazury::startup", category, source, status, completed, total, degraded = true,
                 failure_stage = failure.stage, reason = failure.reason, http_status = failure.http_status,
                 "Catalog warming could not prepare this source's API tools. {}", failure.message);
         } else if self.degraded() {

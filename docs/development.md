@@ -229,8 +229,8 @@ retry and fallback paths finish:
 
 | Level | Use for | Examples |
 | --- | --- | --- |
-| `ERROR` | Required service or endpoint functionality is unavailable with no recovery remaining in the current lifecycle | Program failure, required catalog unavailable, catalog warming acquisition failure, unreachable Tor SOCKS at startup, fatal Store worker or funding owner failure |
-| `WARN` | A requested operation fails after exhausting recovery, or functionality is unexpectedly lost | Document retrieval fails with no fallback; potentially chargeable payment fails; one-pass CLI command fails; unexpected catalog omissions; oversized resource rejection; `tools/list` above 500 tools |
+| `ERROR` | Required service or endpoint functionality is unavailable with no recovery remaining in the current lifecycle | Program failure, required catalog unavailable, unreachable Tor SOCKS at startup, fatal Store worker or funding owner failure |
+| `WARN` | A requested operation fails after exhausting recovery, or functionality is unexpectedly lost | Document retrieval fails with no fallback; catalog warming source failure; potentially chargeable payment fails; one-pass CLI command fails; unexpected catalog omissions; oversized resource rejection; `tools/list` above 500 tools |
 | `INFO` | Meaningful user-visible lifecycle, progress, delay, or recovery changes | Startup, catalog ready, endpoint ready, warming progress, funding progress, entering relay fallback, Tor SOCKS reachability recovery, dependency recovery, unmatched exclusions, unused recommendations |
 | `DEBUG` | Routine outcomes, expected negative results, individual attempts, and troubleshooting detail | Successful calls, speculative probe misses, search misses, routine auth rejections, background polling, cache activity, capacity waits, LRU eviction |
 | `TRACE` | Fine-grained protocol or execution detail | Internal transitions and transport sequencing under the same sanitization rules |

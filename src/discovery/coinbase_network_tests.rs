@@ -106,7 +106,7 @@ async fn origin(
                 .into_response()
         }
         "malformed" => (StatusCode::OK, "not search JSON").into_response(),
-        "nonretry" => StatusCode::NOT_FOUND.into_response(),
+        "nonretry" => StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS.into_response(),
         "large" => (
             StatusCode::OK,
             "x".repeat(crate::limits::RESPONSE_BYTES + 1),
@@ -641,7 +641,8 @@ async fn fixture() {
         );
     }
     for status in [
-        400, 403, 408, 429, 500, 502, 503, 504, 401, 404, 410, 501, 505, 520,
+        400, 401, 403, 405, 406, 407, 408, 409, 417, 421, 423, 428, 429, 451, 500, 502, 503, 504,
+        501, 505, 520,
     ] {
         let q = format!("status-{status}");
         let result = invoke(&m, "writer", &q).await.unwrap();
@@ -659,7 +660,7 @@ async fn fixture() {
             "status {status} has one origin sequence before one fallback"
         );
     }
-    for status in [206, 402] {
+    for status in [206, 402, 404, 410, 422] {
         let q = format!("status-{status}");
         let (result, logs) = capture_warnings(invoke(&m, "writer", &q)).await;
         let error = result.unwrap_err();
@@ -674,21 +675,21 @@ async fn fixture() {
             "{presented}"
         );
         assert!(!presented.contains(crate::payment::RETRY_GUIDANCE));
-        if status == 402 {
+        if status == 206 {
             assert!(
                 logs.lines()
                     .any(|line| line.contains("Coinbase directory search failed")
-                        && line.contains("http_status=402")
-                        && line.contains("unsuccessful HTTP status")
-                        && line.contains("authorization_may_charge=false")),
+                        && line.contains("http_status=206")
+                        && line.contains("server did not deliver a complete response")),
                 "{logs}"
             );
         } else {
             assert!(
                 logs.lines()
                     .any(|line| line.contains("Coinbase directory search failed")
-                        && line.contains("http_status=206")
-                        && line.contains("server did not deliver a complete response")),
+                        && line.contains(&format!("http_status={status}"))
+                        && line.contains("unsuccessful HTTP status")
+                        && line.contains("authorization_may_charge=false")),
                 "{logs}"
             );
         }
