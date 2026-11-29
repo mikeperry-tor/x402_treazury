@@ -1012,6 +1012,30 @@ impl Observations {
             .await?;
         let target =
             u64::try_from(terms.target).context("funding output exceeds route amount range")?;
+        let initial_upper = request.sizing.range_for_floor(request.sizing.minimum()).1;
+        if floor > initial_upper {
+            let (range_min, range_max) = request.sizing.range_for_floor(floor);
+            let minimum_usdc = format_usdc_atomic(floor);
+            let range_min_usdc = format_usdc_atomic(range_min);
+            let range_max_usdc = format_usdc_atomic(range_max);
+            if range_min == range_max {
+                tracing::info!(
+                    wallet = %request.job.pool_name,
+                    minimum_usdc = %minimum_usdc,
+                    range_min_usdc = %range_min_usdc,
+                    range_max_usdc = %range_max_usdc,
+                    "Using a ${range_min_usdc} swap target to meet NEAR's ${minimum_usdc} bridge minimum"
+                );
+            } else {
+                tracing::info!(
+                    wallet = %request.job.pool_name,
+                    minimum_usdc = %minimum_usdc,
+                    range_min_usdc = %range_min_usdc,
+                    range_max_usdc = %range_max_usdc,
+                    "Using a ${range_min_usdc}-${range_max_usdc} swap target range to meet NEAR's ${minimum_usdc} bridge minimum"
+                );
+            }
+        }
         tracing::debug!(
             wallet = %request.job.pool_name,
             job_id = %request.job.id,
@@ -1022,6 +1046,18 @@ impl Observations {
         );
         Ok((target, false))
     }
+}
+
+fn format_usdc_atomic(amount: u64) -> String {
+    let whole = amount / 1_000_000;
+    let frac = format!("{:06}", amount % 1_000_000);
+    let trimmed = frac.trim_end_matches('0');
+    let decimals = if trimmed.len() < 2 {
+        &frac[..2]
+    } else {
+        trimmed
+    };
+    format!("{whole}.{decimals}")
 }
 
 impl FundingObservations for Observations {

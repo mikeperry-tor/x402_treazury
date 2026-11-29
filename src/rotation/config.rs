@@ -98,19 +98,25 @@ impl SizingPolicy {
             Self::Range { maximum, .. } | Self::AutoSmall { maximum, .. } => maximum,
         }
     }
+    /// Effective inclusive sizing range after applying a floor.
+    pub fn range_for_floor(self, floor: u64) -> (u64, u64) {
+        match self {
+            Self::Fixed { target, maximum } => {
+                let value = target.max(floor).min(maximum);
+                (value, value)
+            }
+            Self::Range { minimum, maximum } => (minimum.max(floor).min(maximum), maximum),
+            Self::AutoSmall { seed, maximum } => {
+                let floor = seed.max(floor).min(maximum);
+                (floor, floor.saturating_mul(2).min(maximum))
+            }
+        }
+    }
     /// Draw again after a provider floor increase. Fixed mode keeps its existing
     /// deterministic bridge-minimum adjustment instead of becoming randomized.
     pub fn draw_from_floor(self, floor: u64, rng: &mut impl rand::Rng) -> u64 {
-        match self {
-            Self::Fixed { target, maximum } => target.max(floor).min(maximum),
-            Self::Range { minimum, maximum } => {
-                inclusive_draw(minimum.max(floor).min(maximum), maximum, rng)
-            }
-            Self::AutoSmall { seed, maximum } => {
-                let floor = seed.max(floor).min(maximum);
-                inclusive_draw(floor, floor.saturating_mul(2).min(maximum), rng)
-            }
-        }
+        let (minimum, maximum) = self.range_for_floor(floor);
+        inclusive_draw(minimum, maximum, rng)
     }
 }
 fn inclusive_draw(minimum: u64, maximum: u64, rng: &mut impl rand::Rng) -> u64 {

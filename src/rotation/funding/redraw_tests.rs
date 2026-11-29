@@ -679,6 +679,15 @@ async fn automatic_redraw_and_ceiling_fallback_persist_only_valid_targets() {
     let _logging = tracing::subscriber::set_default(subscriber);
     for (rejection, chosen, sizing, expected) in [
         (
+            Some("Amount is too low for bridge, try at least 150000"),
+            100_000,
+            SizingPolicy::AutoSmall {
+                seed: 100_000,
+                maximum: 3_000_000,
+            },
+            Some((150_000, 300_000)),
+        ),
+        (
             Some("Amount is too low for bridge, try at least 900000"),
             100_000,
             SizingPolicy::AutoSmall {
@@ -798,6 +807,20 @@ async fn automatic_redraw_and_ceiling_fallback_persist_only_valid_targets() {
     assert_eq!(logs.matches("automatic_small_reserve_ceiling").count(), 1);
     assert!(logs.contains("fallback_atomic=3000000"));
     assert!(logs.contains("ceiling_preview_accepted=true"));
+    assert_eq!(logs.matches("minimum_usdc=").count(), 1, "{logs}");
+    assert!(
+        logs.contains("minimum_usdc=0.90") || logs.contains("minimum_usdc=\"0.90\""),
+        "{logs}"
+    );
+    assert!(
+        logs.contains("range_min_usdc=0.90") || logs.contains("range_min_usdc=\"0.90\""),
+        "{logs}"
+    );
+    assert!(
+        logs.contains("range_max_usdc=1.80") || logs.contains("range_max_usdc=\"1.80\""),
+        "{logs}"
+    );
+    assert!(!logs.contains("minimum_usdc=0.15"), "{logs}");
     assert!(!logs.contains("PRIVATE_PROVIDER_DETAIL"));
 }
 
