@@ -391,6 +391,7 @@ async fn fixture(delay: bool) -> (String, Origin, tokio::task::JoinHandle<()>) {
                     }
                     match uri.path() {
                         "/error" => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                        "/blocked" => StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS.into_response(),
                         "/requires-payment" => StatusCode::PAYMENT_REQUIRED.into_response(),
                         _ => axum::Json(document(
                             &format!("{base}/read"),
@@ -578,9 +579,9 @@ async fn invalid_external_pricing_never_replaces_accepted_cache() {
 }
 
 #[test]
-fn static_external_402_uses_configured_paid_catalog_relay() {
+fn static_external_blocked_uses_configured_paid_catalog_relay() {
     if crate::test_log_capture::run_in_child(
-        "pricing::discovery::tests::static_external_402_uses_configured_paid_catalog_relay",
+        "pricing::discovery::tests::static_external_blocked_uses_configured_paid_catalog_relay",
     ) {
         return;
     }
@@ -633,10 +634,7 @@ async fn static_paid_relay(stall: bool, failure_log: Option<&std::path::Path>) {
         local_url.port().unwrap(),
     );
     let base = "https://api.example.com";
-    let url = format!(
-        "{base}/{}",
-        if stall { "error" } else { "requires-payment" }
-    );
+    let url = format!("{base}/{}", if stall { "error" } else { "blocked" });
     let target_body = if failure_log.is_some() {
         "PRIVATE_UPSTREAM_DETAIL".to_owned()
     } else {
