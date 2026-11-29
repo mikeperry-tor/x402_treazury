@@ -1711,7 +1711,7 @@ async fn command_sync_reuse_preserves_observation_and_rescans_after_mutation_res
         phase(&format!("scan after {change}"));
         assert!(
             treasury
-                .submit_prepared("absent".into(), &mut sender, false, &stop)
+                .reconcile_prepared("absent".into(), &mut sender, &stop)
                 .await
                 .is_err()
         );
@@ -1991,10 +1991,10 @@ async fn actor_observes_jobless_original_bytes_with_disabled_funding_and_drains_
     treasury.close().await.unwrap();
     let state = dir.path().join("state");
     let key = dir.path().join("key");
-    // Syntactically valid empty V5 transaction, used only for immutable journal
+    // Syntactically valid V6 Ironwood transaction, used only for immutable journal
     // identity and observation; no consensus-valid payment or submission occurs.
     let expiry = TIP as u32 + 100;
-    let raw = zcash_transaction::raw(expiry);
+    let raw = zcash_transaction::ironwood_raw(expiry);
     let mut store = Store::open(&state, &key, &id).unwrap();
     let (revision, snapshot) = store.snapshot().unwrap();
     store
@@ -2007,7 +2007,7 @@ async fn actor_observes_jobless_original_bytes_with_disabled_funding_and_drains_
             &snapshot,
             &raw,
             Some(TransactionFacts {
-                txid: zcash_transaction::txid(expiry),
+                txid: zcash_transaction::ironwood_txid(expiry),
                 expiry_height: expiry,
                 amount_zatoshis: 80,
                 fee_zatoshis: 20,
