@@ -12,6 +12,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: '0'
+  PYTHONDONTWRITEBYTECODE: '1'
 
 jobs:
   check:
@@ -42,11 +43,15 @@ jobs:
           key: cargo-inputs-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'tools/protoc/Cargo.lock') }}
           restore-keys: |
             cargo-inputs-${{ runner.os }}-
+      - id: zcash-params
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.zcash-params
+          key: zcash-params-v1-${{ runner.os }}
       - id: deps-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.zcash-params
             target/CACHEDIR.TAG
             target/debug/build
             target/debug/deps
@@ -75,7 +80,7 @@ jobs:
           if-no-files-found: ignore
       - name: Prune workspace artifacts before caching dependencies
         id: prune-deps
-        if: ${{ !cancelled() && steps.clippy.outcome == 'success' && steps.compat.outcome != 'skipped' && (steps.deps-cache.outputs.cache-hit != 'true' || steps.cargo-inputs.outputs.cache-hit != 'true') }}
+        if: ${{ !cancelled() && steps.clippy.outcome == 'success' && steps.compat.outcome != 'skipped' && (steps.deps-cache.outputs.cache-hit != 'true' || steps.cargo-inputs.outputs.cache-hit != 'true' || steps.zcash-params.outputs.cache-hit != 'true') }}
         run: |
           if [ -f "$RUNNER_TEMP/deps-build-start" ] && [ -d target/debug/deps ] && find target/debug/deps -mindepth 1 -maxdepth 1 -newer "$RUNNER_TEMP/deps-build-start" -print -quit | grep -q .; then
             if [ "${{ steps.deps-cache.outputs.cache-hit }}" != "true" ]; then
@@ -84,6 +89,9 @@ jobs:
             fi
             if [ "${{ steps.cargo-inputs.outputs.cache-hit }}" != "true" ] && [ -d ~/.cargo/registry ] && [ -n "$(ls -A ~/.cargo/registry 2>/dev/null)" ]; then
               echo "inputs_ready=true" >> "$GITHUB_OUTPUT"
+            fi
+            if [ "${{ steps.zcash-params.outputs.cache-hit }}" != "true" ] && [ -s ~/.zcash-params/sapling-spend.params ] && [ -s ~/.zcash-params/sapling-output.params ]; then
+              echo "params_ready=true" >> "$GITHUB_OUTPUT"
             fi
           fi
       - name: Save Cargo inputs cache
@@ -94,19 +102,25 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: cargo-inputs-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'tools/protoc/Cargo.lock') }}
+          key: ${{ steps.cargo-inputs.outputs.cache-primary-key }}
+      - name: Save Zcash params cache
+        if: ${{ !cancelled() && steps.prune-deps.outputs.params_ready == 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.zcash-params
+          key: ${{ steps.zcash-params.outputs.cache-primary-key }}
       - name: Save check dependencies cache
         if: ${{ !cancelled() && steps.prune-deps.outputs.deps_ready == 'true' }}
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.zcash-params
             target/CACHEDIR.TAG
             target/debug/build
             target/debug/deps
             target/debug/.fingerprint
-          key: check-deps-v3-${{ runner.os }}-${{ hashFiles('vendor/**') }}-${{ hashFiles('scripts/rust-toolchain-pin.toml', 'Cargo.toml', 'Cargo.lock', 'tools/complexity/Cargo.toml') }}
+          key: ${{ steps.deps-cache.outputs.cache-primary-key }}
 
   treasury:
     name: Linux treasury checks
@@ -130,11 +144,15 @@ jobs:
           key: cargo-inputs-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'tools/protoc/Cargo.lock') }}
           restore-keys: |
             cargo-inputs-${{ runner.os }}-
+      - id: zcash-params
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.zcash-params
+          key: zcash-params-v1-${{ runner.os }}
       - id: deps-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.zcash-params
             target/CACHEDIR.TAG
             target/debug/build
             target/debug/deps
@@ -162,7 +180,7 @@ jobs:
           if-no-files-found: ignore
       - name: Prune workspace artifacts before caching dependencies
         id: prune-deps
-        if: ${{ !cancelled() && steps.proving.outcome != 'skipped' && (steps.deps-cache.outputs.cache-hit != 'true' || steps.cargo-inputs.outputs.cache-hit != 'true') }}
+        if: ${{ !cancelled() && steps.proving.outcome != 'skipped' && (steps.deps-cache.outputs.cache-hit != 'true' || steps.cargo-inputs.outputs.cache-hit != 'true' || steps.zcash-params.outputs.cache-hit != 'true') }}
         run: |
           if [ -f "$RUNNER_TEMP/deps-build-start" ] && [ -d target/debug/deps ] && find target/debug/deps -mindepth 1 -maxdepth 1 -newer "$RUNNER_TEMP/deps-build-start" -print -quit | grep -q .; then
             if [ "${{ steps.deps-cache.outputs.cache-hit }}" != "true" ]; then
@@ -171,6 +189,9 @@ jobs:
             fi
             if [ "${{ steps.cargo-inputs.outputs.cache-hit }}" != "true" ] && [ -d ~/.cargo/registry ] && [ -n "$(ls -A ~/.cargo/registry 2>/dev/null)" ]; then
               echo "inputs_ready=true" >> "$GITHUB_OUTPUT"
+            fi
+            if [ "${{ steps.zcash-params.outputs.cache-hit }}" != "true" ] && [ -s ~/.zcash-params/sapling-spend.params ] && [ -s ~/.zcash-params/sapling-output.params ]; then
+              echo "params_ready=true" >> "$GITHUB_OUTPUT"
             fi
           fi
       - name: Save Cargo inputs cache
@@ -181,19 +202,25 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: cargo-inputs-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'tools/protoc/Cargo.lock') }}
+          key: ${{ steps.cargo-inputs.outputs.cache-primary-key }}
+      - name: Save Zcash params cache
+        if: ${{ !cancelled() && steps.prune-deps.outputs.params_ready == 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.zcash-params
+          key: ${{ steps.zcash-params.outputs.cache-primary-key }}
       - name: Save treasury dependencies cache
         if: ${{ !cancelled() && steps.prune-deps.outputs.deps_ready == 'true' }}
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.zcash-params
             target/CACHEDIR.TAG
             target/debug/build
             target/debug/deps
             target/debug/.fingerprint
-          key: treasury-deps-v3-${{ runner.os }}-${{ hashFiles('vendor/**') }}-${{ hashFiles('scripts/rust-toolchain-pin.toml', 'Cargo.toml', 'Cargo.lock') }}
+          key: ${{ steps.deps-cache.outputs.cache-primary-key }}
 
   coverage:
     name: Default line coverage
@@ -221,11 +248,15 @@ jobs:
           key: cargo-inputs-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'tools/protoc/Cargo.lock') }}
           restore-keys: |
             cargo-inputs-${{ runner.os }}-
+      - id: zcash-params
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.zcash-params
+          key: zcash-params-v1-${{ runner.os }}
       - id: deps-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.zcash-params
             target/llvm-cov-default/CACHEDIR.TAG
             target/llvm-cov-default/debug/build
             target/llvm-cov-default/debug/deps
@@ -281,7 +312,7 @@ jobs:
           if-no-files-found: ignore
       - name: Prune workspace artifacts before caching dependencies
         id: prune-deps
-        if: ${{ !cancelled() && steps.coverage.outcome != 'skipped' && (steps.deps-cache.outputs.cache-hit != 'true' || steps.cargo-inputs.outputs.cache-hit != 'true') }}
+        if: ${{ !cancelled() && steps.coverage.outcome != 'skipped' && (steps.deps-cache.outputs.cache-hit != 'true' || steps.cargo-inputs.outputs.cache-hit != 'true' || steps.zcash-params.outputs.cache-hit != 'true') }}
         run: |
           if [ -f "$RUNNER_TEMP/deps-build-start" ] && [ -d target/llvm-cov-default/debug/deps ] && find target/llvm-cov-default/debug/deps -mindepth 1 -maxdepth 1 -newer "$RUNNER_TEMP/deps-build-start" -print -quit | grep -q .; then
             if [ "${{ steps.deps-cache.outputs.cache-hit }}" != "true" ]; then
@@ -290,6 +321,9 @@ jobs:
             fi
             if [ "${{ steps.cargo-inputs.outputs.cache-hit }}" != "true" ] && [ -d ~/.cargo/registry ] && [ -n "$(ls -A ~/.cargo/registry 2>/dev/null)" ]; then
               echo "inputs_ready=true" >> "$GITHUB_OUTPUT"
+            fi
+            if [ "${{ steps.zcash-params.outputs.cache-hit }}" != "true" ] && [ -s ~/.zcash-params/sapling-spend.params ] && [ -s ~/.zcash-params/sapling-output.params ]; then
+              echo "params_ready=true" >> "$GITHUB_OUTPUT"
             fi
           fi
       - name: Save Cargo inputs cache
@@ -300,19 +334,25 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: cargo-inputs-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'tools/protoc/Cargo.lock') }}
+          key: ${{ steps.cargo-inputs.outputs.cache-primary-key }}
+      - name: Save Zcash params cache
+        if: ${{ !cancelled() && steps.prune-deps.outputs.params_ready == 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.zcash-params
+          key: ${{ steps.zcash-params.outputs.cache-primary-key }}
       - name: Save coverage dependencies cache
         if: ${{ !cancelled() && steps.prune-deps.outputs.deps_ready == 'true' }}
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.zcash-params
             target/llvm-cov-default/CACHEDIR.TAG
             target/llvm-cov-default/debug/build
             target/llvm-cov-default/debug/deps
             target/llvm-cov-default/debug/.fingerprint
-          key: coverage-deps-v3-0.9.1-${{ runner.os }}-${{ hashFiles('vendor/**') }}-${{ hashFiles('scripts/rust-toolchain-pin.toml', 'Cargo.toml', 'Cargo.lock') }}
+          key: ${{ steps.deps-cache.outputs.cache-primary-key }}
 
   publish-badge:
     name: Publish main coverage badge
