@@ -70,13 +70,14 @@ swaps.
 
 To reduce rotation and timing linkability, `x402_treazury` rotates early --
 promoting the funded reserve before the active wallet runs dry, at a randomized
-threshold based on its initial credit and per-call cap -- and staggers
-replacement swaps in the background. When a group still has a healthy active
-wallet or a funded reserve, serving waits a randomized 30 seconds to 48 hours
-before allocating a replacement; if the group runs low (or a deferred group
-needs its first wallet), serving shortens that delay to 30-120 seconds. Keep
-`serve` running between calls so pending delays can finish (restarting `serve`
-re-schedules pending refill delays). See
+25%-50% threshold of its initial credit -- and staggers replacement swaps in
+the background. When a group still has a healthy active wallet or a funded
+reserve, serving waits a randomized 30 seconds to 48 hours before allocating a
+replacement; an uncredited deferred bootstrap group waits 30 seconds to 2 hours
+(averaging about an hour while sharing the bootstrap wallet); if a group runs
+low without a funded reserve, serving shortens that delay to 30-120 seconds.
+Keep `serve` running between calls so pending delays can finish (restarting
+`serve` re-schedules pending refill delays). See
 [wallet rotation](docs/wallet-rotation.md#early-rotation-and-refill-opportunities).
 
 When Tor is enabled, payment requests, wallet-specific balance checks, and

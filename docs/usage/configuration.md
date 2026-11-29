@@ -267,8 +267,9 @@ deferred_groups = ["personal", "health", "financial"]
 
 The first validated API call assigned to a deferred group requests funding for
 that group. With automatic funding enabled, saved demand schedules the first
-allocation on the [urgent refill tier](../wallet-rotation.md#early-rotation-and-refill-opportunities).
-While sharing, calls use the bootstrap group's wallet and cap.
+allocation on the [bootstrap refill tier](../wallet-rotation.md#early-rotation-and-refill-opportunities)
+(30 seconds to 2 hours, averaging about an hour). While sharing, calls use the
+bootstrap group's wallet and cap.
 
 Bootstrap lowers upfront funding costs, though calls made during bootstrap
 share a visible payer and timing, amounts, and request contents can still link

@@ -24,9 +24,9 @@ fn uniform_offset(sample: U256, width: U256) -> Option<U256> {
     (sample >= reject_below).then(|| sample % width)
 }
 
-fn threshold(key: &[u8; 32], ids: [&str; 3], credit: U256, cap: U256) -> Result<U256> {
-    let upper = cap.min(credit / U256::from(4));
-    let lower = upper / U256::from(5);
+fn threshold(key: &[u8; 32], ids: [&str; 3], credit: U256) -> Result<U256> {
+    let upper = credit / U256::from(2);
+    let lower = credit / U256::from(4);
     if lower == upper {
         return Ok(lower);
     }
@@ -46,6 +46,7 @@ fn threshold(key: &[u8; 32], ids: [&str; 3], credit: U256, cap: U256) -> Result<
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RefillTier {
     Lazy,
+    Bootstrap,
     Urgent,
 }
 
@@ -79,19 +80,12 @@ struct FundedReady {
 
 impl Store {
     pub(super) fn active_wallet_health(&self, pool: &str) -> Result<Option<ActiveHealth>> {
-        type Active = (
-            String,
-            Option<String>,
-            Option<String>,
-            String,
-            bool,
-            Option<String>,
-        );
+        type Active = (String, Option<String>, Option<String>, bool, Option<String>);
         let active: Option<Active> = self.db.query_row(
-            "SELECT w.id,w.balance,f.readiness_requirement,p.payment_limit,EXISTS(SELECT 1 FROM payment_attempts a WHERE a.wallet_id=w.id AND a.pool_id=p.id),w.address FROM pools p JOIN wallets w ON w.pool_id=p.id LEFT JOIN funding_jobs f ON f.wallet_id=w.id WHERE p.id=?1 AND p.enabled=1 AND p.payment_limit IS NOT NULL AND w.role='ACTIVE'",
-            [pool], |r| Ok((r.get(0)?,r.get_ref(1)?.as_str().ok().map(str::to_owned),r.get_ref(2)?.as_str().ok().map(str::to_owned),r.get(3)?,r.get(4)?,r.get_ref(5)?.as_str().ok().map(str::to_owned)))
+            "SELECT w.id,w.balance,f.readiness_requirement,EXISTS(SELECT 1 FROM payment_attempts a WHERE a.wallet_id=w.id AND a.pool_id=p.id),w.address FROM pools p JOIN wallets w ON w.pool_id=p.id LEFT JOIN funding_jobs f ON f.wallet_id=w.id WHERE p.id=?1 AND p.enabled=1 AND p.payment_limit IS NOT NULL AND w.role='ACTIVE'",
+            [pool], |r| Ok((r.get(0)?,r.get_ref(1)?.as_str().ok().map(str::to_owned),r.get_ref(2)?.as_str().ok().map(str::to_owned),r.get(3)?,r.get_ref(4)?.as_str().ok().map(str::to_owned)))
         ).optional()?;
-        let Some((wallet, balance, credit, cap, used, address)) = active else {
+        let Some((wallet, balance, credit, used, address)) = active else {
             return Ok(None);
         };
         let usable = self.usable_managed_signer(pool, &wallet, address.as_deref())?;
@@ -109,8 +103,7 @@ impl Store {
                 usable: false,
             }));
         };
-        let low =
-            balance <= threshold(&self.key, [&self.id, pool, &wallet], credit, amount(&cap)?)?;
+        let low = balance <= threshold(&self.key, [&self.id, pool, &wallet], credit)?;
         Ok(Some(ActiveHealth {
             wallet,
             low,
@@ -455,11 +448,11 @@ mod tests {
             alloy_primitives::hex::encode(block),
             "71076212e41c4b6a0c0cb4a1f030ca740abfcd97d97853b804a9ed77cb896527"
         );
-        let draw = threshold(&[7; 32], ids, U256::from(4_000_000), U256::from(1_000_000)).unwrap();
-        assert_eq!(draw, U256::from(908562));
+        let draw = threshold(&[7; 32], ids, U256::from(4_000_000)).unwrap();
+        assert!(draw >= U256::from(1_000_000) && draw <= U256::from(2_000_000));
         assert_eq!(
             draw,
-            threshold(&[7; 32], ids, U256::from(25_000_000), U256::from(1_000_000)).unwrap()
+            threshold(&[7; 32], ids, U256::from(4_000_000)).unwrap()
         );
         assert_ne!(block, random_block(&[8; 32], ids, 0));
         assert_ne!(
@@ -470,15 +463,16 @@ mod tests {
         for credit in [
             U256::ZERO,
             U256::from(1),
+            U256::from(2),
+            U256::from(3),
             U256::from(4),
             U256::from(25_000_000),
             U256::MAX,
         ] {
-            for cap in [U256::ZERO, U256::from(1), U256::from(1_000_000), U256::MAX] {
-                let upper = cap.min(credit / U256::from(4));
-                let t = threshold(&[7; 32], ids, credit, cap).unwrap();
-                assert!(t >= upper / U256::from(5) && t <= upper);
-            }
+            let lower = credit / U256::from(4);
+            let upper = credit / U256::from(2);
+            let t = threshold(&[7; 32], ids, credit).unwrap();
+            assert!(t >= lower && t <= upper);
         }
         let width = U256::from(10);
         for sample in 0..6 {
@@ -858,7 +852,6 @@ mod tests {
             &store.key,
             [&store.id, &pool, &small.wallet_id],
             U256::from(4_000_000),
-            U256::from(1_000_000),
         )
         .unwrap();
         store
@@ -1039,7 +1032,6 @@ mod tests {
             &store.key,
             [&store.id, &pool, &small.wallet_id],
             U256::from(4_000_000),
-            U256::from(1_000_000),
         )
         .unwrap();
         store.rename_capacity_group("pool", "renamed").unwrap();
@@ -1052,7 +1044,6 @@ mod tests {
                 &store.key,
                 [&store.id, &pool, &small.wallet_id],
                 U256::from(4_000_000),
-                U256::from(1_000_000)
             )
             .unwrap()
         );
@@ -1139,7 +1130,6 @@ mod tests {
                 &store.key,
                 [&store.id, &pool, &active.wallet_id],
                 U256::from(4_000_000),
-                U256::from(1_000_000),
             )
             .unwrap();
             store

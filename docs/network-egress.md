@@ -362,7 +362,7 @@ see [local resource limits](local-resource-limits.md).
 | Local SDK publication, reconstruction, and post-scan reconciliation retry | 60s | Retries local wallet maintenance without triggering network scans. |
 | Deferred first-use demand persistence | 60s while pending | Retries local Store writes without making network requests. |
 | Base wallet observation and retirement floor | 60s completion floor; backoff up to 300s | Per-wallet cooldown for startup, requested refreshes, initial credit, and candidate retirement proofs. |
-| Managed reserve refill | Uniform 30s-48h lazy or 30-120s urgent | One volatile timer per eligible group with a vacancy. [Refill delay cadence](configuration.md#funding-timing-and-observation-cadence). |
+| Managed reserve refill | Uniform 30s-48h lazy, 30s-2h bootstrap, or 30-120s urgent | One volatile timer per eligible group with a vacancy. [Refill delay cadence](configuration.md#funding-timing-and-observation-cadence). |
 | Funding and direct-swap status polling (`funding.poll_seconds`) | 5s (`1..=60s`) with jitter; 60-300s error backoff | Governs successful recurring source and NEAR status polls and local scheduler wakes. |
 | Swap delay (`funding.swap_timeout_seconds`) | 1,800s from broadcast intent | Marks pool `funding_degraded`, sets the minimum age for [stalled reserve release](wallet-rotation.md#early-rotation-and-refill-opportunities), and schedules one [canonical source recheck](wallet-rotation.md#wallet-observation-policy) when the treasury would otherwise be idle. |
 | 1Click market maker quote wait | 3,000 ms per quote | Requested for managed and direct previews and executable quotes. |

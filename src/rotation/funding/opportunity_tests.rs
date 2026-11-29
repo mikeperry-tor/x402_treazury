@@ -115,9 +115,11 @@ async fn exhausted_once_lanes_wait_for_completion_without_spinning() {
 async fn vacancies_arm_once_and_urgency_only_shortens_the_deadline() {
     let start = tokio::time::Instant::now();
     let lazy = Duration::from_secs(86_400);
+    let bootstrap = Duration::from_secs(3_600);
     let urgent = Duration::from_secs(60);
     let draw = |tier| match tier {
         RefillTier::Lazy => lazy,
+        RefillTier::Bootstrap => bootstrap,
         RefillTier::Urgent => urgent,
     };
     let mut schedule = ServingRefills::new(vec![], vec!["a".into(), "b".into()]);
@@ -444,6 +446,7 @@ async fn refresh_rearms_when_late_credit_closes_the_only_vacancy() {
     let lazy = Duration::from_secs(86_400);
     let draw = |tier| match tier {
         RefillTier::Urgent => urgent,
+        RefillTier::Bootstrap => Duration::from_secs(3_600),
         RefillTier::Lazy => lazy,
     };
     let poll = Duration::from_secs(5);
@@ -667,6 +670,7 @@ async fn serving_refresh_shortens_a_lazy_vacancy_after_active_insufficient_funds
     let lazy = Duration::from_secs(86_400);
     let draw = |tier| match tier {
         RefillTier::Urgent => urgent,
+        RefillTier::Bootstrap => Duration::from_secs(3_600),
         RefillTier::Lazy => lazy,
     };
     let mut first_error = None;
@@ -1137,4 +1141,130 @@ async fn refill_delay_draw_logs_tier_balances_and_restart_notice() {
         lines[1].contains("retained_balance_usdc=\"1.250000\"")
             || lines[1].contains("retained_balance_usdc=1.250000")
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn bootstrap_tier_shortens_only_on_urgent_and_applies_only_before_initial_credit() {
+    let start = tokio::time::Instant::now();
+    let lazy = Duration::from_secs(86_400);
+    let bootstrap = Duration::from_secs(3_600);
+    let urgent = Duration::from_secs(60);
+    let draw = |tier| match tier {
+        RefillTier::Lazy => lazy,
+        RefillTier::Bootstrap => bootstrap,
+        RefillTier::Urgent => urgent,
+    };
+    let mut group = GroupRefill::Admitted {
+        timer: None,
+        participant: true,
+    };
+    let drawn = group
+        .reconcile(Some(RefillTier::Bootstrap), start, draw)
+        .expect("bootstrap tier arms timer");
+    assert_eq!(drawn.tier, RefillTier::Bootstrap);
+    assert_eq!(drawn.delay, bootstrap);
+    assert!(!drawn.shortened);
+    assert_eq!(group.timer().unwrap().due, start + bootstrap);
+
+    // Transitioning Bootstrap -> Lazy preserves the existing deadline without lengthening.
+    assert!(
+        group
+            .reconcile(
+                Some(RefillTier::Lazy),
+                start + Duration::from_secs(10),
+                draw
+            )
+            .is_none()
+    );
+    assert_eq!(group.timer().unwrap().tier, RefillTier::Lazy);
+    assert_eq!(group.timer().unwrap().due, start + bootstrap);
+
+    // Transitioning Bootstrap -> Urgent shortens the deadline.
+    let mut group = GroupRefill::Admitted {
+        timer: None,
+        participant: true,
+    };
+    group.reconcile(Some(RefillTier::Bootstrap), start, draw);
+    let shortened = group
+        .reconcile(
+            Some(RefillTier::Urgent),
+            start + Duration::from_secs(10),
+            draw,
+        )
+        .expect("urgent shortens bootstrap deadline");
+    assert_eq!(shortened.tier, RefillTier::Urgent);
+    assert!(shortened.shortened);
+    assert_eq!(group.timer().unwrap().due, start + Duration::from_secs(70));
+
+    // Uncredited deferred participant draws Bootstrap; once credited and depleted, it draws Urgent.
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::create(
+        &dir.path().join("state"),
+        &dir.path().join("key"),
+        1,
+        b"fixture",
+    )
+    .unwrap();
+    let deferred_pool = store
+        .ensure_capacity_group(
+            "deferred",
+            &crate::rotation::test_capacity::small_reserve("4"),
+            Some(alloy_primitives::U256::from(1_000_000)),
+            0,
+        )
+        .unwrap();
+    let _ordinary_pool = store
+        .ensure_capacity_group(
+            "ordinary",
+            &crate::rotation::test_capacity::small_reserve("4"),
+            Some(alloy_primitives::U256::from(1_000_000)),
+            0,
+        )
+        .unwrap();
+    store.activate_bootstrap_demand(&deferred_pool).unwrap();
+    let (store, actor) = StoreHandle::spawn(store);
+    let stop = CancellationToken::new();
+    let mut schedule = ServingRefills::new(vec!["deferred".into()], vec!["ordinary".into()]);
+    local(schedule.refresh(&store, &stop, Duration::from_secs(5), draw, &mut None))
+        .await
+        .unwrap();
+    assert_eq!(
+        schedule.groups["deferred"].timer().unwrap().tier,
+        RefillTier::Bootstrap
+    );
+    assert_eq!(
+        schedule.groups["ordinary"].timer().unwrap().tier,
+        RefillTier::Urgent
+    );
+
+    // Once the deferred group receives its first credit and later depletes, it uses Urgent.
+    let pool_id = deferred_pool.clone();
+    local(store.call(move |s| {
+        s.fill_funding_vacancies("deferred")?;
+        let job = s
+            .funding_jobs()?
+            .into_iter()
+            .find(|job| job.pool_id == pool_id)
+            .unwrap();
+        s.finish_balance(
+            &pool_id,
+            &job.wallet_id,
+            Some(alloy_primitives::U256::from(1_000_000)),
+        )?;
+        s.retire_wallet_for_test(&job.wallet_id)?;
+        Ok(())
+    }))
+    .await
+    .unwrap();
+    schedule.refresh = true;
+    local(schedule.refresh(&store, &stop, Duration::from_secs(5), draw, &mut None))
+        .await
+        .unwrap();
+    assert_eq!(
+        schedule.groups["deferred"].timer().unwrap().tier,
+        RefillTier::Urgent
+    );
+
+    drop(store);
+    actor.await.unwrap();
 }

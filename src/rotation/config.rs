@@ -537,11 +537,13 @@ impl TreasuryConfig {
     }
 }
 const URGENT_REFILL: std::ops::RangeInclusive<u64> = 30..=120;
+const BOOTSTRAP_REFILL: std::ops::RangeInclusive<u64> = 30..=7_200;
 const LAZY_REFILL: std::ops::RangeInclusive<u64> = 30..=172_800;
 
 #[derive(Clone)]
 pub(crate) struct RefillDelays {
     pub urgent: std::ops::RangeInclusive<u64>,
+    pub bootstrap: std::ops::RangeInclusive<u64>,
     pub lazy: std::ops::RangeInclusive<u64>,
 }
 
@@ -549,6 +551,7 @@ impl Default for RefillDelays {
     fn default() -> Self {
         Self {
             urgent: URGENT_REFILL,
+            bootstrap: BOOTSTRAP_REFILL,
             lazy: LAZY_REFILL,
         }
     }
@@ -732,6 +735,7 @@ mod tests {
     fn default_refill_delays_use_the_expected_tiers() {
         let defaults = RefillDelays::default();
         assert_eq!(defaults.urgent, 30..=120);
+        assert_eq!(defaults.bootstrap, 30..=7_200);
         assert_eq!(defaults.lazy, 30..=172_800);
         assert!(
             toml::from_str::<FundingConfig>("urgent_refill_min_seconds=3").is_err(),

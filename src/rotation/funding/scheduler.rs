@@ -37,7 +37,10 @@ struct Opportunity {
 
 enum GroupRefill {
     Deferred,
-    Admitted(Option<Opportunity>),
+    Admitted {
+        timer: Option<Opportunity>,
+        participant: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,13 +72,13 @@ fn format_usdc_balance(value: Option<alloy_primitives::U256>) -> String {
 impl GroupRefill {
     fn timer(&self) -> Option<Opportunity> {
         match self {
-            Self::Admitted(timer) => *timer,
+            Self::Admitted { timer, .. } => *timer,
             Self::Deferred => None,
         }
     }
 
     fn disarm(&mut self) {
-        if let Self::Admitted(timer) = self {
+        if let Self::Admitted { timer, .. } = self {
             *timer = None;
         }
     }
@@ -86,7 +89,7 @@ impl GroupRefill {
         now: tokio::time::Instant,
         draw: impl FnOnce(RefillTier) -> std::time::Duration,
     ) -> Option<DrawnRefill> {
-        let Self::Admitted(timer) = self else {
+        let Self::Admitted { timer, .. } = self else {
             return None;
         };
         match (tier, timer.as_mut()) {
@@ -105,7 +108,7 @@ impl GroupRefill {
             }
             (Some(tier), Some(opportunity)) => {
                 let mut drawn = None;
-                if opportunity.tier == RefillTier::Lazy && tier == RefillTier::Urgent {
+                if opportunity.tier != RefillTier::Urgent && tier == RefillTier::Urgent {
                     let delay = draw(tier);
                     if let Some(due) = now.checked_add(delay)
                         && due < opportunity.due
@@ -164,11 +167,15 @@ impl ServingRefills {
             groups: deferred
                 .into_iter()
                 .map(|name| (name, GroupRefill::Deferred))
-                .chain(
-                    admitted
-                        .into_iter()
-                        .map(|name| (name, GroupRefill::Admitted(None))),
-                )
+                .chain(admitted.into_iter().map(|name| {
+                    (
+                        name,
+                        GroupRefill::Admitted {
+                            timer: None,
+                            participant: false,
+                        },
+                    )
+                }))
                 .collect(),
             refresh: true,
             cursor: None,
@@ -233,7 +240,18 @@ impl ServingRefills {
         let page: Vec<_> = groups
             .by_ref()
             .take(crate::rotation::store::bootstrap::GROUP_PAGE)
-            .map(|(name, state)| (name.clone(), matches!(state, GroupRefill::Deferred)))
+            .map(|(name, state)| PageGroup {
+                name: name.clone(),
+                deferred: matches!(state, GroupRefill::Deferred),
+                participant: matches!(
+                    state,
+                    GroupRefill::Deferred
+                        | GroupRefill::Admitted {
+                            participant: true,
+                            ..
+                        }
+                ),
+            })
             .collect();
         let has_more = groups.next().is_some();
         let discover = self.discover;
@@ -261,7 +279,13 @@ impl ServingRefills {
         self.report_startup &= self.cursor.is_some();
         if let Some(eligible) = read_result(eligible, first_error)? {
             for name in eligible {
-                self.groups.insert(name, GroupRefill::Admitted(None));
+                self.groups.insert(
+                    name,
+                    GroupRefill::Admitted {
+                        timer: None,
+                        participant: true,
+                    },
+                );
             }
         } else {
             self.discovery_retry = self
@@ -310,6 +334,7 @@ impl ServingRefills {
                 {
                     let tier_name = match drawn.tier {
                         RefillTier::Urgent => "urgent",
+                        RefillTier::Bootstrap => "bootstrap",
                         RefillTier::Lazy => "lazy",
                     };
                     let delay = format_refill_delay(drawn.delay);
@@ -379,7 +404,8 @@ impl ServingRefills {
             let group = name.clone();
             let result = store.call(move |s| Ok(s.fill_due_refill(&group))).await?;
             let now = tokio::time::Instant::now();
-            let GroupRefill::Admitted(timer) = self.groups.get_mut(&name).expect("due group")
+            let GroupRefill::Admitted { timer, .. } =
+                self.groups.get_mut(&name).expect("due group")
             else {
                 unreachable!("due group is admitted")
             };
@@ -402,6 +428,12 @@ impl ServingRefills {
     }
 }
 
+struct PageGroup {
+    name: String,
+    deferred: bool,
+    participant: bool,
+}
+
 struct RefillPage {
     eligible: Result<BTreeSet<String>>,
     states: Vec<(String, Result<crate::rotation::store::RefillReconciliation>)>,
@@ -410,7 +442,7 @@ struct RefillPage {
 
 fn read_refill_page(
     s: &mut crate::rotation::store::Store,
-    page: Vec<(String, bool)>,
+    page: Vec<PageGroup>,
     has_more: bool,
     discover: bool,
     report_startup: bool,
@@ -419,8 +451,8 @@ fn read_refill_page(
 ) -> RefillPage {
     let deferred: Vec<_> = page
         .iter()
-        .filter(|(_, deferred)| discover && *deferred)
-        .map(|(name, _)| name.clone())
+        .filter(|group| discover && group.deferred)
+        .map(|group| group.name.clone())
         .collect();
     let eligible = if deferred.is_empty() {
         Ok(BTreeSet::new())
@@ -430,7 +462,12 @@ fn read_refill_page(
     let mut states = Vec::new();
     let mut cursor = None;
     let mut names = page.into_iter().peekable();
-    while let Some((name, deferred)) = names.next() {
+    while let Some(PageGroup {
+        name,
+        deferred,
+        participant,
+    }) = names.next()
+    {
         if report_startup && s.report_blocked_reserves(&name).is_err() {
             tracing::debug!(wallet = name, "Could not read blocked reserves at startup");
         }
@@ -443,10 +480,17 @@ fn read_refill_page(
         {
             continue;
         }
-        let state = s.reconcile_refill_with_recovery(&name, epoch, policy);
-        if let Ok(ref state) = state
+        let mut state = s.reconcile_refill_with_recovery(&name, epoch, policy);
+        if let Ok(ref mut state) = state
             && let Some(pool) = state.pool.as_deref()
         {
+            if participant && matches!(state.tier, Ok(Some(RefillTier::Urgent))) {
+                match s.has_initial_credit(pool) {
+                    Ok(false) => state.tier = Ok(Some(RefillTier::Bootstrap)),
+                    Ok(true) => {}
+                    Err(error) => state.tier = Err(error),
+                }
+            }
             let _ = s.report_group_health_at(
                 pool,
                 &[],
@@ -455,10 +499,17 @@ fn read_refill_page(
             );
         }
         let busy = match &state {
-            Ok(state) => state
-                .promotion_error
-                .as_ref()
-                .is_some_and(crate::rotation::store::database_busy),
+            Ok(state) => {
+                state
+                    .promotion_error
+                    .as_ref()
+                    .is_some_and(crate::rotation::store::database_busy)
+                    || state
+                        .tier
+                        .as_ref()
+                        .err()
+                        .is_some_and(crate::rotation::store::database_busy)
+            }
             Err(error) => crate::rotation::store::database_busy(error),
         };
         states.push((name, state));
@@ -958,6 +1009,7 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
             use rand::RngExt;
             let range = match tier {
                 RefillTier::Lazy => &self.refill_delays.lazy,
+                RefillTier::Bootstrap => &self.refill_delays.bootstrap,
                 RefillTier::Urgent => &self.refill_delays.urgent,
             };
             std::time::Duration::from_secs(rand::rng().random_range(range.clone()))

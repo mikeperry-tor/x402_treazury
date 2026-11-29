@@ -586,7 +586,8 @@ refund before trying again. See
 ### Funding timing and observation cadence
 
 - **Serving refill delays:** Serving uses built-in randomized refill delays of
-  `30` to `120` seconds (urgent) and `30` seconds to `48` hours (lazy), drawing
+  `30` to `120` seconds (urgent), `30` seconds to `2` hours (bootstrap for
+  uncredited deferred groups), and `30` seconds to `48` hours (lazy), drawing
   uniform integer seconds per eligible group with a vacancy. Supervised
   qualification uses explicit funding cadence. See
   [early rotation and refill opportunities](wallet-rotation.md#early-rotation-and-refill-opportunities).

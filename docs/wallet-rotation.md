@@ -294,8 +294,9 @@ reconcile any source transactions that were already disclosed.
 
 - Each API call captures one effective group before unsigned dispatch and stays
   within that group through signing, cover, and cancellation.
-- First-use demand admits the group to the serving refill schedule. A group
-  without a funded payer starts on the urgent tier. Paid catalog and directory
+- First-use demand admits the group to the serving refill schedule. An
+  uncredited deferred group starts on the `bootstrap` tier (30 seconds to 2
+  hours) while `bootstrap_group` serves its calls. Paid catalog and directory
   relays use the bootstrap group and cannot record first-use demand or hand off
   a deferred group.
 - If SQLite is busy, the Store keeps one pending first-use request per group
@@ -313,7 +314,9 @@ Serving arms one refill timer per eligible wallet group with a vacancy. The
 timer can cover multiple reserve slots.
 It draws a lazy delay of 30 seconds to 48 hours when the group has a funded
 `READY` wallet with a usable signer and a positive balance estimate, or a
-healthy `ACTIVE` wallet. It draws an urgent delay of 30-120 seconds when the
+healthy `ACTIVE` wallet. It draws a bootstrap delay of 30 seconds to 2 hours
+when an uncredited deferred `[wallet_bootstrap]` group has no funded wallet of
+its own yet. Otherwise it draws an urgent delay of 30-120 seconds when the
 group has no such `READY` wallet and its `ACTIVE` wallet is unavailable, has
 crossed its private threshold, or was flagged after a structured
 insufficient-funds response.
@@ -326,9 +329,9 @@ timer when it observes that all vacancies are filled. A promotion that the
 scheduler makes after observing a full group starts a fresh delay. If a payment
 opens a new vacancy before the scheduler observes that the group was full, the
 group can keep its existing deadline. Serving logs an `INFO` message whenever
-it draws or shortens a refill delay, including the tier (`lazy` or `urgent`),
-target wallet group, and cached `ACTIVE`, `READY`, and `RETAINED` USDC
-balances. A restart draws a fresh delay for each group with a vacancy and
+it draws or shortens a refill delay, including the tier (`lazy`, `bootstrap`,
+or `urgent`), target wallet group, and cached `ACTIVE`, `READY`, and `RETAINED`
+USDC balances. A restart draws a fresh delay for each group with a vacancy and
 promptly resumes already allocated work. The lazy delay reduces the timing
 correlation between spending Base USDC and funding the next wallet with a ZEC
 swap.
@@ -338,12 +341,12 @@ swap.
   a funded `READY` reserve (small slot first) if its saved estimate is at or
   below a private threshold. A promotion failure leaves allocation for other
   eligible slots available.
-- **Private threshold:** For immutable first positive credit `F` and current
-  cap `M`, integer micro-USDC bounds are `U = min(M, floor(F / 4))` (or
-  `floor(F / 4)` when unlimited) and `L = floor(U / 5)`. The threshold is an
-  unbiased integer in `[L, U]` derived via HMAC-SHA256 with the Store key over
-  a versioned, length-framed treasury, pool, and wallet domain (never persisted
-  or logged; preserved across renames and restarts; recomputed if `M` changes).
+- **Private threshold:** For immutable first positive credit `F`, integer
+  micro-USDC bounds are `L = floor(F / 4)` and `U = floor(F / 2)` (25% to 50%
+  of initial credit). The threshold is an unbiased integer in `[L, U]` derived
+  via HMAC-SHA256 with the Store key over a versioned, length-framed treasury,
+  pool, and wallet domain (never persisted or logged; preserved across renames
+  and restarts).
 - **Stalled reserve release:** When an enabled group needs capacity and has no
   funded `READY` reserve, serving can retain the wallet behind an uncredited
   reserve after `swap_timeout_seconds`. The first broadcast sets the clock in

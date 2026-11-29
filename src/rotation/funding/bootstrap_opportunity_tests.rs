@@ -183,7 +183,12 @@ async fn exercise(paused: bool) {
         ["dormant", "demanded", "existing"]
             .map(str::to_owned)
             .into(),
-    );
+    )
+    .with_refill_delays(crate::rotation::config::RefillDelays {
+        urgent: 30..=120,
+        bootstrap: 150..=180,
+        lazy: 300..=300,
+    });
     let stop = CancellationToken::new();
     let task = tokio::spawn({
         let stop = stop.clone();
@@ -233,8 +238,8 @@ async fn exercise(paused: bool) {
     }))
     .await
     .unwrap();
-    // Every admitted group has an opportunity within 30–120 seconds
-    // after the failed eligibility read is retried by t=22.
+    // Ordinary groups have an urgent opportunity within 30-120 seconds, while
+    // an uncredited deferred participant uses the bootstrap tier (150-180s here).
     tokio::time::advance(Duration::from_secs(84)).await;
     if !paused {
         local(async {
@@ -242,7 +247,11 @@ async fn exercise(paused: bool) {
                 if store
                     .call(|s| {
                         let jobs = s.funding_jobs()?;
-                        Ok(["bootstrap", "ordinary", "demanded"]
+                        assert!(
+                            jobs.iter().all(|job| job.pool_name != "demanded"),
+                            "uncredited deferred group must wait for its bootstrap tier"
+                        );
+                        Ok(["bootstrap", "ordinary"]
                             .iter()
                             .all(|name| jobs.iter().any(|job| job.pool_name == *name)))
                     })
@@ -256,7 +265,27 @@ async fn exercise(paused: bool) {
         })
         .await;
     }
-    tokio::time::advance(Duration::from_secs(120)).await;
+    tokio::time::advance(Duration::from_secs(180)).await;
+    if !paused {
+        local(async {
+            loop {
+                if store
+                    .call(|s| {
+                        Ok(s.funding_jobs()?
+                            .iter()
+                            .any(|job| job.pool_name == "demanded"))
+                    })
+                    .await
+                    .unwrap()
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+    }
+    tokio::time::advance(Duration::from_secs(180)).await;
     if !paused {
         local(async {
             loop {
@@ -456,6 +485,7 @@ async fn busy_dormant_discovery_does_not_gate_armed_allocations() {
     .with_bootstrap_participants(["existing".into(), "dormant".into()].into())
     .with_refill_delays(crate::rotation::config::RefillDelays {
         urgent: 30..=30,
+        bootstrap: 60..=60,
         lazy: 90..=90,
     });
     let stop = CancellationToken::new();
