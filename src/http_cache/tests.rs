@@ -1635,9 +1635,8 @@ async fn tor_catalog_retries_promote_only_valid_json_or_304_and_stop_on_local_or
     assert_eq!(bad_socks.accepted.load(Ordering::SeqCst), 1);
     assert_eq!(bad_socks.records.lock().unwrap().len(), 0);
 
-    let closed_addr = bad_socks.address;
     drop(bad_socks);
-    tokio::task::yield_now().await;
+    let closed_addr = crate::test_ports::non_ephemeral_address().await;
     let closed_ctx = crate::network::NetworkContext::new(crate::network::NetworkPolicy {
         mode: crate::network::Mode::Tor,
         socks_endpoint: Some(closed_addr.into()),
@@ -1722,9 +1721,7 @@ async fn static_catalog_partial_documents_and_bounds_never_schedule_paid_fallbac
 #[tokio::test]
 async fn static_catalog_proven_local_proxy_refusal_never_schedules_paid_fallback() {
     use std::sync::atomic::Ordering;
-    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = socket.local_addr().unwrap();
-    drop(socket);
+    let endpoint = crate::test_ports::non_ephemeral_address().await;
     let network = crate::network::NetworkContext::new(crate::network::NetworkPolicy {
         mode: crate::network::Mode::Tor,
         socks_endpoint: Some(endpoint.into()),

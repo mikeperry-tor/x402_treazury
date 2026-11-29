@@ -22,3 +22,26 @@ pub async fn non_ephemeral_address() -> SocketAddr {
         BASE + SPAN
     );
 }
+
+/// Verify that a dropped listener released `address`, tolerating brief kernel
+/// fd retention while a concurrent test child completes `fork`/`exec` (`CLOEXEC`).
+/// Uses wall-clock time so tests with paused Tokio clocks still wait for the OS.
+#[allow(dead_code)]
+pub async fn assert_released(address: SocketAddr) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match tokio::net::TcpListener::bind(address).await {
+            Ok(_) => return,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AddrInUse
+                    && std::time::Instant::now() < deadline =>
+            {
+                let _ = tokio::task::spawn_blocking(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                })
+                .await;
+            }
+            Err(error) => panic!("expected {address} to be released: {error}"),
+        }
+    }
+}

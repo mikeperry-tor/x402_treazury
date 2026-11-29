@@ -380,9 +380,10 @@ mod tests {
                 }))).await.unwrap();
             });
             let rpc = if mode == "fallback" {
-                let refused = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let refused_url = format!("http://{}", refused.local_addr().unwrap());
-                drop(refused);
+                let refused_url = format!(
+                    "http://{}",
+                    crate::test_ports::non_ephemeral_address().await
+                );
                 BaseRpc::with_fallbacks(&[refused_url, url]).unwrap()
             } else {
                 BaseRpc::new(&url).unwrap()

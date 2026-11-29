@@ -388,9 +388,10 @@ mod tests {
             failure_category(&anyhow::Error::new(status)),
             FailureCategory::HttpStatus
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/", listener.local_addr().unwrap());
-        drop(listener);
+        let url = format!(
+            "http://{}/",
+            crate::test_ports::non_ephemeral_address().await
+        );
         let context =
             crate::network::NetworkContext::new(crate::network::NetworkPolicy::default()).unwrap();
         let error = context

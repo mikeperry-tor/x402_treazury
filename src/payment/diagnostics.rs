@@ -530,9 +530,7 @@ mod tests {
         ) {
             return;
         }
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        drop(listener);
+        let address = crate::test_ports::non_ephemeral_address().await;
         let url = format!("http://{address}/private-path?token=private-token");
         let network = crate::network::NetworkContext::new(Default::default()).unwrap();
         let error = network

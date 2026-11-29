@@ -1627,7 +1627,7 @@ sources=["api"]
         error.to_string().contains("server three: cannot bind"),
         "{error}"
     );
-    drop(tokio::net::TcpListener::bind(first_address).await.unwrap());
+    ports::assert_released(first_address).await;
     // Store shutdown is asynchronous once its last handle is dropped.
     let reopened = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {

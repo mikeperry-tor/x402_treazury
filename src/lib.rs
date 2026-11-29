@@ -57,4 +57,8 @@ mod test_funding_quote;
 #[path = "../tests/support/log_capture.rs"]
 mod test_log_capture;
 
+#[cfg(test)]
+#[path = "../tests/support/ports.rs"]
+pub(crate) mod test_ports;
+
 mod private_fs;

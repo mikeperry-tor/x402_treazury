@@ -31,7 +31,7 @@ async fn relay_second_bind_failure_precedes_wallet_open_and_releases_first_socke
         ] {
             let dir = tempfile::tempdir().unwrap();
             let path = fixture(dir.path(), managed);
-            let address = super::initialization_tests::non_ephemeral_address().await;
+            let address = crate::test_ports::non_ephemeral_address().await;
             let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let config = std::fs::read_to_string(&path)
                 .unwrap()
@@ -50,7 +50,7 @@ async fn relay_second_bind_failure_precedes_wallet_open_and_releases_first_socke
                 format!("{error:#}").contains("server two: cannot bind"),
                 "{error:#}"
             );
-            TcpListener::bind(address).await.unwrap();
+            crate::test_ports::assert_released(address).await;
             assert!(!dir.path().join("state").exists());
             assert!(!dir.path().join("key").exists());
         }
@@ -77,7 +77,7 @@ async fn relay_binding_reuses_ephemeral_socket_and_setup_failure_releases_it() {
 
     // Use a non-ephemeral port for drop-and-rebind assertions so parallel
     // `127.0.0.1:0` tests cannot reclaim it between drop and rebind.
-    let address = super::initialization_tests::non_ephemeral_address().await;
+    let address = crate::test_ports::non_ephemeral_address().await;
     let fixed_config = std::fs::read_to_string(&path)
         .unwrap()
         .replace("listen='127.0.0.1:0'", &format!("listen='{address}'"));
@@ -88,7 +88,7 @@ async fn relay_binding_reuses_ephemeral_socket_and_setup_failure_releases_it() {
     let running = deployment.bind(&env).await.unwrap();
     assert_eq!(running.addresses(), vec![("one".into(), address)]);
     drop(running);
-    TcpListener::bind(address).await.unwrap();
+    crate::test_ports::assert_released(address).await;
 
     // A later missing source document must also drop the already reserved socket.
     let missing_config = fixed_config.replace("spec='spec.json'", "spec='missing.json'");
@@ -101,5 +101,5 @@ async fn relay_binding_reuses_ephemeral_socket_and_setup_failure_releases_it() {
         !format!("{error:#}").contains("cannot bind"),
         "expected missing spec error, got bind error: {error:#}"
     );
-    TcpListener::bind(address).await.unwrap();
+    crate::test_ports::assert_released(address).await;
 }

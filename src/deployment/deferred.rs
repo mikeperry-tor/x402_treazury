@@ -1301,12 +1301,10 @@ discover_on_demand=true
         .unwrap();
         let mut deployment = Deployment::load(&path).await.unwrap();
         // The unsigned origin fails locally before paid continuation is prepared.
-        let origin = crate::test_tls::listener().await;
         let target = format!(
             "https://spec.example.com:{}/spec",
-            origin.local_addr().unwrap().port()
+            crate::test_ports::non_ephemeral_address().await.port()
         );
-        drop(origin);
         let envelope = json!({"url":target,"method":"GET","statusCode":200,"headers":{},"body":r#"{"operations":[{"method":"GET","path":"/read"}]}"#,"redirectChain":[],"error":null});
         let (mut relay, fixture, relay_task) =
             crate::discovery_relay::tests::fixture(envelope, false, stall).await;

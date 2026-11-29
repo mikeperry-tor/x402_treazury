@@ -725,7 +725,7 @@ async fn executable_bind_failure_rolls_back_prior_ports_and_rejects_meta_overrid
     .await);
     assert!(error.contains("cannot bind"));
     assert!(!error.contains("MCP listening"));
-    let _released = tokio::net::TcpListener::bind(one).await.unwrap();
+    ports::assert_released(one).await;
 }
 
 #[tokio::test]

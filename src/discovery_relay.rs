@@ -1352,12 +1352,13 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn pre_submission_failure_leaves_other_targets_available() {
         let (mut relay, _, task) = fixture(envelope(TARGET), false, false).await;
-        let listener = crate::test_tls::listener().await;
         set_endpoint(
             &mut relay,
-            format!("https://{}/", listener.local_addr().unwrap()),
+            format!(
+                "https://{}/",
+                crate::test_ports::non_ephemeral_address().await
+            ),
         );
-        drop(listener);
         assert!(relay.fetch(TARGET, 4096, "max_spec_bytes").await.is_err());
         let other_url = "https://other.example.com/spec";
         let (mut other, f, other_task) = fixture(envelope(other_url), false, false).await;

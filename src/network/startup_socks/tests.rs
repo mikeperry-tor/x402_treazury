@@ -75,9 +75,7 @@ async fn unavailable_socks_coalesces_waiters_and_resumes_once_without_a_monitor(
         }
     }
 
-    let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = reserved.local_addr().unwrap();
-    drop(reserved);
+    let endpoint = crate::test_ports::non_ephemeral_address().await;
     let context = tor_context(endpoint);
     let log = tempfile::NamedTempFile::new().unwrap();
     let subscriber = tracing_subscriber::fmt()
@@ -139,9 +137,7 @@ async fn unavailable_socks_coalesces_waiters_and_resumes_once_without_a_monitor(
 
 #[tokio::test]
 async fn cancelled_startup_observation_can_be_requested_again() {
-    let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = reserved.local_addr().unwrap();
-    drop(reserved);
+    let endpoint = crate::test_ports::non_ephemeral_address().await;
     let context = tor_context(endpoint);
     assert!(
         tokio::time::timeout(Duration::from_millis(100), context.wait_for_startup_socks())
@@ -165,9 +161,7 @@ async fn cancelled_startup_observation_can_be_requested_again() {
 
 #[tokio::test]
 async fn fresh_catalog_disk_hit_does_not_wait_for_absent_socks() {
-    let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = reserved.local_addr().unwrap();
-    drop(reserved);
+    let endpoint = crate::test_ports::non_ephemeral_address().await;
     let context = tor_context(endpoint);
     let directory = tempfile::tempdir().unwrap();
     let base = "https://api.example.com";
@@ -210,9 +204,7 @@ async fn fresh_catalog_disk_hit_does_not_wait_for_absent_socks() {
 
 #[tokio::test]
 async fn cancelling_initializer_transfers_startup_probe_to_pending_waiter() {
-    let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = reserved.local_addr().unwrap();
-    drop(reserved);
+    let endpoint = crate::test_ports::non_ephemeral_address().await;
     let context = tor_context(endpoint);
     let mut initializer = Box::pin(context.wait_for_startup_socks());
     assert!(

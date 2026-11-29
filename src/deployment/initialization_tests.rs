@@ -1,28 +1,6 @@
 use super::*;
 use crate::rotation::restriction::FundingRestriction;
-use std::sync::atomic::{AtomicU16, Ordering};
-
-/// Pick a free localhost port outside Linux (32768..60999) and macOS
-/// (49152..65535) ephemeral ranges so parallel `127.0.0.1:0` tests cannot
-/// reclaim the address during drop-and-rebind assertions.
-pub(super) async fn non_ephemeral_address() -> SocketAddr {
-    const BASE: u16 = 20_000;
-    const SPAN: u16 = 9_000;
-    static NEXT: AtomicU16 = AtomicU16::new(0);
-    let seed = (std::process::id() as u16).wrapping_mul(137) % SPAN;
-    for _ in 0..SPAN {
-        let offset = NEXT.fetch_add(1, Ordering::Relaxed) % SPAN;
-        let port = BASE + (seed + offset) % SPAN;
-        let address = SocketAddr::from(([127, 0, 0, 1], port));
-        if TcpListener::bind(address).await.is_ok() {
-            return address;
-        }
-    }
-    panic!(
-        "no free non-ephemeral localhost port found in {BASE}..{}",
-        BASE + SPAN
-    );
-}
+use crate::test_ports::{assert_released, non_ephemeral_address};
 
 const SEED: &str =
     "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
@@ -624,7 +602,7 @@ async fn binding_completes_only_effective_static_payers_from_reused_relay_initia
                 assert_eq!(running.addresses().len(), 1);
                 let address = running.addresses()[0].1;
                 drop(running);
-                TcpListener::bind(address).await.unwrap();
+                assert_released(address).await;
             }
             Err(error) => {
                 assert!(missing_effective);
@@ -727,7 +705,7 @@ async fn binding_restricts_reused_managed_owner_and_socket_failure_releases_it()
                 let address = running.addresses()[0].1;
                 drop(running);
                 owner.close().await.unwrap();
-                TcpListener::bind(address).await.unwrap();
+                assert_released(address).await;
             }
             Err(error) => {
                 assert!(fail_bind, "{error:#}");
@@ -834,7 +812,7 @@ async fn ordinary_no_relay_serving_binds_without_bootstrap_or_payment_io() {
                 assert!(format!("{error:#}").contains("server two"), "{error:#}");
             }
         }
-        TcpListener::bind(first_address).await.unwrap();
+        assert_released(first_address).await;
         assert!(
             tokio::time::timeout(Duration::from_millis(20), provider.accept())
                 .await

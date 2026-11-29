@@ -234,9 +234,7 @@ fn flat_schema_uses_only_shared_arguments_and_endpoint_specific_query_bound() {
 #[tokio::test]
 async fn origin_transport_failure_leaves_warning_to_terminal_search() {
     use tracing::instrument::WithSubscriber;
-    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = socket.local_addr().unwrap();
-    drop(socket);
+    let address = crate::test_ports::non_ephemeral_address().await;
     let url =
         reqwest::Url::parse(&format!("http://{address}/PRIVATE_PATH?key=PRIVATE_KEY")).unwrap();
     let selected = network::global()

@@ -249,6 +249,13 @@ fn listener(name: &str, sources: &str, settings: &str) -> String {
     )
 }
 
+async fn non_ephemeral_listener(name: &str, sources: &str, settings: &str) -> String {
+    let address = crate::test_ports::non_ephemeral_address().await;
+    format!(
+        "[servers.{name}]\nlisten='{address}'\nauth=false\nwallet='w'\nsources={sources}\n{settings}\n"
+    )
+}
+
 #[tokio::test]
 async fn refresh_selection_loss_keeps_readiness_pending_until_required_catalog_finishes() {
     let mut fixtures = Fixture::new(
@@ -700,7 +707,7 @@ async fn missing_remote_distribution_starts_empty_endpoint_without_upstream_pros
 #[tokio::test]
 async fn routed_catalog_failures_disable_only_required_potential_destinations() {
     let fixtures = Fixture::with_distribution(
-        &(listener("broken", "['local']", "")
+        &(non_ephemeral_listener("broken", "['local']", "").await
             + &listener("optional", "['local']", "")
             + &listener("eager", "['local']", "wait_for_catalogs=false")
             + &listener("healthy", "['local']", "")),
@@ -863,7 +870,7 @@ async fn required_failure_logs_error_and_closes_only_dependent_endpoint() {
         .finish();
     let _logging = tracing::subscriber::set_default(subscriber);
     let fixtures = Fixture::new(
-        &(listener("broken", "['local','failure']", "")
+        &(non_ephemeral_listener("broken", "['local','failure']", "").await
             + &listener("optional", "['local','optional']", "")
             + &listener("eager", "['local','failure']", "wait_for_catalogs=false")
             + &listener("healthy", "['local']", "")),
@@ -901,7 +908,7 @@ async fn required_failure_logs_error_and_closes_only_dependent_endpoint() {
     })
     .await
     .unwrap();
-    drop(TcpListener::bind(addresses["broken"]).await.unwrap());
+    crate::test_ports::assert_released(addresses["broken"]).await;
     for name in ["healthy", "eager", "optional"] {
         let listed =
             tokio::time::timeout(Duration::from_secs(5), rpc(addresses[name], "tools/list"))
@@ -953,7 +960,8 @@ async fn generation_failure_explains_why_a_readable_catalog_is_unavailable() {
             .finish();
         let _logging = tracing::subscriber::set_default(subscriber);
         let fixtures = Fixture::with_failure_document(
-            &(listener("broken", "['failure']", settings) + &listener("healthy", "['local']", "")),
+            &(non_ephemeral_listener("broken", "['failure']", settings).await
+                + &listener("healthy", "['local']", "")),
             true,
             Some(document),
         )
@@ -982,7 +990,7 @@ async fn generation_failure_explains_why_a_readable_catalog_is_unavailable() {
         })
         .await
         .unwrap();
-        drop(TcpListener::bind(addresses["broken"]).await.unwrap());
+        crate::test_ports::assert_released(addresses["broken"]).await;
         let listed = rpc(addresses["healthy"], "tools/list").await;
         assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 1);
         finish(stop, serving).await;
@@ -1003,7 +1011,7 @@ async fn shutdown_while_waiting_releases_sockets_without_readiness_errors() {
         .with_writer(log.reopen().unwrap())
         .finish();
     let _logging = tracing::subscriber::set_default(subscriber);
-    let fixtures = Fixture::new(&listener("wait", "['slow']", ""), true).await;
+    let fixtures = Fixture::new(&non_ephemeral_listener("wait", "['slow']", "").await, true).await;
     let address = fixtures.running.addresses()[0].1;
     let stop = CancellationToken::new();
     let serving = tokio::spawn(fixtures.running.serve(stop.clone()));
@@ -1018,7 +1026,7 @@ async fn shutdown_while_waiting_releases_sockets_without_readiness_errors() {
             .unwrap()
             .contains("ERROR")
     );
-    drop(TcpListener::bind(address).await.unwrap());
+    crate::test_ports::assert_released(address).await;
     fixtures.origin.abort();
 }
 
@@ -1078,7 +1086,7 @@ async fn worker_or_publication_failure_closes_waiters_and_keeps_ready_peers() {
             .finish();
         let _logging = tracing::subscriber::set_default(subscriber);
         let mut fixtures = Fixture::new(
-            &(listener("wait", "['slow']", "")
+            &(non_ephemeral_listener("wait", "['slow']", "").await
                 + &listener("healthy", "['local']", "")
                 + &listener(
                     "eager",
@@ -1136,7 +1144,7 @@ async fn worker_or_publication_failure_closes_waiters_and_keeps_ready_peers() {
                 .contains("MCP endpoint tools are unavailable"),
             "an unpublished selection must not announce tool withdrawal"
         );
-        drop(TcpListener::bind(addresses["wait"]).await.unwrap());
+        crate::test_ports::assert_released(addresses["wait"]).await;
         let listed = tokio::time::timeout(
             Duration::from_secs(5),
             rpc(addresses["healthy"], "tools/list"),

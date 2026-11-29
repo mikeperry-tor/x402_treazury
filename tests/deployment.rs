@@ -555,8 +555,7 @@ async fn binding_is_atomic_and_missing_auth_opens_no_port() {
             .await
             .is_err()
     );
-    let rebound = tokio::net::TcpListener::bind(address).await.unwrap();
-    drop(rebound);
+    ports::assert_released(address).await;
 }
 
 #[tokio::test]

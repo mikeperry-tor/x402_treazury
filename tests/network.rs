@@ -1,3 +1,5 @@
+#[path = "support/ports.rs"]
+mod ports;
 #[path = "support/socks.rs"]
 mod socks;
 use socks::{Fault, Socks};
@@ -351,10 +353,14 @@ async fn auth_downgrades_refusals_and_timeouts_never_go_direct() {
                 .is_err()
         );
     }
-    let proxy = Socks::start(BTreeMap::new(), Fault::None).await;
-    let ctx = NetworkContext::new(policy(&proxy)).unwrap();
-    drop(proxy);
-    tokio::task::yield_now().await;
+    let closed_proxy = ports::non_ephemeral_address().await;
+    let ctx = NetworkContext::new(NetworkPolicy {
+        mode: Mode::Tor,
+        socks_endpoint: Some(closed_proxy.into()),
+        connect_timeout_seconds: Some(1),
+        ..Default::default()
+    })
+    .unwrap();
     let url = format!("http://{address}/");
     assert!(
         ctx.discovery(&url, Duration::from_secs(2))

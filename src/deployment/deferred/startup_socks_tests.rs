@@ -57,9 +57,7 @@ async fn late_socks_child() {
     tracing_subscriber::registry()
         .with(ProxyFailure(unreachable.clone()))
         .init();
-    let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_address = reserved.local_addr().unwrap();
-    drop(reserved);
+    let proxy_address = crate::test_ports::non_ephemeral_address().await;
     let origin = crate::test_tls::listener().await;
     let origin_address = origin.local_addr().unwrap();
     let calls = Arc::new(AtomicUsize::new(0));

@@ -626,9 +626,7 @@ async fn fixture(mode: &str) {
         },
     )
     .await;
-    let refused = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let refused_address = refused.local_addr().unwrap();
-    drop(refused);
+    let refused_address = crate::test_ports::non_ephemeral_address().await;
     let tor = !matches!(mode, "direct" | "managed-handoff");
     let retries = match mode {
         "tor0" => Some(0),

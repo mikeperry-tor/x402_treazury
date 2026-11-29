@@ -117,9 +117,7 @@ async fn actual_socks_setup_failures_preserve_stage_and_do_not_escape() {
         assert_eq!(eligible_retry_transport(&error), eligible, "{error:?}");
         assert_eq!(proxy.accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
-    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = closed.local_addr().unwrap();
-    drop(closed);
+    let address = crate::test_ports::non_ephemeral_address().await;
     let error = failure(&context(address), &url).await;
     assert!(!eligible_retry_transport(&error));
     let mut source: &(dyn Error + 'static) = &error;

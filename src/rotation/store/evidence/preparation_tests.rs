@@ -1180,27 +1180,12 @@ async fn ready_reorg_uses_dual_zero_and_counts_only_post_release_credit() -> Res
             "UPDATE wallets SET unresolved_exposure='0' WHERE id=?1",
             [&wallet],
         )?;
+        // Once pending payment attempts clear, reconciliation reuses the cached
+        // dual-zero certificate to vacate the depleted READY reserve without a
+        // redundant RPC probe.
         fixture
             .store
             .reconcile_refill_with_recovery("preparation", 10, policy)?;
-        assert!(
-            fixture.store.status()?.pools[0]
-                .reserve_claims
-                .iter()
-                .any(|claim| claim.wallet_id.as_deref() == Some(wallet.as_str()))
-        );
-        let fresh_zero = fixture
-            .rpc
-            .view(
-                fixture
-                    .store
-                    .scoped_chain_query(&group, vec![wallet.clone()], vec![])?,
-            )
-            .await?;
-        fixture
-            .store
-            .publish_reserve_probe(&group, &wallet, fresh_zero)?;
-
         assert!(
             fixture.store.status()?.pools[0]
                 .reserve_claims

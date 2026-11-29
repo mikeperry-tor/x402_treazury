@@ -3170,9 +3170,12 @@ bearer_token_env="TOKEN"
         )
         .unwrap();
         let path = dir.path().join("servers.toml");
+        let one = crate::test_ports::non_ephemeral_address().await;
+        let two = crate::test_ports::non_ephemeral_address().await;
         std::fs::write(
             &path,
-            r#"
+            format!(
+                r#"
 version = 1
 [sources.test]
 spec = "spec.json"
@@ -3183,16 +3186,17 @@ private_key_env = "KEY"
 [servers.one]
 provider_management_remote = true
 source_registry_file = "registry.sqlite"
-listen = "127.0.0.1:0"
+listen = "{one}"
 sources = ["test"]
 wallet = "shared"
 bearer_token_env = "TOKEN"
 [servers.two]
-listen = "127.0.0.1:0"
+listen = "{two}"
 sources = ["test"]
 wallet = "shared"
 bearer_token_env = "TOKEN"
-"#,
+"#
+            ),
         )
         .unwrap();
         let env = BTreeMap::from([
@@ -3227,7 +3231,7 @@ bearer_token_env = "TOKEN"
             .unwrap_err();
         assert!(format!("{error:#}").contains("injected listener failure"));
         for (_, address) in addresses {
-            TcpListener::bind(address).await.unwrap();
+            crate::test_ports::assert_released(address).await;
         }
         // Rebinding also reacquires the same registry's exclusive ownership.
         drop(

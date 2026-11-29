@@ -39,9 +39,7 @@ async fn requested_refresh_child() {
         .with_ansi(false)
         .with_writer(log.reopen().unwrap())
         .init();
-    let reserved = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = reserved.local_addr().unwrap();
-    drop(reserved);
+    let endpoint = crate::test_ports::non_ephemeral_address().await;
     crate::network::install(crate::network::NetworkPolicy {
         mode: crate::network::Mode::Tor,
         socks_endpoint: Some(endpoint.into()),
