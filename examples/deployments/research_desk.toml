@@ -6,7 +6,7 @@
 # web        Search, retrieval, news, archives and images       general
 # science    Academic research, papers, funding, bio/chem       general
 # shopping   Marketplace products, prices, offers and Lens      general
-# world      Geopolitics, weather, shipping, regional status    general
+# world      Geopolitics, weather, shipping, regional status    personal
 # social     People, contacts and platform content              personal
 # property   Parcels, local records, zoning and site context    personal
 # travel     Flights, awards, stays, transit and destinations   personal
@@ -19,8 +19,8 @@
 # topic. General research often omits explicit identity; personal and
 # health requests can carry the caller's own identity, location, contacts or
 # medical context; financial requests carry money interests and crypto
-# identities. All initially share general's payer and $1 cap. After each group's
-# first positive credit, it uses its own payer; health then has a $0.50 cap.
+# identities. All initially share general's payer and $0.25 cap. After each group's
+# first positive credit, it uses its own payer; personal and financial then have a $1.00 cap.
 # Separate addresses avoid direct payer reuse, but closely spaced initial swaps
 # still provide a funding-time correlation signal. First-use activation and later
 # randomized opportunities can weaken that signal. Shared bootstrap payments use
@@ -87,10 +87,9 @@ base_rpc_url_env = "BASE_RPC_URL"
 # Initial setup funds general first. Allow up to $3 nominal per small wallet,
 # plus Zcash fees, bridge costs, relay payments, and later replacements.
 # General research has the largest API surface and rotates most often.
-# LoneStar CrownBlock region/report calls advertise $1.00 pricing.
 [wallets.general]
 mode = "zcash_rotation"
-max_api_payment_usdc = "1.00"
+max_api_payment_usdc = "0.25"
 
 [wallets.general.reserves.small]
 # Use automatic small reserve sizing.
@@ -115,12 +114,12 @@ max_api_payment_usdc = "1.00"
 # Smaller reserves offer more rotation opportunities; amounts and timing can
 # still correlate activity.
 
-# Health initially shares general's payer and $1 cap. After its first positive
-# credit it uses a separate payer and its own $0.50 cap. Sensitive request content
+# Health initially shares general's payer and $0.25 cap. After its first positive
+# credit it uses a separate payer and keeps a $0.25 cap. Sensitive request content
 # remains visible to the provider throughout.
 [wallets.health]
 mode = "zcash_rotation"
-max_api_payment_usdc = "0.50"
+max_api_payment_usdc = "0.25"
 
 [wallets.health.reserves.small]
 # Use automatic small reserve sizing.
@@ -439,7 +438,6 @@ send_tools = [
     "capitol_trades",
     "conflict_conflict",
     "consumer_consumer",
-    "crownblock_*",
     "energy_energy",
     "europe_pulse",
     "geo_risk",
@@ -1196,7 +1194,7 @@ send_tools = [
   # Inventory/prices/conditions plus sampled lodging/access; other trip reads are contract-reviewed.
   { to = "travel", tools = [
     "ski_inventory", "ski_prices", "resort_conditions", "ski_resort", "ski_quote", "ski_operator",
-    "food_menu", "food_near", "food_near_resort", "food_venues", "insider_info",
+    "food_menu", "food_near", "food_near_resort", "food_venues",
     "trip_attractions", "trip_bars", "trip_getting_there", "trip_lodging", "trip_rental",
   ] },
   # CompanyRecords gov_krs_poland delivered known-ID records while Maxwell rejected
@@ -1496,7 +1494,7 @@ discovery_search_tool_instructions_text = "Shopping endpoint keywords: product s
 listen = "127.0.0.1:3014"
 allowed_hosts = ["host.docker.internal", "127.0.0.1"]
 bearer_token_env = "X402_TREAZURY_MCP_TOKEN"
-wallet = "general"
+wallet = "personal"
 discover_on_demand = true
 instructions_text = "Geopolitics, shipping, energy, agriculture, weather, and physical-world feeds and historical series."
 discovery_search_tool_instructions_text = "World endpoint keywords: Manifold, Kalshi, Polymarket, geopolitical prediction markets, historical shipping index, tick history, time series, historical vessel counts, tick-level history, Hormuz, strait, shipping, vessel, Suez Canal, Panama Canal, Rhine river, oil, Brent, WTI, Weekly Petroleum Status Report, energy, grid, CAISO, ERCOT, Hourly Electric Grid Monitor, power, day-ahead spot prices, American Carbon Registry, Verified Carbon Standard, weather, hurricane, tropical cyclone, tropical storm, NHC, storm track, forecast cone, hazard, conflict, country, region, Africa, Asia, Europe, LATAM, MENA, Brazil, deforestation, commodities, offshore leases, Gulf of Mexico, satellite, Copernicus, scene, latitude, longitude, agriculture, crops, coffee, soy, minerals, supply chains, federal contract opportunities, congressional trades, FEMA, disaster declarations, disaster assistance, public assistance, hazard mitigation, disaster recovery, METAR, TAF, SIGMET, NTSB, aviation weather, airport weather, air safety, aircraft accidents, FCC spectrum licence market areas, CMA, BTA, MTA, PEA, Census block, USDA, drought, climate, NOAA, GHCN, historical daily station weather, water, maritime, space, geocoding, HS, customs, dangerous goods."

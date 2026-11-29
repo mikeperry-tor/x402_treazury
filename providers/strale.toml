@@ -1,4 +1,5 @@
 description = "International company registries, ownership, insolvency, compliance and trade research."
+cover_traffic_enabled = false
 # Authored snapshot repairs complex-input methods with complete JSON bodies.
 spec = "strale-openapi.json"
 name = "Strale"

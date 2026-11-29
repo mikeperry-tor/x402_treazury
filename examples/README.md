@@ -59,9 +59,9 @@ small wallet, plus fees and any later replacements.
 [deployments/research_desk.toml](deployments/research_desk.toml) distributes
 sources across twelve task-oriented endpoints and four wallet groups:
 
-- `general` ($1.00 cap): `toolbox`, `web`, `science`, `shopping`, and `world`
-- `personal` ($1.00 cap): `social`, `property`, and `travel`
-- `health` ($0.50 cap): `health`
+- `general` ($0.25 cap): `toolbox`, `web`, `science`, and `shopping`
+- `personal` ($1.00 cap): `world`, `social`, `property`, and `travel`
+- `health` ($0.25 cap): `health`
 - `financial` ($1.00 cap): `business`, `finance`, and `security`
 
 `general` serves as the initial shared payer. First API use activates
@@ -80,7 +80,7 @@ and activation behavior.
 | `web` | 3011 | `general` | Search, retrieval, news, archives, and images |
 | `science` | 3012 | `general` | Academic research, papers, funding, and biology and chemistry references |
 | `shopping` | 3013 | `general` | Marketplace products, prices, offers, and Lens |
-| `world` | 3014 | `general` | Geopolitics, weather, shipping, and physical-world data |
+| `world` | 3014 | `personal` | Geopolitics, weather, shipping, and physical-world data |
 | `social` | 3015 | `personal` | People, contacts, and platform content |
 | `property` | 3016 | `personal` | Parcels, local records, zoning, and site context |
 | `travel` | 3017 | `personal` | Flights, awards, stays, transit, and destinations |

@@ -40,7 +40,8 @@ checked static resources return `200`, redirect, are missing, are shorter than
 Arkham, Atlas Google Patents, Banking Compliance, BotSmith, Claw402,
 CompanyRecords, Curl, Duo Leads, Exa, ForgeMesh, Genuine Good, Global Legal
 Entities, IPIntel, Kronos, Locus, LoneStarOracle, Maxwell, NetIntel,
-Onchaincheck, RelayShield (and phone companion), SocialFetch, and Vextorium.
+Onchaincheck, RelayShield (and phone companion), SocialFetch, Strale, and
+Vextorium.
 Deployments may re-enable cover by supplying a verified same-origin range
 resource (for HTTP/2 providers).
 

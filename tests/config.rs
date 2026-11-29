@@ -235,7 +235,7 @@ async fn research_desk_wallet_grouping_and_listener_ports_are_sequential() {
         ("web", "general"),
         ("science", "general"),
         ("shopping", "general"),
-        ("world", "general"),
+        ("world", "personal"),
         ("social", "personal"),
         ("property", "personal"),
         ("travel", "personal"),
