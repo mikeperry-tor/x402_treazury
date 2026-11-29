@@ -434,9 +434,15 @@ impl Store {
         pool: &str,
         wallet: &str,
         view: super::super::base::ChainView,
-    ) -> Result<super::super::base::ChainView> {
+    ) -> Result<U256> {
         let proof = view.balance_certificates.get(wallet).cloned();
-        let published = self.commit_scoped_view(pool, view, false)?;
+        let published = self.commit_scoped_view(pool, view, false, ScopedBalance::Latest)?;
+        let value = published
+            .observations
+            .get(wallet)
+            .map(|observation| observation.latest.amount)
+            .or_else(|| published.balances.get(wallet).copied())
+            .context("reserve probe balance missing")?;
         if let Some(proof) = proof
             && proof.observation().remainder() == U256::ZERO
             && published.observations.get(wallet) == Some(proof.observation())
@@ -453,7 +459,7 @@ impl Store {
         {
             self.funding_changes.notify_one();
         }
-        Ok(published)
+        Ok(value)
     }
 
     fn cached_zero_ready_proof(&self, db: &Connection, wallet: &str) -> Result<bool> {

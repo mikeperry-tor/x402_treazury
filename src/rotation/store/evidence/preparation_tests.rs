@@ -1273,3 +1273,146 @@ async fn proven_zero_ready_reserve_vacates_even_when_sibling_keeps_group_lazy() 
     assert!(fixture.store.status()?.reserve_releases.is_empty());
     Ok(())
 }
+
+#[tokio::test]
+async fn reserve_probe_preserves_latest_advisory_balance_while_awaiting_finality() -> Result<()> {
+    use crate::rotation::store::{RefillTier, ReserveRecoveryPolicy};
+
+    let mut fixture = Fixture::new().await;
+    let group = fixture.pool.clone();
+    let wallet = fixture.wallets[0].clone();
+    let policy = ReserveRecoveryPolicy {
+        timeout: 5,
+        max_unresolved: 1,
+    };
+    fixture
+        .store
+        .finish_balance(&group, &wallet, Some(U256::from(1_000_000)))?;
+    fixture
+        .store
+        .reconcile_refill_with_recovery("preparation", 10, policy)?;
+
+    // Base finalized lags behind latest: confirmed=0 at height 88, latest=1_000_000 at height 105.
+    fixture
+        .lagging_finality
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    *fixture.chain.lock().unwrap() = (105, 1_000_000, None);
+    let query = fixture
+        .store
+        .reserve_probe_query(&group, &wallet, true)?
+        .expect("unfinalized READY reserve requests probe");
+    let unfinalized = fixture.rpc.view(query).await?;
+    assert_eq!(
+        unfinalized.observations[&wallet].confirmed.amount,
+        U256::ZERO
+    );
+    assert_eq!(
+        unfinalized.observations[&wallet].latest.amount,
+        U256::from(1_000_000)
+    );
+    assert_eq!(unfinalized.observations[&wallet].available(), U256::ZERO);
+
+    let advisory = fixture
+        .store
+        .publish_reserve_probe(&group, &wallet, unfinalized)?;
+    assert_eq!(advisory, U256::from(1_000_000));
+
+    // wallet status, payment selection, and refill health keep seeing the latest balance.
+    let status = fixture.store.status()?;
+    let entry = status.pools[0]
+        .addresses
+        .iter()
+        .find(|entry| entry.id == wallet)
+        .expect("reserve wallet in status");
+    assert_eq!(entry.confirmed_balance, "1000000");
+    assert_eq!(entry.role, "READY");
+    assert!(
+        status.pools[0]
+            .reserve_claims
+            .iter()
+            .any(|claim| claim.wallet_id.as_deref() == Some(wallet.as_str()))
+    );
+    let selected = fixture
+        .store
+        .advisory_candidate(&group, Some(U256::from(500_000)), None, i64::MAX, &[])?
+        .expect("READY reserve selected for payment");
+    assert_eq!(selected.wallet, wallet);
+    assert_eq!(
+        fixture.store.refill_wallet_health(&group)?.0,
+        RefillTier::Lazy
+    );
+    // Probing continues until Base finalized confirms positive.
+    assert!(
+        fixture
+            .store
+            .reserve_probe_query(&group, &wallet, true)?
+            .is_some()
+    );
+
+    // Once Base finalized catches up, advisory balance stays positive and probing stops.
+    fixture
+        .lagging_finality
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    *fixture.chain.lock().unwrap() = (120, 1_000_000, None);
+    let query = fixture
+        .store
+        .reserve_probe_query(&group, &wallet, true)?
+        .expect("probe still requested before finalized confirmation");
+    let finalized = fixture.rpc.view(query).await?;
+    assert_eq!(
+        finalized.observations[&wallet].available(),
+        U256::from(1_000_000)
+    );
+    assert_eq!(
+        fixture
+            .store
+            .publish_reserve_probe(&group, &wallet, finalized)?,
+        U256::from(1_000_000)
+    );
+    assert!(
+        fixture
+            .store
+            .reserve_probe_query(&group, &wallet, true)?
+            .is_none()
+    );
+
+    // A reorg before finality that drops latest to 0 updates advisory balance to 0 and releases.
+    let mut reorg = Fixture::new().await;
+    let reorg_group = reorg.pool.clone();
+    let reorg_wallet = reorg.wallets[0].clone();
+    reorg
+        .store
+        .finish_balance(&reorg_group, &reorg_wallet, Some(U256::from(1_000_000)))?;
+    reorg
+        .store
+        .reconcile_refill_with_recovery("preparation", 10, policy)?;
+    reorg
+        .lagging_finality
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    *reorg.chain.lock().unwrap() = (106, 0, None);
+    let query = reorg
+        .store
+        .reserve_probe_query(&reorg_group, &reorg_wallet, true)?
+        .expect("probe requested for unfinalized reserve");
+    let vanished = reorg.rpc.view(query).await?;
+    assert_eq!(
+        reorg
+            .store
+            .publish_reserve_probe(&reorg_group, &reorg_wallet, vanished)?,
+        U256::ZERO
+    );
+    let reorg_status = reorg.store.status()?;
+    let vanished_entry = reorg_status.pools[0]
+        .addresses
+        .iter()
+        .find(|entry| entry.id == reorg_wallet)
+        .expect("vanished wallet retained");
+    assert_eq!(vanished_entry.confirmed_balance, "0");
+    assert!(
+        reorg_status.pools[0]
+            .reserve_claims
+            .iter()
+            .all(|claim| claim.wallet_id.as_deref() != Some(reorg_wallet.as_str()))
+    );
+    Ok(())
+}

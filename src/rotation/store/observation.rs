@@ -314,12 +314,8 @@ impl StoreHandle {
         let guard = Arc::new(gate.lock_owned().await);
         self.call_with_guard(guard, move |s| match view {
             Ok(view) => {
-                let published = s
+                let value = s
                     .publish_reserve_probe(&pool, &wallet, view)
-                    .context(BalanceStoreUnavailable)?;
-                let value = *published
-                    .balances
-                    .get(&wallet)
                     .context(BalanceStoreUnavailable)?;
                 s.funding_changes.notify_one();
                 Ok(value)

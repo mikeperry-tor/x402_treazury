@@ -514,6 +514,9 @@ remain available for observation.
 ### Funding diagnostics
 
 - First status logs report saved local state; later transitions report progress.
+  Completing a funding job logs `status="complete"` at `INFO` once when its
+  completion outcome commits, regardless of which reconciliation path finishes
+  the job.
 - Validated NEAR enums, confirmation polls, pending Base credit polls, and
   retryable observation errors log at `DEBUG` (entering deposit confirmation
   and observation unavailable and recovered transitions log at `INFO`).
@@ -620,7 +623,7 @@ shortening the cooldown.
 | Unfilled enabled reserve claim waiting for ZEC | Shared ZEC scans (60s after completion; 90s, 180s, and 300s backoff) | Stops when no enabled claim can advance. Rejected quote authentication pauses the unsigned claim's scans while quote retries continue |
 | Accepted initial funding awaiting Base credit | Shared scalar Base recipient check (60s completion floor). The group balance observer checks accepted recipients when the funding worker stops. It also checks archived deliveries and swaps with bound `SUCCESS` while the worker runs. | First positive credit permanently finishes the credit check |
 | Queued refresh after a recognized signed insufficient-funds `402` | Coalesced asynchronous scalar Base refresh per wallet (60s floor) | Success (including zero) finishes the request; errors retain follow-up |
-| `READY` reserves in a group with no healthy payer or refill vacancy | Wallet-scoped finalized and latest Base balance checks (60s completion floor with error backoff) | A healthy `ACTIVE` payer, a `READY` payer with a usable signer, a positive estimate, and compatible positive evidence, or a refill vacancy ends demand |
+| `READY` reserves in a group with no healthy payer or refill vacancy | Wallet-scoped finalized and latest Base balance checks (60s completion floor with error backoff); keeps the saved advisory estimate at `latest` while awaiting finality | A healthy `ACTIVE` payer, a `READY` payer with a usable signer, a positive estimate, and compatible positive finalized evidence, or a refill vacancy ends demand |
 | Eligible `RETAINED` retirement | Candidate-scoped canonical authorization pages and dual balance proof (60s floor with error backoff) | Retirement or verified `latest` above tolerance finishes demand; unresolved obligations defer checks |
 | Validated pending source transaction or stale expiry proof on an eligible funding attempt | Shared 60s ZEC scans; source checks on `poll_seconds` with jitter | Bound NEAR `SUCCESS`, canonical confirmation, or verified finite expiry closes source work |
 | Unresolved managed source with a saved confirmation | Completed ZEC scans recheck the original. The treasury requests one shared scan at `swap_timeout_seconds` from first broadcast request if it would otherwise be idle. | A scan whose starting tip is acquired at or after the threshold completes the aged check for that operation. If a reorg removes confirmation, the treasury restores pending input ownership or records buried signed expiry. |

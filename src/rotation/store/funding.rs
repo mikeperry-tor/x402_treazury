@@ -1273,15 +1273,18 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let (completed, resolved_outgoing) = finish_if_proven(&tx, &evidence, job, operation)?;
+        let completion = finish_if_proven(&tx, &evidence, job, operation)?;
         tx.commit()?;
-        if completed {
+        if completion.completed {
             self.funding_conditions.remove(job);
         }
-        if resolved_outgoing {
+        if let Some(notice) = completion.notice {
+            notice.log();
+        }
+        if completion.resolved_outgoing {
             self.note_spendability_changed();
         }
-        Ok(completed)
+        Ok(completion.completed)
     }
 
     /// Settle existing work and read the bound current decision snapshot in one
@@ -1374,15 +1377,22 @@ impl Store {
             resolved_outgoing |=
                 close_fulfilled_source(&tx, &evidence, current_operation)?.resolved_outgoing;
         }
+        let mut completion_notice = None;
         if current {
-            resolved_outgoing |= finish_operation_if_proven(&tx, &evidence, job, operation)?;
+            let completion = finish_operation_if_proven(&tx, &evidence, job, operation)?;
+            resolved_outgoing |= completion.resolved_outgoing;
+            completion_notice = completion.notice;
         } else if matches!(status, SwapStatus::Success)
             && let Some(current_operation) = current_operation.as_deref()
         {
-            resolved_outgoing |=
-                finish_operation_if_proven(&tx, &evidence, job, current_operation)?;
+            let completion = finish_operation_if_proven(&tx, &evidence, job, current_operation)?;
+            resolved_outgoing |= completion.resolved_outgoing;
+            completion_notice = completion.notice;
         }
         tx.commit()?;
+        if let Some(notice) = completion_notice {
+            notice.log();
+        }
         if matches!(status, SwapStatus::Success) {
             self.refund_observations.remove(operation);
         }
@@ -1657,12 +1667,42 @@ fn close_fulfilled_source(
     })
 }
 
+struct CompletionNotice {
+    pool_name: String,
+    pool_id: String,
+    job_id: String,
+    wallet_type: String,
+}
+
+impl CompletionNotice {
+    fn log(&self) {
+        tracing::info!(
+            wallet = %self.pool_name,
+            size = %self.wallet_type,
+            status = "complete",
+            "Funding progress"
+        );
+        tracing::debug!(
+            job_id = %self.job_id,
+            pool_id = %self.pool_id,
+            observed_stage = "complete",
+            "Funding progress correlation"
+        );
+    }
+}
+
+struct FundingCompletion {
+    completed: bool,
+    resolved_outgoing: bool,
+    notice: Option<CompletionNotice>,
+}
+
 fn finish_if_proven(
     tx: &Connection,
     evidence: &FundingEvidence<'_>,
     job: &str,
     operation: &str,
-) -> Result<(bool, bool)> {
+) -> Result<FundingCompletion> {
     let (ready, correlated, uncorrelated, flags, attempts, confirmed):
             (bool, bool, bool, rusqlite::Result<ProviderFlags>, rusqlite::Result<i64>, bool) = tx.query_row(
             "SELECT f.readiness_requirement IS NOT NULL,f.readiness_operation IS ?2,f.readiness_operation IS NULL,
@@ -1706,14 +1746,38 @@ fn finish_if_proven(
     } else {
         None
     };
+    let mut notice = None;
     if let Some(outcome) = outcome {
-        tx.execute("UPDATE funding_jobs SET state='COMPLETE',completion_outcome=?2 WHERE id=?1 AND completion_outcome IS NULL",params![job,outcome])?;
+        let transitioned = tx.execute(
+            "UPDATE funding_jobs SET state='COMPLETE',completion_outcome=?2 WHERE id=?1 AND completion_outcome IS NULL",
+            params![job, outcome],
+        )? > 0;
         tx.execute(
             "UPDATE funding_progress SET last_error=NULL WHERE job_id=?1",
             [job],
         )?;
+        if transitioned {
+            notice = tx
+                .query_row(
+                    "SELECT p.name,f.pool_id,f.allocation_kind FROM funding_jobs f JOIN pools p ON p.id=f.pool_id WHERE f.id=?1",
+                    [job],
+                    |r| {
+                        Ok(CompletionNotice {
+                            pool_name: r.get(0)?,
+                            pool_id: r.get(1)?,
+                            job_id: job.to_owned(),
+                            wallet_type: r.get(2)?,
+                        })
+                    },
+                )
+                .optional()?;
+        }
     }
-    Ok((outcome.is_some(), resolved_outgoing))
+    Ok(FundingCompletion {
+        completed: outcome.is_some(),
+        resolved_outgoing,
+        notice,
+    })
 }
 
 fn finish_operation_if_proven(
@@ -1721,7 +1785,7 @@ fn finish_operation_if_proven(
     evidence: &FundingEvidence<'_>,
     job: &str,
     operation: &str,
-) -> Result<bool> {
+) -> Result<FundingCompletion> {
     let matched: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM funding_progress WHERE job_id=?1 AND operation_id=?2)",
         params![job, operation],
@@ -1729,8 +1793,7 @@ fn finish_operation_if_proven(
     )?;
     ensure!(matched, "funding operation correlation mismatch");
     // NEAR fulfillment and destination readiness are independently established.
-    let (_completed, resolved_outgoing) = finish_if_proven(db, evidence, job, operation)?;
-    Ok(resolved_outgoing)
+    finish_if_proven(db, evidence, job, operation)
 }
 
 /// Source work and bridge delivery are independent original obligations.

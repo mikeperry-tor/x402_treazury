@@ -1718,6 +1718,7 @@ impl Store {
             &view,
             self,
             true,
+            ScopedBalance::Available,
             retirement_allowed.then_some(&incompatible),
         )?;
         commit_chain_view(tx, pool, &view, &depleted, &mut self.retirement_work)?;
@@ -1788,7 +1789,8 @@ impl Store {
         pool: &str,
         view: super::base::ChainView,
     ) -> Result<()> {
-        self.commit_scoped_view(pool, view, false).map(|_| ())
+        self.commit_scoped_view(pool, view, false, ScopedBalance::Available)
+            .map(|_| ())
     }
 
     /// Return the effective committed evidence, which may supersede the incoming
@@ -1798,7 +1800,7 @@ impl Store {
         pool: &str,
         view: super::base::ChainView,
     ) -> Result<super::base::ChainView> {
-        self.commit_scoped_view(pool, view, true)
+        self.commit_scoped_view(pool, view, true, ScopedBalance::Available)
     }
 
     fn commit_scoped_view(
@@ -1806,6 +1808,7 @@ impl Store {
         pool: &str,
         view: super::base::ChainView,
         retiring: bool,
+        balance_mode: ScopedBalance,
     ) -> Result<super::base::ChainView> {
         let retirement_allowed = self.automatic_retirement_allowed();
         let (view, incompatible) =
@@ -1820,6 +1823,7 @@ impl Store {
             &view,
             self,
             false,
+            balance_mode,
             retirement_allowed.then_some(&incompatible),
         )?;
         commit_chain_view(tx, pool, &view, &depleted, &mut self.retirement_work)?;
@@ -2367,12 +2371,19 @@ fn commit_chain_view(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum ScopedBalance {
+    Available,
+    Latest,
+}
+
 fn apply_chain_view(
     tx: &Connection,
     pool: &str,
     view: &super::base::ChainView,
     store: &Store,
     complete: bool,
+    balance_mode: ScopedBalance,
     retirement: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<ChainPublication> {
     validate_chain_balances(tx, pool, view, store.evidence_namespace)?;
@@ -2393,7 +2404,7 @@ fn apply_chain_view(
             })
             .collect::<rusqlite::Result<_>>()?
     };
-    publish_chain_balances(tx, pool, view, store, retirement, &rows)
+    publish_chain_balances(tx, pool, view, store, balance_mode, retirement, &rows)
 }
 
 fn validate_chain_balances(
@@ -2509,6 +2520,7 @@ fn publish_chain_balances(
     pool: &str,
     view: &super::base::ChainView,
     store: &Store,
+    balance_mode: ScopedBalance,
     retirement: Option<&std::collections::BTreeSet<String>>,
     rows: &[(String, String, String)],
 ) -> Result<ChainPublication> {
@@ -2519,22 +2531,26 @@ fn publish_chain_balances(
             ensure!(role == "RETIRED", "incomplete Base view");
             continue;
         };
+        let observation = view.observations.get(id);
+        let advisory = match balance_mode {
+            ScopedBalance::Available => *balance,
+            ScopedBalance::Latest => observation.map_or(*balance, |obs| obs.latest.amount),
+        };
         let previous = tx.query_row("SELECT balance FROM wallets WHERE id=?1", [id], |row| {
             balances::advisory_balance(row, 0)
         })?;
         depleted.refill_balance_changed |=
-            matches!(role.as_str(), "ACTIVE" | "READY") && previous != Some(*balance);
-        if track_restoration && balances::positive_capacity_restored(role, previous, *balance) {
+            matches!(role.as_str(), "ACTIVE" | "READY") && previous != Some(advisory);
+        if track_restoration && balances::positive_capacity_restored(role, previous, advisory) {
             depleted.restored_payers.push(id.clone());
         }
-        if *balance == U256::ZERO && previous.is_some_and(|value| value > U256::ZERO) {
+        if advisory == U256::ZERO && previous.is_some_and(|value| value > U256::ZERO) {
             depleted.depleted.push(id.clone());
         }
-        let observation = view.observations.get(id);
         store.write_chain_balance(
             tx,
             id,
-            *balance,
+            advisory,
             observation.map_or(&view.anchor, |observation| &observation.confirmed.anchor),
         )?;
         if let Some(certificate) = view.balance_certificates.get(id) {

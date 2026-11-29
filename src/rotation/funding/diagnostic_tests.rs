@@ -1527,3 +1527,111 @@ async fn non_source_health_publication_does_not_resurrect_cleared_shortfall() {
     drop(store);
     owner.await.unwrap();
 }
+
+#[tokio::test]
+async fn funding_completion_logs_once_across_settlement_and_health_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut raw = Store::create(
+        &dir.path().join("state"),
+        &dir.path().join("key"),
+        1,
+        b"fixture",
+    )
+    .unwrap();
+    let pool = crate::rotation::store::test_support::declare_two_reserves(
+        &mut raw,
+        "financial",
+        "5",
+        Some(alloy_primitives::U256::from(1_000_000)),
+        0,
+    )
+    .unwrap();
+    let job = raw.funding_jobs().unwrap().remove(0);
+    submitted(&mut raw, &job);
+
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing::Dispatch::new(
+        tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(log.reopen().unwrap())
+            .finish(),
+    );
+
+    // 1. Provider reports SUCCESS before Base credit is observed (verifying_credit).
+    tracing::dispatcher::with_default(&subscriber, || {
+        raw.record_provider_outcome(&job.id, &job.operation_id, &SwapStatus::Success, 100)
+            .unwrap();
+    });
+    assert_eq!(
+        std::fs::read_to_string(log.path())
+            .unwrap()
+            .matches("status=\"complete\"")
+            .count(),
+        0
+    );
+
+    // 2. Maintenance observes the Base credit outside Kind::Credit, and
+    //    reconcile_inventory_job settles the job via settle_funding_source.
+    raw.finish_balance(
+        &pool,
+        &job.wallet_id,
+        Some(alloy_primitives::U256::from(1_000_000)),
+    )
+    .unwrap();
+    tracing::dispatcher::with_default(&subscriber, || {
+        assert!(
+            raw.settle_funding_source(&job.id, &job.operation_id)
+                .unwrap()
+                .is_none()
+        );
+        // Repeated completion checks and status replays must not double-log.
+        assert!(
+            raw.finish_funding_if_proven(&job.id, &job.operation_id)
+                .unwrap()
+        );
+        raw.record_provider_outcome(&job.id, &job.operation_id, &SwapStatus::Success, 101)
+            .unwrap();
+    });
+    let logged = std::fs::read_to_string(log.path()).unwrap();
+    assert_eq!(logged.matches("status=\"complete\"").count(), 1, "{logged}");
+    assert!(logged.contains("wallet=financial"), "{logged}");
+    assert!(logged.contains("size=small"), "{logged}");
+
+    // 3. A subsequent publish_health seeing status="complete" must not duplicate the INFO log.
+    let (store, owner) = StoreHandle::spawn(raw);
+    let (statuses, _status_events) = mpsc::unbounded_channel();
+    let (started, _source_events) = mpsc::unbounded_channel();
+    let worker = FundingWorker::new(
+        store.clone(),
+        Source {
+            store: store.clone(),
+            gate: Arc::new(Semaphore::new(0)),
+            started,
+            reads: Reads {
+                credits: Arc::new(Semaphore::new(0)),
+                credit_calls: Default::default(),
+                statuses,
+                status_gates: Default::default(),
+                failed_job: Default::default(),
+                processing: false,
+                quotes: None,
+            },
+        },
+        60,
+    );
+    let lease = Arc::new(store.funding_owner().lock_owned().await);
+    worker
+        .publish_health(&lease, &job, Kind::Credit, [false; 4], 102)
+        .with_subscriber(subscriber)
+        .await
+        .unwrap();
+    let logged = std::fs::read_to_string(log.path()).unwrap();
+    assert_eq!(logged.matches("status=\"complete\"").count(), 1, "{logged}");
+
+    drop(lease);
+    drop(worker);
+    drop(store);
+    owner.await.unwrap();
+}

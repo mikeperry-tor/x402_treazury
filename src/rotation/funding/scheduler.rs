@@ -2180,18 +2180,22 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
                 .expect("funding schedule lock")
                 .report_stage(&job.operation_id, stage);
             if let Some(report) = report {
-                // This is a current-state observation, not a database transition.
-                // Sibling reads may have started with older job snapshots.
-                match report {
-                    StageReport::Initial => {
-                        tracing::debug!(wallet=%job.pool_name,size=%wallet_type,status=stage,
-                        "Current saved funding status; NEAR status is checked separately")
+                // Store emits the single post-commit INFO completion log when
+                // completion_outcome transitions from NULL.
+                if stage != "complete" {
+                    // This is a current-state observation, not a database transition.
+                    // Sibling reads may have started with older job snapshots.
+                    match report {
+                        StageReport::Initial => {
+                            tracing::debug!(wallet=%job.pool_name,size=%wallet_type,status=stage,
+                            "Current saved funding status; NEAR status is checked separately")
+                        }
+                        StageReport::Changed => {
+                            tracing::info!(wallet=%job.pool_name,size=%wallet_type,status=stage,"Funding progress")
+                        }
                     }
-                    StageReport::Changed => {
-                        tracing::info!(wallet=%job.pool_name,size=%wallet_type,status=stage,"Funding progress")
-                    }
+                    tracing::debug!(job_id=%job.id,pool_id=%job.pool_id,kind=?kind,observed_stage=stage,"Funding progress correlation");
                 }
-                tracing::debug!(job_id=%job.id,pool_id=%job.pool_id,kind=?kind,observed_stage=stage,"Funding progress correlation");
             }
         }
         Ok(())
