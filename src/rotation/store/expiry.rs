@@ -103,12 +103,6 @@ impl Store {
                         OR (typeof(j.provider_failed)='integer' AND j.provider_failed!=0)
                         OR (typeof(j.provider_refunded)='integer' AND j.provider_refunded!=0))
                  UNION
-                 SELECT e.id FROM expired_operations e
-                 JOIN funding_progress j ON j.operation_id=e.id
-                 JOIN funding_jobs f ON f.id=j.job_id
-                 JOIN treasury_operations t ON t.id=e.id
-                 WHERE e.id>?1 AND f.readiness_requirement IS NULL
-                 UNION
                  SELECT x.id FROM outgoing x JOIN treasury_operations t ON t.id=x.id
                  WHERE x.id>?1 AND x.state='RESOLVED' AND t.submission='CONFIRMED'
                    AND {OWNED_SOURCE_EXISTS}

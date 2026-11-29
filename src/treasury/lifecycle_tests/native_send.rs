@@ -194,9 +194,11 @@ async fn native_self_payment_enforces_actual_total_cap_and_confirms() {
     assert!(reorganized["source"]["canonical_confirmation"]["height"].is_null());
     store
         .call(move |s| {
-            assert_eq!(s.operation(&id)?.submission, "CONFIRMED");
+            // Reorging away a confirmed direct send reopens its source journal
+            // while preserving the original signed bytes and Ironwood input fence.
+            assert_eq!(s.operation(&id)?.submission, "UNKNOWN");
             assert_eq!(s.prepared_bytes(&id)?.as_slice(), original);
-            assert!(!s.operation_pending(&id)?);
+            assert!(s.operation_pending(&id)?);
             assert!(!s.input_exclusions()?.notes.is_empty());
             Ok(())
         })
