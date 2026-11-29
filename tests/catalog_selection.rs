@@ -113,34 +113,16 @@ async fn preference_inherits_and_sources_override_either_value() {
 #[tokio::test]
 async fn captured_method_pairs_keep_post_body_contracts_and_canonical_names() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    for (provider, paths, unsupported_gets) in [
-        (
-            "genuinegood",
-            vec![
-                "/v1/grants/search",
-                "/v1/grants/detail",
-                "/v1/grants/fit",
-                "/v1/grants/brief",
-                "/v1/grants/preflight",
-            ],
-            vec![
-                "/v1/grants/brief",
-                "/v1/grants/fit",
-                "/v1/grants/preflight",
-                "/v1/grants/search",
-            ],
-        ),
-        (
-            "otto",
-            vec![
-                "/generate-meme",
-                "/llm-research",
-                "/tx-explainer",
-                "/meta-intelligence",
-            ],
-            vec!["/meta-intelligence"],
-        ),
-    ] {
+    for (provider, paths, unsupported_gets) in [(
+        "otto",
+        vec![
+            "/generate-meme",
+            "/llm-research",
+            "/tx-explainer",
+            "/meta-intelligence",
+        ],
+        vec!["/meta-intelligence"],
+    )] {
         let mut cfg = config::load(&root.join(format!("providers/{provider}.toml")))
             .await
             .unwrap()
@@ -150,9 +132,6 @@ async fn captured_method_pairs_keep_post_body_contracts_and_canonical_names() {
         )
         .unwrap();
         let canonical = build_tools(&cfg, &doc, provider).unwrap();
-        if provider == "genuinegood" {
-            assert!(!canonical.iter().any(|t| t.path == "/v1/grants/pass"));
-        }
         cfg.prefer_post = false;
         let reported = build_catalog(&cfg, &doc, provider).unwrap();
         assert_eq!(

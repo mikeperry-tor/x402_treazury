@@ -1168,7 +1168,7 @@ fn reviewed_provider_scope_matches_explicit_paid_preset() {
         paid, selected,
         "provider scope must match the paid preset exactly"
     );
-    assert_eq!(paid.len(), 22);
+    assert_eq!(paid.len(), 21);
 }
 
 #[tokio::test]

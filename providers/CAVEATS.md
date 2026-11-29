@@ -38,7 +38,7 @@ Providers opting out of cover (`cover_traffic_enabled = false`) because their
 checked static resources return `200`, redirect, are missing, are shorter than
 1,024 bytes, or use HTTP/1.1: AgOSINT, AgentFund, AgentUtility, APEX Faucet,
 Arkham, Atlas Google Patents, Banking Compliance, BotSmith, Claw402,
-CompanyRecords, Curl, Duo Leads, Exa, ForgeMesh, Genuine Good, Global Legal
+CompanyRecords, Curl, Duo Leads, Exa, ForgeMesh, Global Legal
 Entities, IPIntel, Kronos, Locus, LoneStarOracle, Maxwell, NetIntel,
 Onchaincheck, RelayShield (and phone companion), SocialFetch, Strale, and
 Vextorium.
@@ -50,9 +50,7 @@ resource (for HTTP/2 providers).
 Default `prefer_post = true` collapses interchangeable `GET` and `POST` twins
 to `POST` before naming (use `prefer_post = false` to expose both methods):
 
-- **GenuineGood (5 pairs) and Otto (3 pairs):** Canonical names are
-  `genuinegood_search`, `genuinegood_detail`, `genuinegood_fit`,
-  `genuinegood_brief`, `genuinegood_preflight`, `otto_llm_research`,
+- **Otto (3 pairs):** Canonical names are `otto_llm_research`,
   `otto_tx_explainer`, and `otto_meta_intelligence`. `POST` carries JSON
   arrays cleanly, whereas `GET` documents comma-separated arrays unsupported by
   repeated-key query routing.
@@ -392,15 +390,6 @@ Fixed $0.005 (`5000` micro-USDC) x402 v2 Base USDC search proxy with pinned
 `base_url` (spec omits `servers`). `llm_context` returns search-grounded
 passages grouped by URL (not a live JS or PDF URL fetcher). Answers,
 autosuggest, spellcheck, and summarizer are not payable routes.
-
-## genuinegood.toml | Genuine Good Grants (genuinegood.online)
-
-Five Grants.gov routes (`search`, `detail`, `fit`, `brief`, `preflight`) with
-default `POST` selection (`GET` expects comma-separated arrays), `/v1/grants`
-anchor with `""` fallback, `x-payment-info` ($0.05-$0.50; `preflight` $5.00
-exceeds default $1 cap), closed schemas, and lazy `llms.txt` help. Excludes
-`/v1/grants/pass` ($15 bearer-token pass unsupported here). Pinned against
-`tests/fixtures/genuinegood_openapi.json`.
 
 ## locus.toml | Locus US property & public-records context (api.locus.report)
 

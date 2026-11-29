@@ -85,13 +85,6 @@
     }
   },
   {
-    "provider": "genuinegood",
-    "config": "providers/genuinegood.toml",
-    "method": "GET",
-    "url": "https://genuinegood.online/v1/grants/search?q=education",
-    "body": null
-  },
-  {
     "provider": "glassnode",
     "config": "providers/glassnode/provider.toml",
     "method": "GET",

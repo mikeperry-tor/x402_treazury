@@ -77,15 +77,6 @@
     "reserve_usdc": "0.20"
   },
   {
-    "id": "sweep_genuinegood",
-    "tool": "genuinegood_search",
-    "arguments": {
-      "keyword": "education",
-      "rows": 1
-    },
-    "reserve_usdc": "0.20"
-  },
-  {
     "id": "sweep_glassnode",
     "tool": "glassnode_metadata_assets",
     "arguments": {},

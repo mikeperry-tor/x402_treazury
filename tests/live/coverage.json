@@ -54,12 +54,6 @@
     "reason": "Reviewed paid request; content and canonical debit assertions are independent."
   },
   {
-    "provider": "genuinegood",
-    "config": "providers/genuinegood.toml",
-    "case": "sweep_genuinegood",
-    "reason": "Reviewed paid request; content and canonical debit assertions are independent."
-  },
-  {
     "provider": "glassnode",
     "config": "providers/glassnode/provider.toml",
     "case": "sweep_glassnode",

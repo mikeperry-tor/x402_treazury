@@ -64,7 +64,6 @@ captures with `x-treazury-fixture-scope`.
 | Deepline | `/api/company/enrich`: reviewed enrichment request, nested schema, and guidance. |
 | PDL | `/api/pdl/company/enrich`: reviewed company enrichment schema and field descriptions. |
 | LoneStar | `/rates/rates`: reviewed rate request and original provider metadata. |
-| GenuineGood | All five `GET` and `POST` grant pairs plus bearer-pass exclusion (`tests/catalog_selection.rs`). |
 | Otto | Four `GET` and `POST` pairs, `/crypto-news`, `/swap`, and `/full-auto`: method serialization, preset, and execution exclusions. |
 | NetIntel | Eight-path subset: URL-secret and array `POST` pairs, chat and embedding aliases, and PNG data-URI image mapping. |
 

@@ -209,12 +209,12 @@ mod tests {
         manifest.deployment = root.join("tests/live/deployments/live-tor-providers.toml");
         let config = Deployment::show_config(&manifest.deployment).await.unwrap();
         let plan = planner::build(&manifest, &config).unwrap();
-        assert_eq!(plan.api_reservation_atomic, 4_400_000);
+        assert_eq!(plan.api_reservation_atomic, 4_200_000);
         assert_eq!(plan.planned_new_funding_jobs, 0);
         assert!(!plan.execution_authorized);
-        assert_eq!(manifest.cases.len(), 63);
+        assert_eq!(manifest.cases.len(), 60);
         let sources: BTreeSet<_> = manifest.cases.iter().map(|c| c.source.as_str()).collect();
-        assert_eq!(sources.len(), 23);
+        assert_eq!(sources.len(), 22);
 
         // Only remote sources selected by this reviewed preset need test inputs.
         // Local production catalogs (including Kronos/RegimeShift) resolve directly.
@@ -226,7 +226,6 @@ mod tests {
             ("brazilayer", "tests/fixtures/brazilayer_openapi.json"),
             ("deepline", "tests/fixtures/deepline_openapi.json"),
             ("exa", "tests/fixtures/exa_openapi.json"),
-            ("genuinegood", "tests/fixtures/genuinegood_openapi.json"),
             ("google_trends", "tests/live/fixtures/google-trends.json"),
             ("lonestar", "tests/fixtures/lonestar_unified_openapi.json"),
             ("otto", "tests/fixtures/otto_openapi.json"),
@@ -279,7 +278,7 @@ mod tests {
         // Independently reviewed requests, extracted from the original manifest.
         let reviewed: Vec<Value> =
             serde_json::from_str(include_str!("../fixtures/provider_requests.json")).unwrap();
-        assert_eq!(reviewed.len(), 22);
+        assert_eq!(reviewed.len(), 21);
         for legacy in &reviewed {
             let case = manifest
                 .cases

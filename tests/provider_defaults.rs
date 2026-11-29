@@ -13,7 +13,6 @@ async fn ordinary_providers_admit_new_reads_inside_and_outside_naming_anchors() 
         "brazilayer",
         "datakoot",
         "deepline",
-        "genuinegood",
         "google-trends",
         "ipintel",
         "kronos",

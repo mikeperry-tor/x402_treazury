@@ -301,7 +301,7 @@ send_tools = [
 allow_catalog_failure = true
 extends = "../../providers/vextorium.toml"
 send_tools = [
-  { to = "business", tools = ["sec_private_offerings", "us_crypto_regulation"] },
+  { to = "business", tools = ["sec_private_offerings", "us_crypto_regulation", "us_grants"] },
   { to = "finance", tools = ["sec_fails_to_deliver"] },
   { to = "security", tools = ["wallet_sanctions_check"] },
   { to = "exclude" },
@@ -585,16 +585,6 @@ send_tools = [
   # Route world research families before the primary fallback.
   { to = "world", tools = ["cadeias_*", "commodities_*", "desmatamento_*"] },
   { to = "finance" },
-]
-
-# Use canonical POST tools for same-path GET/POST twins. Preflight exceeds
-# the financial per-payment cap.
-[sources.genuinegood]
-allow_catalog_failure = true
-extends = "../../providers/genuinegood.toml"
-send_tools = [
-  { to = "exclude", tools = ["preflight"] },
-  { to = "business" },
 ]
 
 # Search/image tools are routed to web; people, business and property searches

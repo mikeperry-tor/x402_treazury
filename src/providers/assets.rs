@@ -37,7 +37,6 @@ macro_rules! provider_manifest {
             ("findmydirectdoctor", "providers/findmydirectdoctor.toml", None),
             ("forgemesh", "providers/forgemesh.toml", None),
             ("freeq", "providers/freeq.toml", None),
-            ("genuinegood", "providers/genuinegood.toml", None),
             ("glassnode", "providers/glassnode/provider.toml", Some("providers/glassnode/openapi.json")),
             ("glim", "providers/glim.toml", None),
             ("google-patents", "providers/google-patents.toml", None),

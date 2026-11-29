@@ -88,7 +88,6 @@ replace their inherited map. [Edit inherited tool metadata](../docs/configuratio
 | FindMyDirectDoctor | `findmydirectdoctor.toml` | Full read-only doctor, clinic, hospital cash-price, and healthcare-access catalog |
 | ForgeMesh Utility Grid | `forgemesh.toml` | Full fixed-price POST catalog; free route menu; duplicate aliases retained |
 | FreeQ | `freeq.toml` | Remote REST catalog; pending completion, credential ownership, webhook lifecycles, and gift-card purchases excluded |
-| Genuine Good Grants | `genuinegood.toml` | POST grant research; search and detail recommendations; bearer pass excluded |
 | Glassnode | `glassnode/provider.toml` | Local `glassnode/openapi.json` |
 | glim.sh | `glim.toml` | Vendor OpenAPI; X, Reddit, GitHub, Telegram, YouTube, Amazon, and web search gateway |
 | Global Legal Entities (x402 Atlas) | `legal-entities.toml` | Full GLEIF search, registration, and accounting-parent catalog |

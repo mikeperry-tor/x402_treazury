@@ -206,7 +206,7 @@ pub fn build(c: &Candidate, bytes: &[u8]) -> Result<Built> {
     }
     validate_source_name(&c.name)?;
     let spec = c.remote_spec().map(endpoint).transpose()?;
-    let root = parse_document(bytes)?;
+    let root = parse_document(c, bytes)?;
     let paths = root["paths"]
         .as_object()
         .context("OpenAPI paths required")?;
@@ -309,7 +309,7 @@ pub(super) fn build_visible(
 }
 
 // Inspect reference expansion before deriving any catalog from untrusted JSON.
-fn parse_document(bytes: &[u8]) -> Result<Value> {
+fn parse_document(c: &Candidate, bytes: &[u8]) -> Result<Value> {
     let root: Value =
         serde_json::from_slice(bytes).map_err(|_| rejected("invalid OpenAPI JSON"))?;
     if let Err(error) = catalog::expansion::import(&root) {
@@ -320,6 +320,8 @@ fn parse_document(bytes: &[u8]) -> Result<Value> {
             && let Some(problem) = error.downcast_ref::<catalog::diagnostics::Problem>()
         {
             tracing::warn!(
+                source = %c.name,
+                provider_id = c.provider.as_ref().map(|p| p.id.as_str()),
                 reason = problem.0,
                 "Source import rejected because a schema reference violates its local reference contract"
             );
@@ -401,7 +403,7 @@ fn validate_paths(paths: &serde_json::Map<String, Value>) -> Result<()> {
 /// Rebuild the saved registration's inventory without current admission policy,
 /// listener filtering, transports or payment credentials.
 pub(super) fn saved_tools(c: &Candidate, bytes: &[u8]) -> Result<catalog::CatalogBuild> {
-    selected_tools(c, &parse_document(bytes)?).map(|(built, _)| built)
+    selected_tools(c, &parse_document(c, bytes)?).map(|(built, _)| built)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

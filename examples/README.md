@@ -276,7 +276,7 @@ connectivity, payment, and response boundaries live in
   Patents adds details, claims, and filters. 2s covers USPTO and EPO, and
   Maxwell supplies cached patent search. Document indexes list filings.
   Retrieve the documents for their full text and check filing records for
-  current legal status. GenuineGood and Atlas cover federal and NIH biomedical
+  current legal status. Vextorium and Atlas cover federal and NIH biomedical
   grants.
 - **Limits:** Resolve entity identity before enrichment and compare metrics by
   their start and end periods.

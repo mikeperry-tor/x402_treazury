@@ -389,11 +389,10 @@ include_tools = [
 [sources.googletrends]
 extends = "../../providers/google-trends.toml"
 
-# GenuineGood is a grant discovery service. Keep its selected search and detail
-# tools for focused company grant research.
-[sources.genuinegood]
-extends = "../../providers/genuinegood.toml"
-include_tools = ["genuinegood_search", "genuinegood_detail"]
+# Vextorium provides US federal grant opportunity search from Grants.gov.
+[sources.vextorium]
+extends = "../../providers/vextorium.toml"
+include_tools = ["vextorium_us_grants"]
 
 # MCP endpoints expose separate toolsets. All initially share web; after company's
 # first credit, social/company/toolbox share company's payment identity.
@@ -432,7 +431,7 @@ instructions_text = "Company, filing, grant, and security research. Use these to
 listen = "127.0.0.1:6339"
 bearer_token_env = "X402_TREAZURY_MCP_TOKEN"
 wallet = "company"
-sources = ["genuinegood", "pdl_company", "company_otto", "company_horizonpulse", "company_claw402", "company_deepline", "company_x402stock", "company_stableenrich", "company_hirescrape", "company_agosint", "company_relayshield", "company_relayshield_phone", "company_netintel", "company_ipintel", "company_vaaya"]
+sources = ["vextorium", "pdl_company", "company_otto", "company_horizonpulse", "company_claw402", "company_deepline", "company_x402stock", "company_stableenrich", "company_hirescrape", "company_agosint", "company_relayshield", "company_relayshield_phone", "company_netintel", "company_ipintel", "company_vaaya"]
 
 # Start with discovery tools; persist agent-added APIs separately from the treasury.
 [servers.toolbox]

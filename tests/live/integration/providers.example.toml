@@ -333,40 +333,6 @@ kind = "json_exists"
 pointer = "/results/0"
 
 [[cases]]
-id = "help_genuinegood_fetch"
-server = "b"
-source = "genuinegood"
-tool = "genuinegood_help"
-arguments = {  }
-reserve_usdc = "0"
-reviewed_read_only = true
-unsigned = true
-help_cache = "fetch"
-
-[[cases]]
-id = "help_genuinegood_hit"
-server = "b"
-source = "genuinegood"
-tool = "genuinegood_help"
-arguments = {  }
-reserve_usdc = "0"
-reviewed_read_only = true
-unsigned = true
-help_cache = "hit"
-
-[[cases]]
-id = "sweep_genuinegood"
-server = "b"
-tool = "genuinegood_search"
-arguments = { "keyword" = "education", "rows" = 1 }
-reserve_usdc = "0.20"
-reviewed_read_only = true
-source = "genuinegood"
-[[cases.checks]]
-kind = "json_exists"
-pointer = "/opportunities/0"
-
-[[cases]]
 id = "help_glassnode_fetch"
 server = "b"
 source = "glassnode"
@@ -970,24 +936,6 @@ kind = "unsigned"
 id = "exa"
 window = "main"
 cases = ["sweep_exa"]
-pools = ["coverage_b"]
-required = true
-[phases.scenario]
-kind = "provider_sweep"
-
-[[phases]]
-id = "help_genuinegood"
-window = "main"
-cases = ["help_genuinegood_fetch", "help_genuinegood_hit"]
-pools = []
-required = false
-[phases.scenario]
-kind = "unsigned"
-
-[[phases]]
-id = "genuinegood"
-window = "main"
-cases = ["sweep_genuinegood"]
 pools = ["coverage_b"]
 required = true
 [phases.scenario]
