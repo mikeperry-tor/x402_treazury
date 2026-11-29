@@ -105,17 +105,17 @@ fn follow_reference<'a>(
         if preserve_siblings && node.as_object().is_some_and(|object| object.len() != 1) {
             break;
         }
-        if !reference.starts_with("#/") {
-            break;
-        }
         depth += 1;
         budget.reference(reference, depth)?;
-        if !seen.insert(reference) {
-            break;
-        }
-        let Some(target) = root.pointer(&reference[1..]) else {
+        let Some(fragment) = super::expansion::local_fragment(root, reference, root) else {
             break;
         };
+        let Some((target, _)) = super::expansion::resolve_pointer(root, root, fragment) else {
+            break;
+        };
+        if !seen.insert(target as *const Value) {
+            break;
+        }
         node = target;
     }
     Ok(node)

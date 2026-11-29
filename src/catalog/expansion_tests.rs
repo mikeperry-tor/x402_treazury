@@ -163,3 +163,168 @@ fn original_idempotency_schema_lookup_shares_depth_and_copy_guard() {
         &parameter["schema"]
     );
 }
+
+#[test]
+fn embedded_id_resources_resolve_local_defs_percent_fragments_and_opaque_data() {
+    let document = json!({
+        "openapi": "3.1.0",
+        "$id": "urn:doc:root-metadata",
+        "components": {
+            "schemas": {
+                "My Type": {"type": "string", "minLength": 2},
+                "a/b": {"type": "boolean"},
+                "tilde~1": {"type": "integer"},
+                "nested": {"leaf": {"type": "number"}},
+                "arr": {"allOf": [{"type": "string", "maxLength": 5}]},
+                "Container": {
+                    "$id": "urn:h:w3:Container",
+                    "$defs": {
+                        "X": {"type": "object", "properties": {"y": {"$ref": "#/$defs/Y"}}},
+                        "Y": {"type": "integer", "minimum": 7}
+                    }
+                }
+            }
+        },
+        "paths": {
+            "/embedded": {
+                "post": {
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$id": "urn:h:w3:J1:input",
+                                    "$defs": {
+                                        "s0": {"type": "integer", "minimum": 0, "maximum": 100},
+                                        "s1": {"type": "string", "minLength": 1, "maxLength": 64}
+                                    },
+                                    "type": "object",
+                                    "properties": {
+                                        "count": {"$ref": "#/$defs/s0"},
+                                        "label": {"$ref": "urn:h:w3:J1:input#/$defs/s1"},
+                                        "nested": {
+                                            "$id": "urn:h:w3:J2:nested",
+                                            "$defs": {
+                                                "s0": {"type": "string", "enum": ["a", "b"]}
+                                            },
+                                            "type": "object",
+                                            "properties": {
+                                                "choice": {"$ref": "#/$defs/s0"}
+                                            }
+                                        }
+                                    },
+                                    "example": {"$ref": "literal-not-a-pointer", "$id": "ignored"},
+                                    "default": {"$ref": "literal-default"},
+                                    "examples": [{"$ref": "literal-in-array"}]
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/cross-resource": {
+                "post": {
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/Container/$defs/X"}
+                            }
+                        }
+                    }
+                }
+            },
+            "/rfc6901": {
+                "get": {
+                    "parameters": [
+                        {"name": "t", "in": "query", "schema": {"$ref": "#/components/schemas/My%20Type"}},
+                        {"name": "slash", "in": "query", "schema": {"$ref": "#/components/schemas/a%7E1b"}},
+                        {"name": "tilde", "in": "query", "schema": {"$ref": "#/components/schemas/tilde~01"}},
+                        {"name": "sep", "in": "query", "schema": {"$ref": "#%2Fcomponents%2Fschemas%2Fnested%2Fleaf"}},
+                        {"name": "arr", "in": "query", "schema": {"$ref": "#/components/schemas/arr/allOf/0"}}
+                    ]
+                }
+            }
+        }
+    });
+    expansion::import(&document).unwrap();
+    let tools = build_tools(&Config::default(), &document, "api").unwrap();
+
+    let embedded = tools.iter().find(|t| t.path == "/embedded").unwrap();
+    let body = &embedded.whole_body.as_ref().unwrap().name;
+    let props = &embedded.input_schema["properties"][body]["properties"];
+    assert_eq!(props["count"]["type"], "integer");
+    assert_eq!(props["count"]["maximum"], 100);
+    assert_eq!(props["label"]["type"], "string");
+    assert_eq!(props["label"]["maxLength"], 64);
+    assert_eq!(
+        props["nested"]["properties"]["choice"]["enum"],
+        json!(["a", "b"])
+    );
+
+    let cross = tools.iter().find(|t| t.path == "/cross-resource").unwrap();
+    assert_eq!(cross.input_schema["properties"]["y"]["minimum"], 7);
+
+    let rfc = tools.iter().find(|t| t.path == "/rfc6901").unwrap();
+    assert_eq!(rfc.input_schema["properties"]["t"]["type"], "string");
+    assert_eq!(rfc.input_schema["properties"]["slash"]["type"], "boolean");
+    assert_eq!(rfc.input_schema["properties"]["tilde"]["type"], "integer");
+    assert_eq!(rfc.input_schema["properties"]["sep"]["type"], "number");
+    assert_eq!(rfc.input_schema["properties"]["arr"]["maxLength"], 5);
+
+    // Reject cross-resource $id refs, document-root $id refs, malformed escapes,
+    // leading-zero array indices, and bad refs in properties/$defs named like keywords.
+    for bad in [
+        json!({
+            "openapi": "3.1.0",
+            "$id": "urn:doc:root-metadata",
+            "components": {"schemas": {"X": {"type": "string"}}},
+            "paths": {"/root-id": {"get": {"parameters": [
+                {"name": "x", "in": "query", "schema": {"$ref": "urn:doc:root-metadata#/components/schemas/X"}}
+            ]}}}
+        }),
+        json!({
+            "openapi": "3.1.0",
+            "paths": {"/bad-other-id": {"post": {"requestBody": {"content": {"application/json": {"schema": {
+                "$id": "urn:h:w3:J1:input",
+                "properties": {"x": {"$ref": "urn:h:w3:OTHER#/$defs/s0"}}
+            }}}}}}}
+        }),
+        json!({
+            "openapi": "3.1.0",
+            "paths": {"/bad-pct": {"get": {"parameters": [
+                {"name": "x", "in": "query", "schema": {"$ref": "#/components/schemas/Bad%ZZ"}}
+            ]}}}
+        }),
+        json!({
+            "openapi": "3.1.0",
+            "paths": {"/bad-tilde": {"get": {"parameters": [
+                {"name": "x", "in": "query", "schema": {"$ref": "#/components/schemas/bad~2escape"}}
+            ]}}}
+        }),
+        json!({
+            "openapi": "3.1.0",
+            "components": {"schemas": {"arr": {"allOf": [{"type": "string"}]}}},
+            "paths": {"/bad-idx": {"get": {"parameters": [
+                {"name": "x", "in": "query", "schema": {"$ref": "#/components/schemas/arr/allOf/01"}}
+            ]}}}
+        }),
+        json!({
+            "openapi": "3.1.0",
+            "paths": {"/prop-default": {"post": {"requestBody": {"content": {"application/json": {"schema": {
+                "type": "object",
+                "properties": {"default": {"$ref": "https://external.example/x"}}
+            }}}}}}}
+        }),
+        json!({
+            "openapi": "3.1.0",
+            "components": {"schemas": {"X": {"$defs": {"example": {"$ref": "#/missing"}}}}},
+            "paths": {}
+        }),
+    ] {
+        assert!(
+            expansion::import(&bad).is_err(),
+            "expected rejection for {bad}"
+        );
+    }
+}

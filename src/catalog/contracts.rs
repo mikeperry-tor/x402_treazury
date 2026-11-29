@@ -162,18 +162,17 @@ pub(super) fn reference<'a>(
     let mut active = BTreeSet::new();
     let mut depth = 0;
     while let Some(value) = node.get("$ref") {
-        let reference = value
-            .as_str()
-            .filter(|reference| reference.starts_with("#/"))
-            .ok_or(Unsupported::InputReference)?;
+        let reference = value.as_str().ok_or(Unsupported::InputReference)?;
         depth += 1;
         budget.reference(reference, depth)?;
-        if !active.insert(reference) {
+        let fragment =
+            expansion::local_fragment(root, reference, root).ok_or(Unsupported::InputReference)?;
+        let (target, _) =
+            expansion::resolve_pointer(root, root, fragment).ok_or(Unsupported::InputReference)?;
+        if !active.insert(target as *const Value) {
             return Err(Unsupported::InputReference.into());
         }
-        node = root
-            .pointer(&reference[1..])
-            .ok_or(Unsupported::InputReference)?;
+        node = target;
     }
     Ok(node)
 }
@@ -347,20 +346,24 @@ fn standard_dialect(value: &Value) -> bool {
     )
 }
 #[derive(Clone, Copy)]
-struct SchemaContext {
-    resource: bool,
+struct SchemaContext<'a> {
+    resource_root: &'a Value,
     standard: bool,
 }
-impl SchemaContext {
-    fn root(root: &Value) -> Self {
+impl<'a> SchemaContext<'a> {
+    fn root(root: &'a Value) -> Self {
         Self {
-            resource: false,
+            resource_root: root,
             standard: root.get("jsonSchemaDialect").is_none_or(standard_dialect),
         }
     }
-    fn enter(self, node: &Value) -> Self {
+    fn enter(self, root: &'a Value, node: &'a Value) -> Self {
         Self {
-            resource: self.resource || node.get("$id").is_some_and(Value::is_string),
+            resource_root: if expansion::is_embedded_resource(root, node) {
+                node
+            } else {
+                self.resource_root
+            },
             standard: self.standard
                 && node.get("$schema").is_none_or(standard_dialect)
                 && node.get("$vocabulary").is_none(),
@@ -368,7 +371,7 @@ impl SchemaContext {
     }
     fn merge(self, other: Self) -> Self {
         Self {
-            resource: self.resource || other.resource,
+            resource_root: other.resource_root,
             standard: self.standard && other.standard,
         }
     }
@@ -379,7 +382,7 @@ impl SchemaContext {
 fn reference_annotations<'a>(
     root: &Value,
     node: &'a Value,
-    context: SchemaContext,
+    context: SchemaContext<'_>,
 ) -> Option<&'a serde_json::Map<String, Value>> {
     if !context.standard
         || root["openapi"]
@@ -408,7 +411,7 @@ pub(super) fn schema(root: &Value, node: &Value, budget: &mut expansion::Budget)
     projected(
         root,
         node,
-        SchemaContext::root(root).enter(node),
+        SchemaContext::root(root).enter(root, node),
         0,
         budget,
         &mut BTreeSet::new(),
@@ -421,10 +424,10 @@ pub(super) fn schema(root: &Value, node: &Value, budget: &mut expansion::Budget)
 fn projected<'a>(
     root: &'a Value,
     node: &'a Value,
-    context: SchemaContext,
+    context: SchemaContext<'a>,
     depth: usize,
     budget: &mut expansion::Budget,
-    active: &mut BTreeSet<&'a str>,
+    active: &mut BTreeSet<*const Value>,
 ) -> Result<Value> {
     budget.schema_node(node, depth)?;
     if node.is_boolean() {
@@ -432,9 +435,6 @@ fn projected<'a>(
     }
     let fields = node.as_object().ok_or(Unsupported::InputSchema)?;
     if let Some(value) = fields.get("$ref") {
-        if context.resource {
-            return Err(Unsupported::InputReference.into());
-        }
         let annotations = reference_annotations(root, node, context);
         if root["openapi"]
             .as_str()
@@ -444,13 +444,12 @@ fn projected<'a>(
         {
             return Err(Unsupported::SchemaReferenceSiblings.into());
         }
-        let reference = value
-            .as_str()
-            .filter(|value| value.starts_with("#/"))
-            .ok_or(Unsupported::InputReference)?;
+        let reference = value.as_str().ok_or(Unsupported::InputReference)?;
         budget.reference(reference, depth + 1)?;
-        let (target, target_context) = schema_target(root, reference)?;
-        let target_context = context.merge(target_context).enter(target);
+        let fragment = expansion::local_fragment(root, reference, context.resource_root)
+            .ok_or(Unsupported::InputReference)?;
+        let (target, target_context) = schema_target(root, context.resource_root, fragment)?;
+        let target_context = context.merge(target_context).enter(root, target);
         if annotations.is_some() && !target_context.standard {
             return Err(Unsupported::SchemaReferenceSiblings.into());
         }
@@ -472,7 +471,7 @@ fn projected<'a>(
         } else {
             depth + 1
         };
-        let target = if !target_context.resource
+        let target = if std::ptr::eq(target_context.resource_root, root)
             && target_context.standard
             && unrestricted_json(target, reference, target_depth, budget)?
         {
@@ -488,11 +487,12 @@ fn projected<'a>(
                 Value::Object(serde_json::Map::new())
             }
         } else {
-            if !active.insert(reference) {
+            let target_ptr = target as *const Value;
+            if !active.insert(target_ptr) {
                 return Err(Unsupported::InputReference.into());
             }
             let result = projected(root, target, target_context, target_depth, budget, active);
-            active.remove(reference);
+            active.remove(&target_ptr);
             result?
         };
         return Ok(if let Some(annotations) = annotations {
@@ -533,7 +533,7 @@ fn projected<'a>(
                         let value = projected(
                             root,
                             value,
-                            context.enter(value),
+                            context.enter(root, value),
                             depth + 2,
                             budget,
                             active,
@@ -550,7 +550,7 @@ fn projected<'a>(
                         children.push(projected(
                             root,
                             value,
-                            context.enter(value),
+                            context.enter(root, value),
                             depth + 2,
                             budget,
                             active,
@@ -558,9 +558,14 @@ fn projected<'a>(
                     }
                     Value::Array(children)
                 }
-                Position::Schema => {
-                    projected(root, value, context.enter(value), depth + 1, budget, active)?
-                }
+                Position::Schema => projected(
+                    root,
+                    value,
+                    context.enter(root, value),
+                    depth + 1,
+                    budget,
+                    active,
+                )?,
                 Position::Opaque => {
                     budget.copying_at(value, depth + 1)?;
                     value.clone()
@@ -571,31 +576,36 @@ fn projected<'a>(
     }
     Ok(Value::Object(output))
 }
-// Walk only this used pointer. Serde's one-token pointer operation retains its
-// exact escaping/index semantics; no URI resolver or unused-resource scan.
+// Walk only this used pointer from the active schema resource base.
 // The caller charges the whole pointer before lookup and lexical-context inspection.
-fn schema_target<'a>(root: &'a Value, reference: &str) -> Result<(&'a Value, SchemaContext)> {
-    let pointer = reference
-        .strip_prefix("#/")
+fn schema_target<'a>(
+    root: &'a Value,
+    base: &'a Value,
+    fragment: &str,
+) -> Result<(&'a Value, SchemaContext<'a>)> {
+    let decoded =
+        expansion::decode_fragment_pointer(fragment).ok_or(Unsupported::InputReference)?;
+    let rest = decoded
+        .strip_prefix('/')
         .ok_or(Unsupported::InputReference)?;
-    let mut fields = pointer.split('/').peekable();
-    let mut node = root;
+    let mut fields = rest.split('/').peekable();
+    let mut node = base;
     let component_schemas = root
         .get("components")
         .and_then(|value| value.get("schemas"));
     let mut context = SchemaContext {
-        resource: false,
+        resource_root: base,
         standard: true,
     };
     while let Some(field) = fields.next() {
-        node = node
-            .pointer(&format!("/{field}"))
-            .ok_or(Unsupported::InputReference)?;
+        node = expansion::step_pointer(node, field).ok_or(Unsupported::InputReference)?;
         // Carry lexical context only: a selected no-ref target is already
         // known exactly and needs no base-dependent resolution. The catalog
         // root is metadata; the caller derives the final target's context once.
         if fields.peek().is_some() {
-            context.resource |= node.get("$id").is_some_and(Value::is_string);
+            if expansion::is_embedded_resource(root, node) {
+                context.resource_root = node;
+            }
             // This known map contains schema NAMES, even if an unused entry
             // has a malformed string value. Only selected schemas are checked.
             if component_schemas.is_none_or(|schemas| !std::ptr::eq(schemas, node))

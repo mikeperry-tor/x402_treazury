@@ -807,7 +807,7 @@ fn used_schema_resource_bases_are_explicitly_unsupported_without_changing_harmle
     schema["example"] = opaque.clone();
     schema["default"] = opaque.clone();
     let built = build_catalog(&Config::default(), &document, "api").unwrap();
-    assert_eq!(built.issues.len(), 2);
+    assert_eq!(built.issues.len(), 1);
     assert!(
         built
             .issues
@@ -820,10 +820,16 @@ fn used_schema_resource_bases_are_explicitly_unsupported_without_changing_harmle
             .iter()
             .map(|issue| issue.path.as_str())
             .collect::<Vec<_>>(),
-        vec!["/active", "/below"]
+        vec!["/below"]
     );
-    assert_eq!(built.tools.len(), 6);
+    assert_eq!(built.tools.len(), 7);
     let tool = |path: &str| built.tools.iter().find(|tool| tool.path == path).unwrap();
+    let active = tool("/active");
+    let active_body = &active.whole_body.as_ref().unwrap().name;
+    assert_eq!(
+        active.input_schema["properties"][active_body]["properties"]["v"]["type"],
+        "string"
+    );
     assert_eq!(
         tool("/ordinary").input_schema["properties"]["v"]["type"],
         "number"

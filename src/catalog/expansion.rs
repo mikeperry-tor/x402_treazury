@@ -1,6 +1,7 @@
 //! Bound catalog-owned copying and expansion before recursive consumers run.
 use anyhow::Result;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 const DEPTH: usize = 64;
@@ -20,10 +21,147 @@ enum Mode {
 }
 
 enum Frame<'a> {
-    Visit(&'a Value, usize, Mode),
-    LeaveReference(&'a str),
-    Object(serde_json::map::Iter<'a>, usize, Mode),
-    Array(std::slice::Iter<'a, Value>, usize, Mode),
+    Visit(&'a Value, usize, Mode, &'a Value, bool),
+    LeaveReference(*const Value),
+    Object(serde_json::map::Iter<'a>, usize, Mode, &'a Value, bool),
+    Array(std::slice::Iter<'a, Value>, usize, Mode, &'a Value),
+}
+
+/// Extract a local URI fragment (`/...` or percent-encoded fragment after `#`)
+/// from a `#...` fragment or a same-resource `<current-$id>#...` URI reference.
+/// Document-root `$id` is catalog metadata, not a schema resource identifier.
+pub(super) fn local_fragment<'a>(
+    root: &Value,
+    reference: &'a str,
+    resource_root: &Value,
+) -> Option<&'a str> {
+    if let Some(fragment) = reference.strip_prefix('#') {
+        return (!fragment.is_empty()).then_some(fragment);
+    }
+    if std::ptr::eq(resource_root, root) {
+        return None;
+    }
+    let id = resource_root
+        .get("$id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())?;
+    let rest = reference.strip_prefix(id)?;
+    let fragment = rest.strip_prefix('#')?;
+    (!fragment.is_empty()).then_some(fragment)
+}
+
+/// RFC 6901 §6: percent-decode the URI fragment before splitting on `/`.
+pub(super) fn decode_fragment_pointer(fragment: &str) -> Option<Cow<'_, str>> {
+    let decoded = if fragment.contains('%') {
+        let bytes = fragment.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                let hi = (*bytes.get(i + 1)? as char).to_digit(16)?;
+                let lo = (*bytes.get(i + 2)? as char).to_digit(16)?;
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        Cow::Owned(String::from_utf8(out).ok()?)
+    } else {
+        Cow::Borrowed(fragment)
+    };
+    decoded.starts_with('/').then_some(decoded)
+}
+
+fn unescape_pointer_token(token: &str) -> Option<Cow<'_, str>> {
+    if !token.contains('~') {
+        return Some(Cow::Borrowed(token));
+    }
+    let mut out = String::with_capacity(token.len());
+    let mut chars = token.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '~' {
+            match chars.next()? {
+                '0' => out.push('~'),
+                '1' => out.push('/'),
+                _ => return None,
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(Cow::Owned(out))
+}
+
+pub(super) fn step_pointer<'a>(node: &'a Value, token: &str) -> Option<&'a Value> {
+    let key = unescape_pointer_token(token)?;
+    match node {
+        Value::Object(map) => map.get(key.as_ref()),
+        Value::Array(items) => {
+            let k = key.as_ref();
+            if k == "0"
+                || (!k.is_empty() && !k.starts_with('0') && k.bytes().all(|b| b.is_ascii_digit()))
+            {
+                k.parse::<usize>().ok().and_then(|idx| items.get(idx))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn is_embedded_resource(root: &Value, node: &Value) -> bool {
+    if std::ptr::eq(node, root) {
+        return false;
+    }
+    let is_component_schemas = root
+        .get("components")
+        .and_then(|v| v.get("schemas"))
+        .is_some_and(|schemas| std::ptr::eq(schemas, node));
+    !is_component_schemas
+        && node
+            .get("$id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty())
+}
+
+pub(super) fn resolve_pointer<'a>(
+    root: &'a Value,
+    base: &'a Value,
+    fragment: &str,
+) -> Option<(&'a Value, &'a Value)> {
+    let decoded = decode_fragment_pointer(fragment)?;
+    let rest = decoded.strip_prefix('/')?;
+    let mut fields = rest.split('/').peekable();
+    let mut node = base;
+    let mut resource_root = base;
+    while let Some(token) = fields.next() {
+        node = step_pointer(node, token)?;
+        if fields.peek().is_some() && is_embedded_resource(root, node) {
+            resource_root = node;
+        }
+    }
+    Some((node, resource_root))
+}
+
+fn is_name_map_key(key: &str) -> bool {
+    matches!(
+        key,
+        "properties"
+            | "patternProperties"
+            | "dependentSchemas"
+            | "$defs"
+            | "definitions"
+            | "paths"
+            | "components"
+            | "schemas"
+            | "parameters"
+            | "requestBodies"
+            | "responses"
+            | "headers"
+    )
 }
 
 #[derive(Debug)]
@@ -149,29 +287,55 @@ impl Budget {
         mode: Mode,
         initial_depth: usize,
     ) -> Result<()> {
-        let mut frames = vec![Frame::Visit(node, initial_depth, mode)];
+        let mut frames = vec![Frame::Visit(node, initial_depth, mode, root, false)];
         let mut active = BTreeSet::new();
         while let Some(frame) = frames.pop() {
             // Cursor advancement schedules one child at a time. Actual value
             // work is outside this match, so all policies use one flat path.
-            let (node, depth, mode) = match frame {
-                Frame::Visit(node, depth, mode) => (node, depth, mode),
-                Frame::LeaveReference(reference) => {
-                    active.remove(reference);
+            let (node, depth, mode, resource_root, in_name_map) = match frame {
+                Frame::Visit(node, depth, mode, resource_root, in_name_map) => {
+                    (node, depth, mode, resource_root, in_name_map)
+                }
+                Frame::LeaveReference(target_ptr) => {
+                    active.remove(&target_ptr);
                     continue;
                 }
-                Frame::Object(mut fields, depth, mode) => {
+                Frame::Object(mut fields, depth, mode, resource_root, in_name_map) => {
                     if let Some((key, child)) = fields.next() {
                         self.bytes(key.len(), depth)?;
-                        frames.push(Frame::Object(fields, depth, mode));
-                        frames.push(Frame::Visit(child, depth + 1, mode));
+                        frames.push(Frame::Object(
+                            fields,
+                            depth,
+                            mode,
+                            resource_root,
+                            in_name_map,
+                        ));
+                        let child_mode = if matches!(mode, Mode::Import)
+                            && !in_name_map
+                            && (matches!(key.as_str(), "example" | "default" | "const" | "enum")
+                                || (key == "examples" && child.is_array()))
+                        {
+                            Mode::Clone
+                        } else {
+                            mode
+                        };
+                        let child_in_name_map = !in_name_map
+                            && matches!(child_mode, Mode::Import)
+                            && is_name_map_key(key);
+                        frames.push(Frame::Visit(
+                            child,
+                            depth + 1,
+                            child_mode,
+                            resource_root,
+                            child_in_name_map,
+                        ));
                     }
                     continue;
                 }
-                Frame::Array(mut values, depth, mode) => {
+                Frame::Array(mut values, depth, mode, resource_root) => {
                     if let Some(child) = values.next() {
-                        frames.push(Frame::Array(values, depth, mode));
-                        frames.push(Frame::Visit(child, depth + 1, mode));
+                        frames.push(Frame::Array(values, depth, mode, resource_root));
+                        frames.push(Frame::Visit(child, depth + 1, mode, resource_root, false));
                     }
                     continue;
                 }
@@ -180,7 +344,7 @@ impl Budget {
             let map = match node {
                 Value::Object(map) => map,
                 Value::Array(values) => {
-                    frames.push(Frame::Array(values.iter(), depth, mode));
+                    frames.push(Frame::Array(values.iter(), depth, mode, resource_root));
                     continue;
                 }
                 Value::String(text) => {
@@ -189,22 +353,44 @@ impl Budget {
                 }
                 _ => continue,
             };
+            let next_resource = if matches!(mode, Mode::Import) && is_embedded_resource(root, node)
+            {
+                node
+            } else {
+                resource_root
+            };
             if matches!(mode, Mode::Import)
                 && let Some(value) = map.get("$ref")
             {
-                let reference = value.as_str().filter(|reference| reference.starts_with("#/"))
-                    .ok_or_else(|| reference_rejected("external_reference_unsupported",
-                        "Source specification rejected because a reference is not a local JSON pointer"))?;
-                // Lookup and active-set comparisons read pointer bytes even
-                // when the target is tiny. Source siblings count separately.
-                self.bytes(reference.len(), depth)?;
-                let target = root.pointer(&reference[1..]).ok_or_else(|| {
+                let reference = value.as_str().ok_or_else(|| {
                     reference_rejected(
-                        "unresolved_reference",
-                        "Source specification rejected because a local reference has no target",
+                        "external_reference_unsupported",
+                        "Source specification rejected because a reference is not a local JSON pointer",
                     )
                 })?;
-                if !active.insert(reference) {
+                // Charge pointer bytes before any `$id` prefix scan or decoding.
+                self.bytes(reference.len(), depth)?;
+                let fragment = local_fragment(root, reference, next_resource).ok_or_else(|| {
+                    reference_rejected(
+                        "external_reference_unsupported",
+                        "Source specification rejected because a reference is not a local JSON pointer",
+                    )
+                })?;
+                if decode_fragment_pointer(fragment).is_none() {
+                    return Err(reference_rejected(
+                        "external_reference_unsupported",
+                        "Source specification rejected because a reference is not a local JSON pointer",
+                    ));
+                }
+                let (target, target_resource) = resolve_pointer(root, next_resource, fragment)
+                    .ok_or_else(|| {
+                        reference_rejected(
+                            "unresolved_reference",
+                            "Source specification rejected because a local reference has no target",
+                        )
+                    })?;
+                let target_ptr = target as *const Value;
+                if !active.insert(target_ptr) {
                     return Err(reference_rejected(
                         "cyclic_reference_unsupported",
                         "Source specification rejected because its references contain a cycle",
@@ -212,12 +398,30 @@ impl Budget {
                 }
                 // Strict import follows the target, leaves its reference scope,
                 // then inspects the original object's children and siblings.
-                frames.push(Frame::Object(map.iter(), depth, mode));
-                frames.push(Frame::LeaveReference(reference));
-                frames.push(Frame::Visit(target, depth + 1, mode));
+                frames.push(Frame::Object(
+                    map.iter(),
+                    depth,
+                    mode,
+                    next_resource,
+                    in_name_map,
+                ));
+                frames.push(Frame::LeaveReference(target_ptr));
+                frames.push(Frame::Visit(
+                    target,
+                    depth + 1,
+                    mode,
+                    target_resource,
+                    false,
+                ));
                 continue;
             }
-            frames.push(Frame::Object(map.iter(), depth, mode));
+            frames.push(Frame::Object(
+                map.iter(),
+                depth,
+                mode,
+                next_resource,
+                in_name_map,
+            ));
         }
         Ok(())
     }
