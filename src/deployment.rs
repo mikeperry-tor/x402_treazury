@@ -205,6 +205,7 @@ pub struct Deployment {
     search_relay: Option<std::sync::Arc<crate::discovery_relay::SearchRelay>>,
     unavailable_sources: BTreeMap<String, String>,
     pending_sources: BTreeMap<String, startup::PendingSource>,
+    deferred_pricing: Vec<tokio::sync::oneshot::Sender<()>>,
     catalog_capacity: std::sync::Arc<crate::network::DiscoveryCapacity>,
     defer_discovery: bool,
     initialized: Option<InitializedWallets>,
@@ -795,6 +796,7 @@ impl Deployment {
             search_relay,
             unavailable_sources: BTreeMap::new(),
             pending_sources: BTreeMap::new(),
+            deferred_pricing: Vec::new(),
             defer_discovery: relay_env.is_some()
                 && !crate::qualification::active()
                 && !catalog_evidence::collecting(),
@@ -832,7 +834,7 @@ impl Deployment {
                 .await?;
             let config = &deployment.config;
             let wallet_resolution = &deployment.wallet_resolution;
-            let (sources, unavailable_sources, pending_sources) = startup::load(
+            let (sources, unavailable_sources, pending_sources, deferred_pricing) = startup::load(
                 config,
                 &wallet_resolution.source_bindings,
                 path,
@@ -845,6 +847,7 @@ impl Deployment {
             .await?;
             deployment.unavailable_sources = unavailable_sources;
             deployment.pending_sources = pending_sources;
+            deployment.deferred_pricing = deferred_pricing;
             deployment.sources = sources;
             let diagnostics = if purpose == startup::CatalogPurpose::Serving {
                 deployment.refresh_selection_isolating_reserved()?

@@ -31,6 +31,7 @@ type Document = Arc<catalog::LoadedCatalog>;
 struct DeferredDocument(Arc<DeferredLoad>);
 struct DeferredLoad {
     config: catalog::Config,
+    origin_phase: catalog::CatalogPhase,
     prepared: OnceCell<std::result::Result<PreparedDocument, SharedFailure>>,
 }
 enum PreparedDocument {
@@ -47,10 +48,11 @@ impl DeferredDocument {
             .0
             .prepared
             .get_or_init(|| async {
-                catalog::prepare_json_discovery_bounded(
+                catalog::prepare_json_discovery_tracked(
                     &self.0.config,
                     crate::network::global(),
                     Some(gate.clone()),
+                    Some(&self.0.origin_phase),
                 )
                 .await
                 .map(|prepared| match prepared {
@@ -81,11 +83,30 @@ pub(super) struct PendingSource {
     send_tools: Option<Vec<SendToolsRule>>,
     pub config: catalog::Config,
     pub dependency: crate::discovery_relay::CatalogDependency,
+    relay_phase: catalog::CatalogPhase,
     document: DeferredDocument,
 }
 impl PendingSource {
     pub(super) fn is_relay_blocked(&self) -> bool {
         self.dependency.is_relay_blocked()
+    }
+    pub(super) fn effective_stage(&self) -> catalog::CatalogStage {
+        if self.dependency.waiting_for_relay_funds {
+            return catalog::CatalogStage::AwaitingRelayFunds;
+        }
+        let relay = self.relay_phase.get();
+        if relay != catalog::CatalogStage::Starting {
+            return relay;
+        }
+        self.document.0.origin_phase.get()
+    }
+    #[cfg(test)]
+    pub(super) fn set_origin_stage_for_test(&self, stage: catalog::CatalogStage) {
+        self.document.0.origin_phase.set(stage);
+    }
+    #[cfg(test)]
+    pub(super) fn set_relay_stage_for_test(&self, stage: catalog::CatalogStage) {
+        self.relay_phase.set(stage);
     }
     #[cfg(test)]
     pub(super) fn shares_download(&self, other: &Self) -> bool {
@@ -95,8 +116,10 @@ impl PendingSource {
     pub(super) fn replace_config_for_test(&mut self, config: catalog::Config) {
         self.document = DeferredDocument(Arc::new(DeferredLoad {
             config: config.clone(),
+            origin_phase: catalog::CatalogPhase::new(),
             prepared: OnceCell::new(),
         }));
+        self.relay_phase = catalog::CatalogPhase::new();
         self.config = config;
     }
 
@@ -104,8 +127,9 @@ impl PendingSource {
         &self,
         id: &str,
         gate: Arc<crate::network::DiscoveryCapacity>,
-        readiness: crate::discovery_relay::CatalogReadiness,
-    ) -> Result<Source> {
+        mut readiness: crate::discovery_relay::CatalogReadiness,
+    ) -> Result<(Source, Option<tokio::sync::oneshot::Sender<()>>)> {
+        readiness.phase = Some(self.relay_phase.clone());
         let document = self.document.resume(gate.clone(), readiness).await?;
         let mut acquired = (*document).clone();
         let mut source = Source::from_document(id, self.config.clone(), document)?
@@ -119,8 +143,8 @@ impl PendingSource {
         for tool in &mut source.tools {
             tool.catalog_hints = acquired.hints.clone();
         }
-        source.enrich_pricing(Some(gate));
-        Ok(source)
+        let pricing = source.prepare_pricing(Some(gate));
+        Ok((source, pricing))
     }
 }
 
@@ -154,7 +178,7 @@ enum Download {
     Deferred(DeferredDocument),
 }
 enum SourceLoad {
-    Ready(Source),
+    Ready(Source, Option<tokio::sync::oneshot::Sender<()>>),
     Pending(PendingSource),
 }
 type DownloadResult = std::result::Result<Download, SharedFailure>;
@@ -287,6 +311,7 @@ impl Downloads {
                 Ok(Download::Deferred(DeferredDocument(Arc::new(
                     DeferredLoad {
                         config,
+                        origin_phase: catalog::CatalogPhase::new(),
                         prepared: OnceCell::new(),
                     },
                 ))))
@@ -381,6 +406,7 @@ pub(super) async fn load(
     BTreeMap<String, Source>,
     BTreeMap<String, String>,
     BTreeMap<String, PendingSource>,
+    Vec<tokio::sync::oneshot::Sender<()>>,
 )> {
     let started = Instant::now();
     let total = config.sources.len();
@@ -425,6 +451,7 @@ pub(super) async fn load(
     let mut sources = BTreeMap::new();
     let mut unavailable = BTreeMap::new();
     let mut deferred = BTreeMap::new();
+    let mut deferred_pricing = Vec::new();
     let collect_failures = catalog_evidence::collecting();
     let mut failures = 0usize;
     let mut first_error = None;
@@ -434,7 +461,7 @@ pub(super) async fn load(
         tokio::select! {
             result = pending.next() => match result {
                 Some((source_id, result)) => {
-                    let source = match result {
+                    let (source, pricing) = match result {
                         Ok(SourceLoad::Pending(source)) => {
                             unavailable.insert(source_id.clone(), source.config.prefix.clone().expect("resolved prefix"));
                             deferred.insert(source_id.clone(), source);
@@ -452,7 +479,7 @@ pub(super) async fn load(
                             unavailable.insert(source_id.clone(), error.downcast_ref::<RemoteCatalogUnavailable>().expect("typed remote failure").prefix.clone());
                             continue;
                         }
-                        Ok(SourceLoad::Ready(source)) => source,
+                        Ok(SourceLoad::Ready(source, pricing)) => (source, pricing),
                         Err(error) if collect_failures => {
                             failures += 1;
                             if first_error.is_none() { first_error = Some(error); }
@@ -460,6 +487,9 @@ pub(super) async fn load(
                         }
                         Err(error) => return Err(error),
                     };
+                    if let Some(pricing) = pricing {
+                        deferred_pricing.push(pricing);
+                    }
                     if purpose == CatalogPurpose::Serving { source.report_degradation(source_id); }
                     tracing::info!(target: "x402_treazury::startup", source = source_id, completed = sources.len() + 1, total,
                         elapsed_ms = started.elapsed().as_millis() as u64, "Catalog ready");
@@ -483,7 +513,7 @@ pub(super) async fn load(
     } else {
         "Catalogs are still loading; each waiting MCP endpoint will start when its required catalogs are ready"
     });
-    Ok((sources, unavailable, deferred))
+    Ok((sources, unavailable, deferred, deferred_pricing))
 }
 
 async fn load_one(
@@ -516,7 +546,7 @@ async fn load_one(
             collecting_independent_results = catalog_evidence::collecting(),
             "The provider catalog could not load, so this source's tools are unavailable. {}", failure.reason);
         }
-    } else if matches!(result, Ok(SourceLoad::Ready(_))) {
+    } else if matches!(result, Ok(SourceLoad::Ready(_, _))) {
         catalog_evidence::record(id, State::Completed, "generation", None);
     }
     result
@@ -551,10 +581,13 @@ impl Source {
         let document = match document {
             Download::Ready(document) => document,
             Download::Deferred(document) => {
+                let mut config = cfg;
+                config.wait_for_startup_socks = true;
                 return Ok(SourceLoad::Pending(PendingSource {
                     send_tools: source.send_tools.clone(),
-                    config: cfg,
+                    config,
                     dependency: Default::default(),
+                    relay_phase: catalog::CatalogPhase::new(),
                     document,
                 }));
             }
@@ -583,10 +616,18 @@ impl Source {
         for tool in &mut source.tools {
             tool.catalog_hints = acquired.hints.clone();
         }
-        if downloads.purpose.for_current_operation() == CatalogPurpose::Serving {
-            source.enrich_pricing(downloads.gate.clone());
-        }
-        Ok(SourceLoad::Ready(source))
+        let pricing = if downloads.purpose.for_current_operation() == CatalogPurpose::Serving {
+            if downloads.defer {
+                source.config.wait_for_startup_socks = true;
+                source.prepare_pricing(downloads.gate.clone())
+            } else {
+                source.enrich_pricing(downloads.gate.clone());
+                None
+            }
+        } else {
+            None
+        };
+        Ok(SourceLoad::Ready(source, pricing))
     }
     pub(super) fn report_degradation(&self, id: &str) {
         catalog::report_discarded(
@@ -620,6 +661,21 @@ impl Source {
             &mut self.tools,
             gate,
         );
+    }
+    fn prepare_pricing(
+        &mut self,
+        gate: Option<Arc<crate::network::DiscoveryCapacity>>,
+    ) -> Option<tokio::sync::oneshot::Sender<()>> {
+        if CatalogPurpose::Serving.for_current_operation() != CatalogPurpose::Serving {
+            return None;
+        }
+        crate::pricing::discovery::prepare_static(
+            &self.config,
+            &self.document,
+            &self.base_url,
+            &mut self.tools,
+            gate,
+        )
     }
     pub(super) fn from_document(
         id: &str,
@@ -858,7 +914,7 @@ pub(super) const CATALOG_PROGRESS_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(30);
 const MAX_LOGGED_CATALOG_ITEMS: usize = 8;
 
-pub(super) fn source_downloading(
+fn source_downloading(
     config: &catalog::Config,
     gate: Option<&crate::network::DiscoveryCapacity>,
     uses_tor: bool,
@@ -922,6 +978,10 @@ fn report_warming_progress(
     }
     let downloading = format_bounded_list(downloading);
     let pending = format_bounded_list(pending);
+    let active_tor_slots = uses_tor
+        .then(|| gate.map(|gate| gate.active_slots()))
+        .flatten();
+    let tor_slot_limit = uses_tor.then(|| gate.map(|gate| gate.limit())).flatten();
     tracing::info!(
         target: "x402_treazury::startup",
         category = "catalog_warm_progress",
@@ -929,6 +989,8 @@ fn report_warming_progress(
         total,
         downloading = downloading.as_deref(),
         pending = pending.as_deref(),
+        active_tor_slots,
+        tor_slot_limit,
         "Still warming catalogs ({completed}/{total} complete)"
     );
 }
@@ -957,7 +1019,7 @@ async fn warm_source(
     downloads: &Downloads,
 ) -> Result<super::cache_warm::CacheWarmSource> {
     use super::cache_warm::{CacheWarmPricing, CacheWarmSource};
-    let SourceLoad::Ready(mut source) = load_one(id, source_config, Ok(cfg), downloads).await?
+    let SourceLoad::Ready(mut source, _) = load_one(id, source_config, Ok(cfg), downloads).await?
     else {
         anyhow::bail!("cache warming cannot defer catalog discovery");
     };
@@ -1123,9 +1185,10 @@ mod deferred_tests {
             send_tools: None,
             config: cfg,
             dependency: Default::default(),
+            relay_phase: catalog::CatalogPhase::new(),
             document,
         };
-        let (source, logs) = crate::limits::tests::capture(async {
+        let ((source, _), logs) = crate::limits::tests::capture(async {
             let (status, _) = tokio::sync::watch::channel(Default::default());
             pending
                 .resume(
@@ -1320,7 +1383,8 @@ mod price_alias_tests {
                 load_one("a", &first, a, &downloads),
                 load_one("b", &second, b, &downloads)
             );
-            let (SourceLoad::Ready(a), SourceLoad::Ready(b)) = (a.unwrap(), b.unwrap()) else {
+            let (SourceLoad::Ready(a, _), SourceLoad::Ready(b, _)) = (a.unwrap(), b.unwrap())
+            else {
                 panic!("expected catalogs");
             };
             let hints = a.tools[0].catalog_hints.as_ref().unwrap();
@@ -1392,7 +1456,7 @@ mod external_pricing_refresh_tests {
             let cfg = downloads
                 .configure("fixture", &definition, &path, false)
                 .await;
-            let SourceLoad::Ready(source) = load_one("fixture", &definition, cfg, &downloads)
+            let SourceLoad::Ready(source, _) = load_one("fixture", &definition, cfg, &downloads)
                 .await
                 .unwrap()
             else {
@@ -1411,7 +1475,7 @@ mod external_pricing_refresh_tests {
             .await;
         let (source, _) =
             catalog_evidence::capture(load_one("fixture", &definition, cfg, &downloads)).await;
-        let SourceLoad::Ready(source) = source.unwrap() else {
+        let SourceLoad::Ready(source, _) = source.unwrap() else {
             panic!("ready source expected")
         };
         assert!(!source.tools[0].advertised_pricing.has_acquisition_owner());
@@ -1421,7 +1485,7 @@ mod external_pricing_refresh_tests {
         let cfg = downloads
             .configure("fixture", &definition, &path, false)
             .await;
-        let SourceLoad::Ready(serving) = load_one("fixture", &definition, cfg, &downloads)
+        let SourceLoad::Ready(serving, _) = load_one("fixture", &definition, cfg, &downloads)
             .await
             .unwrap()
         else {
@@ -1492,7 +1556,7 @@ mod external_pricing_refresh_tests {
         let cfg = downloads
             .configure("optional", &definition, &path, false)
             .await;
-        let SourceLoad::Ready(optional) = load_one("optional", &definition, cfg, &downloads)
+        let SourceLoad::Ready(optional, _) = load_one("optional", &definition, cfg, &downloads)
             .await
             .unwrap()
         else {
@@ -1515,7 +1579,7 @@ mod external_pricing_refresh_tests {
         .await;
         let still_pending = optional.tools[0].advertised_pricing.amount().is_none();
         release.notify_one();
-        let SourceLoad::Ready(required) = result.unwrap().unwrap() else {
+        let SourceLoad::Ready(required, _) = result.unwrap().unwrap() else {
             panic!("ready source expected")
         };
         assert_eq!(required.tools.len(), 1);
@@ -1602,7 +1666,7 @@ mod external_pricing_refresh_tests {
         let cfg = first_downloads
             .configure("source", &definition, &path, false)
             .await;
-        let SourceLoad::Ready(first) = load_one("source", &definition, cfg, &first_downloads)
+        let SourceLoad::Ready(first, _) = load_one("source", &definition, cfg, &first_downloads)
             .await
             .unwrap()
         else {
@@ -1632,7 +1696,7 @@ mod external_pricing_refresh_tests {
         let cfg = second_downloads
             .configure("source", &definition, &path, false)
             .await;
-        let SourceLoad::Ready(second) = load_one("source", &definition, cfg, &second_downloads)
+        let SourceLoad::Ready(second, _) = load_one("source", &definition, cfg, &second_downloads)
             .await
             .unwrap()
         else {
@@ -1846,5 +1910,7 @@ mod external_pricing_refresh_tests {
         assert!(text.contains("total=4"), "{text}");
         assert!(text.contains("downloading=\"active\""), "{text}");
         assert!(text.contains("pending=\"queued\""), "{text}");
+        assert!(text.contains("active_tor_slots=1"), "{text}");
+        assert!(text.contains("tor_slot_limit=1"), "{text}");
     }
 }

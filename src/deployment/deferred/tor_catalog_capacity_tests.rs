@@ -356,51 +356,41 @@ wait_for_catalogs=false
         assert_eq!(deployment.pending_sources.len(), 2);
         let price = deployment.sources["a"].tools[0].advertised_pricing.clone();
         let gate = deployment.catalog_capacity.clone();
-        bodies["/prices"].started.notified().await;
         assert!(price.amount().is_none());
-        assert_eq!(gate.available_permits(), 0);
+        // External pricing waits until active startup catalog fetches settle so
+        // optional pricing cannot starve pending catalogs on Tor.
+        assert_eq!(gate.available_permits(), 1);
+        assert_eq!(gate.active_slots(), 0);
+        assert_eq!(gate.limit(), 1);
+        assert!(!calls.lock().unwrap().contains_key("/prices"));
         let running = deployment.bind(&env).await.unwrap();
         let catalog = running.deferred.catalog.clone();
         let stop = CancellationToken::new();
         let serving = tokio::spawn(running.serve(stop.clone()));
-        bodies["/same-spec"].started.notified().await;
-        // Observe the distinct scope's actual pending admission, without a sleep
-        // or an assumption about when the deferred worker was scheduled.
+        // One of the two pending startup catalogs acquires the single Tor slot
+        // while the other queues and external pricing remains deferred.
+        let first_path = tokio::select! {
+            _ = bodies["/same-spec"].started.notified() => "/same-spec",
+            _ = bodies["/other-spec"].started.notified() => "/other-spec",
+        };
+        let second_path = if first_path == "/same-spec" {
+            "/other-spec"
+        } else {
+            "/same-spec"
+        };
         while gate.live_scope_count() != 2 {
             tokio::task::yield_now().await;
         }
-        assert_eq!(
-            *calls.lock().unwrap(),
-            BTreeMap::from([("/prices".into(), 1), ("/same-spec".into(), 1),])
-        );
-        assert_eq!(socks.records.lock().unwrap().len(), 2);
-        bodies["/prices"].release.notify_one();
-        while price.amount() != Some(alloy_primitives::U256::from(1000)) {
-            tokio::task::yield_now().await;
-        }
-        // Finishing optional metadata cannot release B's full-body ownership.
         assert_eq!(gate.available_permits(), 0);
-        assert_eq!(gate.live_scope_count(), 2);
-        assert!(!calls.lock().unwrap().contains_key("/other-spec"));
-        assert_eq!(socks.records.lock().unwrap().len(), 2);
-        bodies["/same-spec"].release.notify_one();
-        bodies["/other-spec"].started.notified().await;
+        assert_eq!(gate.active_slots(), 1);
+        assert!(!calls.lock().unwrap().contains_key("/prices"));
+        assert!(!calls.lock().unwrap().contains_key(second_path));
+        bodies[first_path].release.notify_one();
+        bodies[second_path].started.notified().await;
         assert_eq!(gate.available_permits(), 0);
-        {
-            let records = socks.records.lock().unwrap();
-            assert_eq!(records.len(), 3);
-            assert_eq!(records[0].host, "catalog.example.com");
-            assert_eq!(records[1].host, "catalog.example.com");
-            assert_eq!(records[2].host, "other.example.com");
-            assert_eq!(records[0].user, records[1].user);
-            assert_eq!(records[0].password, records[1].password);
-            assert_ne!(
-                (&records[0].user, &records[0].password),
-                (&records[2].user, &records[2].password)
-            );
-            assert!(records.iter().all(|record| record.address_type == 3));
-        }
-        bodies["/other-spec"].release.notify_one();
+        assert_eq!(gate.active_slots(), 1);
+        assert!(!calls.lock().unwrap().contains_key("/prices"));
+        bodies[second_path].release.notify_one();
         while catalog.read().views["one"].len() != 3 {
             tokio::task::yield_now().await;
         }
@@ -409,8 +399,39 @@ wait_for_catalogs=false
                 .as_ref()
                 .is_some_and(|instructions| instructions.contains("PENDING"))
         );
+        // Once startup catalogs settle, deferred external pricing starts over the
+        // same catalog_capacity gate and reuses its host's Tor isolation credentials.
+        bodies["/prices"].started.notified().await;
+        assert_eq!(gate.available_permits(), 0);
+        assert_eq!(gate.active_slots(), 1);
+        bodies["/prices"].release.notify_one();
+        while price.amount() != Some(alloy_primitives::U256::from(1000)) {
+            tokio::task::yield_now().await;
+        }
         assert_eq!(gate.available_permits(), 1);
+        assert_eq!(gate.active_slots(), 0);
         assert_eq!(gate.live_scope_count(), 0);
+        {
+            let records = socks.records.lock().unwrap();
+            // `/prices` runs after `/same-spec` completes and reuses the pooled
+            // HTTP/1.1 connection on the same `catalog.example.com` Tor scope.
+            assert_eq!(records.len(), 2);
+            let catalog_records: Vec<_> = records
+                .iter()
+                .filter(|record| record.host == "catalog.example.com")
+                .collect();
+            let other_records: Vec<_> = records
+                .iter()
+                .filter(|record| record.host == "other.example.com")
+                .collect();
+            assert_eq!(catalog_records.len(), 1);
+            assert_eq!(other_records.len(), 1);
+            assert_ne!(
+                (&catalog_records[0].user, &catalog_records[0].password),
+                (&other_records[0].user, &other_records[0].password)
+            );
+            assert!(records.iter().all(|record| record.address_type == 3));
+        }
         assert_eq!(
             *calls.lock().unwrap(),
             BTreeMap::from([

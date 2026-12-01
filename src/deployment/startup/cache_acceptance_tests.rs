@@ -50,16 +50,15 @@ async fn ordinary_rejected_catalogs_recover_on_fresh_startup_and_preserve_previo
             let downloads = downloads();
             let cfg = downloads.configure("api", &config, &path, false).await;
             match load_one("api", &config, cfg, &downloads).await? {
-                SourceLoad::Ready(source) => Ok(source),
-                SourceLoad::Pending(pending) => {
-                    pending
-                        .resume(
-                            "api",
-                            Arc::new(crate::network::DiscoveryCapacity::new(2)),
-                            Default::default(),
-                        )
-                        .await
-                }
+                SourceLoad::Ready(source, _) => Ok(source),
+                SourceLoad::Pending(pending) => pending
+                    .resume(
+                        "api",
+                        Arc::new(crate::network::DiscoveryCapacity::new(2)),
+                        Default::default(),
+                    )
+                    .await
+                    .map(|(source, _)| source),
             }
         };
         let cfg = downloads()

@@ -465,6 +465,7 @@ impl CatalogDependency {
 
 pub(crate) struct CatalogReadiness {
     pub(crate) status: Option<tokio::sync::watch::Sender<CatalogDependency>>,
+    pub(crate) phase: Option<crate::catalog::CatalogPhase>,
     pub(crate) can_allocate: bool,
     pub(crate) funding_stopped: Option<tokio_util::sync::CancellationToken>,
     /// When false, the caller consumes `status` and owns deduplicated WARN logging.
@@ -474,6 +475,7 @@ impl Default for CatalogReadiness {
     fn default() -> Self {
         Self {
             status: None,
+            phase: None,
             can_allocate: false,
             funding_stopped: None,
             log_blocks: true,
@@ -583,12 +585,16 @@ impl Relay {
                     retry_after,
                     None,
                     readiness.status.clone(),
+                    readiness.phase.clone(),
                 )
                 .await;
             match result {
                 Err(error)
                     if RetryDisposition::from_error(&error) == RetryDisposition::DependencyWait =>
                 {
+                    if let Some(phase) = &readiness.phase {
+                        phase.set(crate::catalog::CatalogStage::AwaitingRelayFunds);
+                    }
                     // Subscribe after the cache reports a dependency. The next
                     // pass checks it again with all capacity notices armed.
                     if capacity.is_none() {
@@ -694,7 +700,7 @@ impl Relay {
         capacity: Vec<Arc<crate::network::DiscoveryCapacity>>,
         retry_after: Option<crate::network::RetryAfter>,
     ) -> Result<Arc<Response>> {
-        self.fetch_static(url, limit, setting, capacity, retry_after, None, None)
+        self.fetch_static(url, limit, setting, capacity, retry_after, None, None, None)
             .await
     }
     pub(crate) async fn fetch_fresh(
@@ -713,6 +719,7 @@ impl Relay {
             retry_after,
             Some(Instant::now()),
             None,
+            None,
         )
         .await
     }
@@ -726,6 +733,7 @@ impl Relay {
         retry_after: Option<crate::network::RetryAfter>,
         after: Option<Instant>,
         status: Option<tokio::sync::watch::Sender<CatalogDependency>>,
+        phase: Option<crate::catalog::CatalogPhase>,
     ) -> Result<Arc<Response>> {
         let target = adapters::TargetRequest {
             method: reqwest::Method::GET,
@@ -742,6 +750,7 @@ impl Relay {
             scope: static_scope(&self.key, "catalog"),
             after,
             status,
+            phase,
         };
         if after.is_none()
             && let Some(cached) = request
@@ -756,6 +765,13 @@ impl Relay {
                 .await
         {
             return cached;
+        }
+        if let Some(phase) = &request.phase {
+            phase.set(if retry_after.is_some() {
+                crate::catalog::CatalogStage::RetryDelay
+            } else {
+                crate::catalog::CatalogStage::RelayQueued
+            });
         }
         // The origin's handoff delay precedes accepted relay work. Cancellation
         // here cannot abandon a relay authorization or retain serialization.
@@ -791,7 +807,8 @@ impl Relay {
                         &request.target,
                     )
                     .since(request.after)
-                    .report_to(request.status.as_ref()),
+                    .report_to(request.status.as_ref())
+                    .with_phase(request.phase.as_ref()),
                 ),
                 None,
             )
@@ -806,6 +823,7 @@ struct StaticFetch {
     limit: usize,
     setting: &'static str,
     status: Option<tokio::sync::watch::Sender<CatalogDependency>>,
+    phase: Option<crate::catalog::CatalogPhase>,
 }
 
 fn static_scope(wallet: &str, kind: &str) -> String {

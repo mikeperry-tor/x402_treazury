@@ -138,6 +138,7 @@ pub async fn bootstrap_wallets_with_network(
         search_relay: None,
         prebound: BTreeMap::new(),
         pending_sources: BTreeMap::new(),
+        deferred_pricing: Vec::new(),
         defer_discovery: false,
         unavailable_sources: Default::default(),
         config,

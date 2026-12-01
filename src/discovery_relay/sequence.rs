@@ -420,6 +420,9 @@ impl Prepared {
         let mut pending_delay = None;
         let mut last = TargetFailure::new("no_representable_relay", None, false);
         for (index, (entry, body)) in self.entries.iter().enumerate() {
+            if let Some(cache) = &cache {
+                cache.set_phase(crate::catalog::CatalogStage::RelayQueued);
+            }
             let admission = match &cache {
                 Some(cache) => cache.admit(entry).await,
                 None => Admission::Ready(None),
@@ -429,8 +432,14 @@ impl Prepared {
                     // A server delay reserves no provider. Recheck publication
                     // after the wait before dispatching a new acquisition.
                     drop(guard);
+                    if let Some(cache) = &cache {
+                        cache.set_phase(crate::catalog::CatalogStage::RetryDelay);
+                    }
                     crate::network::sleep_retry_after(initial_delay.take()).await;
                     crate::network::sleep_retry_after(pending_delay.take()).await;
+                    if let Some(cache) = &cache {
+                        cache.set_phase(crate::catalog::CatalogStage::RelayQueued);
+                    }
                     match &cache {
                         Some(cache) => cache.admit(entry).await,
                         None => Admission::Ready(None),
@@ -461,12 +470,14 @@ impl Prepared {
                                 .await
                                 .map_err(|e| RelayFailure::from_error(&e).into()),
                         )? {
+                            cache.set_phase(crate::catalog::CatalogStage::AwaitingRelayFunds);
                             return document::with_payment_context(
                                 any_payment,
                                 Err(RetryDisposition::DependencyWait.into()),
                             );
                         }
                         cache.report_dispatch();
+                        cache.set_phase(crate::catalog::CatalogStage::RelayDownloading);
                     }
                     let exchange = entry
                         .exchange(
@@ -784,6 +795,7 @@ pub(super) struct StaticRequest<'a> {
     scope: &'a str,
     url: String,
     status: Option<&'a tokio::sync::watch::Sender<CatalogDependency>>,
+    phase: Option<&'a crate::catalog::CatalogPhase>,
 }
 enum Admission {
     Cached(std::result::Result<Arc<Response>, TargetFailure>),
@@ -801,6 +813,7 @@ impl<'a> StaticRequest<'a> {
             scope,
             url: target.url.to_string(),
             status: None,
+            phase: None,
         }
     }
     pub(super) fn since(mut self, after: Option<Instant>) -> Self {
@@ -813,6 +826,15 @@ impl<'a> StaticRequest<'a> {
     ) -> Self {
         self.status = status;
         self
+    }
+    pub(super) fn with_phase(mut self, phase: Option<&'a crate::catalog::CatalogPhase>) -> Self {
+        self.phase = phase;
+        self
+    }
+    fn set_phase(&self, stage: crate::catalog::CatalogStage) {
+        if let Some(phase) = self.phase {
+            phase.set(stage);
+        }
     }
     fn report_dispatch(&self) {
         if let Some(status) = self.status {

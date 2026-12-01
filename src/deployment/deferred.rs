@@ -32,6 +32,7 @@ pub(super) struct Runtime {
     funding_stopped: Option<CancellationToken>,
     readiness: BTreeMap<String, tokio::sync::oneshot::Sender<Result<()>>>,
     closed_endpoints: BTreeSet<String>,
+    deferred_pricing: Vec<tokio::sync::oneshot::Sender<()>>,
     startup_ready: Option<tokio::sync::oneshot::Sender<readiness::FundingPools>>,
 }
 type RefreshedSource = (
@@ -51,7 +52,10 @@ enum Event {
         tokio::sync::watch::Receiver<crate::discovery_relay::CatalogDependency>,
         CancellationToken,
     ),
-    Catalog(String, Result<Box<Source>>),
+    Catalog(
+        String,
+        Result<(Box<Source>, Option<tokio::sync::oneshot::Sender<()>>)>,
+    ),
     Cancelled,
 }
 fn status_change(
@@ -121,12 +125,13 @@ fn refresh_failed(id: &str, binding: &crate::catalog_refresh::Binding, error: &a
 
 impl Runtime {
     pub fn new(
-        deployment: Deployment,
+        mut deployment: Deployment,
         wallets: BTreeMap<String, PaidClient>,
         catalog: Arc<crate::catalog_state::CatalogState>,
         manager: Option<Arc<crate::discovery::Manager>>,
         can_allocate: bool,
     ) -> Self {
+        let deferred_pricing = std::mem::take(&mut deployment.deferred_pricing);
         let relays: Vec<_> = deployment
             .sources
             .values()
@@ -153,6 +158,7 @@ impl Runtime {
             funding_stopped: None,
             readiness: BTreeMap::new(),
             closed_endpoints: BTreeSet::new(),
+            deferred_pricing,
             startup_ready: None,
             #[cfg(test)]
             failure: None,
@@ -450,6 +456,19 @@ impl Runtime {
             );
         }
     }
+    fn maybe_release_deferred_pricing(&mut self) {
+        if !self.deferred_pricing.is_empty()
+            && self
+                .deployment
+                .pending_sources
+                .values()
+                .all(|pending| pending.dependency.waiting_for_relay_funds)
+        {
+            for sender in self.deferred_pricing.drain(..) {
+                let _ = sender.send(());
+            }
+        }
+    }
     fn report_waiting_catalogs(&self, gate: &crate::network::DiscoveryCapacity) {
         if self.readiness.is_empty() {
             return;
@@ -472,6 +491,7 @@ impl Runtime {
         }
         let mut downloading = Vec::new();
         let mut pending = Vec::new();
+        let mut pending_stage_counts: BTreeMap<catalog::CatalogStage, usize> = BTreeMap::new();
         let mut awaiting_relay_funds = Vec::new();
         let mut relay_wallets = BTreeSet::new();
         let uses_tor = crate::network::global().policy.mode == crate::network::Mode::Tor;
@@ -482,23 +502,39 @@ impl Runtime {
                 if let Some(wallet) = entry.dependency.relay_wallet.as_deref() {
                     relay_wallets.insert(wallet);
                 }
-            } else if startup::source_downloading(&entry.config, Some(gate), uses_tor) {
-                downloading.push(source);
             } else {
-                pending.push(source);
+                let stage = entry.effective_stage();
+                if stage.is_downloading() {
+                    downloading.push(source);
+                } else {
+                    pending.push(source);
+                    *pending_stage_counts.entry(stage).or_default() += 1;
+                }
             }
         }
         let endpoints = startup::format_bounded_list(self.readiness.keys().map(String::as_str));
         let downloading = startup::format_bounded_list(downloading);
         let pending = startup::format_bounded_list(pending);
+        let pending_stages = (!pending_stage_counts.is_empty()).then(|| {
+            pending_stage_counts
+                .into_iter()
+                .map(|(stage, count)| format!("{}={count}", stage.label()))
+                .collect::<Vec<_>>()
+                .join(",")
+        });
         let awaiting_relay_funds = startup::format_bounded_list(awaiting_relay_funds);
         let relay_wallets = startup::format_bounded_list(relay_wallets);
+        let active_tor_slots = uses_tor.then(|| gate.active_slots());
+        let tor_slot_limit = uses_tor.then(|| gate.limit());
         if awaiting_relay_funds.is_some() {
             tracing::info!(
                 category = "catalog_startup_waiting",
                 endpoints = endpoints.as_deref(),
                 downloading = downloading.as_deref(),
                 pending = pending.as_deref(),
+                pending_stages = pending_stages.as_deref(),
+                active_tor_slots,
+                tor_slot_limit,
                 awaiting_relay_funds = awaiting_relay_funds.as_deref(),
                 relay_wallets = relay_wallets.as_deref(),
                 "Still waiting for catalogs before starting endpoints; some catalogs need paid relay wallet funding"
@@ -509,6 +545,9 @@ impl Runtime {
                 endpoints = endpoints.as_deref(),
                 downloading = downloading.as_deref(),
                 pending = pending.as_deref(),
+                pending_stages = pending_stages.as_deref(),
+                active_tor_slots,
+                tor_slot_limit,
                 "Still waiting for catalogs before starting endpoints"
             );
         }
@@ -546,6 +585,7 @@ impl Runtime {
         tokio::pin!(failure);
         let mut pending_cancels: BTreeMap<String, CancellationToken> = BTreeMap::new();
         self.cancel_orphaned_pending_sources(&mut pending_cancels);
+        self.maybe_release_deferred_pricing();
         let mut reported_relay_blocks: BTreeSet<(Option<String>, &'static str)> = BTreeSet::new();
         let mut work = FuturesUnordered::new();
         let gate = self.deployment.catalog_capacity.clone();
@@ -558,6 +598,7 @@ impl Runtime {
             let (status, changed) = tokio::sync::watch::channel(Default::default());
             let readiness = crate::discovery_relay::CatalogReadiness {
                 status: Some(status),
+                phase: None,
                 can_allocate: self.can_allocate,
                 funding_stopped: self.funding_stopped.clone(),
                 log_blocks: false,
@@ -570,7 +611,10 @@ impl Runtime {
                         biased;
                         _ = source_cancel.cancelled() => Event::Cancelled,
                         result = pending.resume(&id, gate, readiness) => {
-                            Event::Catalog(id, result.map(Box::new))
+                            Event::Catalog(
+                                id,
+                                result.map(|(source, pricing)| (Box::new(source), pricing)),
+                            )
                         }
                     }
                 }
@@ -609,6 +653,7 @@ impl Runtime {
             };
             let Some(event) = event else { continue };
             let mut completed_source = None;
+            let mut completed_pricing = None;
             let mut settled_source = None;
             let previous_selection_errors = self.deployment.selection_errors.clone();
             let previous_conflicts = self.deployment.published_conflicts();
@@ -679,6 +724,7 @@ impl Runtime {
                             .retain(|(wallet, _)| wallet != &dependency.relay_wallet);
                     }
                     work.push(status_change(id, receiver, cancel));
+                    self.maybe_release_deferred_pricing();
                     if !instructions_changed && settled_source.is_none() {
                         continue;
                     }
@@ -698,12 +744,17 @@ impl Runtime {
                         .reset(tokio::time::Instant::now() + startup::CATALOG_PROGRESS_INTERVAL);
                     pending_cancels.remove(&id);
                     completed_source = Some(id.clone());
-                    let result = result.and_then(|source| {
-                        self.accept_source(&id, *source)
-                            .context(crate::catalog::LoadStage::Selection)
+                    let result = result.and_then(|(source, pricing)| {
+                        let diagnostics = self
+                            .accept_source(&id, *source)
+                            .context(crate::catalog::LoadStage::Selection)?;
+                        Ok((diagnostics, pricing))
                     });
                     match result {
-                        Ok(diagnostics) => selection = Ok(diagnostics),
+                        Ok((diagnostics, pricing)) => {
+                            selection = Ok(diagnostics);
+                            completed_pricing = pricing;
+                        }
                         Err(error) => {
                             // The removed pending owner no longer defers exact names.
                             // Recompute after acquisition failure or admission rollback.
@@ -745,6 +796,9 @@ impl Runtime {
                     break;
                 }
             };
+            if let Some(pricing) = completed_pricing {
+                self.deferred_pricing.push(pricing);
+            }
             self.report_selection_failures(&previous_selection_errors, false);
             if let Some(id) = completed_source {
                 self.deployment.report_completed_diagnostics(
@@ -765,8 +819,10 @@ impl Runtime {
             }
             self.signal_readiness();
             self.cancel_orphaned_pending_sources(&mut pending_cancels);
+            self.maybe_release_deferred_pricing();
         }
         drop(work);
+        self.deferred_pricing.clear();
         self.startup_ready.take();
         for (_, sender) in std::mem::take(&mut self.readiness) {
             let _ = sender.send(Err(anyhow::anyhow!(
@@ -1322,7 +1378,7 @@ discover_on_demand=true
             provider.insert("spec".into(), toml::Value::String(target.clone()));
             provider.insert("prefix".into(), toml::Value::String(prefix.into()));
         }
-        let (sources, unavailable, pending) = startup::load(
+        let (sources, unavailable, pending, _) = startup::load(
             &deployment.config,
             &deployment.wallet_resolution.source_bindings,
             &path,
@@ -2611,6 +2667,7 @@ wait_for_catalogs=false
                         None,
                         crate::discovery_relay::CatalogReadiness {
                             status: Some(status_tx),
+                            phase: None,
                             can_allocate: true,
                             funding_stopped: Some(funding_stopped),
                             log_blocks: false,
@@ -3057,6 +3114,7 @@ wait_for_catalogs=false
                             None,
                             crate::discovery_relay::CatalogReadiness {
                                 status: None,
+                                phase: None,
                                 can_allocate: true,
                                 funding_stopped: None,
                                 log_blocks: true,
@@ -3634,6 +3692,155 @@ wait_for_catalogs=false
         drop(running);
         relay.abort();
         api.abort();
+    }
+
+    #[tokio::test]
+    async fn report_waiting_catalogs_tracks_stages_relay_downloads_and_alias_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("deployment.toml");
+        let spec_shared = "https://shared.example.com/spec.json";
+        let spec_origin = "https://origin.example.com/spec.json";
+        let spec_slot = "https://slot.example.com/spec.json";
+        let spec_retry = "https://retry.example.com/spec.json";
+        let spec_funds = "https://funds.example.com/spec.json";
+        std::fs::write(
+            &path,
+            format!(
+                r#"
+version = 1
+[wallets.w]
+mode = "static"
+private_key_env = "KEY"
+[sources.alias_active]
+spec = "{spec_shared}"
+base_url = "https://shared.example.com"
+[sources.alias_queued]
+spec = "{spec_shared}"
+base_url = "https://shared.example.com"
+[sources.origin_dl]
+spec = "{spec_origin}"
+base_url = "https://origin.example.com"
+[sources.slot_wait]
+spec = "{spec_slot}"
+base_url = "https://slot.example.com"
+[sources.retry_wait]
+spec = "{spec_retry}"
+base_url = "https://retry.example.com"
+[sources.funds_wait]
+spec = "{spec_funds}"
+base_url = "https://funds.example.com"
+[servers.one]
+listen = "127.0.0.1:0"
+bearer_token_env = "TOKEN"
+wallet = "w"
+sources = ["alias_active", "alias_queued", "origin_dl", "slot_wait", "retry_wait", "funds_wait"]
+wait_for_catalogs = true
+"#
+            ),
+        )
+        .unwrap();
+        let env = BTreeMap::from([
+            ("KEY".into(), format!("{:064x}", 1)),
+            ("TOKEN".into(), "fixture".into()),
+        ]);
+        let deployment = Deployment::load_for_serving_with_relay(&path, &env, Default::default())
+            .await
+            .unwrap();
+        let running = deployment.bind(&env).await.unwrap();
+        let mut runtime = running.deferred;
+        assert!(
+            runtime.deployment.pending_sources["alias_active"]
+                .shares_download(&runtime.deployment.pending_sources["alias_queued"])
+        );
+        // Aliases share one origin_phase but retain independent relay_phase values.
+        runtime.deployment.pending_sources["alias_active"]
+            .set_origin_stage_for_test(catalog::CatalogStage::DownloadingOrigin);
+        runtime.deployment.pending_sources["alias_active"]
+            .set_relay_stage_for_test(catalog::CatalogStage::RelayDownloading);
+        runtime.deployment.pending_sources["alias_queued"]
+            .set_relay_stage_for_test(catalog::CatalogStage::RelayQueued);
+        runtime.deployment.pending_sources["origin_dl"]
+            .set_origin_stage_for_test(catalog::CatalogStage::DownloadingOrigin);
+        runtime.deployment.pending_sources["slot_wait"]
+            .set_origin_stage_for_test(catalog::CatalogStage::WaitingForTorSlot);
+        runtime.deployment.pending_sources["retry_wait"]
+            .set_origin_stage_for_test(catalog::CatalogStage::RetryDelay);
+        runtime
+            .deployment
+            .pending_sources
+            .get_mut("funds_wait")
+            .unwrap()
+            .set_relay_stage_for_test(catalog::CatalogStage::RelayDownloading);
+        runtime
+            .deployment
+            .pending_sources
+            .get_mut("funds_wait")
+            .unwrap()
+            .dependency = crate::discovery_relay::CatalogDependency {
+            waiting_for_relay_funds: true,
+            relay_wallet: Some("w".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            runtime.deployment.pending_sources["alias_active"].effective_stage(),
+            catalog::CatalogStage::RelayDownloading
+        );
+        assert_eq!(
+            runtime.deployment.pending_sources["alias_queued"].effective_stage(),
+            catalog::CatalogStage::RelayQueued
+        );
+        assert_eq!(
+            runtime.deployment.pending_sources["funds_wait"].effective_stage(),
+            catalog::CatalogStage::AwaitingRelayFunds
+        );
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(log.reopen().unwrap())
+            .finish();
+        let gate = runtime.deployment.catalog_capacity.clone();
+        tracing::dispatcher::with_default(&subscriber.into(), || {
+            runtime.report_waiting_catalogs(&gate);
+        });
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        assert!(text.contains("catalog_startup_waiting"), "{text}");
+        assert!(
+            text.contains("downloading=\"alias_active,origin_dl\""),
+            "{text}"
+        );
+        assert!(
+            text.contains("pending=\"alias_queued,retry_wait,slot_wait\""),
+            "{text}"
+        );
+        assert!(
+            text.contains("pending_stages=\"waiting_for_tor_slot=1,retry_delay=1,relay_queued=1\""),
+            "{text}"
+        );
+        assert!(
+            text.contains("awaiting_relay_funds=\"funds_wait\""),
+            "{text}"
+        );
+        assert!(text.contains("relay_wallets=\"w\""), "{text}");
+        assert!(!text.contains("active_tor_slots="), "{text}");
+        assert!(!text.contains("tor_slot_limit="), "{text}");
+
+        // Deferred pricing stays held while any pending source is not waiting
+        // for relay funds, then releases once all remaining pending sources park
+        // on relay wallet funding.
+        let (pricing_tx, mut pricing_rx) = tokio::sync::oneshot::channel();
+        runtime.deferred_pricing.push(pricing_tx);
+        runtime.maybe_release_deferred_pricing();
+        assert!(matches!(
+            pricing_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        for pending in runtime.deployment.pending_sources.values_mut() {
+            pending.dependency.waiting_for_relay_funds = true;
+        }
+        runtime.maybe_release_deferred_pricing();
+        assert!(pricing_rx.try_recv().is_ok());
+        assert!(runtime.deferred_pricing.is_empty());
     }
 }
 

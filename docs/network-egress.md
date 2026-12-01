@@ -204,8 +204,9 @@ Omitting timeout settings selects defaults rather than disabling timeouts.
     replay.
 - **External pricing enrichment:** Uses the same transport policy, Tor
   `catalog_concurrency` slots, and metadata relay rules as its parent catalog,
-  runs asynchronously without delaying tool publication, and inherits the
-  parent catalog's expiry.
+  waits during serving startup until active catalog fetches settle or park on
+  relay wallet funding, runs asynchronously without delaying tool publication,
+  and inherits the parent catalog's expiry.
 - **MCP HTTP streaming:** Stateless SSE responses emit keepalive comments every
   2 seconds to keep client connections alive without extending remote read
   timeouts or payment authority. The pinned `rmcp` teardown drain (2s cancel

@@ -1300,8 +1300,10 @@ usd_as_usdc = true # Opt in to treating reviewed USD tariffs as 1:1 USDC hints.
   `format = "x402-resources"` (`resources` array with explicit HTTP methods) or
   `format = "x402-discovery"` (`items` array; may omit method when one catalog
   operation matches). External pricing loads asynchronously during serving
-  (sharing Tor `catalog_concurrency` slots and relay fallback), never delays
-  tool publication, and is skipped by inspection and qualification. Refreshing
+  (sharing Tor `catalog_concurrency` slots and relay fallback), waits until
+  active startup catalog fetches settle or park on relay wallet funding so
+  optional pricing does not starve startup catalogs, never delays tool
+  publication, and is skipped by inspection and qualification. Refreshing
   a catalog re-downloads its external pricing document and binds its expiry to
   the parent catalog.
 - **Catalog selection estimates:** A fixed per-call or per-request price can

@@ -297,8 +297,11 @@ Core severity rules:
   waits on `wait_for_catalogs` or `catalog warm` goes 30 seconds without a
   catalog completing, an `INFO` heartbeat (`catalog_startup_waiting` or
   `catalog_warm_progress`) reports bounded `downloading` and `pending` source
-  lists (plus waiting `endpoints`, `awaiting_relay_funds`, and `relay_wallets`
-  for `serve`). Relay wallet funding blocks that cannot resolve in-process
+  lists, plus `active_tor_slots` and `tor_slot_limit` in Tor mode. For `serve`,
+  `downloading` includes active origin and paid-relay catalog fetches, and the
+  heartbeat also reports waiting `endpoints`, `pending_stages` (counts by wait
+  stage for non-downloading pending sources), `awaiting_relay_funds`, and
+  `relay_wallets`. Relay wallet funding blocks that cannot resolve in-process
   (`relay_wallet_unavailable` and `relay_wallet_insufficient_zec`) log `WARN`
   and unblock `wait_for_catalogs` listeners according to
   `allow_catalog_failure`. Catalog failures report source ID, `failure_stage`,

@@ -704,7 +704,7 @@ sources=['api']
         .configure("api", &config.sources["api"], &path, false)
         .await;
     assert!(!cfg.as_ref().unwrap().catalog_cache_force_refresh);
-    let SourceLoad::Ready(source) = load_one("api", &config.sources["api"], cfg, &downloads)
+    let SourceLoad::Ready(source, _) = load_one("api", &config.sources["api"], cfg, &downloads)
         .await
         .unwrap()
     else {

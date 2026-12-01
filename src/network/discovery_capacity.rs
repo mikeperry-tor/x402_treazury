@@ -7,6 +7,7 @@ use std::{
 use tokio::sync::{AcquireError, OnceCell, OwnedSemaphorePermit, Semaphore};
 
 pub struct DiscoveryCapacity {
+    limit: usize,
     slots: Arc<Semaphore>,
     scopes: Mutex<HashMap<IsolationId, Weak<Scope>>>,
 }
@@ -25,9 +26,18 @@ pub(crate) struct DiscoveryPermit {
 impl DiscoveryCapacity {
     pub fn new(limit: usize) -> Self {
         Self {
+            limit,
             slots: Arc::new(Semaphore::new(limit)),
             scopes: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub(crate) fn limit(&self) -> usize {
+        self.limit
+    }
+
+    pub(crate) fn active_slots(&self) -> usize {
+        self.limit.saturating_sub(self.slots.available_permits())
     }
 
     pub(crate) async fn acquire(

@@ -236,6 +236,7 @@ pub async fn warm_cache_with_network(
             search_relay: None,
             prebound: BTreeMap::new(),
             pending_sources: BTreeMap::new(),
+            deferred_pricing: Vec::new(),
             defer_discovery: false,
             unavailable_sources: Default::default(),
             wallet_resolution,

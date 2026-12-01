@@ -958,6 +958,80 @@ pub(crate) async fn load_json_pricing(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub(crate) enum CatalogStage {
+    Starting = 0,
+    CacheCheck = 1,
+    WaitingForSocks = 2,
+    WaitingForTorSlot = 3,
+    DownloadingOrigin = 4,
+    RetryDelay = 5,
+    RelayQueued = 6,
+    RelayDownloading = 7,
+    AwaitingRelayFunds = 8,
+}
+
+impl CatalogStage {
+    fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::CacheCheck,
+            2 => Self::WaitingForSocks,
+            3 => Self::WaitingForTorSlot,
+            4 => Self::DownloadingOrigin,
+            5 => Self::RetryDelay,
+            6 => Self::RelayQueued,
+            7 => Self::RelayDownloading,
+            8 => Self::AwaitingRelayFunds,
+            _ => Self::Starting,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::CacheCheck => "cache_check",
+            Self::WaitingForSocks => "waiting_for_socks",
+            Self::WaitingForTorSlot => "waiting_for_tor_slot",
+            Self::DownloadingOrigin => "downloading_origin",
+            Self::RetryDelay => "retry_delay",
+            Self::RelayQueued => "relay_queued",
+            Self::RelayDownloading => "relay_downloading",
+            Self::AwaitingRelayFunds => "awaiting_relay_funds",
+        }
+    }
+
+    pub(crate) fn is_downloading(self) -> bool {
+        matches!(self, Self::DownloadingOrigin | Self::RelayDownloading)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CatalogPhase(std::sync::Arc<std::sync::atomic::AtomicU8>);
+
+impl CatalogPhase {
+    pub(crate) fn new() -> Self {
+        Self(std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
+            CatalogStage::Starting as u8,
+        )))
+    }
+
+    pub(crate) fn set(&self, stage: CatalogStage) {
+        self.0
+            .store(stage as u8, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn get(&self) -> CatalogStage {
+        CatalogStage::from_u8(self.0.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+fn set_phase(phase: Option<&CatalogPhase>, stage: CatalogStage) {
+    if let Some(phase) = phase {
+        phase.set(stage);
+    }
+}
+
 #[cfg(test)]
 pub(crate) async fn prepare_json_discovery_with(
     cfg: &Config,
@@ -966,11 +1040,20 @@ pub(crate) async fn prepare_json_discovery_with(
     prepare_json_discovery_bounded(cfg, network, None).await
 }
 
-#[tracing::instrument(name = "catalog", skip_all, fields(source = cfg.discovery_source.as_deref().unwrap_or("standalone")))]
 pub(crate) async fn prepare_json_discovery_bounded(
     cfg: &Config,
     network: &crate::network::NetworkContext,
     gate: Option<std::sync::Arc<crate::network::DiscoveryCapacity>>,
+) -> Result<CatalogLoad> {
+    prepare_json_discovery_tracked(cfg, network, gate, None).await
+}
+
+#[tracing::instrument(name = "catalog", skip_all, fields(source = cfg.discovery_source.as_deref().unwrap_or("standalone")))]
+pub(crate) async fn prepare_json_discovery_tracked(
+    cfg: &Config,
+    network: &crate::network::NetworkContext,
+    gate: Option<std::sync::Arc<crate::network::DiscoveryCapacity>>,
+    phase: Option<&CatalogPhase>,
 ) -> Result<CatalogLoad> {
     if cfg.spec.starts_with("http://") || cfg.spec.starts_with("https://") {
         crate::network::provider_url(&cfg.spec)?;
@@ -979,6 +1062,7 @@ pub(crate) async fn prepare_json_discovery_bounded(
         cache = crate::http_cache::Slot::availability(cfg, "catalog"),
         "Catalog disk cache configuration"
     );
+    set_phase(phase, CatalogStage::CacheCheck);
     for slot in crate::discovery_relay::slots(cfg, &cfg.spec, "catalog", cfg.max_spec_bytes) {
         if cfg.catalog_cache_force_refresh {
             continue;
@@ -1006,6 +1090,7 @@ pub(crate) async fn prepare_json_discovery_bounded(
         network,
         crate::http_cache::Slot::new(cfg, &cfg.spec, "catalog", cfg.max_spec_bytes),
         gate.as_ref(),
+        phase,
     )
     .await;
     let failure = match result {
@@ -1047,6 +1132,7 @@ async fn load_json_discovery_origin(
     network: &crate::network::NetworkContext,
     slot: Option<crate::http_cache::Slot>,
     gate: Option<&std::sync::Arc<crate::network::DiscoveryCapacity>>,
+    phase: Option<&CatalogPhase>,
 ) -> std::result::Result<LoadedCatalog, crate::network::acquisition::Failure> {
     let source = &cfg.spec;
     if !source.starts_with("https://") && !source.starts_with("http://") {
@@ -1086,6 +1172,7 @@ async fn load_json_discovery_origin(
     }
 
     if cfg.wait_for_startup_socks {
+        set_phase(phase, CatalogStage::WaitingForSocks);
         network.wait_for_startup_socks().await;
     }
     let conditional = cached
@@ -1107,7 +1194,7 @@ async fn load_json_discovery_origin(
         "Catalog fetching origin"
     );
 
-    fetch_catalog_origin(cfg, network, conditional, slot.as_ref(), gate).await
+    fetch_catalog_origin(cfg, network, conditional, slot.as_ref(), gate, phase).await
 }
 
 async fn fetch_catalog_origin(
@@ -1116,6 +1203,7 @@ async fn fetch_catalog_origin(
     conditional: Option<&crate::http_cache::Entry>,
     slot: Option<&crate::http_cache::Slot>,
     gate: Option<&std::sync::Arc<crate::network::DiscoveryCapacity>>,
+    phase: Option<&CatalogPhase>,
 ) -> std::result::Result<LoadedCatalog, crate::network::acquisition::Failure> {
     use crate::network::acquisition::{self, Failure, FallbackPolicy};
     let policy = FallbackPolicy::RemoteFailures;
@@ -1131,99 +1219,116 @@ async fn fetch_catalog_origin(
         network,
         selected.clone(),
         cfg.http_cache_direct_warm_target.is_some(),
-        |current, _, _| async move {
-            let _permit = match gate {
-                Some(gate) => gate.acquire(&current).await.expect("owned catalog gate"),
-                None => None,
-            };
-            let started = std::time::Instant::now();
-            let response = catalog_request(&current.client, source, conditional)
-                .send()
-                .await
-                .map_err(reqwest::Error::without_url)
-                .map_err(|error| {
-                    let mut failure = Failure::transport(error);
-                    failure.error = failure.error.context(LoadStage::Headers);
-                    failure
-                })?;
-            tracing::debug!(target: "x402_treazury::startup",
-                headers_ms = started.elapsed().as_millis() as u64,
-                "Catalog response headers received; reading body");
-            crate::network::log_http(&response, "catalog");
-            let status = response.status();
-            if status == reqwest::StatusCode::NOT_MODIFIED {
-                if response
-                    .headers()
-                    .contains_key(reqwest::header::CONTENT_RANGE)
-                {
-                    return Err(Failure::validation(
-                        anyhow::Error::new(IncompleteRelayCatalog).context(LoadStage::Body),
+        |current, number, max| async move {
+            let outcome: std::result::Result<LoadedCatalog, Failure> = async {
+                let _permit = match gate {
+                    Some(gate) => {
+                        if current.uses_tor() {
+                            set_phase(phase, CatalogStage::WaitingForTorSlot);
+                        }
+                        gate.acquire(&current).await.expect("owned catalog gate")
+                    }
+                    None => None,
+                };
+                set_phase(phase, CatalogStage::DownloadingOrigin);
+                let started = std::time::Instant::now();
+                let response = catalog_request(&current.client, source, conditional)
+                    .send()
+                    .await
+                    .map_err(reqwest::Error::without_url)
+                    .map_err(|error| {
+                        let mut failure = Failure::transport(error);
+                        failure.error = failure.error.context(LoadStage::Headers);
+                        failure
+                    })?;
+                tracing::debug!(target: "x402_treazury::startup",
+                    headers_ms = started.elapsed().as_millis() as u64,
+                    "Catalog response headers received; reading body");
+                crate::network::log_http(&response, "catalog");
+                let status = response.status();
+                if status == reqwest::StatusCode::NOT_MODIFIED {
+                    if response
+                        .headers()
+                        .contains_key(reqwest::header::CONTENT_RANGE)
+                    {
+                        return Err(Failure::validation(
+                            anyhow::Error::new(IncompleteRelayCatalog).context(LoadStage::Body),
+                        ));
+                    }
+                    let headers = response.headers().clone();
+                    drop(response);
+                    drop(_permit);
+                    let expires = crate::http_cache::advertised_expiry(
+                        cfg.catalog_cache_ttl_seconds,
+                        std::time::Duration::ZERO,
+                    );
+                    return revalidate_cached_catalog(&headers, conditional, slot, expires)
+                        .map_err(Failure::validation);
+                }
+                // An unfollowed redirect may still carry a valid legacy catalog body.
+                if status.is_client_error() || status.is_server_error() {
+                    let headers = response.headers().clone();
+                    let error = response
+                        .error_for_status()
+                        .expect_err("non-success status")
+                        .without_url();
+                    return Err(Failure::status(
+                        anyhow::Error::new(error).context(LoadStage::Headers),
+                        status,
+                        &headers,
+                        policy,
                     ));
                 }
-                let headers = response.headers().clone();
-                drop(response);
+                let (status, headers, bytes) = read_catalog_body(response, cfg.max_spec_bytes)
+                    .await
+                    .map_err(|error| {
+                        let mut failure = if error.is::<IncompleteRelayCatalog>() {
+                            Failure::validation(error)
+                        } else {
+                            Failure::body(error)
+                        };
+                        failure.error = failure.error.context(LoadStage::Body);
+                        failure
+                    })?;
+                // Tor I/O is complete; local parsing/cache publication owns no slot.
                 drop(_permit);
+                let document = parse_document(&bytes)
+                    .map_err(|error| Failure::remote_content(error, policy))?;
                 let expires = crate::http_cache::advertised_expiry(
                     cfg.catalog_cache_ttl_seconds,
                     std::time::Duration::ZERO,
                 );
-                return revalidate_cached_catalog(&headers, conditional, slot, expires)
-                    .map_err(Failure::validation);
-            }
-            // An unfollowed redirect may still carry a valid legacy catalog body.
-            if status.is_client_error() || status.is_server_error() {
-                let headers = response.headers().clone();
-                let error = response
-                    .error_for_status()
-                    .expect_err("non-success status")
-                    .without_url();
-                return Err(Failure::status(
-                    anyhow::Error::new(error).context(LoadStage::Headers),
-                    status,
-                    &headers,
-                    policy,
-                ));
-            }
-            let (status, headers, bytes) = read_catalog_body(response, cfg.max_spec_bytes)
-                .await
-                .map_err(|error| {
-                    let mut failure = if error.is::<IncompleteRelayCatalog>() {
-                        Failure::validation(error)
-                    } else {
-                        Failure::body(error)
-                    };
-                    failure.error = failure.error.context(LoadStage::Body);
-                    failure
-                })?;
-            // Tor I/O is complete; local parsing/cache publication owns no slot.
-            drop(_permit);
-            let document =
-                parse_document(&bytes).map_err(|error| Failure::remote_content(error, policy))?;
-            let expires = crate::http_cache::advertised_expiry(
-                cfg.catalog_cache_ttl_seconds,
-                std::time::Duration::ZERO,
-            );
-            let entry = (status == reqwest::StatusCode::OK)
-                .then(|| {
-                    crate::http_cache::Metadata::from_catalog_headers(
-                        &headers,
-                        std::time::Duration::ZERO,
-                        None,
-                        cfg.catalog_cache_ttl_seconds,
-                    )
-                    .map(|metadata| crate::http_cache::Entry {
-                        hints: None,
-                        metadata,
-                        data: bytes,
+                let entry = (status == reqwest::StatusCode::OK)
+                    .then(|| {
+                        crate::http_cache::Metadata::from_catalog_headers(
+                            &headers,
+                            std::time::Duration::ZERO,
+                            None,
+                            cfg.catalog_cache_ttl_seconds,
+                        )
+                        .map(|metadata| crate::http_cache::Entry {
+                            hints: None,
+                            metadata,
+                            data: bytes,
+                        })
                     })
-                })
-                .flatten();
-            Ok(stage_catalog(
-                document,
-                slot.map(|slot| slot.replacement()),
-                entry,
-                expires,
-            ))
+                    .flatten();
+                Ok(stage_catalog(
+                    document,
+                    slot.map(|slot| slot.replacement()),
+                    entry,
+                    expires,
+                ))
+            }
+            .await;
+            if let Err(ref failure) = outcome
+                && failure.retry
+                && number < max
+                && failure.retry_after.is_some()
+            {
+                set_phase(phase, CatalogStage::RetryDelay);
+            }
+            outcome
         },
     )
     .await?;
