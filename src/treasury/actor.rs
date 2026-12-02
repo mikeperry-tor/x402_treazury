@@ -232,8 +232,6 @@ impl Treasury {
         let changed = self.store.treasury_changes();
         let mut observed_sync = None;
         let network = crate::network::global();
-        let socks = network.wait_for_startup_socks();
-        tokio::pin!(socks);
         let mut startup_ready = false;
         let mut commands_open = true;
         let mut refunds_dirty = true;
@@ -321,6 +319,10 @@ impl Treasury {
             let observation_wake = self
                 .next_serving_observation(startup_ready, foreign_receive_observer_running)
                 .await?;
+            // Poll wait_for_startup_socks inline inside select! so tokio drops
+            // its OnceCell initializer before any winning branch body runs
+            // (demanded sync, command, or startup_discovery clearing) rather
+            // than deadlocking sibling waiters such as deferred catalog loads.
             tokio::select! {
                 biased;
                 _ = stop.cancelled() => break,
@@ -329,7 +331,9 @@ impl Treasury {
                         worker.cancelled().await;
                     }
                 }, if active_funding.is_some() => {},
-                _ = &mut socks, if self.startup_discovery && !startup_ready => startup_ready = true,
+                _ = network.wait_for_startup_socks(), if self.startup_discovery && !startup_ready => {
+                    startup_ready = true;
+                }
                 _ = async {
                     if let Some(observer) = active_foreign_receive_observer {
                         observer.cancelled().await;
@@ -384,7 +388,9 @@ impl Treasury {
                             }
                         }
                         Command::NativeSource(id, reply) => { let _ = reply.send(self.native_source_confirmation(id).await); }
-                        Command::Sync(reply) => { let _ = reply.send(self.sync_once(stop).await); }
+                        Command::Sync(reply) => {
+                            let _ = reply.send(self.sync_once(stop).await);
+                        }
                         Command::Prepare(request, reply) => {
                             let operation = request.operation_id.clone();
                             let context = crate::rotation::store::TreasuryObservationDemand::from_reason(
@@ -726,6 +732,110 @@ mod tests {
         tokio::time::resume();
         drop(socks);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn demanded_sync_releases_startup_socks_initializer_for_sibling_waiters() {
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            tokio::process::Command::new(std::env::current_exe().unwrap())
+                .kill_on_drop(true)
+                .env_clear()
+                .envs(std::env::var("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "treasury::actor::tests::demanded_sync_startup_socks_child",
+                    "--nocapture",
+                ])
+                .output(),
+        )
+        .await
+        .expect("treasury demanded-sync startup socks child exceeded deadline")
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+
+    #[tokio::test]
+    #[ignore = "isolated Tor policy; invoked by parent"]
+    async fn demanded_sync_startup_socks_child() {
+        use std::time::Duration;
+        let log = tempfile::NamedTempFile::new().unwrap();
+        tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(log.reopen().unwrap())
+            .init();
+        let endpoint = crate::test_ports::non_ephemeral_address().await;
+        crate::network::install(crate::network::NetworkPolicy {
+            mode: crate::network::Mode::Tor,
+            socks_endpoint: Some(endpoint.into()),
+            connect_timeout_seconds: Some(1),
+            cover_traffic_enabled: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut owner = Treasury::create(
+            dir.path().join("state"), dir.path().join("key"), 2_000_000,
+            Some(zeroize::Zeroizing::new("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about".into())),
+        ).await.unwrap();
+        let stop = CancellationToken::new();
+        let stopped = stop.clone();
+        let (handle, mut commands) = channel();
+        let running = tokio::spawn(async move {
+            owner
+                .command_loop(&mut commands, &mut NoSubmission, &stopped, None)
+                .await
+                .unwrap();
+            owner
+        });
+        // Wait until treasury::actor owns the startup_socks OnceCell initializer.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !std::fs::read_to_string(log.path())
+            .unwrap()
+            .contains("tor_socks_unreachable")
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "treasury actor did not start startup_socks probe"
+            );
+            tokio::task::yield_now().await;
+        }
+        // Queue a sibling waiter (modeling deferred catalog loads) behind the
+        // treasury actor's startup_socks initializer.
+        let mut sibling_wait = Box::pin(crate::network::global().wait_for_startup_socks());
+        assert!(futures_util::poll!(&mut sibling_wait).is_pending());
+
+        // Park treasury::actor outside select! (via Command::Interrupt) so it
+        // cannot poll its own socks future again. Because socks is scoped to
+        // select!, exiting select! drops the OnceCell initializer and transfers
+        // ownership to sibling_wait immediately.
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        handle
+            .sender
+            .send(Command::Interrupt(entered_tx, release_rx))
+            .await
+            .unwrap();
+        entered_rx.await.unwrap();
+        let listener = tokio::net::TcpListener::bind(endpoint).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), &mut sibling_wait)
+            .await
+            .expect(
+                "sibling wait_for_startup_socks deadlocked while treasury actor was parked outside select!",
+            );
+        let (_conn, _) = listener.accept().await.unwrap();
+        let _ = release_tx.send(());
+        stop.cancel();
+        let owner = running.await.unwrap();
+        owner.close().await.unwrap();
     }
 
     struct NoSubmission;

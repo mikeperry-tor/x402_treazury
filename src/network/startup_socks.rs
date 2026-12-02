@@ -19,11 +19,16 @@ impl NetworkContext {
                     .socks_endpoint
                     .as_ref()
                     .expect("validated Tor policy");
-                let mut last_error = None::<tokio::time::Instant>;
                 loop {
                     let reason = match self.connect_startup_socks(endpoint).await {
                         Ok(()) => {
-                            if last_error.is_some() {
+                            let had_error = self
+                                .startup_socks_last_error
+                                .lock()
+                                .expect("startup socks error state poisoned")
+                                .take()
+                                .is_some();
+                            if had_error {
                                 tracing::info!(
                                     socks_endpoint = %endpoint,
                                     "Tor SOCKS endpoint is reachable; resuming pending startup discovery; Tor bootstrap and destination connectivity are not yet verified"
@@ -33,7 +38,19 @@ impl NetworkContext {
                         }
                         Err(error) => error.kind(),
                     };
-                    if last_error.is_none_or(|at| at.elapsed() >= ERROR_REPEAT) {
+                    let should_log = {
+                        let mut last_error = self
+                            .startup_socks_last_error
+                            .lock()
+                            .expect("startup socks error state poisoned");
+                        if last_error.is_none_or(|at| at.elapsed() >= ERROR_REPEAT) {
+                            *last_error = Some(tokio::time::Instant::now());
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if should_log {
                         tracing::error!(
                             category = "tor_socks_unreachable",
                             socks_endpoint = %endpoint,
@@ -42,7 +59,6 @@ impl NetworkContext {
                             error_repeat_after_seconds = ERROR_REPEAT.as_secs(),
                             "Tor SOCKS endpoint is unreachable; start Tor Browser or the configured Tor daemon. Startup discovery will resume automatically; MCP serving remains available"
                         );
-                        last_error = Some(tokio::time::Instant::now());
                     }
                     tokio::time::sleep(RETRY).await;
                 }

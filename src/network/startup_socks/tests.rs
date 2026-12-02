@@ -232,3 +232,48 @@ async fn cancelling_initializer_transfers_startup_probe_to_pending_waiter() {
         "handoff completion must leave no startup monitor"
     );
 }
+
+#[tokio::test]
+async fn dropped_initializer_preserves_error_repeat_interval_across_handoff() {
+    if crate::test_log_capture::run_in_child(
+        "network::startup_socks::tests::dropped_initializer_preserves_error_repeat_interval_across_handoff",
+    ) {
+        return;
+    }
+    let log = tempfile::NamedTempFile::new().unwrap();
+    tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(log.reopen().unwrap())
+        .init();
+    let endpoint = crate::test_ports::non_ephemeral_address().await;
+    let context = tor_context(endpoint);
+    let mut first = Box::pin(context.wait_for_startup_socks());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut first)
+            .await
+            .is_err()
+    );
+    drop(first);
+    let mut second = Box::pin(context.wait_for_startup_socks());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut second)
+            .await
+            .is_err()
+    );
+    let text = std::fs::read_to_string(log.path()).unwrap();
+    assert_eq!(
+        text.matches("tor_socks_unreachable").count(),
+        1,
+        "re-entering startup_socks within ERROR_REPEAT must not duplicate ERROR logs: {text}"
+    );
+    let listener = TcpListener::bind(endpoint).await.unwrap();
+    tokio::time::timeout(RETRY + Duration::from_secs(1), &mut second)
+        .await
+        .expect("second waiter must complete once SOCKS is reachable");
+    let (_connection, _) = listener.accept().await.unwrap();
+    let final_text = std::fs::read_to_string(log.path()).unwrap();
+    assert_eq!(final_text.matches("INFO").count(), 1, "{final_text}");
+    assert!(final_text.contains(&endpoint.to_string()), "{final_text}");
+}

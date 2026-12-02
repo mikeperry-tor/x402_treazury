@@ -466,6 +466,7 @@ pub struct NetworkContext {
     pub policy: NetworkPolicy,
     http: Mutex<HashMap<HttpKey, CachedClient<Arc<HttpTransport>>>>,
     startup_socks: tokio::sync::OnceCell<()>,
+    startup_socks_last_error: Mutex<Option<tokio::time::Instant>>,
     trusted_roots: Vec<Vec<u8>>,
     #[cfg(test)]
     test_root: Option<&'static [u8]>,
@@ -520,6 +521,7 @@ impl NetworkContext {
             policy,
             http: Mutex::new(HashMap::new()),
             startup_socks: tokio::sync::OnceCell::new(),
+            startup_socks_last_error: Mutex::new(None),
             trusted_roots: Vec::new(),
             #[cfg(test)]
             test_root: None,
