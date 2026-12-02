@@ -68,7 +68,7 @@ responses.
 | Boundary | Limit | Purpose |
 | --- | --- | --- |
 | Store and treasury command queues | 32 Store and 8 treasury | Bounds queued commands; full queues log `DEBUG` and wait with the original command. |
-| Deployment catalog Tor concurrency | `startup.catalog_concurrency` (default `2`, range `1..=64`) | Bounds concurrent active Tor SOCKS scopes for deployment catalog, pricing, and relay fetches; direct egress and cache hits bypass it. |
+| Deployment catalog Tor concurrency | `startup.catalog_concurrency` (default `2`, range `1..=64`; stall ramp up to `min(2x, 64)`) | Bounds concurrent active Tor SOCKS scopes for deployment catalog, pricing, and relay fetches; ramps by `+1` per 30s stalled heartbeat while all slots are occupied and sources wait for a slot; direct egress and cache hits bypass it. |
 | Dynamic mutation jobs | 16 concurrent mutations | Dynamic registration saturation logs `WARN` and rejects; static publication logs `DEBUG` and waits. |
 | Base RPC resource pool | 64 query owners, 32 active RPCs, 128 RPC callers | Bounds concurrent Base reads; active permits release during retry backoff. |
 | Base and funding inventory pages | 64 rows per page (no total-history cap) | Pages wallet, authorization, and funding scans with keyset cursors. Passive refund history is read after a completed treasury scan. |

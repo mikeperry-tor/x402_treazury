@@ -703,6 +703,7 @@ impl Relay {
         self.fetch_static(url, limit, setting, capacity, retry_after, None, None, None)
             .await
     }
+    #[cfg(test)]
     pub(crate) async fn fetch_fresh(
         &self,
         url: &str,
@@ -724,7 +725,7 @@ impl Relay {
         .await
     }
     #[allow(clippy::too_many_arguments)]
-    async fn fetch_static(
+    pub(crate) async fn fetch_static(
         &self,
         url: &str,
         limit: usize,

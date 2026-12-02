@@ -223,6 +223,7 @@ fn static_task(
     base: &str,
     tools: &mut [ToolSpec],
     gate: Option<Arc<network::DiscoveryCapacity>>,
+    phase: Option<crate::catalog::CatalogPhase>,
     ready: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> Option<tokio::task::JoinHandle<Result<()>>> {
     let Ok(Some(pricing)) = cfg.effective_pricing() else {
@@ -241,7 +242,15 @@ fn static_task(
         root,
         base,
         tools,
-        async move { crate::catalog::load_json_pricing(&settings, network::global(), gate).await },
+        async move {
+            crate::catalog::load_json_pricing_tracked(
+                &settings,
+                network::global(),
+                gate,
+                phase.as_ref(),
+            )
+            .await
+        },
         ready,
     )
 }
@@ -302,7 +311,7 @@ pub(crate) fn attach_static(
     tools: &mut [ToolSpec],
     gate: Option<Arc<network::DiscoveryCapacity>>,
 ) {
-    let _ = static_task(cfg, root, base, tools, gate, None);
+    let _ = static_task(cfg, root, base, tools, gate, None, None);
 }
 
 /// Attach ownership before publication, but defer pricing I/O until replacement
@@ -315,8 +324,9 @@ pub(crate) fn prepare_static(
     gate: Option<Arc<network::DiscoveryCapacity>>,
 ) -> Option<tokio::sync::oneshot::Sender<()>> {
     let (send, receive) = tokio::sync::oneshot::channel();
-    static_task(cfg, root, base, tools, gate, Some(receive)).map(|_| send)
+    static_task(cfg, root, base, tools, gate, None, Some(receive)).map(|_| send)
 }
+#[cfg(test)]
 pub(crate) async fn refresh_static(
     cfg: &Config,
     root: &Arc<Value>,
@@ -324,7 +334,17 @@ pub(crate) async fn refresh_static(
     tools: &mut [ToolSpec],
     gate: Option<Arc<network::DiscoveryCapacity>>,
 ) -> Result<()> {
-    if let Some(task) = static_task(cfg, root, base, tools, gate, None) {
+    refresh_static_tracked(cfg, root, base, tools, gate, None).await
+}
+pub(crate) async fn refresh_static_tracked(
+    cfg: &Config,
+    root: &Arc<Value>,
+    base: &str,
+    tools: &mut [ToolSpec],
+    gate: Option<Arc<network::DiscoveryCapacity>>,
+    phase: Option<crate::catalog::CatalogPhase>,
+) -> Result<()> {
+    if let Some(task) = static_task(cfg, root, base, tools, gate, phase, None) {
         task.await??;
     }
     Ok(())

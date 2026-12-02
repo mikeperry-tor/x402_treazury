@@ -131,13 +131,18 @@ prebuilding is consensus-controlled under
 [Proposal 329](https://spec.torproject.org/proposals/329-traffic-splitting.html)).
 See [startup tests](../tests/STARTUP.md).
 
-- **Slot accounting:** Catalog, pricing, and relay requests sharing the same
-  SOCKS isolation credentials share one slot and run in parallel. Distinct
-  transport or retry scopes count separately even on the same domain. A slot is
-  held until its last active response body finishes downloading, and released
-  before retry delays or wallet waits. Cache hits, local files, relay readiness
-  waits, and direct traffic (including `catalog warm --direct`) consume no
-  slots.
+- **Slot accounting and stall ramp:** Catalog, pricing, and relay requests
+  sharing the same SOCKS isolation credentials share one slot and run in
+  parallel. Distinct transport or retry scopes count separately even on the same
+  domain. A slot is held until its last active response body finishes
+  downloading, and released before retry delays or wallet waits. Cache hits,
+  local files, relay readiness waits, and direct traffic (including
+  `catalog warm --direct`) consume no slots. During `catalog warm` and
+  `wait_for_catalogs` serving heartbeats, if 30 seconds pass without a catalog
+  completing while all Tor slots are occupied and other catalogs are queued for
+  a slot, `x402_treazury` adds one permit per stalled heartbeat up to
+  `min(2 * catalog_concurrency, 64)` (4 by default) so slow circuits do not
+  head-of-line block healthy sources without bursting Tor's Conflux pool.
 - **Listener binding and `wait_for_catalogs`:** Serving loads local catalogs
   and binds every listener socket before starting background funding and remote
   catalog fetches. Each listener defaults to `wait_for_catalogs = true`,

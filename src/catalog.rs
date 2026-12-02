@@ -762,8 +762,10 @@ pub(crate) struct RelayContinuation {
     retry_after: Option<crate::network::RetryAfter>,
 }
 impl RelayContinuation {
+    #[cfg(test)]
     pub(crate) async fn resume(&self) -> Result<LoadedCatalog> {
         self.resume_mode(
+            None,
             None,
             None,
             crate::discovery_relay::document::RequestKind::Document,
@@ -773,10 +775,12 @@ impl RelayContinuation {
     async fn resume_bounded(
         &self,
         gate: std::sync::Arc<crate::network::DiscoveryCapacity>,
+        phase: Option<CatalogPhase>,
     ) -> Result<LoadedCatalog> {
         self.resume_mode(
             Some(gate),
             None,
+            phase,
             crate::discovery_relay::document::RequestKind::Document,
         )
         .await
@@ -789,6 +793,7 @@ impl RelayContinuation {
         self.resume_mode(
             Some(gate),
             Some(readiness),
+            None,
             crate::discovery_relay::document::RequestKind::Document,
         )
         .await
@@ -800,6 +805,7 @@ impl RelayContinuation {
         &self,
         gate: Option<std::sync::Arc<crate::network::DiscoveryCapacity>>,
         readiness: Option<crate::discovery_relay::CatalogReadiness>,
+        phase: Option<CatalogPhase>,
         kind: crate::discovery_relay::document::RequestKind,
     ) -> Result<LoadedCatalog> {
         let cfg = &self.config;
@@ -834,12 +840,15 @@ impl RelayContinuation {
         let relay = cfg.relay_fallback.as_ref().expect("captured relay");
         let response = if cfg.catalog_cache_force_refresh {
             relay
-                .fetch_fresh(
+                .fetch_static(
                     &cfg.spec,
                     cfg.max_spec_bytes,
                     "max_spec_bytes",
                     gate.into_iter().collect(),
                     self.retry_after,
+                    Some(std::time::Instant::now()),
+                    None,
+                    phase,
                 )
                 .await
         } else if let Some(readiness) = readiness {
@@ -855,12 +864,15 @@ impl RelayContinuation {
                 .await
         } else {
             relay
-                .fetch_with_capacity(
+                .fetch_static(
                     &cfg.spec,
                     cfg.max_spec_bytes,
                     "max_spec_bytes",
                     gate.into_iter().collect(),
                     self.retry_after,
+                    None,
+                    None,
+                    phase,
                 )
                 .await
         }
@@ -928,29 +940,58 @@ pub async fn load_json_discovery_bounded(
     network: &crate::network::NetworkContext,
     gate: Option<std::sync::Arc<crate::network::DiscoveryCapacity>>,
 ) -> Result<LoadedCatalog> {
-    match prepare_json_discovery_bounded(cfg, network, gate.clone()).await? {
+    load_json_discovery_tracked(cfg, network, gate, None).await
+}
+
+pub(crate) async fn load_json_discovery_tracked(
+    cfg: &Config,
+    network: &crate::network::NetworkContext,
+    gate: Option<std::sync::Arc<crate::network::DiscoveryCapacity>>,
+    phase: Option<&CatalogPhase>,
+) -> Result<LoadedCatalog> {
+    match prepare_json_discovery_tracked(cfg, network, gate.clone(), phase).await? {
         CatalogLoad::Ready(document) => Ok(document),
         CatalogLoad::RelayPending(pending) => match gate {
-            Some(gate) => pending.resume_bounded(gate).await,
-            None => pending.resume().await,
+            Some(gate) => pending.resume_bounded(gate, phase.cloned()).await,
+            None => {
+                pending
+                    .resume_mode(
+                        None,
+                        None,
+                        phase.cloned(),
+                        crate::discovery_relay::document::RequestKind::Document,
+                    )
+                    .await
+            }
         },
     }
 }
 
 /// Optional pricing shares acquisition and financial ownership with catalogs;
 /// its source-generation owner reports terminal availability at INFO.
+#[cfg(test)]
 pub(crate) async fn load_json_pricing(
     cfg: &Config,
     network: &crate::network::NetworkContext,
     gate: Option<std::sync::Arc<crate::network::DiscoveryCapacity>>,
 ) -> Result<LoadedCatalog> {
-    match prepare_json_discovery_bounded(cfg, network, gate.clone()).await? {
+    load_json_pricing_tracked(cfg, network, gate, None).await
+}
+
+pub(crate) async fn load_json_pricing_tracked(
+    cfg: &Config,
+    network: &crate::network::NetworkContext,
+    gate: Option<std::sync::Arc<crate::network::DiscoveryCapacity>>,
+    phase: Option<&CatalogPhase>,
+) -> Result<LoadedCatalog> {
+    match prepare_json_discovery_tracked(cfg, network, gate.clone(), phase).await? {
         CatalogLoad::Ready(document) => Ok(document),
         CatalogLoad::RelayPending(pending) => {
             pending
                 .resume_mode(
                     gate,
                     None,
+                    phase.cloned(),
                     crate::discovery_relay::document::RequestKind::Pricing,
                 )
                 .await
@@ -1037,15 +1078,7 @@ pub(crate) async fn prepare_json_discovery_with(
     cfg: &Config,
     network: &crate::network::NetworkContext,
 ) -> Result<CatalogLoad> {
-    prepare_json_discovery_bounded(cfg, network, None).await
-}
-
-pub(crate) async fn prepare_json_discovery_bounded(
-    cfg: &Config,
-    network: &crate::network::NetworkContext,
-    gate: Option<std::sync::Arc<crate::network::DiscoveryCapacity>>,
-) -> Result<CatalogLoad> {
-    prepare_json_discovery_tracked(cfg, network, gate, None).await
+    prepare_json_discovery_tracked(cfg, network, None, None).await
 }
 
 #[tracing::instrument(name = "catalog", skip_all, fields(source = cfg.discovery_source.as_deref().unwrap_or("standalone")))]

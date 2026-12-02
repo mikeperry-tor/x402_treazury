@@ -469,8 +469,13 @@ impl Runtime {
             }
         }
     }
-    fn report_waiting_catalogs(&self, gate: &crate::network::DiscoveryCapacity) {
+    fn report_waiting_catalogs(
+        &self,
+        gate: &crate::network::DiscoveryCapacity,
+        idle_stall_heartbeats: &mut u32,
+    ) {
         if self.readiness.is_empty() {
+            *idle_stall_heartbeats = 0;
             return;
         }
         let mut waiting_sources = BTreeSet::new();
@@ -487,6 +492,7 @@ impl Runtime {
             }
         }
         if waiting_sources.is_empty() {
+            *idle_stall_heartbeats = 0;
             return;
         }
         let mut downloading = Vec::new();
@@ -512,20 +518,37 @@ impl Runtime {
                 }
             }
         }
+        if uses_tor {
+            startup::maybe_ramp_tor_capacity(gate, &pending_stage_counts);
+        }
         let endpoints = startup::format_bounded_list(self.readiness.keys().map(String::as_str));
         let downloading = startup::format_bounded_list(downloading);
         let pending = startup::format_bounded_list(pending);
-        let pending_stages = (!pending_stage_counts.is_empty()).then(|| {
-            pending_stage_counts
-                .into_iter()
-                .map(|(stage, count)| format!("{}={count}", stage.label()))
-                .collect::<Vec<_>>()
-                .join(",")
-        });
+        let pending_stages = startup::format_pending_stages(&pending_stage_counts);
         let awaiting_relay_funds = startup::format_bounded_list(awaiting_relay_funds);
         let relay_wallets = startup::format_bounded_list(relay_wallets);
         let active_tor_slots = uses_tor.then(|| gate.active_slots());
         let tor_slot_limit = uses_tor.then(|| gate.limit());
+        let any_downloading = self
+            .deployment
+            .pending_sources
+            .values()
+            .any(|pending| pending.effective_stage().is_downloading());
+        let idle_now = uses_tor
+            && active_tor_slots == Some(0)
+            && !any_downloading
+            && startup::has_unparked_pending_stage(&pending_stage_counts);
+        if startup::update_idle_stall(idle_stall_heartbeats, idle_now) {
+            tracing::warn!(
+                category = "catalog_startup_stalled",
+                endpoints = endpoints.as_deref(),
+                pending = pending.as_deref(),
+                pending_stages = pending_stages.as_deref(),
+                active_tor_slots,
+                tor_slot_limit,
+                "Waiting MCP endpoints have pending catalogs with no active Tor downloads for 60s; cause is local or outside the Tor concurrency gate; check logs with RUST_LOG=x402_treazury=debug or restart"
+            );
+        }
         if awaiting_relay_funds.is_some() {
             tracing::info!(
                 category = "catalog_startup_waiting",
@@ -621,6 +644,7 @@ impl Runtime {
                 .boxed(),
             );
         }
+        let mut idle_stall_heartbeats = 0u32;
         let heartbeat = tokio::time::sleep(startup::CATALOG_PROGRESS_INTERVAL);
         tokio::pin!(heartbeat);
         loop {
@@ -629,7 +653,7 @@ impl Runtime {
                 _ = stop.cancelled() => break,
                 event = work.next(), if !work.is_empty() => event,
                 _ = &mut heartbeat, if !self.readiness.is_empty() => {
-                    self.report_waiting_catalogs(&gate);
+                    self.report_waiting_catalogs(&gate, &mut idle_stall_heartbeats);
                     heartbeat
                         .as_mut()
                         .reset(tokio::time::Instant::now() + startup::CATALOG_PROGRESS_INTERVAL);
@@ -739,6 +763,7 @@ impl Runtime {
                             wallet != &removed_pending.dependency.relay_wallet
                         });
                     }
+                    idle_stall_heartbeats = 0;
                     heartbeat
                         .as_mut()
                         .reset(tokio::time::Instant::now() + startup::CATALOG_PROGRESS_INTERVAL);
@@ -2759,8 +2784,9 @@ wait_for_catalogs=false
             ..Default::default()
         };
         let gate = runtime.deployment.catalog_capacity.clone();
+        let mut idle_stall_heartbeats = 0;
         tracing::dispatcher::with_default(&subscriber.into(), || {
-            runtime.report_waiting_catalogs(&gate);
+            runtime.report_waiting_catalogs(&gate, &mut idle_stall_heartbeats);
         });
         let heartbeat_logs = std::fs::read_to_string(log.path()).unwrap();
         assert!(
@@ -3800,8 +3826,9 @@ wait_for_catalogs = true
             .with_writer(log.reopen().unwrap())
             .finish();
         let gate = runtime.deployment.catalog_capacity.clone();
+        let mut idle_stall_heartbeats = 0;
         tracing::dispatcher::with_default(&subscriber.into(), || {
-            runtime.report_waiting_catalogs(&gate);
+            runtime.report_waiting_catalogs(&gate, &mut idle_stall_heartbeats);
         });
         let text = std::fs::read_to_string(log.path()).unwrap();
         assert!(text.contains("catalog_startup_waiting"), "{text}");

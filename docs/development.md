@@ -296,12 +296,19 @@ Core severity rules:
   exclusion selectors, and unused recommendations log at `INFO`. When `serve`
   waits on `wait_for_catalogs` or `catalog warm` goes 30 seconds without a
   catalog completing, an `INFO` heartbeat (`catalog_startup_waiting` or
-  `catalog_warm_progress`) reports bounded `downloading` and `pending` source
-  lists, plus `active_tor_slots` and `tor_slot_limit` in Tor mode. For `serve`,
-  `downloading` includes active origin and paid-relay catalog fetches, and the
-  heartbeat also reports waiting `endpoints`, `pending_stages` (counts by wait
-  stage for non-downloading pending sources), `awaiting_relay_funds`, and
-  `relay_wallets`. Relay wallet funding blocks that cannot resolve in-process
+  `catalog_warm_progress`) reports bounded `downloading` (active origin and
+  paid-relay catalog fetches) and `pending` source lists, `pending_stages`
+  (counts by wait stage for non-downloading pending sources), and in Tor mode
+  `active_tor_slots` and `tor_slot_limit`. For `serve`, the heartbeat also
+  reports waiting `endpoints`, `awaiting_relay_funds`, and `relay_wallets`. When
+  a 30-second Tor heartbeat sees all slots occupied with sources queued for a
+  slot, `catalog_concurrency_ramped` logs at `INFO` as the slot limit steps up
+  to `min(2 * catalog_concurrency, 64)`. If two consecutive 30-second Tor
+  heartbeats (60 seconds) see `active_tor_slots=0` with no active downloads and
+  pending sources outside `retry_delay`, `awaiting_relay_funds`, and
+  `waiting_for_socks`, `catalog_startup_stalled` or `catalog_warm_stalled` logs
+  at `WARN` every 60 seconds until progress resumes. Relay wallet funding blocks
+  that cannot resolve in-process
   (`relay_wallet_unavailable` and `relay_wallet_insufficient_zec`) log `WARN`
   and unblock `wait_for_catalogs` listeners according to
   `allow_catalog_failure`. Catalog failures report source ID, `failure_stage`,

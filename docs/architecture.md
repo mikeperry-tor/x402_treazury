@@ -68,7 +68,10 @@ then binds every listener socket before starting background remote catalog
 loads and wallet funding.
 
 - **Tor concurrency gate (`[startup].catalog_concurrency`):** Defaults to 2
-  concurrent active Tor SOCKS isolation scopes (range 1..=64). Requests sharing
+  concurrent active Tor SOCKS isolation scopes (range 1..=64), ramping by `+1`
+  per 30-second stalled heartbeat up to `min(2 * catalog_concurrency, 64)` when
+  all slots are occupied and sources wait for a slot (see
+  [local resource limits](local-resource-limits.md)). Requests sharing
   credentials share one slot; slots are held through response-body collection
   and released before retry delays or wallet waits. Cache hits, local files,
   and direct egress consume no slots.

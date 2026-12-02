@@ -2,12 +2,18 @@
 use super::{HttpTransport, IsolationId};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 use tokio::sync::{AcquireError, OnceCell, OwnedSemaphorePermit, Semaphore};
 
+const MAX_STALL_CONCURRENCY: usize = 64;
+
 pub struct DiscoveryCapacity {
-    limit: usize,
+    limit: AtomicUsize,
+    max_limit: usize,
     slots: Arc<Semaphore>,
     scopes: Mutex<HashMap<IsolationId, Weak<Scope>>>,
 }
@@ -15,6 +21,7 @@ pub struct DiscoveryCapacity {
 struct Scope {
     owner: Weak<DiscoveryCapacity>,
     key: IsolationId,
+    #[cfg(test)]
     identity: IsolationId,
     permit: OnceCell<OwnedSemaphorePermit>,
 }
@@ -26,18 +33,53 @@ pub(crate) struct DiscoveryPermit {
 impl DiscoveryCapacity {
     pub fn new(limit: usize) -> Self {
         Self {
-            limit,
+            limit: AtomicUsize::new(limit),
+            max_limit: limit
+                .saturating_mul(2)
+                .min(MAX_STALL_CONCURRENCY)
+                .max(limit),
             slots: Arc::new(Semaphore::new(limit)),
             scopes: Mutex::new(HashMap::new()),
         }
     }
 
     pub(crate) fn limit(&self) -> usize {
-        self.limit
+        self.limit.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn max_limit(&self) -> usize {
+        self.max_limit
     }
 
     pub(crate) fn active_slots(&self) -> usize {
-        self.limit.saturating_sub(self.slots.available_permits())
+        self.limit().saturating_sub(self.slots.available_permits())
+    }
+
+    /// Add one permit when all current slots are occupied, up to `max_limit`
+    /// (`min(2 * initial_limit, 64)`), so stalled Tor circuits do not block
+    /// queued catalogs indefinitely.
+    pub(crate) fn add_stall_permit(&self) -> Option<usize> {
+        if self.slots.available_permits() > 0 {
+            return None;
+        }
+        let mut current = self.limit.load(Ordering::Acquire);
+        loop {
+            if current >= self.max_limit {
+                return None;
+            }
+            match self.limit.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.slots.add_permits(1);
+                    return Some(current + 1);
+                }
+                Err(observed) => current = observed,
+            }
+        }
     }
 
     pub(crate) async fn acquire(
@@ -55,6 +97,7 @@ impl DiscoveryCapacity {
                 let scope = Arc::new(Scope {
                     owner: Arc::downgrade(self),
                     key: transport.scope.clone(),
+                    #[cfg(test)]
                     identity: transport.identity.clone(),
                     permit: OnceCell::new(),
                 });
@@ -78,6 +121,7 @@ impl DiscoveryCapacity {
         Ok(Some(DiscoveryPermit { _scope: scope }))
     }
 
+    #[cfg(test)]
     pub(crate) fn is_identity_active(&self, identity: &IsolationId) -> bool {
         // Release the map lock before dropping upgraded Arc<Scope> handles;
         // dropping the last Arc triggers Scope::drop, which locks self.scopes.
@@ -316,5 +360,50 @@ mod tests {
         drop(stored);
         drop(replacement);
         assert!(gate.scopes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stall_permit_ramps_up_to_double_limit_capped_at_64_only_when_saturated() {
+        let context = tor();
+        let gate = Arc::new(DiscoveryCapacity::new(2));
+        assert_eq!(gate.limit(), 2);
+        assert_eq!(gate.max_limit(), 4);
+        assert_eq!(gate.add_stall_permit(), None);
+
+        let a = gate
+            .acquire(&transport(&context, "https://a.example.com/spec"))
+            .await
+            .unwrap();
+        let b = gate
+            .acquire(&transport(&context, "https://b.example.com/spec"))
+            .await
+            .unwrap();
+        assert_eq!(gate.active_slots(), 2);
+        assert_eq!(gate.add_stall_permit(), Some(3));
+        assert_eq!(gate.limit(), 3);
+        assert_eq!(gate.available_permits(), 1);
+        assert_eq!(gate.add_stall_permit(), None);
+
+        let c = gate
+            .acquire(&transport(&context, "https://c.example.com/spec"))
+            .await
+            .unwrap();
+        assert_eq!(gate.active_slots(), 3);
+        assert_eq!(gate.add_stall_permit(), Some(4));
+        assert_eq!(gate.limit(), 4);
+
+        let d = gate
+            .acquire(&transport(&context, "https://d.example.com/spec"))
+            .await
+            .unwrap();
+        assert_eq!(gate.active_slots(), 4);
+        assert_eq!(gate.add_stall_permit(), None);
+        drop((a, b, c, d));
+
+        let capped = DiscoveryCapacity::new(40);
+        assert_eq!(capped.max_limit(), 64);
+        let zero = DiscoveryCapacity::new(0);
+        assert_eq!(zero.max_limit(), 0);
+        assert_eq!(zero.add_stall_permit(), None);
     }
 }

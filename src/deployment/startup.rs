@@ -206,12 +206,19 @@ impl CatalogPurpose {
 }
 
 #[derive(Default)]
+struct SharedDownload {
+    phase: catalog::CatalogPhase,
+    claimed: std::sync::atomic::AtomicBool,
+    result: OnceCell<DownloadResult>,
+}
+
+#[derive(Default)]
 struct Downloads {
     defer: bool,
     purpose: CatalogPurpose,
     all_tools: bool,
     relay: crate::discovery_relay::Relays,
-    entries: Mutex<BTreeMap<DownloadKey, Arc<OnceCell<DownloadResult>>>>,
+    entries: Mutex<BTreeMap<DownloadKey, Arc<SharedDownload>>>,
     cache_directory: Option<std::path::PathBuf>,
     direct_warm_target: Option<crate::network::NetworkPolicy>,
     force_refresh: bool,
@@ -276,15 +283,10 @@ impl Downloads {
         }
         Ok(cfg)
     }
-    async fn load(&self, id: &str, cfg: &catalog::Config) -> Result<Download> {
-        if !(cfg.spec.starts_with("https://") || cfg.spec.starts_with("http://")) {
-            return Ok(Download::Ready(Arc::new(
-                catalog::load_json_discovery_bounded(cfg, crate::network::global(), None).await?,
-            )));
-        }
+    fn download_key(cfg: &catalog::Config) -> Result<DownloadKey> {
         // Exact URL (including query), requested timeout and byte limit are deliberately
         // conservative. Never let a permissive alias bypass another alias's policy.
-        let key = (
+        Ok((
             cfg.spec.clone(),
             cfg.read_timeout_seconds.map(Duration::from_secs_f64),
             cfg.max_spec_bytes,
@@ -294,41 +296,69 @@ impl Downloads {
             cfg.http_cache_enabled,
             cfg.catalog_cache_ttl_seconds,
             cfg.relay_fallback.as_ref().map(|r| r.key.clone()),
-        );
-        let cell = {
-            let mut entries = self.entries.lock().expect("catalog download map poisoned");
-            if entries.contains_key(&key) {
-                tracing::debug!(target: "x402_treazury::startup", source = id, cache = "shared_load",
-                    "Sharing compatible catalog download or parsed document");
-            }
-            entries.entry(key).or_default().clone()
-        };
+        ))
+    }
+    fn shared_entry(&self, key: DownloadKey) -> Arc<SharedDownload> {
+        self.entries
+            .lock()
+            .expect("catalog download map poisoned")
+            .entry(key)
+            .or_default()
+            .clone()
+    }
+    fn catalog_phase(&self, cfg: &catalog::Config) -> catalog::CatalogPhase {
+        if (cfg.spec.starts_with("https://") || cfg.spec.starts_with("http://"))
+            && let Ok(key) = Self::download_key(cfg)
+        {
+            self.shared_entry(key).phase.clone()
+        } else {
+            catalog::CatalogPhase::new()
+        }
+    }
+    async fn load(&self, id: &str, cfg: &catalog::Config) -> Result<Download> {
+        if !(cfg.spec.starts_with("https://") || cfg.spec.starts_with("http://")) {
+            return Ok(Download::Ready(Arc::new(
+                catalog::load_json_discovery_bounded(cfg, crate::network::global(), None).await?,
+            )));
+        }
+        let key = Self::download_key(cfg)?;
+        let entry = self.shared_entry(key);
+        if entry
+            .claimed
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            tracing::debug!(target: "x402_treazury::startup", source = id, cache = "shared_load",
+                "Sharing compatible catalog download or parsed document");
+        }
         // No detached tasks: cancellation drops the initializer and its HTTP request.
-        cell.get_or_init(|| async {
-            if self.defer {
-                let mut config = cfg.clone();
-                config.wait_for_startup_socks = true;
-                Ok(Download::Deferred(DeferredDocument(Arc::new(
-                    DeferredLoad {
-                        config,
-                        origin_phase: catalog::CatalogPhase::new(),
-                        prepared: OnceCell::new(),
-                    },
-                ))))
-            } else {
-                catalog::load_json_discovery_bounded(
-                    cfg,
-                    crate::network::global(),
-                    self.gate.clone(),
-                )
-                .await
-                .map(|document| Download::Ready(Arc::new(document)))
-                .map_err(|error| SharedFailure(Arc::new(error)))
-            }
-        })
-        .await
-        .clone()
-        .map_err(anyhow::Error::new)
+        entry
+            .result
+            .get_or_init(|| async {
+                if self.defer {
+                    let mut config = cfg.clone();
+                    config.wait_for_startup_socks = true;
+                    Ok(Download::Deferred(DeferredDocument(Arc::new(
+                        DeferredLoad {
+                            config,
+                            origin_phase: catalog::CatalogPhase::new(),
+                            prepared: OnceCell::new(),
+                        },
+                    ))))
+                } else {
+                    catalog::load_json_discovery_tracked(
+                        cfg,
+                        crate::network::global(),
+                        self.gate.clone(),
+                        Some(&entry.phase),
+                    )
+                    .await
+                    .map(|document| Download::Ready(Arc::new(document)))
+                    .map_err(|error| SharedFailure(Arc::new(error)))
+                }
+            })
+            .await
+            .clone()
+            .map_err(anyhow::Error::new)
     }
 }
 
@@ -497,9 +527,26 @@ pub(super) async fn load(
                 }
                 None => break,
             },
-            _ = heartbeat.tick() => tracing::debug!(target: "x402_treazury::startup", completed = sources.len(), total,
-                failed = failures, remaining = total - sources.len() - failures - deferred.len(), elapsed_ms = started.elapsed().as_millis() as u64,
-                "Startup waiting for catalogs; remaining count includes queued sources"),
+            _ = heartbeat.tick() => {
+                let uses_tor = crate::network::global().policy.mode == crate::network::Mode::Tor;
+                let active_tor_slots = uses_tor
+                    .then(|| downloads.gate.as_deref().map(|gate| gate.active_slots()))
+                    .flatten();
+                let tor_slot_limit = uses_tor
+                    .then(|| downloads.gate.as_deref().map(|gate| gate.limit()))
+                    .flatten();
+                tracing::debug!(
+                    target: "x402_treazury::startup",
+                    completed = sources.len(),
+                    total,
+                    failed = failures,
+                    remaining = total - sources.len() - failures - deferred.len(),
+                    active_tor_slots,
+                    tor_slot_limit,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "Startup waiting for catalogs; remaining count includes queued sources"
+                );
+            }
         }
     }
     if let Some(error) = first_error {
@@ -833,24 +880,32 @@ pub(super) async fn warm(
         configured.push((id, cfg));
     }
     let mut loads = Vec::with_capacity(configured.len());
-    let mut remaining: BTreeMap<String, catalog::Config> = configured
-        .iter()
-        .map(|(id, cfg)| (id.clone(), cfg.clone()))
-        .collect();
+    let mut remaining: BTreeMap<String, WarmProgress> = BTreeMap::new();
     let uses_tor = !direct && config.network.mode == crate::network::Mode::Tor;
     tracing::info!(target: "x402_treazury::startup", category = "catalog_warm_start", total,
         "Warming selected catalogs");
     for (id, cfg) in configured {
+        let catalog_phase = downloads.catalog_phase(&cfg);
+        let pricing_phase = catalog::CatalogPhase::new();
+        remaining.insert(
+            id.clone(),
+            WarmProgress {
+                catalog_phase,
+                pricing_phase: pricing_phase.clone(),
+            },
+        );
         let downloads = &downloads;
         loads.push(async move {
             let remote = cfg.spec.starts_with("https://") || cfg.spec.starts_with("http://");
-            let result = warm_source(&id, &config.sources[&id], cfg, downloads).await;
+            let result =
+                warm_source(&id, &config.sources[&id], cfg, downloads, pricing_phase).await;
             (id, remote, result)
         });
     }
     let mut pending = stream::iter(loads).buffer_unordered(total.max(1));
     let mut results = Vec::new();
     let mut local_error = None;
+    let mut idle_stall_heartbeats = 0u32;
     let heartbeat = tokio::time::sleep(CATALOG_PROGRESS_INTERVAL);
     tokio::pin!(heartbeat);
     loop {
@@ -864,6 +919,7 @@ pub(super) async fn warm(
                     &remaining,
                     downloads.gate.as_deref(),
                     uses_tor,
+                    &mut idle_stall_heartbeats,
                 );
                 heartbeat
                     .as_mut()
@@ -875,6 +931,7 @@ pub(super) async fn warm(
             break;
         };
         remaining.remove(&id);
+        idle_stall_heartbeats = 0;
         heartbeat
             .as_mut()
             .reset(tokio::time::Instant::now() + CATALOG_PROGRESS_INTERVAL);
@@ -914,29 +971,72 @@ pub(super) const CATALOG_PROGRESS_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(30);
 const MAX_LOGGED_CATALOG_ITEMS: usize = 8;
 
-fn source_downloading(
-    config: &catalog::Config,
-    gate: Option<&crate::network::DiscoveryCapacity>,
-    uses_tor: bool,
-) -> bool {
-    if !uses_tor {
-        return true;
+struct WarmProgress {
+    catalog_phase: catalog::CatalogPhase,
+    pricing_phase: catalog::CatalogPhase,
+}
+
+impl WarmProgress {
+    fn effective_stage(&self) -> catalog::CatalogStage {
+        let pricing = self.pricing_phase.get();
+        if pricing != catalog::CatalogStage::Starting {
+            pricing
+        } else {
+            self.catalog_phase.get()
+        }
     }
-    let Some(gate) = gate else {
-        return true;
-    };
-    if crate::network::IsolationId::discovery(&config.spec)
-        .ok()
-        .is_some_and(|identity| gate.is_identity_active(&identity))
-    {
-        return true;
+}
+
+pub(super) fn format_pending_stages(
+    counts: &BTreeMap<catalog::CatalogStage, usize>,
+) -> Option<String> {
+    (!counts.is_empty()).then(|| {
+        counts
+            .iter()
+            .map(|(stage, count)| format!("{}={count}", stage.label()))
+            .collect::<Vec<_>>()
+            .join(",")
+    })
+}
+
+pub(super) fn maybe_ramp_tor_capacity(
+    gate: &crate::network::DiscoveryCapacity,
+    pending_stages: &BTreeMap<catalog::CatalogStage, usize>,
+) {
+    if !pending_stages.contains_key(&catalog::CatalogStage::WaitingForTorSlot) {
+        return;
     }
-    config
-        .pricing
-        .as_ref()
-        .filter(|pricing| pricing.source != "catalog")
-        .and_then(|pricing| crate::network::IsolationId::discovery(&pricing.source).ok())
-        .is_some_and(|identity| gate.is_identity_active(&identity))
+    if let Some(new_limit) = gate.add_stall_permit() {
+        tracing::info!(
+            target: "x402_treazury::startup",
+            category = "catalog_concurrency_ramped",
+            active_tor_slots = gate.active_slots(),
+            tor_slot_limit = new_limit,
+            max_tor_slot_limit = gate.max_limit(),
+            "Catalog downloads are stalled with all Tor slots occupied; raised Tor catalog concurrency limit for this run to allow queued catalogs to proceed"
+        );
+    }
+}
+
+pub(super) fn has_unparked_pending_stage(counts: &BTreeMap<catalog::CatalogStage, usize>) -> bool {
+    counts.keys().any(|stage| {
+        !matches!(
+            stage,
+            catalog::CatalogStage::RetryDelay
+                | catalog::CatalogStage::AwaitingRelayFunds
+                | catalog::CatalogStage::WaitingForSocks
+        )
+    })
+}
+
+pub(super) fn update_idle_stall(idle_heartbeats: &mut u32, idle_now: bool) -> bool {
+    if idle_now {
+        *idle_heartbeats = idle_heartbeats.saturating_add(1);
+        *idle_heartbeats >= 2 && (*idle_heartbeats).is_multiple_of(2)
+    } else {
+        *idle_heartbeats = 0;
+        false
+    }
 }
 
 pub(super) fn format_bounded_list<'a>(items: impl IntoIterator<Item = &'a str>) -> Option<String> {
@@ -963,25 +1063,50 @@ pub(super) fn format_bounded_list<'a>(items: impl IntoIterator<Item = &'a str>) 
 fn report_warming_progress(
     completed: usize,
     total: usize,
-    remaining: &BTreeMap<String, catalog::Config>,
+    remaining: &BTreeMap<String, WarmProgress>,
     gate: Option<&crate::network::DiscoveryCapacity>,
     uses_tor: bool,
+    idle_stall_heartbeats: &mut u32,
 ) {
     let mut downloading = Vec::new();
     let mut pending = Vec::new();
-    for (id, cfg) in remaining {
-        if source_downloading(cfg, gate, uses_tor) {
+    let mut pending_stage_counts: BTreeMap<catalog::CatalogStage, usize> = BTreeMap::new();
+    for (id, progress) in remaining {
+        let stage = progress.effective_stage();
+        if stage.is_downloading() {
             downloading.push(id.as_str());
         } else {
             pending.push(id.as_str());
+            *pending_stage_counts.entry(stage).or_default() += 1;
         }
+    }
+    if uses_tor && let Some(gate) = gate {
+        maybe_ramp_tor_capacity(gate, &pending_stage_counts);
     }
     let downloading = format_bounded_list(downloading);
     let pending = format_bounded_list(pending);
+    let pending_stages = format_pending_stages(&pending_stage_counts);
     let active_tor_slots = uses_tor
         .then(|| gate.map(|gate| gate.active_slots()))
         .flatten();
     let tor_slot_limit = uses_tor.then(|| gate.map(|gate| gate.limit())).flatten();
+    let idle_now = uses_tor
+        && active_tor_slots == Some(0)
+        && downloading.is_none()
+        && has_unparked_pending_stage(&pending_stage_counts);
+    if update_idle_stall(idle_stall_heartbeats, idle_now) {
+        tracing::warn!(
+            target: "x402_treazury::startup",
+            category = "catalog_warm_stalled",
+            completed,
+            total,
+            pending = pending.as_deref(),
+            pending_stages = pending_stages.as_deref(),
+            active_tor_slots,
+            tor_slot_limit,
+            "Catalog warming has pending sources with no active Tor downloads for 60s; cause is local or outside the Tor concurrency gate; check logs with RUST_LOG=x402_treazury=debug or restart"
+        );
+    }
     tracing::info!(
         target: "x402_treazury::startup",
         category = "catalog_warm_progress",
@@ -989,6 +1114,7 @@ fn report_warming_progress(
         total,
         downloading = downloading.as_deref(),
         pending = pending.as_deref(),
+        pending_stages = pending_stages.as_deref(),
         active_tor_slots,
         tor_slot_limit,
         "Still warming catalogs ({completed}/{total} complete)"
@@ -1017,6 +1143,7 @@ async fn warm_source(
     source_config: &SourceConfig,
     cfg: catalog::Config,
     downloads: &Downloads,
+    pricing_phase: catalog::CatalogPhase,
 ) -> Result<super::cache_warm::CacheWarmSource> {
     use super::cache_warm::{CacheWarmPricing, CacheWarmSource};
     let SourceLoad::Ready(mut source, _) = load_one(id, source_config, Ok(cfg), downloads).await?
@@ -1034,12 +1161,13 @@ async fn warm_source(
         failure: None,
         catalog_cache: None,
     };
-    if let Err(error) = crate::pricing::discovery::refresh_static(
+    if let Err(error) = crate::pricing::discovery::refresh_static_tracked(
         &source.config,
         &source.document,
         &source.base_url,
         &mut source.tools,
         downloads.gate.clone(),
+        Some(pricing_phase),
     )
     .await
     {
@@ -1865,7 +1993,6 @@ mod external_pricing_refresh_tests {
         .unwrap();
         let gate = std::sync::Arc::new(crate::network::DiscoveryCapacity::new(1));
         let active_url = "https://active.example.com/spec.json";
-        let queued_url = "https://queued.example.com/spec.json";
         let active_transport = tor
             .http_participating(
                 &crate::network::IsolationId::discovery(active_url).unwrap(),
@@ -1875,22 +2002,44 @@ mod external_pricing_refresh_tests {
                 crate::network::HttpPolicy::default(),
             )
             .unwrap();
-        let _guard = gate.acquire(&active_transport).await.unwrap();
-        let active_cfg = catalog::Config {
-            spec: active_url.to_owned(),
-            ..Default::default()
-        };
-        let queued_cfg = catalog::Config {
-            spec: queued_url.to_owned(),
-            ..Default::default()
-        };
-        assert!(source_downloading(&active_cfg, Some(&gate), true));
-        assert!(!source_downloading(&queued_cfg, Some(&gate), true));
-        assert!(source_downloading(&queued_cfg, Some(&gate), false));
+        let guard = gate.acquire(&active_transport).await.unwrap();
+
+        let active_catalog = catalog::CatalogPhase::new();
+        active_catalog.set(catalog::CatalogStage::DownloadingOrigin);
+        let queued_catalog = catalog::CatalogPhase::new();
+        queued_catalog.set(catalog::CatalogStage::WaitingForTorSlot);
+        // External pricing stage overrides completed catalog relay stage.
+        let pricing_catalog = catalog::CatalogPhase::new();
+        pricing_catalog.set(catalog::CatalogStage::RelayDownloading);
+        let pricing_active = catalog::CatalogPhase::new();
+        pricing_active.set(catalog::CatalogStage::WaitingForTorSlot);
 
         let mut remaining = BTreeMap::new();
-        remaining.insert("active".to_owned(), active_cfg);
-        remaining.insert("queued".to_owned(), queued_cfg);
+        remaining.insert(
+            "active".to_owned(),
+            WarmProgress {
+                catalog_phase: active_catalog,
+                pricing_phase: catalog::CatalogPhase::new(),
+            },
+        );
+        remaining.insert(
+            "queued".to_owned(),
+            WarmProgress {
+                catalog_phase: queued_catalog,
+                pricing_phase: catalog::CatalogPhase::new(),
+            },
+        );
+        remaining.insert(
+            "pricing".to_owned(),
+            WarmProgress {
+                catalog_phase: pricing_catalog,
+                pricing_phase: pricing_active,
+            },
+        );
+        assert_eq!(
+            remaining["pricing"].effective_stage(),
+            catalog::CatalogStage::WaitingForTorSlot
+        );
         let logs = tempfile::NamedTempFile::new().unwrap();
         let subscriber = tracing_subscriber::fmt()
             .without_time()
@@ -1898,19 +2047,120 @@ mod external_pricing_refresh_tests {
             .with_max_level(tracing::Level::INFO)
             .with_writer(logs.reopen().unwrap())
             .finish();
+        let mut idle_stall_heartbeats = 0;
         tracing::subscriber::with_default(subscriber, || {
-            report_warming_progress(2, 4, &remaining, Some(&gate), true);
+            report_warming_progress(
+                2,
+                5,
+                &remaining,
+                Some(&gate),
+                true,
+                &mut idle_stall_heartbeats,
+            );
         });
+        assert_eq!(idle_stall_heartbeats, 0);
         let text = std::fs::read_to_string(logs.path()).unwrap();
+        assert!(
+            text.contains("category=\"catalog_concurrency_ramped\""),
+            "{text}"
+        );
         assert!(
             text.contains("category=\"catalog_warm_progress\""),
             "{text}"
         );
         assert!(text.contains("completed=2"), "{text}");
-        assert!(text.contains("total=4"), "{text}");
+        assert!(text.contains("total=5"), "{text}");
         assert!(text.contains("downloading=\"active\""), "{text}");
-        assert!(text.contains("pending=\"queued\""), "{text}");
+        assert!(text.contains("pending=\"pricing,queued\""), "{text}");
+        assert!(
+            text.contains("pending_stages=\"waiting_for_tor_slot=2\""),
+            "{text}"
+        );
         assert!(text.contains("active_tor_slots=1"), "{text}");
-        assert!(text.contains("tor_slot_limit=1"), "{text}");
+        // Saturated gate with queued WaitingForTorSlot sources ramped from 1 to 2.
+        assert!(text.contains("tor_slot_limit=2"), "{text}");
+        assert_eq!(gate.limit(), 2);
+
+        // Release the Tor slot and simulate two consecutive idle heartbeats with
+        // unparked pending sources: the 2nd heartbeat emits catalog_warm_stalled WARN.
+        drop(guard);
+        let stuck_phase = catalog::CatalogPhase::new();
+        stuck_phase.set(catalog::CatalogStage::CacheCheck);
+        let mut idle_remaining = BTreeMap::new();
+        idle_remaining.insert(
+            "stuck".to_owned(),
+            WarmProgress {
+                catalog_phase: stuck_phase,
+                pricing_phase: catalog::CatalogPhase::new(),
+            },
+        );
+        let idle_logs = tempfile::NamedTempFile::new().unwrap();
+        let idle_subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(idle_logs.reopen().unwrap())
+            .finish();
+        tracing::subscriber::with_default(idle_subscriber, || {
+            report_warming_progress(
+                0,
+                1,
+                &idle_remaining,
+                Some(&gate),
+                true,
+                &mut idle_stall_heartbeats,
+            );
+            assert_eq!(idle_stall_heartbeats, 1);
+            let first = std::fs::read_to_string(idle_logs.path()).unwrap();
+            assert!(!first.contains("catalog_warm_stalled"), "{first}");
+            report_warming_progress(
+                0,
+                1,
+                &idle_remaining,
+                Some(&gate),
+                true,
+                &mut idle_stall_heartbeats,
+            );
+            assert_eq!(idle_stall_heartbeats, 2);
+        });
+        let second = std::fs::read_to_string(idle_logs.path()).unwrap();
+        assert!(
+            second.contains("WARN") && second.contains("category=\"catalog_warm_stalled\""),
+            "{second}"
+        );
+        assert!(
+            second.contains("pending_stages=\"cache_check=1\""),
+            "{second}"
+        );
+        assert!(second.contains("active_tor_slots=0"), "{second}");
+
+        // Idle stall cadence repeats every 60s (3rd silent, 4th warns) and resets
+        // when non-idle or when only parked stages remain.
+        assert!(!update_idle_stall(&mut idle_stall_heartbeats, true));
+        assert_eq!(idle_stall_heartbeats, 3);
+        assert!(update_idle_stall(&mut idle_stall_heartbeats, true));
+        assert_eq!(idle_stall_heartbeats, 4);
+        assert!(!update_idle_stall(&mut idle_stall_heartbeats, false));
+        assert_eq!(idle_stall_heartbeats, 0);
+        assert!(!has_unparked_pending_stage(&BTreeMap::from([
+            (catalog::CatalogStage::RetryDelay, 1),
+            (catalog::CatalogStage::AwaitingRelayFunds, 1),
+            (catalog::CatalogStage::WaitingForSocks, 1),
+        ])));
+        assert!(has_unparked_pending_stage(&BTreeMap::from([(
+            catalog::CatalogStage::WaitingForTorSlot,
+            1,
+        )])));
+
+        // Coalesced warming aliases share one CatalogPhase from Downloads.
+        let downloads = Downloads::default();
+        let shared_cfg = catalog::Config {
+            spec: "https://shared.example.com/spec.json".into(),
+            ..Default::default()
+        };
+        let first_phase = downloads.catalog_phase(&shared_cfg);
+        let second_phase = downloads.catalog_phase(&shared_cfg);
+        first_phase.set(catalog::CatalogStage::RelayDownloading);
+        assert_eq!(second_phase.get(), catalog::CatalogStage::RelayDownloading);
     }
 }
