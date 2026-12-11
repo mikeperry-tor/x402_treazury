@@ -1,0 +1,9 @@
+description = "B2B company and person enrichment, growth metrics, job listings, social posts, and live web intelligence via Orthogonal x402."
+# Cover traffic has not been Tor-qualified; disable optional cover.
+cover_traffic_enabled = false
+spec = "https://www.orthogonal.com/pay/crustdata/openapi.json"
+name = "Orthogonal Crustdata"
+# Pin the x402 /pay rail; servers[0] in the vendor spec points to /mpp.
+base_url = "https://www.orthogonal.com/pay/crustdata"
+prefix = "orthogonal_crustdata"
+help_url = "https://www.orthogonal.com/discover/crustdata/skill.md"

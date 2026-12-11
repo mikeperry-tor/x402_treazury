@@ -1,0 +1,15 @@
+description = "Pay-per-request webpage reading, web search, and company, person, and decision-maker enrichment."
+# Cover traffic has not been Tor-qualified; disable optional cover.
+cover_traffic_enabled = false
+spec = "https://api.mdataaccess.com/openapi.json"
+name = "MDataAccess"
+base_url = "https://api.mdataaccess.com"
+prefix = "mdataaccess"
+help_url = "https://api.mdataaccess.com/llms.txt"
+instructions_text = "Company and person search endpoints return at most one profile per paid call; HTTP 404 no-match responses are not charged. Use /company or /person for known entities and /companies/search or /people/search for filter or SQL queries."
+
+[pricing]
+source = "catalog"
+format = "payment-info"
+unit = "call"
+usd_as_usdc = true

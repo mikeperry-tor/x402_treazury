@@ -1,0 +1,10 @@
+description = "Lead contactability grading and phone validation, line type, carrier, and activity scoring via Orthogonal x402."
+# Cover traffic has not been Tor-qualified; disable optional cover.
+cover_traffic_enabled = false
+spec = "https://www.orthogonal.com/pay/trestle/openapi.json"
+name = "Orthogonal Trestle"
+# Pin the x402 /pay rail; servers[0] in the vendor spec points to /mpp.
+base_url = "https://www.orthogonal.com/pay/trestle"
+prefix = "orthogonal_trestle"
+help_url = "https://www.orthogonal.com/discover/trestle/skill.md"
+instructions_text = "Real Contact grades consistency and contactability across name, phone, email, address, and IP. Phone Intel returns carrier, line type, prepaid status, and activity score. Not a consumer report; do not use for FCRA-regulated decisions."

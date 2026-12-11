@@ -1,0 +1,35 @@
+description = "US county property records, federal contracts, SEC filings, crypto risk and market data, and webpage extraction."
+# Cover traffic has not been Tor-qualified; disable optional cover.
+cover_traffic_enabled = false
+spec = "https://scraplingdata.xyz/openapi.json"
+name = "ScraplingData"
+base_url = "https://scraplingdata.xyz"
+prefix = "scraplingdata"
+include = ["/v1", ""]
+exclude = [
+  "/.well-known",
+  "/bundles",
+  "/llms.txt",
+  "/v1/alerts/subscribe",
+  "/v1/alerts/{sid}",
+  "/v1/bundles/agent-postmortems/download",
+  "/v1/bundles/stolen-funds/download",
+  "/v1/bundles/trading-bots-daily/download",
+  "/v1/bundles/{slug}/download",
+  "/v1/card",
+  "/v1/credits",
+  "/v1/datasets/{dataset_id}/download",
+  "/v1/free/stream",
+  "/v1/gov/changes/replay",
+  "/v1/pass",
+  "/v1/stream",
+]
+exclude_operations = ["POST /v1/free/receipts/verify"]
+help_url = "https://scraplingdata.xyz/llms.txt"
+instructions_text = "County property routes cover a documented subset of US counties (check free_us_coverage); unsupported counties and unmatched lookups return 400 or 404 without charge. Free /v1/free/* routes share per-IP daily limits."
+
+[pricing]
+source = "catalog"
+format = "payment-info"
+unit = "call"
+usd_as_usdc = true

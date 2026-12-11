@@ -1156,3 +1156,79 @@ POST methods despite broad GET guide text).
   NFTs, DeFi, transfers, and risk are separate tools; preserve Alchemy and
   DefiLlama attribution). Keep chat `stream` omitted or `false`; image and TTS
   stay JSON.
+
+## dwelldata.toml | DwellData
+
+Synchronous `GET` catalog (`/api` anchor with `""` fallback; no embedded
+`x-payment-info` in the OpenAPI document, so live `402` offers and `llms.txt`
+govern prices).
+
+- Coverage is limited to 4+ unit multifamily listings across roughly 20 Midwest
+  and Sun Belt metros, Ohio county tax-delinquency signals (Cincinnati, Toledo,
+  Dayton, and Akron), and Summit and Mahoning County sheriff-sale auctions.
+- Listings carry no parcel ID or owner name; owner names appear on county
+  distress signals. Unmatched queries return `404` without charge; a zero count
+  in one section can indicate out-of-coverage rather than a clean record.
+
+## mdataaccess.toml | MDataAccess
+
+Synchronous `GET` catalog with per-operation `x-payment-info` USD prices;
+`base_url` is pinned explicitly because the vendor OpenAPI document omits
+`servers`.
+
+- `/companies/search` and `/people/search` return at most one profile per paid
+  call, and `404` no-match responses do not settle payment.
+- Person search and enrichment wrap licensed PDL data at a higher per-profile
+  price than direct `pdl.toml`, so this provider primarily serves as a backup
+  or for its `/decision-makers` and `/lead` convenience endpoints.
+
+## scraplingdata.toml | ScraplingData
+
+Broad `/v1` catalog (`""` fallback, `x-payment-info` USD prices; same-path
+`GET` and `POST` twins keep default `POST` because `/v1/batch-scrape` rejects
+`GET` with `405` and dataset and bundle `POST` routes accept the same query
+parameters or request body). Excludes `POST /v1/free/receipts/verify` because
+its `POST` twin omits the `sha256` query parameter declared on `GET`.
+
+- Excludes non-API discovery and HTML pages (`/.well-known`, `/bundles`,
+  `/llms.txt`), webhook subscriptions and `X-Alert-Token` lifecycle routes
+  (`/v1/alerts/subscribe`, `/v1/alerts/{sid}`, `/v1/gov/changes/replay`),
+  Stripe card checkout (`/v1/card`), API-key credit top-ups (`/v1/credits`),
+  prepaid passes (`/v1/pass`), SSE streams and stream windows (`/v1/stream`,
+  `/v1/free/stream`), and ZIP or paid-dataset file downloads
+  (`/v1/bundles/*/download`, `/v1/datasets/{dataset_id}/download`).
+- County property routes (`/v1/us/property`, `/v1/tx/property`) cover only a
+  documented subset of US counties (check `free_us_coverage`); unsupported
+  counties and unmatched lookups return `400` or `404` without charge. Free
+  `/v1/free/*` routes share per-IP daily limits.
+
+## Orthogonal x402 per-API providers (`orthogonal-*.toml`)
+
+Orthogonal publishes an aggregate OpenAPI catalog of 2,720 endpoints across 111
+APIs at `https://www.orthogonal.com/openapi.json`, alongside dedicated per-API
+x402 OpenAPI documents under `https://www.orthogonal.com/pay/<slug>/openapi.json`
+(indexed at `https://www.orthogonal.com/pay/catalog.md`). Bundled definitions
+target individual standout APIs (`orthogonal-bytemine.toml`,
+`orthogonal-coresignal.toml`, `orthogonal-crustdata.toml`,
+`orthogonal-rocketreach.toml`, and `orthogonal-trestle.toml`) rather than the
+aggregate catalog for three reasons:
+
+1. **Rail isolation:** Every Orthogonal per-API spec lists
+   `https://www.orthogonal.com/mpp/<slug>` as `servers[0]` ahead of the x402
+   rail. Each definition pins `base_url = "https://www.orthogonal.com/pay/<slug>"`
+   so requests stay on x402 Base USDC instead of MPP.
+2. **Scoped catalogs and exclusions:** Separating each API keeps tool sets
+   small, avoids mixing unrelated domains or non-x402 routes from the 111-API
+   index, and lets incompatibilities be isolated per upstream API (for example,
+   `orthogonal-bytemine.toml` excludes async webhook and scan job routes
+   `/company/intel/scan`, `/v1/company-lookalikes`, `/v1/icp-builder`, and
+   `/v1/jobs/{job_id}`).
+3. **Pricing format:** Orthogonal's `x-payment-info` uses a scalar `price`
+   number or `"dynamic"` alongside an `offers` array rather than the structured
+   `price.amount` object, so these definitions omit `[pricing]` and rely on
+   live `402` offers and each API's `skill.md` help guide.
+
+- `orthogonal-rocketreach.toml` retains `GET /person/checkStatus` because it is
+  an unauthenticated, free status poll keyed by a returned lookup ID.
+- `orthogonal-trestle.toml` data is not a consumer report and must not be used
+  for FCRA-regulated decisions.

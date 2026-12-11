@@ -1,0 +1,10 @@
+description = "Company, employee, and job-posting search, preview, enrichment, and record collection via Orthogonal x402."
+# Cover traffic has not been Tor-qualified; disable optional cover.
+cover_traffic_enabled = false
+spec = "https://www.orthogonal.com/pay/coresignal/openapi.json"
+name = "Orthogonal Coresignal"
+# Pin the x402 /pay rail; servers[0] in the vendor spec points to /mpp.
+base_url = "https://www.orthogonal.com/pay/coresignal"
+prefix = "orthogonal_coresignal"
+include = ["/v2", ""]
+help_url = "https://www.orthogonal.com/discover/coresignal/skill.md"

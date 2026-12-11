@@ -1,0 +1,15 @@
+description = "B2B contact and company search, LinkedIn enrichment, buying signals, email finding, and fraud checks via Orthogonal x402."
+# Cover traffic has not been Tor-qualified; disable optional cover.
+cover_traffic_enabled = false
+spec = "https://www.orthogonal.com/pay/bytemine/openapi.json"
+name = "Orthogonal Bytemine"
+# Pin the x402 /pay rail; servers[0] in the vendor spec points to /mpp.
+base_url = "https://www.orthogonal.com/pay/bytemine"
+prefix = "orthogonal_bytemine"
+exclude = [
+  "/company/intel/scan",
+  "/v1/company-lookalikes",
+  "/v1/icp-builder",
+  "/v1/jobs/{job_id}",
+]
+help_url = "https://www.orthogonal.com/discover/bytemine/skill.md"

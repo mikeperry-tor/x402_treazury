@@ -83,6 +83,7 @@ replace their inherited map. [Edit inherited tool metadata](../docs/configuratio
 | Deepline | `deepline.toml` | Vendor OpenAPI |
 | Degenscan Intel | `degenscan.toml` | Event intelligence, keyless Carry reads, and public forecast submit and poll |
 | Duo Leads | `duoleads.toml` | Full synchronous keyword, Google Trends, SEO, and search-data catalog |
+| DwellData | `dwelldata.toml` | US small multifamily real estate deals, underwriting, tax-delinquency signals, and sheriff-sale auctions |
 | Exa | `exa.toml` | Vendor OpenAPI; Search, Contents, and lazy help |
 | FastAF | `fastaf.toml` | Base x402 web-data catalog with optional Google Patents search |
 | FindMyDirectDoctor | `findmydirectdoctor.toml` | Full read-only doctor, clinic, hospital cash-price, and healthcare-access catalog |
@@ -103,6 +104,7 @@ replace their inherited map. [Edit inherited tool metadata](../docs/configuratio
 | LoneStarOracle | `lonestar.toml` | Unified catalog with direct service URLs, including public previews and feeds |
 | Market Intelligence API | `marketintelligence.toml` | Market research and analytics; POST opportunity scans; prepaid and webhook workflows excluded |
 | Maxwell International | `maxwell.toml` | Public data and travel; manual domain transfer excluded |
+| MDataAccess | `mdataaccess.toml` | Webpage reading, web search, and single-profile company, person, and decision-maker enrichment |
 | Medical Codes (x402 Toolkit) | `medical-codes.toml` | Full ICD-10, HCPCS, LOINC, RxNorm, and NPI-format reference catalog |
 | medRxiv Preprint Details | `medrxiv-details.toml` | Date-window medRxiv preprint listings with cursor pagination |
 | Nansen | `nansen.toml` | Keyless paid analytics; API-key account, trading, and SSE agents excluded |
@@ -112,12 +114,18 @@ replace their inherited map. [Edit inherited tool metadata](../docs/configuratio
 | OneShot | `oneshot.toml` | Synchronous search and public discovery; authenticated jobs excluded |
 | OpenVerbs | `openverbs.toml` | Combined apex catalog: 418 POST operations across 93 verb families; per-service `/health` omitted |
 | OpenWeb Ninja | `openwebninja.toml` | Vendor OpenAPI; duplicate alias trees excluded for shorter names; marketplaces, reviews, Yelp, events, Google Play, jobs, and real estate |
+| Orthogonal Bytemine | `orthogonal-bytemine.toml` | Synchronous B2B contact and company search, LinkedIn enrichment, buying signals, email finding, and fraud checks via Orthogonal x402; async webhook and scan jobs excluded |
+| Orthogonal Coresignal | `orthogonal-coresignal.toml` | Company, employee, and job-posting search, preview, enrichment, and record collection via Orthogonal x402 |
+| Orthogonal Crustdata | `orthogonal-crustdata.toml` | Company and person enrichment, growth metrics, job listings, social posts, and live web intelligence via Orthogonal x402 |
+| Orthogonal RocketReach | `orthogonal-rocketreach.toml` | Professional person and company search, contact lookup, and status polling via Orthogonal x402 |
+| Orthogonal Trestle | `orthogonal-trestle.toml` | Lead contactability grading and phone validation via Orthogonal x402 |
 | Otto | `otto.toml` | Vendor OpenAPI |
 | People Data Labs | `pdl.toml` | Vendor OpenAPI |
 | readFetch | `readfetch.toml` | Pinned `readfetch-openapi.json` with authored reference closure; raw HTTP relay, extraction, scrape, crawl, PDF, map, diff, screenshot, and batch |
 | RegimeShift | `regimeshift.toml` | Vendor OpenAPI |
 | RelayShield | `relayshield.toml` | Vendor OpenAPI; optional authored `relayshield/phone-reputation.toml` companion |
 | RelayShield phone | `relayshield/phone-reputation.toml` | Authored vendor-omitted request contract |
+| ScraplingData | `scraplingdata.toml` | US county property records, federal contracts, SEC filings, crypto risk and market data, and webpage extraction; webhooks, passes, card checkout, credit top-ups, SSE, and ZIP downloads excluded |
 | SiteCheck Company Records | `companyrecords.toml` | Full public company, government, B2B, and healthcare-directory catalog |
 | SiteCheck Health & Travel | `healthtravel.toml` | Full public health, travel, transport, and vehicle catalog |
 | SiteCheck Shop & Social | `shopsocial.toml` | Full public social and shopping catalog |

@@ -1,0 +1,10 @@
+description = "Professional person and company search and contact lookup via Orthogonal x402."
+# Cover traffic has not been Tor-qualified; disable optional cover.
+cover_traffic_enabled = false
+spec = "https://www.orthogonal.com/pay/rocketreach/openapi.json"
+name = "Orthogonal RocketReach"
+# Pin the x402 /pay rail; servers[0] in the vendor spec points to /mpp.
+base_url = "https://www.orthogonal.com/pay/rocketreach"
+prefix = "orthogonal_rocketreach"
+help_url = "https://www.orthogonal.com/discover/rocketreach/skill.md"
+instructions_text = "Lookups consume a paid call per request; use checkStatus with a returned lookup ID to poll pending person lookups without extra cost."
