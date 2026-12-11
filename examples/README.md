@@ -59,7 +59,7 @@ small wallet, plus fees and any later replacements.
 [deployments/research_desk.toml](deployments/research_desk.toml) distributes
 sources across twelve task-oriented endpoints and four wallet groups:
 
-- `general` ($0.25 cap): `toolbox`, `web`, `science`, and `shopping`
+- `general` ($0.50 cap): `toolbox`, `web`, `science`, and `shopping`
 - `personal` ($1.00 cap): `world`, `social`, `property`, and `travel`
 - `health` ($0.25 cap): `health`
 - `financial` ($1.00 cap): `business`, `finance`, and `security`

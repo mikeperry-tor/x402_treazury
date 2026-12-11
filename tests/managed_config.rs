@@ -386,7 +386,7 @@ fn example_bootstrap_policies_preserve_destination_groups_and_opt_out() {
             if bootstrap == "web" {
                 "100000"
             } else {
-                "250000"
+                "500000"
             }
         );
         assert_eq!(setup.initial_inventory_maximum_atomic, "3000000");
@@ -395,7 +395,7 @@ fn example_bootstrap_policies_preserve_destination_groups_and_opt_out() {
             if bootstrap == "web" {
                 "600000"
             } else {
-                "2500000"
+                "2750000"
             }
         );
         assert_eq!(
@@ -422,7 +422,7 @@ fn example_bootstrap_policies_preserve_destination_groups_and_opt_out() {
                 };
                 max_api_payment_usdc.as_str()
             };
-            assert_eq!(cap("general"), "0.25");
+            assert_eq!(cap("general"), "0.50");
             assert_eq!(cap("health"), "0.25");
         }
         let bindings = serde_json::to_value(&resolution.bindings).unwrap();

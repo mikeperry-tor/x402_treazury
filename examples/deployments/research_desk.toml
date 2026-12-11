@@ -19,8 +19,9 @@
 # topic. General research often omits explicit identity; personal and
 # health requests can carry the caller's own identity, location, contacts or
 # medical context; financial requests carry money interests and crypto
-# identities. All initially share general's payer and $0.25 cap. After each group's
-# first positive credit, it uses its own payer; personal and financial then have a $1.00 cap.
+# identities. All initially share general's payer and $0.50 cap. After each group's
+# first positive credit, it uses its own payer; personal and financial then have
+# a $1.00 cap, and health has a $0.25 cap.
 # Separate addresses avoid direct payer reuse, but closely spaced initial swaps
 # still provide a funding-time correlation signal. First-use activation and later
 # randomized opportunities can weaken that signal. Shared bootstrap payments use
@@ -89,7 +90,7 @@ base_rpc_url_env = "BASE_RPC_URL"
 # General research has the largest API surface and rotates most often.
 [wallets.general]
 mode = "zcash_rotation"
-max_api_payment_usdc = "0.25"
+max_api_payment_usdc = "0.50"
 
 [wallets.general.reserves.small]
 # Use automatic small reserve sizing.
@@ -114,8 +115,8 @@ max_api_payment_usdc = "1.00"
 # Smaller reserves offer more rotation opportunities; amounts and timing can
 # still correlate activity.
 
-# Health initially shares general's payer and $0.25 cap. After its first positive
-# credit it uses a separate payer and keeps a $0.25 cap. Sensitive request content
+# Health initially shares general's payer and $0.50 cap. After its first positive
+# credit it uses a separate payer and a $0.25 cap. Sensitive request content
 # remains visible to the provider throughout.
 [wallets.health]
 mode = "zcash_rotation"
@@ -1435,6 +1436,40 @@ send_tools = [
   { to = "exclude" },
 ]
 
+# Lead contactability grading and phone line-type, carrier, and activity scoring.
+# Inline schemas replace vendor help; not a consumer report (non-FCRA).
+[sources.orthogonal_trestle]
+allow_catalog_failure = true
+extends = "../../providers/orthogonal-trestle.toml"
+send_tools = [
+  { to = "exclude", tools = ["help"] },
+  { to = "security" },
+]
+
+# Company growth profiles, Gartner Peer Insights reviews, indexed job listings,
+# and engagement-indexed professional social posts. Web and person tools overlap
+# Exa, Firecrawl, PDL, Minerva, and FullEnrich and stay excluded.
+[sources.orthogonal_crustdata]
+allow_catalog_failure = true
+extends = "../../providers/orthogonal-crustdata.toml"
+send_tools = [
+  { to = "exclude", tools = ["help", "person_*", "web_*"] },
+  { to = "social", tools = ["social_post_search"] },
+  { to = "business" },
+]
+
+# Retain signup fraud scoring on security and M&A, funding, hiring, and
+# buying-intent signals on business; general contact and company enrichment stay
+# with PDL and Minerva.
+[sources.orthogonal_bytemine]
+allow_catalog_failure = true
+extends = "../../providers/orthogonal-bytemine.toml"
+send_tools = [
+  { to = "security", tools = ["fraud_check"] },
+  { to = "business", tools = ["signals_*", "v1_intent_score", "v1_signals_*"] },
+  { to = "exclude" },
+]
+
 # --- Listeners ---------------------------------------------------------------
 
 # Note: Toolbox raw calls and remote-registered providers use the toolbox
@@ -1495,7 +1530,7 @@ bearer_token_env = "X402_TREAZURY_MCP_TOKEN"
 wallet = "personal"
 discover_on_demand = true
 instructions_text = "Social platforms, GitHub, and person or contact enrichment. Use these tools directly for structured platform reads rather than scraping."
-discovery_search_tool_instructions_text = "Social endpoint keywords: Reddit search and comments, GitHub repository search, code search, issues, pull requests, discussions and metadata, Hacker News, social research search, stories, comments, feeds and users, Instagram posts, TikTok videos, Bluesky posts, Substack publication, Truth Social posts, YouTube video search, YouTube Shorts search, YouTube channel videos, Facebook page details, Twitter, X, posts and profiles, lists, followers, mentions, curated social summaries, person, profile, enrichment, employer, title, seniority, work email, email validation, deliverability, catch-all, contact phone, company phone, public LinkedIn profile, LinkedIn company enrichment, Threads profiles and posts, Pinterest pins, Telegram public channels, YouTube transcripts and comments."
+discovery_search_tool_instructions_text = "Social endpoint keywords: Reddit search and comments, GitHub repository search, code search, issues, pull requests, discussions and metadata, Hacker News, social research search, stories, comments, feeds and users, Instagram posts, TikTok videos, Bluesky posts, Substack publication, Truth Social posts, YouTube video search, YouTube Shorts search, YouTube channel videos, Facebook page details, Twitter, X, posts and profiles, lists, followers, mentions, curated social summaries, person, profile, enrichment, employer, title, seniority, work email, email validation, deliverability, catch-all, contact phone, company phone, public LinkedIn profile, LinkedIn company enrichment, Threads profiles and posts, Pinterest pins, Telegram public channels, YouTube transcripts and comments, professional social posts, post engagement, post reactors, post commenters."
 
 [servers.property]
 listen = "127.0.0.1:3016"
@@ -1531,7 +1566,7 @@ bearer_token_env = "X402_TREAZURY_MCP_TOKEN"
 wallet = "financial"
 discover_on_demand = true
 instructions_text = "Companies, registries, filings, patents, funding, jobs, grants, and legal records. Resolve entity identity before enrichment."
-discovery_search_tool_instructions_text = "Business endpoint keywords: SEC company facts, EDGAR XBRL, US-GAAP, annual financial facts, quarterly financial facts, reporting periods, Canadian federal corporations, Swiss Zefix, Slovak RPO, EU regulation search, open government datasets, Canada open data, Australia data.gov.au, Germany GovData, UK data.gov.uk, US Data.gov, NY company records, Swedish registry snapshots, Polish KRS lookup, CourtListener opinions, NIH RePORTER project and company funding, Biomedical Grants, Trustpilot reviews and ratings, Google Play app charts, app installs, app ratings, mobile app reviews, app adoption, app store ranking, GLEIF, LEI, accounting-consolidation parent companies, company profiles, firmographics, employee count, Legal Entities, state company registrations, Secretary of State, NY, CO, CT, UK charities, Charity Commission, FCC ECFS proceedings and filings, patent keyword search, patent litigation, patent claims, Google Patents, EPO, USPTO, patents, registry, CNPJ, VAT, sanctions, funding, investors, financial statements, earnings calendar, analyst ratings, insider trades, institutional holdings, jobs, job listings, LinkedIn public job listings, JSearch, Glassdoor, employer reviews, salary, interview, personnel changes, job change, employment, decision maker, roles, seniority, grants, SEC, EDGAR, patent, beneficial ownership, ecosystem, category, citations, Federal Register, rulemaking, regulations, ProPublica, nonprofit, IRS 990, officer compensation, hiring signals, Google Maps, places, business locations, litigation, court cases, dockets, CourtListener, advertising, ad intelligence, procurement, government contracts, contract awards, Form D, private offerings, private placements, crypto regulation, MiCA, CASP, ESMA authorized providers, non-compliant register, crypto ecosystem, crypto project investors, congressional stock trades, activist filings, material events, occupations, education, licensing, international company registries, SEC press releases, SEC statements, SEC speeches, CFTC, White House, presidential actions, pharma catalysts, acquisitions, product recalls, structured data repair, tabular conversion, insolvency, BODACC, PEP, PSC, directors, legislation, law, legal research, statutes, case law, legal citations, EUR-Lex, eCFR, CFR, US Code, Congress, congressional bills, committees, hearings, roll-call votes, FEC, campaign finance, elections, FARA, lobbying, OSHA, MSHA, Census, demographics, HS code, customs classification."
+discovery_search_tool_instructions_text = "Business endpoint keywords: SEC company facts, EDGAR XBRL, US-GAAP, annual financial facts, quarterly financial facts, reporting periods, Canadian federal corporations, Swiss Zefix, Slovak RPO, EU regulation search, open government datasets, Canada open data, Australia data.gov.au, Germany GovData, UK data.gov.uk, US Data.gov, NY company records, Swedish registry snapshots, Polish KRS lookup, CourtListener opinions, NIH RePORTER project and company funding, Biomedical Grants, Trustpilot reviews and ratings, Google Play app charts, app installs, app ratings, mobile app reviews, app adoption, app store ranking, GLEIF, LEI, accounting-consolidation parent companies, company profiles, firmographics, employee count, Legal Entities, state company registrations, Secretary of State, NY, CO, CT, UK charities, Charity Commission, FCC ECFS proceedings and filings, patent keyword search, patent litigation, patent claims, Google Patents, EPO, USPTO, patents, registry, CNPJ, VAT, sanctions, funding, investors, financial statements, earnings calendar, analyst ratings, insider trades, institutional holdings, jobs, job listings, LinkedIn public job listings, JSearch, Glassdoor, employer reviews, salary, interview, personnel changes, job change, employment, decision maker, roles, seniority, grants, SEC, EDGAR, patent, beneficial ownership, ecosystem, category, citations, Federal Register, rulemaking, regulations, ProPublica, nonprofit, IRS 990, officer compensation, hiring signals, Google Maps, places, business locations, litigation, court cases, dockets, CourtListener, advertising, ad intelligence, procurement, government contracts, contract awards, Form D, private offerings, private placements, crypto regulation, MiCA, CASP, ESMA authorized providers, non-compliant register, crypto ecosystem, crypto project investors, congressional stock trades, activist filings, material events, occupations, education, licensing, international company registries, SEC press releases, SEC statements, SEC speeches, CFTC, White House, presidential actions, pharma catalysts, acquisitions, product recalls, structured data repair, tabular conversion, insolvency, BODACC, PEP, PSC, directors, legislation, law, legal research, statutes, case law, legal citations, EUR-Lex, eCFR, CFR, US Code, Congress, congressional bills, committees, hearings, roll-call votes, FEC, campaign finance, elections, FARA, lobbying, OSHA, MSHA, Census, demographics, HS code, customs classification, Gartner Peer Insights, B2B software reviews, headcount growth, web traffic, buying intent, acquisition signals, M&A signals, funding signals, hiring trends, ATS job postings."
 
 [servers.finance]
 listen = "127.0.0.1:3020"
@@ -1549,7 +1584,7 @@ bearer_token_env = "X402_TREAZURY_MCP_TOKEN"
 wallet = "financial"
 discover_on_demand = true
 instructions_text = "Threat, breach, network, compliance, and public-wallet risk intelligence. A clean result does not prove safety or AML clearance."
-discovery_search_tool_instructions_text = "Security endpoint keywords: wallet audit, EVM wallet flows, wallet counterparties, token exposure, breach, infostealer, ransomware, SIM swap, wallet risk, CVE, tech stack, IP reputation, ASN, AS number, autonomous system, network owner, announced prefixes, RPKI, abuse contact, phone, WHOIS, sanctions, OFAC SDN, OFAC address screening, crypto address sanctions, wallet sanctions, KYA, IOC, malware, phishing lookalikes, typosquatting, homoglyphs, stolen session cookies, AiTM, OAuth, connected apps, credential exposure, LLM API keys, OpenAI, Anthropic, NHI, non-human identities, service accounts, CI/CD, agent bait, repository instructions, MCP server, registry risk, publisher, DNSBL, IP blacklist, certificate transparency, subdomains, TLS, SSL, certificate chain, weak keys, security headers, CSP, HSTS, URLhaus, malware URL, DNSSEC, DNS propagation, resolver consistency, secret scanning, public artifact exposure, supply chain, vendor risk, cloud, CDN, WAF, hosting, NVD, CISA KEV, EPSS, CWE, CAPEC, MITRE ATT&CK, OSV, OpenSSF, deps.dev, package vulnerabilities, exploit availability, ICS advisories, prompt injection, static code audit, AI skill safety."
+discovery_search_tool_instructions_text = "Security endpoint keywords: wallet audit, EVM wallet flows, wallet counterparties, token exposure, breach, infostealer, ransomware, SIM swap, wallet risk, CVE, tech stack, IP reputation, ASN, AS number, autonomous system, network owner, announced prefixes, RPKI, abuse contact, phone, WHOIS, sanctions, OFAC SDN, OFAC address screening, crypto address sanctions, wallet sanctions, KYA, IOC, malware, phishing lookalikes, typosquatting, homoglyphs, stolen session cookies, AiTM, OAuth, connected apps, credential exposure, LLM API keys, OpenAI, Anthropic, NHI, non-human identities, service accounts, CI/CD, agent bait, repository instructions, MCP server, registry risk, publisher, DNSBL, IP blacklist, certificate transparency, subdomains, TLS, SSL, certificate chain, weak keys, security headers, CSP, HSTS, URLhaus, malware URL, DNSSEC, DNS propagation, resolver consistency, secret scanning, public artifact exposure, supply chain, vendor risk, cloud, CDN, WAF, hosting, NVD, CISA KEV, EPSS, CWE, CAPEC, MITRE ATT&CK, OSV, OpenSSF, deps.dev, package vulnerabilities, exploit availability, ICS advisories, prompt injection, static code audit, AI skill safety, phone validation, carrier, line type, prepaid, phone activity score, contactability, identity consistency, lead verification, name phone email address match, signup fraud, email fraud risk, IP trust."
 
 # Optional treasury tools: enable each direction deliberately, then restart.
 # [servers.toolbox.swap_control]
