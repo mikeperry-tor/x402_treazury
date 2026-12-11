@@ -209,9 +209,9 @@ include_tools = ["pdl_company_search"]
 
 # StableEnrich purpose selections narrow the supported catalog and omit broad
 # help. Each source inherits its listener's wallet.
-# Social estimates are $0.01-$0.28 per call. FullEnrich ($0.15) and Whitepages
-# ($0.22) can exceed web's initial $0.10 cap but remain within company's $0.50 cap
-# after first credit; permitted signatures do not require an estimate match.
+# Social estimates are $0.01-$0.28 per call. FullEnrich ($0.15) can exceed web's
+# initial $0.10 cap but remains within company's $0.50 cap after first credit;
+# permitted signatures do not require an estimate match.
 # StableEnrich PDL ($0.28) and Lens ($0.20) remain outside this subset.
 [sources.social_stableenrich]
 extends = "../../providers/stableenrich.toml"
@@ -223,7 +223,6 @@ include_tools = [
   "stableenrich_minerva_validate_emails",
   "stableenrich_serper_people_image_search",
   "stableenrich_fullenrich_people_search",
-  "stableenrich_whitepages_person_search",
 ]
 
 # Company estimates are $0.0126-$0.08 per call, within both effective caps.

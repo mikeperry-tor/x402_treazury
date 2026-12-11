@@ -493,7 +493,7 @@ lazy search-guide help.
 ## stableenrich.toml | StableEnrich multi-provider data APIs
 
 Synchronous JSON and image catalog across CompanyEnrich, Exa, Firecrawl,
-FullEnrich, Google Maps and Solar, Minerva, PDL, Reddit, Serper, and Whitepages
+FullEnrich, Google Maps and Solar, Minerva, PDL, Reddit, and Serper
 (`/api` anchor with `""` fallback, 90s read timeout, exact vendor tag casing
 such as `Fullenrich` and `Pdl`, lazy `llms.txt` help).
 

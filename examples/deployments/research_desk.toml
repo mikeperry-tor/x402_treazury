@@ -609,7 +609,7 @@ send_tools = [
     "google_maps_solar_rgb_image",
   ] },
   # Match site-specific tools before general Google business-location tools.
-  { to = "property", tools = ["google_maps_solar_*", "whitepages_property_search"] },
+  { to = "property", tools = ["google_maps_solar_*"] },
   # Generic place discovery complements Maxwell; resort menus, lift proximity
   # and ski-specific prices still need separate sources. Preserve business access.
   { to = ["business", "travel"], tools = ["google_maps_nearby_search_partial", "google_maps_text_search_partial"] },
@@ -624,7 +624,6 @@ send_tools = [
     "fullenrich_people_search",
     "minerva_*",
     "serper_people_image_search",
-    "whitepages_person_search",
   ] },
   # firecrawl_scrape is the only StableEnrich web reader here. Vaaya offers an
   # alternative Firecrawl route with richer parameters, but via the deprecated
@@ -1505,7 +1504,7 @@ bearer_token_env = "X402_TREAZURY_MCP_TOKEN"
 wallet = "personal"
 discover_on_demand = true
 instructions_text = "Parcels, real estate, local government, environmental, and site records."
-discovery_search_tool_instructions_text = "Property endpoint keywords: Zillow, Redfin, Zestimate, home value, for sale, for rent, agent, market trends, MLS, groundwater drawdown, USGS monitoring wells, groundwater depth history, streamflow versus normal, drought history, water supply status, boil-water notices, lead service lines, contractor licensing, estate property, foreclosure process, housing counseling, seller disclosures, FEMA flood-map change notices, FCC spectrum licence market areas, CMA, BTA, MTA, PEA, Census block, US address, parcel, assessor, assessed value, recorded sale, property tax, comparable sales, rent estimate, real estate, lease, CMBS, commercial mortgage maturity, municipal finances, local policy, local legislation, ordinances, municipal code, city council, permits, permit closeout, listing claims, flood, environmental records, air quality history, smoke, emissions inventory, utilities, coverage preflight, zoning, land use, wildfire, landslide, radon, PFAS, water quality, groundwater, soil, terrain, wetlands, transit, roads, municipal bonds, government meetings, county industry, housing stock, relief programs, assessment appeals, solar, roof, sunlight, property ownership, residents, NYC, PLUTO, ACRIS, DOB permits, HPD violations, soil, flood zone, EPA facilities, HUD, income limits, Fair Market Rents, housing assistance, NFIP claims, flood insurance."
+discovery_search_tool_instructions_text = "Property endpoint keywords: Zillow, Redfin, Zestimate, home value, for sale, for rent, agent, market trends, MLS, groundwater drawdown, USGS monitoring wells, groundwater depth history, streamflow versus normal, drought history, water supply status, boil-water notices, lead service lines, contractor licensing, estate property, foreclosure process, housing counseling, seller disclosures, FEMA flood-map change notices, FCC spectrum licence market areas, CMA, BTA, MTA, PEA, Census block, US address, parcel, assessor, assessed value, recorded sale, property tax, comparable sales, rent estimate, real estate, lease, CMBS, commercial mortgage maturity, municipal finances, local policy, local legislation, ordinances, municipal code, city council, permits, permit closeout, listing claims, flood, environmental records, air quality history, smoke, emissions inventory, utilities, coverage preflight, zoning, land use, wildfire, landslide, radon, PFAS, water quality, groundwater, soil, terrain, wetlands, transit, roads, municipal bonds, government meetings, county industry, housing stock, relief programs, assessment appeals, solar, roof, sunlight, property ownership, NYC, PLUTO, ACRIS, DOB permits, HPD violations, soil, flood zone, EPA facilities, HUD, income limits, Fair Market Rents, housing assistance, NFIP claims, flood insurance."
 
 [servers.travel]
 listen = "127.0.0.1:3017"
