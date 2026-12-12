@@ -171,7 +171,7 @@ fn selection_removals(
             let routing =
                 routing::CompiledRules::new(rules, source.config.prefix.as_deref().unwrap())?;
             for tool in &source.tools {
-                let decision = routing.decision(&tool.name);
+                let decision = routing.tool_decision(tool);
                 if decision.targets.iter().any(|target| target == name) {
                     continue;
                 }
@@ -242,8 +242,16 @@ fn source_filter_removals(id: &str, source: &Source) -> Result<BTreeMap<String, 
         .map(|(reason, patterns, exclude)| {
             let removed = names
                 .iter()
-                .filter(|name| patterns.iter().any(|pattern| pattern.is_match(name)) == exclude)
-                .cloned()
+                .filter(|names| {
+                    patterns.iter().any(|pattern| {
+                        if exclude {
+                            catalog::matches_name(pattern, &names.name, names.legacy.as_deref())
+                        } else {
+                            pattern.is_match(&names.name)
+                        }
+                    }) == exclude
+                })
+                .map(|names| names.name.clone())
                 .collect();
             (reason, removed)
         })
@@ -369,7 +377,7 @@ mod tests {
         assert!(!actual[0].explanation.contains("recommended_tools"));
         server.tags.clear();
         server.exclude_tags = vec!["private".into()];
-        let selected = sources["alias"].listener_tools("main", &server).unwrap();
+        let (selected, _) = sources["alias"].listener_tools("main", &server).unwrap();
         assert_eq!(
             selected
                 .iter()
@@ -404,7 +412,10 @@ mod tests {
         let actual = catalog::tool_names_before_filtering(&cfg, &document, "vendor").unwrap();
         let tools = catalog::build_tools(&cfg, &document, "vendor").unwrap();
         assert_eq!(
-            actual,
+            actual
+                .into_iter()
+                .map(|names| names.name)
+                .collect::<Vec<_>>(),
             tools
                 .iter()
                 .map(|tool| tool.name.clone())

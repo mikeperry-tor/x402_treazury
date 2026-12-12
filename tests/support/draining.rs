@@ -15,6 +15,7 @@ fn binding(h: &Harness, method: &str) -> BoundTool {
             response_mapping: None,
             image_limits: Default::default(),
             name: method.into(),
+            legacy_name: None,
             description: "draining fixture".into(),
             description_rendering: None,
             method: method.into(),

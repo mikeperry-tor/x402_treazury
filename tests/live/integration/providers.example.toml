@@ -466,7 +466,7 @@ help_cache = "hit"
 [[cases]]
 id = "sweep_lonestar"
 server = "b"
-tool = "lonestar_rates_rates"
+tool = "lonestar_rates"
 arguments = {  }
 reserve_usdc = "0.20"
 reviewed_read_only = true

@@ -421,6 +421,9 @@ pub struct ToolSpec {
     )]
     pub image_limits: crate::output::ImageLimits,
     pub name: String,
+    /// The uncollapsed name participates in exclusions and source routing only.
+    #[serde(skip)]
+    pub legacy_name: Option<String>,
     pub description: String,
     #[serde(skip)]
     pub description_rendering: Option<DescriptionRendering>,
@@ -458,6 +461,14 @@ pub struct RoutedRequest {
 }
 
 impl ToolSpec {
+    pub(crate) fn matches_selector(&self, pattern: &Regex, exclusion: bool) -> bool {
+        matches_name(
+            pattern,
+            &self.name,
+            self.legacy_name.as_deref().filter(|_| exclusion),
+        )
+    }
+
     pub fn route(&self, base_url: &str, args: &Map<String, Value>) -> Result<RoutedRequest> {
         let mut path = self.request_url.as_ref().unwrap_or(&self.path).clone();
         let mut query = BTreeMap::new();
@@ -596,6 +607,17 @@ pub fn slug(text: &str) -> String {
     RE.replace_all(&text.to_lowercase(), "_")
         .trim_matches('_')
         .to_string()
+}
+
+fn path_suffix(path: &str) -> String {
+    let mut segments = Vec::new();
+    for segment in path.split('/') {
+        let part = slug(segment);
+        if !part.is_empty() && segments.last() != Some(&part) {
+            segments.push(part);
+        }
+    }
+    segments.join("_")
 }
 
 pub fn default_prefix(base: &str) -> Result<String> {
@@ -1897,9 +1919,20 @@ fn openapi_parameter(
 /// Listener tags match the exact path and case-insensitive HTTP method. Tag values
 /// are case-sensitive; exclusions win, and positive filters reject untagged tools.
 /// Keep listener name selectors and wallet binding at the call site.
+#[cfg(test)]
 pub(crate) fn matches_operation_tags(
     operations: &[Value],
     tool: &ToolSpec,
+    include: &[String],
+    exclude: &[String],
+) -> bool {
+    matches_path_tags(operations, &tool.path, &tool.method, include, exclude)
+}
+
+pub(crate) fn matches_path_tags(
+    operations: &[Value],
+    path: &str,
+    method: &str,
     include: &[String],
     exclude: &[String],
 ) -> bool {
@@ -1909,10 +1942,10 @@ pub(crate) fn matches_operation_tags(
     let tags: BTreeSet<_> = operations
         .iter()
         .filter(|op| {
-            op["path"] == tool.path
+            op["path"] == path
                 && op["method"]
                     .as_str()
-                    .is_some_and(|method| method.eq_ignore_ascii_case(&tool.method))
+                    .is_some_and(|verb| verb.eq_ignore_ascii_case(method))
         })
         .flat_map(|op| {
             op["tags"]
@@ -2017,7 +2050,7 @@ pub fn compare_catalog(cfg: &Config, root: &Value, prefix: &str) -> Result<Catal
                     &baseline.issues,
                     &mut Vec::new(),
                 )
-                .and_then(|()| {
+                .and_then(|_| {
                     if baseline.issues.is_empty() {
                         Ok(())
                     } else {
@@ -2084,7 +2117,7 @@ fn build_catalog_inner(cfg: &Config, root: &Value, prefix: &str) -> Result<Catal
     let (mut built, credit_diagnostics) =
         build_catalog_inventory(cfg, root, prefix, &operations, pricing.as_ref())?;
     built.override_issues = apply_tool_overrides(cfg, &mut built.tools);
-    select_catalog_tools(
+    built.legacy_bindings = select_catalog_tools(
         cfg,
         prefix,
         &mut built.tools,
@@ -2159,6 +2192,7 @@ fn build_catalog_inventory(
         };
         return Ok((
             CatalogBuild {
+                legacy_bindings: Vec::new(),
                 tools: Vec::new(),
                 issues,
                 selection_notices,
@@ -2184,6 +2218,7 @@ fn build_catalog_inventory(
             response_mapping: None,
             image_limits: cfg.image_limits.clone(),
             name: format!("{prefix}_help"),
+            legacy_name: None,
             description: String::new(),
             description_rendering: Some(DescriptionRendering::help(
                 cfg,
@@ -2210,12 +2245,9 @@ fn build_catalog_inventory(
             tool.input_schema["additionalProperties"] = json!(allowed && accepts_extra);
         }
     }
-    let names: BTreeSet<_> = tools.iter().map(|t| &t.name).collect();
-    if names.len() != tools.len() {
-        bail!("duplicate generated tool names");
-    }
     Ok((
         CatalogBuild {
+            legacy_bindings: Vec::new(),
             tools,
             issues,
             selection_notices: Vec::new(),
@@ -2239,11 +2271,11 @@ fn select_catalog_tools(
     tools: &mut Vec<ToolSpec>,
     issues: &[OperationIssue],
     notices: &mut Vec<SelectionNotice>,
-) -> Result<()> {
+) -> Result<Vec<LegacyBinding>> {
     if tools.is_empty()
         && (issues.is_empty() || cfg.include_tools.is_empty() && !cfg.use_recommended_tools)
     {
-        return Ok(());
+        return Ok(Vec::new());
     }
     filter_tool_names(cfg, tools, prefix, !issues.is_empty(), notices).map_err(|error| ToolConfigurationError {
         error: if issues.is_empty() {error} else {error.context(IncompleteCatalog(issues.to_vec()))},
@@ -2257,7 +2289,7 @@ fn filter_tool_names(
     prefix: &str,
     partial: bool,
     notices: &mut Vec<SelectionNotice>,
-) -> Result<()> {
+) -> Result<Vec<LegacyBinding>> {
     // Every selector sees the same compatible named inventory, including help.
     let mut compile = |selectors: &[String],
                        advisory: bool,
@@ -2266,7 +2298,7 @@ fn filter_tool_names(
      -> Result<Vec<regex::Regex>> {
         selectors.iter().map(|selector| {
             let pattern = crate::deployment::pattern(selector)?;
-            if !tools.iter().any(|tool| pattern.is_match(&tool.name)) {
+            if !tools.iter().any(|tool| tool.matches_selector(&pattern, exclusion)) {
                 if exclusion {
                     tracing::info!(source=cfg.discovery_source.as_deref(), prefix, selector, setting="exclude_tools",
                         "Provider exclusion selector matches no compatible tools; exclusion has no current effect");
@@ -2301,14 +2333,17 @@ fn filter_tool_names(
             "no tools matched recommended_tools; supply recommendations or disable use_recommended_tools"
         );
     }
-    tools.retain(|tool| {
+    let selected = |name: &str, legacy: Option<&str>| {
         selected_tool_name(
-            &tool.name,
+            name,
+            legacy,
             &include,
             &exclude,
             cfg.use_recommended_tools.then_some(recommended.as_slice()),
         )
-    });
+    };
+    let legacy_bindings = original_bindings(tools, selected);
+    tools.retain(|tool| selected(&tool.name, tool.legacy_name.as_deref()));
     ensure!(
         !tools.is_empty() || cfg.allow_empty_selection,
         "no tools matched provider tool-name filters"
@@ -2319,17 +2354,48 @@ fn filter_tool_names(
             selector: "*".into(),
         });
     }
-    Ok(())
+    Ok(legacy_bindings)
+}
+
+pub(crate) fn matches_name(pattern: &Regex, name: &str, legacy: Option<&str>) -> bool {
+    pattern.is_match(name) || legacy.is_some_and(|old| pattern.is_match(old))
+}
+
+// Keep only the identity needed to check for listener conflicts. A source
+// filter can remove a renamed tool before the listener sees its old name.
+#[derive(Clone, Debug)]
+pub(crate) struct LegacyBinding {
+    pub name: String,
+    pub method: String,
+    pub path: String,
+}
+
+fn original_bindings(
+    tools: &[ToolSpec],
+    selected: impl Fn(&str, Option<&str>) -> bool,
+) -> Vec<LegacyBinding> {
+    tools
+        .iter()
+        .filter_map(|tool| {
+            let name = tool.legacy_name.as_ref()?;
+            selected(name, None).then(|| LegacyBinding {
+                name: name.clone(),
+                method: tool.method.clone(),
+                path: tool.path.clone(),
+            })
+        })
+        .collect()
 }
 
 fn selected_tool_name(
     name: &str,
+    legacy: Option<&str>,
     include: &[Regex],
     exclude: &[Regex],
     recommended: Option<&[Regex]>,
 ) -> bool {
     (include.is_empty() || include.iter().any(|p| p.is_match(name)))
-        && !exclude.iter().any(|p| p.is_match(name))
+        && !exclude.iter().any(|p| matches_name(p, name, legacy))
         && recommended.is_none_or(|patterns| patterns.iter().any(|p| p.is_match(name)))
 }
 
@@ -2352,7 +2418,7 @@ pub(crate) fn tool_names_before_filtering(
     cfg: &Config,
     root: &Value,
     prefix: &str,
-) -> Result<Vec<String>> {
+) -> Result<Vec<OperationName>> {
     let pricing = embedded_pricing(cfg, root)?;
     let operations = project_operations(cfg, root, pricing.as_ref())?;
     let OperationSelection {
@@ -2364,15 +2430,23 @@ pub(crate) fn tool_names_before_filtering(
     }
     let mut names: Vec<_> = selected.into_iter().map(|(_, name, _)| name).collect();
     if cfg.help_url.is_some() {
-        names.push(format!("{prefix}_help"));
+        names.push(OperationName {
+            name: format!("{prefix}_help"),
+            legacy: None,
+        });
     }
     Ok(names)
 }
 
-// Selection and collision naming depend on the entire sorted inventory.
-// Compatible named operations and their omissions belong to the same selection.
+#[derive(Debug)]
+pub(crate) struct OperationName {
+    pub name: String,
+    pub legacy: Option<String>,
+}
+
+// Collision naming depends on the entire sorted inventory.
 struct OperationSelection<'a> {
-    operations: Vec<(&'a Value, String, input::OperationInput)>,
+    operations: Vec<SelectedOperation<'a>>,
     issues: Vec<OperationIssue>,
 }
 
@@ -2443,18 +2517,15 @@ fn selected_operations<'a>(
             !issue.method.eq_ignore_ascii_case("GET") || !post_paths.contains(&issue.path)
         });
     }
-    let mut counts = BTreeMap::<String, usize>::new();
-    for (_, base, _) in &selected {
-        *counts.entry(base.clone()).or_default() += 1;
-    }
+    let help = cfg.help_url.as_ref().map(|_| format!("{prefix}_help"));
     Ok(OperationSelection {
-        operations: name_selected_operations(selected, &counts),
+        operations: name_selected_operations(selected, help)?,
         issues,
     })
 }
 
 // Filters precede collision counting and retain the most specific include anchor.
-fn selected_operation_base(cfg: &Config, op: &Value, prefix: &str) -> Option<String> {
+fn selected_operation_base(cfg: &Config, op: &Value, prefix: &str) -> Option<OperationName> {
     let path = op["path"].as_str().unwrap();
     let operation = format!(
         "{} {path}",
@@ -2484,44 +2555,107 @@ fn selected_operation_base(cfg: &Config, op: &Value, prefix: &str) -> Option<Str
     if !cfg.tags.is_empty() && !cfg.tags.iter().any(|t| tags.contains(t.as_str())) {
         return None;
     }
-    let suffix = slug(path.strip_prefix(anchored.unwrap_or("")).unwrap_or(path));
-    let base = format!(
-        "{prefix}_{}",
-        if suffix.is_empty() { "root" } else { &suffix }
-    );
-    Some(base)
+    let relative = path.strip_prefix(anchored.unwrap_or("")).unwrap_or(path);
+    let base = |suffix: String| {
+        format!(
+            "{prefix}_{}",
+            if suffix.is_empty() { "root" } else { &suffix }
+        )
+    };
+    let name = base(path_suffix(relative));
+    let original = base(slug(relative));
+    Some(OperationName {
+        legacy: (name != original).then_some(original),
+        name,
+    })
 }
 
-fn name_selected_operations<'a>(
-    selected: Vec<(&'a Value, String, input::OperationInput)>,
-    counts: &BTreeMap<String, usize>,
-) -> Vec<(&'a Value, String, input::OperationInput)> {
-    let mut seen = BTreeMap::<String, usize>::new();
-    let mut named = Vec::new();
-    for (op, base, input) in selected {
-        let method = op["method"].as_str().unwrap();
-        let name = if counts[&base] > 1 {
-            format!("{base}_{}", method.to_lowercase())
-        } else {
-            base
-        };
-        let count = seen.entry(name.clone()).or_default();
-        *count += 1;
-        let name = if *count > 1 {
-            format!("{name}_{count}")
-        } else {
-            name
-        };
-        named.push((op, name, input));
+type SelectedOperation<'a> = (&'a Value, OperationName, input::OperationInput);
+
+fn method_names<'a>(
+    selected: &'a [SelectedOperation<'_>],
+    base: impl Fn(&'a OperationName) -> &'a str,
+) -> Vec<String> {
+    let mut counts = BTreeMap::new();
+    for (_, names, _) in selected {
+        *counts.entry(base(names)).or_insert(0usize) += 1;
     }
-    named
+    let mut result = Vec::with_capacity(selected.len());
+    for (op, names, _) in selected {
+        let base = base(names);
+        let stem = if counts[base] > 1 {
+            format!("{base}_{}", op["method"].as_str().unwrap().to_lowercase())
+        } else {
+            base.to_owned()
+        };
+        result.push(stem);
+    }
+    result
+}
+
+fn number_duplicates(stems: &[String]) -> Vec<String> {
+    let mut seen = BTreeMap::new();
+    stems
+        .iter()
+        .map(|stem| {
+            let count = seen.entry(stem).or_insert(0usize);
+            *count += 1;
+            if *count == 1 {
+                stem.clone()
+            } else {
+                format!("{stem}_{count}")
+            }
+        })
+        .collect()
+}
+
+fn name_selected_operations(
+    mut selected: Vec<SelectedOperation<'_>>,
+    help: Option<String>,
+) -> Result<Vec<SelectedOperation<'_>>> {
+    // Reserve complete names before shortening so a method or numeric suffix
+    // cannot displace an existing selector, even if its owner sorts later.
+    let stems = method_names(&selected, |n| n.legacy.as_deref().unwrap_or(&n.name));
+    let original = number_duplicates(&stems);
+    let mut reserved: BTreeSet<_> = help.into_iter().collect();
+    for name in &original {
+        ensure!(
+            reserved.insert(name.clone()),
+            "duplicate generated tool names"
+        );
+    }
+    let shortened = if selected.iter().any(|(_, n, _)| n.legacy.is_some()) {
+        let compact = method_names(&selected, |n| &n.name);
+        let mut candidates = number_duplicates(&compact);
+        // An unchanged stem keeps its number even when a newly shortened
+        // path sorts ahead of it.
+        for (i, name) in candidates.iter_mut().enumerate() {
+            if compact[i] == stems[i] || !reserved.insert(name.clone()) {
+                name.clone_from(&original[i]);
+            }
+        }
+        candidates
+    } else {
+        Vec::new()
+    };
+    let mut candidates = shortened.into_iter();
+    for ((_, names, _), old) in selected.iter_mut().zip(original) {
+        if let Some(new) = candidates.next().filter(|new| new != &old) {
+            names.name = new;
+            names.legacy = Some(old);
+        } else {
+            names.name = old;
+            names.legacy = None;
+        }
+    }
+    Ok(selected)
 }
 
 fn operation_tool(
     cfg: &Config,
     root: &Value,
     op: &Value,
-    name: String,
+    names: OperationName,
     input: input::OperationInput,
     normalized: NormalizedPrice,
     credit_diagnostics: &mut credit_pricing::Diagnostics,
@@ -2531,7 +2665,7 @@ fn operation_tool(
         match credits.describe(&op["credit_pricing"], &op["pricing"]) {
             Ok(estimate) => Some(estimate),
             Err(reason) => {
-                credit_diagnostics.record(&name, reason);
+                credit_diagnostics.record(&names.name, reason);
                 None
             }
         }
@@ -2563,7 +2697,8 @@ fn operation_tool(
             ))
             .cloned(),
         image_limits: cfg.image_limits.clone(),
-        name,
+        name: names.name,
+        legacy_name: names.legacy,
         description: String::new(),
         description_rendering: Some(description_rendering),
         method: method.to_uppercase(),

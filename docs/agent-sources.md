@@ -312,7 +312,9 @@ bytes, and (for bundled imports) the accepted provider configuration.
 On startup, a listener restores its persisted registrations only when at least
 one of `provider_management_local` or `provider_management_remote` is enabled.
 Restored sources rebuild from their saved bytes and settings without network
-fetches. Records belonging to a different listener name fail restoration
+fetches. Listener [tool filters](configuration.md#source-selection-and-tool-filters)
+apply to the rebuilt inventory under the registration's `dyn_<name>__` prefix.
+Records belonging to a different listener name fail restoration
 without modifying the database.
 
 Operator CLI commands (stop `serve` before running `refresh` or `remove`):

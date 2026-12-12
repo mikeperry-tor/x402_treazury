@@ -487,10 +487,7 @@ async fn lonestar_routes_to_the_direct_challenge_resource_instead_of_the_redirec
     let document: Value =
         serde_json::from_str(include_str!("fixtures/lonestar_unified_openapi.json")).unwrap();
     let tools = catalog::build_tools(&cfg, &document, "lonestar").unwrap();
-    let rates = tools
-        .iter()
-        .find(|t| t.name == "lonestar_rates_rates")
-        .unwrap();
+    let rates = tools.iter().find(|t| t.name == "lonestar_rates").unwrap();
     assert_eq!(rates.path, "/rates/rates");
     let request = rates
         .route(

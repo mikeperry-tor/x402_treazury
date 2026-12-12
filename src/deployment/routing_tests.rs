@@ -149,7 +149,7 @@ fn research_desk_separates_health_and_preserves_registry_and_court_workflows() {
         ("openweb_waze_alerts_and_jams", "travel"),
         ("openweb_realtime_books_data_search", "web"),
         ("openweb_realtime_image_search_search", "web"),
-        ("openweb_reverse_image_search_reverse_image_search", "web"),
+        ("openweb_reverse_image_search", "web"),
         ("openweb_yelp_business_data_search", "travel"),
         ("openweb_yelp_business_data_business_details", "travel"),
         ("openweb_yelp_business_data_business_reviews", "travel"),
@@ -1221,4 +1221,130 @@ async fn all_unsupported_initial_source_publishes_empty_waiting_endpoints() {
             .unwrap_or("")
             .contains("omitted")
     );
+}
+
+#[test]
+fn original_suffixes_keep_routes_and_exclusions_ahead_of_the_fallback() {
+    let mut value = fixture();
+    value["sources"]["alias"]["send_tools"] = json!([
+        {"to":"exclude","tools":["hidden_hidden"]},
+        {"to":"two","tools":["read_read"]},
+        {"to":"one"}
+    ]);
+    value["servers"]["one"]["exclude_tools"] = json!(["vendor_rates_rat?s"]);
+    let authored = config(&value);
+    let listeners = EffectiveBindings::resolve(&authored)
+        .unwrap()
+        .listeners(&authored);
+    let source = Source::from_document(
+        "alias",
+        toml::from_str("prefix='vendor'\nbase_url='https://example.com'").unwrap(),
+        std::sync::Arc::new(json!({"operations":[
+            {"method":"GET","path":"/hidden/hidden"},
+            {"method":"GET","path":"/rates/rates"},
+            {"method":"GET","path":"/read/read"},
+            {"method":"GET","path":"/other"}
+        ]})),
+    )
+    .unwrap()
+    .with_send_tools("alias", authored.sources["alias"].send_tools.clone())
+    .unwrap();
+    let sources = BTreeMap::from([("alias".into(), source)]);
+    for (name, expected) in [("one", "vendor_other"), ("two", "vendor_read")] {
+        let inventory =
+            listener_tool_inventory(name, &listeners[name], &sources, &BTreeMap::new(), false)
+                .unwrap();
+        assert!(inventory.unmatched.is_empty());
+        assert_eq!(inventory.tools.len(), 1);
+        assert_eq!(inventory.tools[0].1.name, expected);
+    }
+}
+
+#[test]
+fn shortening_cannot_override_an_explicit_exclusion_with_a_new_wildcard_match() {
+    let tools = catalog::build_tools(
+        &Default::default(),
+        &json!({"operations":[
+            {"path":"/rates","method":"get"}, {"path":"/rates/rates","method":"post"}
+        ]}),
+        "api",
+    )
+    .unwrap();
+    let post = tools.iter().find(|tool| tool.method == "POST").unwrap();
+    let routes = rules(json!([
+        {"to":"one","tools":["*_post"]},
+        {"to":"exclude","tools":["rates_rates"]},
+        {"to":"two"}
+    ]));
+    let compiled = CompiledRules::new(&routes, "api").unwrap();
+    let decision = compiled.tool_decision(post);
+    assert!(decision.excluded && decision.targets.is_empty());
+    assert_eq!(decision.selector, Some("rates_rates"));
+    assert_eq!(decision.suffix, "rates_post");
+    let routes = rules(json!([{"to":"one","tools":["rates_post"]},{"to":"exclude"}]));
+    let compiled = CompiledRules::new(&routes, "api").unwrap();
+    assert_eq!(compiled.tool_decision(post).targets, ["one"]);
+}
+
+#[test]
+fn listener_suppresses_names_reserved_by_another_source_after_shortening() {
+    let make_source = |id: &str, operations: Value| {
+        Source::from_document(
+            id,
+            toml::from_str("prefix='api'\nbase_url='https://example.com'").unwrap(),
+            std::sync::Arc::new(json!({"operations":operations})),
+        )
+        .unwrap()
+    };
+    let sources = BTreeMap::from([
+        (
+            "a".into(),
+            make_source(
+                "a",
+                json!([
+                    {"path":"/rates","method":"get"}, {"path":"/rates/rates","method":"post"}
+                ]),
+            ),
+        ),
+        (
+            "b".into(),
+            make_source(
+                "b",
+                json!([
+                    {"path":"/rates_post","method":"get"}, {"path":"/rates_post/rates_post","method":"get"}
+                ]),
+            ),
+        ),
+    ]);
+    let mut listener = config(&fixture()).servers.remove("one").unwrap();
+    listener.include_tools = vec!["api_rates_post".into()];
+    let mut filtered = sources.clone();
+    let mut settings = filtered["b"].config.clone();
+    settings.include_tools = vec!["api_*_post".into()];
+    let filtered_b = Source::from_document(
+        "b",
+        settings,
+        std::sync::Arc::new(json!({"operations":[
+            {"path":"/rates_post","method":"get"}, {"path":"/rates_post/rates_post","method":"get"},
+            {"path":"/other_post","method":"get"}
+        ]})),
+    )
+    .unwrap();
+    assert_eq!(filtered_b.tools.len(), 1);
+    assert_eq!(filtered_b.tools[0].path, "/other_post");
+    filtered.insert("b".into(), filtered_b);
+    for sources in [sources, filtered] {
+        for order in [["a", "b"], ["b", "a"]] {
+            listener.sources = order.into_iter().map(str::to_owned).collect();
+            assert!(
+                listener_tool_inventory("one", &listener, &sources, &BTreeMap::new(), false)
+                    .is_err()
+            );
+            let serving =
+                listener_tool_inventory("one", &listener, &sources, &BTreeMap::new(), true)
+                    .unwrap();
+            assert!(serving.tools.is_empty());
+            assert_eq!(serving.conflicts, ["api_rates_post"]);
+        }
+    }
 }

@@ -196,8 +196,32 @@ impl<'a> CompiledRules<'a> {
                 .collect::<Result<_>>()?,
         })
     }
+    pub fn tool_decision<'b>(&'b self, tool: &'b ToolSpec) -> Decision<'b> {
+        let current = self.decision(&tool.name);
+        let Some(old) = &tool.legacy_name else {
+            return current;
+        };
+        let original = self.decision(old);
+        // A newly matching assignment cannot override an explicit exclusion
+        // on the original name. A catch-all still yields to a named rule.
+        if original.rule_index < current.rule_index
+            || (original.excluded && original.selector.is_some() && !current.excluded)
+        {
+            Decision {
+                suffix: current.suffix,
+                ..original
+            }
+        } else {
+            current
+        }
+    }
+
+    fn suffix<'b>(&self, name: &'b str) -> &'b str {
+        name.strip_prefix(&self.prefix).unwrap_or(name)
+    }
+
     pub fn decision<'b>(&'b self, name: &'b str) -> Decision<'b> {
-        let suffix = name.strip_prefix(&self.prefix).unwrap_or(name);
+        let suffix = self.suffix(name);
         for (index, rule) in self.rules.iter().enumerate() {
             let matched = self.patterns[index].iter().position(|p| p.is_match(suffix));
             if rule.tools.is_none() || matched.is_some() {
@@ -225,11 +249,12 @@ impl<'a> CompiledRules<'a> {
         let mut notices = Vec::new();
         let suffixes: Vec<_> = tools
             .iter()
-            .map(|tool| tool.name.strip_prefix(&self.prefix).unwrap_or(&tool.name))
+            .flat_map(|tool| std::iter::once(&tool.name).chain(&tool.legacy_name))
+            .map(|name| self.suffix(name))
             .collect();
         let mut wins = vec![0; self.rules.len()];
         for tool in tools {
-            wins[self.decision(&tool.name).rule_index] += 1;
+            wins[self.tool_decision(tool).rule_index] += 1;
         }
         for (index, rule) in self.rules.iter().enumerate() {
             for (selector, regex) in rule.tools.iter().flatten().zip(&self.patterns[index]) {
@@ -304,7 +329,7 @@ impl Deployment {
             let prefix = format!("{}_", source.config.prefix.as_deref().unwrap());
             let mut decisions = Vec::new();
             for tool in &source.tools {
-                let decision = compiled.as_ref().map(|rules| rules.decision(&tool.name));
+                let decision = compiled.as_ref().map(|rules| rules.tool_decision(tool));
                 let targets: Vec<_> = match &decision {
                     Some(d) => d.targets.to_vec(),
                     None => self

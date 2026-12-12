@@ -149,6 +149,7 @@ fn listener_management_tools(listener: &ListenerConfig) -> Vec<rmcp::model::Tool
 
 #[derive(Clone)]
 struct Source {
+    legacy_bindings: Vec<catalog::LegacyBinding>,
     send_tools: Option<Vec<SendToolsRule>>,
     config: Config,
     document: std::sync::Arc<serde_json::Value>,
@@ -2233,7 +2234,11 @@ struct ListenerInventory {
 
 impl Source {
     // One transient assignment/tag view feeds publication and selector diagnostics.
-    fn listener_tools(&self, name: &str, listener: &ListenerConfig) -> Result<Vec<&ToolSpec>> {
+    fn listener_tools(
+        &self,
+        name: &str,
+        listener: &ListenerConfig,
+    ) -> Result<(Vec<&ToolSpec>, Vec<&str>)> {
         let operations = if listener.tags.is_empty() && listener.exclude_tags.is_empty() {
             Vec::new()
         } else {
@@ -2244,29 +2249,108 @@ impl Source {
             .as_ref()
             .map(|rules| routing::CompiledRules::new(rules, self.config.prefix.as_deref().unwrap()))
             .transpose()?;
-        Ok(self
+        let assigned =
+            |decision: routing::Decision<'_>| decision.targets.iter().any(|target| target == name);
+        let matches_tags = |path: &str, method: &str| {
+            catalog::matches_path_tags(
+                &operations,
+                path,
+                method,
+                &listener.tags,
+                &listener.exclude_tags,
+            )
+        };
+        let tools = self
             .tools
             .iter()
             .filter(|tool| {
-                routing.as_ref().is_none_or(|rules| {
-                    rules
-                        .decision(&tool.name)
-                        .targets
-                        .iter()
-                        .any(|target| target == name)
-                }) && catalog::matches_operation_tags(
-                    &operations,
-                    tool,
-                    &listener.tags,
-                    &listener.exclude_tags,
-                )
+                routing
+                    .as_ref()
+                    .is_none_or(|rules| assigned(rules.tool_decision(tool)))
+                    && matches_tags(&tool.path, &tool.method)
             })
-            .collect())
+            .collect();
+        let reserved = self
+            .legacy_bindings
+            .iter()
+            .filter(|old| {
+                routing
+                    .as_ref()
+                    .is_none_or(|rules| assigned(rules.decision(&old.name)))
+                    && matches_tags(&old.path, &old.method)
+            })
+            .map(|old| old.name.as_str())
+            .collect();
+        Ok((tools, reserved))
+    }
+}
+
+enum AvailableTool<'a> {
+    Single(String, &'a ToolSpec),
+    Conflict(BTreeSet<String>),
+}
+impl AvailableTool<'_> {
+    fn conflict(&mut self, server: &str, name: &str, source: &str, omit: bool) -> Result<()> {
+        ensure!(omit, "server {server}: duplicate tool {name}");
+        match self {
+            Self::Conflict(owners) => {
+                owners.insert(source.to_owned());
+            }
+            Self::Single(first, _) => {
+                *self = Self::Conflict(BTreeSet::from([first.clone(), source.to_owned()]));
+            }
+        }
+        Ok(())
+    }
+
+    fn matches(&self, name: &str, pattern: &Regex, exclusion: bool) -> bool {
+        match self {
+            Self::Single(_, tool) => tool.matches_selector(pattern, exclusion),
+            Self::Conflict(_) => pattern.is_match(name),
+        }
     }
 }
 
 // Keep ambiguous names in the inventory until selectors have been validated.
 // Serving omits every owner, so completion order cannot select a provider/payer.
+fn available_listener_tools<'a>(
+    name: &str,
+    server: &ListenerConfig,
+    sources: &'a BTreeMap<String, Source>,
+    unavailable: &BTreeMap<String, String>,
+    omit_conflicts: bool,
+) -> Result<BTreeMap<String, AvailableTool<'a>>> {
+    let mut legacy_names = Vec::new();
+    let mut available: BTreeMap<String, AvailableTool<'_>> = BTreeMap::new();
+    for source in &server.sources {
+        if unavailable.contains_key(source) {
+            continue;
+        }
+        let (tools, reserved) = sources[source].listener_tools(name, server)?;
+        legacy_names.extend(reserved.into_iter().map(|old| (source, old)));
+        for tool in tools {
+            match available.entry(tool.name.clone()) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(AvailableTool::Single(source.clone(), tool));
+                }
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    entry
+                        .get_mut()
+                        .conflict(name, &tool.name, source, omit_conflicts)?;
+                }
+            }
+        }
+    }
+    // Overlapping source prefixes must not transfer an existing listener
+    // selector to a different source when its original owner is renamed.
+    for (source, old) in legacy_names {
+        if let Some(binding) = available.get_mut(old) {
+            binding.conflict(name, old, source, omit_conflicts)?;
+        }
+    }
+    Ok(available)
+}
+
 fn listener_tool_inventory(
     name: &str,
     server: &ListenerConfig,
@@ -2274,47 +2358,19 @@ fn listener_tool_inventory(
     unavailable: &BTreeMap<String, String>,
     omit_conflicts: bool,
 ) -> Result<ListenerInventory> {
-    enum AvailableTool<'a> {
-        Single(String, &'a ToolSpec),
-        Conflict(BTreeSet<String>),
-    }
-    let mut available: BTreeMap<String, AvailableTool<'_>> = BTreeMap::new();
+    let mut available =
+        available_listener_tools(name, server, sources, unavailable, omit_conflicts)?;
     let incomplete = server.sources.iter().any(|id| unavailable.contains_key(id));
-    for source in &server.sources {
-        if unavailable.contains_key(source) {
-            continue;
-        }
-        for tool in sources[source].listener_tools(name, server)? {
-            match available.entry(tool.name.clone()) {
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(AvailableTool::Single(source.clone(), tool));
-                }
-                std::collections::btree_map::Entry::Occupied(mut entry) => {
-                    ensure!(
-                        omit_conflicts,
-                        "server {name}: duplicate tool {}",
-                        tool.name
-                    );
-                    match entry.get_mut() {
-                        AvailableTool::Conflict(owners) => {
-                            owners.insert(source.clone());
-                        }
-                        AvailableTool::Single(first, _) => {
-                            let owners = BTreeSet::from([first.clone(), source.clone()]);
-                            entry.insert(AvailableTool::Conflict(owners));
-                        }
-                    }
-                }
-            }
-        }
-    }
     let mut unmatched = Vec::new();
     let mut compile = |selectors: &[String], setting| -> Result<Vec<Regex>> {
         selectors
             .iter()
             .map(|text| {
                 let re = pattern(text)?;
-                if !available.keys().any(|n| re.is_match(n)) {
+                if !available
+                    .iter()
+                    .any(|(name, binding)| binding.matches(name, &re, setting == "exclude_tools"))
+                {
                     if setting == "include_tools"
                         && !omit_conflicts
                         && !incomplete
@@ -2336,9 +2392,9 @@ fn listener_tool_inventory(
     };
     let include = compile(&server.include_tools, "include_tools")?;
     let exclude = compile(&server.exclude_tools, "exclude_tools")?;
-    available.retain(|name, _| {
+    available.retain(|name, binding| {
         (include.is_empty() || include.iter().any(|p| p.is_match(name)))
-            && !exclude.iter().any(|p| p.is_match(name))
+            && !exclude.iter().any(|p| binding.matches(name, p, true))
     });
     let mut conflicts = Vec::new();
     let mut reserved_sources = BTreeSet::new();

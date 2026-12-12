@@ -815,6 +815,7 @@ impl Source {
             elapsed_ms = generation_started.elapsed().as_millis() as u64, "Catalog generation finished");
         Ok(Self {
             send_tools: None,
+            legacy_bindings: built.legacy_bindings,
             tools,
             issues,
             override_issues: built.override_issues,

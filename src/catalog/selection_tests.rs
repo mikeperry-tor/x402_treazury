@@ -54,7 +54,7 @@ fn operation_filters_precede_collision_counts_and_preserve_payloads() {
     assert_eq!(
         selected
             .into_iter()
-            .map(|(op, name, _)| (op, name))
+            .map(|(op, name, _)| (op, name.name))
             .collect::<Vec<_>>(),
         vec![(&expected, "api_root".into())]
     );
@@ -77,7 +77,7 @@ fn stable_inventory_order_resolves_base_method_and_duplicate_collisions() {
     assert_eq!(
         selected
             .into_iter()
-            .map(|(op, name, _)| (op, name))
+            .map(|(op, name, _)| (op, name.name))
             .collect::<Vec<_>>(),
         vec![
             (&root_op, "api_root".into()),
@@ -98,7 +98,7 @@ fn stable_inventory_order_resolves_base_method_and_duplicate_collisions() {
     assert_eq!(
         selected
             .into_iter()
-            .map(|(op, name, _)| (op, name))
+            .map(|(op, name, _)| (op, name.name))
             .collect::<Vec<_>>(),
         vec![
             (&root_op, "api_root".into()),
@@ -150,4 +150,147 @@ fn compiler_validates_credit_settings_before_projecting_a_malformed_catalog() {
     };
     let error = build_catalog_inner(&cfg, &json!({"paths":[]}), "api").unwrap_err();
     assert!(error.is::<ToolConfigurationError>());
+}
+
+#[test]
+fn consecutive_duplicate_path_segments_collapse_without_altering_other_names() {
+    let cases = [
+        (
+            "/reverse-image-search/reverse-image-search",
+            "api_reverse_image_search",
+        ),
+        ("/rates/rates", "api_rates"),
+        ("/a/a/a", "api_a"),
+        ("/Foo-Bar/foo_bar", "api_foo_bar"),
+        ("/v1/asset/{asset}/vrp", "api_asset_vrp"),
+        ("/a/b/a", "api_a_b_a"),
+        (
+            "/realtime-image-search/search",
+            "api_realtime_image_search_search",
+        ),
+        ("/intent/{intent_id}/match", "api_intent_intent_id_match"),
+        ("/c//c", "api_c"),
+        ("/d/---/d", "api_d"),
+        ("/v1", "api_root"),
+    ];
+    let ops: Vec<Value> = cases
+        .iter()
+        .map(|(path, _)| json!({"path": path, "method": "get"}))
+        .collect();
+    let cfg = Config {
+        include: vec!["/v1".into(), "".into()],
+        ..Default::default()
+    };
+    let operations = project_operations(&cfg, &json!({"operations": ops}), None).unwrap();
+    let OperationSelection {
+        operations: selected,
+        issues,
+    } = selected_operations(&cfg, &operations, "api").unwrap();
+    assert!(issues.is_empty());
+    let actual: BTreeMap<&str, &str> = selected
+        .iter()
+        .map(|(op, name, _)| (op["path"].as_str().unwrap(), name.name.as_str()))
+        .collect();
+    for (path, expected) in cases {
+        assert_eq!(actual.get(path).copied(), Some(expected), "path {path}");
+    }
+}
+
+#[test]
+fn deduplicated_path_collisions_disambiguate_deterministically() {
+    let root = json!({"operations": [
+        {"path": "/rates", "method": "get"},
+        {"path": "/rates/rates", "method": "get"},
+        {"path": "/rates/rates", "method": "post"},
+    ]});
+    let operations = project_operations(&Config::default(), &root, None).unwrap();
+    let OperationSelection {
+        operations: selected,
+        issues,
+    } = selected_operations(&Config::default(), &operations, "api").unwrap();
+    assert!(issues.is_empty());
+    let names: Vec<(&str, &str, &str)> = selected
+        .iter()
+        .map(|(op, name, _)| {
+            (
+                op["path"].as_str().unwrap(),
+                op["method"].as_str().unwrap(),
+                name.name.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            ("/rates", "get", "api_rates_get"),
+            ("/rates/rates", "post", "api_rates_post"),
+        ]
+    );
+}
+
+#[test]
+fn shortening_cannot_reassign_an_exact_selector_to_another_method() {
+    let cfg = Config {
+        include_tools: vec!["api_rates_post".into()],
+        ..Default::default()
+    };
+    let root = json!({"operations":[
+        {"path":"/rates", "method":"get"},
+        {"path":"/rates/rates", "method":"post"},
+        {"path":"/rates_post", "method":"get"}
+    ]});
+    let tools = build_tools(&cfg, &root, "api").unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].method, "GET");
+    assert_eq!(tools[0].path, "/rates_post");
+}
+
+#[test]
+fn final_names_reserve_numeric_suffixes_and_the_help_tool() {
+    let cfg = Config {
+        help_url: Some("https://example.com/guide".into()),
+        ..Default::default()
+    };
+    let root = json!({"operations":[
+        {"path":"/rates", "method":"get"},
+        {"path":"/rates/rates", "method":"get"},
+        {"path":"/rates/get/2", "method":"get"},
+        {"path":"/help/help", "method":"get"}
+    ]});
+    let tools = build_tools(&cfg, &root, "api").unwrap();
+    let paths: BTreeMap<_, _> = tools
+        .iter()
+        .map(|t| (t.name.as_str(), t.path.as_str()))
+        .collect();
+    assert_eq!(paths.len(), 5);
+    assert_eq!(paths["api_rates_get_2"], "/rates/get/2");
+    assert_eq!(paths["api_rates_rates"], "/rates/rates");
+    assert_eq!(paths["api_help"], "https://example.com/guide");
+    assert_eq!(paths["api_help_help"], "/help/help");
+}
+
+#[test]
+fn exclusions_follow_original_collision_suffixes_after_shortening() {
+    let root = json!({"operations":[
+        {"path":"/v1/item/item", "method":"get"},
+        {"path":"/v1/item_item", "method":"get"},
+        {"path":"/v1/other", "method":"get"}
+    ]});
+    let cfg = Config {
+        include: vec!["/v1".into()],
+        exclude_tools: vec!["api_item_item_get*".into()],
+        ..Default::default()
+    };
+    let tools = build_tools(&cfg, &root, "api").unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].path, "/v1/other");
+}
+
+#[test]
+fn unrelated_shortening_does_not_hide_an_ambiguous_catalog() {
+    let root = json!({"paths":{
+        "/a-b":{"get":{}}, "/a_b":{"get":{}}, "/a_b_get_2":{"get":{}},
+        "/rates/rates":{"get":{}}
+    }});
+    assert!(build_tools(&Config::default(), &root, "api").is_err());
 }

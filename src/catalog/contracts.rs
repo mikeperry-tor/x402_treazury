@@ -72,6 +72,7 @@ pub struct OperationIssue {
 }
 #[derive(Clone, Debug, Default)]
 pub struct CatalogBuild {
+    pub(crate) legacy_bindings: Vec<super::LegacyBinding>,
     pub tools: Vec<ToolSpec>,
     pub issues: Vec<OperationIssue>,
     pub selection_notices: Vec<SelectionNotice>,

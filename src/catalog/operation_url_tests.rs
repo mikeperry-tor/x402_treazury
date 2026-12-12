@@ -61,7 +61,7 @@ fn operation_urls_preserve_identity_and_route_each_service_with_original_argumen
         );
     }
     for (name, expected) in [
-        ("api_rates_rates", "HTTPS://rates.example.com/rates"),
+        ("api_rates", "HTTPS://rates.example.com/rates"),
         ("api_fallback", "https://gateway.example.com/api/fallback"),
     ] {
         let tool = tools.iter().find(|t| t.name == name).unwrap();

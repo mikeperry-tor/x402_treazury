@@ -381,7 +381,7 @@ allow_catalog_failure = true
 extends = "../../providers/lonestar.toml"
 send_tools = [
   { to = "exclude", tools = [
-    "read_read", # StableEnrich Firecrawl supplies rendered page and PDF reads.
+    "read", # StableEnrich Firecrawl supplies rendered page and PDF reads.
     "sanctions_screen", # Superseded by AgOSINT sanctions: dated OFAC/EU/UK evidence versus OFAC only; $0.015 versus $0.05.
     "funding_extremes", # Same-price subset of funding_rates; ranks the same asset/venue rates.
     "funding_signal", # Same-price signal already included in funding_rates.
@@ -425,7 +425,7 @@ send_tools = [
   { to = "business", tools = [
     "bundle_*",
     "earnings_calendar",
-    "funds_funds",
+    "funds",
     "insider_trades",
     "pharma_catalysts",
   ] },
@@ -437,21 +437,21 @@ send_tools = [
     "agri_report",
     "asia_pulse",
     "capitol_trades",
-    "conflict_conflict",
-    "consumer_consumer",
-    "energy_energy",
+    "conflict",
+    "consumer",
+    "energy",
     "europe_pulse",
     "geo_risk",
     "govedge_*",
     "grid_*",
-    "hazard_hazard",
-    "labor_labor",
+    "hazard",
+    "labor",
     "latam_report",
     "lease_report", # Offshore Gulf oil/gas lease-sale and block data.
     "mena_pulse",
-    "minerals_minerals",
-    "news_news",
-    "sovereign_sovereign",
+    "minerals",
+    "news",
+    "sovereign",
     "spark_power",
     "supply_report",
     "weather_forecast", # Date-specific ensemble probabilities for ten US cities; complements Otto's global current/5-day weather.
@@ -727,7 +727,7 @@ send_tools = [
   { to = "web", tools = [
     "realtime_books_data_search",
     "realtime_image_search_search",
-    "reverse_image_search_reverse_image_search",
+    "reverse_image_search",
   ] },
   { to = "exclude" },
 ]

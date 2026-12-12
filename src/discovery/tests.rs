@@ -4177,3 +4177,24 @@ async fn bootstrap_demand_starts_only_at_restored_dynamic_or_valid_raw_invocatio
     drop(store);
     owner.await.unwrap();
 }
+
+#[tokio::test]
+async fn restored_registration_respects_uncollapsed_listener_exclusion() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("registry.sqlite");
+    let m = manager(Some(file.clone())).await;
+    let mut doc = spec();
+    doc["paths"] = json!({"/rates/rates":{"get":{}}, "/other":{"get":{}}});
+    register_spec(&m, "writer", "example", "rates.json", doc)
+        .await
+        .unwrap();
+    assert_eq!(m.catalog.read().views["writer"].len(), 2);
+    drop(m);
+    let mut configured = listeners(true);
+    configured.get_mut("writer").unwrap().exclude_tools = vec!["dyn_example__rates_rates".into()];
+    let restored = manager_with(with_registry(configured, Some(file))).await;
+    let snapshot = restored.catalog.read();
+    let tools = &snapshot.views["writer"];
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].tool.name, "dyn_example__other");
+}

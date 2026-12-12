@@ -226,9 +226,13 @@ covers its finite `max_api_payment_usdc`, serving logs one `INFO` line:
   `WARN`. The inventory accounts for filters and tool-name collisions.
   Unmatched exclusions log at `INFO`.
 - **Ambiguous tool names:** If two sources on the same listener provide the
-  same name and that name passes the listener's filters, serving omits every
-  binding of the name. The listener lists the names in MCP instructions and
-  logs a `WARN` when the omission is published (immediately on listeners with
+  same name, or one publishes a name reserved by the other before segment
+  collapse, the listener treats that name as ambiguous. Each source reserves
+  the original names its filters and routing rules would send to the listener,
+  even if a filter drops the shorter name. If an ambiguous name passes the
+  listener's filters, serving omits every binding of the name. The listener
+  lists the names in MCP instructions and logs a `WARN` when the omission is
+  published (immediately on listeners with
   `wait_for_catalogs = false`, or once catalogs settle on waiting listeners).
   Calls already in flight finish with their active binding.
 - **Reserved tool names:** A provider tool in the `x402_treazury_` namespace
@@ -315,7 +319,22 @@ Version-1 deployment files define top-level `sources`, `wallets`, and
   suffixes.
 - **`include_tools` and `exclude_tools`:** Match generated tool names using
   case-sensitive `*` and `?` patterns after path, operation, and tag filtering,
-  so excluding a tool never renames its siblings. Exclusions take precedence.
+  so excluding a tool never renames its siblings. Generated names strip the
+  longest matching `include` anchor, slug each `/` path segment, and collapse
+  consecutive identical segments (so `/rates/rates` becomes `<prefix>_rates`
+  and `/v1/asset/{asset}/vrp` under `/v1` becomes `<prefix>_asset_vrp`) before
+  collision suffixes apply. Each source reserves its help tool name and the
+  names generated without collapsing segments, including method and numeric
+  suffixes. If the shorter name is taken, the operation keeps its original
+  name. The compiler rejects catalogs that already have duplicate names
+  before shortening.
+- **Upgrading tool selectors:** Check the published names before updating
+  `include_tools`, `recommended_tools`, `send_tools`, overrides, and callers.
+  For example, use `lonestar_rates` for `/rates/rates`. Source and listener
+  `exclude_tools` patterns match both the published name and the name
+  generated without collapsing segments. This also applies to restored
+  registrations.
+  Exclusions take precedence. Only the published name is callable.
   Help tools participate in name filters. Strict inspection rejects unknown
   exact inclusions and empty selections (unmatched wildcards warn); serving and
   warming report missing selections as reduced coverage and log unmatched
@@ -754,11 +773,17 @@ send_tools = [
 - **Pattern matching:** Selectors use case-sensitive `*` and `?` against
   generated names with the resolved `<prefix>_` stripped once (for prefix
   `locus`, `locus_locus_zoning` matches `locus_zoning`, `locus_list` matches
-  `list`, and `locus_help` matches `help`). Callable names are unchanged.
+  `list`, and `locus_help` matches `help`). Each rule checks both forms of the
+  name described under [tool filters](#source-selection-and-tool-filters).
+  For example, `rates_rates` and `rates` both match `lonestar_rates` for
+  `/rates/rates`.
 - **Evaluation order:** Source compatibility, path, operation, and tag filters,
-  and recommendation opt-in run first. The first matching rule consumes each
-  surviving tool (sending it to every listed endpoint or excluding it). Later
-  rules cannot reclaim a consumed tool. Every non-exclude target in any rule
+  and recommendation opt-in run first. The first matching rule across both
+  names sends the tool to every listed endpoint or excludes it. One exception
+  protects existing exclusions. If the first rule matching the uncollapsed
+  name explicitly excludes it with a `tools` selector, an earlier assignment
+  matching only the shorter name cannot expose it. A catch-all exclusion
+  still yields to an explicit assignment. Every non-exclude target in any rule
   establishes a potential binding for wallet resolution and startup
   dependencies; an exclusion-only source adds no endpoint bindings.
 - **Validation and diagnostics:** Strict inspection rejects missing exact

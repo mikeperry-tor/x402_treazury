@@ -77,11 +77,12 @@ pub(super) fn build(
     // tools in the registration's namespace.
     let prefix = format!("{canonical}_");
     for tool in &mut built.tools {
-        let suffix = tool
-            .name
-            .strip_prefix(&prefix)
-            .context("provider tool prefix mismatch")?;
-        tool.name = format!("{dynamic}{suffix}");
+        for name in std::iter::once(&mut tool.name).chain(&mut tool.legacy_name) {
+            let suffix = name
+                .strip_prefix(&prefix)
+                .context("provider tool prefix mismatch")?;
+            *name = format!("{dynamic}{suffix}");
+        }
     }
     built.render_descriptions();
     Ok((built, settings.instructions_text))

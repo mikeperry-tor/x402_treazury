@@ -903,3 +903,17 @@ async fn accepted_provider_persists_resolved_override_fields() {
         "Read records. Billed per record."
     );
 }
+
+#[test]
+fn curated_import_reprefixes_uncollapsed_exclusions() {
+    let mut doc = document();
+    doc["paths"]["/v1/rates/rates"] = json!({"get":{}});
+    let built = import::build(&curated_candidate("custom"), doc.to_string().as_bytes()).unwrap();
+    let mut configured = listeners(true);
+    let listener = configured.get_mut("writer").unwrap();
+    listener.exclude_tools = vec!["dyn_custom__rates_rates".into()];
+    let visible = import::visible_tools(&built, listener).unwrap();
+    assert_eq!(built.tools.len(), 3);
+    assert_eq!(visible.len(), 2);
+    assert!(visible.iter().all(|tool| tool.path != "/v1/rates/rates"));
+}

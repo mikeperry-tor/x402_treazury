@@ -137,16 +137,17 @@ pub async fn fixture_fetch(
     crate::discovery_relay::document::read(&crate::payment::PaidClient::unsigned(), &options).await
 }
 
-pub fn matches(name: &str, include: &[String], exclude: &[String]) -> Result<bool> {
-    let any = |patterns: &[String]| -> Result<bool> {
+fn matches(tool: &ToolSpec, include: &[String], exclude: &[String]) -> Result<bool> {
+    let any = |patterns: &[String], exclusion: bool| -> Result<bool> {
         for p in patterns {
-            if crate::deployment::pattern(p)?.is_match(name) {
+            let pattern = crate::deployment::pattern(p)?;
+            if tool.matches_selector(&pattern, exclusion) {
                 return Ok(true);
             }
         }
         Ok(false)
     };
-    Ok((include.is_empty() || any(include)?) && !any(exclude)?)
+    Ok((include.is_empty() || any(include, false)?) && !any(exclude, true)?)
 }
 /// Readable default; collision suffixes are allocated under the registration lock.
 pub(super) fn default_source_name(spec_url: &str) -> String {
@@ -284,7 +285,7 @@ pub(super) fn visible_tools<'a>(
             if !tags_match {
                 return None;
             }
-            match matches(&tool.name, &listener.include_tools, &listener.exclude_tools) {
+            match matches(tool, &listener.include_tools, &listener.exclude_tools) {
                 Ok(true) => Some(Ok(tool)),
                 Ok(false) => None,
                 Err(error) => Some(Err(error)),
@@ -452,17 +453,13 @@ fn selected_tools(c: &Candidate, root: &Value) -> Result<(catalog::CatalogBuild,
     built.tools = built
         .tools
         .into_iter()
-        .filter_map(|t| {
-            match matches(
-                &t.name,
-                &c.selection.include_tools,
-                &c.selection.exclude_tools,
-            ) {
+        .filter_map(
+            |t| match matches(&t, &c.selection.include_tools, &c.selection.exclude_tools) {
                 Ok(true) => Some(Ok(t)),
                 Ok(false) => None,
                 Err(e) => Some(Err(e)),
-            }
-        })
+            },
+        )
         .collect::<Result<Vec<_>>>()?;
     Ok((built, None))
 }

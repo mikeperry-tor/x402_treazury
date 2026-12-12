@@ -100,7 +100,7 @@
   },
   {
     "id": "sweep_lonestar",
-    "tool": "lonestar_rates_rates",
+    "tool": "lonestar_rates",
     "arguments": {},
     "reserve_usdc": "0.20"
   },
