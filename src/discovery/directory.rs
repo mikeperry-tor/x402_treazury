@@ -7,8 +7,8 @@ use std::sync::OnceLock;
 
 pub const BASE: &str = "https://x402-list.com/api/v1";
 pub const AGENTS_TRUST_BASE: &str = "https://api.agents-trust.com";
-pub const SEARCH: &str = "x402_treazury_providers_search_remote";
-pub const DETAILS: &str = "x402_treazury_provider_details_remote";
+pub const SEARCH: &str = "x402_treazury_providers_search";
+pub const DETAILS: &str = "x402_treazury_provider_details";
 const AGENTS_TRUST_QUERY_MAX_CHARS: usize = 300;
 const AGENTS_TRUST_QUERY_MIN_ALPHANUMERIC: usize = 2;
 const AGENTS_TRUST_MAX_RESULTS: u64 = 5;

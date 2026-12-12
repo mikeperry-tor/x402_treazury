@@ -55,7 +55,7 @@ Authority boundaries:
 - **Directory selection:** `coinbase` searches both curated and non-curated
   Coinbase resources; `coinbase_curated` restricts the same search to curated
   resources. Leaving `remote_provider_directories = []` with
-  `provider_management_remote = true` omits `x402_treazury_providers_search_remote`
+  `provider_management_remote = true` omits `x402_treazury_providers_search`
   and `x402_list_id` lookups while keeping `base_url`, `documentation_url`, and
   `providers_add_remote` available.
 - **Obsolete keys:** The retired keys `source_management` and
@@ -74,8 +74,8 @@ rules. This table shows the built-ins' short names.
 | `tool_call` | `discover_on_demand` or either provider-management flag | Invokes a callable `tool_id` with `arguments`, applying normal payment caps and filters. |
 | `providers_list_local` | `provider_management_local` | Lists or searches bundled provider definitions offline (`q`, `page`, `per_page`). |
 | `providers_add_local` | `provider_management_local` | Registers a bundled provider by exact `provider_id` and optional `name`. |
-| `providers_search_remote` | `provider_management_remote` plus nonempty `remote_provider_directories` | Queries every selected remote directory concurrently (`q`, `limit`, `max_price_usd`). |
-| `provider_details_remote` | `provider_management_remote` | Checks bundled matches, then probes `base_url`, reads `documentation_url`, or looks up `x402_list_id` (requires `x402-list`). |
+| `providers_search` | `provider_management_remote` plus nonempty `remote_provider_directories` | Queries every selected remote directory concurrently (`q`, `limit`, `max_price_usd`). |
+| `provider_details` | `provider_management_remote` | Checks bundled matches, then probes `base_url`, reads `documentation_url`, or looks up `x402_list_id` (requires `x402-list`). |
 | `providers_add_remote` | `provider_management_remote` | Registers a public HTTPS OpenAPI 3 JSON specification by `spec_url` and optional `name`. |
 | `raw_call` | `raw_url_calls` | Calls a documented public HTTPS URL (`method`, `url`, optional `query`, `headers`, and JSON `body`). |
 
@@ -86,8 +86,8 @@ Recommended agent workflow:
    before spending on remote directories, and add matches with
    `x402_treazury_providers_add_local`.
 3. If no bundled provider covers the need, search remote directories with
-   `x402_treazury_providers_search_remote`.
-4. Inspect a candidate with `x402_treazury_provider_details_remote`
+   `x402_treazury_providers_search`.
+4. Inspect a candidate with `x402_treazury_provider_details`
    (`x402_list_id`, `base_url`, or `documentation_url`) to find its OpenAPI
    spec or usage guide.
 5. Register a discovered OpenAPI 3 spec with
@@ -130,7 +130,7 @@ direct-swap tools, after listener filters and duplicate-name suppression).
 
 ### Remote provider details and usage documents
 
-`x402_treazury_provider_details_remote` requires exactly one of `x402_list_id`,
+`x402_treazury_provider_details` requires exactly one of `x402_list_id`,
 `base_url`, or `documentation_url` and returns `provider_matches` alongside
 `url_discovery` status and results when probing:
 
@@ -162,7 +162,7 @@ Configured `relay_fallback` applies `source_discovery` to directory lookups and
 
 ## External directory matching
 
-`x402_treazury_providers_search_remote` queries every configured directory
+`x402_treazury_providers_search` queries every configured directory
 concurrently with `q`, `limit` (default 5), and optional `max_price_usd`.
 The search accepts limits from 1 to 20, or from 1 to 5 when Agents Trust is
 the only configured directory. When a Coinbase directory is configured, the
@@ -365,7 +365,7 @@ behavior:
   definitions even if they ignore server instructions).
 - Put remote search guidance in
   `providers_search_remote_tool_instructions_text` (appended to
-  `x402_treazury_providers_search_remote`'s description).
+  `x402_treazury_providers_search`'s description).
 - Neither `*_tool_instructions_text` setting enables discovery or provider
   management on its own. Review endpoint summaries and search keywords
   whenever routed sources or capabilities change.

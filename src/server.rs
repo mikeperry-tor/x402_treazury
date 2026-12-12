@@ -174,7 +174,7 @@ impl Server {
                 self.management_tools().iter().any(|t| t.name == name),
                 "unknown tool"
             );
-            if name == "x402_treazury_providers_search_remote" {
+            if name == crate::discovery::PROVIDERS_SEARCH {
                 return manager
                     .invoke_search_remote(&self.catalog_server, args)
                     .await

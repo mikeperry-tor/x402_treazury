@@ -187,7 +187,7 @@ index.
   hosts. This metadata never enters MCP tool descriptions or schemas.
 - **Dynamic discovery matching:**
   - `x402_treazury_providers_list_local` searches embedded metadata offline.
-  - `x402_treazury_provider_details_remote` matches exact normalized HTTPS
+  - `x402_treazury_provider_details` matches exact normalized HTTPS
     origin and `base_url` path to bundled candidates (definitions without an
     explicit `base_url` have no API-base lookup key).
   - `x402_treazury_providers_add_remote` reuses an existing generic

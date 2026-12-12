@@ -826,8 +826,8 @@ async fn endpoint_local_add_is_duplicate_safe_and_tools_are_minimal() {
     let s = server(&m, "writer");
     for name in [
         "providers_list_local",
-        "providers_search_remote",
-        "provider_details_remote",
+        "providers_search",
+        "provider_details",
         "providers_add_local",
         "providers_add_remote",
         "raw_call",
@@ -837,6 +837,8 @@ async fn endpoint_local_add_is_duplicate_safe_and_tools_are_minimal() {
         assert!(s.get_tool(&format!("x402_treazury_{name}")).is_some());
     }
     for name in [
+        "providers_search_remote",
+        "provider_details_remote",
         "source_url_info",
         "source_add",
         "sources_search",
@@ -1080,13 +1082,13 @@ async fn real_http_directory_search_and_cached_client_workflow() {
         listen(crate::server::http_app(server(&m, "writer"), "test-token".into()).unwrap()).await;
     let denied = crate::network::discovery(&base,Duration::from_secs(5)).unwrap()
         .post(format!("{base}/mcp")).bearer_auth("wrong-token")
-        .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x402_treazury_providers_search_remote","arguments":{"q":"weather"}}}))
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x402_treazury_providers_search","arguments":{"q":"weather"}}}))
         .send().await.unwrap();
     assert_eq!(denied.status(), reqwest::StatusCode::UNAUTHORIZED);
     assert_eq!(requests.load(Ordering::SeqCst), 0);
     let found = call(
         &base,
-        "x402_treazury_providers_search_remote",
+        "x402_treazury_providers_search",
         json!({"q":"weather"}),
     )
     .await;

@@ -235,9 +235,9 @@ the endpoint searches with `remote_provider_directories`. Enable
 | --- | --- | --- |
 | `providers_list_local` | `provider_management_local = true` | Finds bundled provider definitions offline, with optional `q`, `page`, and `per_page`. |
 | `providers_add_local` | `provider_management_local = true` | Registers a bundled provider by exact `provider_id`, with optional `name`. |
-| `providers_search_remote` | `provider_management_remote = true` plus `remote_provider_directories` | Searches the configured directories for APIs. |
+| `providers_search` | `provider_management_remote = true` plus `remote_provider_directories` | Searches the configured directories for APIs. |
 | `providers_add_remote` | `provider_management_remote = true` | Registers a public HTTPS OpenAPI 3 JSON specification by `spec_url`, with optional `name`. |
-| `provider_details_remote` | `provider_management_remote = true` | Locates specs or help from `base_url`, reads usage text from `documentation_url`, or looks up an `x402_list_id` when `x402-list` is enabled. |
+| `provider_details` | `provider_management_remote = true` | Locates specs or help from `base_url`, reads usage text from `documentation_url`, or looks up an `x402_list_id` when `x402-list` is enabled. |
 | `raw_call` | `raw_url_calls = true` | Calls a documented public HTTPS URL with `method`, `url`, and optional `query`, `headers`, and JSON `body`. |
 
 > All built-in tools are prefixed with `x402_treazury_`, to avoid tool

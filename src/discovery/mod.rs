@@ -21,6 +21,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 pub use curated::AcceptedProvider;
+pub(crate) use directory::SEARCH as PROVIDERS_SEARCH;
 pub use import::{Candidate, Lifetime, Selection, Visibility};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

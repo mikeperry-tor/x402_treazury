@@ -1475,7 +1475,7 @@ async fn endpoint_instruction_placement_preserves_defaults_and_tool_authority() 
                 );
                 assert_eq!(
                     description.matches("Research directory guidance").count(),
-                    usize::from(expected.name == "x402_treazury_providers_search_remote")
+                    usize::from(expected.name == "x402_treazury_providers_search")
                 );
             }
             assert!(!listed.to_string().contains("Other tool guidance"));
