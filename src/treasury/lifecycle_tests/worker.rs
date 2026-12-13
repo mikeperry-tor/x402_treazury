@@ -203,9 +203,9 @@ impl TransactionSubmission for CountedSender {
 }
 async fn tick(worker: &FundingWorker<Backend>, clock: (u64, tokio::time::Instant)) {
     let instant = clock.0 + clock.1.elapsed().as_secs();
-    tokio::time::timeout(Duration::from_secs(90), worker.tick(instant))
+    wall_timeout(Duration::from_secs(90), worker.tick(instant))
         .await
-        .unwrap()
+        .expect("the funding worker did not finish its tick")
         .unwrap();
 }
 async fn complete(

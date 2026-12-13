@@ -219,6 +219,30 @@ async fn canonical_funding_transaction_on(
     .clone()
 }
 
+// A Tokio timeout cannot expire while the fixture holds the clock still.
+// Dropping the sender releases the blocking worker on completion or cancellation.
+async fn wall_timeout<F: Future>(duration: Duration, work: F) -> Option<F::Output> {
+    let (_finished, receiver) = std::sync::mpsc::channel::<()>();
+    let timer = tokio::task::spawn_blocking(move || receiver.recv_timeout(duration));
+    tokio::select! {
+        output = work => Some(output),
+        result = timer => {
+            assert_eq!(result.unwrap(), Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+            None
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn wall_timeout_expires_without_advancing_the_observation_clock() {
+    let start = tokio::time::Instant::now();
+    assert_eq!(
+        wall_timeout(Duration::from_millis(1), std::future::pending::<()>()).await,
+        None
+    );
+    assert_eq!(start.elapsed(), Duration::ZERO);
+}
+
 // Keep paused Tokio time from auto-advancing while SDK scans run on their
 // private runtime and Store publications finish on blocking workers, without
 // spinning a CPU core at 100% during Halo2 proving.
@@ -739,9 +763,9 @@ async fn concurrent_funding_reuses_scans_preserves_pending_bytes_and_resumes_aft
     let caller = handle.clone();
     let operation = second_id.clone();
     let waiter = tokio::spawn(async move { caller.submit(operation, false).await });
-    tokio::time::timeout(Duration::from_secs(30), entered.cancelled())
+    wall_timeout(Duration::from_secs(30), entered.cancelled())
         .await
-        .unwrap();
+        .expect("the restarted treasury did not reach submission");
     waiter.abort();
     assert!(waiter.await.unwrap_err().is_cancelled());
     let operation = second_id.clone();

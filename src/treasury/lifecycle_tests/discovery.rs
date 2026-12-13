@@ -612,8 +612,7 @@ async fn new_claim_resumes_shared_capital_discovery_and_detects_a_later_deposit(
     let active = pause_without_auto_advance();
     let observation_due = owner.observation.due();
     let task = tokio::spawn(owner.run_commands(commands, sender, stop.clone()));
-    // Complete the finite startup request by observing its already-current scan.
-    tokio::task::yield_now().await;
+    handle.preview_address().await.unwrap();
     let job = store
         .call(|s| {
             s.fill_funding_vacancies("alpha")?;
@@ -638,6 +637,7 @@ async fn new_claim_resumes_shared_capital_discovery_and_detects_a_later_deposit(
         .checked_duration_since(tokio::time::Instant::now() + Duration::from_secs(1))
         .expect("fixture setup must finish before the shared observation is due");
     tokio::time::advance(before_due).await;
+    handle.preview_address().await.unwrap();
     assert_eq!(
         store
             .call(|s| Ok(s.status()?.snapshot_revision))
@@ -646,20 +646,26 @@ async fn new_claim_resumes_shared_capital_discovery_and_detects_a_later_deposit(
         initial_revision
     );
     tokio::time::advance(Duration::from_secs(2)).await;
-    loop {
-        let ready = store
-            .call(|s| {
-                Ok(s.status()?.sync.is_some_and(|sync| {
-                    sync.phase == SyncPhase::Ready && sync.spendable_shielded_zatoshis == 1_010_000
-                }))
-            })
-            .await
-            .unwrap();
-        if ready {
-            break;
+    // Check the Store without sending the actor another command after the deadline.
+    wall_timeout(Duration::from_secs(15), async {
+        loop {
+            let ready = store
+                .call(|s| {
+                    Ok(s.status()?.sync.is_some_and(|sync| {
+                        sync.phase == SyncPhase::Ready
+                            && sync.spendable_shielded_zatoshis == 1_010_000
+                    }))
+                })
+                .await
+                .unwrap();
+            if ready {
+                break;
+            }
+            tokio::task::yield_now().await;
         }
-        tokio::task::yield_now().await;
-    }
+    })
+    .await
+    .expect("the scheduled scan did not publish the deposit");
     // The new claim's wakeup/capital wait discovered the deposit without an
     // explicit sync command; immediate preparation uses actual SDK spendability.
     handle.prepare(request(&job, deadline)).await.unwrap();

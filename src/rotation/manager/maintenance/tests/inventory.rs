@@ -163,6 +163,7 @@ async fn recurrent_pending_failures_reach_later_pages_without_duplicate_active_r
         if pass > 0 {
             tokio::time::pause();
             tokio::time::advance(Duration::from_secs(60)).await;
+            tokio::time::resume();
         }
         tokio::time::timeout(Duration::from_secs(15), f.fixture.pool.reconcile())
             .await
@@ -246,24 +247,11 @@ async fn held_pending_read_allows_full_live_inventory_and_retains_a_new_failure(
     f.fixture.finish_observations(U256::from(17)).await;
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(60)).await;
-    loop {
-        let address = f.events.recv().await.unwrap();
-        if address == f.rpc.first_address {
-            break;
-        }
-    }
-    while f
-        .rpc
-        .reads
-        .lock()
-        .unwrap()
-        .active
-        .values()
-        .any(|active| *active > 0)
-    {
-        tokio::task::yield_now().await;
-    }
-    f.fixture.wait_completion().await;
+    tokio::time::resume();
+    // Publication finishes after the RPC handler and starts the next cooldown.
+    tokio::time::timeout(Duration::from_secs(15), f.fixture.wait_completion())
+        .await
+        .expect("the pending wallet did not publish its second balance");
     stop.cancel();
     running.await.unwrap().unwrap();
     f.assert_calls(2, 1);
