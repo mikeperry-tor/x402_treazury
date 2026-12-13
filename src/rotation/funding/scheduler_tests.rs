@@ -1229,6 +1229,7 @@ async fn wait_until(mut predicate: impl FnMut() -> bool) {
 async fn saturated_inventory_survives_blocked_reads_and_cancelled_waiter() {
     async fn wait_for_published_cooldowns(
         store: &StoreHandle,
+        first_accepted: &str,
         target: &str,
         epoch: u64,
         reopened: bool,
@@ -1237,6 +1238,7 @@ async fn saturated_inventory_survives_blocked_reads_and_cancelled_waiter() {
         tokio::time::timeout(allowance, async {
             loop {
                 let target = target.to_owned();
+                let first_accepted = first_accepted.to_owned();
                 let ready = store
                     .call(move |store| {
                         let jobs = store.funding_jobs()?;
@@ -1244,7 +1246,7 @@ async fn saturated_inventory_survives_blocked_reads_and_cancelled_waiter() {
                         let credits = jobs
                             .iter()
                             .filter(|job| {
-                                job.pool_name.starts_with("accepted")
+                                job.id >= first_accepted
                                     && job.id != target
                                     && job.next_poll > epoch
                             })
@@ -1252,7 +1254,7 @@ async fn saturated_inventory_survives_blocked_reads_and_cancelled_waiter() {
                         let sources = jobs
                             .iter()
                             .filter(|job| {
-                                job.pool_name.starts_with("pool")
+                                job.id < first_accepted
                                     && job.quoted
                                     && job.source_status.is_none()
                                     && if reopened {
@@ -1294,7 +1296,7 @@ async fn saturated_inventory_survives_blocked_reads_and_cancelled_waiter() {
         b"fixture",
     )
     .unwrap();
-    for i in 0..(RECORDS / 2 + 2) {
+    for i in 0..(RECORDS + 4) {
         crate::rotation::store::test_support::declare_two_reserves(
             &mut store,
             &format!("pool{i}"),
@@ -1304,28 +1306,15 @@ async fn saturated_inventory_survives_blocked_reads_and_cancelled_waiter() {
         )
         .unwrap();
     }
-    let unsubmitted = store.funding_jobs().unwrap();
+    // The scheduler reads jobs in ID order. After restart, preparation checks
+    // must run before accepted jobs fill the credit slots. The test waits for
+    // those checks to finish before it advances the cooldown clock.
+    let mut unsubmitted = store.funding_jobs().unwrap();
+    unsubmitted.sort_by(|a, b| a.id.cmp(&b.id));
+    let jobs = unsubmitted.split_off(unsubmitted.len() / 2);
     assert!(unsubmitted.len() > RECORDS);
-    // Credit inventory must represent accepted work. Keep a separate equally
-    // large unprepared inventory to exercise uncapped serialized quote progress.
-    for i in 0..(RECORDS / 2 + 2) {
-        crate::rotation::store::test_support::declare_two_reserves(
-            &mut store,
-            &format!("accepted{i}"),
-            "5",
-            Some(alloy_primitives::U256::from(1_000_000)),
-            0,
-        )
-        .unwrap();
-    }
-    let mut jobs: Vec<_> = store
-        .funding_jobs()
-        .unwrap()
-        .into_iter()
-        .filter(|job| job.pool_name.starts_with("accepted"))
-        .collect();
-    jobs.sort_by(|a, b| a.id.cmp(&b.id));
     assert!(jobs.len() > RECORDS);
+    let first_accepted = &jobs[0].id;
     let target = jobs.last().unwrap().clone();
     for job in &jobs {
         submitted(&mut store, job);
@@ -1404,7 +1393,15 @@ async fn saturated_inventory_survives_blocked_reads_and_cancelled_waiter() {
     // anchor cooldowns. Keep the existing fixture allowance for the large Store
     // publication tranche and final drain, never as a deadline for runtime work.
     let rollover_allowance = std::time::Duration::from_secs(OBSERVATION_POLL_SECONDS + 15);
-    wait_for_published_cooldowns(&store, &target.id, 1000, false, rollover_allowance).await;
+    wait_for_published_cooldowns(
+        &store,
+        first_accepted,
+        &target.id,
+        1000,
+        false,
+        rollover_allowance,
+    )
+    .await;
     tokio::time::pause();
     tokio::time::advance(std::time::Duration::from_secs(
         OBSERVATION_POLL_SECONDS + worker.poll_seconds,
@@ -1503,8 +1500,15 @@ async fn saturated_inventory_survives_blocked_reads_and_cancelled_waiter() {
         let worker = reopened_worker.clone();
         async move { worker.tick(reopened_epoch).await }
     });
-    wait_for_published_cooldowns(&store, &target.id, reopened_epoch, true, rollover_allowance)
-        .await;
+    wait_for_published_cooldowns(
+        &store,
+        first_accepted,
+        &target.id,
+        reopened_epoch,
+        true,
+        rollover_allowance,
+    )
+    .await;
     tokio::time::pause();
     tokio::time::advance(std::time::Duration::from_secs(
         OBSERVATION_POLL_SECONDS + reopened_worker.poll_seconds,
