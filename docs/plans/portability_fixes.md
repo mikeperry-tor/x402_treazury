@@ -31,9 +31,10 @@ must be 0700 or canonicalization alone proves original configured-name authority
 Acceptance requires an evidence-backed threat decision with complete affected
 create/open/replace/backup/recovery chains and independent design/implementation
 review. Any correction needs replacement/alias and restart regressions, owning-guide
-updates, exact-SHA/fixup review with preserved history, appropriate native validation
-and source-matched complexity review for substantive Rust changes. Source analysis
+updates, review under the [review workflow](../workflows/review.md),
+appropriate native validation, and source-matched complexity review for
+substantive Rust changes. Source analysis
 or compilation alone does not qualify power-loss recovery or namespace semantics.
 Record native host, exact revision, commands and nonzero execution counts in ignored
 or private evidence. Remove this plan only under the
-[planning workflow](../planning-workflow.md) once U2 is resolved.
+[planning workflow](../workflows/planning.md) once U2 is resolved.

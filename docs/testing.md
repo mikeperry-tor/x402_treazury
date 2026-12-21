@@ -100,7 +100,8 @@ together).
 ## Selecting validation by change
 
 Pick the smallest check set that covers the changed behavior and its consumers,
-plus any user-requested checks:
+plus any user-requested checks (explicitly requested full checks and named
+stages keep their fixed selections):
 
 | Change | Validation |
 | --- | --- |
@@ -166,6 +167,8 @@ application targets only).
 
 - Inspect compiler diagnostics alongside exit status; resolve warnings in
   touched application and vendored code and disposition any remaining warnings.
+  Vendoring a dependency into `vendor/` can remove Cargo lint suppression and
+  expose previously hidden upstream diagnostics.
 - Large macOS debug test binaries can trigger the linker's
   `__eh_frame section too large` diagnostic (Apple `libunwind` falls back to
   full DWARF search). Keep unwind data, panic strategy, and toolchain pins

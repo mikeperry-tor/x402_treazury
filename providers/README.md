@@ -210,7 +210,8 @@ index.
   `catalog tools --all-tools`) rather than hiding supported routes. Same-path
   `GET` and `POST` twins default to `POST` before naming; inspect each method's
   request, response, and billing contract before opting out
-  (`prefer_post = false`). See [Agent402 caveats](CAVEATS.md#agent402toml--agent402tools)
+  (`prefer_post = false`) and document opt-outs in [CAVEATS.md](CAVEATS.md).
+  See [Agent402 caveats](CAVEATS.md#agent402toml--agent402tools)
   for an example broad catalog with advisory recommendations.
 - **Instructions and tool descriptions:** Attach `help_url` when a useful guide
   exists. Keep `instructions_text` brief and limited to cross-tool workflows or

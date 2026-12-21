@@ -201,7 +201,7 @@ Do not add a generic operator-repair registry, workflow ledger, global readiness
 fence, cap or whole-operation deadline. Each remaining stop must name the missing
 authority or actual liability; derived state should be reconstructed instead.
 
-## Review gates, validation and handoff
+## Review checkpoints, validation and handoff
 
 - **G1 before S2, after S1:** independently settle the key-lifecycle choice, path,
   discovery coverage, backup rollback/frontier semantics, legacy migration and
@@ -216,14 +216,14 @@ authority or actual liability; derived state should be reconstructed instead.
   network isolation, recovery coverage, logs and documentation. Seed restoration
   must not masquerade as recovery of undisclosed off-chain obligations.
 
-For each implementation commit, independently review its exact committed SHA with
-intent, baseline, affected consumers and validation evidence. The reviewer is not
-the author. Address findings using `git commit --fixup=<introducing-SHA>` and
-independently review each exact fixup; preserve unsquashed history. Material later
-changes reopen affected gates. Reviews remain read-only by default.
+Follow the [review workflow](../workflows/review.md) and
+[planning workflow](../workflows/planning.md) for exact-SHA reviews, `--fixup`
+tracking, integration-boundary sweeps, local-branch squashing, and post-squash
+reviews. Material later changes reopen affected checkpoints. Reviews remain
+read-only by default.
 
 Use CogC/CycC against the agreed baseline for substantive Rust changes and at the
-architecture gates, including complete call chains and unchanged high-risk
+architecture boundaries, including complete call chains and unchanged high-risk
 hotspots. Evaluate deletion/simpler ownership before extracting helpers. Follow
 `tests/COMPLEXITY.md` and `docs/testing.md`: applicable cheap contracts and design/
 complexity review, production compiler, all-target Clippy and compatibility checks

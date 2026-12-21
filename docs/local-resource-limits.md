@@ -13,7 +13,7 @@ windows, see the
 
 Any limit that rejects or truncates content must stay visible to the consumer
 and operator. Never publish a partial document or silently slice completed API
-responses.
+responses. Visibility never justifies adding a limit.
 
 - **Rejections:** Oversized API responses, help documents, remote OpenAPI
   specs, MCP HTTP bodies (HTTP `413`), images, Base and NEAR RPC bodies, and

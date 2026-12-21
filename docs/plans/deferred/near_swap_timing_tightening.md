@@ -13,7 +13,7 @@ They may explain provider waits or support a narrowly justified future change.
 
 The handoff code baseline is `d97b23b9d7473d5acee29baf36965e21c46b4f04` on
 `nu7_release_readiness`. Capture a fresh exact baseline and current deployed sources
-when scheduling this work. Follow [planning workflow](../../planning-workflow.md),
+when scheduling this work. Follow [planning workflow](../../workflows/planning.md),
 [wallet observation](../../wallet-rotation.md#wallet-observation-policy),
 [reconciliation](../../wallet-rotation.md#recovery-and-reconciliation-policy),
 [network policy](../../network-egress.md), [resource limits](../../local-resource-limits.md),
@@ -121,8 +121,9 @@ Current behavior belongs in wallet/network/configuration guides. Do not add
 confirmation waits, replay authority, budget caps or whole-work deadlines merely
 to make uncertainty disappear. A new dependency fork requires the
 [explicit informed approval](../../development.md#dependency-vendoring) described
-in AGENTS.md. Once this assessment and any selected implementation pass independent
-combined review, retain the enduring decisions in their owning guides, remove the
-completed plan and independently review cleanup. Preserve fixup history until the
-operator's selected integration/squash step; documentation cleanup never deletes
-financial evidence.
+in AGENTS.md. Once this assessment and any selected implementation pass
+independent combined review under the
+[review workflow](../../workflows/review.md) and
+[planning workflow](../../workflows/planning.md), retain the enduring decisions
+in their owning guides, remove the completed plan, and independently review
+cleanup. Documentation cleanup never deletes financial evidence.

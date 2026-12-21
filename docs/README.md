@@ -41,7 +41,9 @@ CLI walkthroughs.
 | [Live integration runbook](../tests/live/INTEGRATION.md) | Funded provider walkthrough and [technical reference](../tests/live/INTEGRATION_REFERENCE.md#ownership-and-authority) |
 | [Reproducible builds](reproducible-builds.md) | Toolchain, dependency pins, and vendored patch ownership |
 | [Vendor checkout tracking](../vendor/README.md#checkout-retirement-tracking) | Vendored patch provenance and checkout retirement blockers |
-| [Planning workflow](planning-workflow.md) | Active plans, independent review evidence, handoffs, and completion |
+| [Review workflow](workflows/review.md) | Independent subagent review, fixups, integration boundaries, and review methods |
+| [Planning workflow](workflows/planning.md) | Active plans, handoffs, integration boundaries, and plan cleanup |
+| [Writing style](writing-style.md) | Documentation maintenance, prose rules, metaphors, and approved terms |
 
 ## Plans and documentation policy
 
@@ -69,20 +71,7 @@ requires explicit design decisions, including
 [release follow-ups](plans/deferred/release_followups.md) (including deferred
 Windows runtime work).
 
-Follow these rules when updating documentation:
-
-- **Move completed work into maintained guides:** When a plan finishes, move
-  lasting explanations into the owning guide, keep any remaining concrete work
-  in a focused plan, update inbound links, and delete the completed plan file.
-  Git history preserves completed plans; do not keep an archive directory. See
-  [planning workflow](planning-workflow.md).
-- **Keep generated reports out of Git:** Store generated reports, audit
-  inventories, metrics, and private financial ledgers in ignored local paths or
-  private external storage. Commit durable findings as tests, configuration, or
-  maintained prose rather than dated logs or report copies. Documentation
-  cleanup never alters or deletes private financial ledgers.
-- **Keep guides current, not backlogs:** Track accepted unfinished findings in
-  an active or deferred plan with a concrete next step and acceptance criteria.
-  Maintained guides state current behavior and limitations, linking to a
-  plan only when work is genuinely scheduled. Document why a rejected proposal
-  was declined instead of adding perpetual revisit notes.
+Documentation maintenance, backlog rules, and private financial-ledger cleanup
+rules live in [writing style](writing-style.md); active-plan execution,
+completed-plan removal, and Git history preservation live in
+[planning workflow](workflows/planning.md).

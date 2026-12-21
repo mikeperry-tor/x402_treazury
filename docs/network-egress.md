@@ -298,7 +298,7 @@ pool key:
   weakening certificate, hostname, redirect, or proxy rules. Generic dynamic
   imports and `raw_call` always use the strict defaults; curated dynamic
   imports preserve their bundled flags.
-- **Private trust anchors:** `[network].trusted_ca_files` (or embedder
+- **Private trust roots:** `[network].trusted_ca_files` (or embedder
   `NetworkContext::with_trusted_roots`) extends both platform HTTP and gRPC
   web-PKI trust stores immutably at startup, including through Tor and
   `catalog warm --direct`. Missing or invalid PEM files fail startup without

@@ -19,13 +19,12 @@ Recheck the active repository, dependency pins and consumer versions on activati
 these identifiers describe inspected sources, not future execution baselines.
 
 Follow [AGENTS.md](../../../AGENTS.md), the
-[planning workflow](../../planning-workflow.md),
+[planning workflow](../../workflows/planning.md),
 [architecture](../../architecture.md),
 [configuration](../../configuration.md),
 [agent sources](../../agent-sources.md),
 [testing](../../testing.md), and the
 [complexity review discipline](../../../tests/COMPLEXITY.md#review-discipline).
-The actual planning workflow is `docs/planning-workflow.md`.
 
 ## Current behavior and concrete benefit
 
@@ -130,7 +129,7 @@ same small change signal or a documented advisory freshness limitation. Do not
 change price authority, search cursors or catalog generation merely to drive
 notifications, and do not claim all price-only changes are pushed without evidence.
 
-## Ordered implementation boundaries and review gates
+## Ordered implementation boundaries and review checkpoints
 
 All steps below remain unstarted. Each implementation commit includes its focused
 tests and owning documentation. Follow exact-SHA and fixup review requirements;
@@ -177,10 +176,11 @@ A fresh independent reviewer covers P1/P2, all exact commits and fixups, complet
 affected call chains, required complexity evidence and qualification results.
 Supply the baseline, source/build identities, findings and evidence paths. Reviewers
 inspect recorded results and source rather than repeating passed suites absent a
-specific suspected defect. Resolve material findings and selected simplifications;
-use `git commit --fixup=<introducing-SHA>`, independently review exact fixups and
-repeat affected checks/gates only when evidence is invalidated. Preserve unsquashed
-history through integration and user review under the planning workflow.
+specific suspected defect. Resolve material findings and selected simplifications under the
+[review workflow](../../workflows/review.md) and
+[planning workflow](../../workflows/planning.md) (`--fixup`,
+integration-boundary review, local-branch squashing, and post-squash review),
+repeating checks only when evidence is invalidated.
 
 ## Focused qualification and Hermes acceptance
 

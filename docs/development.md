@@ -212,7 +212,9 @@ make coverage
 
 All logs go to stderr; stdout carries the MCP wire or requested CLI JSON.
 `RUST_LOG` overrides the default `warn,x402_treazury=info` filter for every
-command.
+command. Never log credentials or unredacted upstream prose, and never persist
+credentials, upstream error prose, or upstream prose that may carry credentials
+in logs, caches, previews, or unencrypted state.
 
 Manual raw-call headers use sensitive HTTP values that are never logged,
 serialized into previews, cached, or persisted (validation errors are
@@ -274,6 +276,8 @@ Core severity rules:
   warnings and payment outages.
 - **Fix encountered violations:** Fix excessive `INFO`, unclear messages, and
   inadequate failure detail in touched code, updating owning docs and tests.
+  Existing call sites are not precedent; unrelated repo-wide logging cleanups
+  are not required.
 
 ### Message clarity and diagnostic detail
 

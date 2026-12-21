@@ -55,13 +55,17 @@ Revise the selected track into ordered coherent commit boundaries with stable ID
 owning guide changes and acceptance evidence. Do not execute a broad cleanup based
 only on this deferred inventory.
 
-Require non-author review of every exact committed SHA and `--fixup` SHA, preserving
-unsquashed history through integration. Use source-matched CogC/CycC for substantive
-Rust refactors and architecture gates; review complete chains and unchanged hotspots,
-not metric-driven helper extraction. Combined gates inspect all prior commits and
-fixups, repeated assumptions, side effects and missing regressions and resolve
-material findings before dependent work. Follow [testing order](../../testing.md#validation-order-and-continuation),
-[development policy](../../development.md) and [documentation handoff](../../README.md).
+Follow the [review workflow](../../workflows/review.md) and
+[planning workflow](../../workflows/planning.md) for exact-SHA reviews, `--fixup`
+tracking, integration-boundary sweeps, local-branch squashing, and post-squash
+reviews. Use source-matched CogC/CycC for substantive Rust refactors and
+architecture boundaries; review complete chains and unchanged hotspots, not
+metric-driven helper extraction. Integration boundaries inspect all prior
+commits and fixups, repeated assumptions, side effects, and missing regressions,
+and resolve material findings before dependent work. Follow
+[testing order](../../testing.md#validation-order-and-continuation),
+[development policy](../../development.md), and
+[writing style](../../writing-style.md).
 
 Retain only concise current behavior/limitations and links in guides, not duplicated
 backlog essays. Record rejected proposals as decisions, not perpetual TODOs. When a

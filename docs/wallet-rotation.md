@@ -359,8 +359,9 @@ swap.
   another automatic release. An automatic release of a previously credited
   `READY` wallet stays counted against the limit until its unsettled swap or
   source closes conclusively or the operator acknowledges it manually. The
-  original wallet keeps its source records and refund receivers, and serving
-  fills the vacancy on the normal refill cadence. An automatic release whose
+  original wallet keeps its source records and refund receivers, the released
+  slot advances to a new reserve generation, and serving fills the vacancy on
+  the normal refill cadence. An automatic release whose
   job binding is unreadable counts toward the limit until stored ownership can
   be recovered or the release settled.
   - **Corrupt funding rows (liveness policy):** If a local funding
@@ -590,8 +591,9 @@ remain available for observation.
   receipt to reconfirm. The SDK separately determines whether the treasury has
   enough spendable Ironwood. Direct sends have their own recovery rules.
 - **Offline operator release:** After stopping serving, an operator can
-  [release the exact reserve slot](wallet-cli.md#recovery-commands) held by a
-  current or archived managed operation. The release retains the wallet,
+  [release the exact enabled reserve generation](wallet-cli.md#recovery-commands)
+  held by a current or archived managed operation, advancing the slot to a new
+  reserve generation. The release retains the wallet,
   source journal, and refund binding and closes the job to new input
   preparation and first broadcast. Serving can fund the vacancy through its
   normal scheduler. Both swaps can settle and consume treasury funds. Late

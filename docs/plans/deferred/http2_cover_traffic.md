@@ -113,8 +113,9 @@ implementation/regression boundaries, or explicit acceptance of the measured
 limitations. Hand current behavior and supported claims back to the cover guide.
 This track owns episode renewal and response-linked timing; the PING, volume and
 flow-control tracks below do not substitute for this assessment. Complete the
-independent design, exact-SHA/fixup and combined reviews required by the
-[planning workflow](../../planning-workflow.md) before declaring selected work
+independent design, per-commit, and combined reviews required by the
+[review workflow](../../workflows/review.md) and
+[planning workflow](../../workflows/planning.md) before declaring selected work
 complete. This plan grants no live-funded or real-Tor execution authority.
 
 ## Pooled transport failure investigation

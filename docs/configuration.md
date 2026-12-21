@@ -1242,7 +1242,7 @@ Both default to `false`, inherit via `extends`, never relax certificate or
 hostname checks, and never trigger automatic downgrade retries. Generic
 agent-added providers keep the strict defaults.
 
-- **Private trust anchors:** Add PEM certificate files via
+- **Private trust roots:** Add PEM certificate files via
   `[network].trusted_ca_files` (absolute paths; extends both HTTP and gRPC
   trust stores; missing or malformed files fail startup; requires restart to
   reload; preserved by `catalog warm --direct`):

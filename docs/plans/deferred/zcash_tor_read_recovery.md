@@ -112,7 +112,7 @@ outcome with no automatic rebroadcast or repeated calculation. Confirm treasury
 cadence, accepted ownership and canonical source-closure rules are unchanged. Update wallet/network/
 configuration, both resource inventories and testing guidance in this commit.
 
-**Cumulative gate ZG1, after Z2:** independently review Z1/Z2, all fixups and full
+**Cumulative boundary ZG1, after Z2:** independently review Z1/Z2, all fixups and full
 birthday/sync/preflight/lookup/submission call chains alongside the current HTTP
 implementation. Require source-matched tests for channel races, private-runtime
 lifetime and absence of financial replay. Compare original extension-baseline
@@ -130,17 +130,20 @@ retain focused concrete unfinished work if needed, not a completed-plan archive.
 Fix incoming links without deleting private evidence or changing runtime code.
 Validate paths/anchors, delivered-versus-proposed claims and evidence source hashes.
 
-**Final gate ZG2, after Z3:** independently review the exact cleanup SHA and combined
-extension, all prior commits/fixups, relevant unchanged consumers and its interaction
-with the current HTTP transport. Require ZG1 findings resolved, documentation handoff,
-source-matched validation/complexity evidence and no unexplained lifetime or financial
-boundary changes. Material later changes reopen affected checks and reviews.
+**Final boundary ZG2, after Z3:** independently review the exact cleanup SHA,
+the final combined extension, recorded prior findings, relevant unchanged
+consumers, and its interaction with the current HTTP transport. Require ZG1
+findings resolved, documentation handoff, source-matched validation and
+complexity evidence, and no unexplained lifetime or financial boundary changes.
+Material later changes reopen affected checks and reviews.
 
-Follow AGENTS.md exact-SHA reviews by non-authors, introducing-SHA fixup commits and
-independent fixup review; preserve unsquashed history through final integration.
-Use independent read-only design review before edits and analyze recurring fixup
-causes at both gates. Run focused default-Zcash tests through the Makefile entrypoints,
-verify named tests execute nonzero cases, and run applicable formatting/lint checks.
+Follow the [review workflow](../../workflows/review.md) and
+[planning workflow](../../workflows/planning.md) for exact-SHA reviews, `--fixup`
+tracking, integration-boundary sweeps, local-branch squashing, and post-squash
+reviews. Use independent read-only design review before edits and analyze
+recurring fixup causes at both boundaries. Run focused default-Zcash tests
+through the Makefile entrypoints, verify named tests execute nonzero cases, and
+run applicable formatting and lint checks.
 Keep sources/builds coordinated and metrics under ignored `target/` or private
 storage. Local fixtures do not qualify live Tor circuits or settlement. Real-funded,
 Docker consensus and live Tor work retain their separate explicit authorization.

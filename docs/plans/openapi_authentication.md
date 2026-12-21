@@ -84,7 +84,7 @@ semantics:
 Existing x402 headers and payment negotiation remain runtime-owned. An OpenAPI
 scheme describing x402 is not an ordinary secret binding, and generic auth cannot
 replace its signer, amount authority or retry policy. Define an explicit protocol
-classification at the first design gate; reject ambiguous collisions rather than
+classification at the first design review; reject ambiguous collisions rather than
 mapping arbitrary vendor scheme names to x402 or treating every API key as payment.
 Absent security declarations leave current x402 behavior intact without enabling
 additional authentication. API-key-free gateways whose schemas contain inherited
@@ -172,7 +172,7 @@ grant spending authority or hide the resulting linkage. Capture provenance remai
 the original payer. A failed auth response does not authorize switching identities,
 refreshing tokens, replaying signed work or acquiring a replacement resource.
 
-At the first design gate choose the smallest durable representation that proves
+At the first design review choose the smallest durable representation that proves
 these races, including concurrent active promotion, static replacement, late
 capture and restart. Reuse authoritative wallet transitions where possible; do not
 create a second wallet lifecycle or monetary ledger. If an auth invalidation
@@ -218,7 +218,7 @@ Choose a minimal encrypted, owner-controlled credential store usable with both
 static-only and treasury deployments. Reuse suitable existing cryptographic and
 private-filesystem primitives without assuming every deployment has a treasury
 key. Define explicit key references, versioning, atomic publication/invalidation,
-restart behavior and Linux/macOS/Windows guarantees at the first design gate.
+restart behavior and Linux/macOS/Windows guarantees at the first design review.
 Inspection must not unlock/open credential storage. No secret values in source
 configuration/registry persistence. Store failures affect the operation concerned;
 they cannot return a usable-looking handle or trigger another purchase.
@@ -233,7 +233,7 @@ Source refresh/removal must neither erase accepted-work recovery nor expand old
 grants; removed/revoked source authority denies new use, and name reuse grants no
 old-secret access.
 
-## Ordered implementation commits and review gates
+## Ordered implementation commits and review checkpoints
 
 Each identifier is a coherent commit boundary. Keep sources frozen during checks.
 Before A01, obtain independent read-only design review of the whole proposal and
@@ -280,7 +280,7 @@ Update `docs/authentication.md`, configuration, architecture, wallet rotation,
 network egress, development diagnostics and testing guidance with this commit.
 Add AGENTS.md links to the owning authentication guide and relevant read-first rows.
 
-Gate G1, after A02: independent architecture review of A01/A02 and all fixups,
+Boundary G1, after A02: independent architecture review of A01/A02 and all fixups,
 including complete catalog -> owner -> payer -> transport -> response -> storage ->
 output chains. Verify rotation/restart ordering, principal separation, relay policy
 and no hidden credential resurrection. Compare CogC/CycC with the agreed baseline;
@@ -307,7 +307,7 @@ their schema, lifecycle and lost-response contracts still need independent revie
 Use small synthetic contracts for generic behavior; add provider fixtures only for
 a named real quirk or authored transformation. No paid qualification is implied.
 
-Gate G2, before cleanup: independent final integration review of A01–A03 and every
+Boundary G2, before cleanup: independent final integration review of A01-A03 and every
 fixup, their consumers, docs and remaining limitations. Review repeated fixup
 causes for wider hazards, missing tests or opportunities to delete responsibilities.
 Earlier per-commit approval does not exempt code from combined review. Reopen G1
@@ -344,11 +344,11 @@ requested feature configurations sequentially. Add no arbitrary test-derived
 runtime limits; if implementation needs a justified resource-policy change, update
 both resource and timer inventories in the introducing commit.
 
-Independently review every exact implementation SHA and relevant consumers; the
-reviewer must not be its author. Give reviewers user intent, this baseline, scope,
-preserved invariants, exact test counts and complexity evidence. Require them to
-verify claims and challenge unnecessary enforcement. Address findings using
-`git commit --fixup=<introducing-SHA>`; independently review every fixup and retain
-unsquashed history through integration. Material follow-up changes reopen affected
-gates and receive revalidation. If independent review tooling is unavailable,
-disclose it and do not claim independent approval.
+Follow the [review workflow](../workflows/review.md) and
+[planning workflow](../workflows/planning.md) for exact-SHA reviews, `--fixup`
+tracking, integration-boundary sweeps, local-branch squashing, and post-squash
+reviews. Give reviewers user intent, this baseline, scope, preserved invariants,
+exact test counts, and complexity evidence. Require them to verify claims and
+challenge unnecessary enforcement. Material follow-up changes reopen affected
+checkpoints and receive revalidation. If independent review tooling is
+unavailable, disclose it and do not claim independent approval.

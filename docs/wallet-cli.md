@@ -295,8 +295,9 @@ x402_treazury wallet recover-expired --config deployment.toml --operation-id UUI
   `serve` afterward to continue funding.
 - **`wallet recover --replace-reserve`:** Stop serving and supply a current or
   archived managed operation ID. The command authenticates the local wallet and
-  releases the job's exact reserve slot, even if auto-funding is paused or the
-  backends are unavailable. Serving can fund the vacancy after restart when
+  releases the job's exact enabled reserve generation (advancing the slot to a
+  new reserve generation), even if auto-funding is paused or the backends are
+  unavailable. Serving can fund the vacancy after restart when
   auto-funding is enabled. Both swaps can settle and consume treasury funds.
   JSON reports `released`, `already_released`, or `acknowledged` for a prior
   automatic release. See [refund recovery](wallet-rotation.md#refunds-state-and-recovery).

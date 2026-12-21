@@ -12,10 +12,11 @@ None authorizes mainnet transactions, private-key access or commercial signup.
 The source assessment baseline is `ad210e0ac527859cc4ed091b85c3808ddb541883`.
 When selecting a track, capture the current branch and exact baseline, define its
 operator outcome and independently review the remaining gap against current code.
-Refine the selected track into coherent commits with owning-guide changes, tests,
-exact-SHA/fixup and combined review under the
-[planning workflow](../../planning-workflow.md). Do not implement every extension
-merely because it is listed here.
+Refine the selected track into coherent commits with owning-guide changes,
+tests, and independent reviews under the
+[review workflow](../../workflows/review.md) and
+[planning workflow](../../workflows/planning.md). Do not implement every
+extension merely because it is listed here.
 
 ## Structured seller receipt evidence
 

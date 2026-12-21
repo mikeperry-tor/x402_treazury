@@ -35,7 +35,7 @@ distribution; [catalog architecture](../architecture.md#catalog-configuration-an
 [provider metadata](../../providers/README.md#bundled-provider-metadata);
 [development](../development.md#dependency-vendoring); and
 [testing](../testing.md). Follow the independent-review and complexity requirements
-in [AGENTS.md](../../AGENTS.md#independent-subagent-review).
+in the [review workflow](../workflows/review.md).
 
 ## Proposed endpoint controls
 
@@ -252,7 +252,7 @@ coverage leakage, reproducible results, no registration/search correctness
 regressions, and reviewer-confirmed useful coverage at an acceptable measured
 context/latency cost. Do not claim semantic retrieval improvements from term overlap.
 
-## Ordered implementation and review gates
+## Ordered implementation and review checkpoints
 
 Before implementation, refresh the baseline and have an independent read-only
 reviewer challenge this plan, dependency choice, placement and opportunities to
@@ -277,7 +277,7 @@ The proposed coherent commits are:
    concurrent generations, refresh/removal/restore, extraction failure and disabled
    mode compatibility. Update `docs/configuration.md`, `docs/agent-sources.md` and
    `docs/architecture.md` with data ownership, result fields and cached-client limits.
-   **Gate G1:** review D1/D2 plus all fixups and full publication/search/registration
+   **Boundary G1:** review D1/D2 plus all fixups and full publication/search/registration
    chains; exit only with snapshot isolation, accepted-registration preservation,
    dependency suitability and measured extraction placement established.
 3. **D3 — Explicit recommended-tool advertisement.** Carry advice through existing
@@ -302,12 +302,13 @@ The proposed coherent commits are:
    applicable AGENTS links, remove completed plan content and update the docs index.
    Retain only concrete unfinished work if any, without an implemented-plan archive.
 
-Have an independent nonauthor review every exact committed SHA and relevant
-consumers; fixes use `git commit --fixup=<introducing-SHA>` and receive independent
-exact-SHA review. Preserve unsquashed history through integration. At G1 and final
-integration after D4, review all prior commits/fixups together with complete call
-chains, test wiring, repeated assumptions and uncovered failure paths. Material
-later changes reopen affected concerns. Resolve findings before proceeding.
+Follow the [review workflow](../workflows/review.md) and
+[planning workflow](../workflows/planning.md) for exact-SHA reviews, `--fixup`
+tracking, integration-boundary sweeps, local-branch squashing, and post-squash
+reviews. At G1 and final integration after D4, review all prior commits and
+fixups together with complete call chains, test coverage, repeated assumptions,
+and uncovered failure paths. Material later changes reopen affected concerns.
+Resolve findings before proceeding.
 
 Capture baseline and changed CogC/CycC for substantive Rust changes, including
 unchanged high-risk publication/registration/search consumers; use
@@ -321,5 +322,6 @@ Carry forward passed evidence unless invalidated by later changes.
 
 Final integration exits with coherent endpoint semantics, useful evaluated output,
 unchanged financial/network authority, resolved material findings and permanent
-documentation in place. Independently review the exact D5 cleanup SHA and the final
-combined branch after plan removal, including prior fixups and documentation links.
+documentation in place. Independently review the exact D5 cleanup SHA, recorded
+prior findings, documentation links, and the final combined branch after plan
+removal.

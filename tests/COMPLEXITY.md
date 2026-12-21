@@ -106,7 +106,7 @@ increased (test callables do not warn). Matching uses file path, qualified
 name, and category (not line numbers); moved files produce unmatched warnings
 that must be compared against their old rows.
 
-For substantive Rust refactors and architecture gates:
+For substantive Rust refactors and architecture boundaries:
 
 1. Compare the agreed baseline and changed sources with the same pinned
    analyzer, checking complete analysis, exclusions, and source hashes (reuse

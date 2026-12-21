@@ -34,7 +34,7 @@ ZEC spendability. Preserve ordinary NU7-aware transaction expiry, state and
 remote DNS, no direct fallback and per-response inactivity. Do not add retries,
 monetary tracking, caps, queues or whole-work deadlines to obtain a retirement.
 
-The assessment gate reviews both graphs and complete affected financial, network,
+The assessment checkpoint reviews both graphs and complete affected financial, network,
 concurrency and build/release chains. Exit with concrete blockers and reopening
 conditions, or a supported replacement and acceptance mapping. A negative result
 is valid. Do not automatically switch tracks or weaken preserved contracts.
@@ -42,20 +42,20 @@ is valid. Do not automatically switch tracks or weaken preserved contracts.
 After assessment and implementation authorization, revise this plan around ordered
 commits with stable identifiers, coherent behavior, relevant consumers, nonzero
 test evidence and owning documentation. Keep necessary replacement and recovery
-with each removal. Place wider gates at meaningful ownership boundaries and final
-integration; identify each gate's combined scope and exit criteria. Freeze sources
+with each removal. Place wider boundaries at meaningful ownership shifts and final
+integration; identify each boundary's combined scope and exit criteria. Freeze sources
 and serialize builds during validation. Offline fixtures do not qualify live
 settlement, real Tor, Docker consensus or a fresh reproducible release.
 
-Independently review every exact committed SHA and its consumers; reviewers must
-not author the change. Fix findings with `git commit --fixup=<introducing-SHA>`,
-revalidate affected behavior and independently review each fixup. Preserve
-unsquashed history through integration. Resolve material findings before dependent
-work. Every wider gate examines all preceding commits and fixups alongside full
-call chains, tests and documentation. Analyze failed assumptions, search sibling
-paths for similar hazards and decide whether recurring patterns require regression
-coverage, wider audit, simplification or design changes. Per-commit approval does
-not exempt earlier work. Material later changes reopen affected gates.
+Follow the [review workflow](../workflows/review.md) and
+[planning workflow](../workflows/planning.md) for exact-SHA reviews, `--fixup`
+tracking, integration-boundary sweeps, local-branch squashing, and post-squash
+reviews. Resolve material findings before dependent work. Every wider boundary
+examines all preceding commits and fixups alongside full call chains, tests, and
+documentation. Analyze failed assumptions, search sibling paths for similar
+hazards, and decide whether recurring patterns require regression coverage,
+wider audit, simplification, or design changes. Per-commit approval does not
+exempt earlier work. Material later changes reopen affected checkpoints.
 
 Compare CogC/CycC against the confirmed baseline with the same pinned analyzer and
 verified source identities. Review changed functions, full chains, warnings and
@@ -66,15 +66,15 @@ justification. Keep metrics under ignored `target/`.
 Maintain enduring rules in their owning guides with applicable AGENTS.md links in
 each implementation commit. Before removing completed planning material, verify
 the handoff and preserve unfinished assessments with their validation and reopening
-conditions. Independently review the exact cleanup SHA and final combined branch
-after cleanup, including all prior commits and fixups. Keep no completed-plan
+conditions. Independently review the exact cleanup SHA, recorded prior
+findings, and the final combined branch after cleanup. Keep no completed-plan
 archive.
 
 ## Unfinished assessments
 
 These assessments are unfinished and do not authorize implementation or upstream
 submission. Select a track explicitly, capture a fresh baseline and complete an
-independent assessment before defining its implementation commits and gates.
+independent assessment before defining its implementation commits and checkpoints.
 Current status, blockers and candidate revisions stay in the ledger.
 
 Prioritize H (Hyper), followed by H2 (h2). Hyper has one contained pending-open

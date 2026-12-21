@@ -29,9 +29,10 @@ Preserved invariants:
 
 Owning guides: [configuration](../configuration.md#pricing-metadata-and-runtime-hints),
 [provider updates](../provider-updates.md#pricing-evidence-and-variation-review),
-[provider policy](../../providers/README.md#provider-policy), and the
-[planning workflow](../planning-workflow.md). Follow
-[AGENTS.md](../../AGENTS.md) for independent review and validation order.
+[provider policy](../../providers/README.md#provider-policy), the
+[review workflow](../workflows/review.md), and the
+[planning workflow](../workflows/planning.md). Follow
+[AGENTS.md](../../AGENTS.md) for validation order.
 
 ## Current shared adapters
 
@@ -131,17 +132,18 @@ cases; original `Cost: unknown.` behavior remains for unsupported records.
 Each commit includes its tests and permanent documentation. Unrelated providers and
 unrelated pricing shapes stay unchanged.
 
-## Review gates
+## Review checkpoints
 
 - Before CP1, an independent read-only design review must challenge the scalar
   format, `usd_as_usdc` requirement, fallback-key shape and whether any variation
   belongs in authored prose instead.
-- Independently review each exact commit SHA and fixup. The reviewer must not be the
+- Independently review each exact commit SHA and fixup per the
+  [review workflow](../workflows/review.md). The reviewer must not be the
   author and must inspect the complete pricing parse, catalog projection, selection
   hint, description rendering and existing credit/external paths.
-- A combined integration gate reviews all commits and fixups, compares source-matched
-  CogC/CycC against the starting baseline, and checks that no provider dispatch,
-  unnecessary enforcement or per-provider routine emerged.
+- A combined integration boundary reviews all commits and fixups, compares
+  source-matched CogC/CycC against the starting baseline, and checks that no
+  provider dispatch, unnecessary enforcement or per-provider routine emerged.
 - Revalidation follows [validation order](../testing.md#validation-order-and-continuation).
   Run affected cheap pricing/catalog tests first, then compiler and all-target
   Clippy when selected. No paid live calls are authorized.
