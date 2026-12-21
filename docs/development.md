@@ -271,8 +271,7 @@ Core severity rules:
   `DEBUG`. A blocked write reports the operation and storage remedy once, and
   successful publication reports recovery. See
   [publication and Store supervision](wallet-rotation.md#capital-calculation-ownership-and-store-supervision)
-  for shutdown behavior and
-  [funding diagnostics](wallet-rotation.md#funding-diagnostics) for group
+  for shutdown behavior and [diagnostic context](#diagnostic-context) for group
   warnings and payment outages.
 - **Fix encountered violations:** Fix excessive `INFO`, unclear messages, and
   inadequate failure detail in touched code, updating owning docs and tests.
@@ -344,24 +343,40 @@ Core severity rules:
   `tools/list` above 500 definitions logs an advisory `WARN` naming the
   endpoint and count and suggesting `discover_on_demand = true`.
 - **Treasury scans, funding, and Base RPC:**
-  - First job progress logs report the saved local step; later transitions log
-    progress. Validated NEAR enums, confirmation polls, Base RPC attempts,
-    failover ordinals, and repeat scan failures log at `DEBUG`; first scan
-    failure transitions, observation recovery, terminal NEAR outcomes after
-    persistence, and reserve-refill Ironwood shortages log at `INFO`.
-  - After an SDK insufficient-funds rejection, `funding_assessment` evaluates
-    owned Ironwood notes. An incomplete scan logs an unavailable assessment at
-    `INFO`. Owned notes that cover the requested amount after confirmation log
-    a spendability wait at `DEBUG`. An Ironwood shortfall points to
-    `wallet status --config FILE` for the current receive address.
-  - Treasury scan progress and completion events follow the same severity rule
-    -- `INFO` normally, or `WARN` when any wallet group has insufficient ZEC,
-    no funded, non-`low_balance` USDC wallets (including a deferred group whose
-    own wallet depletes after its first initial credit), and no settling sibling
-    swap -- appending the primary plain-language reason (with a
-    `(+N other pending tasks)` suffix when multiple demand sources are active),
-    a comma-separated `reason` field of all active sync codes, and a bounded
-    `wallets` field listing associated pool names for pool-scoped work.
+  - First status logs report saved local state; later transitions report
+    progress. Completing a funding job logs `status="complete"` at `INFO` once
+    when its completion outcome commits, regardless of which reconciliation
+    path finishes the job.
+  - Scan starts, validated NEAR enums, confirmation polls, pending Base credit
+    polls, Base RPC attempts, failover ordinals, retryable observation errors,
+    and repeat scan failures log at `DEBUG`. Entering deposit confirmation,
+    first scan failure transitions, observation unavailable and recovered
+    transitions, terminal NEAR outcomes after persistence (with safe parsed
+    refund metadata noting that `REFUNDED` is a provider claim, not SDK
+    receipt), and reserve-refill Ironwood shortages log at `INFO`.
+  - After an SDK insufficient-funds proposal rejection, `funding_assessment`
+    sums confirmed and unconfirmed owned Ironwood notes (excluding spent
+    outputs and ignoring transparent coins). An incomplete scan logs an
+    unavailable assessment at `INFO`. Owned notes that cover the requested
+    amount after confirmation log a spendability wait at `DEBUG`. An assessed
+    Ironwood shortfall logs progress at `INFO` and points to
+    `wallet status --config FILE` for the current receive address. Repeated
+    assessments stay at `DEBUG`.
+  - Persisted treasury scan completions and 30-second progress updates log
+    saved height at `INFO`, or at `WARN` when any wallet group has insufficient
+    ZEC, no funded, non-`low_balance` USDC wallets (accounting for
+    `[wallet_bootstrap]` fallback to `bootstrap_group` until a deferred group's
+    first initial credit), and no settling sibling swap -- appending the
+    primary plain-language reason (with a `(+N other pending tasks)` suffix
+    when multiple demand sources are active), a comma-separated `reason` field
+    of all active sync codes, and a bounded `wallets` field listing associated
+    pool names for pool-scoped work.
+  - A blocked refill logs at `WARN` when the group risks losing payment
+    capacity, and an exhausted paid call logs at `ERROR` when the effective
+    group has neither a viable payer nor advancing refill (identifying group,
+    cause, saved operation when available, and operator remedy; deduplicated by
+    group, cause, and operation until restored capacity, advancing refill, or
+    restart lets a future outage log again).
   - Background scan failures report `automatic_retry=true` and
     `retry_after_seconds` (90, 180, and 300 seconds); one-pass `wallet sync`
     warns with `automatic_retry=false`. Zingolib errors are sanitized to fixed
