@@ -151,23 +151,28 @@ network identity handling across the full flow before making privacy claims.
 
 ## Implementation boundaries and delivery
 
-1. Implement a useful ZEC-only sweep through the existing treasury owner and durable
-   submission path. Existing `src/treasury/send.rs` prepares transparent-recipient
-   deposits; add a validated shielded-send path rather than bypassing journaling with
-   an SDK quick-send helper. Require a shielded receiver, including when accepting a
-   unified address. Decide how owned transparent funds are shielded under existing
-   policy. Report pending/reserved funds separately from the amount sent.
-2. Resolve USDC economics, gas-payer choice and CLI semantics. Extend quoting beyond
-   `src/rotation/near.rs`'s current ZEC-to-USDC exact-output restriction. Validate
-   reverse exact-input swaps, native Base ETH funding and bridge ZEC recipient support.
-   If bridge payout is transparent-only, receive into owned addresses, shield under
-   existing policy and then send shielded ZEC; do not assume a unified address selects
-   a shielded receiver. Assess correlation through any reused bridge addresses.
+1. Implement a useful ZEC-only sweep through the existing treasury owner and
+   durable submission path. Reuse and extend `src/treasury/send.rs`'s existing
+   validated native Ironwood shielded-send path rather than bypassing
+   journaling with an SDK helper. Require a shielded-only Unified Address with
+   an Orchard receiver for Ironwood delivery (rejecting transparent addresses
+   and Unified Addresses with transparent components per the
+   [Ironwood-only policy](../zingo-integration.md#ironwood-only-policy)).
+   Report pending and reserved funds separately from the amount sent.
+2. Resolve USDC economics, gas-payer choice, and CLI semantics. Extend quoting
+   beyond `src/rotation/near.rs`'s current ZEC-to-USDC exact-output restriction.
+   Validate reverse exact-input swaps, native Base ETH funding, and bridge
+   shielded ZEC recipient support; reject transparent-only bridge payouts rather
+   than receiving into transparent wallet addresses or shielding, and do not
+   assume a unified address selects a shielded receiver. Assess correlation
+   through any reused bridge addresses.
 3. Add separate USDC swaps with the explicitly chosen gas-funding policy, then optional
    selected-wallet consolidation. Do not require consolidation to recover wallets that
    already meet their own swap minimum. Preserve refunds and report partial results.
 
-Use independent design and implementation reviews under AGENTS.md. For substantive
+Use independent design and implementation reviews under the
+[review workflow](../workflows/review.md) and
+[planning workflow](../workflows/planning.md). For substantive
 Rust changes, establish the relevant CogC/CycC baseline and review full changed call
 chains under [complexity review discipline](../../tests/COMPLEXITY.md#review-discipline).
 Favor existing ownership representations and remove unnecessary responsibilities.
@@ -182,7 +187,8 @@ wired and execute. Offline fixtures do not qualify live settlement or Tor; funde
 qualification needs separate operator authorization.
 
 Update the wallet CLI and other owning guides as behavior ships. Keep only unfinished
-work here and remove the completed plan under the documentation policy.
+work here and remove the completed plan under the
+[planning workflow](../workflows/planning.md).
 
 ## External contracts to recheck
 
