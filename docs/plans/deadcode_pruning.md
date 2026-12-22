@@ -1,8 +1,8 @@
 # Dead code and compatibility pruning before release
 
-**Status** - `D` decisions recorded; awaiting final design review of locked
-scope before starting `T0`. No removal, migration, test change, or
-implementation review has begun. The audit baseline on `deadcode_prune_plan` is
+**Status** - `D` complete and design-reviewed (`4a4047ea`); ready to begin
+implementation at `T0`. No removal, migration, test change, or implementation
+review has begun. The audit baseline on `deadcode_prune_plan` is
 `46a550b5520437b80c9b6f2a02d9409ac59d32cb`.
 
 The project has had no release or non-developer users. Use that opportunity to
@@ -34,7 +34,7 @@ Update the table in place after each boundary or at handoff.
 
 | Phase or item | Target | Commit or ref | Validation | Review | Status |
 | --- | --- | --- | --- | --- | --- |
-| [D](#d-scope-and-decision-rules) | Revise scope and agree on consumers | - | Pending | Design | In progress |
+| [D](#d-scope-and-decision-rules) | Revise scope and agree on consumers | `4a4047ea` | Links, anchors, ASCII, diff | Design clean | Done |
 | [T0](#t0-standalone-fix-for-coverage-selection) | Align coverage list and run filters | - | Pending | Exact SHA | Pending |
 | [T1](#t1-make-test-selection-verifiable-and-share-setup) | Test selection and shared fixtures | - | Pending | Exact SHA | Pending |
 | [T2](#t2-consolidate-test-scenarios) | Consolidate equivalent scenarios | - | Pending | Exact SHA | Pending |
@@ -89,8 +89,9 @@ Update the table in place after each boundary or at handoff.
     across qualification execution, planning, and `lifecycle*` readers while
     fixing live runner `"phase"` reads and retaining read-only archive readers
     (`registry.rs` schema-1, `tor/archive.rs`, and `payment_evidence` schema-2).
-- **Next action:** Complete fresh independent design review of the locked `D`
-  decisions, mark `D` `Done`, and begin `T0`.
+- **Next action:** Begin `T0` (standalone fix for `scripts/coverage.sh`
+  selection and execution filters with failing-without-fix regressions in
+  `scripts/tests/coverage.sh`).
 - Keep every conditional item whose replacement cannot meet its acceptance
   criteria. Record that decision and the reason in its row. Split independent
   changes into separate commits and add subrows before executing them.
