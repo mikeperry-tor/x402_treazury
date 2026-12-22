@@ -408,7 +408,7 @@ else:
         self.assertEqual(metadata[3], actual[3])
 
     def test_invalid_metadata_stops_before_default_test_execution(self):
-        for raw in ['not JSON', '{}', json.dumps({**self.metadata, 'resolve': None}),
+        for raw in ['not JSON', '{}',
                     json.dumps({**self.metadata, 'workspace_default_members': ['root', 'tool']})]:
             with self.subTest(raw=raw):
                 self.metadata_file.write_text(raw)

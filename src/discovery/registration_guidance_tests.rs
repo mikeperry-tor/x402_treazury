@@ -2,7 +2,7 @@ use super::*;
 
 #[tokio::test]
 async fn registration_guidance_tracks_visible_tools_without_changing_registration() {
-    let mut configured = listeners(false);
+    let mut configured = listeners();
     configured.get_mut("writer").unwrap().exclude_tools = vec!["dyn_hidden__*".into()];
     let m = manager_with(configured).await;
     let visible = register_spec(&m, "writer", "visible", "visible.json", spec())
@@ -57,7 +57,7 @@ async fn disabled_registration_guidance_requires_operator_repair() {
     let dir = tempfile::tempdir().unwrap();
     let registry = dir.path().join("registry.sqlite");
     let m = manager(Some(registry.clone())).await;
-    let original = add(&m, "broken", "", "").await;
+    let original = add(&m, "broken").await;
     let id = registered_id(&m, &original);
     {
         let mut inner = m.inner.lock().unwrap();

@@ -140,7 +140,7 @@ async fn directory_relay_fixture() {
         Default::default(),
     ));
     let manager = Manager::new_with_search(
-        listeners(false),
+        listeners(),
         BTreeMap::from([("shared".into(), payer())]),
         Arc::new(CatalogState::default()),
         vec![],
@@ -260,7 +260,7 @@ async fn directory_relay_fixture() {
                     ..Default::default()
                 },
             ));
-            let listeners = listeners(false);
+            let listeners = listeners();
             let snapshot = CatalogSnapshot {
                 views: listeners
                     .keys()

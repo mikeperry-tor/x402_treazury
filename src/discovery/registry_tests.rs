@@ -36,7 +36,7 @@ async fn endpoint_files_restore_independently_and_ephemeral_sibling_disappears()
     let dir = tempfile::tempdir().unwrap();
     let writer = dir.path().join("writer.sqlite");
     let reader = dir.path().join("reader-registry.sqlite");
-    let mut configured = with_registry(listeners(true), Some(writer.clone()));
+    let mut configured = with_registry(listeners(), Some(writer.clone()));
     configured
         .get_mut("hidden")
         .unwrap()
@@ -72,7 +72,7 @@ async fn foreign_endpoint_file_is_rejected_without_changing_saved_inputs() {
     register(&manager, "writer").await;
     drop(manager);
     let before = std::fs::read(&file).unwrap();
-    let mut configured = listeners(true);
+    let mut configured = listeners();
     configured.get_mut("reader").unwrap().source_registry_file = Some(file.clone());
     let error = open(configured).await.err().unwrap();
     assert!(error.to_string().contains("another endpoint"));
@@ -92,7 +92,7 @@ async fn foreign_endpoint_file_is_rejected_without_changing_saved_inputs() {
 async fn endpoints_cannot_open_the_same_registry_file() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("shared.sqlite");
-    let mut configured = listeners(true);
+    let mut configured = listeners();
     for owner in ["writer", "reader"] {
         configured.get_mut(owner).unwrap().source_registry_file = Some(file.clone());
     }
@@ -122,7 +122,7 @@ async fn operator_removal_updates_only_the_selected_endpoints_file() {
     let dir = tempfile::tempdir().unwrap();
     let writer = dir.path().join("writer.sqlite");
     let reader = dir.path().join("reader-registry.sqlite");
-    let configured = with_registry(listeners(true), Some(writer.clone()));
+    let configured = with_registry(listeners(), Some(writer.clone()));
     let manager = open(configured.clone()).await.unwrap();
     register(&manager, "writer").await;
     register(&manager, "reader").await;

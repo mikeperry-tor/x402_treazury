@@ -155,16 +155,7 @@ mod tests {
             let case = manifest.cases.iter().find(|case| case.id == id).unwrap();
             let legacy = reviewed.iter().find(|entry| entry["id"] == id).unwrap();
             assert_eq!(case.source, source);
-            assert_eq!(
-                case.arguments
-                    .keys()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>(),
-                ["body"]
-            );
-            assert_eq!(&case.arguments["body"], &legacy["arguments"]);
-            assert_eq!(case.tool, legacy["tool"].as_str().unwrap());
-            assert_eq!(case.reserve_usdc, legacy["reserve_usdc"].as_str().unwrap());
+            check_request(case, legacy);
             let settings: Config =
                 serde_json::from_value(config["sources"][source]["settings"].clone()).unwrap();
             let document: Value =
@@ -285,6 +276,11 @@ mod tests {
                 .iter()
                 .find(|c| Some(c.id.as_str()) == legacy["id"].as_str())
                 .unwrap();
+            check_request(case, legacy);
+        }
+    }
+
+    fn check_request(case: &crate::manifest::Case, legacy: &Value) {
             if matches!(case.id.as_str(), "sweep_arkham" | "sweep_agentfund") {
                 assert_eq!(
                     case.arguments
@@ -302,6 +298,5 @@ mod tests {
             }
             assert_eq!(case.tool, legacy["tool"].as_str().unwrap());
             assert_eq!(case.reserve_usdc, legacy["reserve_usdc"].as_str().unwrap());
-        }
     }
 }

@@ -175,7 +175,7 @@ fn compact_tag_projection_matches_operation_inventory_without_schema_rebuilds() 
         (vec!["READ"], vec![]),
         (vec!["ignored-uppercase"], vec![]),
     ] {
-        let mut listener = listeners(false).remove("writer").unwrap();
+        let mut listener = listeners().remove("writer").unwrap();
         listener.tags = include.into_iter().map(str::to_owned).collect();
         listener.exclude_tags = exclude.into_iter().map(str::to_owned).collect();
         let expected: Vec<_> = built

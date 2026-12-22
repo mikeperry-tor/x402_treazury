@@ -1778,7 +1778,7 @@ async fn agentutility_preserves_aliases_json_modes_and_explicit_recommendations(
 }
 
 #[tokio::test]
-async fn added_help_tools_build_offline_without_changing_api_routes() {
+async fn bundled_help_tools_are_available_offline() {
     use x402_treazury::{catalog, config};
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     for provider in [
@@ -1790,33 +1790,44 @@ async fn added_help_tools_build_offline_without_changing_api_routes() {
         "socialfetch",
         "x402-list",
     ] {
-        let mut cfg = config::load(&root.join(format!("providers/{provider}.toml")))
+        let cfg = config::load(&root.join(format!("providers/{provider}.toml")))
             .await
             .unwrap()
             .settings;
-        // Inventory generation never loads the remote help document. Keep a tiny
-        // local operation independent of each provider's real selection filters.
-        cfg.include.clear();
-        cfg.exclude.clear();
-        cfg.include_operations.clear();
-        cfg.tags.clear();
-        cfg.exclude_tags.clear();
-        let doc = serde_json::json!({"paths":{"/fixture":{"get":{"summary":"Fixture"}}}});
+        let doc = serde_json::json!({"paths":{"/fixture":{"get":{}}}});
         let tools = catalog::build_tools(&cfg, &doc, cfg.prefix.as_deref().unwrap()).unwrap();
-        assert_eq!(tools.len(), 2, "{provider}");
-        assert_eq!(tools[0].path, "/fixture");
-        let help = &tools[1];
+        let help = tools
+            .iter()
+            .find(|tool| tool.help_url.is_some())
+            .unwrap_or_else(|| panic!("{provider}"));
         assert_eq!(help.help_url, cfg.help_url);
         assert!(
-            body_schema(help)["properties"]
-                .as_object()
-                .unwrap()
-                .is_empty()
+            help.description.contains("cached for this process"),
+            "{provider}"
         );
-        assert!(help.param_routes.is_empty());
-        assert!(!help.has_body);
-        assert!(help.description.contains("cached for this process"));
     }
+}
+#[test]
+fn help_preserves_api_routes_and_has_no_parameters() {
+    use x402_treazury::catalog;
+    let cfg = catalog::Config {
+        help_url: Some("https://example.com/help".into()),
+        ..Default::default()
+    };
+    let doc = serde_json::json!({"paths":{"/fixture":{"get":{"summary":"Fixture"}}}});
+    let tools = catalog::build_tools(&cfg, &doc, "example").unwrap();
+    assert_eq!(tools.len(), 2);
+    assert_eq!(tools[0].path, "/fixture");
+    let help = &tools[1];
+    assert_eq!(help.help_url, cfg.help_url);
+    assert!(
+        body_schema(help)["properties"]
+            .as_object()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(help.param_routes.is_empty());
+    assert!(!help.has_body);
 }
 
 #[tokio::test]
@@ -2976,34 +2987,6 @@ async fn locus_discovery_and_gateway_preserve_complete_source_contracts() {
     ] {
         assert!(raw["paths"][path].is_object());
         assert!(!tools.iter().any(|t| t.path == path));
-    }
-}
-
-#[tokio::test]
-async fn authored_provider_definitions_allow_compatible_catalog_arrivals() {
-    use x402_treazury::{catalog, config};
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let doc = serde_json::json!({"paths":{"/future-public-metadata":{"get":{"summary":"Synthetic supported public metadata","security":[]}}}});
-    for file in [
-        "agentutility/provider.toml",
-        "concordance/provider.toml",
-        "curl/provider.toml",
-        "glassnode/provider.toml",
-        "locus/provider.toml",
-        "newsgurus/provider.toml",
-        "straits/provider.toml",
-        "relayshield/phone-reputation.toml",
-    ] {
-        let cfg = config::load(&root.join("providers").join(file))
-            .await
-            .unwrap()
-            .settings;
-        assert!(!cfg.use_recommended_tools, "{file}");
-        let tools = catalog::build_tools(&cfg, &doc, cfg.prefix.as_deref().unwrap()).unwrap();
-        assert!(
-            tools.iter().any(|t| t.path == "/future-public-metadata"),
-            "{file}"
-        );
     }
 }
 

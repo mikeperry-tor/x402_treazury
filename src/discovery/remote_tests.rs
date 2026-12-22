@@ -3,7 +3,7 @@ use crate::discovery::policy::RemoteDirectory;
 
 #[tokio::test]
 async fn agents_trust_only_advertises_and_checks_query_and_result_limit() {
-    let mut config = listeners(false);
+    let mut config = listeners();
     config
         .get_mut("writer")
         .unwrap()
@@ -103,7 +103,7 @@ async fn agents_trust_search_validates_its_query_and_uses_the_listener_payment_p
         }),
     ))
     .await;
-    let mut config = listeners(false);
+    let mut config = listeners();
     config
         .get_mut("writer")
         .unwrap()
@@ -499,7 +499,7 @@ async fn fixture() {
         .unwrap()
         .with_test_root(crate::test_tls::CA),
     );
-    let mut config = listeners(false);
+    let mut config = listeners();
     config
         .get_mut("writer")
         .unwrap()

@@ -17,7 +17,7 @@ use std::collections::BTreeSet;
 mod curated_network_tests;
 #[path = "curated_tests.rs"]
 mod curated_tests;
-fn listeners(_persistent: bool) -> BTreeMap<String, ListenerConfig> {
+fn listeners() -> BTreeMap<String, ListenerConfig> {
     ["writer", "reader", "hidden"].into_iter().map(|id| (id.into(), serde_json::from_value(json!({"listen":"127.0.0.1:0","bearer_token_env":"TEST_TOKEN","sources":[],"wallet":"shared","provider_management_local":id != "hidden","provider_management_remote":id != "hidden","raw_url_calls":id != "hidden","remote_provider_directories":["x402-list"]})).unwrap())).collect()
 }
 fn with_registry(
@@ -60,8 +60,7 @@ async fn manager_with(listeners: BTreeMap<String, ListenerConfig>) -> Arc<Manage
 }
 
 async fn manager(file: Option<PathBuf>) -> Arc<Manager> {
-    let persist = file.is_some();
-    manager_with(with_registry(listeners(persist), file)).await
+    manager_with(with_registry(listeners(), file)).await
 }
 
 async fn close_manager(manager: Arc<Manager>) {
@@ -196,7 +195,7 @@ async fn call(base: &str, name: &str, args: Value) -> Value {
     .await
 }
 
-async fn add(m: &Arc<Manager>, name: &str, _lifetime: &str, _visibility: &str) -> Value {
+async fn add(m: &Arc<Manager>, name: &str) -> Value {
     seed(m).await;
     m.invoke(
         "writer",
@@ -380,7 +379,7 @@ async fn unsupported_and_malformed_registry_snapshots_do_not_overwrite_or_publis
     let tmp = tempfile::tempdir().unwrap();
     let file = tmp.path().join("registry.sqlite");
     let m = manager(Some(file.clone())).await;
-    let added = add(&m, "saved", "", "").await;
+    let added = add(&m, "saved").await;
     let id = registered_id(&m, &added);
     let saved = serde_json::to_value(&m.inner.lock().unwrap().state).unwrap();
     drop(m);
@@ -400,7 +399,7 @@ async fn unsupported_and_malformed_registry_snapshots_do_not_overwrite_or_publis
         db.execute("UPDATE snapshot SET json=?1 WHERE id=1", [&raw])
             .unwrap();
         drop(db);
-        let configured = with_registry(listeners(true), Some(file.clone()));
+        let configured = with_registry(listeners(), Some(file.clone()));
         let catalog = Arc::new(CatalogState::new(CatalogSnapshot {
             views: configured
                 .keys()
@@ -677,7 +676,7 @@ async fn public_transport_child() {
     );
     std::fs::write(&config, toml::to_string(&config_value).unwrap()).unwrap();
     let m = manager(Some(file.clone())).await;
-    let added = add(&m, "refresh", "", "").await;
+    let added = add(&m, "refresh").await;
     let id = registered_id(&m, &added);
     assert!(maintain_cli(&config, "writer", &id, true).await.is_err());
     drop(m);
@@ -699,7 +698,7 @@ async fn public_transport_child() {
         .insert("tags".into(), toml::Value::try_from(vec!["read"]).unwrap());
     std::fs::write(&config, toml::to_string(&config_value).unwrap()).unwrap();
     maintain_cli(&config, "writer", &id, true).await.unwrap();
-    let mut filtered_listeners = listeners(true);
+    let mut filtered_listeners = listeners();
     filtered_listeners.get_mut("writer").unwrap().tags = vec!["read".into()];
     let restored = manager_with(with_registry(filtered_listeners, Some(file.clone()))).await;
     assert_eq!(restored.catalog.read().views["writer"].len(), 1);
@@ -875,7 +874,7 @@ async fn endpoint_local_add_is_duplicate_safe_and_tools_are_minimal() {
 #[tokio::test]
 async fn tool_ids_survive_revision_and_process_while_cursors_expire() {
     let m = manager(None).await;
-    add(&m, "demo", "", "").await;
+    add(&m, "demo").await;
     let search = m
         .invoke("writer", "x402_treazury_tools_search", json!({"limit":1}))
         .await
@@ -909,7 +908,7 @@ async fn tool_ids_survive_revision_and_process_while_cursors_expire() {
         .is_err()
     );
     let another = manager(None).await;
-    add(&another, "demo", "", "").await;
+    add(&another, "demo").await;
     assert!(another.find_tool("writer", reference).is_ok());
 }
 
@@ -918,7 +917,7 @@ async fn registry_persistence_is_operator_controlled_and_revocation_is_local() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("registry.sqlite");
     let m = manager(Some(file.clone())).await;
-    let first = add(&m, "saved", "", "").await;
+    let first = add(&m, "saved").await;
     assert_eq!(first["status"], "available");
     let tool_id = m.catalog.read().views["writer"][0].tool.name.clone();
     drop(m);
@@ -936,7 +935,7 @@ async fn registry_persistence_is_operator_controlled_and_revocation_is_local() {
     assert_eq!(again, first);
     assert!(m.find_tool("writer", &tool_id).is_ok());
     drop(m);
-    let mut ls = listeners(true);
+    let mut ls = listeners();
     ls.get_mut("writer").unwrap().provider_management_local = false;
     ls.get_mut("writer").unwrap().provider_management_remote = false;
     let m = manager_with(with_registry(ls, Some(file))).await;
@@ -954,10 +953,7 @@ async fn registry_persistence_is_operator_controlled_and_revocation_is_local() {
             .is_some()
     );
     let temporary = manager(None).await;
-    assert_eq!(
-        add(&temporary, "temporary", "", "").await["status"],
-        "available"
-    );
+    assert_eq!(add(&temporary, "temporary").await["status"], "available");
 }
 
 #[tokio::test]
@@ -1016,7 +1012,7 @@ mod dynamic_scope;
 
 #[tokio::test]
 async fn endpoint_wallet_override_and_filters_preserve_boundaries() {
-    let mut ls = listeners(false);
+    let mut ls = listeners();
     ls.get_mut("reader").unwrap().wallet = Some("other".into());
     ls.get_mut("reader").unwrap().tags = vec!["read".into()];
     let shared = payer();
@@ -1038,7 +1034,7 @@ async fn endpoint_wallet_override_and_filters_preserve_boundaries() {
     )
     .await
     .unwrap();
-    add(&m, "first", "", "").await;
+    add(&m, "first").await;
     // The reader has a distinct retained authority even though this fixture's
     // two public deterministic keys have the same address. Seed its exact key.
     seed_for(&m, "reader").await;
@@ -1169,7 +1165,7 @@ async fn shared_managed_registration_does_not_allocate_or_fund() {
         .unwrap(),
     ));
     let registry = tmp.path().join("registry.sqlite");
-    let ls = with_registry(listeners(true), Some(registry.clone()));
+    let ls = with_registry(listeners(), Some(registry.clone()));
     let (url, task) = listen(
         axum::Router::new().route("/spec", axum::routing::get(|| async { axum::Json(spec()) })),
     )
@@ -1189,7 +1185,7 @@ async fn shared_managed_registration_does_not_allocate_or_fund() {
     .await
     .unwrap();
     *m.fixture_endpoint.lock().unwrap() = Some(format!("{url}/spec"));
-    add(&m, "one", "", "").await;
+    add(&m, "one").await;
     let curated = m
         .invoke(
             "writer",
@@ -1263,7 +1259,7 @@ async fn operator_removal_requires_exclusive_ownership_and_allows_readdition() {
     let file = dir.path().join("registry.sqlite");
     let config = operator_config(dir.path(), &file);
     let m = manager(Some(file.clone())).await;
-    let first = add(&m, "saved", "", "").await;
+    let first = add(&m, "saved").await;
     let id = registered_id(&m, &first);
     assert!(maintain_cli(&config, "writer", &id, false).await.is_err());
     assert_eq!(m.catalog.read().views["writer"].len(), 2);
@@ -1273,7 +1269,7 @@ async fn operator_removal_requires_exclusive_ownership_and_allows_readdition() {
     let m = manager(Some(file)).await;
     assert!(m.catalog.read().views["writer"].is_empty());
     assert!(m.inner.lock().unwrap().state.records[&id].removed);
-    let second = add(&m, "saved", "", "").await;
+    let second = add(&m, "saved").await;
     assert_ne!(id, registered_id(&m, &second));
 }
 
@@ -1281,7 +1277,7 @@ async fn operator_removal_requires_exclusive_ownership_and_allows_readdition() {
 #[allow(clippy::await_holding_lock)] // Stall only the blocking commit worker to cancel its waiter.
 async fn accepted_add_commits_after_waiter_cancellation() {
     let m = manager(None).await;
-    add(&m, "initial", "", "").await;
+    add(&m, "initial").await;
     let lock = m.inner.lock().unwrap();
     let mut record = lock.state.records.values().next().unwrap().clone();
     record.id = Uuid::new_v4().to_string();
@@ -1392,7 +1388,7 @@ async fn saved_nonlocal_bindings_stay_disabled_and_duplicate_add_is_readable() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("registry.sqlite");
     let m = manager(Some(file.clone())).await;
-    let added = add(&m, "old", "", "").await;
+    let added = add(&m, "old").await;
     let added_id = registered_id(&m, &added);
     {
         let mut inner = m.inner.lock().unwrap();
@@ -1633,7 +1629,7 @@ async fn directory_payment_fixture() {
         .unwrap()
         .with_test_root(crate::test_tls::CA),
     );
-    let mut ls = listeners(false);
+    let mut ls = listeners();
     ls.get_mut("reader").unwrap().wallet = Some("split".into());
     let mut blocked = ls["writer"].clone();
     blocked.wallet = Some("capped".into());
@@ -1942,7 +1938,7 @@ async fn directory_payment_fixture() {
     );
     assert_eq!(signatures.lock().unwrap().len(), signed_before + 3 + 2);
 
-    let mut raw_config = listeners(false);
+    let mut raw_config = listeners();
     let raw_listener = raw_config.get_mut("writer").unwrap();
     raw_listener.provider_management_local = false;
     raw_listener.provider_management_remote = false;
@@ -2228,7 +2224,7 @@ async fn metadata_imports_share_bootstrap_authority_across_handoff_and_listeners
         .into();
     drop(shared);
     drop(metadata);
-    let mut configured = listeners(false);
+    let mut configured = listeners();
     for name in ["writer", "reader"] {
         configured.get_mut(name).unwrap().wallet = Some(name.into());
     }
@@ -2404,7 +2400,7 @@ async fn directory_http_calls_outlive_rmcp_drain_and_disconnected_waiters() {
 #[tokio::test]
 async fn on_demand_management_keeps_eight_wrappers_and_scoped_dynamic_search() {
     let m = manager(None).await;
-    add(&m, "demo", "", "").await;
+    add(&m, "demo").await;
     let mut writer = server(&m, "writer");
     writer.discover_on_demand = true;
     let mut reader = server(&m, "reader");
@@ -2482,7 +2478,7 @@ async fn on_demand_management_keeps_eight_wrappers_and_scoped_dynamic_search() {
 #[tokio::test]
 async fn raw_calls_require_endpoint_authority_and_validate_before_io() {
     use rmcp::ServerHandler;
-    let manager = manager_with(listeners(false)).await;
+    let manager = manager_with(listeners()).await;
     for on_demand in [false, true] {
         let mut disabled = server(&manager, "hidden");
         disabled.discover_on_demand = on_demand;
@@ -2620,7 +2616,7 @@ mod source_details_tests;
 #[tokio::test]
 async fn static_publication_composes_with_dynamic_commits_and_fences_stale_pricing() {
     let m = manager(None).await;
-    add(&m, "first", "", "").await;
+    add(&m, "first").await;
     let initial = m.catalog.read();
     let dynamic = initial.views["writer"][0].clone();
     dynamic.help.set("retained help".into()).unwrap();
@@ -2725,7 +2721,7 @@ async fn rejected_static_publications_preserve_revision_and_catalog() {
         "catalog_overflow",
     ] {
         let m = manager(None).await;
-        add(&m, "first", "", "").await;
+        add(&m, "first").await;
         let mut base = m.static_snapshot().await.unwrap();
         let mut bound = m.catalog.read().views["writer"][0].clone();
         bound.source = None;
@@ -2798,7 +2794,7 @@ async fn saturated_static_publication_waits_without_warning_or_rejection() {
 #[tokio::test]
 async fn accepted_static_publication_outlives_cancelled_waiter() {
     let m = manager(None).await;
-    add(&m, "first", "", "").await;
+    add(&m, "first").await;
     let mut base = m.static_snapshot().await.unwrap();
     let mut bound = m.catalog.read().views["writer"][0].clone();
     bound.source = None;
@@ -2883,7 +2879,7 @@ async fn large_sources_survive_add_restart_and_static_publication_in_both_modes(
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("registry.sqlite");
         let configured_file = Some(file);
-        let mut configured = listeners(true);
+        let mut configured = listeners();
         configured.get_mut("writer").unwrap().discover_on_demand = on_demand;
         let configured = with_registry(configured, configured_file);
         let m = manager_with(configured.clone()).await;
@@ -3020,7 +3016,7 @@ async fn named_sources_have_unambiguous_tools_and_name_only_search() {
 
 #[tokio::test]
 async fn source_filters_use_readable_names_and_exclude_unmatched_tools() {
-    let mut ls = listeners(false);
+    let mut ls = listeners();
     ls.get_mut("writer").unwrap().include_tools = vec!["dyn_demo__read".into()];
     ls.get_mut("reader").unwrap().include_tools =
         vec!["dyn_00000000000000000000000000000001_*".into()];
@@ -3196,7 +3192,7 @@ async fn discovery_help_omits_cached_source_state_across_publication_and_restart
         let file = dir.path().join("registry.sqlite");
         let config = operator_config(dir.path(), &file);
         let configured_file = Some(file.clone());
-        let mut configured = listeners(true);
+        let mut configured = listeners();
         configured.get_mut("writer").unwrap().discover_on_demand = on_demand;
         configured.get_mut("writer").unwrap().exclude_tools = vec!["dyn_Filtered__*".into()];
         let configured = with_registry(configured, configured_file);
@@ -3586,7 +3582,7 @@ async fn routed_static_names_reserve_explicit_and_generated_imports_before_tools
         "sources":{"horizonpulse":{"send_tools":[
             {"to":"writer","tools":["future_*"]},{"to":"hidden"}
         ]}},
-        "servers":listeners(false)
+        "servers":listeners()
     }))
     .unwrap();
     let graph = crate::deployment::routing::EffectiveBindings::resolve(&config).unwrap();
@@ -3630,7 +3626,7 @@ async fn routed_static_names_reserve_explicit_and_generated_imports_before_tools
 
 #[tokio::test]
 async fn automatic_source_names_are_readable_collision_safe_and_duplicate_safe() {
-    let mut configured = listeners(false);
+    let mut configured = listeners();
     configured
         .get_mut("writer")
         .unwrap()
@@ -3715,7 +3711,7 @@ async fn current_registry_tombstones_survive_remove_reopen_and_registration() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("registry.sqlite");
     let m = manager(Some(file.clone())).await;
-    let added = add(&m, "saved", "", "").await;
+    let added = add(&m, "saved").await;
     let id = registered_id(&m, &added);
     assert_eq!(m.inner.lock().unwrap().state.generation, 1);
     drop(m);
@@ -3736,7 +3732,7 @@ async fn current_registry_tombstones_survive_remove_reopen_and_registration() {
         .unwrap();
     drop(db);
     // Tombstones retain the same authenticated endpoint ownership as live records.
-    let mut foreign = listeners(true);
+    let mut foreign = listeners();
     foreign.get_mut("reader").unwrap().source_registry_file = Some(file.clone());
     let catalog = Arc::new(CatalogState::new(CatalogSnapshot::default()));
     let error = Manager::new(
@@ -3776,10 +3772,10 @@ async fn current_registry_tombstones_survive_remove_reopen_and_registration() {
 
 #[tokio::test]
 async fn simplified_tool_wrappers_reject_old_fields_and_filtered_names() {
-    let mut configured = listeners(false);
+    let mut configured = listeners();
     configured.get_mut("writer").unwrap().include_tools = vec!["dyn_demo__read".into()];
     let m = manager_with(configured).await;
-    add(&m, "demo", "", "").await;
+    add(&m, "demo").await;
     let found = m
         .invoke("writer", "x402_treazury_tools_search", json!({}))
         .await
@@ -3828,7 +3824,7 @@ mod provider_registration_tests;
 #[tokio::test]
 async fn complete_inventory_preserves_definitions_and_search_pagination() {
     let m = manager(None).await;
-    add(&m, "demo", "", "").await;
+    add(&m, "demo").await;
     let template = m.catalog.read().views["writer"][0].clone();
     for owner in ["hidden", "writer"] {
         let (base, task) =
@@ -3939,10 +3935,7 @@ use axum::serve::Listener as _;
 async fn partial_registration_publishes_visible_issues_with_tools_and_restores_them() {
     use rmcp::ServerHandler;
     let directory = tempfile::tempdir().unwrap();
-    let mut configured = with_registry(
-        listeners(true),
-        Some(directory.path().join("registry.sqlite")),
-    );
+    let mut configured = with_registry(listeners(), Some(directory.path().join("registry.sqlite")));
     configured.get_mut("writer").unwrap().instructions_text = Some(String::new());
     let m = manager_with(configured.clone()).await;
     let mut document = spec();
@@ -4058,7 +4051,7 @@ async fn bootstrap_demand_starts_only_at_restored_dynamic_or_valid_raw_invocatio
         ("dynamic".into(), client(dynamic_pool.clone())),
         ("raw".into(), client(raw_pool.clone())),
     ]);
-    let mut configured = with_registry(listeners(true), Some(temp.path().join("registry.sqlite")));
+    let mut configured = with_registry(listeners(), Some(temp.path().join("registry.sqlite")));
     configured.get_mut("writer").unwrap().wallet = Some("dynamic".into());
     configured.get_mut("reader").unwrap().wallet = Some("raw".into());
     configured.get_mut("hidden").unwrap().wallet = Some("raw".into());
@@ -4074,7 +4067,7 @@ async fn bootstrap_demand_starts_only_at_restored_dynamic_or_valid_raw_invocatio
     let m = Manager::new(configured.clone(), clients.clone(), catalog(), vec![])
         .await
         .unwrap();
-    add(&m, "bootstrap_demo", "persistent", "server").await;
+    add(&m, "bootstrap_demo").await;
     let assert_demand = |dynamic, raw| {
         let dynamic_pool = dynamic_pool.clone();
         let raw_pool = raw_pool.clone();
@@ -4182,7 +4175,7 @@ async fn restored_registration_respects_uncollapsed_listener_exclusion() {
         .unwrap();
     assert_eq!(m.catalog.read().views["writer"].len(), 2);
     drop(m);
-    let mut configured = listeners(true);
+    let mut configured = listeners();
     configured.get_mut("writer").unwrap().exclude_tools = vec!["dyn_example__rates_rates".into()];
     let restored = manager_with(with_registry(configured, Some(file))).await;
     let snapshot = restored.catalog.read();

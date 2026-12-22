@@ -242,7 +242,7 @@ async fn invoke(m: &Arc<Manager>, owner: &str, q: &str) -> anyhow::Result<Value>
 }
 
 fn coinbase_listeners() -> BTreeMap<String, crate::deployment::ListenerConfig> {
-    let mut configured = listeners(false);
+    let mut configured = listeners();
     for listener in configured.values_mut() {
         listener.remote_provider_directories = vec![
             policy::RemoteDirectory::Coinbase,

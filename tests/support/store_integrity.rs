@@ -440,8 +440,7 @@ fn preparation_write_failures_roll_back_through_reopen() {
 }
 
 #[test]
-fn expired_admission_evidence_preserves_prior_balance_without_role_change_or_reservation() {
-    use crate::rotation::base::{Anchor, ChainView};
+fn advisory_preparation_preserves_payer_and_balance_without_reservation_after_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::create(
         &dir.path().join("state"),
@@ -466,25 +465,8 @@ fn expired_admission_evidence_preserves_prior_balance_without_role_change_or_res
             .unwrap();
     }
     let candidate = store.payment_candidate(&pool).unwrap();
-    let view = ChainView {
-        observations: Default::default(),
-        balance_certificates: Default::default(),
-        resolution_certificates: Default::default(),
-
-        anchor: Anchor {
-            height: 20,
-            hash: "historical".into(),
-        },
-        balances: [
-            (jobs[0].wallet_id.clone(), U256::ZERO),
-            (jobs[1].wallet_id.clone(), U256::from(5_000_000)),
-        ]
-        .into(),
-        released: vec![],
-        resolutions: Default::default(),
-    };
     store
-        .admit_for(&pool, U256::from(1), "offer", view, Some(&candidate))
+        .prepare_advisory_payment(&pool, U256::from(1), "offer", &candidate)
         .unwrap();
     drop(store);
     let store = Store::open(&dir.path().join("state"), &dir.path().join("key"), &id).unwrap();
@@ -588,25 +570,9 @@ async fn accepted_group_job_keeps_ownership_after_waiter_cancellation() {
 
 fn prepared_payment(store: &mut Store) -> PreparedPayment {
     let pool = store.status().unwrap().pools.remove(0);
-    let view = crate::rotation::base::ChainView {
-        observations: Default::default(),
-        balance_certificates: Default::default(),
-        resolution_certificates: Default::default(),
-
-        anchor: crate::rotation::base::Anchor {
-            height: 100,
-            hash: "base-block".into(),
-        },
-        balances: pool
-            .addresses
-            .iter()
-            .map(|w| (w.id.clone(), U256::from(5_000_000)))
-            .collect(),
-        released: vec![],
-        resolutions: Default::default(),
-    };
+    let candidate = store.payment_candidate(&pool.id).unwrap();
     store
-        .prepare_payment(&pool.id, U256::from(11), "atomic-offer", view, None)
+        .prepare_advisory_payment(&pool.id, U256::from(11), "atomic-offer", &candidate)
         .unwrap()
 }
 fn prepared_authorization(prepared: &PreparedPayment) -> Authorization {

@@ -413,7 +413,7 @@ async fn paid_import_fixture() {
         .unwrap()
         .with_test_root(crate::test_tls::CA),
     );
-    let configured = listeners(false);
+    let configured = listeners();
     let snapshot = CatalogSnapshot {
         registrations: Default::default(),
         instructions: Default::default(),

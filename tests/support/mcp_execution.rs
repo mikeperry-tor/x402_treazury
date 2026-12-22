@@ -185,7 +185,7 @@ async fn registered_source_mutation_preserves_captured_paid_invocations() {
     for remove in [false, true] {
         for fallback in [false, true] {
             let m = manager(None).await;
-            let _added = add(&m, "captured", "process", "process").await;
+            let _added = add(&m, "captured").await;
             let entered = Arc::new(tokio::sync::Notify::new());
             let release = Arc::new(tokio::sync::Notify::new());
             let counts = Arc::new(AtomicUsize::new(0));

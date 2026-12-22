@@ -1909,33 +1909,6 @@ impl Store {
             )
             .map_err(Into::into)
     }
-    #[cfg(test)]
-    pub(crate) fn admit_for(
-        &mut self,
-        pool: &str,
-        cost: U256,
-        requirements_hash: &str,
-        view: super::base::ChainView,
-        expected: Option<&super::manager::PaymentCandidateHandle>,
-    ) -> Result<PreparedPayment> {
-        self.prepare_payment(pool, cost, requirements_hash, view, expected)
-    }
-    #[cfg(test)]
-    pub(crate) fn prepare_payment(
-        &mut self,
-        pool: &str,
-        cost: U256,
-        requirements_hash: &str,
-        view: super::base::ChainView,
-        expected: Option<&super::manager::PaymentCandidateHandle>,
-    ) -> Result<PreparedPayment> {
-        let _ = view;
-        let expected = match expected {
-            Some(value) => value.clone(),
-            None => self.payment_candidate(pool)?,
-        };
-        self.prepare_advisory_payment(pool, cost, requirements_hash, &expected)
-    }
     pub(crate) fn prepare_advisory_payment(
         &self,
         pool: &str,

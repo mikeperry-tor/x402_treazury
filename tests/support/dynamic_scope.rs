@@ -114,7 +114,7 @@ async fn scope_child() {
         .unwrap()
         .with_test_root(crate::test_tls::CA),
     );
-    let mut ls = listeners(false);
+    let mut ls = listeners();
     ls.insert("sibling".into(), ls["reader"].clone());
     ls.get_mut("reader").unwrap().wallet = Some("reader_wallet".into());
     let shared = payer();

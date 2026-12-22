@@ -71,30 +71,12 @@ fn reserved(r: &Registry) -> Value {
 #[test]
 fn provider_assertions_gate_dependencies_without_rewriting_mcp_or_payment_evidence() {
     for degraded in [true, false] {
-        let mut f = Fixture::new();
-        f.manifest.start.pools.clear();
-        f.manifest.cases[0].unsigned = true;
-        f.manifest.cases[0].reserve_usdc = "0".into();
+        let mut f = unsigned_dependency();
         f.manifest.cases[0].checks = vec![crate::semantics::Check::JsonEquals {
             pointer: "/degraded".into(),
             value: json!(false),
         }];
-        let mut next = f.manifest.cases[0].clone();
-        next.id = "next".into();
-        next.checks.clear();
-        f.manifest.cases.push(next);
-        f.manifest.phases[0].pools.clear();
-        f.manifest.phases[0].scenario = crate::manifest::Scenario::Unsigned {};
-        let mut phase = f.manifest.phases[0].clone();
-        phase.id = "dependent".into();
-        phase.cases = vec!["next".into()];
-        phase.depends_on = vec!["smoke".into()];
-        f.manifest.phases.push(phase);
-        let mut r = f.open();
-        f.prepare(&mut r);
-        r.reserve_batch("test_run", "one", &["call".into()], 10)
-            .unwrap();
-        r.dispatching("test_run", "call").unwrap();
+        let mut r = dispatch_first(&f);
         let bytes = serde_json::to_vec(&json!({"result":{"isError":false,"content":[{"type":"text","text":json!({"degraded":degraded}).to_string()}]}})).unwrap();
         r.finish_unsigned("test_run", "call", &bytes, true).unwrap();
         let report = r.report(Some("test_run"), 11).unwrap();
@@ -126,27 +108,9 @@ fn provider_assertions_gate_dependencies_without_rewriting_mcp_or_payment_eviden
 }
 #[test]
 fn help_cache_dependency_cannot_pass_from_mcp_success_alone() {
-    let mut f = Fixture::new();
-    f.manifest.start.pools.clear();
-    f.manifest.cases[0].unsigned = true;
-    f.manifest.cases[0].reserve_usdc = "0".into();
+    let mut f = unsigned_dependency();
     f.manifest.cases[0].help_cache = Some(crate::help::ExpectedCache::Hit);
-    let mut next = f.manifest.cases[0].clone();
-    next.id = "next".into();
-    next.help_cache = None;
-    f.manifest.cases.push(next);
-    f.manifest.phases[0].pools.clear();
-    f.manifest.phases[0].scenario = crate::manifest::Scenario::Unsigned {};
-    let mut phase = f.manifest.phases[0].clone();
-    phase.id = "dependent".into();
-    phase.cases = vec!["next".into()];
-    phase.depends_on = vec!["smoke".into()];
-    f.manifest.phases.push(phase);
-    let mut r = f.open();
-    f.prepare(&mut r);
-    r.reserve_batch("test_run", "one", &["call".into()], 10)
-        .unwrap();
-    r.dispatching("test_run", "call").unwrap();
+    let mut r = dispatch_first(&f);
     let bytes = serde_json::to_vec(
         &json!({"result":{"isError":false,"content":[{"type":"text","text":"docs"}]}}),
     )
@@ -1313,4 +1277,31 @@ fn historical_zec_budget_registry_is_read_only_without_reinterpreting_evidence()
     assert!(crate::reporting::markdown(&report).unwrap().contains("historical source ceiling: 17 zatoshis"));
     drop(r);
     assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+fn unsigned_dependency() -> Fixture {
+    let mut f = Fixture::new();
+    f.manifest.start.pools.clear();
+    f.manifest.cases[0].unsigned = true;
+    f.manifest.cases[0].reserve_usdc = "0".into();
+    let mut next = f.manifest.cases[0].clone();
+    next.id = "next".into();
+
+    f.manifest.cases.push(next);
+    f.manifest.phases[0].pools.clear();
+    f.manifest.phases[0].scenario = crate::manifest::Scenario::Unsigned {};
+    let mut phase = f.manifest.phases[0].clone();
+    phase.id = "dependent".into();
+    phase.cases = vec!["next".into()];
+    phase.depends_on = vec!["smoke".into()];
+    f.manifest.phases.push(phase);
+    f
+}
+fn dispatch_first(f: &Fixture) -> Registry {
+    let mut r = f.open();
+    f.prepare(&mut r);
+    r.reserve_batch("test_run", "one", &["call".into()], 10)
+        .unwrap();
+    r.dispatching("test_run", "call").unwrap();
+    r
 }

@@ -102,21 +102,7 @@ fn accepted_remote_advertisements_keep_acquisition_age_after_restore() {
             .unwrap()
             .settings
             .catalog_cache_ttl_seconds = lifetime;
-        let mut record = Record {
-            id: Uuid::new_v4().to_string(),
-            owner: "writer".into(),
-            candidate: candidate.clone(),
-            targets: vec![],
-            revision: 1,
-            document: document.clone(),
-            hash: hash(document.as_bytes()),
-            format: FORMAT,
-            accepted_at: acquired,
-            updated_at: acquired,
-            removed: false,
-            disabled: None,
-            built: None,
-        };
+        let mut record = curated_record(candidate.clone(), &document, acquired);
         record.prepare().unwrap();
         let amount = |record: &Record| {
             record
@@ -220,21 +206,7 @@ async fn external_advertisements_keep_parent_expiry_on_initial_load_and_restore(
             .unwrap()
             .settings
             .catalog_cache_ttl_seconds = lifetime;
-        let mut record = Record {
-            id: Uuid::new_v4().to_string(),
-            owner: "writer".into(),
-            candidate,
-            targets: vec![],
-            revision: 1,
-            document: document.clone(),
-            hash: hash(document.as_bytes()),
-            format: FORMAT,
-            accepted_at: acquired,
-            updated_at: acquired,
-            removed: false,
-            disabled: None,
-            built: None,
-        };
+        let mut record = curated_record(candidate, &document, acquired);
         if restore {
             record = serde_json::from_value(serde_json::to_value(&record).unwrap()).unwrap();
         }
@@ -280,28 +252,9 @@ pub(super) async fn commit_curated(m: &Arc<Manager>, name: &str) -> String {
     if m.listeners["writer"].source_registry_file.is_none() {
         candidate.lifetime = Lifetime::Process;
     }
-    let id = Uuid::new_v4().to_string();
-    m.commit(
-        "writer".into(),
-        false,
-        Record {
-            built: None,
-            id: id.clone(),
-            owner: "writer".into(),
-            candidate,
-            targets: vec![],
-            revision: 1,
-            hash: hash(document.as_bytes()),
-            document,
-            format: FORMAT,
-            accepted_at: epoch(),
-            updated_at: epoch(),
-            removed: false,
-            disabled: None,
-        },
-    )
-    .await
-    .unwrap();
+    let record = curated_record(candidate, &document, epoch());
+    let id = record.id.clone();
+    m.commit("writer".into(), false, record).await.unwrap();
     id
 }
 
@@ -493,7 +446,7 @@ fn listener_projection_preserves_selection_and_validates_hidden_operations() {
         ),
         (json!({"exclude_tools":["*"]}), vec![]),
     ] {
-        let mut listener = listeners(false).remove("writer").unwrap();
+        let mut listener = listeners().remove("writer").unwrap();
         let mut value = serde_json::to_value(&listener).unwrap();
         value
             .as_object_mut()
@@ -525,7 +478,7 @@ fn listener_projection_preserves_selection_and_validates_hidden_operations() {
             "projection leaves instruction composition to publication"
         );
     }
-    let mut hidden = listeners(false).remove("writer").unwrap();
+    let mut hidden = listeners().remove("writer").unwrap();
     hidden.exclude_tools = vec!["*".into()];
     document["paths"]["/v1/read"]["post"]["servers"] = json!([{"url":"https://other.example.com"}]);
     assert!(
@@ -675,7 +628,7 @@ async fn dynamic_guidance_recomposes_from_static_base_without_duplicates() {
 
 #[tokio::test]
 async fn explicit_listener_instruction_suppression_omits_provider_guidance() {
-    let mut config = listeners(false);
+    let mut config = listeners();
     config.get_mut("writer").unwrap().instructions_text = Some(String::new());
     let m = manager_with(config).await;
     commit_curated(&m, "custom").await;
@@ -740,28 +693,9 @@ async fn commit_curated_with(m: &Arc<Manager>, name: &str, provider: AcceptedPro
         "name": name, "provider": provider, "lifetime": "persistent"
     }))
     .unwrap();
-    let id = Uuid::new_v4().to_string();
-    m.commit(
-        "writer".into(),
-        false,
-        Record {
-            built: None,
-            id: id.clone(),
-            owner: "writer".into(),
-            candidate,
-            targets: vec![],
-            revision: 1,
-            hash: hash(document.as_bytes()),
-            document,
-            format: FORMAT,
-            accepted_at: epoch(),
-            updated_at: epoch(),
-            removed: false,
-            disabled: None,
-        },
-    )
-    .await
-    .unwrap();
+    let record = curated_record(candidate, &document, epoch());
+    let id = record.id.clone();
+    m.commit("writer".into(), false, record).await.unwrap();
     id
 }
 
@@ -909,11 +843,29 @@ fn curated_import_reprefixes_uncollapsed_exclusions() {
     let mut doc = document();
     doc["paths"]["/v1/rates/rates"] = json!({"get":{}});
     let built = import::build(&curated_candidate("custom"), doc.to_string().as_bytes()).unwrap();
-    let mut configured = listeners(true);
+    let mut configured = listeners();
     let listener = configured.get_mut("writer").unwrap();
     listener.exclude_tools = vec!["dyn_custom__rates_rates".into()];
     let visible = import::visible_tools(&built, listener).unwrap();
     assert_eq!(built.tools.len(), 3);
     assert_eq!(visible.len(), 2);
     assert!(visible.iter().all(|tool| tool.path != "/v1/rates/rates"));
+}
+
+fn curated_record(candidate: Candidate, document: &str, acquired: u64) -> Record {
+    Record {
+        id: Uuid::new_v4().to_string(),
+        owner: "writer".into(),
+        candidate,
+        targets: vec![],
+        revision: 1,
+        document: document.to_owned(),
+        hash: hash(document.as_bytes()),
+        format: FORMAT,
+        accepted_at: acquired,
+        updated_at: acquired,
+        removed: false,
+        disabled: None,
+        built: None,
+    }
 }

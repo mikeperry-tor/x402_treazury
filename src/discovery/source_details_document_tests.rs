@@ -3,7 +3,7 @@ use super::*;
 
 #[tokio::test]
 async fn documentation_selectors_and_policy_reject_before_io() {
-    let m = manager_with(listeners(false)).await;
+    let m = manager_with(listeners()).await;
     for invalid in [
         json!({"documentation_url":null}),
         json!({"documentation_url":3}),
@@ -229,7 +229,7 @@ async fn document_fixture() {
         .unwrap()
         .with_test_root(crate::test_tls::CA),
     );
-    let mut ls = listeners(false);
+    let mut ls = listeners();
     ls.get_mut("reader").unwrap().wallet = Some("split".into());
     let payers = [(1, "shared"), (2, "split")]
         .into_iter()
@@ -403,7 +403,7 @@ async fn document_fixture() {
     );
     assert!(m.inner.lock().unwrap().state.records.is_empty());
     let unsigned = Manager::new(
-        listeners(false),
+        listeners(),
         BTreeMap::from([("shared".into(), PaidClient::unsigned())]),
         Arc::new(CatalogState::default()),
         vec![],
@@ -607,7 +607,7 @@ async fn paid_document_fixture() {
         .unwrap(),
     );
     let manager = Manager::new_with_search(
-        listeners(false),
+        listeners(),
         BTreeMap::from([("shared".into(), payer)]),
         Arc::new(CatalogState::default()),
         vec![],

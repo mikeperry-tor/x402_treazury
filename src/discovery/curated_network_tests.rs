@@ -92,7 +92,7 @@ async fn fixture() {
     })
     .unwrap();
 
-    let m = manager_with(listeners(false)).await;
+    let m = manager_with(listeners()).await;
     let provider = AcceptedProvider::new("authored", Config {
         spec: "accepted-schema.json".into(),
         prefix: Some("original".into()),

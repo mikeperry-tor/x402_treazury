@@ -239,31 +239,6 @@ async fn upto_authorizes_maximum_and_facilitator() {
 }
 
 #[tokio::test]
-async fn cap_asset_and_network_reject_before_paid_retry() {
-    tls::install_trust();
-    for kind in ["cap", "asset", "network"] {
-        let mut c = challenge("exact", "1000001");
-        if kind == "asset" {
-            c["accepts"][0]["asset"] = json!("0x0000000000000000000000000000000000000005");
-        }
-        if kind == "network" {
-            c["accepts"][0]["network"] = json!("eip155:1");
-        }
-        let gate = gate(c);
-        let (url, task) = start(gate.clone()).await;
-        assert!(
-            client(if kind == "cap" { "1" } else { "none" })
-                .execute(route(url))
-                .await
-                .is_err()
-        );
-        assert_eq!(gate.count.load(Ordering::SeqCst), 1);
-        assert!(gate.signed.lock().unwrap().is_empty());
-        task.abort();
-    }
-}
-
-#[tokio::test]
 async fn final_rejection_is_reported_without_third_attempt() {
     tls::install_trust();
     let mut gate = gate(challenge("exact", "1"));
@@ -450,14 +425,18 @@ async fn mixed_offers_caps_and_invalid_requirements_never_bypass_policy() {
     }
     for alias in ["none", "off", "NONE", "OFF"] {
         assert!(SpendPolicy::dollars(alias).unwrap().max_atomic.is_none());
-        for allowed in [true, false] {
+        for field in ["valid", "asset", "network"] {
+            let allowed = field == "valid";
             let mut c = challenge("exact", "1000001");
-            if !allowed {
+            if field == "network" {
+                c["accepts"][0]["network"] = json!("eip155:1");
+            } else if field == "asset" {
                 c["accepts"][0]["asset"] = json!("0x0000000000000000000000000000000000000005");
             }
             let gate = gate(c);
             let (url, task) = start(gate.clone()).await;
             assert_eq!(client(alias).execute(route(url)).await.is_ok(), allowed);
+            assert_eq!(gate.count.load(Ordering::SeqCst), 1 + usize::from(allowed));
             assert_eq!(gate.signed.lock().unwrap().len(), usize::from(allowed));
             task.abort();
         }

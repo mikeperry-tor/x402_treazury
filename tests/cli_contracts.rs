@@ -791,29 +791,7 @@ async fn unsigned_qualification_cannot_use_stdio_or_dotenv_or_inspection_modes()
 async fn bootstrap_is_catalog_free_requires_policy_and_resumes_completed_pairs() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let config = r#"version=1
-[treasury]
-state_dir="state"
-indexer_url="https://127.0.0.1:1"
-[funding]
-auto_fund=false
-base_rpc_url_env="BASE"
-base_rpc_fallback_url_envs=[]
-[wallets.web]
-mode="zcash_rotation"
-max_api_payment_usdc="1"
-reserves={small={funding_amount_usdc="1"},large={funding_amount_usdc="2"}}
-[wallets.static_unused]
-mode="static"
-private_key_env="UNSET_STATIC_KEY"
-[sources.api]
-spec="missing-catalog.json"
-[servers.web]
-listen="127.0.0.1:0"
-sources=["api"]
-wallet="web"
-bearer_token_env="UNSET_LISTENER_TOKEN"
-"#;
+    let config = BOOTSTRAP_CONFIG;
     std::fs::write(dir.join("deployment.toml"), config).unwrap();
     let args = ["wallet", "bootstrap", "--config", "deployment.toml"];
     let error = bad(run(dir, &args, &[]).await);
@@ -2326,29 +2304,7 @@ async fn invalid_network_overrides_and_unpinned_qualification_fail_before_side_e
 async fn recovery_cli_does_not_require_unrelated_disclosure_status_to_be_renderable() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let config = r#"version=1
-[treasury]
-state_dir="state"
-indexer_url="https://127.0.0.1:1"
-[funding]
-auto_fund=false
-base_rpc_url_env="BASE"
-base_rpc_fallback_url_envs=[]
-[wallets.web]
-mode="zcash_rotation"
-max_api_payment_usdc="1"
-reserves={small={funding_amount_usdc="1"},large={funding_amount_usdc="2"}}
-[wallets.static_unused]
-mode="static"
-private_key_env="UNSET_STATIC_KEY"
-[sources.api]
-spec="missing-catalog.json"
-[servers.web]
-listen="127.0.0.1:0"
-sources=["api"]
-wallet="web"
-bearer_token_env="UNSET_LISTENER_TOKEN"
-"#;
+    let config = BOOTSTRAP_CONFIG;
 
     std::fs::write(dir.join("deployment.toml"), config).unwrap();
     let state = dir.join("state");
@@ -2586,3 +2542,27 @@ sources=['unused']
         .contains("source wallet group")
     );
 }
+
+const BOOTSTRAP_CONFIG: &str = r#"version=1
+[treasury]
+state_dir="state"
+indexer_url="https://127.0.0.1:1"
+[funding]
+auto_fund=false
+base_rpc_url_env="BASE"
+base_rpc_fallback_url_envs=[]
+[wallets.web]
+mode="zcash_rotation"
+max_api_payment_usdc="1"
+reserves={small={funding_amount_usdc="1"},large={funding_amount_usdc="2"}}
+[wallets.static_unused]
+mode="static"
+private_key_env="UNSET_STATIC_KEY"
+[sources.api]
+spec="missing-catalog.json"
+[servers.web]
+listen="127.0.0.1:0"
+sources=["api"]
+wallet="web"
+bearer_token_env="UNSET_LISTENER_TOKEN"
+"#;

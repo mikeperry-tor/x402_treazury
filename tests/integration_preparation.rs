@@ -308,16 +308,7 @@ async fn runner_executes_concurrent_keyless_cases_once_and_retains_failures() {
     m.phases[0].scenario = manifest::Scenario::Concurrency {
         batches: vec![vec!["read".into(), "rejected".into()]],
     };
-    let (plan, pins) = preparation::collect_catalogs(&m, &state).await.unwrap();
-    let auth = registry::Authorization {
-        version: 1,
-        id: "reviewed".into(),
-        treasury_id: m.treasury_id.clone(),
-        cumulative_test_budget_usdc: "0".into(),
-        cumulative_new_jobs: 0,
-    };
-    let mut r = registry::Registry::authorize(&state, &auth, 2).unwrap();
-    r.prepare(&plan, &pins, 2).unwrap();
+    let (r, _) = prepare_unsigned(&m, &state).await;
     let binding = r
         .application_binding(&m.run_id, "path_check", "0".repeat(64), 100)
         .unwrap();
@@ -419,17 +410,8 @@ async fn runner_response_limit_and_timeout_are_visible_and_never_replayed() {
     m.phases[0].cases.push("slow".into());
     m.limits.result_bytes = 2000;
     m.limits.call_seconds = 1;
-    let (plan, pins) = preparation::collect_catalogs(&m, &state).await.unwrap();
-    let auth = registry::Authorization {
-        version: 1,
-        id: "reviewed".into(),
-        treasury_id: m.treasury_id.clone(),
-        cumulative_test_budget_usdc: "0".into(),
-        cumulative_new_jobs: 0,
-    };
-    let mut r = registry::Registry::authorize(&state, &auth, 2).unwrap();
-    r.prepare(&plan, &pins, 2).unwrap();
-    drop(r);
+    let (registry, pins) = prepare_unsigned(&m, &state).await;
+    drop(registry);
     assert_eq!(execution::run(&state, &m.run_id).await.unwrap(), 3);
     assert_eq!(count.load(Ordering::SeqCst), 2);
     let r = registry::Registry::open(&state, true).unwrap();
@@ -1138,17 +1120,7 @@ async fn runner_skips_closed_windows_and_failed_dependencies_but_runs_independen
         phase.depends_on = dependencies;
         m.phases.push(phase);
     }
-    let (plan, pins) = preparation::collect_catalogs(&m, &state).await.unwrap();
-    let auth = registry::Authorization {
-        version: 1,
-        id: "reviewed".into(),
-        treasury_id: m.treasury_id.clone(),
-        cumulative_test_budget_usdc: "0".into(),
-        cumulative_new_jobs: 0,
-    };
-    let mut registry = registry::Registry::authorize(&state, &auth, 2).unwrap();
-    registry.prepare(&plan, &pins, 2).unwrap();
-    drop(registry);
+    drop(prepare_unsigned(&m, &state).await);
     assert_eq!(execution::run(&state, &m.run_id).await.unwrap(), 3);
     assert_eq!(*seen.lock().unwrap(), ["read", "independent"]);
     let registry = registry::Registry::open(&state, true).unwrap();
@@ -1261,17 +1233,7 @@ async fn runner_cancellation_retains_completed_peer_and_pending_claim_while_drai
     m.phases[0].scenario = manifest::Scenario::Concurrency {
         batches: vec![vec!["read".into(), "pending".into()]],
     };
-    let (plan, pins) = preparation::collect_catalogs(&m, &state).await.unwrap();
-    let auth = registry::Authorization {
-        version: 1,
-        id: "reviewed".into(),
-        treasury_id: m.treasury_id.clone(),
-        cumulative_test_budget_usdc: "0".into(),
-        cumulative_new_jobs: 0,
-    };
-    let mut registry = registry::Registry::authorize(&state, &auth, 2).unwrap();
-    registry.prepare(&plan, &pins, 2).unwrap();
-    drop(registry);
+    drop(prepare_unsigned(&m, &state).await);
     let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -1409,3 +1371,20 @@ async fn runner_cancellation_retains_completed_peer_and_pending_claim_while_drai
 #[cfg(test)]
 #[path = "support/exact.rs"]
 mod exact;
+
+async fn prepare_unsigned(
+    m: &manifest::Manifest,
+    state: &Path,
+) -> (registry::Registry, registry::Pins) {
+    let (plan, pins) = preparation::collect_catalogs(m, state).await.unwrap();
+    let auth = registry::Authorization {
+        version: 1,
+        id: "reviewed".into(),
+        treasury_id: m.treasury_id.clone(),
+        cumulative_test_budget_usdc: "0".into(),
+        cumulative_new_jobs: 0,
+    };
+    let mut r = registry::Registry::authorize(state, &auth, 2).unwrap();
+    r.prepare(&plan, &pins, 2).unwrap();
+    (r, pins)
+}

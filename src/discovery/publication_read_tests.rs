@@ -343,7 +343,7 @@ async fn static_base_never_retains_copied_dynamic_metadata() {
     let mut base = m.static_snapshot().await.unwrap();
     base.registrations = m.catalog.read().registrations.clone();
     let clean = Manager::new(
-        listeners(false),
+        listeners(),
         BTreeMap::from([("shared".into(), payer())]),
         Arc::new(CatalogState::new(base)),
         vec![],

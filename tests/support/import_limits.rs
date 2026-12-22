@@ -487,7 +487,7 @@ async fn reserved_source_delimiter_warns_for_add_inspection_and_restore() {
         logs.contains("WARN") && logs.contains("source_name_contains_reserved_double_underscore"),
         "{logs}"
     );
-    let added = add(&m, "valid", "", "").await;
+    let added = add(&m, "valid").await;
     let id = registered_id(&m, &added);
     m.inner
         .lock()
@@ -511,7 +511,7 @@ async fn advertised_inventory_warning_is_above_500_and_observational() {
     use rmcp::{ServerHandler, model::PaginatedRequestParams, service::RequestContext};
     use tracing::instrument::WithSubscriber;
     let m = manager(None).await;
-    add(&m, "accepted", "", "").await;
+    add(&m, "accepted").await;
     let template = m.catalog.read().views["writer"][0].clone();
     for (owner, on_demand, api_count, expected_warnings) in [
         ("hidden", false, 500, 0),

@@ -4,7 +4,7 @@ use rmcp::ServerHandler;
 
 #[tokio::test]
 async fn input_and_listener_authority_precede_io() {
-    let m = manager_with(listeners(false)).await;
+    let m = manager_with(listeners()).await;
     for demand in [false, true] {
         let mut s = server(&m, "hidden");
         s.discover_on_demand = demand;
@@ -71,7 +71,7 @@ async fn directory_listing_survives_unavailable_url_discovery() {
     // A free directory response can be received without a documentation wallet.
     // The optional probe identity must not hide the already received listing.
     let m = Manager::new(
-        listeners(false),
+        listeners(),
         BTreeMap::from([("shared".into(), PaidClient::unsigned())]),
         Arc::new(CatalogState::default()),
         vec![],
@@ -176,7 +176,7 @@ async fn fixture() {
         .unwrap()
         .with_test_root(crate::test_tls::CA),
     );
-    let mut ls = listeners(false);
+    let mut ls = listeners();
     ls.get_mut("reader").unwrap().wallet = Some("split".into());
     let payers = [(1, "shared"), (2, "split")]
         .into_iter()
