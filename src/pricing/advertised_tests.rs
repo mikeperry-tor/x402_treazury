@@ -874,12 +874,12 @@ fn unit_is_resolved_without_inventing_a_catalog_call() {
 #[test]
 fn handle_clones_share_fresh_advertisements_independently_of_observed_cache() {
     let price = NormalizedPrice::parse(&config(), &json!({"amount":"0.01","currency":"USD"}));
-    let handle = AdvertisedPricing::new(price.clone(), "local.json".into(), None);
+    let handle = AdvertisedPricing::new(price.clone(), None);
     let clone = handle.clone();
     assert_eq!(clone.amount(), Some(U256::from(10_000)));
     handle.set_expires(0);
     assert_eq!(clone.amount(), None);
-    handle.replace(price, "metadata".into(), None);
+    handle.replace(price, None);
     assert_eq!(clone.amount(), Some(U256::from(10_000)));
     assert_eq!(AdvertisedPricing::default().amount(), None);
 }

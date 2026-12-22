@@ -594,10 +594,6 @@ impl Deployment {
     pub async fn load_for_unsigned_serving(path: &Path) -> Result<Self> {
         Self::load_with_purpose(path, startup::CatalogPurpose::Serving, None, false, None).await
     }
-    pub async fn load_for_serving(path: &Path) -> Result<Self> {
-        Self::load_for_serving_with_relay(path, &std::env::vars().collect(), Default::default())
-            .await
-    }
     pub async fn load_for_serving_with_relay(
         path: &Path,
         env: &BTreeMap<String, String>,

@@ -49,7 +49,9 @@ async fn actual_builds_are_reused_across_unrelated_add_static_publication_and_re
             .unwrap()
     ));
     let base = m.static_snapshot().await.unwrap();
-    m.replace_static(base.generation, base).await.unwrap();
+    m.replace_static_retiring(base.generation, base, None)
+        .await
+        .unwrap();
     assert_eq!(builds.load(Ordering::SeqCst), 2);
     let current_help = m.catalog.read().views["writer"]
         .iter()

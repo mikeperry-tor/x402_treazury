@@ -140,10 +140,11 @@ Default behavior must cover both forms of identity change:
 
 1. A committed managed ACTIVE replacement invalidates all pre-rotation reusable
    auth in affected source/listener bindings whose effective option is true,
-   including credentials associated with previously retained payers. Static
-   signer replacement is the corresponding event
-   for static bindings. Reconcile persisted identity/invalidation on restart before
-   any authenticated I/O; missed process-local notifications cannot revive auth.
+   including credentials associated with previously retained payers. For static
+   bindings, replace the client or listener when the signer changes. Existing
+   clients keep their original signer. Invalidate cached credentials for the
+   replaced binding. Reconcile persisted identity and invalidation on restart before
+   any authenticated I/O. Missed notifications cannot revive auth.
 2. A per-call price handoff or insufficient-funds traversal may choose another
    wallet without publishing ACTIVE replacement. Before that wallet's first
    unsigned request, it cannot inherit the prior wallet's auth under the default.
@@ -173,7 +174,7 @@ the original payer. A failed auth response does not authorize switching identiti
 refreshing tokens, replaying signed work or acquiring a replacement resource.
 
 At the first design review choose the smallest durable representation that proves
-these races, including concurrent active promotion, static replacement, late
+these races, including concurrent active promotion, static client replacement, late
 capture and restart. Reuse authoritative wallet transitions where possible; do not
 create a second wallet lifecycle or monetary ledger. If an auth invalidation
 generation is necessary, justify its exact stale-publication invariant and keep it
@@ -265,7 +266,7 @@ retry/different-payer handoff behavior. Do not land an enabled purchase/capture 
 before its credential use, clearing and recovery boundary exist.
 
 Relevant consumers: `src/payment.rs`, its submission/ownership paths, catalog-bound
-tools, `src/output.rs`, listener ownership, static signer replacement, managed
+tools, `src/output.rs`, listener ownership, static client replacement, managed
 admission and `src/rotation/store/capacity.rs`. Keep requests in `src/network.rs`.
 
 Acceptance: focused synthetic tests cover supported schemes and wire collisions;

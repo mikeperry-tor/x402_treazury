@@ -166,22 +166,11 @@ async fn accepted_import_retains_fetch_validation_and_publication_after_disconne
 
 #[tokio::test]
 async fn import_cache_pins_actual_authority_and_preserves_compatible_aliases() {
-    let m = manager(None).await;
-    seed(&m).await;
-    let old = fetch_key(&m, "https://api.example.com/openapi.json");
-    let source = m.source_client("writer").unwrap();
-    source.replace_payer(
-        Payer::new(
-            &format!("{:064x}", 2),
-            SpendPolicy::dollars("0.01").unwrap(),
-        )
-        .unwrap(),
-    );
+    let m = distinct_payers().await;
+    seed_for(&m, "other").await;
+    let old = fetch_key_for(&m, "other", "https://api.example.com/openapi.json");
     let new = fetch_key(&m, "https://api.example.com/openapi.json");
-    assert_ne!(
-        old, new,
-        "payer replacement cannot reuse a previous authority's acquisition"
-    );
+    assert_ne!(old, new, "distinct payers cannot share a paid acquisition");
     let calls = Arc::new(AtomicUsize::new(0));
     let app = axum::Router::new().fallback({
         let calls = calls.clone();

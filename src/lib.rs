@@ -1,3 +1,6 @@
+//! Internal implementation shared by the executable, repository tools, and tests.
+//! This crate has no supported external Rust API.
+
 pub mod catalog;
 #[doc(hidden)]
 pub mod catalog_refresh;

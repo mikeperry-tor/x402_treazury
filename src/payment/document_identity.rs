@@ -74,14 +74,12 @@ impl PaidClient {
     }
 
     pub(crate) fn pin_document_authority(&self) -> (Self, Authority) {
-        let mut client = self
+        let client = self
             .clone()
             .with_relay_purpose(crate::discovery_relay::Purpose::ProviderMetadata)
             .relay_authority();
         let authority = if let Some(payer) = &client.payer {
-            let payer = payer.read().expect("payer lock poisoned").clone();
-            client.payer = Some(Arc::new(RwLock::new(payer.clone())));
-            Authority::Static(payer)
+            Authority::Static(payer.clone())
         } else if let Some(pool) = &client.managed {
             Authority::Managed(pool.clone())
         } else {

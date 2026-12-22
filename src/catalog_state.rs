@@ -262,7 +262,7 @@ impl BoundTool {
     }
 }
 /// Opaque process-local source metadata published with the tools it describes.
-/// Default preserves construction of static-only snapshots by library consumers.
+/// Static-only snapshots use an empty registration set.
 #[derive(Clone, Default)]
 pub struct RegisteredSources {
     pub(crate) owners: BTreeMap<String, Vec<crate::discovery::PublishedRegistration>>,

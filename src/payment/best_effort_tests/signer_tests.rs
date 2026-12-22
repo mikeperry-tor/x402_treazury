@@ -214,7 +214,10 @@ async fn signer_flow(role: &str, fault: Fault, call: Call, sole: bool, outcome: 
                 let http = crate::test_tls::client(&route.url);
                 let request = build_request(route).unwrap();
                 let response = http.execute(request.try_clone().unwrap()).await.unwrap();
-                manager.pay(&http, payer, request, response).await.map(drop)
+                manager
+                    .admit_fixture(&http, payer, request, response)
+                    .await
+                    .map(drop)
             }
         }
     };
@@ -225,7 +228,6 @@ async fn signer_flow(role: &str, fault: Fault, call: Call, sole: bool, outcome: 
     .await;
     let result = result.expect("signer traversal must finish within the captured inventory");
     client.drain().await;
-    manager.drain_direct_payments().await;
     let requests = f.requests.lock().unwrap().clone();
     let signed = f.signed.lock().unwrap().clone();
     let signed_count = usize::from(!matches!(outcome, Outcome::Terminal));

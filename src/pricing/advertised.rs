@@ -355,7 +355,8 @@ impl NormalizedPrice {
         self
     }
 
-    pub fn payment_requirements(accepts: &Value) -> Self {
+    #[cfg(test)]
+    pub(crate) fn payment_requirements(accepts: &Value) -> Self {
         exact_base_usdc_amount(accepts)
             .map_or_else(Self::unknown, |amount| Self::request_offer(amount, true))
     }
@@ -872,7 +873,6 @@ impl Drop for Acquisition {
 #[derive(Clone, Debug)]
 pub struct Advertisement {
     pub price: NormalizedPrice,
-    pub source: String,
     pub fresh_until: Option<Instant>,
     pub(crate) external: bool,
 }
@@ -911,7 +911,8 @@ impl AdvertisedPricing {
     }
 
     /// Fresh external metadata can enrich presentation after source publication.
-    pub fn external_description(&self) -> Option<String> {
+    #[cfg(test)]
+    pub(crate) fn external_description(&self) -> Option<String> {
         self.with_fresh(|value, _| Some(value?.external_tariff()?.text))
     }
 
@@ -924,23 +925,22 @@ impl AdvertisedPricing {
         read(value, state.invalidated)
     }
 
-    /// Original catalog or metadata URL, distinct from observed payment offers.
-    pub fn source(&self) -> Option<String> {
+    #[cfg(test)]
+    pub(crate) fn is_external(&self) -> bool {
         self.value
             .read()
             .expect("advertised pricing poisoned")
             .value
             .as_ref()
-            .map(|value| value.source.clone())
+            .is_some_and(|value| value.external)
     }
 
-    pub fn new(price: NormalizedPrice, source: String, fresh_until: Option<Instant>) -> Self {
+    pub fn new(price: NormalizedPrice, fresh_until: Option<Instant>) -> Self {
         Self {
             value: Arc::new(RwLock::new(AdvertisementState {
                 invalidated: false,
                 value: Some(Advertisement {
                     price,
-                    source,
                     fresh_until,
                     external: false,
                 }),
@@ -951,14 +951,13 @@ impl AdvertisedPricing {
     pub fn amount(&self) -> Option<U256> {
         self.with_fresh(|value, _| value.and_then(|value| value.price.selection_amount))
     }
-    pub fn replace(&self, price: NormalizedPrice, source: String, fresh_until: Option<Instant>) {
+    pub fn replace(&self, price: NormalizedPrice, fresh_until: Option<Instant>) {
         let mut state = self.value.write().expect("advertised pricing poisoned");
         if state.invalidated {
             return;
         }
         state.value = Some(Advertisement {
             price,
-            source,
             fresh_until,
             external: true,
         });

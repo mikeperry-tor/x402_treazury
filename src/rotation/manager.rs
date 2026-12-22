@@ -30,13 +30,6 @@ impl std::fmt::Display for PayerHandoff {
     }
 }
 impl std::error::Error for PayerHandoff {}
-/// Direct Rust callers retain this value while consuming the response body.
-/// Mark its cover lease complete only after successful output consumption.
-pub struct ManagedResponse {
-    pub response: reqwest::Response,
-    pub extensions_omitted: bool,
-    pub cover: Option<crate::cover::runtime::Call>,
-}
 pub(crate) struct AdmissionObservation<'a> {
     pub observed_price: Option<&'a mut Option<crate::output::ObservedPrice>>,
     pub through: i64,
@@ -70,7 +63,6 @@ type AdmissionTestHook =
 
 #[derive(Clone)]
 pub struct ManagedPool {
-    direct_work: crate::server::work::Work,
     store: StoreHandle,
     pool: String,
     base: BaseRpc,
@@ -169,7 +161,6 @@ impl ManagedPool {
         policy: SpendPolicy,
     ) -> Result<Self> {
         Ok(Self {
-            direct_work: Default::default(),
             gate: store.group_gate(&pool)?,
             reconciliation: store.reconciliation_gate(&pool)?,
             #[cfg(test)]
@@ -269,10 +260,6 @@ impl ManagedPool {
     pub(crate) fn notify_funding_changes(&self) {
         self.store.funding_changes().notify_one();
     }
-    pub async fn candidate(&self) -> Result<PaymentCandidateHandle> {
-        let pool = self.pool.clone();
-        self.store.call(move |s| s.payment_candidate(&pool)).await
-    }
     pub(crate) async fn discovery_changes(&self) -> Result<Arc<tokio::sync::Notify>> {
         let pool = self.pool.clone();
         self.store
@@ -299,92 +286,6 @@ impl ManagedPool {
         self.store
             .call(move |s| s.relay_payer_available(&pool))
             .await
-    }
-    pub async fn pay(
-        &self,
-        http: &reqwest::Client,
-        expected: PaymentCandidateHandle,
-        retry: reqwest::Request,
-        response: reqwest::Response,
-    ) -> Result<(reqwest::Response, bool)> {
-        let owned = self
-            .pay_with_cover(http, expected, retry, response, None)
-            .await?;
-        Ok((owned.response, owned.extensions_omitted))
-    }
-    /// Low-level dispatch for an already bound transport/challenge. Use
-    /// `PaidClient::managed` for logical calls with identity-bound traversal.
-    #[tracing::instrument(level = "warn", name = "direct_payment", skip_all, fields(call_id = %uuid::Uuid::new_v4()))]
-    pub async fn pay_with_cover(
-        &self,
-        http: &reqwest::Client,
-        expected: PaymentCandidateHandle,
-        retry: reqwest::Request,
-        response: reqwest::Response,
-        mut cover: Option<crate::cover::runtime::Call>,
-    ) -> Result<ManagedResponse> {
-        crate::network::provider_url(retry.url().as_str())?;
-        let pool = self.clone();
-        let http = http.clone();
-        crate::payment::ownership::run(
-            &self.direct_work,
-            diagnostics::scope(async move {
-                diagnostics::stage("challenge_preparation");
-                let progress = crate::payment::SubmissionProgress::default();
-                let result: Result<ManagedResponse> = async {
-                    let through = pool.inventory_boundary().await?;
-                    let response = if response.headers().contains_key("payment-required") {
-                        response
-                    } else {
-                        crate::payment::bound_challenge(
-                            response,
-                            crate::limits::RESPONSE_BYTES,
-                            None,
-                        )
-                        .await?
-                    };
-                    let (response, extensions_omitted, _) = pool
-                        .pay_with_cover_observed(
-                            &http,
-                            expected,
-                            retry,
-                            response,
-                            cover.as_ref(),
-                            AdmissionObservation {
-                                observed_price: None,
-                                progress: &progress,
-                                hint: None,
-                                promotion: None,
-                                through,
-                                attempted: &[],
-                            },
-                        )
-                        .await?;
-                    if let Some(call) = &mut cover {
-                        call.protocol(response.version());
-                        call.rejected_padding(response.status());
-                        call.response_headers();
-                    }
-                    Ok(ManagedResponse {
-                        response,
-                        extensions_omitted,
-                        cover,
-                    })
-                }
-                .await;
-                match &result {
-                    Ok(owned) => diagnostics::finish_response(&owned.response, &progress),
-                    Err(_) => diagnostics::finish(&result, &progress, false),
-                }
-                result
-            }),
-        )
-        .await?
-    }
-    /// Close direct payment admission and retain its accepted signing/dispatch
-    /// work through completion. PaidClient owns its encompassing output lifecycle.
-    pub async fn drain_direct_payments(&self) {
-        self.direct_work.drain().await;
     }
     pub(crate) async fn pay_with_cover_observed(
         &self,

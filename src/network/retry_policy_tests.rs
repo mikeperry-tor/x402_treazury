@@ -228,7 +228,7 @@ async fn catalog_uses_one_configured_status_attempt_sequence() {
             };
             let catalog = Running::new(retries, status, "{}", 0).await;
             assert!(
-                crate::catalog::load_json_discovery_with(&catalog_config(), &catalog.network)
+                crate::catalog::load_and_commit_json_discovery(&catalog_config(), &catalog.network)
                     .await
                     .is_err()
             );
@@ -243,19 +243,20 @@ async fn catalog_body_failures_retry_but_complete_validation_does_not() {
         let allowed = retries.unwrap_or(2) + 1;
         let recovery = Running::new(retries, 200, "{}", 1).await;
         let result =
-            crate::catalog::load_json_discovery_with(&catalog_config(), &recovery.network).await;
+            crate::catalog::load_and_commit_json_discovery(&catalog_config(), &recovery.network)
+                .await;
         assert_eq!(result.is_ok(), allowed > 1);
         recovery.assert_attempts(allowed.min(2));
         let exhausted = Running::new(retries, 200, "{}", usize::MAX).await;
         assert!(
-            crate::catalog::load_json_discovery_with(&catalog_config(), &exhausted.network)
+            crate::catalog::load_and_commit_json_discovery(&catalog_config(), &exhausted.network)
                 .await
                 .is_err()
         );
         exhausted.assert_attempts(allowed);
         let malformed = Running::new(retries, 200, "not JSON", 0).await;
         assert!(
-            crate::catalog::load_json_discovery_with(&catalog_config(), &malformed.network)
+            crate::catalog::load_and_commit_json_discovery(&catalog_config(), &malformed.network)
                 .await
                 .is_err()
         );

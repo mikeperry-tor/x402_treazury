@@ -190,7 +190,7 @@ async fn fresh_catalog_disk_hit_does_not_wait_for_absent_socks() {
         .await;
     let loaded = tokio::time::timeout(
         Duration::from_secs(2),
-        crate::catalog::load_json_discovery_with(&cfg, &context),
+        crate::catalog::load_and_commit_json_discovery(&cfg, &context),
     )
     .await
     .expect("fresh catalog must remain available while SOCKS is absent")

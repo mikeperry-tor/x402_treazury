@@ -235,7 +235,13 @@ sources=["local"]
 "#,
         )
         .unwrap();
-        let mut deployment = Deployment::load_for_serving(&config).await.unwrap();
+        let mut deployment = Deployment::load_for_serving_with_relay(
+            &config,
+            &Default::default(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
         let mut wallets = BTreeMap::from([
             ("source".into(), PaidClient::managed(pools[0].clone())),
             ("default".into(), PaidClient::unsigned()),

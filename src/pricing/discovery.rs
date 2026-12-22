@@ -189,7 +189,7 @@ fn start(
                         for (identity, price) in prices {
                             if let Some(cells) = targets.remove(&operations[identity]) {
                                 for cell in cells {
-                                    cell.replace(price.clone(), config.source.clone(), until);
+                                    cell.replace(price.clone(), until);
                                 }
                             }
                         }

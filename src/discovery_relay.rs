@@ -544,15 +544,6 @@ impl Relay {
     pub async fn drain(&self) {
         self.client.drain().await;
     }
-    pub async fn fetch_when_ready(
-        &self,
-        url: &str,
-        limit: usize,
-        setting: &'static str,
-    ) -> Result<Arc<Response>> {
-        self.fetch_when_ready_bounded(url, limit, setting, None, CatalogReadiness::default(), None)
-            .await
-    }
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn fetch_when_ready_bounded(
         &self,
@@ -1818,7 +1809,7 @@ pub(crate) mod tests {
                 ..cfg
             };
             assert!(
-                crate::catalog::load_json_discovery_with(&without, &context)
+                crate::catalog::load_and_commit_json_discovery(&without, &context)
                     .await
                     .is_err()
             );

@@ -2,7 +2,8 @@
 
 `x402_treazury` exposes x402-paid HTTP APIs as MCP tools, manages Zcash-funded
 rotating Base USDC wallets, and routes traffic through a centralized network
-layer supporting both direct connections and Tor.
+layer supporting both direct connections and Tor. The executable shares
+`src/lib.rs` with repository tools and tests. Its Rust API is internal.
 
 ## Catalog configuration and execution
 
@@ -186,7 +187,7 @@ sticky session required) and stdio for standalone providers.
   from the shared hint cache so concurrent calls retain their own offer, and
   reflects the latest offer rather than settlement or a sum of authorizations.
   Relay fees and cached help never produce a target `x402_pricing` block, and
-  body-only library helpers skip this block.
+  internal body-only helpers skip this block.
 - **Error formatting:** Unsuccessful MCP API errors return a concise failure
   kind, the known HTTP status (distinguishing relay status from reported
   destination status), and a single warning not to auto-retry potentially
@@ -352,6 +353,6 @@ canonical Base mainnet USDC (`0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`).
   `x402_pricing` MCP block and, for managed calls backed by a remote catalog
   cache entry, the shared runtime price-hint cache. Advertised spec prices and
   relay fees remain separate from observed target offers.
-- **Cover traffic:** `ManagedPool::pay_with_cover` accepts an optional cover
+- **Cover traffic:** `PaidClient` applies an optional cover
   profile bound to the same payer transport and origin. See
   [cover traffic](cover-traffic.md).

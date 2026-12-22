@@ -161,8 +161,7 @@ mod tests {
             &serde_json::json!({"price":{"currency":"USD","amount":"9"}}),
         );
         for tool in &tools {
-            tool.advertised_pricing
-                .replace(price.clone(), "late-document".into(), None);
+            tool.advertised_pricing.replace(price.clone(), None);
             assert!(tool.advertised_pricing.amount().is_none());
             assert!(tool.advertised_pricing.external_description().is_none());
             assert!(

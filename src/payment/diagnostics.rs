@@ -279,20 +279,6 @@ pub(crate) fn finish<T>(result: &Result<T>, progress: &SubmissionProgress, relay
     );
 }
 
-/// Direct callers own body consumption; observe only the returned headers here.
-pub(crate) fn finish_response(response: &reqwest::Response, progress: &SubmissionProgress) {
-    self::response(response);
-    emit(
-        response.status().is_success(),
-        "http_status",
-        None,
-        progress,
-        false,
-        None,
-        None,
-    );
-}
-
 /// Only the typed category is safe here; even static error detail can contain
 /// provider-authored or credential-bearing text.
 fn admission_reason(error: &crate::rotation::error::AdmissionError) -> &'static str {

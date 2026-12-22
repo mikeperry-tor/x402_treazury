@@ -202,7 +202,7 @@ fn client(url: &str) -> reqwest::Client {
 async fn catalog(url: &str, cfg: &Config) -> Result<serde_json::Value> {
     let mut cfg = cfg.clone();
     cfg.spec = url.to_owned();
-    catalog::load_json_discovery(&cfg).await
+    catalog::load_and_commit_json_discovery(&cfg, crate::network::global()).await
 }
 #[tokio::test]
 async fn catalogs_survive_reopen_revalidate_replace_and_never_serve_stale_errors() {
@@ -594,19 +594,27 @@ async fn catalog_cache_logs_source_hit_revalidation_and_rejected_policy_without_
             .with_writer(log.reopen().unwrap())
             .finish();
         async {
-            catalog::load_json_discovery(&cfg).await.unwrap();
-            catalog::load_json_discovery(&cfg).await.unwrap();
+            catalog::load_and_commit_json_discovery(&cfg, crate::network::global())
+                .await
+                .unwrap();
+            catalog::load_and_commit_json_discovery(&cfg, crate::network::global())
+                .await
+                .unwrap();
             let slot = Slot::new(&cfg, &cfg.spec, "catalog", cfg.max_spec_bytes).unwrap();
             let mut entry = slot.read().await.unwrap();
             entry.metadata.expires = 0;
             slot.write(Some(entry)).await;
             origin.lock().unwrap().mode = 1;
-            catalog::load_json_discovery(&cfg).await.unwrap();
+            catalog::load_and_commit_json_discovery(&cfg, crate::network::global())
+                .await
+                .unwrap();
             let mut entry = slot.read().await.unwrap();
             entry.metadata.expires = 0;
             slot.write(Some(entry)).await;
             origin.lock().unwrap().mode = 2;
-            catalog::load_json_discovery(&cfg).await.unwrap();
+            catalog::load_and_commit_json_discovery(&cfg, crate::network::global())
+                .await
+                .unwrap();
             assert!(slot.read().await.unwrap().metadata.fresh());
             // Missing current metadata is a disposable miss, never a validator source.
             let mut incompatible =
@@ -624,7 +632,9 @@ async fn catalog_cache_logs_source_hit_revalidation_and_rejected_policy_without_
             drop(db);
             assert!(slot.read().await.is_none());
             assert_eq!(
-                catalog::load_json_discovery(&cfg).await.unwrap()["value"],
+                catalog::load_and_commit_json_discovery(&cfg, crate::network::global())
+                    .await
+                    .unwrap()["value"],
                 2
             );
             {
@@ -634,7 +644,9 @@ async fn catalog_cache_logs_source_hit_revalidation_and_rejected_policy_without_
                 assert!(!state.calls[3].contains_key("if-modified-since"));
             }
             assert!(slot.read().await.unwrap().metadata.fresh());
-            catalog::load_json_discovery(&cfg).await.unwrap();
+            catalog::load_and_commit_json_discovery(&cfg, crate::network::global())
+                .await
+                .unwrap();
         }
         .with_subscriber(subscriber)
         .await;
@@ -733,7 +745,9 @@ async fn headerless_and_private_vary_catalogs_reuse_disk_without_cookies() {
         for _ in 0..2 {
             // New client and load: exercise persisted reuse, not a process cache.
             assert_eq!(
-                catalog::load_json_discovery(&cfg).await.unwrap()["value"],
+                catalog::load_and_commit_json_discovery(&cfg, crate::network::global())
+                    .await
+                    .unwrap()["value"],
                 mode
             );
         }
@@ -844,7 +858,9 @@ async fn advertised_catalog_lifetime_does_not_require_or_renew_disk_storage() {
     assert!(loaded.advertised_expires.unwrap() > now());
 
     cfg.http_cache_directory = config(dir.path()).http_cache_directory;
-    catalog::load_json_discovery(&cfg).await.unwrap();
+    catalog::load_and_commit_json_discovery(&cfg, crate::network::global())
+        .await
+        .unwrap();
     let slot = Slot::new(&cfg, &cfg.spec, "catalog", cfg.max_spec_bytes).unwrap();
     let mut entry = slot.read().await.unwrap();
     entry.metadata.expires -= 10;
@@ -1335,7 +1351,7 @@ async fn unfollowed_catalog_redirects_consume_complete_json_without_retries_or_d
                     let before = network
                         .http_participating(&identity, &cfg.spec, None, false, cfg.transport())
                         .unwrap();
-                    let result = catalog::load_json_discovery_with(&cfg, &network).await;
+                    let result = catalog::load_and_commit_json_discovery(&cfg, &network).await;
                     if valid {
                         assert_eq!(result.unwrap()["value"], 1);
                     } else {
@@ -1452,7 +1468,7 @@ async fn tor_catalog_retries_promote_only_valid_json_or_304_and_stop_on_local_or
         .http_participating(&id, &url, None, false, cfg.transport())
         .unwrap();
     let started = std::time::Instant::now();
-    let doc = catalog::load_json_discovery_with(&cfg, &context)
+    let doc = catalog::load_and_commit_json_discovery(&cfg, &context)
         .await
         .unwrap();
     assert_eq!(doc["value"], 1);
@@ -1473,7 +1489,7 @@ async fn tor_catalog_retries_promote_only_valid_json_or_304_and_stop_on_local_or
     }
 
     // Fresh disk cache hit returns without network I/O or transport changes.
-    let cached_doc = catalog::load_json_discovery_with(&cfg, &context)
+    let cached_doc = catalog::load_and_commit_json_discovery(&cfg, &context)
         .await
         .unwrap();
     assert_eq!(cached_doc["value"], 1);
@@ -1491,7 +1507,7 @@ async fn tor_catalog_retries_promote_only_valid_json_or_304_and_stop_on_local_or
     let mut entry = slot.read().await.unwrap();
     entry.metadata.expires = 0;
     slot.write(Some(entry)).await;
-    let revalidated = catalog::load_json_discovery_with(&cfg, &context)
+    let revalidated = catalog::load_and_commit_json_discovery(&cfg, &context)
         .await
         .unwrap();
     assert_eq!(revalidated["value"], 1);
@@ -1513,7 +1529,7 @@ async fn tor_catalog_retries_promote_only_valid_json_or_304_and_stop_on_local_or
     let mut entry = slot.read().await.unwrap();
     entry.metadata.expires = 0;
     slot.write(Some(entry)).await;
-    let parse_err = catalog::load_json_discovery_with(&cfg, &context)
+    let parse_err = catalog::load_and_commit_json_discovery(&cfg, &context)
         .await
         .unwrap_err();
     assert_eq!(
@@ -1537,7 +1553,7 @@ async fn tor_catalog_retries_promote_only_valid_json_or_304_and_stop_on_local_or
     ));
 
     // Sequence 4: 400 on promoted_2 then 200 oversized body on candidate -> fails at Body limit without third attempt or promotion.
-    let body_err = catalog::load_json_discovery_with(&cfg, &context)
+    let body_err = catalog::load_and_commit_json_discovery(&cfg, &context)
         .await
         .unwrap_err();
     assert_eq!(
@@ -1561,7 +1577,7 @@ async fn tor_catalog_retries_promote_only_valid_json_or_304_and_stop_on_local_or
     ));
 
     // Sequence 5: 404 (ineligible HTTP status) -> fails immediately after 1 attempt without opening any candidate SOCKS connection.
-    let status_err = catalog::load_json_discovery_with(&cfg, &context)
+    let status_err = catalog::load_and_commit_json_discovery(&cfg, &context)
         .await
         .unwrap_err();
     assert_eq!(
@@ -1584,7 +1600,7 @@ async fn tor_catalog_retries_promote_only_valid_json_or_304_and_stop_on_local_or
     let untrusted_selected = untrusted_ctx
         .http_participating(&id, &url, None, false, cfg.transport())
         .unwrap();
-    let error = catalog::load_json_discovery_with(&cfg, &untrusted_ctx)
+    let error = catalog::load_and_commit_json_discovery(&cfg, &untrusted_ctx)
         .await
         .unwrap_err();
     assert!(crate::network::tls_failure(
@@ -1635,7 +1651,7 @@ async fn tor_catalog_retries_promote_only_valid_json_or_304_and_stop_on_local_or
     })
     .unwrap()
     .with_test_root(crate::test_tls::CA);
-    let err = catalog::load_json_discovery_with(&cfg, &bad_ctx)
+    let err = catalog::load_and_commit_json_discovery(&cfg, &bad_ctx)
         .await
         .unwrap_err();
     assert!(!crate::network::eligible_retry_transport(
@@ -1653,7 +1669,7 @@ async fn tor_catalog_retries_promote_only_valid_json_or_304_and_stop_on_local_or
     })
     .unwrap()
     .with_test_root(crate::test_tls::CA);
-    let err = catalog::load_json_discovery_with(&cfg, &closed_ctx)
+    let err = catalog::load_and_commit_json_discovery(&cfg, &closed_ctx)
         .await
         .unwrap_err();
     assert!(!crate::network::eligible_retry_transport(

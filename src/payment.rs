@@ -1,4 +1,4 @@
-//! Static calls snapshot the payer before HTTP. Managed calls load a signer after
+//! Static clients own an immutable payer. Managed calls load a signer after
 //! validating its challenge and journal each authorization before dispatch.
 use crate::catalog::{RoutedRequest, arg_text};
 use crate::payment::signer::EvmSigner;
@@ -7,7 +7,7 @@ use alloy_primitives::U256;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use tracing::Instrument;
 use x402_chain_eip155::{V2Eip155ExactClient, V2Eip155UptoClient};
 use x402_reqwest::X402Client;
@@ -176,7 +176,7 @@ pub struct PaidClient {
     timeout: Option<std::time::Duration>,
     max_response_bytes: usize,
     max_help_bytes: usize,
-    payer: Option<Arc<RwLock<Arc<Payer>>>>,
+    payer: Option<Arc<Payer>>,
     managed: Option<Arc<crate::rotation::manager::ManagedPool>>,
     /// Ordinary group used until this destination has its first positive credit.
     bootstrap: Option<Arc<crate::rotation::manager::ManagedPool>>,
@@ -337,7 +337,7 @@ impl PaidClient {
             max_response_bytes: crate::limits::RESPONSE_BYTES,
             max_help_bytes: crate::limits::HELP_BYTES,
             timeout: None,
-            payer: Some(Arc::new(RwLock::new(Arc::new(payer)))),
+            payer: Some(Arc::new(payer)),
             managed: None,
             bootstrap: None,
             bootstrap_demand: None,
@@ -576,8 +576,6 @@ impl PaidClient {
                 .payer
                 .as_ref()
                 .context("documentation wallet unavailable")?
-                .read()
-                .expect("payer lock poisoned")
                 .address
                 .clone()
         };
@@ -598,14 +596,6 @@ impl PaidClient {
     }
     pub fn timeout(&self) -> Option<std::time::Duration> {
         self.timeout
-    }
-    pub fn replace_payer(&self, payer: Payer) {
-        *self
-            .payer
-            .as_ref()
-            .expect("static payer replacement only")
-            .write()
-            .expect("payer lock poisoned") = Arc::new(payer);
     }
     pub async fn execute(&self, route: RoutedRequest) -> Result<String> {
         self.execute_finished(
@@ -921,7 +911,187 @@ impl PaidClient {
     }
 }
 
+enum ChallengeOutcome {
+    Retry {
+        candidate: crate::rotation::manager::PaymentCandidateHandle,
+        paid_submission: bool,
+        extensions_omitted: bool,
+    },
+    Paid {
+        response: reqwest::Response,
+        extensions_omitted: bool,
+    },
+}
+
+struct ChallengeStage {
+    selected: Arc<crate::network::HttpTransport>,
+    transport: Arc<crate::network::HttpTransport>,
+    retry: reqwest::Request,
+    response: reqwest::Response,
+    receipt: Option<crate::pricing::runtime::Receipt>,
+}
+
+struct ChallengePolicy<'a> {
+    private: bool,
+    unsigned_only: bool,
+    signer_fallback: bool,
+    progress: &'a SubmissionProgress,
+    operation: Option<crate::pricing::runtime::OperationKey>,
+    observed_price: &'a mut Option<crate::output::ObservedPrice>,
+}
+
 impl PaidClient {
+    async fn handle_challenge(
+        &self,
+        stage: ChallengeStage,
+        cover: Option<&mut crate::cover::runtime::Call>,
+        attempt_capacity: &mut Vec<crate::network::DiscoveryPermit>,
+        retry_state: Option<&mut ManagedRetryState<'_>>,
+        candidate: Option<crate::rotation::manager::PaymentCandidateHandle>,
+        policy: ChallengePolicy<'_>,
+    ) -> Result<ChallengeOutcome> {
+        diagnostics::stage("challenge_preparation");
+        if policy.unsigned_only {
+            let facts = ResponseFacts::provider(stage.response.status());
+            crate::qualification::record_challenge(stage.response.headers())
+                .await
+                .context(facts)?;
+            tracing::warn!(
+                code = "qualification_payment_denied",
+                "unsigned qualification case refused HTTP 402; no payment signed or retried"
+            );
+            return Err(anyhow::anyhow!("qualification_payment_denied: unsigned-only mode; HTTP 402 received; no payment signed or retried").context(facts));
+        }
+        let challenge_facts = ResponseFacts::provider(stage.response.status());
+        let original_headers = stage.response.headers().clone();
+        let bounded =
+            bound_challenge(stage.response, self.max_response_bytes, self.x402_version).await;
+        crate::qualification::record_challenge(
+            bounded
+                .as_ref()
+                .map_or(&original_headers, |response| response.headers()),
+        )
+        .await
+        .context(challenge_facts)?;
+        let response = bounded.context(challenge_facts)?;
+        // The unsigned response is complete. The signed attempt gets its
+        // own permits; no acquisition slot spans retry/handoff delays.
+        attempt_capacity.clear();
+        *attempt_capacity = self
+            .acquire_attempt_capacity(&stage.transport)
+            .await
+            .context(challenge_facts)?;
+        let Some(pool) = &self.managed else {
+            let response = static_payment(
+                self.payer.as_deref(),
+                &stage.selected,
+                &stage.transport,
+                stage.retry,
+                response,
+                cover.as_deref(),
+                policy.progress,
+            )
+            .await?;
+            return Ok(ChallengeOutcome::Paid {
+                response,
+                extensions_omitted: false,
+            });
+        };
+        let retry_state = retry_state.expect("managed retry state");
+        let candidate = candidate.expect("managed candidate");
+        let failed_wallet = candidate.wallet.clone();
+        match pool
+            .pay_with_cover_observed(
+                &stage.transport.client,
+                candidate,
+                stage.retry,
+                response,
+                cover.as_deref(),
+                crate::rotation::manager::AdmissionObservation {
+                    observed_price: Some(&mut *policy.observed_price),
+                    progress: policy.progress,
+                    hint: policy.operation.zip(stage.receipt),
+                    promotion: Some((&stage.selected, &stage.transport)),
+                    through: retry_state.through,
+                    attempted: &retry_state.attempted,
+                },
+            )
+            .await
+        {
+            Ok((paid, omitted, cost)) => {
+                if paid.status() == reqwest::StatusCode::PAYMENT_REQUIRED
+                    && insufficient_funds(paid.headers())
+                {
+                    let status = paid.status();
+                    let version = paid.version();
+                    // Structured headers classify this failure. Its
+                    // unused body must not delay or veto fallback.
+                    drop(paid);
+                    attempt_capacity.clear();
+                    if let Some(call) = cover {
+                        call.protocol(version);
+                        call.rejected_padding(status);
+                        call.response_headers();
+                        call.complete();
+                    }
+                    let next = self
+                        .fallback_after_insufficient_funds(
+                            retry_state,
+                            failed_wallet,
+                            status,
+                            cost,
+                            policy.private,
+                        )
+                        .await?;
+                    return Ok(ChallengeOutcome::Retry {
+                        candidate: next,
+                        paid_submission: true,
+                        extensions_omitted: omitted,
+                    });
+                }
+                Ok(ChallengeOutcome::Paid {
+                    response: paid,
+                    extensions_omitted: omitted,
+                })
+            }
+            Err(error) if error.is::<crate::rotation::manager::PayerHandoff>() => {
+                ensure!(
+                    !policy.private,
+                    anyhow::Error::new(PrivatePayerHandoff).context(challenge_facts)
+                );
+                retry_state.attempted.push(failed_wallet);
+                let next = error
+                    .downcast_ref::<crate::rotation::manager::PayerHandoff>()
+                    .expect("typed handoff")
+                    .0
+                    .clone();
+                Ok(ChallengeOutcome::Retry {
+                    candidate: next,
+                    paid_submission: false,
+                    extensions_omitted: false,
+                })
+            }
+            Err(error) => {
+                attempt_capacity.clear();
+                let next = self
+                    .fallback_after_damaged_signer(
+                        retry_state,
+                        failed_wallet,
+                        error,
+                        policy.signer_fallback,
+                        policy.observed_price.as_ref(),
+                        challenge_facts,
+                    )
+                    .await?;
+                Ok(ChallengeOutcome::Retry {
+                    candidate: next,
+                    paid_submission: false,
+                    extensions_omitted: false,
+                })
+            }
+        }
+    }
+
     async fn execute_response_owned(
         &self,
         request: reqwest::Request,
@@ -944,11 +1114,6 @@ impl PaidClient {
                 .await;
             return Err(error);
         }
-        // Pin static signer before any I/O; replacement affects only later calls.
-        let payer = self
-            .payer
-            .as_ref()
-            .map(|p| p.read().expect("payer lock poisoned").clone());
         let unsigned_only = self.unsigned_only || crate::qualification::unsigned_case();
         let through = match &self.managed {
             Some(pool) if !unsigned_only => pool.inventory_boundary().await?,
@@ -995,13 +1160,7 @@ impl PaidClient {
         };
         let (response, mut cover, unsigned_promotion, _attempt_capacity) = loop {
             let stage = self
-                .unsigned_stage(
-                    &request,
-                    private,
-                    unsigned_only,
-                    candidate.as_ref(),
-                    payer.as_deref(),
-                )
+                .unsigned_stage(&request, private, unsigned_only, candidate.as_ref())
                 .await;
             let UnsignedStage {
                 selected,
@@ -1018,169 +1177,56 @@ impl PaidClient {
                         return Err(failure.error);
                     }
                     return self
-                        .relay_after_unsigned_failure(
-                            failure,
-                            &request,
-                            payer.as_ref(),
-                            progress,
-                            unsigned_only,
-                        )
+                        .relay_after_unsigned_failure(failure, &request, progress, unsigned_only)
                         .await
                         .map(|(output, facts)| (output, None, facts));
                 }
             };
             let mut stage_paid = false;
             if response.status() == reqwest::StatusCode::PAYMENT_REQUIRED {
-                diagnostics::stage("challenge_preparation");
-                if unsigned_only {
-                    let facts = ResponseFacts::provider(response.status());
-                    crate::qualification::record_challenge(response.headers())
-                        .await
-                        .context(facts)?;
-                    tracing::warn!(
-                        code = "qualification_payment_denied",
-                        "unsigned qualification case refused HTTP 402; no payment signed or retried"
-                    );
-                    return Err(anyhow::anyhow!("qualification_payment_denied: unsigned-only mode; HTTP 402 received; no payment signed or retried").context(facts));
-                }
-                let challenge_facts = ResponseFacts::provider(response.status());
-                let original_headers = response.headers().clone();
-                let bounded =
-                    bound_challenge(response, self.max_response_bytes, self.x402_version).await;
-                crate::qualification::record_challenge(
-                    bounded
-                        .as_ref()
-                        .map_or(&original_headers, |response| response.headers()),
-                )
-                .await
-                .context(challenge_facts)?;
-                response = bounded.context(challenge_facts)?;
-                // The unsigned response is complete. The signed attempt gets its
-                // own permits; no acquisition slot spans retry/handoff delays.
-                attempt_capacity.clear();
-                attempt_capacity = self
-                    .acquire_attempt_capacity(&transport)
-                    .await
-                    .context(challenge_facts)?;
-                if let Some(pool) = &self.managed {
-                    match pool
-                        .pay_with_cover_observed(
-                            &transport.client,
-                            candidate.clone().expect("managed candidate"),
+                match self
+                    .handle_challenge(
+                        ChallengeStage {
+                            selected: selected.clone(),
+                            transport: transport.clone(),
                             retry,
                             response,
-                            cover.as_ref(),
-                            crate::rotation::manager::AdmissionObservation {
-                                observed_price: Some(&mut *observed_price),
-                                progress,
-                                hint: operation.clone().zip(receipt),
-                                promotion: Some((&selected, &transport)),
-                                through,
-                                attempted: &retry_state
-                                    .as_ref()
-                                    .expect("managed retry state")
-                                    .attempted,
-                            },
-                        )
-                        .await
-                    {
-                        Ok((paid, omitted, cost)) => {
-                            extensions_omitted |= omitted;
-                            paid_submission = true;
-                            stage_paid = true;
-                            if paid.status() == reqwest::StatusCode::PAYMENT_REQUIRED
-                                && insufficient_funds(paid.headers())
-                            {
-                                let status = paid.status();
-                                let version = paid.version();
-                                // Structured headers classify this failure. Its
-                                // unused body must not delay or veto fallback.
-                                drop(paid);
-                                attempt_capacity.clear();
-                                if let Some(call) = &mut cover {
-                                    call.protocol(version);
-                                    call.rejected_padding(status);
-                                    call.response_headers();
-                                    call.complete();
-                                }
-                                let failed = candidate
-                                    .as_ref()
-                                    .expect("managed candidate")
-                                    .wallet
-                                    .clone();
-                                candidate = Some(
-                                    self.fallback_after_insufficient_funds(
-                                        retry_state.as_mut().expect("managed retry state"),
-                                        failed,
-                                        status,
-                                        cost,
-                                        private,
-                                    )
-                                    .await?,
-                                );
-                                continue;
-                            }
-                            response = paid;
-                        }
-                        Err(error) if error.is::<crate::rotation::manager::PayerHandoff>() => {
-                            ensure!(
-                                !private,
-                                anyhow::Error::new(PrivatePayerHandoff).context(challenge_facts)
-                            );
-                            retry_state
-                                .as_mut()
-                                .expect("managed retry state")
-                                .attempted
-                                .push(
-                                    candidate
-                                        .as_ref()
-                                        .expect("managed candidate")
-                                        .wallet
-                                        .clone(),
-                                );
-                            candidate = Some(
-                                error
-                                    .downcast_ref::<crate::rotation::manager::PayerHandoff>()
-                                    .expect("typed handoff")
-                                    .0
-                                    .clone(),
-                            );
-                            continue;
-                        }
-                        Err(error) => {
-                            attempt_capacity.clear();
-                            let failed_wallet = candidate
-                                .as_ref()
-                                .expect("managed candidate")
-                                .wallet
-                                .clone();
-                            candidate = Some(
-                                self.fallback_after_damaged_signer(
-                                    retry_state.as_mut().expect("managed retry state"),
-                                    failed_wallet,
-                                    error,
-                                    signer_fallback,
-                                    observed_price.as_ref(),
-                                    challenge_facts,
-                                )
-                                .await?,
-                            );
-                            continue;
-                        }
-                    }
-                } else {
-                    response = static_payment(
-                        payer.as_deref(),
-                        &selected,
-                        &transport,
-                        retry,
-                        response,
-                        cover.as_ref(),
-                        progress,
+                            receipt,
+                        },
+                        cover.as_mut(),
+                        &mut attempt_capacity,
+                        retry_state.as_mut(),
+                        candidate.clone(),
+                        ChallengePolicy {
+                            private,
+                            unsigned_only,
+                            signer_fallback,
+                            progress,
+                            operation: operation.clone(),
+                            observed_price,
+                        },
                     )
-                    .await?;
-                    paid_submission = true;
-                    stage_paid = true;
+                    .await?
+                {
+                    ChallengeOutcome::Retry {
+                        candidate: next,
+                        paid_submission: paid,
+                        extensions_omitted: omitted,
+                    } => {
+                        paid_submission |= paid;
+                        extensions_omitted |= omitted;
+                        candidate = Some(next);
+                        continue;
+                    }
+                    ChallengeOutcome::Paid {
+                        response: paid,
+                        extensions_omitted: omitted,
+                    } => {
+                        extensions_omitted |= omitted;
+                        paid_submission = true;
+                        stage_paid = true;
+                        response = paid;
+                    }
                 }
             }
             crate::network::log_http(&response, "payment_result");
@@ -1242,7 +1288,6 @@ impl PaidClient {
         &self,
         failure: crate::network::acquisition::Failure,
         request: &reqwest::Request,
-        payer: Option<&Arc<Payer>>,
         progress: &SubmissionProgress,
         unsigned_only: bool,
     ) -> Result<(crate::output::HttpOutput, Option<ResponseFacts>)> {
@@ -1254,12 +1299,8 @@ impl PaidClient {
         if unsigned_only || progress.possible() {
             return Err(failure.error);
         }
-        let mut relay_client = self.clone();
-        if let Some(payer) = payer {
-            relay_client.payer = Some(Arc::new(RwLock::new(payer.clone())));
-        }
         crate::discovery_relay::api::fallback(
-            &relay_client,
+            self,
             request,
             failure,
             progress,
@@ -1274,7 +1315,6 @@ impl PaidClient {
         private: bool,
         unsigned_only: bool,
         candidate: Option<&crate::rotation::manager::PaymentCandidateHandle>,
-        payer: Option<&Payer>,
     ) -> std::result::Result<UnsignedStage, crate::network::acquisition::Failure> {
         use crate::network::acquisition::{self, Failure};
         let identity = if unsigned_only {
@@ -1282,7 +1322,7 @@ impl PaidClient {
         } else {
             let address = candidate
                 .map(|c| c.address.as_str())
-                .or_else(|| payer.map(|p| p.address.as_str()))
+                .or_else(|| self.payer.as_deref().map(|p| p.address.as_str()))
                 .context("network_identity_missing: payer")
                 .map_err(Failure::local)?;
             crate::network::IsolationId::evm(address)

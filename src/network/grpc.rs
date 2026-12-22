@@ -121,7 +121,7 @@ impl Service<http::Request<Body>> for ProgressChannel {
     }
 
     fn call(&mut self, mut request: http::Request<Body>) -> Self::Future {
-        // Library callers still supply legacy durations. Do not send a total
+        // Upstream clients can supply durations. Do not send a total
         // deadline to the server or tonic's channel timeout layer.
         request.headers_mut().remove("grpc-timeout");
         let (sent, dispatched) = tokio::sync::oneshot::channel();

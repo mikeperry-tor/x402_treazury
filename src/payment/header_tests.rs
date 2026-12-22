@@ -388,7 +388,7 @@ async fn manual_authorization_unsigned_success_has_no_signature_or_automatic_inj
 }
 
 #[tokio::test]
-async fn manual_authorization_survives_cancellation_and_static_payer_replacement() {
+async fn manual_authorization_survives_cancellation_with_a_distinct_successor_client() {
     let (seller, base, server) = fixture(Outcome::Success, true).await;
     let client = client();
     let original = Payer::new(&format!("{:064x}", 109), SpendPolicy::dollars("1").unwrap())
@@ -405,7 +405,8 @@ async fn manual_authorization_survives_cancellation_and_static_payer_replacement
     tokio::time::timeout(Duration::from_secs(10), seller.challenged.notified())
         .await
         .unwrap();
-    client.replace_payer(replacement);
+    let next = PaidClient::new(replacement);
+    assert!(!client.shares_profile_with(&next));
     waiter.abort();
     assert!(waiter.await.unwrap_err().is_cancelled());
     seller.release.notify_one();
@@ -418,8 +419,11 @@ async fn manual_authorization_survives_cancellation_and_static_payer_replacement
         *seller.authorization.lock().unwrap(),
         vec![Some("Bearer manual-secret".into()); 2]
     );
-    assert_ne!(seller.signers.lock().unwrap()[0], replacement_address);
     assert_eq!(seller.seen.lock().unwrap().len(), 2);
+    let (request, headers) = manual_request(&base);
+    seller.release.notify_one();
+    next.execute_manual_raw(request, headers).await.unwrap();
+    assert_eq!(seller.signers.lock().unwrap()[1], replacement_address);
     server.abort();
 }
 

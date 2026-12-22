@@ -16,7 +16,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 use x402_treazury::network;
 use x402_treazury::{
     catalog::RoutedRequest,
@@ -36,7 +36,7 @@ struct Gate {
     reject: bool,
     v1_header: bool,
     arrived: Option<Arc<Notify>>,
-    release: Option<Arc<Notify>>,
+    release: Option<Arc<Semaphore>>,
 }
 async fn handle(State(gate): State<Gate>, headers: HeaderMap) -> Response {
     gate.count.fetch_add(1, Ordering::SeqCst);
@@ -46,13 +46,19 @@ async fn handle(State(gate): State<Gate>, headers: HeaderMap) -> Response {
     {
         let payload: Value =
             serde_json::from_slice(&STANDARD.decode(signature.as_bytes()).unwrap()).unwrap();
+        // Return the verified signer to the caller that sent this authorization.
+        let receipt = if gate.arrived.is_some() {
+            signatures::recover_exact(&payload).to_string()
+        } else {
+            "paid".into()
+        };
         gate.signed.lock().unwrap().push(payload);
         if !gate.reject {
-            return (StatusCode::OK, "paid").into_response();
+            return receipt.into_response();
         }
     } else if let Some(arrived) = &gate.arrived {
         arrived.notify_one();
-        gate.release.as_ref().unwrap().notified().await;
+        let _permit = gate.release.as_ref().unwrap().acquire().await.unwrap();
     }
     if gate.challenge["x402Version"] == 1 && !gate.v1_header {
         return (StatusCode::PAYMENT_REQUIRED, axum::Json(gate.challenge)).into_response();
@@ -256,58 +262,35 @@ async fn final_rejection_is_reported_without_third_attempt() {
 }
 
 #[tokio::test]
-async fn wallet_switch_keeps_inflight_signer() {
+async fn concurrent_static_clients_keep_independent_signers() {
     tls::install_trust();
     let arrived = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
+    let release = Arc::new(Semaphore::new(0));
     let mut gate = gate(challenge("exact", "1"));
     gate.arrived = Some(arrived.clone());
     gate.release = Some(release.clone());
     let (url, task) = start(gate.clone()).await;
-    let client = client("1");
-    let pending = tokio::spawn({
-        let client = client.clone();
+    let first_client = client("1");
+    let second_client = PaidClient::new(payer(KEY2, "1"));
+    let first = tokio::spawn({
+        let client = first_client.clone();
         let url = url.clone();
         async move { client.execute(route(url)).await }
     });
     arrived.notified().await;
-    assert_eq!(gate.count.load(Ordering::SeqCst), 1);
-    assert!(gate.signed.lock().unwrap().is_empty());
-    client.replace_payer(payer(KEY2, "1"));
-    release.notify_one();
-    assert_eq!(pending.await.unwrap().unwrap(), "paid");
+    let second = tokio::spawn({
+        let client = second_client.clone();
+        let url = url.clone();
+        async move { client.execute(route(url)).await }
+    });
+    arrived.notified().await;
     assert_eq!(gate.count.load(Ordering::SeqCst), 2);
-    {
-        let signed = gate.signed.lock().unwrap();
-        assert_eq!(signed.len(), 1);
-        assert_eq!(
-            signatures::recover_exact(&signed[0]).to_string(),
-            payer(KEY1, "1").address
-        );
-    }
-    release.notify_one();
-    assert_eq!(client.execute(route(url)).await.unwrap(), "paid");
+    assert!(gate.signed.lock().unwrap().is_empty());
+    release.add_permits(2);
+    assert_eq!(first.await.unwrap().unwrap(), payer(KEY1, "1").address);
+    assert_eq!(second.await.unwrap().unwrap(), payer(KEY2, "1").address);
     assert_eq!(gate.count.load(Ordering::SeqCst), 4);
-    let signed = gate.signed.lock().unwrap();
-    assert_eq!(signed.len(), 2);
-    assert_eq!(
-        signatures::recover_exact(&signed[1]).to_string(),
-        payer(KEY2, "1").address
-    );
-    assert_eq!(
-        signed[0]["payload"]["authorization"]["from"]
-            .as_str()
-            .unwrap()
-            .to_lowercase(),
-        payer(KEY1, "1").address.to_lowercase()
-    );
-    assert_eq!(
-        signed[1]["payload"]["authorization"]["from"]
-            .as_str()
-            .unwrap()
-            .to_lowercase(),
-        payer(KEY2, "1").address.to_lowercase()
-    );
+    assert_eq!(gate.signed.lock().unwrap().len(), 2);
     task.abort();
 }
 
@@ -351,35 +334,6 @@ async fn legacy_v1_uses_x_payment_header() {
         );
         task.abort();
     }
-}
-
-#[tokio::test]
-async fn source_transports_share_payer_replacement_but_profiles_are_isolated() {
-    tls::install_trust();
-    let gate = gate(challenge("exact", "1"));
-    let (url, task) = start(gate.clone()).await;
-    let wallet = client("1");
-    let source = wallet.clone();
-    let independent = client("1");
-    wallet.replace_payer(payer(KEY2, "1"));
-    source.execute(route(url.clone())).await.unwrap();
-    independent.execute(route(url)).await.unwrap();
-    let signed = gate.signed.lock().unwrap();
-    assert_eq!(
-        signed[0]["payload"]["authorization"]["from"]
-            .as_str()
-            .unwrap()
-            .to_lowercase(),
-        payer(KEY2, "1").address.to_lowercase()
-    );
-    assert_eq!(
-        signed[1]["payload"]["authorization"]["from"]
-            .as_str()
-            .unwrap()
-            .to_lowercase(),
-        payer(KEY1, "1").address.to_lowercase()
-    );
-    task.abort();
 }
 
 #[tokio::test]

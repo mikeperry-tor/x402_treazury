@@ -1,6 +1,8 @@
 # Agent instructions for x402_treazury
 
-`x402_treazury` is a Rust executable and library that exposes x402-paid HTTP
+`x402_treazury` is a Rust executable. Its internal library serves the binary,
+repository tools, and tests. There is no supported external Rust API.
+The executable exposes x402-paid HTTP
 APIs as MCP tools, owns payment credentials, and handles payment challenges,
 signing, and retries. TOML providers compose into sources and authenticated
 listeners. An embedded Zcash treasury funds rotating Base USDC wallets through

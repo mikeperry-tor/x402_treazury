@@ -495,9 +495,10 @@ async fn remote_catalog_expansion_rejection_is_visible_and_never_cached() {
         ..Default::default()
     };
     for _ in 0..2 {
-        let error = x402_treazury::catalog::load_json_discovery(&config)
-            .await
-            .unwrap_err();
+        let error =
+            x402_treazury::catalog::load_json_discovery_bounded(&config, network::global(), None)
+                .await
+                .expect_err("complexity limit");
         let detail = format!("{error:#}");
         assert!(detail.contains("document_complexity_limit"));
         assert!(detail.contains("500000"));

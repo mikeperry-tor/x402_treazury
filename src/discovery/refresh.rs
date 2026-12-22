@@ -514,7 +514,7 @@ mod tests {
                 }).await.unwrap();
                 assert!(current.tool.advertised_pricing.external_description().is_none());
                 assert!(current.tool.advertised_pricing.amount().is_none());
-                assert_eq!(current.tool.advertised_pricing.source().as_deref(), Some("https://api.example.com/prices"));
+                assert!(current.tool.advertised_pricing.is_external());
                 assert_eq!(manager.inner.lock().unwrap().state.records[&id].updated_at, 0);
                 manager.drain_owned_work().await;
             }

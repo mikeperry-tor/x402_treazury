@@ -53,7 +53,6 @@ async fn journal_io_failure_sends_no_signature_and_reopen_keeps_atomic_estimate(
         assert!(fault.lock().unwrap().as_ref().unwrap().fired());
         assert_eq!(f.signed.load(Ordering::SeqCst), 0);
         drop(fault.lock().unwrap().take());
-        f.pool.drain_direct_payments().await;
         let Fixture {
             dir,
             pool,

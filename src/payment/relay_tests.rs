@@ -1248,7 +1248,7 @@ async fn fixture(mode: &str) {
         "an absent method list grants no implicit provider"
     );
 
-    // A captured ordinary static payer also owns its relay fee after replacement.
+    // Concurrent clients using the same relay each pay their own fee.
     let pinned = attached(configured.clone());
     let in_flight = tokio::spawn({
         let client = pinned.clone();
@@ -1257,7 +1257,20 @@ async fn fixture(mode: &str) {
     tokio::time::timeout(Duration::from_secs(5), fixture.origin_held.cancelled())
         .await
         .unwrap();
-    pinned.replace_payer(payer(182));
+    let next = PaidClient::new(payer(182)).with_document_relay(Some(configured.clone()));
+    next.execute_response(route("GET", "other-payer"))
+        .await
+        .unwrap();
+    let other = payer(182).address.to_ascii_lowercase();
+    assert_eq!(
+        fixture
+            .events("GET-other-payer")
+            .last()
+            .unwrap()
+            .signer
+            .as_deref(),
+        Some(other.as_str())
+    );
     fixture.origin_release.cancel();
     in_flight.await.unwrap().unwrap();
     let expected: crate::payment::signer::EvmSigner = format!("{:064x}", 181).parse().unwrap();

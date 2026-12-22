@@ -22,7 +22,45 @@ struct Fixture {
     worker: tokio::task::JoinHandle<()>,
     server: tokio::task::JoinHandle<()>,
 }
+impl ManagedPool {
+    pub(crate) async fn admit_fixture(
+        &self,
+        http: &reqwest::Client,
+        payer: PaymentCandidateHandle,
+        retry: reqwest::Request,
+        challenge: reqwest::Response,
+    ) -> Result<(reqwest::Response, bool)> {
+        let (response, omitted, _) = self
+            .pay_with_cover_observed(
+                http,
+                payer,
+                retry,
+                challenge,
+                None,
+                AdmissionObservation {
+                    observed_price: None,
+                    progress: &crate::payment::SubmissionProgress::default(),
+                    hint: None,
+                    promotion: None,
+                    through: self.inventory_boundary().await?,
+                    attempted: &[],
+                },
+            )
+            .await?;
+        Ok((response, omitted))
+    }
+}
 impl Fixture {
+    fn route(&self) -> crate::catalog::RoutedRequest {
+        crate::catalog::RoutedRequest {
+            method: "GET".into(),
+            url: self.url.clone(),
+            headers: Default::default(),
+            query: Default::default(),
+            body: None,
+            json_media_type: None,
+        }
+    }
     fn db(&self) -> rusqlite::Connection {
         rusqlite::Connection::open(self.dir.path().join("state/state.sqlite")).unwrap()
     }
@@ -37,11 +75,10 @@ impl Fixture {
         let retry = http.get(&self.url).build()?;
         let challenge = http.execute(retry.try_clone().unwrap()).await?;
         self.pool
-            .pay(&http, self.payer.clone(), retry, challenge)
+            .admit_fixture(&http, self.payer.clone(), retry, challenge)
             .await
     }
     async fn close(self) {
-        self.pool.drain_direct_payments().await;
         drop(self.pool);
         self.worker.await.unwrap();
         self.server.abort();
@@ -52,26 +89,20 @@ async fn fixture() -> Fixture {
 }
 
 #[tokio::test]
-async fn direct_cleartext_retry_cannot_create_payment_liability() {
+async fn managed_cleartext_request_cannot_create_payment_liability() {
     let f = fixture().await;
-    let http = crate::network::NetworkContext::new(Default::default())
-        .unwrap()
-        .with_test_root(crate::test_tls::CA)
-        .http(
-            &crate::network::IsolationId::evm(&f.payer.address).unwrap(),
-            &f.url,
-            None,
-        )
-        .unwrap();
-    let mut retry = http.get(&f.url).build().unwrap();
-    let challenge = http.execute(retry.try_clone().unwrap()).await.unwrap();
-    retry.url_mut().set_scheme("http").unwrap();
-    let error = f
-        .pool
-        .pay(&http, f.payer.clone(), retry, challenge)
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("HTTPS"));
+    let client = crate::payment::PaidClient::managed(Arc::new(f.pool.clone()));
+    let mut request = f.route();
+    request.url = request.url.replacen("https:", "http:", 1);
+    let error = client.execute(request).await.unwrap_err();
+    client.drain().await;
+    drop(client);
+    assert!(
+        error
+            .chain()
+            .any(|cause| cause.to_string() == "provider URLs require HTTPS"),
+        "{error:#}"
+    );
     assert_eq!(f.signed.load(Ordering::SeqCst), 0);
     assert_eq!(
         f.db()
@@ -84,7 +115,7 @@ async fn direct_cleartext_retry_cannot_create_payment_liability() {
 }
 
 #[tokio::test]
-async fn direct_payment_header_overflow_creates_no_liability_or_dispatch() {
+async fn managed_payment_header_overflow_creates_no_liability_or_dispatch() {
     let f = fixture().await;
     let http = crate::network::NetworkContext::new(Default::default())
         .unwrap()
@@ -113,7 +144,7 @@ async fn direct_payment_header_overflow_creates_no_liability_or_dispatch() {
     }
     let error = f
         .pool
-        .pay(&http, f.payer.clone(), retry, challenge)
+        .admit_fixture(&http, f.payer.clone(), retry, challenge)
         .await
         .unwrap_err();
     assert!(error.to_string().contains("representation capacity"));
@@ -288,7 +319,7 @@ async fn qualification_canonical_loop_ignores_bad_historical_readiness_and_resol
     let request = http.get(&f.url).build().unwrap();
     let challenge = http.execute(request.try_clone().unwrap()).await.unwrap();
     f.pool
-        .pay(&http, other, request, challenge)
+        .admit_fixture(&http, other, request, challenge)
         .await
         .unwrap()
         .0

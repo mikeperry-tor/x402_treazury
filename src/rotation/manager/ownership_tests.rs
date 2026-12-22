@@ -1,4 +1,4 @@
-//! Actual public direct-payment ownership, using the admission HTTP fixture.
+//! PaidClient owns accepted work through cancellation and drain.
 use super::*;
 
 #[tokio::test]
@@ -44,14 +44,26 @@ async fn unsigned_candidate_neither_publishes_roles_nor_waits_for_the_payment_ga
         SpendPolicy::dollars("1").unwrap(),
     )
     .unwrap();
-    assert_eq!(manager.candidate().await.unwrap().wallet, expected);
-    let gate = manager.gate.clone().lock_owned().await;
     assert_eq!(
-        tokio::time::timeout(std::time::Duration::from_secs(1), manager.candidate())
+        manager
+            .next_candidate(None, i64::MAX, &[])
             .await
             .unwrap()
             .unwrap()
             .wallet,
+        expected
+    );
+    let gate = manager.gate.clone().lock_owned().await;
+    assert_eq!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            manager.next_candidate(None, i64::MAX, &[])
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .wallet,
         expected
     );
     assert_eq!(
@@ -73,7 +85,7 @@ async fn unsigned_candidate_neither_publishes_roles_nor_waits_for_the_payment_ga
     worker.await.unwrap();
 }
 #[tokio::test]
-async fn canceled_direct_waiters_retain_accepted_work_before_and_after_journaling() {
+async fn canceled_managed_waiters_retain_accepted_work_before_and_after_journaling() {
     for stage in 0..3 {
         let mut f = fixture().await;
         let entered = Arc::new(tokio::sync::Notify::new());
@@ -95,20 +107,12 @@ async fn canceled_direct_waiters_retain_accepted_work_before_and_after_journalin
                 })
             }
         }));
-        let http = crate::network::NetworkContext::new(Default::default())
-            .unwrap()
-            .with_test_root(crate::test_tls::CA)
-            .http(
-                &crate::network::IsolationId::evm(&f.payer.address).unwrap(),
-                &f.url,
-                None,
-            )
-            .unwrap();
-        let retry = http.get(&f.url).build().unwrap();
-        let challenge = http.execute(retry.try_clone().unwrap()).await.unwrap();
-        let pool = f.pool.clone();
-        let payer = f.payer.clone();
-        let waiter = tokio::spawn(async move { pool.pay(&http, payer, retry, challenge).await });
+        let client = crate::payment::PaidClient::managed(Arc::new(f.pool.clone()));
+        let route = f.route();
+        let waiter = tokio::spawn({
+            let client = client.clone();
+            async move { client.execute(route).await }
+        });
         tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
             .await
             .unwrap();
@@ -125,13 +129,12 @@ async fn canceled_direct_waiters_retain_accepted_work_before_and_after_journalin
         assert_eq!(f.signed.load(Ordering::SeqCst), 0);
         waiter.abort();
         assert!(waiter.await.unwrap_err().is_cancelled());
+        let mut draining = Box::pin(client.drain());
+        assert!(futures_util::poll!(draining.as_mut()).is_pending());
         release.add_permits(1);
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            f.pool.drain_direct_payments(),
-        )
-        .await
-        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), draining)
+            .await
+            .unwrap();
         assert_eq!(f.signed.load(Ordering::SeqCst), 1);
         assert_eq!(
             count(),
@@ -148,6 +151,7 @@ async fn canceled_direct_waiters_retain_accepted_work_before_and_after_journalin
                 .unwrap(),
             1
         );
+        drop(client);
         f.close().await;
     }
 }

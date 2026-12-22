@@ -12,14 +12,6 @@ impl Manager {
     /// Replace the complete configured static view without losing registrations.
     /// Once accepted by the blocking worker, waiter cancellation does not undo
     /// publication. Retrying an old revision is rejected without changing state.
-    pub async fn replace_static(
-        self: &Arc<Self>,
-        expected_revision: u64,
-        base: CatalogSnapshot,
-    ) -> Result<u64> {
-        self.replace_static_retiring(expected_revision, base, None)
-            .await
-    }
     pub(crate) async fn replace_static_retiring(
         self: &Arc<Self>,
         expected_revision: u64,

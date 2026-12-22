@@ -291,7 +291,8 @@ impl Manager {
         );
         Ok(vec![owner.into()])
     }
-    pub fn find_tool(&self, owner: &str, tool_id: &str) -> Result<BoundTool> {
+    #[cfg(test)]
+    pub(crate) fn find_tool(&self, owner: &str, tool_id: &str) -> Result<BoundTool> {
         ensure!(self.enabled(owner), "provider_management_disabled");
         find_catalog_tool(&self.catalog, owner, tool_id)
     }
@@ -617,13 +618,13 @@ impl Manager {
                         .provider
                         .as_ref()
                         .map(|p| p.settings.max_response_bytes)
-                        .unwrap_or_else(crate::limits::response_default),
+                        .unwrap_or(crate::limits::RESPONSE_BYTES),
                     record
                         .candidate
                         .provider
                         .as_ref()
                         .map(|p| p.settings.max_help_bytes)
-                        .unwrap_or_else(crate::limits::help_default),
+                        .unwrap_or(crate::limits::HELP_BYTES),
                 )
                 .public_destinations();
             let view = result.views.get_mut(target).context("target_missing")?;

@@ -9,6 +9,20 @@ use axum::{Json, Router, routing::post};
 use serde_json::{Value, json};
 use std::{sync::atomic::Ordering, time::Duration};
 
+impl Relay {
+    async fn fetch_fixture(&self) -> Result<Arc<Response>> {
+        self.fetch_when_ready_bounded(
+            TARGET,
+            4096,
+            "max_spec_bytes",
+            None,
+            CatalogReadiness::default(),
+            None,
+        )
+        .await
+    }
+}
+
 #[tokio::test]
 async fn explicit_deferred_relay_waits_for_capacity_and_retains_its_selected_payer() {
     use crate::payment::SpendPolicy;
@@ -79,8 +93,7 @@ async fn explicit_deferred_relay_waits_for_capacity_and_retains_its_selected_pay
         .finish();
     let fetch = tokio::spawn({
         let relay = relay.clone();
-        async move { relay.fetch_when_ready(TARGET, 4096, "max_spec_bytes").await }
-            .with_subscriber(subscriber)
+        async move { relay.fetch_fixture().await }.with_subscriber(subscriber)
     });
     tokio::time::timeout(Duration::from_secs(5), waiting.notified())
         .await
@@ -202,7 +215,7 @@ async fn fixed_bootstrap_cap_refusal_is_terminal_and_never_uses_destination_auth
     Arc::get_mut(&mut relay).unwrap().client = PaidClient::managed(managed(&bootstrap));
     for deferred in [false, true] {
         let result = if deferred {
-            relay.fetch_when_ready(TARGET, 4096, "max_spec_bytes").await
+            relay.fetch_fixture().await
         } else {
             relay.fetch(TARGET, 4096, "max_spec_bytes").await
         };
@@ -337,7 +350,7 @@ async fn empty_relay_payer_waits_without_attempts_and_same_owner_resumes_after_e
         assert_eq!(f.signed.load(Ordering::SeqCst), 0);
     }
     assert!(store.call(|s| s.funding_jobs()).await.unwrap().is_empty());
-    let mut blocked = Box::pin(relay.fetch_when_ready(TARGET, 4096, "max_spec_bytes"));
+    let mut blocked = Box::pin(relay.fetch_fixture());
     assert!(
         tokio::time::timeout(Duration::from_millis(20), &mut blocked)
             .await
@@ -362,12 +375,9 @@ async fn empty_relay_payer_waits_without_attempts_and_same_owner_resumes_after_e
     *relay.state.lock().await = State::default();
     // Cancelling an unsigned dependency waiter owns no financial work or attempt.
     assert!(
-        tokio::time::timeout(
-            Duration::from_millis(20),
-            relay.fetch_when_ready(TARGET, 4096, "max_spec_bytes")
-        )
-        .await
-        .is_err()
+        tokio::time::timeout(Duration::from_millis(20), relay.fetch_fixture())
+            .await
+            .is_err()
     );
     {
         let state = relay.state.lock().await;
@@ -375,7 +385,7 @@ async fn empty_relay_payer_waits_without_attempts_and_same_owner_resumes_after_e
     }
     assert_eq!(f.calls.load(Ordering::SeqCst), 0);
     assert_eq!(f.signed.load(Ordering::SeqCst), 0);
-    let mut waiting = Box::pin(relay.fetch_when_ready(TARGET, 4096, "max_spec_bytes"));
+    let mut waiting = Box::pin(relay.fetch_fixture());
     assert!(
         tokio::time::timeout(Duration::from_millis(20), &mut waiting)
             .await
@@ -474,7 +484,7 @@ async fn empty_relay_payer_waits_without_attempts_and_same_owner_resumes_after_e
     let capacity_changes = relay.client.discovery_changes().await.unwrap().remove(0);
     let waiting = tokio::spawn({
         let relay = relay.clone();
-        async move { relay.fetch_when_ready(TARGET, 4096, "max_spec_bytes").await }
+        async move { relay.fetch_fixture().await }
     });
     tokio::time::timeout(Duration::from_secs(2), dependency_wait.notified())
         .await
@@ -648,11 +658,7 @@ async fn immutable_unavailability_is_terminal_and_drain_retains_cancelled_paid_o
         .cfg
         .read_timeout_seconds = Some(0.2);
     let accepted = relay.clone();
-    let request = tokio::spawn(async move {
-        accepted
-            .fetch_when_ready(TARGET, 4096, "max_spec_bytes")
-            .await
-    });
+    let request = tokio::spawn(async move { accepted.fetch_fixture().await });
     tokio::time::timeout(Duration::from_secs(2), f.arrived.notified())
         .await
         .unwrap();
@@ -673,11 +679,7 @@ async fn immutable_unavailability_is_terminal_and_drain_retains_cancelled_paid_o
     second_waiter.client = PaidClient::unavailable(
         crate::rotation::error::AdmissionError::WalletNotReady("fixture payer became unavailable"),
     );
-    let error = second_waiter
-        .fetch_when_ready(TARGET, 4096, "max_spec_bytes")
-        .await
-        .err()
-        .unwrap();
+    let error = second_waiter.fetch_fixture().await.err().unwrap();
     assert!(error.is::<document::PossiblePayment>());
     let error = second_waiter
         .fetch_fresh(TARGET, 4096, "max_spec_bytes", Vec::new(), None)
@@ -777,10 +779,7 @@ async fn cheaper_relay_uses_low_marked_signer_and_shares_uncertain_response() ->
     Arc::get_mut(&mut relay).unwrap().client = client;
     super::tests::set_timeout(&mut relay, Duration::from_millis(200));
     let (first, second) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(
-            relay.fetch_when_ready(TARGET, 4096, "max_spec_bytes"),
-            relay.fetch_when_ready(TARGET, 4096, "max_spec_bytes"),
-        )
+        tokio::join!(relay.fetch_fixture(), relay.fetch_fixture(),)
     })
     .await?;
     for outcome in [

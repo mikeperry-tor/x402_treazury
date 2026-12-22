@@ -40,9 +40,10 @@ Maintained design decisions that are intentionally left as-is unless concrete
 evidence warrants a focused change:
 
 - **SQL archives, visibility, and loaders:** Archive `INSERT` variants preserve
-  one-time vs. idempotent transitions; public Rust items serve library, test,
-  and tooling consumers without exposing MCP tools; loader differences reflect
-  distinct failure contracts; test-hook attributes stay where concrete
+  one-time and idempotent transitions. Public Rust items serve the executable,
+  tests, and repository tools. They do not define a supported external Rust API
+  or expose MCP tools. Loader differences reflect distinct failure contracts.
+  Test-hook attributes stay where concrete
   responsibilities justify them.
 - **Compiler baseline and arithmetic:** The application declares its minimum
   Rust version in [`Cargo.toml`](../Cargo.toml). For local toolchain selection,
@@ -96,7 +97,7 @@ See [release inputs](reproducible-builds.md#prepare-inputs).
 
 ## Application configuration
 
-Zcash support is always compiled into the binary and library; static-wallet and
+Zcash support is always compiled into the binary and internal library. Static-wallet and
 unsigned deployments simply omit `[treasury]`. Only `zcash-testutils`
 (synthetic proving) and `zcash-regtest` (optional Docker consensus) are Cargo
 feature flags (`--no-default-features` does not select a different binary).

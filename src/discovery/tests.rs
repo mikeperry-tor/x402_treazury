@@ -43,6 +43,32 @@ fn payer() -> PaidClient {
 }
 
 async fn manager_with(listeners: BTreeMap<String, ListenerConfig>) -> Arc<Manager> {
+    manager_with_wallets(listeners, BTreeMap::from([("shared".into(), payer())])).await
+}
+
+async fn distinct_payers() -> Arc<Manager> {
+    let mut configured = listeners();
+    let mut other = configured["writer"].clone();
+    other.wallet = Some("other".into());
+    configured.insert("other".into(), other);
+    let separate = PaidClient::new(
+        Payer::new(
+            &format!("{:064x}", 2),
+            SpendPolicy::dollars("0.01").unwrap(),
+        )
+        .unwrap(),
+    );
+    manager_with_wallets(
+        configured,
+        BTreeMap::from([("shared".into(), payer()), ("other".into(), separate)]),
+    )
+    .await
+}
+
+async fn manager_with_wallets(
+    listeners: BTreeMap<String, ListenerConfig>,
+    wallets: BTreeMap<String, PaidClient>,
+) -> Arc<Manager> {
     let snapshot = CatalogSnapshot {
         registrations: Default::default(),
         instructions: Default::default(),
@@ -51,7 +77,7 @@ async fn manager_with(listeners: BTreeMap<String, ListenerConfig>) -> Arc<Manage
     };
     Manager::new(
         listeners,
-        BTreeMap::from([("shared".into(), payer())]),
+        wallets,
         Arc::new(CatalogState::new(snapshot)),
         vec![],
     )
@@ -2626,7 +2652,12 @@ async fn static_publication_composes_with_dynamic_commits_and_fences_stale_prici
     tool.tool.name = "static_read".into();
     tool.tool.description = "initial static description".into();
     base.views.get_mut("writer").unwrap().push(tool);
-    assert_eq!(m.replace_static(0, base.clone()).await.unwrap(), 1);
+    assert_eq!(
+        m.replace_static_retiring(0, base.clone(), None)
+            .await
+            .unwrap(),
+        1
+    );
     let captured = m.catalog.read();
     let generation = captured.generation;
     let mut priced = m.static_snapshot().await.unwrap();
@@ -2644,7 +2675,7 @@ async fn static_publication_composes_with_dynamic_commits_and_fences_stale_prici
             "x402_treazury_providers_add_remote",
             json!({"spec_url":second_url,"name":"second"})
         ),
-        m.replace_static(1, priced.clone()),
+        m.replace_static_retiring(1, priced.clone(), None),
     );
     registered.unwrap();
     assert_eq!(published.unwrap(), 2);
@@ -2687,9 +2718,12 @@ async fn static_publication_composes_with_dynamic_commits_and_fences_stale_prici
     // A later static removal cannot be undone by an earlier completed price.
     let mut removed = m.static_snapshot().await.unwrap();
     removed.views.get_mut("writer").unwrap().clear();
-    assert_eq!(m.replace_static(2, removed).await.unwrap(), 3);
+    assert_eq!(
+        m.replace_static_retiring(2, removed, None).await.unwrap(),
+        3
+    );
     let before = m.catalog.read();
-    assert!(m.replace_static(1, priced).await.is_err());
+    assert!(m.replace_static_retiring(1, priced, None).await.is_err());
     assert!(Arc::ptr_eq(&before, &m.catalog.read()));
     assert!(
         m.catalog.read().views["writer"]
@@ -2754,7 +2788,12 @@ async fn rejected_static_publications_preserve_revision_and_catalog() {
         }
         let before = m.catalog.read();
         let static_before = m.static_snapshot().await.unwrap();
-        assert!(m.replace_static(expected, base).await.is_err(), "{fault}");
+        assert!(
+            m.replace_static_retiring(expected, base, None)
+                .await
+                .is_err(),
+            "{fault}"
+        );
         assert!(Arc::ptr_eq(&before, &m.catalog.read()), "{fault}");
         let after = m.static_snapshot().await.unwrap();
         assert_eq!(after.generation, static_before.generation);
@@ -2768,7 +2807,7 @@ async fn saturated_static_publication_waits_without_warning_or_rejection() {
         let m = manager(None).await;
         let base = m.static_snapshot().await.unwrap();
         let held = m.mutations.clone().acquire_many_owned(16).await.unwrap();
-        let publication = m.replace_static(0, base);
+        let publication = m.replace_static_retiring(0, base, None);
         tokio::pin!(publication);
         let polled = std::future::poll_fn(|cx| {
             std::task::Poll::Ready(std::future::Future::poll(publication.as_mut(), cx))
@@ -2810,7 +2849,7 @@ async fn accepted_static_publication_outlives_cancelled_waiter() {
     });
     acquired.await.unwrap();
     let owner = m.clone();
-    let task = tokio::spawn(async move { owner.replace_static(0, base).await });
+    let task = tokio::spawn(async move { owner.replace_static_retiring(0, base, None).await });
     tokio::time::timeout(Duration::from_secs(2), async {
         while m.mutations.available_permits() == 16 {
             tokio::task::yield_now().await;
@@ -2890,7 +2929,9 @@ async fn large_sources_survive_add_restart_and_static_publication_in_both_modes(
             .unwrap();
         assert_eq!(m.catalog.read().views["writer"].len(), 513);
         let base = m.static_snapshot().await.unwrap();
-        m.replace_static(base.generation, base).await.unwrap();
+        m.replace_static_retiring(base.generation, base, None)
+            .await
+            .unwrap();
         assert_eq!(m.catalog.read().views["writer"].len(), 513);
         drop(m);
         let restored = manager_with(configured).await;
@@ -3218,7 +3259,9 @@ async fn discovery_help_omits_cached_source_state_across_publication_and_restart
                         .collect(),
                 ));
         }
-        m.replace_static(base.generation, base).await.unwrap();
+        m.replace_static_retiring(base.generation, base, None)
+            .await
+            .unwrap();
         // A global Manager must not divert static on-demand listeners into its
         // source-management permission checks.
         let mut static_endpoint = server(&m, "hidden");
@@ -3277,7 +3320,9 @@ async fn discovery_help_omits_cached_source_state_across_publication_and_restart
         assert!(description.ends_with("Writer capability guidance"));
         assert!(!empty.contains("Alpha-IP"));
         let base = m.static_snapshot().await.unwrap();
-        m.replace_static(base.generation, base).await.unwrap();
+        m.replace_static_retiring(base.generation, base, None)
+            .await
+            .unwrap();
         assert_eq!(
             endpoint
                 .get_tool("x402_treazury_tools_search")
@@ -3561,7 +3606,9 @@ async fn bm25_search_scopes_counts_ranked_pages_and_cursor_generation() {
     );
     assert!(m.find_tool("reader", reference).is_err());
     let base = m.static_snapshot().await.unwrap();
-    m.replace_static(base.generation, base).await.unwrap();
+    m.replace_static_retiring(base.generation, base, None)
+        .await
+        .unwrap();
     let mut stale = arguments;
     stale["cursor"] = scoped["next_cursor"].clone();
     assert!(

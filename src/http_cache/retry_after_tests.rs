@@ -137,7 +137,7 @@ async fn unrepresentable_retry_after_blocks_origin_and_relay_without_blocking_ot
         };
         let result = tokio::time::timeout(
             Duration::from_secs(2),
-            catalog::load_json_discovery_with(&ready, &context),
+            catalog::load_and_commit_json_discovery(&ready, &context),
         )
         .await
         .unwrap()

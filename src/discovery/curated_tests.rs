@@ -224,12 +224,10 @@ async fn external_advertisements_keep_parent_expiry_on_initial_load_and_restore(
                 .is_ok()
         );
         release.notify_one();
-        // source() observes completed enrichment even when its expiry correctly
-        // prevents amount()/description() from exposing an expired price.
+        // is_external() observes completed enrichment even when its expiry
+        // correctly prevents amount() and external_description() from exposing an expired price.
         tokio::time::timeout(Duration::from_secs(5), async {
-            while tool.advertised_pricing.source().as_deref()
-                != Some("https://api.example.com/prices")
-            {
+            while !tool.advertised_pricing.is_external() {
                 tokio::task::yield_now().await;
             }
         })
@@ -610,12 +608,17 @@ async fn dynamic_guidance_recomposes_from_static_base_without_duplicates() {
     let mut base = m.static_snapshot().await.unwrap();
     base.instructions
         .insert("writer".into(), Some("Static guidance".into()));
-    let revision = m.replace_static(base.generation, base).await.unwrap();
+    let revision = m
+        .replace_static_retiring(base.generation, base, None)
+        .await
+        .unwrap();
     let text = m.catalog.read().instructions["writer"].clone().unwrap();
     assert!(text.starts_with("Static guidance"));
     assert_eq!(text.matches("[custom]").count(), 1);
     let base = m.static_snapshot().await.unwrap();
-    m.replace_static(revision, base).await.unwrap();
+    m.replace_static_retiring(revision, base, None)
+        .await
+        .unwrap();
     assert_eq!(
         m.catalog.read().instructions["writer"]
             .as_ref()

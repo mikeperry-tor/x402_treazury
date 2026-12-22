@@ -155,8 +155,7 @@ async fn tor_retry_wait_child() {
     // honors Retry-After, consumes the free result and remains visible to drain.
     let retained = client();
     let identity =
-        crate::network::IsolationId::evm(&retained.payer.as_ref().unwrap().read().unwrap().address)
-            .unwrap();
+        crate::network::IsolationId::evm(&retained.payer.as_ref().unwrap().address).unwrap();
     let selected = || {
         crate::network::global()
             .http_participating(

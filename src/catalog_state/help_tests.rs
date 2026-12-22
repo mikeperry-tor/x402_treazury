@@ -97,13 +97,13 @@ async fn complete_empty_and_utf8_help_are_cached_but_partial_or_invalid_text_is_
 }
 
 #[tokio::test]
-async fn authority_snapshot_does_not_freeze_ordinary_payer_replacement() {
+async fn help_bindings_share_only_the_same_payer_and_policy() {
     let client = PaidClient::new(payer(111));
     let original = HelpBinding::new(client.clone());
     let same = HelpBinding::new(client.clone());
     assert!(original.compatible(&same));
     let original_identity = original.client.documentation_identity().await.unwrap();
-    client.replace_payer(payer(112));
+    let client = PaidClient::new(payer(112));
     assert_ne!(
         client.documentation_identity().await.unwrap(),
         original_identity
@@ -376,11 +376,8 @@ async fn paid_fixture() {
         .await;
     let held = bound("https://api.example.com/docs/held", client.clone());
     let expected = held.help.client.documentation_identity().await.unwrap();
-    client.replace_payer(payer(114));
-    assert_ne!(
-        held.client.documentation_identity().await.unwrap(),
-        expected
-    );
+    let client = PaidClient::new(payer(114)).with_document_relay(client.document_relay());
+    assert_ne!(client.documentation_identity().await.unwrap(), expected);
     let first = tokio::spawn({
         let held = held.clone();
         async move { held.invoke(&Default::default()).await }
@@ -433,6 +430,12 @@ async fn paid_fixture() {
     assert_eq!(
         help.invoke(&Default::default()).await.unwrap(),
         "complete relay help\n"
+    );
+    let second_signer: crate::payment::signer::EvmSigner = format!("{:064x}", 114).parse().unwrap();
+    assert_eq!(
+        fixture.signers.lock().unwrap()[2],
+        second_signer.address().to_string().to_ascii_lowercase(),
+        "each static client signs its own relay request on the shared relay"
     );
     let mut ordinary = help.clone();
     ordinary.tool.help_url = None;

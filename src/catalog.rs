@@ -940,17 +940,13 @@ impl RelayContinuation {
     }
 }
 
-pub async fn load_json_discovery(cfg: &Config) -> Result<Value> {
-    load_json_discovery_with(cfg, crate::network::global()).await
-}
-
-pub(crate) async fn load_json_discovery_with(
+#[cfg(test)]
+pub(crate) async fn load_and_commit_json_discovery(
     cfg: &Config,
     network: &crate::network::NetworkContext,
 ) -> Result<Value> {
     let mut document = load_json_discovery_bounded(cfg, network, None).await?;
-    // This generic JSON convenience API accepts parsed content. API source callers
-    // use the bounded loader and commit only after source-specific validation.
+    // These tests accept the document as soon as it parses.
     document.commit().await;
     Ok((*document.document).clone())
 }
@@ -2678,7 +2674,6 @@ fn operation_tool(
     );
     let advertised_pricing = crate::pricing::advertised::AdvertisedPricing::new(
         normalized,
-        cfg.spec.clone(),
         (cfg.spec.starts_with("http://") || cfg.spec.starts_with("https://"))
             .then(std::time::Instant::now),
     );

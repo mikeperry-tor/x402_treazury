@@ -1887,6 +1887,7 @@ impl Store {
         }
         Ok(address.map(|a| a.to_string()))
     }
+    #[cfg(test)]
     pub(crate) fn payment_candidate(
         &self,
         pool: &str,
