@@ -1,9 +1,8 @@
 # Dead code and compatibility pruning before release
 
-**Status** - `D` reopened to add pre-squash and post-squash manual cross-LLM
-review pause gates at `I1`, `I2`, and `I3`; awaiting review before starting
-`T0`. No removal, migration, test change, or implementation review has begun.
-The audit baseline on `deadcode_prune_plan` is
+**Status** - `D` complete and design-reviewed (`039a00ec`); ready to begin
+implementation at `T0`. No removal, migration, test change, or implementation
+review has begun. The audit baseline on `deadcode_prune_plan` is
 `46a550b5520437b80c9b6f2a02d9409ac59d32cb`.
 
 The project has had no release or non-developer users. Use that opportunity to
@@ -35,7 +34,7 @@ Update the table in place after each boundary or at handoff.
 
 | Phase or item | Target | Commit or ref | Validation | Review | Status |
 | --- | --- | --- | --- | --- | --- |
-| [D](#d-scope-and-decision-rules) | Revise scope and agree on consumers | `016a5556` | Pending re-check | Design | In progress |
+| [D](#d-scope-and-decision-rules) | Revise scope and agree on consumers | `039a00ec` | Links, anchors, ASCII, diff | Design clean | Done |
 | [T0](#t0-standalone-fix-for-coverage-selection) | Align coverage list and run filters | - | Pending | Exact SHA | Pending |
 | [T1](#t1-make-test-selection-verifiable-and-share-setup) | Test selection and shared fixtures | - | Pending | Exact SHA | Pending |
 | [T2](#t2-consolidate-test-scenarios) | Consolidate equivalent scenarios | - | Pending | Exact SHA | Pending |
