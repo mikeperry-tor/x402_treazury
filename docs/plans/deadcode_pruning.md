@@ -1,8 +1,8 @@
 # Dead code and compatibility pruning before release
 
-**Status** - Proposed for revision. Only the inventory and plan are in scope
-now. No removal, migration, test change, or implementation review has begun.
-The audit baseline on `deadcode_prune_plan` is
+**Status** - `D` decisions recorded; awaiting final design review of locked
+scope before starting `T0`. No removal, migration, test change, or
+implementation review has begun. The audit baseline on `deadcode_prune_plan` is
 `46a550b5520437b80c9b6f2a02d9409ac59d32cb`.
 
 The project has had no release or non-developer users. Use that opportunity to
@@ -34,7 +34,7 @@ Update the table in place after each boundary or at handoff.
 
 | Phase or item | Target | Commit or ref | Validation | Review | Status |
 | --- | --- | --- | --- | --- | --- |
-| [D](#d-scope-and-decision-rules) | Revise scope and agree on consumers | - | Pending | Design | Pending |
+| [D](#d-scope-and-decision-rules) | Revise scope and agree on consumers | - | Pending | Design | In progress |
 | [T0](#t0-standalone-fix-for-coverage-selection) | Align coverage list and run filters | - | Pending | Exact SHA | Pending |
 | [T1](#t1-make-test-selection-verifiable-and-share-setup) | Test selection and shared fixtures | - | Pending | Exact SHA | Pending |
 | [T2](#t2-consolidate-test-scenarios) | Consolidate equivalent scenarios | - | Pending | Exact SHA | Pending |
@@ -56,22 +56,41 @@ Update the table in place after each boundary or at handoff.
 
 #### Open findings and next action
 
-- Revisit D before authorizing implementation. Confirm decisions across all
-  phase gates: Rust library APIs in `A1`, `P2`, and `W2` (including `replace_payer`
-  vs. `openapi_authentication.md`); `T1` adding the 15 omitted `zcash-testutils`
-  tests to `Makefile` and `scripts/coverage.sh`; retiring
-  `scripts/measure_startup_tor.py`, `scripts/check_live_tor.py`, and unused
-  `Cargo.toml` dependencies (`tokio-stream`, and `bip0039` with
-  `seed_based_wallet_recovery.md`); `P2` selector migration against remote
-  snapshots; `W1` `shield-refunds` and dead transparent balance UI lines; `W2`
-  `SubmissionOutcome::Rejected`, `TransactionPreparer`, `ChainQuery.anchor`, and
-  test-only `Store` and `Treasury` APIs; `W3` `PoolBalances` fields; and `Q`
-  legacy snapshot, `max_price_usd`, and `job["phase"]` readers.
-- `P1` adopts a pre-release clean break for `Config.pricing_key` (no new JSON
-  normalizer for pre-release `source_registry_file` curated entries or local
-  `provider_updates` `capture.json` files) and adds narrow persisted-DTO
-  isolation plus a compatibility vector for `source_registry_file` so future
-  config edits do not break saved dynamic registries after release.
+- **Locked `D` decisions:**
+  - **Library surface (`A1`, `P2`, `W2`):** Binary-first, narrow intentional
+    library API (`Deployment::load_for_serving_with_relay_and_network`,
+    `serve_http_with_signals`, `PaidClient` (`execute` and `execute_response`),
+    `Server` MCP handler, and narrow config and network types). Retire
+    `PaidClient::replace_payer` (immutable `Arc<Payer>`, update
+    `openapi_authentication.md`), zero-production-caller wrappers, and
+    test-only public `Store` and `Treasury` APIs (moving integration callers
+    first or marking binary and `live_integration` internal exports
+    `#[doc(hidden)] pub`).
+  - **Tests, scripts, and dependencies (`T1`, `R1`):** Add the 15 omitted
+    `zcash-testutils` tests to `Makefile` and `scripts/coverage.sh` under
+    `CARGO_PROFILE_TEST_OPT_LEVEL=2`; retire `scripts/measure_startup_tor.py`
+    and `scripts/check_live_tor.py` (with their tests); remove unused direct
+    `Cargo.toml` entries `tokio-stream` and `bip0039` (updating
+    `seed_based_wallet_recovery.md`).
+  - **Catalogs and pricing (`P1`, `P2`):** Land `P1` before
+    `custom-pricing-adapters.md` (`CP1`-`CP3`). Use a pre-release clean break
+    for `Config.pricing_key` with `.old` non-destructive archiving for local
+    artifacts and private persisted `AcceptedProvider` DTO isolation plus a
+    compatibility vector for `source_registry_file`. Gate `P2` removal of
+    `legacy_name` and `legacy_bindings` on offline remote-snapshot and
+    synthetic collision comparisons (retain if any criterion fails).
+  - **Wallets and qualification (`W1`, `W2`, `W3`, `Q`):** Retire refusal-only
+    `shield-refunds` and always-`None` transparent balance UI fields; remove
+    `SubmissionOutcome::Rejected`, fold `TransactionPreparer` into `Treasury`,
+    and remove `ChainQuery.anchor`; drop `PoolBalances::{orchard, sapling}`
+    while keeping the minimal `PoolBalances { ironwood: Option<u64> }`
+    container for a future post-quantum Ironwood successor pool; remove
+    `source_budget_entries`, `max_price_usd`, and `job["phase"]` fallbacks
+    across qualification execution, planning, and `lifecycle*` readers while
+    fixing live runner `"phase"` reads and retaining read-only archive readers
+    (`registry.rs` schema-1, `tor/archive.rs`, and `payment_evidence` schema-2).
+- **Next action:** Complete fresh independent design review of the locked `D`
+  decisions, mark `D` `Done`, and begin `T0`.
 - Keep every conditional item whose replacement cannot meet its acceptance
   criteria. Record that decision and the reason in its row. Split independent
   changes into separate commits and add subrows before executing them.
@@ -149,9 +168,9 @@ Recheck shared names and schemas before implementation.
 
 | Area | Existing work and boundary |
 | --- | --- |
-| Runtime | [Artifacts](artifact_storage.md) and [subscriptions](deferred/stateless-mcp-subscriptions.md) need output and shutdown ownership. [Cover](deferred/http2_cover_traffic.md) and [Tor reads](deferred/zcash_tor_read_recovery.md) own future transport changes. Reconcile `A1` (`PaidClient::replace_payer`) with [authentication](openapi_authentication.md), which assumes static signer replacement in A02; update it if `replace_payer` retires. |
-| Catalogs | Coordinate `P1` with [pricing](custom-pricing-adapters.md) on shared provider TOMLs (`degenscan.toml`, `daedalus/provider.toml`, `nansen.toml`, `horizonpulse.toml`, and `relayshield.toml`), where `custom-pricing-adapters.md` assumes `pricing_key` and `pricing_description` shapes that `P1` modifies (agree on explicit ordering between `P1` and `CP1`-`CP3` before editing shared TOMLs), and with [discovery](discovery_improvements.md) on retaining canonical `recommended_tools` in persisted curated settings; coordinate `P2` with [discovery](discovery_improvements.md) on generated-name selectors and `discovery/curated.rs`, and [authentication](openapi_authentication.md) for catalog assumptions. Leave [polling](deferred/polling_tool_support.md) and [bundles](deferred/coinbase_bundles.md) deferred. |
-| Wallets | Reconcile [seed recovery](seed_based_wallet_recovery.md) (which notes `bip0039` in `Cargo.toml`), [sweeping](wallet_merge_sweeping.md), [managed wallets](deferred/managed_wallet_followups.md), and [swap timing](deferred/near_swap_timing_tightening.md) before narrowing APIs, dependencies, or readers. |
+| Runtime | [Artifacts](artifact_storage.md) and [subscriptions](deferred/stateless-mcp-subscriptions.md) need output and shutdown ownership. [Cover](deferred/http2_cover_traffic.md) and [Tor reads](deferred/zcash_tor_read_recovery.md) own future transport changes. Update [authentication](openapi_authentication.md) in `A1` as `PaidClient::replace_payer` retires so A02 replaces the client or listener instead of mutating a static signer in place. |
+| Catalogs | Land `P1` before [pricing](custom-pricing-adapters.md) (`CP1`-`CP3`) on shared provider TOMLs (`degenscan.toml`, `daedalus/provider.toml`, `nansen.toml`, `horizonpulse.toml`, and `relayshield.toml`) so `custom-pricing-adapters.md` builds on `[pricing]` instead of legacy `pricing_key` and `pricing_description` shapes; coordinate `P1` with [discovery](discovery_improvements.md) on retaining canonical `recommended_tools` in persisted curated settings; coordinate `P2` with [discovery](discovery_improvements.md) on generated-name selectors and `discovery/curated.rs`, and [authentication](openapi_authentication.md) for catalog assumptions. Leave [polling](deferred/polling_tool_support.md) and [bundles](deferred/coinbase_bundles.md) deferred. |
+| Wallets | Update [seed recovery](seed_based_wallet_recovery.md) in `R1` when removing direct `bip0039` from `Cargo.toml` (noting `bip0039` remains transitive via `zingolib`), and reconcile [sweeping](wallet_merge_sweeping.md), [managed wallets](deferred/managed_wallet_followups.md), and [swap timing](deferred/near_swap_timing_tightening.md) before narrowing APIs or readers. |
 | Tooling | Leave [portability](portability_fixes.md), [release follow-ups](deferred/release_followups.md), [vendor retirement](vendor_retirement.md), [mutation testing](deferred/mutation_testing.md) (pins `--lib discovery::tests::permissions`, `--lib rotation::base::tests`, and `--test payments`), and [live acceptance](deferred/live_integration_acceptance.md) with their owners. |
 
 ## T0. Standalone fix for coverage selection
@@ -214,11 +233,11 @@ tests when they fail at different boundaries. Avoid a shared test framework.
   Use `identity_fixture_child` from `tests/integration_preparation.rs` for the
   duplicate launcher in `cover_fixture.rs`. Preserve `crash_child` and opt-in
   Tor fixtures. The shared runner tests execute in `integration_preparation`.
-- Decide whether to include the 15 omitted `zcash-testutils` tests listed under
+- Include the 15 omitted `zcash-testutils` tests listed under
   [verification](#verification-and-review) in routine selection in both
   `Makefile` and `scripts/coverage.sh` (`--condition-financial`), which mirror
   the same three feature filters. Keep [development](../development.md#build-storage-options)
-  and `Makefile` optimization flags aligned.
+  and `Makefile` `CARGO_PROFILE_TEST_OPT_LEVEL=2` flags aligned.
 
 ## T2. Consolidate test scenarios
 
@@ -304,27 +323,23 @@ W2, or Q so a supported contract never loses its regression first.
   `tests/live/runner/execution_session.rs`,
   `tests/live/runner/preparation_catalogs.rs` (`--qualification-snapshot`), and
   `wallet sync` in `src/wallet_cli.rs` (`--qualification-parent-stdin`).
-- `scripts/measure_startup_tor.py::run` still invokes a binary with top-level
-  `--config` and sometimes `--catalog-only`. The current parser requires a
-  subcommand. The script also counts pricing and `request_concurrency` messages
-  absent from `src` and parses `config check` stdout as JSON (which requires
-  `--explain-routing`). Decide whether the historical binary comparison still
-  has an owner. If retired, remove its dedicated tests
-  (`scripts/tests/test_startup_measurement.py`) and
-  [script entry](../../scripts/README.md). If retained for current builds, test
-  generated arguments against the CLI offline, use structured output, and prove
-  unsigned Tor-only operation with no relay payment or wallet access. Do not
-  substitute a potentially paid warm command. Preserve separate `qualify_tor.py`
-  controls and past measurements.
-- `scripts/check_live_tor.py` and `scripts/tests/test_live_tor.py` are orphaned
-  and superseded by `tests/live/runner/tor/audit.rs` (unreferenced in
-  `scripts/README.md`, `Makefile`, CI, or docs). Decide in `D` to retire both.
-- `Cargo.toml` declares `tokio-stream = "0.1"` and `bip0039 = { version = "0.14" }`
-  as direct dependencies with zero direct references in `src/`, `tests/`,
-  `tools/`, `examples/`, or `build.rs` (both remain transitive in `Cargo.lock`).
-  Verify no macro or feature-unification side effect and remove unused direct
-  entries, coordinating `bip0039` with
-  [seed recovery](seed_based_wallet_recovery.md).
+- Retire `scripts/measure_startup_tor.py` (which still invokes top-level
+  `--config` and `--catalog-only`, greps absent pricing and
+  `request_concurrency` messages, and parses human-text `config check` stdout
+  as JSON), its dedicated tests (`scripts/tests/test_startup_measurement.py`),
+  and its [script entry](../../scripts/README.md). Preserve separate
+  `qualify_tor.py` controls and past measurements.
+- Retire orphaned `scripts/check_live_tor.py` and
+  `scripts/tests/test_live_tor.py` (superseded by
+  `tests/live/runner/tor/audit.rs`, unreferenced in `scripts/README.md`,
+  `Makefile`, CI, or docs).
+- Remove unused direct `Cargo.toml` dependencies `tokio-stream = "0.1"` and
+  `bip0039 = { version = "0.14" }` (zero direct references in `src/`, `tests/`,
+  `tools/`, `examples/`, or `build.rs`; both remain transitive in `Cargo.lock`)
+  after verifying no macro or feature-unification side effect. Update
+  [seed recovery](seed_based_wallet_recovery.md) to note that `bip0039` remains
+  transitive via `zingolib` and will be added directly when seed recovery is
+  implemented.
 - Update [CLI usage](../usage/cli.md), [framework integration](../framework-integration.md),
   and test commands if they change. Keep documented inspection modes distinct.
 
@@ -360,84 +375,97 @@ W2, or Q so a supported contract never loses its regression first.
 
 ## A1. Choose the supported server and payment API
 
-`src/lib.rs` exports many modules. The following are candidates for explicit
-API reduction. Review against
+`src/lib.rs` exports many modules. Under the locked `D` decision (binary-first,
+narrow intentional library API), retain `Deployment::load_for_serving_with_relay_and_network`,
+`serve_http_with_signals`, `PaidClient` (`execute` and `execute_response`),
+`Server` MCP handler, and required config and network types, and reduce the
+remaining surface below. Review against
 [review decisions](../development.md#review-decisions-and-unfinished-assessments).
 An integration test links the normal library. Move consumers first, then narrow
 visibility or use `cfg(test)` only for unit helpers.
 
-- No in-tree Rust calls surfaced for `server.rs::serve_http` or `force_signal`.
-  If custom shutdown futures are out of scope, retain `serve_http_with_signals`
-  as the single loop. Delete optional signal state, the pending future, and
-  late registration. Preserve the exact drain sequence (`log_http_shutdown`,
-  `work.close`, `stop.cancel`, `cover.stop_ranges`, drain raced against second
-  signal, and `cover.emit_summary` only on graceful drain, never on force).
-  Exercise graceful drain, second-signal force, and broken connections over
-  HTTP and stdio. Keep accepted work owned on disconnect.
-- Inventory convenience loaders and helpers carefully without collapsing
-  distinct contracts:
+- Retain `serve_http_with_signals` as the single HTTP loop and remove
+  `server.rs::serve_http`, `force_signal`, optional signal state, the pending
+  future, and late registration. Preserve the exact drain sequence
+  (`log_http_shutdown`, `work.close`, `stop.cancel`, `cover.stop_ranges`, drain
+  raced against second signal, and `cover.emit_summary` only on graceful drain,
+  never on force). Exercise graceful drain, second-signal force, and broken
+  connections over HTTP and stdio. Keep accepted work owned on disconnect.
+- Retire zero-production-caller convenience loaders and helpers without
+  collapsing distinct contracts:
   - `catalog::load_json_discovery` unconditionally calls `document.commit().await`,
     unlike `load_json_discovery_bounded`, which returns an uncommitted
-    `LoadedCatalog`; any migrated caller (such as `src/http_cache/tests.rs`,
+    `LoadedCatalog`; migrated callers (such as `src/http_cache/tests.rs`,
     `src/network/tls_retry_tests.rs`, and `tests/download_limits.rs`) must call
     `.commit().await` explicitly.
   - `Deployment::load_for_serving` implicitly reads process `std::env::vars()`,
     unlike `load_for_serving_with_relay` and `load_for_serving_with_relay_and_network`,
-    which take an explicit `BTreeMap`. Include `Deployment::load` and
-    `Deployment::load_for_serving_with_relay` (both zero production callers) and
-    `load_for_inspection`, `catalog::load_json`, and `http_app` in the inventory.
+    which take an explicit `BTreeMap`. Migrate test callers off
+    `Deployment::load`, `Deployment::load_for_serving`,
+    `Deployment::load_for_serving_with_relay`, `load_for_inspection`,
+    `catalog::load_json`, and `http_app` where explicit variants match.
   - `discovery::Manager::replace_static` and
     `discovery_relay::Relay::fetch_when_ready` are `pub`, whereas
     `replace_static_retiring` and `fetch_when_ready_bounded` are `pub(crate)`.
-    Decide whether to promote the explicit variants to `pub` or drop those
-    operations from the public API. Preserve preflight tools and
+    Retire the `pub` wrappers and keep `replace_static_retiring` and
+    `fetch_when_ready_bounded` `pub(crate)`. Preserve preflight tools and
     revision-checked publication.
-  - `McpResponse::mcp_json` in `src/mcp_wire.rs` is called by both `src/` unit
-    tests and `tests/` integration tests; moving it to `tests/support/`
-    requires dual inclusion (as in `tests/support/tls.rs`). Keep bounded JSON
-    and SSE decoding via `response_json` for
-    `tests/live/runner/execution_mcp.rs`.
-- Inventory additional unused or overly wide public items:
+  - Move `McpResponse::mcp_json` out of `src/mcp_wire.rs` to dual-included test
+    support (as in `tests/support/tls.rs`) for `src/` unit tests and `tests/`
+    integration tests. Keep bounded JSON and SSE decoding via `response_json`
+    for `tests/live/runner/execution_mcp.rs`.
+- Narrow additional unused or overly wide public items:
   - Remove unused `cover::range::download` (zero callers anywhere) and narrow
     `src/cover/mod.rs` (7 `pub mod` submodules and test-only
     `Engine::{metrics, shutdown}`) to the set external callers and public
     fields require (`Scope`, `Config`, `Limits`, `Padding`, `VolumeMode`,
     `sampling::{Distribution, Family, Unit}`, `metrics::{Metrics, REPORT_PREFIX}`,
-    `runtime::Engine` unless `stop_ranges` and `emit_summary` are encapsulated
-    on `NetworkContext` with `NetworkContext.cover` narrowed, and
-    `runtime::Call` with `Call.session` narrowed to `pub(crate)` or
-    `runtime::Session` kept public if `ManagedResponse` is retained).
+    and `runtime::Engine` unless `stop_ranges` and `emit_summary` are
+    encapsulated on `NetworkContext` with `NetworkContext.cover` narrowed;
+    narrow `runtime::Call` (actively used inside `src/payment.rs` and
+    `src/rotation/manager.rs`), `Call.session`, and `runtime::Session` to
+    `pub(crate)` once `ManagedResponse` retires below).
   - Inline trivial `limits::response_default()` and `limits::help_default()` at
     their two callers in `src/discovery/mod.rs`.
-  - Evaluate narrowing post-`R2` `NetworkContext::{http_transport, http_public}`,
-    `SelectionPolicy`, and `network::provider_discovery`; narrowing
-    `BoundTool.refresh` so `#[doc(hidden)] pub mod catalog_refresh` can become
-    `pub(crate)`; moving test-only `discovery::Manager::find_tool`,
-    `NormalizedPrice::payment_requirements`, and
-    `AdvertisedPricing::{external_description, source}` to `#[cfg(test)]`; and
-    deciding whether `Server::{invoke, invoke_output}` and qualification-only
-    root exports (`pub mod supervision`, `network::{local_control, qualification_probe, QualificationProbes, install_http_scope_observer}`)
-    belong in the supported public library API.
-- `PaidClient::replace_payer` has in-tree test users across six files
-  (`src/catalog_state/help_tests.rs`, `src/discovery/import_read_tests.rs`,
+  - Separate remaining narrowing by external-crate callers:
+    - **Zero external-crate callers (narrow directly to `pub(crate)` or
+      `#[cfg(test)]`):** `NetworkContext::http_transport`, `SelectionPolicy`,
+      `network::provider_discovery`, `BoundTool.refresh` and
+      `#[doc(hidden)] pub mod catalog_refresh`, `discovery::Manager::find_tool`,
+      `NormalizedPrice::payment_requirements`,
+      `AdvertisedPricing::{external_description, source}`, and
+      `Server::invoke_output`.
+    - **Integration-test callers (move test cases into `src/` unit tests or
+      migrate to retained public APIs before narrowing):**
+      `NetworkContext::http_public` (`tests/network.rs`) and `Server::invoke`
+      (`tests/{download_limits,routing,server}.rs`).
+    - **Binary and `live_integration` external-crate exports (keep
+      `#[doc(hidden)] pub` unless relocated):** `pub mod supervision` (called
+      by `src/main.rs`) and
+      `network::{local_control, qualification_probe, QualificationProbes, install_http_scope_observer}`
+      (called by `tests/live/runner/` in `[[example]] live_integration` and
+      `tests/integration_preparation.rs`).
+- Retire `PaidClient::replace_payer`: switch to immutable shared `Arc<Payer>`
+  ownership, remove static payer lock handling and relay copies made to freeze
+  selection, port all six test files (`src/catalog_state/help_tests.rs`,
+  `src/discovery/import_read_tests.rs`,
   `src/discovery/publication_read_tests.rs`, `src/payment/header_tests.rs`,
-  `src/payment/relay_tests.rs`, and `tests/payments.rs`) and is referenced by
-  [openapi_authentication.md](openapi_authentication.md). If embedders can
-  replace the whole client, use immutable shared payer ownership, remove static
-  payer lock handling and relay copies made to freeze selection, port all six
-  test files to distinct clients without losing `Authority::Static` isolation
-  or mid-flight cancellation coverage, and update `openapi_authentication.md`.
-  Keep the API if replacement must propagate to existing clones.
-- In `rotation/manager.rs` evaluate `candidate`, `pay`, `pay_with_cover`,
-  `drain_direct_payments`, the separate `direct_work` owner, and the coupled
-  symbols `pub struct ManagedResponse` and
-  `payment::diagnostics::finish_response` together. Serving uses `PaidClient`
-  and `pay_with_cover_observed`. Retire the alternate entry only after porting
-  `tests/managed.rs`, cancellation tests, and the six additional unit-test
-  modules (`rotation/manager/{admission_tests,io_failure_tests,ownership_tests}.rs`,
+  `src/payment/relay_tests.rs`, and `tests/payments.rs`) to distinct clients
+  without losing `Authority::Static` isolation or mid-flight cancellation
+  coverage, and update [openapi_authentication.md](openapi_authentication.md)
+  to replace the client or listener rather than mutating a static signer in
+  place.
+- Retire `ManagedPool`'s alternate direct-payment entry (`candidate`, `pay`,
+  `pay_with_cover`, `drain_direct_payments`, `direct_work`,
+  `pub struct ManagedResponse`, and `payment::diagnostics::finish_response`)
+  after porting `tests/managed.rs`, cancellation tests, and the six additional
+  unit-test modules (`rotation/manager/{admission_tests,io_failure_tests,ownership_tests}.rs`,
   `payment/best_effort_tests/signer_tests.rs`, `payment/bootstrap_tests.rs`,
-  and `deployment/deferred/managed_refresh_tests.rs`) to the retained owner,
-  preserving `test_admission_hook` cancellation, drain, and journal coverage.
+  and `deployment/deferred/managed_refresh_tests.rs`), porting external
+  integration tests (`tests/managed.rs`) to `PaidClient` (`execute` and
+  `execute_response`) and internal `src/` unit tests to `PaidClient` or
+  `pub(crate) ManagedPool::pay_with_cover_observed`, preserving
+  `test_admission_hook` cancellation, drain, and journal coverage.
 
 **I1 exit criteria (`T0` through `A1`):** Selected API consumers compile,
 executed test counts reconcile (zero silent false passes), `make check-static`
@@ -502,8 +530,9 @@ where decisions change.
      `skip_serializing_if`, and nested `deny_unknown_fields` structs such as
      `PricingConfig`, `CreditPricing`, `ImageLimits`, and `ResponseMapping`),
      removing any future TOML field breaks saved dynamic registries. Keep
-     `AcceptedProvider.settings: Config` in memory (or explicitly include it in
-     the `D` and `A1` public-API decision) while isolating SQLite JSON
+     `AcceptedProvider.settings: Config` in memory (narrowing `AcceptedProvider`
+     to `pub(crate)` under the locked `D` library-surface decision, as it has
+     zero callers outside `src/discovery/`) while isolating SQLite JSON
      persistence behind a private `#[serde(default, deny_unknown_fields)]`
      persisted DTO under the existing `discovery::FORMAT == 1` and
      `PRAGMA user_version = 1` gates. Skip unset `Option`, empty `Vec`, default
@@ -592,7 +621,8 @@ selects. Keep today's reservations unless the following comparison passes.
   base override. `discovery/import.rs` and persisted records still carry these
   fields and multiple `Visibility` variants, and `src/discovery/mod.rs`
   re-exports `Candidate`, `Lifetime`, `Selection`, and `Visibility` under
-  `pub mod discovery` (coordinate any public API change with `D` and `A1`).
+  `pub mod discovery` (narrow them to `pub(crate)` under the locked `D`
+  library-surface decision, as they have zero external-crate callers).
   Confine historical decoding to restore if that removes live branching. Keep
   filter semantics and reject foreign scope. Preserve disabled records,
   tombstones, revision checks, and inspection and removal without fetching.
@@ -645,10 +675,10 @@ are validated at `I3`.
 `src/wallet_cli.rs` parses hidden `Action::ShieldRefunds` only to reject it
 via `require_supported_action`. `Treasury::shield_refund` in
 `src/treasury/refunds.rs` always fails (and its `PreparedTransaction` import
-becomes unused once removed). If the targeted diagnostic and Rust entry point
-can retire, remove both and let Clap reject the unknown command. Keep
-`recover-expired`, `recover-unprepared`, and supervised sync. These have
-callers. Preserve the [Ironwood-only policy](../zingo-integration.md#ironwood-only-policy).
+becomes unused once removed). Remove both and let Clap reject the unknown
+command. Keep `recover-expired`, `recover-unprepared`, and supervised sync.
+These have callers. Preserve the
+[Ironwood-only policy](../zingo-integration.md#ironwood-only-policy).
 
 - Replace the parse expectation in `wallet_cli/resolution_tests.rs` and remove
   the obsolete flag row in `tests/cli_contracts.rs`. In `tests/treasury_sync.rs`
@@ -675,10 +705,14 @@ callers. Preserve the [Ironwood-only policy](../zingo-integration.md#ironwood-on
   [CLI usage](../usage/cli.md), [rotation](../wallet-rotation.md), and
   [Zingo integration](../zingo-integration.md) where `shield-refunds` or
   transparent balance output changes.
-- Decide in `D` whether to remove `SnapshotBalances::confirmed_transparent` and
-  `pending_transparent` (`src/treasury/balances.rs`,
-  `src/wallet_cli/output.rs`), which are always `None` in production yet print
-  two permanent `"unknown"` lines in `wallet status`.
+- Remove `SnapshotBalances::confirmed_transparent` and `pending_transparent`
+  (`src/treasury/balances.rs`, `src/wallet_cli/output.rs`,
+  `src/wallet_cli/output/tests.rs`, `tests/treasury_sync.rs`, and the
+  `zcash-testutils` assertion in
+  `src/treasury/lifecycle_tests/refund_addresses.rs`), which are always `None`
+  in production yet print two permanent `"unknown"` lines in `wallet status`,
+  while preserving generic shielded balance fields (`confirmed_shielded`,
+  `pending_shielded`, `spendable_shielded`).
 
 ## W2. Narrow financial interfaces
 
@@ -688,12 +722,11 @@ Keep lower-level entry points when they exercise a distinct supported contract.
 Prefer exposing the checked operation over retaining a second test-only way to
 mutate production state.
 
-- `rotation/transaction.rs::SubmissionOutcome::Rejected` has no in-tree
-  producer. `treasury/submission.rs` returns `Accepted` or `Unknown`. Remove
-  the extra variant if external implementers permit. Keep ambiguous submission
-  uncertain. Evaluate folding `TransactionPreparer` into its sole in-tree
-  implementation on `Treasury`. Keep `TransactionSubmission` for preflight,
-  submit, and lookup behavior and fault injection.
+- Remove `rotation/transaction.rs::SubmissionOutcome::Rejected` (zero in-tree
+  producers; `treasury/submission.rs` returns `Accepted` or `Unknown`) so
+  ambiguous submission stays strictly uncertain. Fold `TransactionPreparer`
+  into its sole implementation on `Treasury`. Keep `TransactionSubmission` for
+  preflight, submit, and lookup behavior and fault injection.
 - `BroadcastTransaction::request` (`Store::request_broadcast`) enforces
   `superseded_funding_sources(id, "")?.is_empty()` on first attempt, whereas
   `pub(crate) fn request_checked` (`Store::request_broadcast_checked`) omits
@@ -734,23 +767,32 @@ mutate production state.
   trait default that returns early), so late credit arriving before preparation
   is detected. If only fixture backends need adapters, simplify them locally.
   Keep distinct preparation, observation, cancellation, and recovery.
-- Evaluate test-only public `Store` and `Treasury` APIs with zero production
-  callers: `Store::reconcile_pool` (sole `complete = true` caller of
-  `apply_chain_view`), `Store::chain_query`, `Store::prepare`,
-  `Store::disable_pool`, `Treasury::ensure_capacity_group`, and
-  `Treasury::allocate_capacity_kind`, plus narrowing `Store::save_sync_status`
-  from `pub` to `pub(crate)` and keeping or removing the existing
-  `#[cfg(test)] pub(crate)` `Store::payment_chain_query` helper. Retiring
-  `reconcile_pool` can also eliminate the `complete = true` branch in
-  `apply_chain_view`.
-- `ChainQuery.anchor` in `rotation/base.rs` is empty in Store queries.
-  Wallet captures drive verification, but derived equality still participates
-  in `base/shared.rs::Key`. If retired, remove the redundant synthetic pool
-  anchor pass in `tests/base.rs`. Verify coalescing only for equivalent wallet
-  captures and endpoints. Preserve `ChainView` and resolution anchors, reorg
-  checks, and independent progress for changed captures. Update
-  [architecture](../architecture.md), [development](../development.md#review-decisions-and-unfinished-assessments),
-  and [rotation](../wallet-rotation.md) if public financial APIs narrow.
+- Retire or narrow test-only public `Store` and `Treasury` APIs with zero
+  production callers, respecting external-crate callers:
+  - **Zero external-crate callers (narrow directly):** narrow
+    `Store::save_sync_status` from `pub` to `pub(crate)` and keep or remove the
+    existing `#[cfg(test)] pub(crate)` `Store::payment_chain_query` helper.
+  - **Integration-test callers (migrate callers or move tests into `src/` unit
+    tests before retiring or narrowing; none have non-test `live_integration`
+    callers):** `Store::reconcile_pool` (eliminating the `complete = true`
+    branch in `apply_chain_view`), `Store::chain_query`, `Store::prepare`,
+    `Store::disable_pool` (called across `tests/` and the `#[cfg(test)]`
+    module in `tests/live/runner/execution_bootstrap.rs`), and
+    `Treasury::{ensure_capacity_group, allocate_capacity_kind}` (called by
+    `treasury_pair` in `src/rotation/test_capacity.rs`, which can use
+    `pub(crate) owner.store_handle().call(...)`, and in
+    `tests/support/capacity.rs`, where external integration tests can set up
+    capacity via `Store::open` and `declare_and_allocate!` before opening
+    `Treasury` or move into `src/` unit tests alongside `T1`'s merged
+    capacity helper).
+- Remove `ChainQuery.anchor` in `rotation/base.rs` (always empty in Store
+  queries, yet participates in `base/shared.rs::Key` equality) and remove the
+  redundant synthetic pool anchor pass in `tests/base.rs`. Verify coalescing
+  only for equivalent wallet captures and endpoints. Preserve `ChainView` and
+  resolution anchors, reorg checks, and independent progress for changed
+  captures. Update [architecture](../architecture.md),
+  [development](../development.md#review-decisions-and-unfinished-assessments),
+  and [rotation](../wallet-rotation.md) as public financial APIs narrow.
 
 ## W3. Keep one Store initialization path and isolate older records
 
@@ -787,7 +829,7 @@ open, and wrong versions without modifying source files on rejection.
 | `store/funding.rs`, `store/evidence/recovery.rs`, and `reporting.rs` | `readiness_capacity` is written only at `store/funding.rs:267` with zero production readers; verify before dropping the write. `readiness_support` still affects dispute handling and `readiness_disputed` is reported. Keep `readiness_requirement`, `readiness_operation`, claim generations, and settlement history. |
 | `store/evidence/recovery.rs::recover_derived_evidence` | Keep recovery of old `evidence_repair` flags and damaged checkpoint or debit data from original authorizations. Preserve history and invalidate stale captures without payment replay. |
 | `store/funding.rs` | Keep the closure test for archives missing a `funding_quote_refreshes` marker. In `recovery_eligibility_uses_bound_closure_not_mutable_diagnostics`, remove the repeated operation ID assertion after the same failed close. Keep diagnostic variations and reopen checks. |
-| `store/direct_swap.rs` and `store.rs` | An absent route defaults to NEAR. `legacy_receive_success` derives earlier success from saved status during mutation and observation; keep lazy normalization behind one shared helper (payloads are AEAD-encrypted and read-only opens cannot rewrite rows). Retain disclosure vetoes, completion evidence, missing-table inspection, and old `SyncObservation` fields that may be absent. Never invent a later scan, repeat a quote, or discard refund work. Decide in `D` whether `PoolBalances::{orchard, sapling}` (always `None` in production) stay for `wallet status --json` stability. |
+| `store/direct_swap.rs` and `store.rs` | An absent route defaults to NEAR. `legacy_receive_success` derives earlier success from saved status during mutation and observation; keep lazy normalization behind one shared helper (payloads are AEAD-encrypted and read-only opens cannot rewrite rows). Retain disclosure vetoes, completion evidence, missing-table inspection, and old `SyncObservation` fields that may be absent. Never invent a later scan, repeat a quote, or discard refund work. Drop `PoolBalances::{orchard, sapling}` while keeping the minimal `PoolBalances` container (`#[derive(Default)]`, `#[serde(default)]`, `#[serde(skip_serializing_if = "Option::is_none")]`, `pub ironwood: Option<u64>`, without `deny_unknown_fields`) so saved `SyncObservation` rows remain readable and a future post-quantum Ironwood successor pool can add an optional field without changing `SyncObservation`; add a regression test (updating `tests/treasury_sync.rs`) deserializing legacy `SyncObservation` JSON containing `"orchard": null, "sapling": null`. |
 | `store/funding.rs::quote_amounts`, `rotation/near.rs`, and `direct_swap/route.rs` | Preserve accepted mode-less output quotes, optional `quoteWaitingTimeMs` in historical requests, exact-input sizing evidence, deadline normalization, and refund bindings. Separate old decoding from new acceptance only where tests demonstrate equivalence. |
 | `rotation/assignment.rs` and `wallet_cli/preview.rs` | `initial_inventory_target_*` carries the nominal lower bound. Keep it with the maximum fields. Pool and payment generation metadata still supports qualification and restart comparisons. |
 
@@ -806,35 +848,31 @@ if `wallet status --json` fields (`PoolBalances`) or Store behavior change.
   In `src/qualification/funding/registry_state.rs`, `validate_source` reaches
   `source_budget_entries` only if **both** snapshots lack preparations.
   `retained_unprepared_job` and `validate_incomplete_jobs` also handle a
-  missing list and phase-only jobs (`job["phase"]`). Trace public callers and
-  baseline versions. If these forms are fixture-only on the execution path,
-  replace old fixtures with current preparation hashes, permit bindings, and
-  archives. Remove the obsolete budget comparison and phase fallbacks. Reject
-  missing required evidence before dispatch. Keep tests for mixed versions
-  (asserting rejection whenever either `old` or `current` lacks
-  `source_preparations`), changed and missing inputs, orphan attempts, released
-  operations, retained jobs, rollback, and zero new authority.
-- Audit the remaining legacy fallbacks in qualification execution, planning,
-  and reporting:
-  - `src/qualification/payment.rs` (`reviewed_wallet`) and
-    `tests/live/runner/planner.rs` (plus `planner_tests.rs`) fall back from
-    `max_api_payment_usdc` to legacy `max_price_usd`. Decide in `D` whether to
-    remove this on execution and planning paths or retain it for resuming older
-    frozen pins. Because `live_integration prepare` already creates each new
-    run under a fresh `run_id`, keep any `registry.sqlite`-recorded evidence
-    directories at their original paths; if legacy execution-path pins or
-    non-preparation snapshots are retired, only move unrecorded or abandoned
-    local directories aside as `.old` (rather than deleting them), without
-    touching completed private financial ledgers.
-  - `src/qualification/lifecycle.rs` and `src/qualification/lifecycle_restart.rs`
-    still carry legacy `job["phase"]` fallbacks and phase-only fixtures (also
-    in `lifecycle_capacity_tests.rs`), and two live runner readers inspect
-    `"phase"` directly on live `rotation::snapshot` data even though
-    `LifecycleJob` does not emit `"phase"` (`tests/live/runner/rotation_report.rs`
-    on `job["phase"]` and `tests/live/runner/execution_restart.rs` on
-    `funding["phase"]`). Audit both live runner call sites and classify the
-    qualification readers explicitly as retained historical-report readers or
-    retire them with their fixtures.
+  missing list and phase-only jobs (`job["phase"]`). Replace old fixtures with
+  current preparation hashes, permit bindings, and archives, remove the
+  obsolete budget comparison and phase fallbacks, and reject missing required
+  evidence before dispatch. Keep tests for mixed versions (asserting rejection
+  whenever either `old` or `current` lacks `source_preparations`), changed and
+  missing inputs, orphan attempts, released operations, retained jobs,
+  rollback, and zero new authority.
+- Retire the remaining legacy fallbacks across qualification execution,
+  planning, and lifecycle readers:
+  - Remove the `max_price_usd` fallback in `src/qualification/payment.rs`
+    (`reviewed_wallet`) and `tests/live/runner/planner.rs` (plus
+    `planner_tests.rs`), requiring `max_api_payment_usdc`. Because
+    `live_integration prepare` already creates each new run under a fresh
+    `run_id`, keep any `registry.sqlite`-recorded evidence directories at their
+    original paths; only move unrecorded or abandoned local directories aside
+    as `.old` (rather than deleting them), without touching completed private
+    financial ledgers.
+  - Retire legacy `job["phase"]` fallbacks and phase-only fixtures in
+    `src/qualification/lifecycle.rs`, `src/qualification/lifecycle_restart.rs`,
+    `lifecycle_capacity_tests.rs`, and `tests/live/runner/{restart_report,registry_tests,rotation_report}.rs`,
+    and update both live runner readers (`tests/live/runner/rotation_report.rs`
+    on `job["phase"]` and `tests/live/runner/execution_restart.rs` on both the
+    `missed` check and the `"observed_phase"` diagnostic field) to read current
+    `LifecycleJob` fields (`complete`, `quoted`, `source_status`,
+    `credit_recorded`, `provider_outcome`).
 - `payment_evidence` distinguishes new schema-3 estimates from exact schema-2
   admissions by `valid_until`. Isolate historical arithmetic in the reader
   with `src/qualification/balance.rs`. Keep validation of original support,
@@ -904,9 +942,13 @@ across financial boundaries.
   stopped-state preflight snapshots (`src/rotation/store/preflight.rs`),
   additive idempotent schema-23 extension initializers with read-only
   `has_table` inspection guards, atomic private backup manifest v1
-  (`src/rotation/store/backup.rs` and `Boundary`), type-level single-use
-  `PreparedTransaction` and `BroadcastTransaction`, `TransactionSubmission`,
-  and the `FundingBackend` and `FundingObservations` trait boundaries.
+  (`src/rotation/store/backup.rs` and `Boundary`), minimal per-pool
+  `PoolBalances` (`#[derive(Default)]`, `#[serde(default)]`,
+  `#[serde(skip_serializing_if = "Option::is_none")]`,
+  `pub ironwood: Option<u64>`, leaving a clean seam for a future post-quantum
+  Ironwood successor pool), type-level single-use `PreparedTransaction` and
+  `BroadcastTransaction`, `TransactionSubmission`, and the `FundingBackend` and
+  `FundingObservations` trait boundaries.
 - **Build, complexity, and dependency boundaries:** Keep versioned build
   identity and qualification pins. Keep the complexity helper's grammar
   adaptations until syntax probes pass without them on a reviewed replacement
@@ -955,7 +997,8 @@ preview (5), SDK notes (4), and native outputs (2). Clippy compiles these
 cases. Preserve them and verify execution per module when touching financial
 tests, setting `CARGO_PROFILE_TEST_OPT_LEVEL=2` to match `Makefile`
 ([build storage options](../development.md#build-storage-options)) and avoid an
-unoptimized rebuild. Decide in T1 whether to include them in routine selection.
+unoptimized rebuild. Include them in routine selection in both `Makefile` and
+`scripts/coverage.sh` in `T1`.
 
 ```sh
 CARGO_PROFILE_TEST_OPT_LEVEL=2 make test CARGO_ARGS='--features zcash-testutils --lib' TEST_ARGS='treasury::balances::tests treasury::fee_preview::tests treasury::notes::tests::sdk treasury::send::native_output_tests --test-threads=1'
@@ -973,10 +1016,10 @@ make test CARGO_ARGS='--features zcash-regtest --lib treasury::regtest::tor_cons
   design review before implementation. Each implementation commit includes
   consumers, regressions, and permanent guide changes; when removing a config
   option, CLI command, or public API, search across all maintained docs
-  (`README.md`, `README_ADVANCED.md`, `docs/`, `examples/`, `providers/`,
-  `scripts/`, and `tests/*.md`) so no stale reference survives outside the
-  primary owning guide. Review its exact SHA. Review series defects as
-  `--fixup` commits and separate pre-existing fixes.
+  (`AGENTS.md`, `README.md`, `README_ADVANCED.md`, `docs/`, `examples/`,
+  `providers/`, `scripts/`, `tools/README.md`, and `tests/`) so no stale
+  reference survives outside the primary owning guide. Review its exact SHA.
+  Review series defects as `--fixup` commits and separate pre-existing fixes.
 - **I1, I2, and I3.** Review the group and accumulated findings before
   squashing. I3 requires recovery, state, and evidence parity in addition to
   the checks above. For substantive Rust and architecture changes compare
