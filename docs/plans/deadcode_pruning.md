@@ -1,9 +1,10 @@
 # Dead code and compatibility pruning before release
 
-**Status** - `D` complete and design-reviewed (`c7b961b9`); ready to begin
-implementation at `T0`. No removal, migration, test change, or implementation
-review has begun. The audit baseline on `deadcode_prune_plan` is
-`46a550b5520437b80c9b6f2a02d9409ac59d32cb`.
+**Status** - `D` reopened to add two standalone pre-existing bug fixes (`P0`
+and `Q0`), factual corrections, future-proofing details, and test safeguards;
+awaiting fresh design review before starting `T0`. No removal, migration, test
+change, or implementation review has begun. The audit baseline on
+`deadcode_prune_plan` is `46a550b5520437b80c9b6f2a02d9409ac59d32cb`.
 
 The project has had no release or non-developer users. Use that opportunity to
 choose a smaller first public interface. Start with unreachable branches and
@@ -34,7 +35,7 @@ Update the table in place after each boundary or at handoff.
 
 | Phase or item | Target | Commit or ref | Validation | Review | Status |
 | --- | --- | --- | --- | --- | --- |
-| [D](#d-scope-and-decision-rules) | Revise scope and agree on consumers | `c7b961b9` | Links, anchors, ASCII, diff | Design clean | Done |
+| [D](#d-scope-and-decision-rules) | Revise scope and agree on consumers | `c7b961b9` | Pending re-check | Design | In progress |
 | [T0](#t0-standalone-fix-for-coverage-selection) | Align coverage list and run filters | - | Pending | Exact SHA | Pending |
 | [T1](#t1-make-test-selection-verifiable-and-share-setup) | Test selection and shared fixtures | - | Pending | Exact SHA | Pending |
 | [T2](#t2-consolidate-test-scenarios) | Consolidate equivalent scenarios | - | Pending | Exact SHA | Pending |
@@ -42,13 +43,15 @@ Update the table in place after each boundary or at handoff.
 | [R2](#r2-simplify-unsigned-transport-choices) | Unsigned transport and fallback | - | Pending | Exact SHA | Pending |
 | [A1](#a1-choose-the-supported-server-and-payment-api) | Internal-only lib.rs and dead server or payment paths | - | Pending | Exact SHA | Pending |
 | I1 | T0 through A1 | - | Pending | Integration | Pending |
+| [P0](#p0-standalone-fix-for-source-refresh-scope) | Validate saved scope before refresh I/O | - | Pending | Exact SHA | Pending |
 | [P1](#p1-normalize-pricing-once) | Pricing declarations, clean break, and DTO | - | Pending | Exact SHA | Pending |
 | [P2](#p2-simplify-names-only-where-bindings-survive) | Selectors, overrides, and saved sources | - | Pending | Exact SHA | Pending |
-| I2 | P1 and P2 | - | Pending | Integration | Pending |
+| I2 | P0 through P2 | - | Pending | Integration | Pending |
 | [W0](#w0-standalone-fix-for-store-evidence-verification) | Remove test-only evidence bypass | - | Pending | Exact SHA | Pending |
 | [W1](#w1-remove-refusal-only-shielding-interfaces) | Unsupported shielding entry points | - | Pending | Exact SHA | Pending |
 | [W2](#w2-narrow-financial-interfaces) | Wallet and submission interfaces | - | Pending | Exact SHA | Pending |
 | [W3](#w3-keep-one-store-initialization-path-and-isolate-older-records) | Store initialization and record readers | - | Pending | Exact SHA | Pending |
+| [Q0](#q0-standalone-fix-for-lifecycle-timeout-projection) | Serialize LifecycleJob timed_out field | - | Pending | Exact SHA | Pending |
 | [Q](#q-separate-qualification-history-from-execution) | Qualification and archive readers | - | Pending | Exact SHA | Pending |
 | I3 | W0 through Q and final validation | - | Pending | Integration | Pending |
 | F | Whole branch and user review | - | Pending | Combined | Pending |
@@ -78,26 +81,35 @@ Update the table in place after each boundary or at handoff.
     and `scripts/check_live_tor.py` (with their tests); remove unused direct
     `Cargo.toml` entries `tokio-stream` and `bip0039` (updating
     `seed_based_wallet_recovery.md`).
-  - **Catalogs and pricing (`P1`, `P2`):** Land `P1` before
-    `custom-pricing-adapters.md` (`CP1`-`CP3`). Use a pre-release clean break
-    for `Config.pricing_key` with `.old` non-destructive archiving for local
-    artifacts and private persisted `AcceptedProvider` DTO isolation plus a
-    compatibility vector for `source_registry_file`. Gate `P2` removal of
+  - **Catalogs and pricing (`P0`, `P1`, `P2`):** Fix pre-existing source
+    refresh scope validation in `P0`. Land `P1` before
+    `custom-pricing-adapters.md` (`CP1`-`CP3`). Use a one-time pre-release
+    clean break for `Config.pricing_key` and `P2` retired `Candidate` fields
+    with `.old` non-destructive archiving for local registries (accepting that
+    a mixed pre-release registry moves generic entries aside with curated ones
+    before v1.0, justified by zero released users, zero financial keys in
+    `source_registry_file`, and three post-v1.0 future-proofing measures:
+    pinned-default persisted `AcceptedProvider` DTO, minimal generic
+    `Candidate` serialization with per-record `sources inspect` isolation, and
+    mixed-registry v1 compatibility vectors). Gate `P2` removal of
     `legacy_name` and `legacy_bindings` on offline remote-snapshot and
     synthetic collision comparisons (retain if any criterion fails).
-  - **Wallets and qualification (`W1`, `W2`, `W3`, `Q`):** Retire refusal-only
+  - **Wallets and qualification (`W0` through `Q`):** Retire refusal-only
     `shield-refunds` and always-`None` transparent balance UI fields; remove
     `SubmissionOutcome::Rejected`, fold `TransactionPreparer` into `Treasury`,
     and remove `ChainQuery.anchor`; drop `PoolBalances::{orchard, sapling}`
     while keeping the minimal `PoolBalances { ironwood: Option<u64> }`
-    container for a future post-quantum Ironwood successor pool; remove
+    container for a future post-quantum Ironwood successor pool; fix
+    `LifecycleJob.timed_out` serialization in `Q0`; remove
     `source_budget_entries`, `max_price_usd`, and `job["phase"]` fallbacks
-    across qualification execution, planning, and `lifecycle*` readers while
-    fixing live runner `"phase"` reads and retaining read-only archive readers
-    (`registry.rs` schema-1, `tor/archive.rs`, and `payment_evidence` schema-2).
-- **Next action:** Begin `T0` (standalone fix for `scripts/coverage.sh`
-  selection and execution filters with failing-without-fix regressions in
-  `scripts/tests/coverage.sh`).
+    across qualification execution, planning, and `lifecycle*` report readers
+    (no retained archived phase-only ledgers require re-rendering; an earlier
+    commit can render any historical archive) while fixing live runner
+    `"phase"` reads and retaining read-only archive readers (`registry.rs`
+    schema-1, `tor/archive.rs`, and `payment_evidence` schema-2).
+- **Next action:** Complete fresh independent design review of the updated `D`
+  scope (`P0`, `Q0`, factual corrections, and future-proofing), mark `D`
+  `Done`, and begin `T0`.
 - Keep every conditional item whose replacement cannot meet its acceptance
   criteria. Record that decision and the reason in its row. Split independent
   changes into separate commits and add subrows before executing them.
@@ -184,12 +196,16 @@ Recheck shared names and schemas before implementation.
 
 `scripts/coverage.sh` lists tests before adding `--exact` for proving and
 `--ignored --exact` for consensus. A substring match or an un-ignored consensus
-test can pass the listing check and then execute zero tests with exit 0. Fix
-this pre-existing bug in its own standalone `fix(...)` commit before `T1`,
-aligned with [review](../workflows/review.md#per-commit-and-fixup-tracking).
-Add failing-without-fix regressions in `scripts/tests/coverage.sh` for both a
-near-miss substring name and an un-ignored consensus name. Preserve one named
-consensus test at a time and all previous reports, including `previous-report`.
+test can pass the listing check and then execute zero tests with exit 0, and
+aligning listing and execution flags alone still allows an ignored proving test
+to appear in `--list` and run zero tests with exit 0. Fix this pre-existing bug
+in its own standalone `fix(...)` commit before `T1`, aligned with
+[review](../workflows/review.md#per-commit-and-fixup-tracking). Require
+verifying at least one passing test in each exact selection's execution output,
+and add failing-without-fix regressions in `scripts/tests/coverage.sh` for a
+near-miss substring name, an un-ignored consensus name, and an ignored proving
+name. Preserve one named consensus test at a time and all previous reports,
+including `previous-report`.
 
 ## T1. Make test selection verifiable and share setup
 
@@ -243,8 +259,12 @@ tests when they fail at different boundaries. Avoid a shared test framework.
 - Include the 15 omitted `zcash-testutils` tests listed under
   [verification](#verification-and-review) in routine selection in both
   `Makefile` and `scripts/coverage.sh` (`--condition-financial`), which mirror
-  the same three feature filters. Keep [development](../development.md#build-storage-options)
-  and `Makefile` `CARGO_PROFILE_TEST_OPT_LEVEL=2` flags aligned.
+  the same three feature filters. Verify the four module counts independently
+  (`4`, `5`, `4`, and `2`) so a combined filter cannot succeed when only one
+  module matches, and check `scripts/diagnose-treasury-sync.py` (separate
+  selector at line 149) and `.github/workflows/ci.yml` explicit stage
+  selection. Keep [development](../development.md#build-storage-options) and
+  `Makefile` `CARGO_PROFILE_TEST_OPT_LEVEL=2` flags aligned.
 
 ## T2. Consolidate test scenarios
 
@@ -431,7 +451,10 @@ Review against
     trivial `limits::response_default()` and `limits::help_default()` at their
     two callers in `src/discovery/mod.rs`.
   - Narrow trivial zero-external-crate items directly to `pub(crate)` or
-    `#[cfg(test)]`: `NetworkContext::http_transport`, `SelectionPolicy`,
+    `#[cfg(test)]` only when no retained `pub fn` signature exposes them
+    (coordinate callers and re-exports in the same commit, or keep them `pub`
+    under the internal-only `src/lib.rs` policy):
+    `NetworkContext::http_transport`, `SelectionPolicy`,
     `network::provider_discovery`, `discovery::Manager::find_tool`,
     `NormalizedPrice::payment_requirements`,
     `AdvertisedPricing::{external_description, source}`,
@@ -454,20 +477,25 @@ Review against
   `src/discovery/import_read_tests.rs`,
   `src/discovery/publication_read_tests.rs`, `src/payment/header_tests.rs`,
   `src/payment/relay_tests.rs`, and `tests/payments.rs`) to distinct clients
-  without losing `Authority::Static` isolation or mid-flight cancellation
-  coverage, and update [openapi_authentication.md](openapi_authentication.md)
-  to replace the client or listener rather than mutating a static signer in
-  place.
+  using one shared manager with distinct payer identities and aliases of the
+  same payer (so shared caches and admission races stay exercised rather than
+  passing vacuously on independent managers) without losing
+  `Authority::Static` isolation or mid-flight cancellation coverage, and update
+  [openapi_authentication.md](openapi_authentication.md) to replace the client
+  or listener rather than mutating a static signer in place.
 - Retire `ManagedPool`'s alternate direct-payment entry (`candidate`, `pay`,
   `pay_with_cover`, `drain_direct_payments`, `direct_work`,
   `pub struct ManagedResponse`, and `payment::diagnostics::finish_response`)
   after porting `tests/managed.rs`, cancellation tests, and the six additional
   unit-test modules (`rotation/manager/{admission_tests,io_failure_tests,ownership_tests}.rs`,
   `payment/best_effort_tests/signer_tests.rs`, `payment/bootstrap_tests.rs`,
-  and `deployment/deferred/managed_refresh_tests.rs`), porting external
-  integration tests (`tests/managed.rs`) to `PaidClient` (`execute` and
-  `execute_response`) and internal `src/` unit tests to `PaidClient` or
-  `pub(crate) ManagedPool::pay_with_cover_observed`, preserving
+  and `deployment/deferred/managed_refresh_tests.rs`). Because
+  `pub(crate) ManagedPool::pay_with_cover_observed` sits below HTTPS
+  validation, cancellation ownership, and challenge-body handling, port
+  external integration tests (`tests/managed.rs`) and all cleartext and
+  cancellation regressions through `PaidClient` (`execute` and
+  `execute_response`), using `pay_with_cover_observed` only for internal
+  `src/` unit tests targeting manager admission below `PaidClient`, preserving
   `test_admission_hook` cancellation, drain, and journal coverage.
 
 **I1 exit criteria (`T0` through `A1`):** Binary, tools, and tests compile,
@@ -483,6 +511,21 @@ shutdown, cancellation, and payer isolation hold. Document the internal-only
 and [network egress](../network-egress.md) (`SelectionPolicy` and `"embedder"`
 wording).
 
+## P0. Standalone fix for source refresh scope
+
+`src/discovery/mod.rs` checks empty `Candidate.targets`, `Visibility::Server`,
+and matching record ownership during registry restoration (`L276`), but CLI
+refresh (`Maintenance::Refresh`, `L1508`) omits the empty `Candidate.targets`
+check before fetching a remote document, loading payment authority, invoking a
+paid relay, and clearing `disabled`. Fix this pre-existing defect in its own
+standalone `fix(...)` commit before `P1`, aligned with
+[review](../workflows/review.md#per-commit-and-fixup-tracking).
+
+- Share the saved-scope validation helper before refresh performs any I/O.
+- Add a failing-without-fix regression asserting zero origin requests, zero
+  relay requests, zero payment activity, and zero registry mutations for an
+  invalid saved scope. Preserve offline inspection and removal.
+
 ## P1. Normalize pricing once
 
 1. At the baseline, 23 provider TOMLs use `pricing_key`. Convert bundled
@@ -490,12 +533,15 @@ wording).
    the original `key`, no unit override, and `usd_as_usdc = false`. These are
    the semantics of `PricingConfig::legacy` in `src/pricing/advertised.rs`.
    Update `src/discovery/import.rs` (default remote import `pricing_key`) and
-   `tests/live/provider_preflight.rs` (read `cfg.pricing` directly instead of
-   `cfg.pricing_key`). Compare effective prices, hints, descriptions, and
-   inspection output offline. Keep nonstandard keys and implicit pricing for
-   non-path catalogs (rename or retain the helper constructor used by
-   `src/catalog.rs` for digest-catalog `"pricing"` fallback).
-2. **Pre-release clean break and future-proofing for `source_registry_file`:**
+   `tests/live/provider_preflight.rs` (project only the catalog key via
+   `cfg.pricing.as_ref().and_then(PricingConfig::catalog_key)` rather than
+   serializing the full `PricingConfig`, so external pricing URLs are not
+   persisted in preflight reports). Compare effective prices, hints,
+   descriptions, and inspection output offline. Keep nonstandard keys and
+   implicit pricing for non-path catalogs (rename or retain the helper
+   constructor used by `src/catalog.rs` for digest-catalog `"pricing"`
+   fallback).
+2. **One-time pre-release clean break and future-proofing for `source_registry_file`:**
    Remove `Config.pricing_key`, dual merging in `src/config.rs`, and
    `Config::effective_pricing` (keeping explicit `pricing.validate()?` calls in
    `src/config.rs`, `src/catalog.rs`, and `src/discovery/mod.rs`
@@ -503,24 +549,44 @@ wording).
    validation) after converting examples and documenting the pre-release
    migration for developer configurations. Do not add a new JSON normalizer
    for pre-release `pricing_key`:
-   - `http-cache/discovery-v1.sqlite` only hashes `Config` for cache revisions
-     and experiences a benign one-time cache miss; wallet stores and financial
-     evidence do not store `Config` and are unaffected.
-   - Non-curated dynamic sources (`provider: None`) do not serialize `Config`.
-     Only pre-release `source_registry_file` databases (for example
-     `agent-sources.sqlite` or `toolbox-sources.sqlite`) containing curated
-     dynamic sources (`provider: Some(AcceptedProvider)`) require migration.
-     Keep the runtime fail-closed (never auto-deleting or mutating an
-     incompatible registry); in migration guidance, instruct developers while
-     the server is stopped to move the registry file together with its SQLite
-     sidecars (`-wal`, `-shm`, `-journal`, and `.owner.lock`) either into an
-     `.old/` directory or with `.old` placed before each sidecar suffix
+   - **HTTP cache and qualification pins:** Removing `pricing_key` (even when
+     `null`) changes `http_cache::configuration_revision`
+     (`src/http_cache.rs:1034`); revision mismatches delete cached entries and
+     observed prices (`src/http_cache.rs:541`), and reacquisition can require
+     Tor availability or a configured paid relay. Document and test cold-start
+     reacquisition using previously warmed direct and relay caches. Wallet
+     stores (`state.sqlite`, `zingo-wallet.dat`) do not store `Config` and are
+     unaffected; qualification snapshots (`src/deployment.rs:877`) and
+     persisted pins (`tests/live/runner/registry.rs:608`) do embed provider
+     settings and enforce exact configuration equality
+     (`tests/live/runner/tor/session.rs:138`), so preserve historical pins and
+     reports unchanged and require fresh reviewed preparation when config
+     equality changes.
+   - **Pre-release `source_registry_file` blast radius and rationale:**
+     `Store::load` (`src/discovery/store.rs:111`) deserializes all saved
+     sources from one JSON snapshot, and `Candidate` writes retired fields even
+     for generic registrations. Moving an incompatible pre-release registry
+     file (for example `agent-sources.sqlite` or `toolbox-sources.sqlite`)
+     aside therefore takes unrelated generic entries in that same file out of
+     service until re-registered or repaired from the archived snapshot. This
+     one-time pre-release clean break is justified without adding a historical
+     decoder or offline converter because zero released or non-developer users
+     exist, `source_registry_file` holds no wallet keys or financial
+     liabilities, `.old` archiving preserves the full SQLite JSON snapshot, and
+     the three future-proofing measures below prevent repeating this break
+     after v1.0. Keep the runtime fail-closed (never auto-deleting or mutating
+     an incompatible registry); in migration guidance, instruct developers
+     while the server is stopped to move the registry file together with its
+     SQLite sidecars (`-wal`, `-shm`, `-journal`, and `.owner.lock`) either
+     into an `.old/` directory or with `.old` placed before each sidecar suffix
      (`<db>.old`, `<db>.old-wal`, `<db>.old-shm`, `<db>.old-journal`,
      `<db>.old.owner.lock`), leaving zero stale sidecars at the original path
      so `sqlite3` still pairs WAL and journal files when an operator or agent
-     inspects or repairs `SELECT json FROM snapshot WHERE id=1`. Keep `.old`
-     backups of untracked local developer TOMLs when converting `pricing_key`
-     to `[pricing]`.
+     inspects or repairs `SELECT json FROM snapshot WHERE id=1`. Store backups
+     of untracked `.local.toml` files in ignored private storage (such as
+     `state/` or `*.backup.local.toml`), not `*.local.toml.old`, because
+     `.gitignore` ignores `/examples/*.local.toml` and
+     `/examples/**/*.local.toml` without `.old`.
    - No `provider_updates` `capture.json` files are tracked in Git; developers
      archive any existing local capture directories (such as renaming them
      `.old`) rather than deleting them before generating fresh local captures.
@@ -536,30 +602,36 @@ wording).
      `PricingConfig`, `CreditPricing`, `ImageLimits`, and `ResponseMapping`),
      removing any future TOML field breaks saved dynamic registries. Keep
      `AcceptedProvider.settings: Config` in memory (narrowing `AcceptedProvider`
-     to `pub(crate)`, as it has zero callers outside `src/discovery/`) while
-     isolating SQLite JSON
-     persistence behind a private `#[serde(default, deny_unknown_fields)]`
-     persisted DTO under the existing `discovery::FORMAT == 1` and
-     `PRAGMA user_version = 1` gates. Skip unset `Option`, empty `Vec`, default
-     `bool` values, default `CacheLifetime`, empty JSON object `{}` `overrides`
-     (restoring `json!({})` on deserialize, never `Value::Null`), and default
-     byte-limit fields on serialization (preserving existing
-     `skip_serializing_if` predicates on `reliability_note`,
+     to `pub(crate)` only if no retained `pub fn` signature exposes it) while
+     isolating SQLite JSON persistence behind a private
+     `#[serde(default, deny_unknown_fields)]` persisted DTO under the existing
+     `discovery::FORMAT == 1` and `PRAGMA user_version = 1` gates. Pin the
+     persisted DTO's deserialization defaults to explicit versioned v1
+     constants (not live runtime defaults) so future runtime default changes
+     cannot silently reinterpret omitted fields. Skip unset `Option`, empty
+     `Vec`, default `bool` values, default `CacheLifetime`, empty JSON object
+     `{}` `overrides` (restoring `json!({})` on deserialize, never
+     `Value::Null`), and default byte-limit fields on serialization (preserving
+     existing `skip_serializing_if` predicates on `reliability_note`,
      `response_mappings`, and `image_limits`, plus nested persisted pricing
-     fields so future `custom-pricing-adapters.md` changes stay compatible), and
-     coordinate with [discovery](discovery_improvements.md) so canonical `recommended_tools`
-     advice is preserved when needed even while `use_recommended_tools` stays
-     `false`. Commit the initial persisted-DTO round-trip and compatibility
-     vector test (verifying omitted defaults, strict unknown-field rejection,
-     and `sources inspect` and restore) in `P1`, and update it in `P2` if
+     fields so future `custom-pricing-adapters.md` changes stay compatible),
+     and coordinate with [discovery](discovery_improvements.md) so canonical
+     `recommended_tools` advice is preserved when needed even while
+     `use_recommended_tools` stays `false`. Commit initial persisted-DTO
+     round-trip and mixed-registry v1 compatibility vector tests (covering
+     curated, generic, disabled, and removed records, omitted defaults, strict
+     unknown-field rejection, identities, revisions, ownership, selectors, and
+     `sources inspect` and restore) in `P1`, and update them in `P2` when
      `Candidate` fields change.
    - Translate `X402_MCP_GENERIC_PRICING_KEY` at the standalone boundary in
-     `src/main.rs` into validated `PricingConfig` (note this changes empty or
-     whitespace env values from an unvalidated key matching no operation field
-     to an explicit validation error; update `src/catalog_refresh.rs` and unit
-     tests if `PricingConfig::legacy` is renamed or removed). Keep env
-     precedence, note that `config show` reads TOML directly and drops
-     `"pricing_key"` from JSON output, and reject ambiguous active input.
+     `src/main.rs` into validated `PricingConfig` via an accessible validated
+     constructor or setter on `Config` or `PricingConfig` (note this changes
+     empty or whitespace env values from an unvalidated key matching no
+     operation field to an explicit validation error; update
+     `src/catalog_refresh.rs` and unit tests if `PricingConfig::legacy` is
+     renamed or removed). Keep env precedence, note that `config show` reads
+     TOML directly and drops `"pricing_key"` from JSON output, and reject
+     ambiguous active input.
 3. The baseline has 122 lines matching
    `^pricing_description = "Cost: .*\[spec` under `providers`. These are review
    candidates. Compare complete tariffs before removing any prices, including
@@ -628,21 +700,28 @@ selects. Keep today's reservations unless the following comparison passes.
   re-exports `Candidate`, `Lifetime`, `Selection`, and `Visibility` under
   `pub mod discovery` (narrow them to `pub(crate)`, as they have zero
   external-crate callers). Confine historical decoding to restore if that
-  removes live branching. Keep
-  filter semantics and reject foreign scope. Preserve disabled records,
-  tombstones, revision checks, and inspection and removal without fetching.
-  Never drop a selector or widen registration authority by defaulting a missing
-  field. If a pre-release `source_registry_file` carries retired `Candidate`
-  fields or uncollapsed `exclude_tools` selectors, use the same stopped-state
-  `.old` move (with SQLite sidecars) from `P1` so an operator or agent can
-  inspect or repair it, and keep `.old` copies of untracked local developer
-  TOMLs when migrating uncollapsed selectors.
+  removes live branching, or retire dead `Candidate` fields cleanly under the
+  one-time pre-release break and omit empty and default fields on `Candidate`
+  and `Selection` so generic registrations store only minimal active fields.
+  Isolate per-record decoding in `sources inspect` (using existing per-record
+  `Record.format`) so one incompatible record cannot hide unrelated
+  registrations during inspection or repair. Keep filter semantics and reject
+  foreign scope. Preserve disabled records, tombstones, revision checks, and
+  inspection and removal without fetching. Never drop a selector or widen
+  registration authority by defaulting a missing field. If a pre-release
+  `source_registry_file` carries retired `Candidate` fields or uncollapsed
+  `exclude_tools` selectors, use the same stopped-state `.old` move (with
+  SQLite sidecars) from `P1` so an operator or agent can inspect or repair it,
+  and keep backups of untracked `.local.toml` files in ignored private storage
+  (such as `state/` or `*.backup.local.toml`) rather than `*.local.toml.old`.
 
-**I2 exit criteria (`P1` and `P2`):** `make check-clippy`, `make check-static`,
-and focused `I2` integration targets pass, offline pricing and naming
-comparisons cover both local providers and frozen remote-provider snapshots
-plus synthetic collision regressions, and the persisted `source_registry_file`
-DTO compatibility vector passes. Update [configuration](../configuration.md),
+**I2 exit criteria (`P0` through `P2`):** `make check-clippy`, `make check-static`,
+and focused `I2` integration targets pass, `P0` source-refresh scope validation
+fails closed before I/O, offline pricing and naming comparisons cover both
+local providers and frozen remote-provider snapshots plus synthetic collision
+regressions, cold-start direct and relay cache reacquisition tests pass, and
+the mixed-registry persisted `source_registry_file` DTO compatibility vectors
+pass. Update [configuration](../configuration.md),
 [configuration usage](../usage/configuration.md),
 [agent sources](../agent-sources.md),
 [provider policy](../../providers/README.md#provider-policy),
@@ -652,14 +731,17 @@ and [examples](../../examples/README.md) with the owning changes.
 ## W0. Standalone fix for Store evidence verification
 
 `src/rotation/store.rs` omits the certificate count check in
-`validate_chain_balances` under `#[cfg(not(test))]`, retains a `#[cfg(test)]`
+`validate_chain_balances` under `#[cfg(not(test))]` and retains a `#[cfg(test)]`
 unsigned readiness branch in `publish_chain_balances` using the allocation
-target, and allows `apply_chain_resolutions` to accept missing keys as
-`support = NULL` (skipping `evidence::advance_checkpoint`) because
-`validate_chain_balances` checks only `.len() == .len()`. Fix this pre-existing
-test-boundary rule violation ([review](../workflows/review.md#review-method-and-findings))
-in its own standalone `fix(...)` commit before `W1` so production Store edits
-are validated at `I3`.
+target. In production, `prepare_scoped_evidence`
+(`src/rotation/store/evidence.rs:978`) already checks resolution-certificate
+key membership and identity before `validate_chain_balances`'s count check
+(`src/rotation/store.rs:2416`), establishing key equality; the bypass is
+strictly the unit-build `#[cfg(not(test))]` and `#[cfg(test)]` divergence. Fix
+this pre-existing test-boundary rule violation
+([review](../workflows/review.md#review-method-and-findings)) in its own
+standalone `fix(...)` commit before `W1` so production Store edits are
+validated at `I3`.
 
 - Audit callers across `store/group_health.rs`, `store/qualification.rs`,
   `store/evidence/{preparation_tests,reorg_tests,retirement_tests}.rs`,
@@ -667,13 +749,15 @@ are validated at `I3`.
   imports `x402_treazury::...`, `src/` unit tests need either crate-path
   parameterization (as in `capacity.rs`) or an inline local Base RPC fixture
   (as in `src/rotation/store/evidence.rs`). Keep role-only setup outside
-  publication.
-- Enforce identical certificate validation in both builds, require
-  `view.resolution_certificates.get(id).context(...)?` unconditionally in
-  `apply_chain_resolutions`, remove the `#[cfg(test)]` unsigned branch and its
-  `target` column from both `apply_chain_view` queries, and add
-  failing-without-fix regressions proving unsigned or key-mismatched views
-  cannot mutate balances, claims, roles, or resolutions.
+  publication, and preserve intentional conflict recovery in
+  `src/rotation/store/evidence/preparation_tests.rs:241`.
+- Enforce identical certificate validation in both builds, tighten
+  `apply_chain_resolutions` to require
+  `view.resolution_certificates.get(id).context(...)?` directly, remove the
+  `#[cfg(test)]` unsigned branch and its `target` column from both
+  `apply_chain_view` queries, and add failing-without-fix regressions scoped
+  to the unit-build bypass proving unsigned views cannot mutate balances,
+  claims, roles, or resolutions.
 
 ## W1. Remove refusal-only shielding interfaces
 
@@ -780,8 +864,12 @@ mutate production state.
     policy (matching `reconcile_pool`'s `retiring = false` contract, or routing
     pool-backed tests through `ManagedPool::reconcile()`), and reconcile the
     `complete = true` partial-view rejection tests in
-    `src/rotation/store/qualification.rs` (checking `tests/rotation.rs` as
-    well). Narrow zero-external-caller `Store::save_sync_status` to
+    `src/rotation/store/qualification.rs`,
+    `src/rotation/store/evidence/preparation_tests.rs` (including
+    `scoped_publication_leaves_sibling_untouched_and_complete_requires_it` and
+    its `for scoped in [true, false]` loops),
+    `src/rotation/store/evidence/retirement_tests.rs`, and `tests/rotation.rs`.
+    Narrow zero-external-caller `Store::save_sync_status` to
     `pub(crate)`, and keep or remove the existing `#[cfg(test)] pub(crate)`
     `Store::payment_chain_query` helper.
   - Under the internal-only `src/lib.rs` policy, do not relocate integration
@@ -814,19 +902,23 @@ and ordered setup. Because `scheduling::initialize` creates
 `VIEW funding_delivery_candidates` referencing `reserve_releases`, initialize
 `reserve_releases` before `scheduling::initialize`. Keep additive
 `IF NOT EXISTS` initializers as the single upgrade owner rather than dropping
-them in favor of `schema.sql`, keep `open_with_network`'s `snapshot()?`
-authentication before any DDL, preserve read-only `has_table` inspection
-guards, and keep `SCHEMA` tests (`codec_compatibility_tests.rs`) intact.
-Preserve locks, temporary evidence generations, transaction and sync ordering,
-and reopen reconciliation.
+them in favor of `schema.sql`, authenticate the encryption key against the
+read-only `preflight::snapshot` (`src/rotation/store/preflight.rs:13`) before
+opening `state.sqlite` with `OPEN_READ_WRITE` (`src/rotation/store.rs:513`, so
+wrong-key rejection never triggers SQLite WAL recovery or mutates the database
+or its journals), preserve read-only `has_table` inspection guards, and keep
+`SCHEMA` tests (`codec_compatibility_tests.rs`) intact. Preserve locks,
+temporary evidence generations, transaction and sync ordering, and reopen
+reconciliation.
 
 **Keep compatible reads.** The [database contract](../wallet-cli.md#database-schema-and-upgrade-compatibility)
 accepts Store schema 23 and wallet format 45. Several layouts exist within
 schema 23. No schema bump, reset, dropped column, or automatic conversion is
 proposed. Test fresh creation, missing extensions, interrupted setup (between
 `SCHEMA` commit and extension initializers), read-only inspection, wrong-key
-rejection without WAL or schema mutation, backup and restore, repeated writable
-open, and wrong versions without modifying source files on rejection.
+rejection with nonempty WAL and rollback journals verifying byte-for-byte
+preservation, backup and restore, repeated writable open, and wrong versions
+without modifying source files on rejection.
 
 | Location | Evidence and disposition |
 | --- | --- |
@@ -846,6 +938,17 @@ and [direct swaps](../configuration.md#direct-swap-control) for acceptance.
 Keep v1 authenticated record bindings and independent codec vectors. Update
 [wallet administration](../wallet-cli.md) and [rotation](../wallet-rotation.md)
 if `wallet status --json` fields (`PoolBalances`) or Store behavior change.
+
+## Q0. Standalone fix for lifecycle timeout projection
+
+`LifecycleJob` (`src/rotation/store/qualification.rs:136`) marks `timed_out`
+with `#[serde(skip)]`, while `src/qualification/lifecycle.rs:272` (`pending()`)
+checks `job["timed_out"] != true`. Because `timed_out` is omitted from
+serialized Store output, a timed-out, incomplete refill can falsely contribute
+to qualification service-overlap evidence. Fix this pre-existing projection
+defect in its own standalone `fix(...)` commit before `Q`, aligned with
+[review](../workflows/review.md#per-commit-and-fixup-tracking), and add a
+failing-without-fix regression exercising serialized `Store` output directly.
 
 ## Q. Separate qualification history from execution
 
@@ -873,12 +976,15 @@ if `wallet status --json` fields (`PoolBalances`) or Store behavior change.
     financial ledgers.
   - Retire legacy `job["phase"]` fallbacks and phase-only fixtures in
     `src/qualification/lifecycle.rs`, `src/qualification/lifecycle_restart.rs`,
-    `lifecycle_capacity_tests.rs`, and `tests/live/runner/{restart_report,registry_tests,rotation_report}.rs`,
-    and update both live runner readers (`tests/live/runner/rotation_report.rs`
-    on `job["phase"]` and `tests/live/runner/execution_restart.rs` on both the
+    `lifecycle_capacity_tests.rs`, and `tests/live/runner/{restart_report,registry_tests,rotation_report}.rs`
+    (explicitly retiring schema-2 phase-only report rendering because no
+    retained archived phase-only private ledgers require re-rendering, and an
+    earlier Git commit can render any historical archive if needed), and update
+    both live runner readers (`tests/live/runner/rotation_report.rs` on
+    `job["phase"]` and `tests/live/runner/execution_restart.rs` on both the
     `missed` check and the `"observed_phase"` diagnostic field) to read current
     `LifecycleJob` fields (`complete`, `quoted`, `source_status`,
-    `credit_recorded`, `provider_outcome`).
+    `credit_recorded`, `provider_outcome`, and `timed_out`).
 - `payment_evidence` distinguishes new schema-3 estimates from exact schema-2
   admissions by `valid_until`. Isolate historical arithmetic in the reader
   with `src/qualification/balance.rs`. Keep validation of original support,
@@ -900,13 +1006,15 @@ if `wallet status --json` fields (`PoolBalances`) or Store behavior change.
 **I3 exit criteria (`W0` through `Q`):** `make check` (or valid continuation
 `make check-default-remaining check-proving check-lifecycle check-codec`,
 re-running `make check-static` whenever `W1` edits `scripts/coverage.sh`) and
-the 15-test `zcash-testutils` verification pass, plus `make check-clippy`
-covering `--features zcash-regtest` compilation. Verify `W0` missing and
-mismatched certificate rejection in both builds, `W2` superseded-source guard
-parity and fail-closed `GrpcSubmission::submit`, `W3` interrupted-create
-recovery (both read-only inspection and exclusive reopen) and authentication
-before DDL (wrong-key rejection without WAL or schema mutation), `W1`
-`scripts/coverage.sh` selector parity, and CogC and CycC complexity review
+the 15-test `zcash-testutils` verification (confirming module counts `4`, `5`,
+`4`, and `2`) pass, plus `make check-clippy` covering `--features zcash-regtest`
+compilation. Verify `W0` unit-build unsigned-view rejection and preserved
+conflict recovery, `Q0` serialized `timed_out` exclusion from `pending()`,
+`W2` superseded-source guard parity and fail-closed `GrpcSubmission::submit`,
+`W3` interrupted-create recovery (both read-only inspection and exclusive
+reopen) and preflight authentication before writable open (byte-for-byte
+preservation with nonempty WAL and rollback journals on wrong-key rejection),
+`W1` `scripts/coverage.sh` selector parity, and CogC and CycC complexity review
 across financial boundaries.
 
 ## Abstractions worth preserving
@@ -1007,7 +1115,10 @@ unoptimized rebuild. Include them in routine selection in both `Makefile` and
 `scripts/coverage.sh` in `T1`.
 
 ```sh
-CARGO_PROFILE_TEST_OPT_LEVEL=2 make test CARGO_ARGS='--features zcash-testutils --lib' TEST_ARGS='treasury::balances::tests treasury::fee_preview::tests treasury::notes::tests::sdk treasury::send::native_output_tests --test-threads=1'
+CARGO_PROFILE_TEST_OPT_LEVEL=2 make test CARGO_ARGS='--features zcash-testutils --lib' TEST_ARGS='treasury::balances::tests --test-threads=1'
+CARGO_PROFILE_TEST_OPT_LEVEL=2 make test CARGO_ARGS='--features zcash-testutils --lib' TEST_ARGS='treasury::fee_preview::tests --test-threads=1'
+CARGO_PROFILE_TEST_OPT_LEVEL=2 make test CARGO_ARGS='--features zcash-testutils --lib' TEST_ARGS='treasury::notes::tests::sdk --test-threads=1'
+CARGO_PROFILE_TEST_OPT_LEVEL=2 make test CARGO_ARGS='--features zcash-testutils --lib' TEST_ARGS='treasury::send::native_output_tests --test-threads=1'
 ```
 
 Keep Docker consensus runs separate and opt-in. For W1, if available, follow
