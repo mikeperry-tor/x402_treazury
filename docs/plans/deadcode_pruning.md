@@ -1,10 +1,8 @@
 # Dead code and compatibility pruning before release
 
-**Status** - `D` reopened to update `R1`, `R2`, `A1`, `Q`, and preserved seams
-(complexity Git-rev attempt, `SelectionPolicy::Fixed`, `SocksAuth` rationale,
-AEAD v1 clarification, and schema-1 qualification retirement); awaiting fresh
-review before starting `T0`. No removal, migration, test change, or
-implementation review has begun. The audit baseline on `deadcode_prune_plan` is
+**Status** - `D` complete and design-reviewed (`eae94a7b`); ready to begin
+implementation at `T0`. No removal, migration, test change, or implementation
+review has begun. The audit baseline on `deadcode_prune_plan` is
 `46a550b5520437b80c9b6f2a02d9409ac59d32cb`.
 
 The project has had no release or non-developer users. Use that opportunity to
@@ -37,7 +35,7 @@ Update the table in place after each boundary or at handoff.
 
 | Phase or item | Target | Commit or ref | Validation | Review | Status |
 | --- | --- | --- | --- | --- | --- |
-| [D](#d-execution-rules-and-invariants) | Lock scope decisions, execution rules, and invariants | `91606d25` | Pending re-check | Design | In progress |
+| [D](#d-execution-rules-and-invariants) | Lock scope decisions, execution rules, and invariants | `eae94a7b` | Links, anchors, ASCII, diff | Design clean | Done |
 | [T0](#t0-standalone-fix-for-coverage-selection) | Align coverage list and run filters | - | Pending | Exact SHA | Pending |
 | [T1](#t1-make-test-selection-verifiable-and-share-setup) | Test selection and shared fixtures | - | Pending | Exact SHA | Pending |
 | [T2](#t2-consolidate-test-scenarios) | Consolidate equivalent scenarios | - | Pending | Exact SHA | Pending |
@@ -64,10 +62,9 @@ Update the table in place after each boundary or at handoff.
 
 #### Open findings and next action
 
-- **Next action:** Complete fresh independent review of the `R1`, `R2`, `A1`,
-  `Q`, and preserved-seams revisions, mark `D` `Done`, and begin `T0`
-  (standalone fix for `scripts/coverage.sh` selection and execution filters
-  with failing-without-fix regressions in `scripts/tests/coverage.sh`).
+- **Next action:** Begin `T0` (standalone fix for `scripts/coverage.sh`
+  selection and execution filters with failing-without-fix regressions in
+  `scripts/tests/coverage.sh`).
 
 ## D. Execution rules and invariants
 
