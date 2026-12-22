@@ -1,9 +1,9 @@
 # Dead code and compatibility pruning before release
 
-**Status** - `D` complete and design-reviewed (`2ada6a38`); ready to begin
-implementation at `T0`. No removal, migration, test change, or implementation
-review has begun. The audit baseline on `deadcode_prune_plan` is
-`46a550b5520437b80c9b6f2a02d9409ac59d32cb`.
+**Status** - `D` reopened to require exploring alternatives before keeping
+conditional cuts; awaiting fresh review before starting `T0`. No removal,
+migration, test change, or implementation review has begun. The audit baseline
+on `deadcode_prune_plan` is `46a550b5520437b80c9b6f2a02d9409ac59d32cb`.
 
 The project has had no release or non-developer users. Use that opportunity to
 choose a smaller first public interface. Start with unreachable branches and
@@ -35,7 +35,7 @@ Update the table in place after each boundary or at handoff.
 
 | Phase or item | Target | Commit or ref | Validation | Review | Status |
 | --- | --- | --- | --- | --- | --- |
-| [D](#d-execution-rules-and-invariants) | Lock scope decisions, execution rules, and invariants | `2ada6a38` | Links, anchors, ASCII, diff | Design clean | Done |
+| [D](#d-execution-rules-and-invariants) | Lock scope decisions, execution rules, and invariants | `2ada6a38` | Pending re-check | Design | In progress |
 | [T0](#t0-standalone-fix-for-coverage-selection) | Align coverage list and run filters | - | Pending | Exact SHA | Pending |
 | [T1](#t1-make-test-selection-verifiable-and-share-setup) | Test selection and shared fixtures | - | Pending | Exact SHA | Pending |
 | [T2](#t2-consolidate-test-scenarios) | Consolidate equivalent scenarios | - | Pending | Exact SHA | Pending |
@@ -62,9 +62,10 @@ Update the table in place after each boundary or at handoff.
 
 #### Open findings and next action
 
-- **Next action:** Begin `T0` (standalone fix for `scripts/coverage.sh`
-  selection and execution filters with failing-without-fix regressions in
-  `scripts/tests/coverage.sh`).
+- **Next action:** Complete fresh independent review of the conditional-cut
+  rule revision, mark `D` `Done`, and begin `T0` (standalone fix for
+  `scripts/coverage.sh` selection and execution filters with
+  failing-without-fix regressions in `scripts/tests/coverage.sh`).
 
 ## D. Execution rules and invariants
 
@@ -76,10 +77,18 @@ throughout execution:
   macros, trait methods, feature branches, fixtures, and Git history for the
   failure it originally prevented. Compare side effects, cancellation, logs,
   and restart behavior as well as return values.
-- **Keep failing conditional cuts:** Keep every conditional item whose
-  replacement cannot meet its acceptance criteria, and record that disposition
-  and reason in its checkpoint row. Split independent changes into separate
-  commits and add subrows before executing them.
+- **Explore alternatives before keeping a conditional cut:** When a planned
+  replacement fails its acceptance criteria or hits an unexpected caller or
+  edge case, first investigate whether a targeted fix, consumer adjustment, or
+  simpler alternative satisfies the preserved invariants and acceptance
+  criteria (updating the plan rationale when the approach changes, and running
+  an independent design review per [review](../workflows/review.md) for any
+  non-trivial alternate design). Keep the existing code only after confirming
+  that no sound alternative meets the acceptance criteria without weakening
+  financial, network, or state-compatibility invariants or adding net
+  complexity; record that disposition and reason in its checkpoint row. Split
+  independent changes into separate commits and add subrows before executing
+  them.
 - **Keep small protocol and recovery seams:** Preserve the
   [protocol and storage boundaries](#abstractions-worth-preserving) even when
   an application-level alias is removed. Prefer one current writer and a narrow
@@ -172,12 +181,12 @@ tests when they fail at different boundaries. Avoid a shared test framework.
   through `tests/support/tls.rs`, and share the identical plaintext
   `serve(app: Router)` helper duplicated in those same four files through a
   separate non-TLS loopback helper if it simplifies all four files. Share the
-  capture writer in media and download limit tests. Keep plaintext loopback MCP separate from trusted
-  TLS providers. Share `fixture_network_config` in startup and shutdown tests
-  and the two-block gRPC fixture in `tests/network.rs`. Keep TCP and Unix
-  socket cleanup, identity reuse, remote DNS, and connection counts distinct.
-  Share the accept loop in `tests/support/socks.rs` only if it simplifies both
-  paths.
+  capture writer in media and download limit tests. Keep plaintext loopback MCP
+  separate from trusted TLS providers. Share `fixture_network_config` in startup
+  and shutdown tests and the two-block gRPC fixture in `tests/network.rs`. Keep
+  TCP and Unix socket cleanup, identity reuse, remote DNS, and connection counts
+  distinct. Share the accept loop in `tests/support/socks.rs` only if it
+  simplifies both paths.
 - `tests/live/runner/registry_cases.rs` still suppresses dead-code warnings for
   `Outcome`, `reserve_batch`, `dispatching`, and `finish` pending supervisor
   integration. `execution.rs` dispatches batches and completion helpers call
@@ -503,12 +512,13 @@ standalone `fix(...)` commit before `P1`, aligned with
      liabilities, `.old` archiving preserves the full SQLite JSON snapshot, and
      the three future-proofing measures across `P1` and `P2` (the pinned-default
      persisted DTO and mixed-registry vectors below, plus minimal `Candidate`
-     and `Selection` serialization and per-record `sources inspect` isolation
-     in `P2`) prevent repeating this break after v1.0. Keep the runtime fail-closed (never auto-deleting or mutating
-     an incompatible registry); in migration guidance, instruct developers
-     while the server is stopped to move the registry file together with its
-     SQLite sidecars (`-wal`, `-shm`, `-journal`, and `.owner.lock`) either
-     into an `.old/` directory or with `.old` placed before each sidecar suffix
+     and `Selection` serialization with per-record `sources inspect` isolation
+     in `P2`) prevent repeating this break after v1.0. Keep the runtime
+     fail-closed (never auto-deleting or mutating an incompatible registry); in
+     migration guidance, instruct developers while the server is stopped to
+     move the registry file together with its SQLite sidecars (`-wal`, `-shm`,
+     `-journal`, and `.owner.lock`) either into an `.old/` directory or with
+     `.old` placed before each sidecar suffix
      (`<db>.old`, `<db>.old-wal`, `<db>.old-shm`, `<db>.old-journal`,
      `<db>.old.owner.lock`), leaving zero stale sidecars at the original path
      so `sqlite3` still pairs WAL and journal files when an operator or agent
@@ -590,7 +600,8 @@ standalone `fix(...)` commit before `P1`, aligned with
 
 **Highest risk.** An excluded old name can become another source's callable
 tool. A shorter generated name can also change which listener and payer a rule
-selects. Keep today's reservations unless the following comparison passes.
+selects. Keep today's reservations only if neither the initial simplification
+nor a safe adjusted alternative passes the comparison below.
 
 - Trace `selected_operation_base`, `name_selected_operations`,
   `OperationName.legacy`, `ToolSpec.legacy_name`, `ToolSpec::matches_selector`,
@@ -614,9 +625,12 @@ selects. Keep today's reservations unless the following comparison passes.
   renumbering and `/help/help` vs. `{prefix}_help` collision fallback (which
   must not turn into a fatal duplicate-name error). Require no newly callable
   excluded operation, ambiguous binding, or silent reassignment. Migrate
-  callers and selectors together. If old configurations cannot be distinguished
-  safely, retain the dual-name check. Otherwise use one collision pass and
-  remove the parallel binding list. Keep POST preference before naming.
+  callers and selectors together. If an initial single-pass replacement fails
+  these checks, first explore ordering, help-reservation, or selector-migration
+  adjustments that satisfy every criterion without weakening safety; retain the
+  dual-name check only if old configurations still cannot be distinguished
+  safely. Otherwise use one collision pass and remove the parallel binding
+  list. Keep POST preference before naming.
 - `src/catalog/overrides.rs` accepts `NAME_body` for notes. StableTravel's
   `ident_body` names a different field from path `ident`. Prefer keeping this
   small resolver unless a supported unambiguous body target replaces it.
