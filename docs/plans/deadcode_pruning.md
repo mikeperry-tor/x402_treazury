@@ -1,9 +1,9 @@
 # Dead code and compatibility pruning before release
 
-**Status** - `D` complete and design-reviewed (`4a4047ea`); ready to begin
-implementation at `T0`. No removal, migration, test change, or implementation
-review has begun. The audit baseline on `deadcode_prune_plan` is
-`46a550b5520437b80c9b6f2a02d9409ac59d32cb`.
+**Status** - `D` updated to adopt an internal-only `src/lib.rs` policy;
+awaiting fresh design review before starting `T0`. No removal, migration, test
+change, or implementation review has begun. The audit baseline on
+`deadcode_prune_plan` is `46a550b5520437b80c9b6f2a02d9409ac59d32cb`.
 
 The project has had no release or non-developer users. Use that opportunity to
 choose a smaller first public interface. Start with unreachable branches and
@@ -34,13 +34,13 @@ Update the table in place after each boundary or at handoff.
 
 | Phase or item | Target | Commit or ref | Validation | Review | Status |
 | --- | --- | --- | --- | --- | --- |
-| [D](#d-scope-and-decision-rules) | Revise scope and agree on consumers | `4a4047ea` | Links, anchors, ASCII, diff | Design clean | Done |
+| [D](#d-scope-and-decision-rules) | Revise scope and agree on consumers | `4a4047ea` | Pending re-check | Design | In progress |
 | [T0](#t0-standalone-fix-for-coverage-selection) | Align coverage list and run filters | - | Pending | Exact SHA | Pending |
 | [T1](#t1-make-test-selection-verifiable-and-share-setup) | Test selection and shared fixtures | - | Pending | Exact SHA | Pending |
 | [T2](#t2-consolidate-test-scenarios) | Consolidate equivalent scenarios | - | Pending | Exact SHA | Pending |
 | [R1](#r1-remove-impossible-dispatch-and-obsolete-diagnostics) | CLI dispatch, scripts, and unused deps | - | Pending | Exact SHA | Pending |
 | [R2](#r2-simplify-unsigned-transport-choices) | Unsigned transport and fallback | - | Pending | Exact SHA | Pending |
-| [A1](#a1-choose-the-supported-server-and-payment-api) | Server and client library surface | - | Pending | Exact SHA | Pending |
+| [A1](#a1-choose-the-supported-server-and-payment-api) | Internal-only lib.rs and dead server or payment paths | - | Pending | Exact SHA | Pending |
 | I1 | T0 through A1 | - | Pending | Integration | Pending |
 | [P1](#p1-normalize-pricing-once) | Pricing declarations, clean break, and DTO | - | Pending | Exact SHA | Pending |
 | [P2](#p2-simplify-names-only-where-bindings-survive) | Selectors, overrides, and saved sources | - | Pending | Exact SHA | Pending |
@@ -57,15 +57,21 @@ Update the table in place after each boundary or at handoff.
 #### Open findings and next action
 
 - **Locked `D` decisions:**
-  - **Library surface (`A1`, `P2`, `W2`):** Binary-first, narrow intentional
-    library API (`Deployment::load_for_serving_with_relay_and_network`,
-    `serve_http_with_signals`, `PaidClient` (`execute` and `execute_response`),
-    `Server` MCP handler, and narrow config and network types). Retire
-    `PaidClient::replace_payer` (immutable `Arc<Payer>`, update
-    `openapi_authentication.md`), zero-production-caller wrappers, and
-    test-only public `Store` and `Treasury` APIs (moving integration callers
-    first or marking binary and `live_integration` internal exports
-    `#[doc(hidden)] pub`).
+  - **Internal-only `src/lib.rs` (`A1`, `P2`, `W2`):** `x402_treazury` is a
+    standalone Rust executable (`publish = false`) with no supported external
+    Rust library API; `src/lib.rs` exists only for `src/main.rs`, in-repo
+    `[[example]]` tools (`live_integration`, `provider_updates`, diagnostics),
+    and `tests/`. Focus `A1` and `W2` strictly on deleting dead or duplicate
+    logic, locks, and parallel execution paths (`serve_http` and
+    `force_signal`, `PaidClient::replace_payer` with `openapi_authentication.md`
+    update, `ManagedPool`'s alternate direct-payment path and `ManagedResponse`,
+    `Store::reconcile_pool`'s `complete = true` SQL branch, and redundant
+    zero-external-caller wrappers). Skip pure visibility-churn test
+    relocations and `#[doc(hidden)]` export maintenance. Document the
+    internal-only policy in `src/lib.rs`, `AGENTS.md`, `docs/architecture.md`,
+    `docs/development.md`, and `docs/network-egress.md`. (Grouping the 54
+    top-level `tests/*.rs` binaries to reduce Cargo link time is a separate
+    optional follow-up outside this plan.)
   - **Tests, scripts, and dependencies (`T1`, `R1`):** Add the 15 omitted
     `zcash-testutils` tests to `Makefile` and `scripts/coverage.sh` under
     `CARGO_PROFILE_TEST_OPT_LEVEL=2`; retire `scripts/measure_startup_tor.py`
@@ -89,9 +95,10 @@ Update the table in place after each boundary or at handoff.
     across qualification execution, planning, and `lifecycle*` readers while
     fixing live runner `"phase"` reads and retaining read-only archive readers
     (`registry.rs` schema-1, `tor/archive.rs`, and `payment_evidence` schema-2).
-- **Next action:** Begin `T0` (standalone fix for `scripts/coverage.sh`
-  selection and execution filters with failing-without-fix regressions in
-  `scripts/tests/coverage.sh`).
+- **Next action:** Complete fresh independent design review of the updated
+  internal-only `src/lib.rs` policy in `D`, mark `D` `Done`, and begin `T0`
+  (standalone fix for `scripts/coverage.sh` selection and execution filters
+  with failing-without-fix regressions in `scripts/tests/coverage.sh`).
 - Keep every conditional item whose replacement cannot meet its acceptance
   criteria. Record that decision and the reason in its row. Split independent
   changes into separate commits and add subrows before executing them.
@@ -376,14 +383,18 @@ W2, or Q so a supported contract never loses its regression first.
 
 ## A1. Choose the supported server and payment API
 
-`src/lib.rs` exports many modules. Under the locked `D` decision (binary-first,
-narrow intentional library API), retain `Deployment::load_for_serving_with_relay_and_network`,
-`serve_http_with_signals`, `PaidClient` (`execute` and `execute_response`),
-`Server` MCP handler, and required config and network types, and reduce the
-remaining surface below. Review against
+Under the locked `D` decision, `x402_treazury` is a standalone Rust executable
+with **no supported external Rust library API** (`publish = false` in
+[Cargo.toml](../../Cargo.toml)). `src/lib.rs` remains an internal crate shared
+by `src/main.rs`, in-repo `[[example]]` tools (`live_integration`,
+`provider_updates`, `provider_preflight`, `snapshot_spec`,
+`snapshot_agentutility`, `quote_near`, and `diagnose_credit`), and `tests/`.
+Add a top-level `//!` doc comment in `src/lib.rs` stating this internal-only
+boundary, and focus `A1` strictly on removing dead or duplicate logic, locks,
+and parallel execution paths rather than relocating working integration tests
+or maintaining `#[doc(hidden)]` exports solely to shrink `pub` visibility.
+Review against
 [review decisions](../development.md#review-decisions-and-unfinished-assessments).
-An integration test links the normal library. Move consumers first, then narrow
-visibility or use `cfg(test)` only for unit helpers.
 
 - Retain `serve_http_with_signals` as the single HTTP loop and remove
   `server.rs::serve_http`, `force_signal`, optional signal state, the pending
@@ -392,8 +403,9 @@ visibility or use `cfg(test)` only for unit helpers.
   raced against second signal, and `cover.emit_summary` only on graceful drain,
   never on force). Exercise graceful drain, second-signal force, and broken
   connections over HTTP and stdio. Keep accepted work owned on disconnect.
-- Retire zero-production-caller convenience loaders and helpers without
-  collapsing distinct contracts:
+- Retire redundant zero-production-caller loaders and wrappers where removal
+  eliminates duplicated or divergent behavior without collapsing distinct
+  contracts:
   - `catalog::load_json_discovery` unconditionally calls `document.commit().await`,
     unlike `load_json_discovery_bounded`, which returns an uncommitted
     `LoadedCatalog`; migrated callers (such as `src/http_cache/tests.rs`,
@@ -401,51 +413,42 @@ visibility or use `cfg(test)` only for unit helpers.
     `.commit().await` explicitly.
   - `Deployment::load_for_serving` implicitly reads process `std::env::vars()`,
     unlike `load_for_serving_with_relay` and `load_for_serving_with_relay_and_network`,
-    which take an explicit `BTreeMap`. Migrate test callers off
-    `Deployment::load`, `Deployment::load_for_serving`,
+    which take an explicit `BTreeMap`. Migrate callers off
+    `Deployment::load_for_serving` (and remove `Deployment::load`,
     `Deployment::load_for_serving_with_relay`, `load_for_inspection`,
-    `catalog::load_json`, and `http_app` where explicit variants match.
-  - `discovery::Manager::replace_static` and
-    `discovery_relay::Relay::fetch_when_ready` are `pub`, whereas
-    `replace_static_retiring` and `fetch_when_ready_bounded` are `pub(crate)`.
-    Retire the `pub` wrappers and keep `replace_static_retiring` and
-    `fetch_when_ready_bounded` `pub(crate)`. Preserve preflight tools and
-    revision-checked publication.
-  - Move `McpResponse::mcp_json` out of `src/mcp_wire.rs` to dual-included test
-    support (as in `tests/support/tls.rs`) for `src/` unit tests and `tests/`
-    integration tests. Keep bounded JSON and SSE decoding via `response_json`
-    for `tests/live/runner/execution_mcp.rs`.
-- Narrow additional unused or overly wide public items:
-  - Remove unused `cover::range::download` (zero callers anywhere) and narrow
-    `src/cover/mod.rs` (7 `pub mod` submodules and test-only
-    `Engine::{metrics, shutdown}`) to the set external callers and public
-    fields require (`Scope`, `Config`, `Limits`, `Padding`, `VolumeMode`,
-    `sampling::{Distribution, Family, Unit}`, `metrics::{Metrics, REPORT_PREFIX}`,
-    and `runtime::Engine` unless `stop_ranges` and `emit_summary` are
-    encapsulated on `NetworkContext` with `NetworkContext.cover` narrowed;
-    narrow `runtime::Call` (actively used inside `src/payment.rs` and
-    `src/rotation/manager.rs`), `Call.session`, and `runtime::Session` to
-    `pub(crate)` once `ManagedResponse` retires below).
-  - Inline trivial `limits::response_default()` and `limits::help_default()` at
-    their two callers in `src/discovery/mod.rs`.
-  - Separate remaining narrowing by external-crate callers:
-    - **Zero external-crate callers (narrow directly to `pub(crate)` or
-      `#[cfg(test)]`):** `NetworkContext::http_transport`, `SelectionPolicy`,
-      `network::provider_discovery`, `BoundTool.refresh` and
-      `#[doc(hidden)] pub mod catalog_refresh`, `discovery::Manager::find_tool`,
-      `NormalizedPrice::payment_requirements`,
-      `AdvertisedPricing::{external_description, source}`, and
-      `Server::invoke_output`.
-    - **Integration-test callers (move test cases into `src/` unit tests or
-      migrate to retained public APIs before narrowing):**
-      `NetworkContext::http_public` (`tests/network.rs`) and `Server::invoke`
-      (`tests/{download_limits,routing,server}.rs`).
-    - **Binary and `live_integration` external-crate exports (keep
-      `#[doc(hidden)] pub` unless relocated):** `pub mod supervision` (called
-      by `src/main.rs`) and
-      `network::{local_control, qualification_probe, QualificationProbes, install_http_scope_observer}`
-      (called by `tests/live/runner/` in `[[example]] live_integration` and
-      `tests/integration_preparation.rs`).
+    `catalog::load_json`, and `http_app` only where explicit variants simplify
+    production code rather than creating test churn).
+  - Retire `discovery::Manager::replace_static` and
+    `discovery_relay::Relay::fetch_when_ready` (zero external-crate callers;
+    keep `replace_static_retiring` and `fetch_when_ready_bounded` `pub(crate)`).
+    Preserve preflight tools and revision-checked publication.
+  - Keep `McpResponse::mcp_json` in `src/mcp_wire.rs` (or move to dual-included
+    test support only if it simplifies `mcp_wire.rs`), and keep bounded JSON
+    and SSE decoding via `response_json` for
+    `tests/live/runner/execution_mcp.rs`.
+- Remove genuinely unused code and narrow trivial zero-external-crate items
+  without relocating integration tests:
+  - Remove unused `cover::range::download` (zero callers anywhere) and inline
+    trivial `limits::response_default()` and `limits::help_default()` at their
+    two callers in `src/discovery/mod.rs`.
+  - Narrow trivial zero-external-crate items directly to `pub(crate)` or
+    `#[cfg(test)]`: `NetworkContext::http_transport`, `SelectionPolicy`,
+    `network::provider_discovery`, `discovery::Manager::find_tool`,
+    `NormalizedPrice::payment_requirements`,
+    `AdvertisedPricing::{external_description, source}`,
+    `Server::invoke_output` (called by `Server::invoke` and `src/discovery/`
+    unit tests asserting `ToolOutput.payment_may_have_occurred`), and
+    `cover::runtime::{Call, Session}` (once `ManagedResponse` retires below;
+    `Call` stays actively used inside `src/payment.rs` and
+    `src/rotation/manager.rs`).
+  - **Skip pure visibility-churn relocations:** Keep `NetworkContext::http_public`,
+    `Server::invoke`, `BoundTool.refresh` and `catalog_refresh` (constructed via
+    struct literal in `tests/support/draining.rs` for `tests/managed.rs`),
+    `pub mod supervision`, `src/cover/mod.rs` submodules, and
+    `network::{local_control, qualification_probe, QualificationProbes, install_http_scope_observer}`
+    accessible to `src/main.rs`, `tests/`, and `live_integration` under the
+    internal-only `src/lib.rs` policy instead of moving integration tests into
+    `src/` or maintaining `#[doc(hidden)]` exports.
 - Retire `PaidClient::replace_payer`: switch to immutable shared `Arc<Payer>`
   ownership, remove static payer lock handling and relay copies made to freeze
   selection, port all six test files (`src/catalog_state/help_tests.rs`,
@@ -468,16 +471,18 @@ visibility or use `cfg(test)` only for unit helpers.
   `pub(crate) ManagedPool::pay_with_cover_observed`, preserving
   `test_admission_hook` cancellation, drain, and journal coverage.
 
-**I1 exit criteria (`T0` through `A1`):** Selected API consumers compile,
+**I1 exit criteria (`T0` through `A1`):** Binary, tools, and tests compile,
 executed test counts reconcile (zero silent false passes), `make check-static`
 and `make check-clippy check-compat` pass alongside focused `I1` integration
 targets, CogC and CycC review completes for `R2` and `A1`, and transport,
-shutdown, cancellation, and payer isolation hold. Record the supported
-embedding interface in [architecture](../architecture.md), update
-[network egress](../network-egress.md) if `SelectionPolicy` or unsigned
-transport fallback changes, and update
+shutdown, cancellation, and payer isolation hold. Document the internal-only
+`src/lib.rs` policy (no supported external Rust library API) across
+`src/lib.rs`, [AGENTS.md](../../AGENTS.md) (opening description),
+[architecture](../architecture.md) (including line 189 `"library helpers"`),
 [development](../development.md#review-decisions-and-unfinished-assessments)
-where decisions change.
+(and [application configuration](../development.md#application-configuration)),
+and [network egress](../network-egress.md) (`SelectionPolicy` and `"embedder"`
+wording).
 
 ## P1. Normalize pricing once
 
@@ -532,8 +537,8 @@ where decisions change.
      `PricingConfig`, `CreditPricing`, `ImageLimits`, and `ResponseMapping`),
      removing any future TOML field breaks saved dynamic registries. Keep
      `AcceptedProvider.settings: Config` in memory (narrowing `AcceptedProvider`
-     to `pub(crate)` under the locked `D` library-surface decision, as it has
-     zero callers outside `src/discovery/`) while isolating SQLite JSON
+     to `pub(crate)`, as it has zero callers outside `src/discovery/`) while
+     isolating SQLite JSON
      persistence behind a private `#[serde(default, deny_unknown_fields)]`
      persisted DTO under the existing `discovery::FORMAT == 1` and
      `PRAGMA user_version = 1` gates. Skip unset `Option`, empty `Vec`, default
@@ -622,9 +627,9 @@ selects. Keep today's reservations unless the following comparison passes.
   base override. `discovery/import.rs` and persisted records still carry these
   fields and multiple `Visibility` variants, and `src/discovery/mod.rs`
   re-exports `Candidate`, `Lifetime`, `Selection`, and `Visibility` under
-  `pub mod discovery` (narrow them to `pub(crate)` under the locked `D`
-  library-surface decision, as they have zero external-crate callers).
-  Confine historical decoding to restore if that removes live branching. Keep
+  `pub mod discovery` (narrow them to `pub(crate)`, as they have zero
+  external-crate callers). Confine historical decoding to restore if that
+  removes live branching. Keep
   filter semantics and reject foreign scope. Preserve disabled records,
   tombstones, revision checks, and inspection and removal without fetching.
   Never drop a selector or widen registration authority by defaulting a missing
@@ -717,7 +722,7 @@ These have callers. Preserve the
 
 ## W2. Narrow financial interfaces
 
-Review public consumers as in `A1` and
+Audit in-repo consumers under the internal-only `src/lib.rs` policy and
 [review decisions](../development.md#review-decisions-and-unfinished-assessments).
 Keep lower-level entry points when they exercise a distinct supported contract.
 Prefer exposing the checked operation over retaining a second test-only way to
@@ -768,24 +773,24 @@ mutate production state.
   trait default that returns early), so late credit arriving before preparation
   is detected. If only fixture backends need adapters, simplify them locally.
   Keep distinct preparation, observation, cancellation, and recovery.
-- Retire or narrow test-only public `Store` and `Treasury` APIs with zero
-  production callers, respecting external-crate callers:
-  - **Zero external-crate callers (narrow directly):** narrow
-    `Store::save_sync_status` from `pub` to `pub(crate)` and keep or remove the
-    existing `#[cfg(test)] pub(crate)` `Store::payment_chain_query` helper.
-  - **Integration-test callers (migrate callers or move tests into `src/` unit
-    tests before retiring or narrowing; none have non-test `live_integration`
-    callers):** `Store::reconcile_pool` (eliminating the `complete = true`
-    branch in `apply_chain_view`), `Store::chain_query`, `Store::prepare`,
-    `Store::disable_pool` (called across `tests/` and the `#[cfg(test)]`
-    module in `tests/live/runner/execution_bootstrap.rs`), and
-    `Treasury::{ensure_capacity_group, allocate_capacity_kind}` (called by
-    `treasury_pair` in `src/rotation/test_capacity.rs`, which can use
-    `pub(crate) owner.store_handle().call(...)`, and in
-    `tests/support/capacity.rs`, where external integration tests can set up
-    capacity via `Store::open` and `declare_and_allocate!` before opening
-    `Treasury` or move into `src/` unit tests alongside `T1`'s merged
-    capacity helper).
+- Retire duplicate `Store` and `Treasury` production paths without relocating
+  integration tests solely for visibility:
+  - Remove `Store::reconcile_pool` (eliminating the `complete = true` SQL
+    branch in `apply_chain_view`) by exposing `Store::publish_scoped_evidence`
+    as `pub` for external `tests/` callers under the internal-only `src/lib.rs`
+    policy (matching `reconcile_pool`'s `retiring = false` contract, or routing
+    pool-backed tests through `ManagedPool::reconcile()`), and reconcile the
+    `complete = true` partial-view rejection tests in
+    `src/rotation/store/qualification.rs` (checking `tests/rotation.rs` as
+    well). Narrow zero-external-caller `Store::save_sync_status` to
+    `pub(crate)`, and keep or remove the existing `#[cfg(test)] pub(crate)`
+    `Store::payment_chain_query` helper.
+  - Under the internal-only `src/lib.rs` policy, do not relocate integration
+    tests out of `tests/` solely to hide `Store::{chain_query, prepare, disable_pool}`
+    or `Treasury::{ensure_capacity_group, allocate_capacity_kind}` (retire
+    `Treasury`'s forwarding wrappers only if `tests/support/capacity.rs`
+    simplifies cleanly using `Store::open` and `declare_and_allocate!` before
+    opening `Treasury`, without moving unrelated integration tests).
 - Remove `ChainQuery.anchor` in `rotation/base.rs` (always empty in Store
   queries, yet participates in `base/shared.rs::Key` equality) and remove the
   redundant synthetic pool anchor pass in `tests/base.rs`. Verify coalescing
@@ -793,7 +798,8 @@ mutate production state.
   resolution anchors, reorg checks, and independent progress for changed
   captures. Update [architecture](../architecture.md),
   [development](../development.md#review-decisions-and-unfinished-assessments),
-  and [rotation](../wallet-rotation.md) as public financial APIs narrow.
+  and [rotation](../wallet-rotation.md) as duplicate financial interfaces
+  retire.
 
 ## W3. Keep one Store initialization path and isolate older records
 
