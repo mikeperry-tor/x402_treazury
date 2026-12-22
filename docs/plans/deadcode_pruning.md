@@ -1,8 +1,10 @@
 # Dead code and compatibility pruning before release
 
-**Status** - `D` complete and design-reviewed (`91606d25`); ready to begin
-implementation at `T0`. No removal, migration, test change, or implementation
-review has begun. The audit baseline on `deadcode_prune_plan` is
+**Status** - `D` reopened to update `R1`, `R2`, `A1`, `Q`, and preserved seams
+(complexity Git-rev attempt, `SelectionPolicy::Fixed`, `SocksAuth` rationale,
+AEAD v1 clarification, and schema-1 qualification retirement); awaiting fresh
+review before starting `T0`. No removal, migration, test change, or
+implementation review has begun. The audit baseline on `deadcode_prune_plan` is
 `46a550b5520437b80c9b6f2a02d9409ac59d32cb`.
 
 The project has had no release or non-developer users. Use that opportunity to
@@ -35,7 +37,7 @@ Update the table in place after each boundary or at handoff.
 
 | Phase or item | Target | Commit or ref | Validation | Review | Status |
 | --- | --- | --- | --- | --- | --- |
-| [D](#d-execution-rules-and-invariants) | Lock scope decisions, execution rules, and invariants | `91606d25` | Links, anchors, ASCII, diff | Design clean | Done |
+| [D](#d-execution-rules-and-invariants) | Lock scope decisions, execution rules, and invariants | `91606d25` | Pending re-check | Design | In progress |
 | [T0](#t0-standalone-fix-for-coverage-selection) | Align coverage list and run filters | - | Pending | Exact SHA | Pending |
 | [T1](#t1-make-test-selection-verifiable-and-share-setup) | Test selection and shared fixtures | - | Pending | Exact SHA | Pending |
 | [T2](#t2-consolidate-test-scenarios) | Consolidate equivalent scenarios | - | Pending | Exact SHA | Pending |
@@ -62,9 +64,10 @@ Update the table in place after each boundary or at handoff.
 
 #### Open findings and next action
 
-- **Next action:** Begin `T0` (standalone fix for `scripts/coverage.sh`
-  selection and execution filters with failing-without-fix regressions in
-  `scripts/tests/coverage.sh`).
+- **Next action:** Complete fresh independent review of the `R1`, `R2`, `A1`,
+  `Q`, and preserved-seams revisions, mark `D` `Done`, and begin `T0`
+  (standalone fix for `scripts/coverage.sh` selection and execution filters
+  with failing-without-fix regressions in `scripts/tests/coverage.sh`).
 
 ## D. Execution rules and invariants
 
@@ -304,6 +307,25 @@ W2, or Q so a supported contract never loses its regression first.
   [seed recovery](seed_based_wallet_recovery.md) to note that `bip0039` remains
   transitive via `zingolib` and will be added directly when seed recovery is
   implemented.
+- Attempt replacing the pinned crates.io `rust-code-analysis = "=0.0.25"`
+  dependency in `tools/complexity/Cargo.toml` with a pinned Git revision of
+  `mozilla/rust-code-analysis` (for example,
+  `50f61cd7b675beda39d006f40ef8d1cd5f53153b`, which uses `edition = "2024"`,
+  `tree-sitter = "=0.27.2"`, and `tree-sitter-rust = "=0.24.2"`), **without
+  adding any vendored repository or local checkout**. If the Git-pinned
+  dev-only tool builds under `--locked` and `CARGO_NET_OFFLINE=true`, passes
+  all syntax probes in `tools/complexity/src/main.rs` natively (including
+  C-string literals, `unsafe extern` blocks, and malformed-syntax rejection),
+  and produces verified `scripts/complexity.py` metrics and reports (checking
+  `flatten()` at `scripts/complexity.py:45-72`, including the unit-space filter
+  at `L69`, against upstream root-unit-space changes such as `4137dba70e54`,
+  and updating `VERSION` in `scripts/complexity.py:16` and the `"version"`
+  field in `tools/complexity/src/main.rs:239` to record the pinned Git revision
+  alongside `0.0.25`), remove `c_string_compatibility`, `ForeignUnsafety`
+  (`metrics_source`), and the `c_string_lines` and `unsafe_extern_lines`
+  preprocessing plumbing from `tools/complexity/src/main.rs` and
+  [complexity documentation](../../tests/COMPLEXITY.md). Otherwise keep
+  `0.0.25` and its small grammar adaptations without vendoring.
 - Update [CLI usage](../usage/cli.md), [framework integration](../framework-integration.md),
   and test commands if they change. Keep documented inspection modes distinct.
 
@@ -316,10 +338,23 @@ W2, or Q so a supported contract never loses its regression first.
   destination checks. Remove the field, setter, and artificial
   `with_selection(Legacy)` relay case from `payment/best_effort_tests.rs`.
   Prove relay behavior directly through `discovery_relay/sequence.rs` and
-  `payment/relay_retry_tests.rs`. Note for `A1` that once `R2` lands,
-  `NetworkContext::http_transport` and `SelectionPolicy` have zero production
-  callers outside `src/network.rs` and `src/network/acquisition.rs` while
-  internal `SelectionPolicy::Legacy` remains active.
+  `payment/relay_retry_tests.rs`. Once `PaidClient.selection` retires,
+  `NetworkContext::http_transport`, `HttpTransport::selection`, and
+  `SelectionPolicy` have zero production callers outside `src/network.rs` and
+  `src/network/acquisition.rs`; narrow all three together to `pub(crate)` and
+  rename `SelectionPolicy::Legacy` to `SelectionPolicy::Fixed` (clarifying that
+  it is the deterministic fixed-scope single-attempt transport used by
+  `src/rotation/near.rs` and dev or live tools, not deprecated compatibility
+  code). Also remove the zero-production-caller convenience wrappers
+  `network::provider_discovery` (retargeting its single test caller in
+  `src/http_cache/tests.rs` to `provider_url` and `http_policy`, or to
+  `http_participating`) and `NetworkContext::http_public` (retargeting
+  `tests/support/network_boundary.rs` to
+  `http_policy(..., true, HttpPolicy::COMPATIBLE)` and external integration
+  test `tests/network.rs` to `http_policy` with `public_only = true` and
+  `HttpPolicy { allow_http1: true, allow_tls12: true }`). Update
+  [network egress](../network-egress.md) (`SelectionPolicy::Fixed` vs.
+  `Participating`).
 - `src/network/acquisition.rs::Failure::status` ignores `_policy`.
   `remote_content` receives only `RemoteFailures` from production callers in
   `catalog.rs` and `discovery/coinbase.rs`. Remove `FallbackPolicy`, the
@@ -390,18 +425,16 @@ exports solely to shrink `pub` visibility. Review against
     `#[cfg(test)]` only when no retained `pub fn` signature exposes them
     (coordinate callers and re-exports in the same commit, or keep them `pub`
     under the internal-only `src/lib.rs` policy):
-    `NetworkContext::http_transport`, `SelectionPolicy`,
-    `network::provider_discovery`, `discovery::Manager::find_tool`,
-    `NormalizedPrice::payment_requirements`,
+    `discovery::Manager::find_tool`, `NormalizedPrice::payment_requirements`,
     `AdvertisedPricing::{external_description, source}`,
     `Server::invoke_output` (called by `Server::invoke` and `src/discovery/`
     unit tests asserting `ToolOutput.payment_may_have_occurred`), and
     `cover::runtime::{Call, Session}` (once `ManagedResponse` retires below;
     `Call` stays actively used inside `src/payment.rs` and
     `src/rotation/manager.rs`).
-  - **Skip pure visibility-churn relocations:** Keep `NetworkContext::http_public`,
-    `Server::invoke`, `BoundTool.refresh` and `catalog_refresh` (constructed via
-    struct literal in `tests/support/draining.rs` for `tests/managed.rs`),
+  - **Skip pure visibility-churn relocations:** Keep `Server::invoke`,
+    `BoundTool.refresh` and `catalog_refresh` (constructed via struct literal
+    in `tests/support/draining.rs` for `tests/managed.rs`),
     `pub mod supervision`, `src/cover/mod.rs` submodules, and
     `network::{local_control, qualification_probe, QualificationProbes, install_http_scope_observer}`
     accessible to `src/main.rs`, `tests/`, and `live_integration` under the
@@ -933,14 +966,45 @@ failing-without-fix regression exercising serialized `Store` output directly.
   ownership, and exposure. Schema 2 also represents current lifecycle balance
   observations. Never replace missing evidence with zero. The first proposal
   in `qualification/funding.rs::reserve_source` remains reporting data.
-- Keep `tests/live/runner/registry.rs` schema-1 read-only reporting separate
-  from schema-2 execution. Keep `observed_manifest` stripping `pricing_checks`
-  only for observations, `registry_baseline.rs` locking and hashes, and
-  `tor/archive.rs` handling older directory names, removed relay settings,
-  and missing NEAR discovery identity. Preserve pinned bytes and authorized
-  destinations. Never import archived policy into a live session.
-- Validate with offline reopen, historical report, archive, tamper, and
-  no-replay tests. Update the [runbook](../../tests/live/INTEGRATION.md),
+- Retire `tests/live/runner/registry.rs` schema-1 read-only reporting
+  (`version == 1` acceptance in `Registry::open`, the `version == 1` branch in
+  `Registry::report`, `historical_registry` rendering in
+  `tests/live/runner/reporting.rs:97`, and the schema-1 reporting fixture in
+  `tests/live/runner/registry_tests.rs:1309`), requiring schema 2 exclusively
+  (replacing the fixture with a non-mutating schema-1 rejection test on both
+  read-only and writable opens; same rationale as schema-2 phase-only reports:
+  no retained schema-1 private ledgers require re-rendering, and an earlier Git
+  commit can read any historical archive if needed). Also retire pre-current
+  `tests/live/runner/tor/archive.rs` and `tests/live/runner/tor/resume.rs`
+  archive fallbacks:
+  - Retire the `{run}-tor` directory fallback in `tor/archive.rs:96-101` (and
+    the coupled dead `!directory.ends_with(format!("{run}-tor-run"))` clause at
+    `tor/archive.rs:141`) and in `tor/resume.rs:112-114` (`interval_kind`,
+    simplifying `fetched` and updating `tor/resume.rs:165` to assert
+    `run-tor-run` accepted and `run-tor` rejected).
+  - Retire `deployment.remove("discovery_relay")` retired relay stripping at
+    `tor/archive.rs:90`; in `tests/live/runner/tor/archive_category_tests.rs`,
+    keep the positive `{run}-tor-run` `audit_run` baseline coverage (`L1-L186`,
+    the sole positive `audit_run` test in the repository) and invert the
+    retired `discovery_relay` loop (`L198`) to assert strict rejection without
+    mutating files or registry state.
+  - Replace the `near_token_catalog_discovery_omitted_by_original_export`
+    exception in `tor/archive.rs:30-54` (`initial_identities`) with an
+    unconditional `ensure!` refusal for any unexpected non-EVM identity in
+    `current` absent from `initial`, remove the now-unused
+    `identity_export_corrections` field (`tor/archive.rs:175` and its empty
+    assertion at `tor/archive_category_tests.rs:243`), and keep a negative
+    regression at `tor/archive.rs:192` proving omitted non-EVM identities
+    (including NEAR discovery) are rejected.
+  - Keep current `{run}-tor-run` session-scoped and offline re-audit
+    verification, `observed_manifest` stripping `pricing_checks` only for
+    observations, `registry_baseline.rs` locking and `legacy_file_hashes`
+    (state-directory baseline hashing during live preparation), pinned bytes,
+    and authorized destinations. Never import archived policy into a live
+    session.
+- Validate with offline reopen, schema-1 rejection, schema-2 report, archive,
+  tamper, and no-replay tests. Update the
+  [runbook](../../tests/live/INTEGRATION.md),
   [reference](../../tests/live/INTEGRATION_REFERENCE.md), and
   [qualification status](../testing.md#qualification-status). Do not change
   private ledgers or imply live acceptance.
@@ -971,9 +1035,11 @@ across financial boundaries.
   `X402Version`, `sanitize_challenge`), and allowlist error projection
   (`src/payment/diagnostics.rs`, `src/payment/presentation.rs`).
 - **Network, Tor, cover, and runtime isolation:** Keep the network factory,
-  internal deterministic `SelectionPolicy::Legacy` used outside participating
-  requests, and the separate `SocksAuth::Legacy` credential format. Keep
-  per-response gRPC progress, deadline stripping, transparent RPC refusals,
+  internal deterministic `pub(crate) SelectionPolicy::Fixed` (renamed from
+  `Legacy` in `R2`) used outside participating requests, and the separate
+  `SocksAuth::Legacy` username and password credential format (preserving the
+  `SocksAuth` seam makes adding non-Tor SOCKS5 proxy providers straightforward).
+  Keep per-response gRPC progress, deadline stripping, transparent RPC refusals,
   `UnsupportedSapling`, and `DiscoveryCapacity`. `VolumeMode::ExtraBody`
   constrains the [cover configuration](../cover-traffic.md). Keep stateless
   MCP settings, HTTP compatibility options, binary output limits, `Gate` and
@@ -993,13 +1059,15 @@ across financial boundaries.
   cache key versions, conditional responses, generation checks, and
   stale-publication protection. Test direct and Tor cache separation.
 - **Wallet, storage, and recovery boundaries:** Keep versioned AEAD record
-  bindings (`v1:{treasury_id}:{network}:{family}:{id}`) and independent codec
-  vectors (`src/rotation/store/codec_compatibility_tests.rs`), non-mutating
-  stopped-state preflight snapshots (`src/rotation/store/preflight.rs`),
-  additive idempotent schema-23 extension initializers with read-only
-  `has_table` inspection guards, atomic private backup manifest v1
-  (`src/rotation/store/backup.rs` and `Boundary`), minimal per-pool
-  `PoolBalances` (`#[derive(Default)]`, `#[serde(default)]`,
+  bindings (`v1:{treasury_id}:{network}:{family}:{id}`, which is the single
+  active encryption format rather than an old-wallet fallback) and independent
+  codec vectors (`src/rotation/store/codec_compatibility_tests.rs`, guarding
+  active framing against cipher or serialization regressions while reserving
+  `v2:` for future cipher changes), non-mutating stopped-state preflight
+  snapshots (`src/rotation/store/preflight.rs`), additive idempotent schema-23
+  initializers with read-only `has_table` inspection guards, atomic private
+  backup manifest v1 (`src/rotation/store/backup.rs` and `Boundary`), minimal
+  per-pool `PoolBalances` (`#[derive(Default)]`, `#[serde(default)]`,
   `#[serde(skip_serializing_if = "Option::is_none")]`,
   `pub ironwood: Option<u64>`, leaving a clean seam for a future post-quantum
   Ironwood successor pool), type-level single-use `PreparedTransaction` and
@@ -1007,8 +1075,10 @@ across financial boundaries.
   `FundingObservations` trait boundaries.
 - **Build, complexity, and dependency boundaries:** Keep versioned build
   identity and qualification pins. Keep the complexity helper's grammar
-  adaptations until syntax probes pass without them on a reviewed replacement
-  for `rust-code-analysis` 0.0.25 and Tree-sitter 0.20.9.
+  adaptations only if the non-vendored `mozilla/rust-code-analysis`
+  Git-revision upgrade attempted in `R1` cannot pass syntax probes and
+  `scripts/complexity.py` verification without them (never vendor
+  `rust-code-analysis` or Tree-sitter checkouts).
   [Cargo.lock](../../Cargo.lock) pins Zingolib 8.0.0 at
   `81d799775f11e882896e8710e8af12d6d4d29a41`. Follow the
   [checkout ledger](../../vendor/README.md#checkout-retirement-tracking)
