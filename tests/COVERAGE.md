@@ -4,7 +4,9 @@ See [testing and qualification](../docs/testing.md) for commands and
 qualification limits. `make coverage` writes line, region, and function reports
 under `target/` with source, compiler, feature, and lockfile provenance. Failed
 or empty runs never replace a prior successful report (verified by
-`scripts/tests/coverage.sh`). Application coverage excludes tests, examples,
+`scripts/tests/coverage.sh`). Every coverage selection requires at least one
+passing test (exactly one for proving and consensus runs, using the same exact
+filter as listing). Application coverage excludes tests, examples,
 operational tools, `vendor/`, and compatibility harnesses; compare only
 matching denominators and feature sets.
 

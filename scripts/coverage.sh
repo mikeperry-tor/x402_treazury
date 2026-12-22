@@ -139,13 +139,6 @@ run cargo llvm-cov clean --workspace
 collect() {
     selection=$1
     shift
-    # Every independently filtered selection must contain tests.
-    run cargo llvm-cov test --locked "$@" --no-report -- --list > "$run_dir/tests-$selection.txt" 2>&1
-    cat "$run_dir/tests-$selection.txt" >> "$run_dir/tests.txt"
-    if ! grep -Eq '^[^ ]+: test$' "$run_dir/tests-$selection.txt"; then
-        echo "No tests matched coverage selection $selection; refusing an empty collection." >&2
-        exit 2
-    fi
     threads=1
     case $mode:$selection in
         default:default|condition:condition|branch:branch|condition-financial:lifecycle)
@@ -157,7 +150,32 @@ collect() {
         proving) set -- "$@" --no-report -- --exact --nocapture --test-threads=1 ;;
         *) set -- "$@" --no-report -- --test-threads="$threads" ;;
     esac
-    run cargo llvm-cov test --locked "$@" >> "$run_dir/test.log" 2>&1
+    # Every independently filtered selection must contain tests.
+    run cargo llvm-cov test --locked "$@" --list > "$run_dir/tests-$selection.txt" 2>&1
+    cat "$run_dir/tests-$selection.txt" >> "$run_dir/tests.txt"
+    if ! grep -Eq '^[^ ]+: test$' "$run_dir/tests-$selection.txt"; then
+        echo "No tests matched coverage selection $selection; refusing an empty collection." >&2
+        exit 2
+    fi
+    status=0
+    run cargo llvm-cov test --locked "$@" > "$run_dir/test-$selection.log" 2>&1 || status=$?
+    cat "$run_dir/test-$selection.log" >> "$run_dir/test.log"
+    if [ "$status" -ne 0 ]; then
+        exit "$status"
+    fi
+    # Libtest lists ignored tests even when execution skips them.
+    case $mode in
+        proving|consensus-*)
+            if ! grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$run_dir/test-$selection.log"; then
+                echo "No passing test for coverage selection $selection." >&2
+                exit 2
+            fi ;;
+        *)
+            if ! grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$run_dir/test-$selection.log"; then
+                echo "No passing test for coverage selection $selection." >&2
+                exit 2
+            fi ;;
+    esac
 }
 if [ "$mode" = condition-financial ]; then
     # Same feature/profile, separate filters; retain profiles across all three.

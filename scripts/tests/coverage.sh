@@ -54,6 +54,9 @@ case "$*" in
         touch "$CARGO_LLVM_COV_TARGET_DIR/CACHEDIR.TAG"
         case "$*" in
             *--list*)
+                case "${EXACT_CASE:-}:$*" in
+                    near:*--exact*|regular:*--ignored*) exit 0 ;;
+                esac
                 case "$*" in
                     *treasury::lifecycle_tests*) if [ "${EMPTY_LIFECYCLE:-}" = yes ]; then exit 0; fi ;;
                 esac
@@ -68,6 +71,24 @@ case "$*" in
         printf '%s\n' "$*" >> "$FIXTURE_ROOT/executions.txt"
         mkdir -p "$CARGO_LLVM_COV_TARGET_DIR"
         echo profile > "$CARGO_LLVM_COV_TARGET_DIR/child.profraw"
+        case "${EXACT_CASE:-}:$*" in
+            near:*--exact*|regular:*--ignored*|ignored:*)
+                echo 'test result: ok. 0 passed; 0 failed; 1 ignored'
+                exit 0 ;;
+            two:*)
+                echo 'test result: ok. 2 passed; 0 failed; 0 ignored'
+                exit 0 ;;
+            twelve:*)
+                echo 'test result: ok. 12 passed; 0 failed; 0 ignored'
+                exit 0 ;;
+        esac
+        case "$*" in
+            *treasury::lifecycle_tests*)
+                if [ "${IGNORED_LIFECYCLE:-}" = yes ]; then
+                    echo 'test result: ok. 0 passed; 0 failed; 1 ignored'
+                    exit 0
+                fi ;;
+        esac
         echo 'test result: ok. 1 passed; 0 failed; 0 ignored'
         exit 0 ;;
 esac
@@ -180,4 +201,47 @@ grep -q -- '--all-targets' "$condition/commands.txt"
 test -s "$condition/profiles.txt"
 test -f "$condition/all-sources.json"
 grep -- '--all-targets' "$condition/commands.txt" | grep -q -- '--test-threads=8'
+for mode in proving consensus; do
+    set -- --proving
+    cases='near ignored'
+    report=target/coverage-proving
+    if [ "$mode" = consensus ]; then
+        set -- --consensus recovery_cli_lifecycle
+        cases=regular
+        report=target/coverage-consensus-recovery_cli_lifecycle
+    fi
+    mkdir "$report"
+    echo legacy > "$report/legacy"
+    scripts/coverage.sh "$@" > "$mode.log"
+    published=$(readlink "$report")
+    for scenario in $cases; do
+        before=$(wc -l < executions.txt)
+        if EXACT_CASE=$scenario scripts/coverage.sh "$@" > "$scenario.log" 2>&1; then
+            echo "Published empty selection for $scenario" >&2
+            exit 1
+        fi
+        if [ "$scenario" = ignored ]; then before=$((before + 1)); fi
+        test "$(wc -l < executions.txt)" -eq "$before"
+        test "$(readlink "$report")" = "$published"
+        test -f "$published/previous-report/legacy"
+    done
+done
+if CONDITION_FIXTURE=yes IGNORED_LIFECYCLE=yes scripts/coverage.sh --condition-financial > ignored-lifecycle.log 2>&1; then
+    echo 'Published ignored financial selection' >&2
+    exit 1
+fi
+test "$(readlink target/coverage-condition-financial)" = "$financial"
+if EXACT_CASE=ignored scripts/coverage.sh > ignored-default.log 2>&1; then
+    echo 'Published ignored default selection' >&2
+    exit 1
+fi
+test "$(readlink target/coverage)" = "$override"
+proving_published=$(readlink target/coverage-proving)
+if EXACT_CASE=two scripts/coverage.sh --proving > two-proving.log 2>&1; then
+    echo 'Published multi-test proving selection' >&2
+    exit 1
+fi
+test "$(readlink target/coverage-proving)" = "$proving_published"
+EXACT_CASE=twelve scripts/coverage.sh > twelve-default.log
+test "$(readlink target/coverage)" != "$override"
 echo 'Coverage publication, failed-run preservation, history and mode guards passed.'
