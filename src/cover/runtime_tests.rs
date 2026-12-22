@@ -42,12 +42,7 @@ fn paid_cover_lifecycle_in_isolated_process() {
         .env("TREAZURY_COVER_FIXTURE_CHILD", "1")
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::exact::assert_passed(&output);
     let logs = String::from_utf8_lossy(&output.stderr);
     for code in ["cover_shutdown", "TREAZURY_COVER_REPORT"] {
         assert!(logs.contains(code), "missing {code}: {logs}");

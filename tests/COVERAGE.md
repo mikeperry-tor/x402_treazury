@@ -38,7 +38,8 @@ percentages, and never load mainnet keys in tests. The
 
 Use `make coverage-condition` for condition-only evaluation, adding
 `make coverage-condition-financial` when financial changes need focused
-proving, lifecycle, and codec coverage.
+proving, balances, fee preview, SDK notes, native outputs, lifecycle, and
+codec coverage.
 
 - **Pinned toolchain:** `cargo-llvm-cov` 0.9.1 with compiler revision
   `92b5b8c87c61b20adc9001b41baf587634a74734` (`1.101.0-nightly`, default
@@ -54,8 +55,8 @@ proving, lifecycle, and codec coverage.
   coverage selections use `TEST_THREADS` (default 8; CI sets `$(nproc)`), while
   proving, codec, and consensus selections stay at 1 thread. Condition runs
   publish separately to `target/coverage-condition` and
-  `target/coverage-condition-financial`. The financial supplement runs proving
-  (1 thread), lifecycle (`TEST_THREADS`), and codec isolation (1 thread)
+  `target/coverage-condition-financial`. The financial supplement runs proving,
+  balances, fee preview, SDK notes, and native outputs (1 thread each), lifecycle (`TEST_THREADS`), and codec isolation (1 thread)
   sequentially under `zcash-testutils` (asserting nonzero tests per filter).
   Keep selections identical across baseline and final runs. Because
   `tools/protoc` uses a sibling target directory, application Cargo initializes

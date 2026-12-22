@@ -156,12 +156,7 @@ fn api_cover_http2_races_in_isolated_process() {
                 ])
                 .output()
                 .unwrap();
-            assert!(
-                output.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+            crate::exact::assert_passed(&output);
             let stderr = String::from_utf8_lossy(&output.stderr);
             let report = stderr
                 .lines()

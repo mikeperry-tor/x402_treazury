@@ -896,8 +896,11 @@ async fn operation_rollover_after_inventory_capture_keeps_scheduler_and_siblings
 }
 
 fn prepared(store: &mut Store, job: &FundingJob) {
+    prepare_quote(store, job, quote(job));
+}
+fn prepare_quote(store: &mut Store, job: &FundingJob, quote: Quote) {
     store
-        .save_funding_quote(&job.id, &serde_json::to_vec(&quote(job)).unwrap())
+        .save_funding_quote(&job.id, &serde_json::to_vec(&quote).unwrap())
         .unwrap();
     store
         .require_preparation_authority(
@@ -930,7 +933,10 @@ fn prepared(store: &mut Store, job: &FundingJob) {
 }
 
 fn submitted(store: &mut Store, job: &FundingJob) {
-    prepared(store, job);
+    submit_quote(store, job, quote(job));
+}
+pub(super) fn submit_quote(store: &mut Store, job: &FundingJob, quote: Quote) {
+    prepare_quote(store, job, quote);
     store
         .request_broadcast(&job.operation_id, now().unwrap(), 1, false)
         .unwrap();

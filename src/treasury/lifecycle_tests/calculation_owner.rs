@@ -180,12 +180,7 @@ fn store_death_during_accepted_calculation_retains_result_without_disclosure() {
         ])
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::exact::assert_passed(&output);
 }
 
 #[test]

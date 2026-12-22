@@ -515,12 +515,7 @@ fn tls_failures_retry_only_unsigned_tor_consumers_in_isolated_process() {
                 .envs(std::env::var("LLVM_PROFILE_FILE").map(|v|("LLVM_PROFILE_FILE",v)))
                 .env("TREAZURY_TLS_RETRY_CHILD",mode)
                 .args(["--exact","network::tls_retry_tests::tls_failures_retry_only_unsigned_tor_consumers_in_isolated_process","--nocapture"]).output().unwrap();
-            assert!(
-                output.status.success(),
-                "{mode}: {}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+            crate::exact::assert_passed(&output);
         }
         return;
     }

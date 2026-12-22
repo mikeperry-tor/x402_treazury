@@ -23,12 +23,7 @@ async fn tor_retry_wait_preserves_ownership_and_rechecks_authority() {
         .output()
         .await
         .unwrap();
-    assert!(
-        result.status.success(),
-        "{} {}",
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
-    );
+    crate::exact::assert_passed(&result);
 }
 
 #[derive(Clone, Default)]

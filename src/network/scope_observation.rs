@@ -60,12 +60,7 @@ mod tests {
                 .output()
                 .await
                 .unwrap();
-            assert!(
-                output.status.success(),
-                "{mode}: {}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+            crate::exact::assert_passed(&output);
         }
     }
 

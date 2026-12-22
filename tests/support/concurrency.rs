@@ -325,12 +325,7 @@ async fn tor_concurrent_rotation_keeps_each_signer_and_rpc_identity() {
         .output()
         .await
         .unwrap();
-    assert!(
-        result.status.success(),
-        "{} {}",
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
-    );
+    crate::exact::assert_passed(&result);
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "private Tor policy; invoked by parent"]

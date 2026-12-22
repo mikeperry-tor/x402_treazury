@@ -164,12 +164,12 @@ if scripts/coverage.sh --branch > nightly.log 2>&1; then exit 1; fi
 executions_before_financial=$(wc -l < executions.txt | tr -d ' ')
 CONDITION_FIXTURE=yes scripts/coverage.sh --condition-financial > financial.log
 financial=$(readlink target/coverage-condition-financial)
-test "$(wc -l < executions.txt | tr -d ' ')" = "$((executions_before_financial + 3))"
-for filter in treasury::send::proving_tests treasury::lifecycle_tests synthetic_address_codec_is_scoped_to_its_test_client; do
+test "$(wc -l < executions.txt | tr -d ' ')" = "$((executions_before_financial + 7))"
+for filter in treasury::send::proving_tests treasury::balances::tests treasury::fee_preview::tests treasury::notes::tests::sdk treasury::send::native_output_tests treasury::lifecycle_tests synthetic_address_codec_is_scoped_to_its_test_client; do
     test "$(grep -c "$filter" executions.txt)" = 1
     test "$(grep -c "command: cargo llvm-cov test .* $filter " "$financial/commands.txt")" = 2
 done
-for selection in proving lifecycle codec; do
+for selection in proving balances fees notes outputs lifecycle codec; do
     test -s "$financial/tests-$selection.txt"
 done
 test "$(grep -c 'command: cargo llvm-cov clean' "$financial/commands.txt")" = 1

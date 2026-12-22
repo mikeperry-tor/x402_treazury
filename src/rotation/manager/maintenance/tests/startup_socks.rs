@@ -21,13 +21,7 @@ async fn requested_refresh_bypasses_absent_startup_socks_without_resetting_coold
     .await
     .expect("requested-refresh child exceeded its test deadline")
     .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    crate::exact::assert_passed(&output);
 }
 
 #[tokio::test]

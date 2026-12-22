@@ -288,12 +288,7 @@ fn paid_import_cache_failures_and_cancelled_publication_in_isolated_process() {
         .env(CHILD, "1")
         .env("TREAZURY_IMPORT_CLI_SELECTED_KEY", format!("{:064x}", 19))
         .env_remove("TREAZURY_IMPORT_CLI_UNUSED_KEY").output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::exact::assert_passed(&output);
 }
 
 #[derive(Clone, Default)]

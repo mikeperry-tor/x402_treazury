@@ -790,7 +790,7 @@ fn atomic_payment_process_child() {
             .unwrap();
     }
     // Neither SQLite nor the owning store/gate receives a destructor here.
-    std::process::exit(0);
+    std::process::exit(17);
 }
 
 #[test]
@@ -811,8 +811,9 @@ fn atomic_payment_survives_process_exit_before_and_after_commit() {
             .env("X402_ATOMIC_FIXTURE_PHASE", phase)
             .output()
             .unwrap();
-        assert!(
-            result.status.success(),
+        assert_eq!(
+            result.status.code(),
+            Some(17),
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );

@@ -57,6 +57,9 @@ async fn explicit_force_exits_even_with_blocking_work() {
     );
 }
 
+#[path = "../tests/support/exact.rs"]
+mod exact;
+
 #[test]
 fn terminal_diagnostics_use_command_scope_and_never_log_private_error_chains() {
     if std::env::var("TREAZURY_TERMINAL_LOG_CHILD").is_err() {
@@ -69,11 +72,7 @@ fn terminal_diagnostics_use_command_scope_and_never_log_private_error_chains() {
             .env("TREAZURY_TERMINAL_LOG_CHILD", "1")
             .output()
             .unwrap();
-        assert!(
-            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-            "{}",
-            String::from_utf8_lossy(&output.stdout)
-        );
+        exact::assert_passed(&output);
         return;
     }
     for (error, level, category) in [

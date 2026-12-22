@@ -14,7 +14,10 @@ pub fn run_in_child(test_name: &str) -> bool {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        output.status.success() && stdout.contains("1 passed; 0 failed"),
+        output.status.success()
+            && stdout
+                .lines()
+                .any(|line| line.starts_with("test result: ok. 1 passed; 0 failed;")),
         "Isolated log-capture test did not execute successfully: {stdout}\n{stderr}"
     );
     true

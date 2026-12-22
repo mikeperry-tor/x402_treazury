@@ -178,8 +178,12 @@ collect() {
     esac
 }
 if [ "$mode" = condition-financial ]; then
-    # Same feature/profile, separate filters; retain profiles across all three.
+    # Same feature/profile, separate filters; retain profiles across all selections.
     collect proving --features zcash-testutils --lib treasury::send::proving_tests
+    collect balances --features zcash-testutils --lib treasury::balances::tests
+    collect fees --features zcash-testutils --lib treasury::fee_preview::tests
+    collect notes --features zcash-testutils --lib treasury::notes::tests::sdk
+    collect outputs --features zcash-testutils --lib treasury::send::native_output_tests
     collect lifecycle --features zcash-testutils --lib treasury::lifecycle_tests
     collect codec --features zcash-testutils --lib synthetic_address_codec_is_scoped_to_its_test_client
 else

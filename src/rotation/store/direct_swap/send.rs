@@ -660,17 +660,7 @@ mod tests {
     };
     use serde_json::json;
 
-    fn fixture() -> (tempfile::TempDir, Store) {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::create(
-            &dir.path().join("state"),
-            &dir.path().join("key"),
-            1,
-            b"initial",
-        )
-        .unwrap();
-        (dir, store)
-    }
+    use crate::rotation::store::test_support::fixture;
     fn native(store: &mut Store, request: &str, cap: Option<u64>) -> DirectOperation {
         let address = crate::rotation::near::test_shielded_refund(&store.network.chain());
         let (operation, _) = store.reserve_native("owner", "send", request, json!({"asset_id":crate::direct_swap::route::ZEC,"chain":"zec","amount":"50","recipient":address})).unwrap();
@@ -705,7 +695,7 @@ mod tests {
     }
     #[test]
     fn old_fee_fields_do_not_limit_source_and_changed_retry_shape_fails_without_replacement() {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"initial");
         let operation = native(&mut store, "old-fields", Some(60));
         let mut old = serde_json::to_value(&operation).unwrap();
         old["authority"]["max_fee_zatoshis"] = json!(1);
@@ -773,7 +763,7 @@ mod tests {
 
     #[test]
     fn native_authority_binds_actual_cost_and_survives_pause_and_config_changes() {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"initial");
         store.pause_new_funding();
         let operation = native(&mut store, "native", Some(55));
         let binding = store.direct_send_binding(&operation.id).unwrap().unwrap();
@@ -843,7 +833,7 @@ mod tests {
     #[test]
     fn native_input_intent_handoff_publication_and_first_broadcast_keep_one_owner_after_restart() {
         use futures_util::FutureExt;
-        let (dir, mut store) = fixture();
+        let (dir, mut store) = fixture(b"initial");
         let treasury = store.id().to_owned();
         let operation = native(&mut store, "handoff", Some(60));
         let binding = store.direct_send_binding(&operation.id).unwrap().unwrap();
@@ -934,7 +924,7 @@ mod tests {
 
     #[test]
     fn interrupted_scan_checkpoint_fences_confirmed_inputs_before_and_after_open() -> Result<()> {
-        let (dir, mut store) = fixture();
+        let (dir, mut store) = fixture(b"initial");
         let treasury = store.id().to_owned();
         let operation = native(&mut store, "checkpoint", Some(60));
         let binding = store.direct_send_binding(&operation.id)?.unwrap();
@@ -1035,7 +1025,7 @@ mod tests {
     }
     #[test]
     fn exclusive_reconstruction_closes_unpublished_direct_intents_and_expired_unstarted_quotes() {
-        let (dir, mut store) = fixture();
+        let (dir, mut store) = fixture(b"initial");
         let interrupted = native(&mut store, "interrupted", None);
         let native_unstarted = native(&mut store, "native-unstarted", None);
         let foreign_interrupted = near(&mut store, "foreign-interrupted");
@@ -1131,7 +1121,7 @@ mod tests {
 
     #[test]
     fn direct_provider_terminal_veto_survives_display_correction() {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"initial");
         let failed = near(&mut store, "failed-before-acceptance");
         let binding = store.direct_send_binding(&failed.id).unwrap().unwrap();
         store
@@ -1195,7 +1185,7 @@ mod tests {
 
     #[test]
     fn direct_quote_deadline_governs_disclosure_when_plaintext_deadline_disagrees() {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"initial");
         let operation = near(&mut store, "deadline");
         let binding = store.direct_send_binding(&operation.id).unwrap().unwrap();
         let deadline = binding.deadline.unwrap();
@@ -1256,7 +1246,7 @@ mod tests {
 
     #[test]
     fn invalid_direct_binding_does_not_hide_healthy_inventory_or_shared_failures() {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"initial");
         let mut invalid = near(&mut store, "invalid");
         invalid.quote.as_mut().unwrap()["input"] = json!("51");
         store.save_direct(&invalid).unwrap();
@@ -1304,7 +1294,7 @@ mod tests {
         use tokio::sync::Notify;
         use tokio_util::sync::CancellationToken;
 
-        let (dir, mut store) = fixture();
+        let (dir, mut store) = fixture(b"initial");
         let treasury_id = store.id().to_owned();
         let mut operation = near(&mut store, "legacy-resolved");
         let binding = store.direct_send_binding(&operation.id).unwrap().unwrap();
@@ -1425,7 +1415,7 @@ mod tests {
 
     #[test]
     fn direct_success_keeps_accepted_bytes_closed_after_correction_and_restart() {
-        let (dir, mut store) = fixture();
+        let (dir, mut store) = fixture(b"initial");
         let treasury = store.id().to_owned();
         let operation = near(&mut store, "success-before-bytes");
         let binding = store.direct_send_binding(&operation.id).unwrap().unwrap();
@@ -1478,7 +1468,7 @@ mod tests {
 
     #[test]
     fn direct_status_and_signed_source_closure_roll_back_together() {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"initial");
         let operation = near(&mut store, "contradictory-closure");
         let binding = store.direct_send_binding(&operation.id).unwrap().unwrap();
         store
@@ -1537,7 +1527,7 @@ mod tests {
 
     #[test]
     fn near_source_acceptance_binds_original_quote_and_success_closes_exact_pending_bytes() {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"initial");
         let operation = near(&mut store, "near");
         let binding = store.direct_send_binding(&operation.id).unwrap().unwrap();
         assert_eq!(binding.principal, 50);

@@ -27,12 +27,7 @@ use tokio::{
 use x402_treazury::mcp_wire::McpResponse;
 use x402_treazury::network;
 
-fn fixture_network_config(directory: &std::path::Path) -> std::path::PathBuf {
-    let path = directory.join("fixture-network.toml");
-    let ca = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tls/ca.pem");
-    std::fs::write(&path, format!("[network]\ntrusted_ca_files=[{ca:?}]\n")).unwrap();
-    path
-}
+use tls::fixture_network_config;
 
 #[derive(Clone, Default)]
 struct Vendor {

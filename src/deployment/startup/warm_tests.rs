@@ -161,12 +161,7 @@ fn metadata_child(mode: &str, name: &str) {
         .args(["--exact", &exact, "--nocapture"])
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::exact::assert_passed(&output);
 }
 
 async fn metadata_fixture(mode: &str) {

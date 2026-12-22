@@ -842,21 +842,11 @@ fn provider_state(record: &DirectOperation) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rotation::store::test_support::fixture;
     use serde_json::json;
-    fn fixture() -> (tempfile::TempDir, Store) {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::create(
-            &dir.path().join("state"),
-            &dir.path().join("key"),
-            1,
-            b"initial",
-        )
-        .unwrap();
-        (dir, store)
-    }
     #[tokio::test]
     async fn concurrent_requests_reserve_one_original_and_reject_changed_terms() {
-        let (_dir, store) = fixture();
+        let (_dir, store) = fixture(b"initial");
         let (handle, worker) = StoreHandle::spawn(store);
         let left = handle.call(|s| {
             s.reserve_direct(
@@ -899,7 +889,7 @@ mod tests {
     #[tokio::test]
     async fn quote_commit_wakes_its_owner_after_lost_store_ack_without_consuming_treasury_event() {
         use futures_util::FutureExt;
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"initial");
         let (op, _) = store
             .reserve_direct("owner", "receive", "lost-ack", json!({}))
             .unwrap();
@@ -948,7 +938,7 @@ mod tests {
     }
     #[test]
     fn address_snapshot_commit_is_atomic_encrypted_and_survives_restart() {
-        let (dir, mut store) = fixture();
+        let (dir, mut store) = fixture(b"initial");
         let treasury = store.id().to_owned();
         let address = crate::rotation::near::test_shielded_refund(&store.network().chain());
         let (op, _) = store
@@ -1033,7 +1023,7 @@ mod tests {
     }
     #[test]
     fn receive_success_requires_a_completed_later_snapshot_even_with_same_second_timestamps() {
-        let (dir, mut store) = fixture();
+        let (dir, mut store) = fixture(b"initial");
         let treasury = store.id().to_owned();
         let (op, _) = store
             .reserve_direct("owner", "receive", "same-second", json!({"amount":"1"}))
@@ -1163,7 +1153,7 @@ mod tests {
     }
     #[test]
     fn encrypted_owner_binding_rejects_a_substituted_lookup_owner() {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"initial");
         let (op, _) = store
             .reserve_direct("owner", "receive", "bound", json!({"amount":"1"}))
             .unwrap();
@@ -1186,7 +1176,7 @@ mod tests {
                 .is_empty()
         );
         assert!(!state.exists());
-        let (dir, mut store) = fixture();
+        let (dir, mut store) = fixture(b"initial");
         let state = dir.path().join("state");
         let id = store.id().to_owned();
         store
@@ -1226,7 +1216,7 @@ mod tests {
     }
     #[test]
     fn foreign_invoice_with_legacy_address_is_retained_without_observation() {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"initial");
         let (invoice, _) = store
             .reserve_direct("owner", "receive", "old-foreign", json!({"amount":"1"}))
             .unwrap();
@@ -1254,7 +1244,7 @@ mod tests {
 
     #[test]
     fn saved_transparent_native_receive_does_not_create_observation_demand() {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"initial");
         let (record, _) = store
             .reserve_native("owner", "receive", "old", json!({"amount":"1"}))
             .unwrap();
@@ -1272,7 +1262,7 @@ mod tests {
 
     #[test]
     fn native_reservation_address_and_partial_receipt_are_durable_without_provider_quotes() {
-        let (dir, mut store) = fixture();
+        let (dir, mut store) = fixture(b"initial");
         let id = store.id().to_owned();
         let terms = json!({"amount":"40000"});
         let (reserved, fresh) = store
@@ -1330,7 +1320,7 @@ mod tests {
     #[test]
     fn native_receipt_publication_preserves_newer_sdk_facts_and_reopens_reorg_demand() {
         use futures_util::FutureExt;
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"initial");
         let (op, _) = store
             .reserve_native("owner", "receive", "ordered", json!({"amount":"40000"}))
             .unwrap();
@@ -1378,7 +1368,7 @@ mod tests {
     }
     #[test]
     fn corrupt_direct_payload_cannot_stop_valid_sibling_observation_or_release_its_record() {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"initial");
         let (bad, _) = store
             .reserve_native("owner", "receive", "corrupt", json!({"amount":"1"}))
             .unwrap();
@@ -1442,7 +1432,7 @@ mod tests {
     }
     #[test]
     fn caller_request_lookup_is_scoped_to_owner_and_operation_kind() {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"initial");
         let (receive, _) = store
             .reserve_native("owner", "receive", "same", json!({"amount":"1"}))
             .unwrap();
@@ -1469,7 +1459,7 @@ mod tests {
     }
     #[test]
     fn old_direct_records_default_to_near_and_native_amounts_are_sdk_bounded() {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"initial");
         let (operation, _) = store
             .reserve_direct("owner", "receive", "legacy", json!({}))
             .unwrap();
@@ -1487,7 +1477,7 @@ mod tests {
     }
     #[test]
     fn old_schema23_without_extension_opens_and_backups_preserve_records() {
-        let (dir, store) = fixture();
+        let (dir, store) = fixture(b"initial");
         let treasury = store.id().to_owned();
         store
             .db
@@ -1512,7 +1502,7 @@ mod tests {
 
     #[test]
     fn refunded_direct_near_send_requests_one_completed_scan_without_reentering_pending() {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"initial");
         let (op, _) = store
             .reserve_direct("owner", "send", "refunded-send", json!({"amount":"1"}))
             .unwrap();

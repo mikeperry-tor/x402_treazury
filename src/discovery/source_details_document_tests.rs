@@ -46,12 +46,7 @@ fn explicit_documents_use_one_unsigned_get_with_complete_visible_outcomes() {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact","discovery::tests::source_details_document_tests::explicit_documents_use_one_unsigned_get_with_complete_visible_outcomes","--nocapture"])
         .env("TREAZURY_EXPLICIT_DOCUMENT_CHILD","1").output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::exact::assert_passed(&output);
     eprintln!("{}", String::from_utf8_lossy(&output.stderr));
 }
 
@@ -476,12 +471,7 @@ fn paid_document_fallback_preserves_validation_negative_probes_and_retained_owne
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "discovery::tests::source_details_document_tests::paid_document_fallback_preserves_validation_negative_probes_and_retained_ownership", "--nocapture"])
         .env("TREAZURY_PAID_DOCUMENT_CHILD", "1").output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::exact::assert_passed(&output);
 }
 
 async fn paid_document_fixture() {

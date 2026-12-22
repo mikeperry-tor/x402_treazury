@@ -196,12 +196,7 @@ fn document_warning_waits_for_the_complete_fallback_outcome() {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "discovery_relay::document::diagnostics_tests::document_warning_waits_for_the_complete_fallback_outcome", "--nocapture"])
         .env(CHILD, "1").output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::exact::assert_passed(&output);
 }
 
 async fn fallback_diagnostics_fixture() {

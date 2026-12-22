@@ -49,7 +49,7 @@ operational utilities. Run Make from the repository root (or via
 | `make check-default-remaining` | Metadata-derived complement after still-valid `check-compat` (requires Python 3.11+) |
 | `make coverage` | Default coverage reports (HTML, JSON, text, LCOV) under `target/coverage` |
 | `make coverage-condition` | Pinned condition-only default analysis under `target/coverage-condition` |
-| `make coverage-condition-financial` | Sequential proving, lifecycle, and codec condition supplement |
+| `make coverage-condition-financial` | Sequential proving, balances, fees, notes, outputs, lifecycle, and codec condition supplement |
 | `make coverage-branch` | Nightly branch coverage under `target/coverage-branch` |
 | `make coverage-proving` | Synthetic proving test coverage under `target/coverage-proving` |
 | `make coverage-consensus TEST=NAME` | Single consensus test coverage under `target/coverage-consensus-NAME` |
@@ -101,7 +101,8 @@ state).
 - **Combined `make check` flow:** Runs static, tooling, complexity, and
   provenance checks; `check-clippy`; `check-compat`; `check-default-remaining`
   (deriving remaining targets from locked Cargo metadata so the four compat
-  targets run once); and then `zcash-testutils` proving (1 thread), lifecycle
+  targets run once); and then `zcash-testutils` proving, balances, fee preview, SDK notes,
+  native outputs (1 thread each), lifecycle
   (`TEST_THREADS`, default 8), and codec (1 thread) with
   `CARGO_PROFILE_TEST_OPT_LEVEL=2` reusing the shared `target/debug`
   dependencies.

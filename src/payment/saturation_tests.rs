@@ -27,12 +27,7 @@ fn concurrent_groups_keep_more_than_128_owned_calls() {
         ])
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::exact::assert_passed(&output);
 }
 
 async fn until(label: &str, mut condition: impl FnMut() -> bool) {

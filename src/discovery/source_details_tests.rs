@@ -118,12 +118,7 @@ fn unsigned_probes_validate_content_and_use_wallet_tor_isolation() {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "discovery::tests::source_details_tests::unsigned_probes_validate_content_and_use_wallet_tor_isolation", "--nocapture"])
         .env("TREAZURY_SOURCE_DETAILS_CHILD", "1").output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::exact::assert_passed(&output);
 }
 
 async fn fixture() {

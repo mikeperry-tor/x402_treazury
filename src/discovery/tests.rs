@@ -519,12 +519,7 @@ async fn production_public_transport_is_exercised_without_fixture_client_replace
         .output()
         .await
         .unwrap();
-    assert!(
-        result.status.success(),
-        "{} {}",
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
-    );
+    crate::exact::assert_passed(&result);
 }
 
 #[tokio::test]
@@ -1534,12 +1529,7 @@ fn automatic_directory_uses_endpoint_wallet_caps_and_tor() {
         .env("TREAZURY_DIRECTORY_CHILD", "1")
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::exact::assert_passed(&output);
 }
 
 async fn directory_payment_fixture() {

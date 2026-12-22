@@ -202,12 +202,7 @@ fn base_tor_consumers_in_isolated_process() {
                 ])
                 .output()
                 .unwrap();
-            assert!(
-                output.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+            crate::exact::assert_passed(&output);
             let stdout = String::from_utf8_lossy(&output.stdout);
             let scope = stdout
                 .lines()

@@ -944,12 +944,7 @@ mod tests {
             .env("TREAZURY_QUALIFIED_RELAY_WINDOW_CHILD", "1")
             .output()
             .unwrap();
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        crate::exact::assert_passed(&output);
     }
 
     async fn relay_window_fixture() {

@@ -15,12 +15,7 @@ fn curated_bound_image_and_help_use_accepted_routes_and_public_transports() {
         ])
         .env("TREAZURY_CURATED_NETWORK_CHILD", "1")
         .output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::exact::assert_passed(&output);
 }
 
 async fn fixture() {

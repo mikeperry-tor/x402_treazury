@@ -231,17 +231,9 @@ fn malformed_and_unsupported_media_fail_without_leaking_payloads() {
     );
 }
 
-#[derive(Clone)]
-struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-impl std::io::Write for Capture {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(b);
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
+#[path = "support/capture.rs"]
+mod capture;
+use capture::Capture;
 #[test]
 fn image_limits_reject_whole_results_and_log_each_cutoff() {
     let capture = Capture(Default::default());
@@ -307,19 +299,10 @@ fn image_limits_reject_whole_results_and_log_each_cutoff() {
     );
 }
 
-async fn serve_provider(app: axum::Router) -> (String, tokio::task::JoinHandle<()>) {
-    tls::install_trust();
-    let (address, task) = tls::serve(app).await;
-    (format!("https://{address}"), task)
-}
-async fn serve(app: axum::Router) -> (String, tokio::task::JoinHandle<()>) {
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", l.local_addr().unwrap());
-    (
-        url,
-        tokio::spawn(async move { axum::serve(l, app).await.unwrap() }),
-    )
-}
+#[path = "support/loopback.rs"]
+mod loopback;
+use loopback::serve;
+use tls::serve_provider;
 #[tokio::test]
 async fn authenticated_mcp_returns_real_image_blocks_and_never_retries_conversion_errors() {
     tls::install_trust();

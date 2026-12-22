@@ -404,12 +404,7 @@ fn grouped_workflows_finish_siblings_and_outlive_cancelled_waiters() {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact","discovery::tests::remote_tests::grouped_workflows_finish_siblings_and_outlive_cancelled_waiters","--nocapture"])
         .env("TREAZURY_FANOUT_CHILD","1").output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::exact::assert_passed(&output);
 }
 
 async fn fixture() {

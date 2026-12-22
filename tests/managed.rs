@@ -1965,12 +1965,7 @@ async fn managed_payments_use_isolated_tor_connections() {
         .output()
         .await
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{} {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::exact::assert_passed(&output);
     let records = proxy.records.lock().unwrap();
     assert!(records.len() > 4);
     assert!(records.iter().all(|r| r.user == "<torS0X>0"));
@@ -2056,12 +2051,7 @@ async fn promotion_keeps_rpc_and_payment_transport_bound_to_address() {
         .output()
         .await
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{} {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::exact::assert_passed(&output);
 }
 #[tokio::test]
 #[ignore = "private process Tor policy; exercised by parent"]
@@ -2721,3 +2711,7 @@ async fn replacement_credit_survives_restart_without_releasing_old_authorization
     drop(db);
     h.close().await;
 }
+
+#[cfg(test)]
+#[path = "support/exact.rs"]
+mod exact;

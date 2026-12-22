@@ -163,11 +163,7 @@ fn resolve_in(
         .envs(env.iter().copied())
         .env("X402_RESOLUTION_SPEC",json!({"args":args,"output":output,"preinstall":preinstall,"check_default":check_default}).to_string())
         .output().unwrap();
-    assert!(
-        child.status.success(),
-        "{}",
-        String::from_utf8_lossy(&child.stderr)
-    );
+    crate::exact::assert_passed(&child);
     serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap()
 }
 fn resolved(dir: &Path, args: &[&str]) -> Value {

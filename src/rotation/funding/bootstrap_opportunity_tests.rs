@@ -1,6 +1,6 @@
 //! Bootstrap participation defers new claims, never existing source ownership.
 use super::*;
-use crate::rotation::{store::Store, transaction::TransactionFacts};
+use crate::rotation::store::Store;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -86,44 +86,7 @@ fn submitted(store: &mut Store, job: &FundingJob) {
         deadline: u64::MAX,
         deposit: Some("fixture-deposit".into()),
     };
-    store
-        .save_funding_quote(&job.id, &serde_json::to_vec(&quote).unwrap())
-        .unwrap();
-    store
-        .require_preparation_authority(
-            &job.operation_id,
-            Some(&crate::rotation::transaction::ManagedFundingAuthority {
-                job_id: job.id.clone(),
-                auto_fund: true,
-            }),
-        )
-        .unwrap();
-    store
-        .accept_preparation(&job.operation_id, Some(&job.pool_id), 60, None)
-        .unwrap();
-    let revision = store.snapshot().unwrap().0;
-    store
-        .prepare_with_facts(
-            &job.operation_id,
-            revision,
-            b"next",
-            crate::rotation::store::test_support::transaction_raw(100).as_slice(),
-            Some(TransactionFacts {
-                txid: crate::rotation::store::test_support::transaction_txid(100),
-                expiry_height: 100,
-                amount_zatoshis: 50,
-                fee_zatoshis: 10,
-                deadline: Some(u64::MAX),
-            }),
-        )
-        .unwrap();
-    store
-        .request_broadcast(&job.operation_id, now().unwrap(), 1, false)
-        .unwrap();
-    store
-        .finish_funding_if_proven(&job.id, &job.operation_id)
-        .map(|_| ())
-        .unwrap();
+    super::tests::submit_quote(store, job, quote);
 }
 
 async fn exercise(paused: bool) {

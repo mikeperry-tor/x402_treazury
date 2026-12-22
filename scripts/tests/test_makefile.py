@@ -265,11 +265,15 @@ else:
                             '--bench', 'test_only_bench', '--test', 'bench_only', '--test', 'future',
                             '--', '--test-threads=8'),
             ],
+            'check-proving': [application('test', '--features', 'zcash-testutils', '--lib',
+                                          case, '--', '--test-threads=1')
+                              for case in ('treasury::send::proving_tests', 'treasury::balances::tests',
+                                           'treasury::fee_preview::tests', 'treasury::notes::tests::sdk',
+                                           'treasury::send::native_output_tests')],
             **{stage: [application('test',
                                   '--features', 'zcash-testutils', '--lib', case, '--',
                                   f'--test-threads={threads}', *(['--nocapture'] if stage == 'check-lifecycle' else []))]
                for stage, case, threads in (
-                   ('check-proving', 'treasury::send::proving_tests', 1),
                    ('check-lifecycle', 'treasury::lifecycle_tests', 8),
                    ('check-codec', 'synthetic_address_codec_is_scoped_to_its_test_client', 1))},
         }

@@ -1,17 +1,7 @@
 //! Coherent, bounded inventory reads retain exact operation provenance.
 use super::*;
 
-fn fixture() -> (tempfile::TempDir, Store) {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::create(
-        &dir.path().join("state"),
-        &dir.path().join("key"),
-        1,
-        b"fixture",
-    )
-    .unwrap();
-    (dir, store)
-}
+use crate::rotation::store::test_support::fixture;
 
 fn allocate(store: &mut Store, name: &str) {
     super::super::test_support::declare_two_reserves(
@@ -26,7 +16,7 @@ fn allocate(store: &mut Store, name: &str) {
 
 #[test]
 fn missing_attempt_only_obstructs_its_wallet() -> Result<()> {
-    let (_dir, mut store) = fixture();
+    let (_dir, mut store) = fixture(b"fixture");
     allocate(&mut store, "pool");
     let mut jobs = store.funding_jobs()?;
     let broken = jobs.remove(0);
@@ -51,7 +41,7 @@ fn missing_attempt_only_obstructs_its_wallet() -> Result<()> {
 
 #[test]
 fn legacy_write_open_consumes_no_credit_and_never_reclassifies_projection_edits() -> Result<()> {
-    let (dir, mut store) = fixture();
+    let (dir, mut store) = fixture(b"fixture");
     allocate(&mut store, "legacy");
     let mut jobs = store.funding_jobs()?;
     let legacy = jobs.remove(0);
@@ -125,7 +115,7 @@ fn legacy_write_open_consumes_no_credit_and_never_reclassifies_projection_edits(
 
 #[test]
 fn jobless_prepared_owner_stays_observable_when_new_submission_is_disabled() {
-    let (_dir, mut store) = fixture();
+    let (_dir, mut store) = fixture(b"fixture");
     let id = uuid::Uuid::new_v4().to_string();
     store.accept_preparation(&id, None, 60, None).unwrap();
     store
@@ -167,7 +157,7 @@ fn jobless_prepared_owner_stays_observable_when_new_submission_is_disabled() {
 
 #[test]
 fn partial_credit_after_preparation_forbids_first_deposit_and_retains_incoming_owner() {
-    let (_dir, mut store) = fixture();
+    let (_dir, mut store) = fixture(b"fixture");
     allocate(&mut store, "initial");
     let job = store.funding_jobs().unwrap().remove(0);
     store
@@ -232,7 +222,7 @@ fn partial_credit_after_preparation_forbids_first_deposit_and_retains_incoming_o
 
 #[test]
 fn pages_keep_bounds_order_and_matching_facts_without_mutation() {
-    let (_dir, mut store) = fixture();
+    let (_dir, mut store) = fixture(b"fixture");
     for i in 0..35 {
         allocate(&mut store, &format!("pool{i}"));
     }
@@ -280,7 +270,7 @@ fn pages_keep_bounds_order_and_matching_facts_without_mutation() {
 
 #[test]
 fn captured_phase_and_facts_survive_rollover_and_reopen() {
-    let (dir, mut store) = fixture();
+    let (dir, mut store) = fixture(b"fixture");
     allocate(&mut store, "pool");
     let old = store.funding_jobs().unwrap().remove(0);
     let quote = serde_json::to_vec(&serde_json::json!({
@@ -370,7 +360,7 @@ fn captured_phase_and_facts_survive_rollover_and_reopen() {
 #[test]
 fn optional_provider_and_disclosure_metadata_do_not_block_inventory() {
     for required_source in [false, true] {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"fixture");
         allocate(&mut store, "pool");
         let job = store.funding_jobs().unwrap().remove(0);
         if required_source {
@@ -440,7 +430,7 @@ fn optional_provider_and_disclosure_metadata_do_not_block_inventory() {
 
 #[test]
 fn malformed_phase_routes_recovery_without_releasing_or_replacing_jobs() {
-    let (dir, mut store) = fixture();
+    let (dir, mut store) = fixture(b"fixture");
     for i in 0..35 {
         allocate(&mut store, &format!("pool{i}"));
     }
@@ -590,7 +580,7 @@ fn malformed_health_is_advisory_without_normalizing_values_or_hiding_sql_errors(
         ("funding_progress", "phase", "'invalid'"),
         ("funding_progress", "phase", "x'00'"),
     ] {
-        let (dir, mut store) = fixture();
+        let (dir, mut store) = fixture(b"fixture");
         allocate(&mut store, "pool");
         let job = store.funding_jobs().unwrap().remove(0);
         let treasury = store.id().to_owned();
@@ -691,7 +681,7 @@ fn damaged_disclosure_sequence_is_observe_only_and_never_rewritten() {
         (Value::Text("UNKNOWN".into()), Value::Integer(0)),
         (Value::Blob(vec![0]), Value::Integer(0)),
     ] {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"fixture");
         allocate(&mut store, "observer");
         let job = store.funding_jobs().unwrap().remove(0);
         store
@@ -819,7 +809,7 @@ fn expired_signed_original_cannot_gain_first_disclosure_from_stale_projection() 
         serde_json::json!(u32::MAX),
         serde_json::json!("invalid"),
     ] {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"fixture");
         let id = "expired-first-disclosure";
         store
             .bind_operation_recipient(id, &format!("0x{:040x}", 1))
@@ -906,7 +896,7 @@ fn expired_signed_original_cannot_gain_first_disclosure_from_stale_projection() 
 #[test]
 fn authoritative_raw_and_required_facts_failures_stay_scoped_to_the_original() {
     for damage in ["ciphertext", "required_object", "required_amount"] {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"fixture");
         let raw = crate::rotation::store::test_support::transaction_raw(100);
         for id in ["damaged", "sibling"] {
             store

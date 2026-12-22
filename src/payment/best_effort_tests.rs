@@ -1229,12 +1229,7 @@ async fn tor_unsigned_status_retries_and_retained_promotion() {
         .output()
         .await
         .unwrap();
-    assert!(
-        result.status.success(),
-        "{} {}",
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
-    );
+    crate::exact::assert_passed(&result);
 }
 
 type TorRequest = (
@@ -2407,12 +2402,7 @@ async fn prior_wallet_liability_suppresses_relay_after_later_unsigned_exhaustion
         .output()
         .await
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::exact::assert_passed(&output);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

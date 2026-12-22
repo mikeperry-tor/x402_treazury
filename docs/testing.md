@@ -137,7 +137,7 @@ under `make -k`), using `check-default-remaining` after `check-compat`:
 | `check-compat` | Pepper verification plus `sdk_compat`, `payments`, `server`, and `crypto_vectors` |
 | `check-default-remaining` | All remaining default root targets derived from Cargo metadata after valid `check-compat` |
 | `check-default` (standalone) | Complete `--all-targets` default suite (not repeated inside `make check`) |
-| `check-proving` | `zcash-testutils` treasury proving tests (1 thread) |
+| `check-proving` | `zcash-testutils` proving, balances, fee preview, SDK notes, and native outputs (separate filters, 1 thread) |
 | `check-lifecycle` | `zcash-testutils` synthetic-chain treasury lifecycle (`TEST_THREADS`, default 8, `--nocapture`) |
 | `check-codec` | `zcash-testutils` address-codec isolation regression (1 thread) |
 

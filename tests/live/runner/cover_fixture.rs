@@ -224,24 +224,7 @@ mod tests {
     use super::*;
     #[test]
     fn writer_creates_loadable_zero_authority_fixture_without_network() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .env_clear()
-            .envs(std::env::var("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
-            .args([
-                "--ignored",
-                "--exact",
-                "cover_fixture::tests::writer_load_child",
-                "--nocapture",
-            ])
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success()
-                && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
-            "{} {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        crate::identity_fixture_child("cover_fixture::tests::writer_load_child");
     }
 
     #[tokio::test]

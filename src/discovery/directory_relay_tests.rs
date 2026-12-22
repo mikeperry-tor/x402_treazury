@@ -18,12 +18,7 @@ fn directory_relay_preserves_json_fee_visibility_and_complete_origin_results() {
         .env("TREAZURY_DIRECTORY_RELAY_CHILD", "1")
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::exact::assert_passed(&output);
 }
 
 async fn directory_relay_fixture() {

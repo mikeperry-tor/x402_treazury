@@ -156,12 +156,7 @@ fn help_relay_cache_and_cancelled_waiter_retain_exact_authority_in_isolated_proc
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "catalog_state::help_tests::help_relay_cache_and_cancelled_waiter_retain_exact_authority_in_isolated_process", "--nocapture"])
         .env(CHILD, "1").output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::exact::assert_passed(&output);
 }
 
 #[derive(Clone, Default)]

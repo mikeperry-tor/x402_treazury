@@ -390,12 +390,7 @@ fn unsigned_api_relay_policy_and_financial_ownership_in_isolated_processes() {
             .env_clear().envs(std::env::var("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
             .args(["--exact", "payment::relay_tests::unsigned_api_relay_policy_and_financial_ownership_in_isolated_processes", "--nocapture"])
             .env(CHILD, mode).output().unwrap();
-        assert!(
-            output.status.success(),
-            "{mode}: {}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        crate::exact::assert_passed(&output);
     }
 }
 struct ResolveLocal(std::net::SocketAddr);

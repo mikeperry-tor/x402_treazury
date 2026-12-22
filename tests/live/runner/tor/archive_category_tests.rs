@@ -22,12 +22,7 @@ fn old_relay_config_preserves_offline_managed_identity_audit_without_live_author
             .env(CHILD, "1")
             .args(["--exact", "tor::archive::category_tests::old_relay_config_preserves_offline_managed_identity_audit_without_live_authority", "--nocapture"])
             .output().unwrap();
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        crate::exact::assert_passed(&output);
         return;
     }
     let temporary = tempfile::tempdir().unwrap();

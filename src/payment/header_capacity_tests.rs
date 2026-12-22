@@ -108,12 +108,7 @@ fn near_capacity_signing_and_optional_padding_in_isolated_process() {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "payment::header_capacity_tests::near_capacity_signing_and_optional_padding_in_isolated_process", "--nocapture"])
         .env(CHILD, "1").output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::exact::assert_passed(&output);
 }
 
 async fn wire_fixture() {

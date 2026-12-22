@@ -131,6 +131,14 @@ check-default-remaining:
 check-proving:
 	@export CARGO_PROFILE_TEST_OPT_LEVEL=2; \
 	$(call application_cargo,test,--features zcash-testutils --lib treasury::send::proving_tests -- --test-threads=1)
+	@export CARGO_PROFILE_TEST_OPT_LEVEL=2; \
+	$(call application_cargo,test,--features zcash-testutils --lib treasury::balances::tests -- --test-threads=1)
+	@export CARGO_PROFILE_TEST_OPT_LEVEL=2; \
+	$(call application_cargo,test,--features zcash-testutils --lib treasury::fee_preview::tests -- --test-threads=1)
+	@export CARGO_PROFILE_TEST_OPT_LEVEL=2; \
+	$(call application_cargo,test,--features zcash-testutils --lib treasury::notes::tests::sdk -- --test-threads=1)
+	@export CARGO_PROFILE_TEST_OPT_LEVEL=2; \
+	$(call application_cargo,test,--features zcash-testutils --lib treasury::send::native_output_tests -- --test-threads=1)
 
 check-lifecycle:
 ifeq ($(strip $(LIFECYCLE_DIAGNOSTICS)),)
@@ -177,7 +185,7 @@ help:
 	  'make check-compat       SDK wallet, payment, MCP and crypto integration tests' \
 	  'make check-default      All default application test targets' \
 	  'make check-default-remaining Default targets excluding check-compat integrations' \
-	  'make check-proving      Synthetic treasury proving tests' \
+	  'make check-proving      Treasury proving, balances, fees, notes, and outputs' \
 	  'make check-lifecycle    Synthetic treasury lifecycle tests' \
 	  'make check-codec        Synthetic address-codec isolation test' \
 	  'make cargo-check        Fast Cargo compilation check' \

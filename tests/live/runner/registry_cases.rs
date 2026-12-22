@@ -1,6 +1,5 @@
 use super::*;
 use std::collections::BTreeSet;
-#[allow(dead_code, reason = "M2 evidence boundary; supervisor wiring follows")]
 #[derive(Clone, Copy)]
 pub enum Outcome {
     ResponseSaved,
@@ -69,11 +68,6 @@ impl Registry {
         Ok(())
     }
     // Kept private to the supervisor modules; no CLI exposes synthetic reservations.
-    // M3 must qualify pins/identity before using this durable pre-dispatch boundary.
-    #[allow(
-        dead_code,
-        reason = "M2 durable boundary; execution wiring belongs to M3"
-    )]
     pub fn reserve_batch(
         &mut self,
         run: &str,
@@ -163,18 +157,10 @@ impl Registry {
         tx.commit()?;
         Ok(())
     }
-    #[allow(
-        dead_code,
-        reason = "M2 durable boundary; execution wiring belongs to M3"
-    )]
     pub fn dispatching(&mut self, run: &str, id: &str) -> Result<()> {
         ensure!(self.db.execute("UPDATE cases SET execution='DISPATCHING' WHERE run=?1 AND id=?2 AND execution='RESERVED'",params![run,id])?==1,"case must be durably reserved before dispatch");
         Ok(())
     }
-    #[allow(
-        dead_code,
-        reason = "M2 durable boundary; execution wiring belongs to M3"
-    )]
     pub fn finish(
         &mut self,
         run: &str,

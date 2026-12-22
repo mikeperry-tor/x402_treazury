@@ -62,3 +62,20 @@ mod test_log_capture;
 pub(crate) mod test_ports;
 
 mod private_fs;
+
+#[cfg(test)]
+#[path = "../tests/support/exact.rs"]
+mod exact;
+
+#[cfg(test)]
+extern crate self as x402_treazury;
+
+#[test]
+fn misspelled_child_selector_fails_even_on_successful_exit() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "missing::child_fixture"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(std::panic::catch_unwind(|| exact::assert_passed(&output)).is_err());
+}

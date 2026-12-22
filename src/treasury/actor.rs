@@ -522,13 +522,7 @@ mod tests {
         .await
         .expect("treasury startup child exceeded its test deadline")
         .unwrap();
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        crate::exact::assert_passed(&output);
     }
 
     #[tokio::test]
@@ -753,13 +747,7 @@ mod tests {
         .await
         .expect("treasury demanded-sync startup socks child exceeded deadline")
         .unwrap();
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        crate::exact::assert_passed(&output);
     }
 
     #[tokio::test]

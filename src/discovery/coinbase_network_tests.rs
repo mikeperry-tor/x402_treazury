@@ -218,12 +218,7 @@ fn coinbase_search_retries_fresh_scopes_and_retains_endpoint_paid_work() {
         ])
         .env(CHILD, "1")
         .output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::exact::assert_passed(&output);
 }
 
 async fn capture_warnings<T>(work: impl std::future::Future<Output = T>) -> (T, String) {

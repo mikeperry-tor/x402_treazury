@@ -90,12 +90,7 @@ fn relay_attempt_capacity_is_released_during_retry_after_in_isolated_process() {
         .env(CHILD, "1")
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::exact::assert_passed(&output);
 }
 
 async fn capacity_fixture() {
@@ -235,12 +230,7 @@ fn relay_outer_partial_responses_never_replay_or_wait_for_body_in_isolated_proce
         .env(CHILD, "1")
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::exact::assert_passed(&output);
 }
 
 async fn partial_fixture() {
