@@ -1,8 +1,9 @@
 # Dead code and compatibility pruning before release
 
-**Status** - `D` complete and design-reviewed (`406a823e`); ready to begin
-implementation at `T0`. No removal, migration, test change, or implementation
-review has begun. The audit baseline is
+**Status** - On `deadcode_pruning`, T0 through A1 passed local review and the
+I1a pre-squash cross-LLM review. The provisional implementation with unsquashed
+fixups ends at `0787f3e4`. Keep the fixups separate until the I1b squash step.
+The audit and implementation baseline is
 `46a550b5520437b80c9b6f2a02d9409ac59d32cb`.
 
 The project has had no release or non-developer users. Use that opportunity to
@@ -36,13 +37,13 @@ Update the table in place after each boundary or at handoff.
 | Phase or item | Target | Commit or ref | Validation | Review | Status |
 | --- | --- | --- | --- | --- | --- |
 | [D](#d-execution-rules-and-invariants) | Lock scope decisions, execution rules, and invariants | `406a823e` | Links, anchors, ASCII, diff | Design clean | Done |
-| [T0](#t0-standalone-fix-for-coverage-selection) | Align coverage list and run filters | - | Pending | Exact SHA | Pending |
-| [T1](#t1-make-test-selection-verifiable-and-share-setup) | Test selection and shared fixtures | - | Pending | Exact SHA | Pending |
-| [T2](#t2-consolidate-test-scenarios) | Consolidate equivalent scenarios | - | Pending | Exact SHA | Pending |
-| [R1](#r1-remove-impossible-dispatch-and-obsolete-diagnostics) | CLI dispatch, scripts, and unused deps | - | Pending | Exact SHA | Pending |
-| [R2](#r2-simplify-unsigned-transport-choices) | Unsigned transport and fallback | - | Pending | Exact SHA | Pending |
-| [A1](#a1-adopt-internal-only-librs-and-prune-server-and-payment-paths) | Internal-only lib.rs and dead server or payment paths | - | Pending | Exact SHA | Pending |
-| I1a | Pause: pre-squash cross-LLM fixup review (T0 through A1) | - | Pending | Integration and cross-LLM | Pending |
+| [T0](#t0-standalone-fix-for-coverage-selection) | Align coverage list and run filters | `fecc8b00 + abe83228 + 360a273d` | Coverage failure fixtures and static checks | Clean | Done |
+| [T1](#t1-make-test-selection-verifiable-and-share-setup) | Test selection and shared fixtures | `6caceb20 + 99919dde` | Static, Clippy, focused passes, proving, and store death | Clean | Done |
+| [T2](#t2-consolidate-test-scenarios) | Consolidate equivalent scenarios | `4bfb66f4 + 2f480dcb` | Static, Clippy, library, affected integrations, birthday, and metadata | Clean | Done |
+| [R1](#r1-remove-impossible-dispatch-and-obsolete-diagnostics) | CLI dispatch, scripts, and unused deps | `4e99713b` | Static, Clippy, compatibility, and CLI | Clean | Done |
+| [R2](#r2-simplify-unsigned-transport-choices) | Unsigned transport and fallback | `db3da048` | Clippy, compatibility, library, network, and complexity | Clean | Done |
+| [A1](#a1-adopt-internal-only-librs-and-prune-server-and-payment-paths) | Internal-only lib.rs and dead server or payment paths | `52077520 + 8dbcf7f9 + 0787f3e4` | Static, Clippy, compatibility, focused suites, proving, and complexity | Clean | Done |
+| I1a | Pause: pre-squash cross-LLM fixup review (T0 through A1) | `46a550b5..0787f3e4` | I1 checks below | Local and cross-LLM fixups clean | In progress |
 | I1b | Pause: post-squash cross-LLM clean-branch review (T0 through A1) | - | Pending | Post-squash and cross-LLM | Pending |
 | [P0](#p0-standalone-fix-for-source-refresh-scope) | Validate saved scope before refresh I/O | - | Pending | Exact SHA | Pending |
 | [P1](#p1-normalize-pricing-once) | Pricing declarations, clean break, and DTO | - | Pending | Exact SHA | Pending |
@@ -63,9 +64,80 @@ Update the table in place after each boundary or at handoff.
 
 #### Open findings and next action
 
-- **Next action:** Begin `T0` (standalone fix for `scripts/coverage.sh`
-  selection and execution filters with failing-without-fix regressions in
-  `scripts/tests/coverage.sh`).
+- **Squash-time commit message note (T0):** When squashing `abe83228` and
+  `360a273d` into `fecc8b00` at I1b, broaden `fecc8b00`'s commit subject and
+  body so they describe passing-test enforcement and per-selection
+  `test-$selection.log` isolation across all coverage modes (default,
+  condition, branch, and every `--condition-financial` selection), not only
+  exact proving and consensus runs.
+- **Next action** - Squash the local `--fixup` commits (`2f480dcb`, `abe83228`,
+  `360a273d`, `99919dde`, `8dbcf7f9`, `0787f3e4`, and the `64d79065` checkpoint
+  fixup) into their introducing commits on `deadcode_pruning`, verify empty
+  tree parity (`git diff <pre-squash-HEAD> HEAD`), rerun invalidated checks,
+  pass local independent post-squash review, refresh the squashed SHAs, mark
+  `I1a` `Done`, and pause for the `I1b` post-squash cross-LLM review before
+  starting `P0`.
+
+#### I1 review summary
+
+- The design review covered `406a823e`. The committed plan at `c074f313`
+  records that review. Fresh reviewers checked the test and runtime designs,
+  each implementation SHA, the fixups, and the combined range.
+- **T0 and T1** - The near miss reproduced the false pass before the fix.
+  All three coverage failure fixtures passed, including prior-report
+  preservation. Cross-LLM fixups `abe83228` and `360a273d` extend
+  per-selection `test-$selection.log` passing-test verification to all coverage
+  modes (including every `--condition-financial` selection, ignored-selection
+  rejections, exact two-test rejection, and multi-digit counts). Cross-LLM
+  fixup `99919dde` unifies remaining manual `current_exe()` launchers onto
+  line-anchored `exact::assert_passed`, switches `atomic_payment_process_child`
+  to exit sentinel `17`, and adds the missing serial comma in `Makefile` help.
+  The focused default run skipped 41 ignored cases.
+  `make check-proving` ran four proving cases and all 15 additional
+  `zcash-testutils` cases at test optimization level 2 (4 balances, 5 fee,
+  4 SDK notes, 2 native outputs). The optimized store death parent passed.
+  Keep the separate TCP and Unix SOCKS loops for their distinct binding,
+  cancellation, and cleanup requirements.
+- **T2** - The library ran 1,703 passing cases. CLI contracts, funding,
+  integration preparation, payments, provider catalogs and provider defaults
+  passed, as did three optimized birthday cases. Fixup `2f480dcb` restores
+  the missing metadata key through Make. The focused regression passed.
+  The mixed-offer policy test now includes cap, asset and network rejection.
+  The advisory preparation test checks saved payer and balance after reopen.
+  The ordinary provider test covers catalog arrivals inside and outside
+  naming anchors. Bundled offline help and synthetic route preservation
+  cover the former combined help case.
+- **R1** - Keep the pinned analyzer and grammar adapters. The isolated
+  Git revision trial at `50f61cd7` recursively fetched unrelated submodules.
+  The trial stopped before lockfile generation completed. Five new Git
+  sources would require separate provenance checks. Native parser parity
+  remains unverified.
+  Compatibility and CLI targets passed 112 cases with two ignored.
+- **R2** - Compatibility, library and network tests passed 1,848 cases with 32
+  ignored. The unmatched unsigned retry closure fell from 27/22 to 23/21
+  CogC/CycC. Its parent fell from 36/39 to 32/37. Keep resource release
+  before retry and authority checks together.
+- **A1** - At the reviewed tree, `make check-static` (base `46a550b`),
+  `make check-clippy check-compat` (33 compatibility cases) and the default
+  `make test` selections passed. Library, network and payment targets passed
+  1,841 cases, binary and CLI targets 79, integration preparation 253.
+  These selections skipped 42 ignored cases. `make check-proving` repeated
+  the five optimized filters above. Cross-LLM fixups `8dbcf7f9` and `0787f3e4`
+  removed unread `Advertisement.source` and `AdvertisedPricing::source` (using
+  test-only `is_external()`), removed the redundant `payer` parameter from
+  `PaidClient::unsigned_stage`, replaced stale static-payer tests with
+  concurrent `concurrent_static_clients_keep_independent_signers`, verified the
+  second static signer in `help_tests.rs`, renamed remaining `direct_*` managed
+  test names, and fixed writing-style items across touched docs and comments.
+  Loaders with explicit settings remain available to repository callers.
+  The HTTP loop fell from 5/10 to 1/5 CogC/CycC. Payment execution moved
+  from 34/48 to 34/47 and manager admission stayed at 17/39. Keep journal
+  ownership and chargeable retry decisions together. The R2 closure was
+  the only advisory warning.
+- Local logs are in `target/pruning-*.log` and the comparison is in
+  `target/complexity/report.md`. The checks used local fixtures. No full
+  coverage collection, live-funded qualification, live Tor or Docker
+  consensus run was performed.
 
 ## D. Execution rules and invariants
 
