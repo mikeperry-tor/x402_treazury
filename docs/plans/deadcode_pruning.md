@@ -221,6 +221,23 @@ W2, or Q so a supported contract never loses its regression first.
   isolation, and submission counts. Reuse the bootstrap and recovery TOML in
   `tests/cli_contracts.rs` and fork setup in `treasury/lifecycle_tests/birthday.rs`.
   Keep damaged disclosure, distinct fork heights, scan failure, and reopen.
+- **Unused admission input.** In `src/rotation/store.rs`, test-only
+  `admit_for` forwards to `prepare_payment`, which discards its `ChainView`.
+  Both callers are in `tests/support/store_integrity.rs`. Pass a selected
+  candidate directly to `prepare_advisory_payment` and remove both wrappers
+  and unused views. The test beginning `expired_admission_evidence` cannot
+  exercise expiry through that input. Name it for what it checks after reopen.
+  Keep payer identity, saved balance and height, job count, zero attempts,
+  and the separate atomic journal tests that use `prepared_payment`.
+- **Evidence fixtures.** The same Store module omits a certificate count
+  check in `validate_chain_balances` during unit tests. `publish_chain_balances`
+  has a test-only path for unsigned views that uses the allocation target.
+  Trace callers including `store/group_health.rs` and `store/qualification.rs`.
+  Use verified local RPC evidence for publication and resolution tests, as in
+  `tests/support/rpc_evidence.rs`. Keep role-only setup outside publication.
+  Then use the same validation in both builds, remove the fixture branch and
+  its target column from both `apply_chain_view` queries, and verify missing
+  certificates cannot change balances, claims, or resolutions.
 - **Qualification.** In `tests/live/runner` reuse `tests::manifest` in
   `cover_report.rs` and share the dependency setup in `registry_tests.rs`.
   Preserve separate provider and help-cache failures, tampering, and unattempted
@@ -399,8 +416,9 @@ Keep `recover-expired`, `recover-unprepared`, and supervised sync. These have
 callers. Preserve the [Ironwood-only policy](../zingo-integration.md#ironwood-only-policy).
 
 - Replace the parse expectation in `wallet_cli/resolution_tests.rs` and remove
-  the obsolete flag row in `tests/cli_contracts.rs`. Keep the executable
-  rejection in `tests/treasury_sync.rs`, asserting no RPC, new journal,
+  the obsolete flag row in `tests/cli_contracts.rs`. In `tests/treasury_sync.rs`
+  remove the Rust stub loop and replace the custom error message assertion
+  with an executable check for rejection by Clap. Assert no RPC, new journal,
   changed snapshot, or pending work after reopen. Keep refund-address checks.
 - Retire the stub loop in `treasury/lifecycle_tests/shielding.rs` and the
   repeated `refunds_run` calls in `treasury/regtest.rs` with the API. The
@@ -478,6 +496,8 @@ without modifying source files on rejection.
 | `store/scheduling.rs` | `facts_layout_installed` distinguishes the old scheduling layout. Keep one-time `LEGACY_UNCREDITED` handling and index and view replacement. Use current layouts for unrelated tests and keep focused migration fixtures. |
 | `store/schema.sql` and `funding.rs` | The two funding phase columns still require `deprecated` writes. Treat old `payment_anchors`, `funding_progress.turn`, and unused readiness hash, height, latest hash, endpoint, and checkpoint fields as physical cleanup candidates only for a separately justified compatible format change. |
 | `store/evidence/recovery.rs` and `reporting.rs` | `readiness_capacity` duplicates a first-credit write. Check consumers before dropping the write. `readiness_support` still affects dispute handling and `readiness_disputed` is reported. Keep `readiness_requirement`, `readiness_operation`, claim generations, and settlement history. |
+| `store/evidence/recovery.rs::recover_derived_evidence` | Keep recovery of old `evidence_repair` flags and damaged checkpoint or debit data from original authorizations. Preserve history and invalidate stale captures without payment replay. |
+| `store/funding.rs` | Keep the closure test for archives missing a `funding_quote_refreshes` marker. In `recovery_eligibility_uses_bound_closure_not_mutable_diagnostics`, remove the repeated operation ID assertion after the same failed close. Keep diagnostic variations and reopen checks. |
 | `store/direct_swap.rs` and `store.rs` | An absent route defaults to NEAR. `legacy_receive_success` derives earlier success from saved status during mutation and observation. Normalize once if equivalent. Retain disclosure vetoes, completion evidence, missing-table inspection, and old `SyncObservation` fields that may be absent. Never invent a later scan, repeat a quote, or discard refund work. |
 | `store/funding.rs::quote_amounts`, `rotation/near.rs`, and `direct_swap/route.rs` | Preserve accepted mode-less output quotes, optional `quoteWaitingTimeMs` in historical requests, exact-input sizing evidence, deadline normalization, and refund bindings. Separate old decoding from new acceptance only where tests demonstrate equivalence. |
 | `rotation/assignment.rs` and `wallet_cli/preview.rs` | `initial_inventory_target_*` carries the nominal lower bound. Keep it with the maximum fields. Pool and payment generation metadata still supports qualification and restart comparisons. |
@@ -560,7 +580,7 @@ cases and inspect warnings and negative side effects.
 
 ```sh
 make test CARGO_ARGS='--lib'
-make test CARGO_ARGS='--test cli_layout --test cli_contracts --test host_policy --test shutdown --test stdio'
+make test CARGO_ARGS='--test cli_layout --test cli_contracts --test host_policy --test startup --test supervision --test shutdown --test stdio'
 make test CARGO_ARGS='--test network --test network_audit --test relay_policy --test managed --test download_limits --test media --test foreground_capacity'
 make test CARGO_ARGS='--test config --test provider_catalogs --test provider_defaults --test pricing_inspection --test catalog_selection --test routing --test deployment'
 make test CARGO_ARGS='--example provider_updates'
