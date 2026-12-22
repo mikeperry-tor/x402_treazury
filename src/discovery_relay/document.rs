@@ -3,7 +3,7 @@ use super::{SearchRelay, TargetFailure, adapters::TargetRequest, sequence::Contr
 use crate::{
     network::{
         self, HttpPolicy, HttpTransport, IsolationId,
-        acquisition::{self, Failure, FallbackPolicy},
+        acquisition::{self, Failure},
     },
     payment::PaidClient,
 };
@@ -273,7 +273,6 @@ pub(crate) async fn origin(options: &Options) -> Result<Document, Failure> {
         |current, number, maximum| {
             attempts = (number, maximum);
             async move {
-                let policy = FallbackPolicy::BlockingFailures;
                 crate::qualification::check_retry_authority()
                     .await
                     .map_err(Failure::local)?;
@@ -301,7 +300,6 @@ pub(crate) async fn origin(options: &Options) -> Result<Document, Failure> {
                         DocumentStatus(status.as_u16()).into(),
                         status,
                         &headers,
-                        policy,
                     ));
                 }
                 let body = crate::limits::read_unlogged(

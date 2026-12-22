@@ -170,7 +170,6 @@ pub struct PaidClient {
     attempt_capacity: Vec<Arc<crate::network::DiscoveryCapacity>>,
     unavailable: Option<crate::rotation::error::AdmissionError>,
     unavailable_group: Option<UnavailableGroup>,
-    selection: crate::network::SelectionPolicy,
     transport: crate::network::HttpPolicy,
     x402_version: Option<X402Version>,
     public_only: bool,
@@ -332,7 +331,6 @@ impl PaidClient {
             attempt_capacity: Vec::new(),
             unavailable: None,
             unavailable_group: None,
-            selection: crate::network::SelectionPolicy::Participating,
             transport: Default::default(),
             x402_version: None,
             public_only: false,
@@ -359,7 +357,6 @@ impl PaidClient {
             attempt_capacity: Vec::new(),
             unavailable: None,
             unavailable_group: None,
-            selection: crate::network::SelectionPolicy::Participating,
             transport: Default::default(),
             x402_version: None,
             public_only: false,
@@ -387,7 +384,6 @@ impl PaidClient {
             attempt_capacity: Vec::new(),
             unavailable: None,
             unavailable_group: None,
-            selection: crate::network::SelectionPolicy::Participating,
             transport: Default::default(),
             x402_version: None,
             public_only: false,
@@ -515,7 +511,6 @@ impl PaidClient {
         self.initial_price = None;
         self.relay_call = true;
         self.document_relay = None;
-        self.selection = crate::network::SelectionPolicy::Participating;
         self
     }
     /// Existing acquisition gates apply to active attempts, never retry delays.
@@ -541,11 +536,6 @@ impl PaidClient {
             }
         }
         Ok(permits)
-    }
-    #[cfg(test)]
-    pub(crate) fn with_selection(mut self, selection: crate::network::SelectionPolicy) -> Self {
-        self.selection = selection;
-        self
     }
     pub fn with_transport(mut self, transport: crate::network::HttpPolicy) -> Self {
         self.transport = transport;
@@ -1286,7 +1276,7 @@ impl PaidClient {
         candidate: Option<&crate::rotation::manager::PaymentCandidateHandle>,
         payer: Option<&Payer>,
     ) -> std::result::Result<UnsignedStage, crate::network::acquisition::Failure> {
-        use crate::network::acquisition::{self, Failure, FallbackPolicy};
+        use crate::network::acquisition::{self, Failure};
         let identity = if unsigned_only {
             crate::network::IsolationId::discovery(request.url().as_str())
         } else {
@@ -1301,17 +1291,15 @@ impl PaidClient {
         let factory = crate::network::global();
         diagnostics::stage("transport_selection");
         let selected = factory
-            .http_transport(
+            .http_participating(
                 &identity,
                 request.url().as_str(),
                 self.timeout,
                 self.public_only,
                 self.transport,
-                self.selection,
             )
             .map_err(Failure::local)?;
-        let participating_tor = self.selection == crate::network::SelectionPolicy::Participating
-            && factory.policy.mode == crate::network::Mode::Tor;
+        let participating_tor = factory.policy.mode == crate::network::Mode::Tor;
         // Manual writes can act without a payment gate. Only their TLS setup
         // failures retain ordinary recovery; never retry their status/body.
         let response_replay = matches!(request.method().as_str(), "GET" | "HEAD")
@@ -1381,16 +1369,7 @@ impl PaidClient {
                         }
                         .into(),
                     };
-                    let failure = Failure::status(
-                        error.into(),
-                        status,
-                        response.headers(),
-                        if self.relay_call {
-                            FallbackPolicy::RemoteFailures
-                        } else {
-                            FallbackPolicy::BlockingFailures
-                        },
-                    );
+                    let failure = Failure::status(error.into(), status, response.headers());
                     drop(response);
                     drop(cover);
                     drop(attempt_capacity);

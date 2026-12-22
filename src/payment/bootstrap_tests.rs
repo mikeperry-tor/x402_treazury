@@ -456,7 +456,7 @@ async fn participant_help_reads_healthy_origin_while_wallet_store_is_busy() {
 async fn metadata_relays_stay_on_bootstrap_while_api_relay_uses_captured_destination() {
     use crate::{
         discovery_relay::{self, Purpose, document},
-        network::acquisition::{Failure, FallbackPolicy},
+        network::acquisition::Failure,
     };
     let fixture = Fixture::new("1", "1");
     let bootstrap = fixture
@@ -491,7 +491,6 @@ async fn metadata_relays_stay_on_bootstrap_while_api_relay_uses_captured_destina
             anyhow::anyhow!("fixture origin unavailable"),
             reqwest::StatusCode::SERVICE_UNAVAILABLE,
             &reqwest::header::HeaderMap::new(),
-            FallbackPolicy::BlockingFailures,
         )
     };
     let options = document::Options::new(

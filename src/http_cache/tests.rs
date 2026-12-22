@@ -188,7 +188,16 @@ fn config(dir: &Path) -> Config {
     }
 }
 fn client(url: &str) -> reqwest::Client {
-    crate::network::provider_discovery(url, Duration::from_secs(5), Default::default()).unwrap()
+    crate::network::provider_url(url).unwrap();
+    crate::network::global()
+        .http_policy(
+            &crate::network::IsolationId::discovery(url).unwrap(),
+            url,
+            Duration::from_secs(5),
+            false,
+            Default::default(),
+        )
+        .unwrap()
 }
 async fn catalog(url: &str, cfg: &Config) -> Result<serde_json::Value> {
     let mut cfg = cfg.clone();

@@ -678,7 +678,6 @@ async fn prepared_document_needs_origin_eligibility_and_existing_authority_befor
         anyhow::anyhow!("fixture origin blocked"),
         StatusCode::FORBIDDEN,
         &HeaderMap::new(),
-        crate::network::acquisition::FallbackPolicy::BlockingFailures,
     );
     let error = document::fallback(&client, &options, failure)
         .await

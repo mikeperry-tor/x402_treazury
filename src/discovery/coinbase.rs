@@ -158,7 +158,7 @@ async fn origin(
     selected: &Arc<network::HttpTransport>,
     limit: usize,
 ) -> std::result::Result<Value, network::acquisition::Failure> {
-    use network::acquisition::{self, Failure, FallbackPolicy};
+    use network::acquisition::{self, Failure};
     let factory = network::global();
     let acquired = acquisition::run(
         factory,
@@ -199,20 +199,14 @@ async fn origin(
                 if status == reqwest::StatusCode::PAYMENT_REQUIRED {
                     return Err(Failure::validation(error));
                 }
-                return Err(Failure::status(
-                    error,
-                    status,
-                    response.headers(),
-                    FallbackPolicy::RemoteFailures,
-                ));
+                return Err(Failure::status(error, status, response.headers()));
             }
             let bytes =
                 crate::limits::read(response, limit, "Coinbase search", "max_response_bytes")
                     .await
                     .map_err(|error| Failure::body(error.context(facts)))?;
-            parse_response(&bytes).map_err(|error| {
-                Failure::remote_content(error.context(facts), FallbackPolicy::RemoteFailures)
-            })
+            parse_response(&bytes)
+                .map_err(|error| Failure::invalid_remote_content(error.context(facts)))
         },
     )
     .await

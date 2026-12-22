@@ -389,7 +389,7 @@ async fn evicted_transport_handle_finishes_sibling_http2_streams_without_recreat
             Duration::from_secs(3),
             false,
             HttpPolicy::default(),
-            SelectionPolicy::Legacy,
+            SelectionPolicy::Fixed,
         )
         .unwrap();
     let mut held = tokio::task::JoinSet::new();
@@ -420,7 +420,7 @@ async fn evicted_transport_handle_finishes_sibling_http2_streams_without_recreat
             Duration::from_secs(3),
             false,
             HttpPolicy::default(),
-            SelectionPolicy::Legacy,
+            SelectionPolicy::Fixed,
         )
         .unwrap();
     }

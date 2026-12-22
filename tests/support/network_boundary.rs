@@ -79,7 +79,15 @@ async fn direct_public_client_uses_guarded_resolver_and_separate_cache_entries()
     let url = "https://api.example.com/";
     let id = IsolationId::discovery(url).unwrap();
     let _trusted = ctx.http(&id, url, Duration::from_secs(2)).unwrap();
-    let public = ctx.http_public(&id, url, Duration::from_secs(2)).unwrap();
+    let public = ctx
+        .http_policy(
+            &id,
+            url,
+            Duration::from_secs(2),
+            true,
+            HttpPolicy::COMPATIBLE,
+        )
+        .unwrap();
     assert_eq!(
         ctx.http.lock().unwrap().len(),
         2,

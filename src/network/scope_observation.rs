@@ -162,7 +162,7 @@ mod tests {
                 None,
                 false,
                 HttpPolicy::COMPATIBLE,
-                SelectionPolicy::Legacy,
+                SelectionPolicy::Fixed,
             )
             .unwrap();
         NetworkContext::new(NetworkPolicy::default())
@@ -178,7 +178,7 @@ mod tests {
         assert_eq!(
             observations.lock().unwrap().len(),
             before,
-            "legacy and direct constructors do not emit fresh-scope observations"
+            "fixed and direct constructors do not emit fresh-scope observations"
         );
         tokio::task::yield_now().await;
         assert_eq!(

@@ -344,7 +344,7 @@ async fn fixture() {
                 None,
                 false,
                 Default::default(),
-                SelectionPolicy::Legacy,
+                SelectionPolicy::Fixed,
             )
             .unwrap();
     }

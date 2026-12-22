@@ -3,15 +3,6 @@ use super::{HttpTransport, NetworkContext, RetryAfter, SelectionPolicy};
 use reqwest::{StatusCode, header::HeaderMap};
 use std::{future::Future, sync::Arc};
 
-/// Static discovery allows paid fallback on complete non-catalog content (such
-/// as HTML challenge pages). Runtime documents and API reads fall back only on
-/// blocking delivery failures.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FallbackPolicy {
-    RemoteFailures,
-    BlockingFailures,
-}
-
 /// HTTP statuses eligible for paid relay fallback and relay-list advancement.
 /// Broader than `eligible_retry_status` (unsigned fresh-Tor-circuit retries):
 ///
@@ -75,12 +66,7 @@ impl Failure {
         }
     }
 
-    pub fn status(
-        error: anyhow::Error,
-        status: StatusCode,
-        headers: &HeaderMap,
-        _policy: FallbackPolicy,
-    ) -> Self {
+    pub fn status(error: anyhow::Error, status: StatusCode, headers: &HeaderMap) -> Self {
         Self {
             error,
             kind: FailureKind::HttpStatus(status),
@@ -92,12 +78,12 @@ impl Failure {
 
     /// Call only for complete content whose consumer explicitly permits another
     /// acquisition. Invalid runtime documents/output remain terminal validation.
-    pub fn remote_content(error: anyhow::Error, policy: FallbackPolicy) -> Self {
+    pub fn invalid_remote_content(error: anyhow::Error) -> Self {
         Self {
             error,
             kind: FailureKind::RemoteContent,
             retry: false,
-            fallback: policy == FallbackPolicy::RemoteFailures,
+            fallback: true,
             retry_after: None,
         }
     }
@@ -200,18 +186,17 @@ mod tests {
                 if participating {
                     SelectionPolicy::Participating
                 } else {
-                    SelectionPolicy::Legacy
+                    SelectionPolicy::Fixed
                 },
             )
             .unwrap()
     }
 
-    fn status(status: u16, policy: FallbackPolicy) -> Failure {
+    fn status(status: u16) -> Failure {
         Failure::status(
             anyhow::anyhow!("fixture status"),
             StatusCode::from_u16(status).unwrap(),
             &HeaderMap::new(),
-            policy,
         )
     }
 
@@ -228,7 +213,7 @@ mod tests {
                 assert_eq!(current.origin(), initial.origin());
                 assert!(!scopes.contains(&current.scope));
                 scopes.push(current.scope.clone());
-                async { Err::<(), _>(status(503, FallbackPolicy::BlockingFailures)) }
+                async { Err::<(), _>(status(503)) }
             })
             .await;
             assert_eq!(scopes.len(), count);
@@ -237,7 +222,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn direct_override_legacy_and_direct_operations_each_attempt_once() {
+    async fn direct_override_fixed_and_direct_operations_each_attempt_once() {
         for (network, participating, direct_override) in [
             (context(None), true, true),
             (context(None), false, false),
@@ -255,7 +240,7 @@ mod tests {
                 |_, _, max| {
                     calls += 1;
                     assert_eq!(max, 1);
-                    async { Err::<(), _>(status(503, FallbackPolicy::BlockingFailures)) }
+                    async { Err::<(), _>(status(503)) }
                 },
             )
             .await;
@@ -301,7 +286,7 @@ mod tests {
             false,
             |_, number, _| async move {
                 if number == 1 {
-                    Err(status(503, FallbackPolicy::BlockingFailures))
+                    Err(status(503))
                 } else {
                     Ok(())
                 }
@@ -341,37 +326,26 @@ mod tests {
     #[test]
     fn consumer_status_and_content_contracts_are_distinct_from_origin_retries() {
         for code in [400, 403, 408, 429, 500, 502, 503, 504] {
-            let failure = status(code, FallbackPolicy::BlockingFailures);
+            let failure = status(code);
             assert!(failure.retry && failure.fallback, "{code}");
         }
         for code in [
             401, 405, 406, 407, 409, 417, 421, 423, 428, 451, 501, 505, 520,
         ] {
-            for policy in [
-                FallbackPolicy::BlockingFailures,
-                FallbackPolicy::RemoteFailures,
-            ] {
-                let failure = status(code, policy);
-                assert!(!failure.retry && failure.fallback, "{code}");
-            }
+            let failure = status(code);
+            assert!(!failure.retry && failure.fallback, "{code}");
         }
         for code in [200, 204, 206, 302, 402, 404, 410, 422] {
-            for policy in [
-                FallbackPolicy::BlockingFailures,
-                FallbackPolicy::RemoteFailures,
-            ] {
-                let failure = status(code, policy);
-                assert!(!failure.retry && !failure.fallback, "{code}");
-            }
+            let failure = status(code);
+            assert!(!failure.retry && !failure.fallback, "{code}");
         }
-        for policy in [
-            FallbackPolicy::RemoteFailures,
-            FallbackPolicy::BlockingFailures,
+        let invalid = Failure::invalid_remote_content(anyhow::anyhow!("complete invalid JSON"));
+        assert!(!invalid.retry && invalid.fallback);
+        for terminal in [
+            Failure::local(anyhow::anyhow!("authority")),
+            Failure::validation(anyhow::anyhow!("invalid runtime document")),
         ] {
-            assert!(!Failure::local(anyhow::anyhow!("authority")).fallback);
-            let failure = Failure::remote_content(anyhow::anyhow!("complete invalid JSON"), policy);
-            assert!(!failure.retry);
-            assert_eq!(failure.fallback, policy == FallbackPolicy::RemoteFailures);
+            assert!(!terminal.retry && !terminal.fallback);
         }
     }
 
@@ -386,7 +360,6 @@ mod tests {
                 anyhow::anyhow!("fixture unavailable"),
                 StatusCode::SERVICE_UNAVAILABLE,
                 &headers,
-                FallbackPolicy::BlockingFailures,
             );
             async move { if number == 1 { Err(failure) } else { Ok(()) } }
         })
@@ -400,7 +373,6 @@ mod tests {
                 anyhow::anyhow!("fixture unavailable"),
                 StatusCode::SERVICE_UNAVAILABLE,
                 &headers,
-                FallbackPolicy::BlockingFailures,
             );
             async move { Err::<(), _>(failure) }
         })

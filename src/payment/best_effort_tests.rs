@@ -1114,7 +1114,7 @@ async fn coherent_transport_retained_across_cache_eviction_and_unsigned_errors_s
                             None,
                             false,
                             Default::default(),
-                            crate::network::SelectionPolicy::Legacy,
+                            crate::network::SelectionPolicy::Fixed,
                         );
                     }
                     (
@@ -1150,10 +1150,10 @@ async fn coherent_transport_retained_across_cache_eviction_and_unsigned_errors_s
             None,
             false,
             Default::default(),
-            crate::network::SelectionPolicy::Legacy,
+            crate::network::SelectionPolicy::Fixed,
         )
         .unwrap();
-    assert_eq!(pre.selection(), crate::network::SelectionPolicy::Legacy);
+    assert_eq!(pre.selection(), crate::network::SelectionPolicy::Fixed);
     assert_eq!(pre.identity, identity);
     assert_eq!(pre.scope, identity);
 
@@ -1555,7 +1555,7 @@ async fn tor_unsigned_retry_child() {
     //    across ordinals 1, 2, 3, plus exhaustion at 3 attempts, on GET and POST.
     let payer = Payer::new(&format!("{:064x}", 11), SpendPolicy::dollars("1").unwrap()).unwrap();
     let id = IsolationId::evm(&payer.address).unwrap();
-    let legacy_creds = crate::network::global().credentials(&id);
+    let fixed_creds = crate::network::global().credentials(&id);
     let client = PaidClient::new(payer);
 
     for code in [
@@ -1614,8 +1614,8 @@ async fn tor_unsigned_retry_child() {
                         assert!(body.is_empty());
                     }
                     let (user, pass) = captured_credentials(scope);
-                    assert_eq!(user, legacy_creds.0, "canonical owner user stays pinned");
-                    assert_ne!(pass, legacy_creds.1, "participating scope is fresh");
+                    assert_eq!(user, fixed_creds.0, "canonical owner user stays pinned");
+                    assert_ne!(pass, fixed_creds.1, "participating scope is fresh");
                     if i <= fails {
                         assert!(!signed);
                         unsigned_tokens.push(pass);
@@ -1880,7 +1880,7 @@ async fn tor_unsigned_retry_child() {
     }
 
     // 3. No promotion on malformed 402, oversized/invalid output, or failed rendered output;
-    //    other-origin and discovery independence; internal relay stays Legacy single-shot.
+    //    other-origin and discovery independence.
     let other_origin_pre = crate::network::global()
         .http_participating(
             &id,
@@ -2127,31 +2127,6 @@ async fn tor_unsigned_retry_child() {
         .unwrap();
     assert!(Arc::ptr_eq(&disc_pre, &disc_post));
 
-    // 3d. Internal relay client (SelectionPolicy::Legacy) stays single-attempt and uses legacy credentials:
-    let relay_client = PaidClient::new(
-        Payer::new(&format!("{:064x}", 11), SpendPolicy::dollars("1").unwrap()).unwrap(),
-    )
-    .with_selection(SelectionPolicy::Legacy);
-    script_a.observed.lock().unwrap().clear();
-    {
-        let mut steps = script_a.steps.lock().unwrap();
-        steps.clear();
-        steps.push_back(TorStep::Status(StatusCode::SERVICE_UNAVAILABLE, None));
-        steps.push_back(TorStep::Free200(b"unreachable".to_vec()));
-    }
-    assert!(relay_client.execute_response(make_route()).await.is_err());
-    let relay_obs = script_a.observed.lock().unwrap().clone();
-    assert_eq!(
-        relay_obs.len(),
-        1,
-        "Legacy selection relay call makes 1 attempt"
-    );
-    assert_eq!(
-        captured_credentials(&relay_obs[0].0),
-        legacy_creds,
-        "Legacy selection uses deterministic identity token"
-    );
-
     // 4. Interleaved valid 402 with replacement and cache eviction before signing:
     let id_for_hook = id.clone();
     let hook = Arc::new(move || {
@@ -2175,7 +2150,7 @@ async fn tor_unsigned_retry_child() {
                 None,
                 false,
                 Default::default(),
-                SelectionPolicy::Legacy,
+                SelectionPolicy::Fixed,
             );
         }
     });

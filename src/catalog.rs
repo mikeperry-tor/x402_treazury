@@ -1260,8 +1260,7 @@ async fn fetch_catalog_origin(
     gate: Option<&std::sync::Arc<crate::network::DiscoveryCapacity>>,
     phase: Option<&CatalogPhase>,
 ) -> std::result::Result<LoadedCatalog, crate::network::acquisition::Failure> {
-    use crate::network::acquisition::{self, Failure, FallbackPolicy};
-    let policy = FallbackPolicy::RemoteFailures;
+    use crate::network::acquisition::{self, Failure};
     let source = &cfg.spec;
     let id = crate::network::IsolationId::discovery(source).map_err(Failure::local)?;
     let timeout = cfg
@@ -1331,7 +1330,6 @@ async fn fetch_catalog_origin(
                         anyhow::Error::new(error).context(LoadStage::Headers),
                         status,
                         &headers,
-                        policy,
                     ));
                 }
                 let (status, headers, bytes) = read_catalog_body(response, cfg.max_spec_bytes)
@@ -1347,8 +1345,7 @@ async fn fetch_catalog_origin(
                     })?;
                 // Tor I/O is complete; local parsing/cache publication owns no slot.
                 drop(_permit);
-                let document = parse_document(&bytes)
-                    .map_err(|error| Failure::remote_content(error, policy))?;
+                let document = parse_document(&bytes).map_err(Failure::invalid_remote_content)?;
                 let expires = crate::http_cache::advertised_expiry(
                     cfg.catalog_cache_ttl_seconds,
                     std::time::Duration::ZERO,

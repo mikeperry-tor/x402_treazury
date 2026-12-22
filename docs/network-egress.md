@@ -29,12 +29,15 @@ bounds.
   no `User-Agent` header and disable HTTP redirects.
 - **HTTP and gRPC transport caches (`HttpTransport` and `GrpcIndexer`):** Each
   `NetworkContext` keeps separate 256-entry LRU caches for outbound HTTP and
-  gRPC clients, keyed by `SelectionPolicy` (`Legacy` vs. `Participating`),
+  gRPC clients. HTTP cache keys include the selection policy
+  (`SelectionPolicy::Fixed` or `SelectionPolicy::Participating`),
   protocol flags (`allow_http1`, `allow_tls12`), public-destination
   enforcement, Tokio runtime, canonical identity, origin, and exact
-  read-inactivity timeout. The mutex guards only lookup and winner publication,
-  never client construction. Eviction drops only cache ownership; active
-  handles finish in-flight work.
+  read-inactivity timeout. Fixed requests keep the deterministic owner scope
+  for one attempt. Paid clients use participating transports for unsigned
+  requests, including relay requests. The mutex guards lookup and winner
+  publication. Client construction happens outside the lock. Eviction drops
+  cache ownership and active handles finish in-flight work.
 - **Participating Tor scope retries:** In Tor mode, `http_participating` misses
   and `http_candidate` retries derive fresh owner-bound `tor-scope` isolation
   credentials (`IsolationId::fresh_scope`) with separate connection pools.

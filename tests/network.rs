@@ -611,12 +611,16 @@ async fn public_only_tor_uses_remote_dns_and_existing_isolation_without_fallback
     let proxy = Socks::start(BTreeMap::new(), Fault::Refuse).await;
     let context = NetworkContext::new(policy(&proxy)).unwrap();
     let url = "https://api.example.com/openapi.json";
+    let compatible = x402_treazury::network::HttpPolicy {
+        allow_http1: true,
+        allow_tls12: true,
+    };
     for id in [
         IsolationId::discovery(url).unwrap(),
         IsolationId::evm("0x0000000000000000000000000000000000000001").unwrap(),
     ] {
         let client = context
-            .http_public(&id, url, Duration::from_secs(2))
+            .http_policy(&id, url, Duration::from_secs(2), true, compatible)
             .unwrap();
         assert!(client.get(url).send().await.is_err());
         let records = proxy.records.lock().unwrap();
@@ -631,10 +635,12 @@ async fn public_only_tor_uses_remote_dns_and_existing_isolation_without_fallback
     assert_eq!(proxy.records.lock().unwrap().len(), 2);
     assert!(
         context
-            .http_public(
+            .http_policy(
                 &IsolationId::bootstrap(),
                 "https://127.0.0.1/",
-                Duration::from_secs(2)
+                Duration::from_secs(2),
+                true,
+                compatible
             )
             .is_err()
     );

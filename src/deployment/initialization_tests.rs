@@ -262,7 +262,7 @@ sources=[]
 #[tokio::test]
 async fn late_static_wallet_help_uses_bootstrap_metadata_after_catalog_initialization() {
     use crate::discovery_relay::{self, document};
-    use crate::network::acquisition::{Failure, FallbackPolicy};
+    use crate::network::acquisition::Failure;
     use crate::rotation::store::AllocationKind;
     let dir = tempfile::tempdir().unwrap();
     let owner = crate::treasury::Treasury::create(
@@ -335,7 +335,6 @@ async fn late_static_wallet_help_uses_bootstrap_metadata_after_catalog_initializ
             anyhow::anyhow!("fixture origin failed"),
             reqwest::StatusCode::SERVICE_UNAVAILABLE,
             &Default::default(),
-            FallbackPolicy::BlockingFailures,
         ),
     )
     .await

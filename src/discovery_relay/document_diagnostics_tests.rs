@@ -104,7 +104,6 @@ fn speculative_failures_are_debug_and_hidden_at_info() {
         anyhow::anyhow!("PRIVATE_UPSTREAM_PROSE"),
         StatusCode::NOT_FOUND,
         &HeaderMap::new(),
-        FallbackPolicy::BlockingFailures,
     );
     for kind in [
         RequestKind::OpenApiProbe,
