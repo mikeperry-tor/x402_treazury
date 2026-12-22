@@ -1,8 +1,9 @@
 # Dead code and compatibility pruning before release
 
-**Status** - `D` complete and design-reviewed (`016a5556`); ready to begin
-implementation at `T0`. No removal, migration, test change, or implementation
-review has begun. The audit baseline on `deadcode_prune_plan` is
+**Status** - `D` reopened to add pre-squash and post-squash manual cross-LLM
+review pause gates at `I1`, `I2`, and `I3`; awaiting review before starting
+`T0`. No removal, migration, test change, or implementation review has begun.
+The audit baseline on `deadcode_prune_plan` is
 `46a550b5520437b80c9b6f2a02d9409ac59d32cb`.
 
 The project has had no release or non-developer users. Use that opportunity to
@@ -34,25 +35,28 @@ Update the table in place after each boundary or at handoff.
 
 | Phase or item | Target | Commit or ref | Validation | Review | Status |
 | --- | --- | --- | --- | --- | --- |
-| [D](#d-scope-and-decision-rules) | Revise scope and agree on consumers | `016a5556` | Links, anchors, ASCII, diff | Design clean | Done |
+| [D](#d-scope-and-decision-rules) | Revise scope and agree on consumers | `016a5556` | Pending re-check | Design | In progress |
 | [T0](#t0-standalone-fix-for-coverage-selection) | Align coverage list and run filters | - | Pending | Exact SHA | Pending |
 | [T1](#t1-make-test-selection-verifiable-and-share-setup) | Test selection and shared fixtures | - | Pending | Exact SHA | Pending |
 | [T2](#t2-consolidate-test-scenarios) | Consolidate equivalent scenarios | - | Pending | Exact SHA | Pending |
 | [R1](#r1-remove-impossible-dispatch-and-obsolete-diagnostics) | CLI dispatch, scripts, and unused deps | - | Pending | Exact SHA | Pending |
 | [R2](#r2-simplify-unsigned-transport-choices) | Unsigned transport and fallback | - | Pending | Exact SHA | Pending |
 | [A1](#a1-choose-the-supported-server-and-payment-api) | Internal-only lib.rs and dead server or payment paths | - | Pending | Exact SHA | Pending |
-| I1 | T0 through A1 | - | Pending | Integration | Pending |
+| I1a | Pause: pre-squash cross-LLM fixup review (T0 through A1) | - | Pending | Integration and cross-LLM | Pending |
+| I1b | Pause: post-squash cross-LLM clean-branch review (T0 through A1) | - | Pending | Post-squash and cross-LLM | Pending |
 | [P0](#p0-standalone-fix-for-source-refresh-scope) | Validate saved scope before refresh I/O | - | Pending | Exact SHA | Pending |
 | [P1](#p1-normalize-pricing-once) | Pricing declarations, clean break, and DTO | - | Pending | Exact SHA | Pending |
 | [P2](#p2-simplify-names-only-where-bindings-survive) | Selectors, overrides, and saved sources | - | Pending | Exact SHA | Pending |
-| I2 | P0 through P2 | - | Pending | Integration | Pending |
+| I2a | Pause: pre-squash cross-LLM fixup review (P0 through P2) | - | Pending | Integration and cross-LLM | Pending |
+| I2b | Pause: post-squash cross-LLM clean-branch review (P0 through P2) | - | Pending | Post-squash and cross-LLM | Pending |
 | [W0](#w0-standalone-fix-for-store-evidence-verification) | Remove test-only evidence bypass | - | Pending | Exact SHA | Pending |
 | [W1](#w1-remove-refusal-only-shielding-interfaces) | Unsupported shielding entry points | - | Pending | Exact SHA | Pending |
 | [W2](#w2-narrow-financial-interfaces) | Wallet and submission interfaces | - | Pending | Exact SHA | Pending |
 | [W3](#w3-keep-one-store-initialization-path-and-isolate-older-records) | Store initialization and record readers | - | Pending | Exact SHA | Pending |
 | [Q0](#q0-standalone-fix-for-lifecycle-timeout-projection) | Serialize LifecycleJob timed_out field | - | Pending | Exact SHA | Pending |
 | [Q](#q-separate-qualification-history-from-execution) | Qualification and archive readers | - | Pending | Exact SHA | Pending |
-| I3 | W0 through Q and final validation | - | Pending | Integration | Pending |
+| I3a | Pause: pre-squash cross-LLM fixup review (W0 through Q) | - | Pending | Integration and cross-LLM | Pending |
+| I3b | Pause: post-squash cross-LLM clean-branch review (W0 through Q) | - | Pending | Post-squash and cross-LLM | Pending |
 | F | Whole branch and user review | - | Pending | Combined | Pending |
 | C | Move remaining work and remove plan | - | Pending | Cleanup and combined | Pending |
 
@@ -497,7 +501,7 @@ Review against
   `src/` unit tests targeting manager admission below `PaidClient`, preserving
   `test_admission_hook` cancellation, drain, and journal coverage.
 
-**I1 exit criteria (`T0` through `A1`):** Binary, tools, and tests compile,
+**I1 exit criteria (`I1a` and `I1b`, `T0` through `A1`):** Binary, tools, and tests compile,
 executed test counts reconcile (zero silent false passes), `make check-static`
 and `make check-clippy check-compat` pass alongside focused `I1` integration
 targets, CogC and CycC review completes for `R2` and `A1`, and transport,
@@ -714,7 +718,7 @@ selects. Keep today's reservations unless the following comparison passes.
   and keep backups of untracked `.local.toml` files in ignored private storage
   (such as `state/` or `*.backup.local.toml`) rather than `*.local.toml.old`.
 
-**I2 exit criteria (`P0` through `P2`):** `make check-clippy`, `make check-static`,
+**I2 exit criteria (`I2a` and `I2b`, `P0` through `P2`):** `make check-clippy`, `make check-static`,
 and focused `I2` integration targets pass, `P0` source-refresh scope validation
 fails closed before I/O, offline pricing and naming comparisons cover both
 local providers and frozen remote-provider snapshots plus synthetic collision
@@ -1002,7 +1006,7 @@ failing-without-fix regression exercising serialized `Store` output directly.
   [qualification status](../testing.md#qualification-status). Do not change
   private ledgers or imply live acceptance.
 
-**I3 exit criteria (`W0` through `Q`):** `make check` (or valid continuation
+**I3 exit criteria (`I3a` and `I3b`, `W0` through `Q`):** `make check` (or valid continuation
 `make check-default-remaining check-proving check-lifecycle check-codec`,
 re-running `make check-static` whenever `W1` edits `scripts/coverage.sh`) and
 the 15-test `zcash-testutils` verification (confirming module counts `4`, `5`,
@@ -1136,15 +1140,61 @@ make test CARGO_ARGS='--features zcash-regtest --lib treasury::regtest::tor_cons
   `providers/`, `scripts/`, `tools/README.md`, and `tests/`) so no stale
   reference survives outside the primary owning guide. Review its exact SHA.
   Review series defects as `--fixup` commits and separate pre-existing fixes.
-- **I1, I2, and I3.** Review the group and accumulated findings before
-  squashing. I3 requires recovery, state, and evidence parity in addition to
-  the checks above. For substantive Rust and architecture changes compare
-  CogC and CycC with `python3 scripts/complexity.py --base REF` using the
-  agreed base and [complexity discipline](../../tests/COMPLEXITY.md#review-discipline).
-  Review each warning, high-risk unchanged caller, and removed responsibility.
-  Exit with no material findings. Follow the review workflow for the
-  three-round limit, unpublished local fixups, tree parity, post-squash
-  review, and checkpoint updates.
+- **I1, I2, and I3 (two manual cross-LLM review pauses per boundary).**
+  Review the group and accumulated findings before squashing. I3 requires
+  recovery, state, and evidence parity in addition to the checks above. For
+  substantive Rust and architecture changes compare CogC and CycC with
+  `python3 scripts/complexity.py --base REF` using the agreed base and
+  [complexity discipline](../../tests/COMPLEXITY.md#review-discipline).
+  Review each warning, high-risk unchanged caller, and removed responsibility,
+  and follow the review workflow for the three-round limit, unpublished local
+  fixups, tree parity, post-squash review, and checkpoint updates. At each
+  integration boundary (`I1`, `I2`, and `I3`), observe two explicit pauses:
+  1. **Pre-squash pause (`I1a`, `I2a`, and `I3a`):** After local independent
+     boundary review (including complexity review) passes with zero remaining
+     material findings, **stop before squashing** with all `--fixup` and
+     `--fixup=amend` commits still unsquashed. Commit a standalone handoff
+     checkpoint commit (per
+     [planning](../workflows/planning.md#updating-progress-in-place)) recording
+     the provisional reviewed SHAs, fixup SHAs, validation evidence, and prior
+     dispositions, keeping `I1a`, `I2a`, or `I3a` marked `In progress` (with
+     the pending pre-squash cross-LLM review noted in
+     `#### Open findings and next action`). Pause so the user can manually
+     invoke a second cross-LLM review of all accumulated commits and fixups to
+     check for sibling issues and further simplification opportunities. Resolve
+     any resulting material findings as `--fixup` or `--fixup=amend` commits
+     (or standalone `fix(...)` commits for pre-existing bugs), rerun
+     invalidated checks, and pass local review before proceeding.
+  2. **Squash and post-squash pause (`I1b`, `I2b`, and `I3b`):** If zero
+     `--fixup` or `--fixup=amend` commits exist **after** the pre-squash
+     cross-LLM pass clears, skip the squash, local post-squash review, and
+     second pause (recording `I1a` and `I1b`, `I2a` and `I2b`, or `I3a` and
+     `I3b` `Done` as unchanged from the pre-squash pass per
+     [review](../workflows/review.md#local-branch-squashing-and-post-squash-review)).
+     Whenever any `--fixup` or `--fixup=amend` commits exist (from earlier
+     phases, local review, or pre-squash cross-LLM findings), squash those
+     local unpublished fixups into their introducing commits (keeping plan,
+     handoff checkpoint, and standalone fix commits intact), verify empty tree
+     parity (`git diff <pre-squash-HEAD> HEAD`), rerun invalidated checks, and
+     pass local independent post-squash review. Then commit a standalone
+     handoff checkpoint commit that marks `I1a`, `I2a`, or `I3a` `Done`,
+     refreshes the squashed SHAs in `### Execution checkpoints`, and keeps
+     `I1b`, `I2b`, or `I3b` `In progress` (with the pending post-squash
+     cross-LLM review noted in `#### Open findings and next action`), and
+     **pause again** so the user can manually invoke a comprehensive cross-LLM
+     review of the clean squashed branch before starting the next phase group
+     (or `F` after `I3b`). Resolve any material defects from the post-squash
+     cross-LLM review per the post-convergence defect rule in
+     [review](../workflows/review.md#local-branch-squashing-and-post-squash-review):
+     commit `--fixup` (or standalone `fix(...)` for pre-existing bugs), squash
+     local `--fixup` commits into their introducing commits while keeping plan,
+     handoff checkpoint, and standalone fix commits intact, verify empty tree
+     parity before refreshing rewritten SHAs in `### Execution checkpoints`,
+     rerun invalidated checks, pass local independent re-review over the clean
+     diff (within the three-round limit and at-most-one late-stage
+     simplification rule), and re-confirm with the user before advancing. Mark
+     `I1b`, `I2b`, or `I3b` `Done` in the next phase group's first commit (or a
+     standalone checkpoint commit after `I3b`).
 - **F and C.** Review the net diff from the recorded base, prior findings,
   dependent plans, and [writing style](../writing-style.md). Apply the
   unchanged-diff exception only if its requirements hold. Finish user review
