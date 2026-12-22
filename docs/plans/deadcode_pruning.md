@@ -1,0 +1,612 @@
+# Dead code and compatibility pruning before release
+
+**Status** - Proposed for revision. Only the inventory and plan are in scope
+now. No removal, migration, test change, or implementation review has begun.
+The audit baseline on `deadcode_prune_plan` is
+`46a550b5520437b80c9b6f2a02d9409ac59d32cb`.
+
+The project has had no release or non-developer users. Use that opportunity to
+choose a smaller first public interface. Start with unreachable branches and
+duplicated tests. Make explicit decisions about library callers, configuration,
+and tool names before breaking them. Preserve developer wallets and evidence.
+An unreleased binary can still have signed transactions outstanding.
+
+## Agent handoff protocol
+
+Run these read-only commands from the repository root before resuming.
+
+```sh
+git status --short --branch
+git rev-parse HEAD
+git log --oneline 46a550b5520437b80c9b6f2a02d9409ac59d32cb..HEAD
+git diff --stat 46a550b5520437b80c9b6f2a02d9409ac59d32cb..HEAD
+git ls-files docs/plans
+```
+
+Reconcile the table with Git, [planning](../workflows/planning.md), and
+[review](../workflows/review.md). Skip a Done item only if its commits and
+evidence still match. On a new branch record the implementation base and
+intervening changes separately. Refresh invalidated rows and resolve conflicts
+before editing. Use [verification](#verification-and-review) for commands.
+Update the table in place after each boundary or at handoff.
+
+### Execution checkpoints
+
+| Phase or item | Target | Commit or ref | Validation | Review | Status |
+| --- | --- | --- | --- | --- | --- |
+| [D](#d-scope-and-decision-rules) | Revise scope and agree on consumers | - | Pending | Design | Pending |
+| [T1](#t1-make-test-selection-verifiable-and-share-setup) | Test selection and shared fixtures | - | Pending | Exact SHA | Pending |
+| [T2](#t2-consolidate-test-scenarios) | Consolidate equivalent scenarios | - | Pending | Exact SHA | Pending |
+| [R1](#r1-remove-impossible-dispatch-and-obsolete-diagnostics) | CLI dispatch and obsolete diagnostics | - | Pending | Exact SHA | Pending |
+| [R2](#r2-simplify-unsigned-transport-choices) | Unsigned transport and fallback | - | Pending | Exact SHA | Pending |
+| [A1](#a1-choose-the-supported-server-and-payment-api) | Server and client library surface | - | Pending | Exact SHA | Pending |
+| I1 | T1 through A1 | - | Pending | Integration | Pending |
+| [P1](#p1-normalize-pricing-once) | Pricing declarations and authored text | - | Pending | Exact SHA | Pending |
+| [P2](#p2-simplify-names-only-where-bindings-survive) | Selectors, overrides, and saved sources | - | Pending | Exact SHA | Pending |
+| I2 | P1 and P2 | - | Pending | Integration | Pending |
+| [W1](#w1-remove-refusal-only-shielding-interfaces) | Unsupported shielding entry points | - | Pending | Exact SHA | Pending |
+| [W2](#w2-narrow-financial-interfaces) | Wallet and submission interfaces | - | Pending | Exact SHA | Pending |
+| [W3](#w3-keep-one-store-initialization-path-and-isolate-older-records) | Store initialization and record readers | - | Pending | Exact SHA | Pending |
+| [Q](#q-separate-qualification-history-from-execution) | Qualification and archive readers | - | Pending | Exact SHA | Pending |
+| I3 | W1 through Q and final validation | - | Pending | Integration | Pending |
+| F | Whole branch and user review | - | Pending | Combined | Pending |
+| C | Move remaining work and remove plan | - | Pending | Cleanup and combined | Pending |
+
+#### Open findings and next action
+
+- Revisit D before authorizing implementation. Confirm which Rust APIs and
+  developer configurations need support. Decide whether to retire the old Tor
+  measurement experiment and whether selector migration is practical.
+- Keep every conditional item whose replacement cannot meet its acceptance
+  criteria. Record that decision and the reason in its row. Split independent
+  changes into separate commits and add subrows before executing them.
+
+## D. Scope and decision rules
+
+This is a static inventory of tracked first-party code. Reviewers traced Rust
+definitions, callers, constructors, SQL, serialized forms, tests, manifests,
+provider files, scripts, and CI. Searches included compatibility terms, hidden
+commands, defaulted fields, unused-code allowances, low-reference exports,
+fixture names, and repeated blocks. No builds, coverage measurements, live
+probes, private files, or external consumer survey support these findings.
+A missing text reference alone cannot establish that a macro, trait method,
+feature branch, fixture, or public export is dead.
+
+The strongest first cuts are the duplicate capacity fixtures, ignored
+discovery test arguments, unreachable inspection branches, and unused
+transport choices. The largest potential reductions require decisions about
+tool-name reservations and public wallet APIs. Keep the
+[protocol and storage boundaries](#abstractions-worth-preserving) even if
+an application-level alias can go.
+
+Recheck each candidate at the implementation SHA. For example, start with
+the following searches and follow re-exports, generated names, and indirect
+callers. Check Git history for the failure the code originally prevented.
+
+```sh
+git grep -nEi 'legacy|compatib|deprecated|dead_code|migration|hide = true' -- src tests scripts tools
+git grep -nE 'serde\(default|user_version|IF NOT EXISTS' -- src tests/live tools
+git grep -nE 'force_signal|serve_http\(|replace_payer|shield_refund|source_budget_entries' -- src tests tools
+git ls-files -- Cargo.toml Cargo.lock Makefile build.rs .github providers examples scripts tools tests
+```
+
+For each addition record its owner, writer, last reader, proposed deletion,
+remaining invariant, and test here. Distinguish three decisions.
+
+- **Remove or consolidate** when all supported paths have the same outcome.
+  Compare side effects, cancellation, logs, and restart as well as return values.
+- **Decide first** for a change to public behavior. `publish = false` in
+  [Cargo.toml](../../Cargo.toml) still allows path and Git users. Check the
+  binary, integration crates, examples, scripts, downstream checkouts if
+  present, and developer use. Provide the replacement in the same commit.
+- **Keep** a small reader or adapter when it carries a current protocol,
+  security boundary, or recovery obligation. Prefer one current writer and a
+  narrow old reader. Avoid a general migration framework, version registry,
+  second ledger, compatibility switch, new timeout, or resource limit.
+
+### Invariants and related work
+
+Follow [AGENTS.md](../../AGENTS.md#financial-and-network-boundaries) and its
+[guide map](../../AGENTS.md#guides-and-references). These rules apply even
+when an old behavior has no known callers.
+
+- Keep authorization caps, payer ownership, signed bytes, original identities,
+  and liabilities across cancellation, crash, reorg, and restart. Journal
+  before disclosure. Balances are advisory. Preserve one initial funding
+  claim, release rules, and chain and SDK reconciliation. Never infer closure
+  from missing history or restore a second ZEC budget.
+- Preserve Ironwood-only spending, including the narrow saved NEAR deposit
+  exception. Keep read-only inspection, offline recovery, backup, strict version
+  rejection, atomic private writes, and Linux and macOS locking. Preserve
+  `auto_v1_` names, `X402_*` settings, Tor token domains, and valid saved state.
+- Keep strict active parsers, listener-owned registrations, bind before funding,
+  and independent endpoint readiness. Keep central network construction,
+  identity isolation, public destinations, Tor remote DNS, and no direct
+  fallback. Preserve limits, visible truncation, and secret redaction.
+- Use only synthetic offline evidence. No private-state reset or destructive
+  conversion, funded qualification, secret access, new fork, publication,
+  push, merge, or shared history rewrite is authorized here.
+
+Coordinate with the [plan index](../README.md#plans-and-documentation-policy).
+Recheck shared names and schemas before implementation.
+
+| Area | Existing work and boundary |
+| --- | --- |
+| Runtime | [Artifacts](artifact_storage.md) and [subscriptions](deferred/stateless-mcp-subscriptions.md) need output and shutdown ownership. [Cover](deferred/http2_cover_traffic.md) and [Tor reads](deferred/zcash_tor_read_recovery.md) own future transport changes. |
+| Catalogs | Check [pricing](custom-pricing-adapters.md), [discovery](discovery_improvements.md), and [authentication](openapi_authentication.md) for conflicting assumptions. Leave [polling](deferred/polling_tool_support.md) and [bundles](deferred/coinbase_bundles.md) deferred. |
+| Wallets | Reconcile [seed recovery](seed_based_wallet_recovery.md), [sweeping](wallet_merge_sweeping.md), [managed wallets](deferred/managed_wallet_followups.md), and [swap timing](deferred/near_swap_timing_tightening.md) before narrowing APIs or readers. |
+| Tooling | Leave [portability](portability_fixes.md), [release follow-ups](deferred/release_followups.md), [vendor retirement](vendor_retirement.md), [mutation testing](deferred/mutation_testing.md), and [live acceptance](deferred/live_integration_acceptance.md) with their owners. |
+
+## T1. Make test selection verifiable and share setup
+
+First map each test to the contract it can falsify. Record the surviving test
+name for every removed case, including any exact-name parent, coverage selector,
+or documented command. Compare executed cases before and after. Keep separate
+tests when they fail at different boundaries. Avoid a shared test framework.
+
+- `scripts/coverage.sh` lists tests before it adds the execution filters
+  `--exact` for proving and `--ignored --exact` for consensus. A substring
+  match could conceal a stale name. Align selection and execution and test a
+  near miss in `scripts/tests/coverage.sh`. Treat any confirmed false pass as
+  a separate fix with a failing regression. Preserve one named consensus test
+  at a time and all previous reports, including `previous-report`.
+- Compare child launches in `src/payment/best_effort_tests.rs`,
+  `tor_wait_tests.rs`, `relay_retry_tests.rs`, and
+  `src/network/tls_retry_tests.rs`. Where exit
+  success alone is checked, require one executed child. Reuse the assertion
+  in `tests/support/log_capture.rs` where suitable. Keep ignored children,
+  environment markers, cleared environments, coverage forwarding, and
+  deliberate crash exits distinct. Test a misspelled selector.
+- `src/rotation/test_capacity.rs` and `tests/support/capacity.rs` differ only
+  in crate paths. Include one test-only source with local imports. Check
+  `declare_and_allocate!` expansion in both crates, both reserve sizes,
+  `treasury_pair`, and feature builds. Narrow broad `allow(dead_code)` in
+  shared helpers only where every including target uses the same subset.
+- Share the identical Store `fixture` setup in the scheduling and treasury
+  observation tests and separately in the two direct swap modules. Reuse the
+  preparation and submission setup in `rotation/funding/bootstrap_opportunity_tests.rs`
+  and `scheduler_tests.rs`. Preserve distinct quote inputs, deadlines, and the
+  case where credit arrives after preparation and before broadcast.
+- Share `serve_provider` in `tests/{server,media,foreground_capacity,download_limits}.rs`
+  through `tests/support/tls.rs`. Share the capture writer in media and
+  download limit tests. Keep plaintext loopback MCP
+  separate from trusted TLS providers. Share `fixture_network_config` in startup
+  and shutdown tests and the two-block gRPC fixture in `tests/network.rs`.
+  Keep TCP and Unix socket cleanup, identity reuse, remote DNS, and connection
+  counts distinct. Share the accept loop in `tests/support/socks.rs` only if
+  it simplifies both paths.
+- `tests/live/runner/registry_cases.rs` still suppresses dead-code warnings for
+  `Outcome`, `reserve_batch`, `dispatching`, and `finish` pending supervisor
+  integration. `execution.rs` dispatches batches and completion helpers call
+  `finish`. Remove stale allowances and comments. Keep the durable transitions.
+  Use `identity_fixture_child` from `tests/integration_preparation.rs` for the
+  duplicate launcher in `cover_fixture.rs`. Preserve `crash_child` and opt-in
+  Tor fixtures. The shared runner tests execute in `integration_preparation`.
+
+## T2. Consolidate test scenarios
+
+Make each proposed consolidation only after checking the distinct assertions
+below. Update [coverage](../../tests/COVERAGE.md), [startup](../../tests/STARTUP.md),
+[lifecycle](../../tests/LIFECYCLE.md), and [testing](../testing.md) when their
+mappings change. Move behavior-specific test removals with R2, P1, P2, W1,
+W2, or Q so a supported contract never loses its regression first.
+
+- **Payments.** Merge overlapping cap-plus-one and wrong-asset cases in
+  `tests/payments.rs` (`cap_asset_and_network_reject_before_paid_retry` and
+  `mixed_offers_caps_and_invalid_requirements_never_bypass_policy`). Assert
+  one unsigned request and zero signatures for each rejection. Retain wrong
+  network, invalid amounts, cap equality, uncapped spellings, mixed ordering,
+  and positive signing. Keep managed journal effects, manual header secrecy,
+  and signed POST non-replay independent.
+- **Discovery.** Remove ignored `_persistent` from `listeners` and ignored
+  `_lifetime` and `_visibility` from `add` in `src/discovery/tests.rs`. Remove
+  the corresponding placeholders and unnecessary local. Test persistence
+  through the configured registry. Keep `candidate` inputs that serialize
+  those fields, restart, and cross-owner denial. Reuse `seed_netintel` across
+  provider registration and capability tests. Keep racing registration and
+  remote-only cases. Share curated record setup and deferred deployment
+  relay setup while retaining failure, recovery, and warning deduplication.
+- **Providers.** Combine the future-operation loops in `tests/provider_defaults.rs`
+  and `tests/provider_catalogs.rs` using provider-specific expectations for
+  public GET, POST body routing, and opt-in recommendations. Separate one
+  synthetic help behavior from the bundled help availability checks in
+  `added_help_tools_build_offline_without_changing_api_routes`. Keep fixtures
+  for named quirks. Check dynamic paths and provenance before deleting
+  `tests/fixtures/near/confidential-unauthorized.json`. No literal consumer
+  surfaced and `src/rotation/near.rs` synthesizes a 401 with redaction checks.
+  Formatted paths still load the Blockrun and Claw402 snapshots.
+- **Wallets.** Parameterize `tests/funding.rs` setup shared by
+  `ambiguous_submission_never_repeats_and_api_success_cannot_fund_wallet`
+  and `fixture`. Preserve the zero and one scanned-block inputs, process
+  isolation, and submission counts. Reuse the bootstrap and recovery TOML in
+  `tests/cli_contracts.rs` and fork setup in `treasury/lifecycle_tests/birthday.rs`.
+  Keep damaged disclosure, distinct fork heights, scan failure, and reopen.
+- **Qualification.** In `tests/live/runner` reuse `tests::manifest` in
+  `cover_report.rs` and share the dependency setup in `registry_tests.rs`.
+  Preserve separate provider and help-cache failures, tampering, and unattempted
+  cases. In `presets.rs` share reviewed request checks for Arkham and AgentFund
+  while keeping the independent request fixture, required and optional bodies,
+  wire routes, and reserves. Share frozen collection, zero-budget authorization,
+  and preparation in `tests/integration_preparation.rs`. Preserve lock release,
+  exit codes, binding paths, and refusal to replay.
+- **Build tests.** Keep the inventory permutations in
+  `scripts/tests/test_default_targets.py`. Reduce overlapping invalid metadata
+  rows in `test_makefile.py` only where the unit test covers them. Keep malformed
+  JSON and an invalid inventory through Make, exact arguments, stage ordering,
+  and proof that execution stops before running tests.
+
+## R1. Remove impossible dispatch and obsolete diagnostics
+
+- `src/cli.rs` flattens subcommands into `src/main.rs::Args`. Only `Serve`
+  chooses HTTP. The inspection arm inside the HTTP branch of `run_standalone`
+  cannot run through Clap. `run_deployment` returns a qualification snapshot
+  before `load_deployment` can check that flag again. Remove both dead checks.
+  Compute inspection intent once and carry the validated host policy where
+  possible. Preserve early rejection before I/O, token validation at serving,
+  inspection without signing, and parent EOF cancellation. Keep the hidden
+  qualification flags used by `tests/live/runner/execution_session.rs`.
+- `scripts/measure_startup_tor.py::run` still invokes a binary with top-level
+  `--config` and sometimes `--catalog-only`. The current parser requires a
+  subcommand. The script also counts pricing messages absent from `src`.
+  Decide whether the historical binary comparison still has an owner. If
+  retired, remove its dedicated tests and [script entry](../../scripts/README.md).
+  If retained for current builds, test generated arguments against the CLI
+  offline, use structured output, and prove unsigned Tor-only operation with
+  no relay payment or wallet access. Do not substitute a potentially paid warm
+  command. Preserve separate `qualify_tor.py` controls and past measurements.
+- Update [CLI usage](../usage/cli.md), [framework integration](../framework-integration.md),
+  and test commands if they change. Keep documented inspection modes distinct.
+
+## R2. Simplify unsigned transport choices
+
+- All three `PaidClient` constructors in `src/payment.rs` and `for_relay` set
+  `selection` to `Participating`. Only test code changes it. Use the existing
+  participating HTTP constructor with the same identity, policy, deadline
+  semantics, and destination checks. Remove the field, setter, and artificial
+  `with_selection(Legacy)` relay case from `payment/best_effort_tests.rs`.
+  Prove real relay behavior through `discovery_relay/sequence.rs` and
+  `payment/relay_retry_tests.rs`.
+- `src/network/acquisition.rs::Failure::status` ignores `_policy`.
+  `remote_content` receives only `RemoteFailures` from production callers in
+  `catalog.rs` and `discovery/coinbase.rs`. Remove `FallbackPolicy` and the
+  relay-specific status argument in `payment.rs`. Give those two consumers an
+  explicit invalid-content failure constructor. Keep invalid runtime documents,
+  local limits, and validation errors terminal. Remove duplicate policy rows
+  in acquisition tests. Assert which failures retry an unsigned origin, allow
+  a paid relay, honor `Retry-After`, or terminate without more I/O.
+- Retain [network policy](../network-egress.md) and
+  [retry semantics](../architecture.md#unsigned-x402-requests-and-post-retries).
+  Test direct and Tor paths, fresh scopes, cancellation, slow progress, true
+  stalls, and unrelated concurrent work. Never replay a signed request on
+  uncertainty. Preserve independent insufficient-funds traversal and per-wallet
+  challenge, signer, cap, and liability.
+
+## A1. Choose the supported server and payment API
+
+`src/lib.rs` exports many modules. The following are candidates for deliberate
+API reduction. An integration test links the normal library. Move consumers
+first, then narrow visibility or use `cfg(test)` only for unit helpers.
+
+- No in-tree Rust calls surfaced for `server.rs::serve_http` or `force_signal`.
+  If custom shutdown futures are out of scope, retain `serve_http_with_signals`
+  as the single loop. Delete optional signal state, the pending future, and
+  late registration. Exercise graceful drain, second-signal force, and broken
+  connections over HTTP and stdio. Keep accepted work owned on disconnect.
+- Inventory convenience methods `http_app`, `Deployment::load_for_serving`,
+  `load_for_inspection`, `catalog::load_json`, `load_json_discovery`,
+  `Manager::replace_static`, and `fetch_when_ready`. Move callers to the
+  explicit policy, revision, and bounded variants only where defaults are
+  identical. Preserve preflight tools and revision-checked publication.
+  Move fixture-only `McpResponse::mcp_json` from `src/mcp_wire.rs` to test
+  support if its public use ends. Keep bounded JSON and SSE decoding via
+  `response_json` for `tests/live/runner/execution_mcp.rs`.
+- `PaidClient::replace_payer` has in-tree test users. If embedders can replace
+  the whole client, use immutable shared payer ownership and remove static
+  payer lock handling and relay copies made to freeze selection. First test
+  old and new calls overlapping, profile isolation, retained help and import
+  identity, and exact challenge-to-signature ownership. Keep the API if
+  replacement must propagate to existing clones.
+- In `rotation/manager.rs` evaluate `candidate`, `pay`, `pay_with_cover`,
+  `drain_direct_payments`, and the separate `direct_work` owner together.
+  Serving uses `PaidClient` and `pay_with_cover_observed`. Retire the alternate
+  entry only after porting `tests/managed.rs` and cancellation tests to the
+  retained owner. Do not lose drain or journal coverage.
+
+I1 passes when the selected API consumers compile, test counts reconcile, and
+transport, shutdown, cancellation, and payer isolation still hold. Record the
+supported embedding interface in [architecture](../architecture.md).
+
+## P1. Normalize pricing once
+
+1. At the baseline, 23 provider TOMLs use `pricing_key`. Convert bundled
+   declarations to `[pricing]` with `source = "catalog"`, `format = "payment-info"`,
+   the original `key`, no unit override, and `usd_as_usdc = false`. These are
+   the semantics of `PricingConfig::legacy` in `src/pricing/advertised.rs`.
+   Compare effective prices, hints, descriptions, and inspection output
+   offline. Keep nonstandard keys and implicit pricing for non-path catalogs.
+2. Decide whether to reject old TOML after converting examples and providing
+   migration instructions for developer configurations. Prefer one typed
+   value after parsing. Remove dual merging in
+   `src/config.rs` and `Config::effective_pricing` only when composition,
+   conflicts, origins, imports, saved curated providers, and frozen comparison
+   inputs have one unambiguous interpretation. Translate
+   `X402_MCP_GENERIC_PRICING_KEY` at the existing standalone boundary. Keep its
+   precedence and offline `config show` behavior. Reject ambiguous active input.
+3. The baseline has 122 lines matching
+   `^pricing_description = "Cost: .*\[spec` under `providers`. These are review
+   candidates. Compare complete tariffs before removing any prices, including
+   HorizonPulse and other providers with handwritten terms. Remove copied
+   fragments only where the generated text carries the same amount, currency,
+   unit, conditions, and provenance. Then simplify `legacy_listing`,
+   `after_legacy_listed_price`, and old offer matching in
+   `src/catalog/presentation.rs` where no supported inputs need them.
+   Preserve external `pricingMode`, samples, and distinct vendor notes.
+4. Replace obsolete alias rows in `tests/config.rs` and catalog presentation
+   tests with typed inheritance, rejected old input if retired, and distinct
+   amount, unit, and currency cases. Keep `tools/providers/provider_updates.rs`
+   replay of captures without `pricing` and the regression in `update_compare.rs`
+   while historical runs remain comparable.
+
+## P2. Simplify names only where bindings survive
+
+**Highest risk.** An excluded old name can become another source's callable
+tool. A shorter generated name can also change which listener and payer a rule
+selects. Keep today's reservations unless the following comparison passes.
+
+- Trace `selected_operation_base`, `name_selected_operations`,
+  `OperationName.legacy`, `ToolSpec.legacy_name`, `original_bindings`, and
+  `CatalogBuild.legacy_bindings` from `src/catalog.rs` and `catalog/contracts.rs`
+  through `deployment/startup.rs`, `deployment/routing.rs`, listener assembly
+  in `deployment.rs`, `selection_diagnostics.rs`, and `discovery/curated.rs`.
+  Today the compiler reserves uncollapsed names, even for some filtered tools.
+  Only the published name is callable.
+- Compare old and proposed inventories by source, method, path, published name,
+  listener, and resolved wallet. Include help, method and numeric collisions,
+  exact and wildcard filters, exclusions, `recommended_tools`, `send_tools`,
+  overrides, deferred refresh, restored sources, and pinned requests. Exercise
+  missing and newly arriving operations. Require no newly callable excluded
+  operation, ambiguous binding, or silent reassignment. Migrate callers and
+  selectors together. If old configurations cannot be distinguished safely,
+  retain the dual-name check. Otherwise use one collision pass and remove the
+  parallel binding list. Keep POST preference before naming.
+- `src/catalog/overrides.rs` accepts `NAME_body` for notes. StableTravel's
+  `ident_body` names a different field from path `ident`. Prefer keeping this
+  small resolver unless a supported unambiguous body target replaces it.
+  Preserve exact-match precedence, conflict diagnostics, patches, and selected
+  schema paths in provider comparison.
+- `src/discovery/mod.rs` creates server-local candidates with empty targets,
+  default selection, and no base override. `discovery/import.rs` and persisted
+  records still carry these fields and multiple `Visibility` variants. Confine
+  historical decoding to restore if that removes live branching. Keep filter
+  semantics and reject foreign scope. Preserve disabled records, tombstones,
+  revision checks, and inspection and removal without fetching. Never drop a
+  selector or widen registration authority by defaulting a missing field.
+
+I2 requires offline comparisons and regressions in catalog selection, routing,
+discovery restore, provider catalogs, and operator inspection. Update
+[configuration](../configuration.md), [agent sources](../agent-sources.md),
+[provider policy](../../providers/README.md#provider-policy),
+[caveats](../../providers/CAVEATS.md), [maintenance](../provider-updates.md),
+and [examples](../../examples/README.md) with the owning changes.
+
+## W1. Remove refusal-only shielding interfaces
+
+`src/wallet_cli.rs` parses hidden `Action::ShieldRefunds` only to reject it
+via `require_supported_action`. `Treasury::shield_refund` in
+`src/treasury/refunds.rs` always fails. If the targeted diagnostic and Rust
+entry point can retire, remove both and let Clap reject the unknown command.
+Keep `recover-expired`, `recover-unprepared`, and supervised sync. These have
+callers. Preserve the [Ironwood-only policy](../zingo-integration.md#ironwood-only-policy).
+
+- Replace the parse expectation in `wallet_cli/resolution_tests.rs` and remove
+  the obsolete flag row in `tests/cli_contracts.rs`. Keep the executable
+  rejection in `tests/treasury_sync.rs`, asserting no RPC, new journal,
+  changed snapshot, or pending work after reopen. Keep refund-address checks.
+- Retire the stub loop in `treasury/lifecycle_tests/shielding.rs` and the
+  repeated `refunds_run` calls in `treasury/regtest.rs` with the API. The
+  standalone `transparent_refund_shielding_is_unsupported` exercises an
+  offline rejection. Update `scripts/coverage.sh` and
+  [regtest selections](../../tests/REGTEST.md) atomically. Keep consensus,
+  expiry, reorg, Tor, and CLI recovery cases that exercise other paths.
+- In `treasury/lifecycle_tests/refund_addresses.rs` move mixed, TEX, and
+  malformed receiver cases that only reach the stub to the refund binding or
+  preparation code that actually reads them. Assert unchanged saved inputs,
+  no transparent queries, and no unsupported spending or proving. Update
+  [wallet administration](../wallet-cli.md) and [rotation](../wallet-rotation.md).
+
+## W2. Narrow financial interfaces
+
+Review public consumers as in A1. Keep lower-level entry points when they
+exercise a distinct supported contract. Prefer exposing the checked operation
+over retaining a second test-only way to mutate production state.
+
+- `rotation/transaction.rs::SubmissionOutcome::Rejected` has no in-tree
+  producer. `treasury/submission.rs` returns `Accepted` or `Unknown`. Remove
+  the extra variant if external implementers permit. Keep ambiguous submission
+  uncertain. Evaluate folding `TransactionPreparer` into its sole in-tree
+  implementation on `Treasury`. Keep `TransactionSubmission` for real
+  preflight, submit, and lookup behavior and fault injection.
+- Compare `BroadcastTransaction::request` with `request_checked` and
+  `GrpcSubmission`'s fallback preflight. Migrate `tests/submission.rs` to the
+  supported path before collapsing duplicate construction. Keep durable
+  single-use intent, original transaction bytes and identity, checks after
+  awaits, superseded-source reconciliation, and native sends with no provider
+  deadline. Verify cancellation after intent and restart before any retry.
+- In `rotation/store/funding.rs` compare `select_quote_terms` with
+  `select_quote_terms_for_attempt`, `save_funding_quote` and
+  `save_funding_quote_with_target` with `save_funding_quote_for_operation`,
+  and `mark_funding_timeout` with `mark_funding_operation_timeout`. Migrate
+  fixture callers to explicit attempts. Remove optional operation branches
+  only after proving stale operations cannot mutate a successor. Audit
+  `defer_unstarted_preparation`, `defer_funding`, `defer_funding_result`,
+  `funding_source_ready`, and `destination_requirement` with the same rule.
+  Preserve CLI recovery and scheduler health reporting, including `next_poll`.
+- Check `reserve_direct`, `save_direct_status`, `save_native_status`, and
+  `direct_source_status` in `rotation/store/direct_swap.rs` and its send
+  module against their checked callers. Trace the default adapters from
+  `FundingObservations::status_observation` and `credit_observation_until`
+  to `status` and `credit`, and from `FundingBackend::recover_with_policy`
+  to `recover`. If only fixture backends need adapters, simplify them
+  locally. Keep distinct preparation, observation, cancellation, and recovery.
+- `ChainQuery.anchor` in `rotation/base.rs` is empty in Store queries.
+  Wallet captures drive verification, but derived equality still participates
+  in `base/shared.rs::Key`. If retired, remove the redundant synthetic pool
+  anchor pass in `tests/base.rs`. Verify coalescing only for equivalent wallet
+  captures and endpoints. Preserve `ChainView` and resolution anchors, reorg
+  checks, and independent progress for changed captures.
+
+## W3. Keep one Store initialization path and isolate older records
+
+**Proposed consolidation.** `Store::create_with_network` and
+`open_with_network` repeat runtime fields and seven initialization calls in
+`src/rotation/store.rs`. Share construction and ordered setup. Compare
+`schema.sql` with each extension initializer, including direct operations,
+bootstrap demand, preparation, and source reconciliation. Give identical DDL
+one owner only if fresh creation and interrupted initialization remain safe.
+Preserve locks, authentication before upgrade, temporary evidence generations,
+transaction and sync ordering, and reopen reconciliation.
+
+**Keep compatible reads.** The [database contract](../wallet-cli.md#database-schema-and-upgrade-compatibility)
+accepts Store schema 23 and wallet format 45. Several layouts exist within
+schema 23. No schema bump, reset, dropped column, or automatic conversion is
+proposed. Test fresh creation, missing extensions, interrupted setup, read-only
+inspection, backup and restore, repeated writable open, and wrong versions
+without modifying source files on rejection.
+
+| Location | Evidence and disposition |
+| --- | --- |
+| `store/scheduling.rs` | `facts_layout_installed` distinguishes the old scheduling layout. Keep one-time `LEGACY_UNCREDITED` handling and index and view replacement. Use current layouts for unrelated tests and keep focused migration fixtures. |
+| `store/schema.sql` and `funding.rs` | The two funding phase columns still require `deprecated` writes. Treat old `payment_anchors`, `funding_progress.turn`, and unused readiness hash, height, latest hash, endpoint, and checkpoint fields as physical cleanup candidates only for a separately justified compatible format change. |
+| `store/evidence/recovery.rs` and `reporting.rs` | `readiness_capacity` duplicates a first-credit write. Check consumers before dropping the write. `readiness_support` still affects dispute handling and `readiness_disputed` is reported. Keep `readiness_requirement`, `readiness_operation`, claim generations, and settlement history. |
+| `store/direct_swap.rs` and `store.rs` | An absent route defaults to NEAR. `legacy_receive_success` derives earlier success from saved status during mutation and observation. Normalize once if equivalent. Retain disclosure vetoes, completion evidence, missing-table inspection, and old `SyncObservation` fields that may be absent. Never invent a later scan, repeat a quote, or discard refund work. |
+| `store/funding.rs::quote_amounts`, `rotation/near.rs`, and `direct_swap/route.rs` | Preserve accepted mode-less output quotes, optional `quoteWaitingTimeMs` in historical requests, exact-input sizing evidence, deadline normalization, and refund bindings. Separate old decoding from new acceptance only where tests demonstrate equivalence. |
+| `rotation/assignment.rs` and `wallet_cli/preview.rs` | `initial_inventory_target_*` carries the nominal lower bound. Keep it with the maximum fields. Pool and payment generation metadata still supports qualification and restart comparisons. |
+
+Use [wallet rules](../wallet-rotation.md#best-effort-wallet-rules),
+[observation](../wallet-rotation.md#wallet-observation-policy),
+[reconciliation](../wallet-rotation.md#recovery-and-reconciliation-policy),
+and [direct swaps](../configuration.md#direct-swap-control) for acceptance.
+Keep v1 authenticated record bindings and independent codec vectors.
+
+## Q. Separate qualification history from execution
+
+- `src/rotation/store/qualification.rs::read` emits `source_preparations` and
+  `unprepared_archives`. `Store` supplies that snapshot to `validate_state`.
+  In `src/qualification/funding/registry_state.rs`, `validate_source` reaches
+  `source_budget_entries` only if **both** snapshots lack preparations.
+  `retained_unprepared_job` also handles a missing list and phase-only jobs.
+  Trace public callers and baseline versions. If these forms are fixture-only
+  on the execution path, replace old fixtures with current preparation hashes,
+  permit bindings, and archives. Remove the obsolete budget comparison and
+  phase fallback. Reject missing required evidence before dispatch. Keep tests
+  for mixed versions, changed and missing inputs, orphan attempts, released
+  operations, retained jobs, rollback, and zero new authority.
+- `payment_evidence` distinguishes new schema-3 estimates from exact schema-2
+  admissions by `valid_until`. Isolate historical arithmetic in the reader
+  with `src/qualification/balance.rs`. Keep validation of original support,
+  ownership, and exposure. Schema 2 also represents current lifecycle balance
+  observations. Never replace missing evidence with zero. The first proposal
+  in `qualification/funding.rs::reserve_source` remains reporting data.
+- Keep `tests/live/runner/registry.rs` schema-1 read-only reporting separate
+  from schema-2 execution. Keep `observed_manifest` stripping `pricing_checks`
+  only for observations, `registry_baseline.rs` locking and hashes, and
+  `tor/archive.rs` handling older directory names, removed relay settings,
+  and missing NEAR discovery identity. Preserve pinned bytes and authorized
+  destinations. Never import archived policy into a live session.
+- Validate with offline reopen, historical report, archive, tamper, and
+  no-replay tests. Update the [runbook](../../tests/live/INTEGRATION.md),
+  [reference](../../tests/live/INTEGRATION_REFERENCE.md), and
+  [qualification status](../testing.md#qualification-status). Do not change
+  private ledgers or imply live acceptance.
+
+## Abstractions worth preserving
+
+- Keep x402 v1 and v2 protocol handling. `providers/carredge.toml` pins v1.
+  `src/payment/v1.rs` adapts candidate metadata for `x402-chain-eip155` 2.0.2.
+  Retest after an SDK upgrade. Keep receipt header ambiguity checks, v1 body
+  bounds, and v2 `amount` precedence over `maxAmountRequired`.
+- Keep the network factory, deterministic `SelectionPolicy::Legacy` used
+  outside participating requests, and the separate `SocksAuth::Legacy`
+  credential format. Keep per-response gRPC progress, deadline stripping,
+  transparent RPC refusals, and `UnsupportedSapling`. `VolumeMode::ExtraBody`
+  constrains the [cover configuration](../cover-traffic.md). Keep stateless
+  MCP settings, HTTP compatibility options, and binary output limits.
+- Keep catalog projection, typed pricing, strict overrides, provider-specific
+  repairs, operations digests, and handling of unfollowed redirect bodies.
+  Preserve cache key versions, conditional responses, generation checks,
+  and stale-publication protection. Test direct and Tor cache separation.
+- Keep versioned build identity and qualification pins. Keep the complexity
+  helper's grammar adaptations until syntax probes pass without them on a
+  reviewed replacement for `rust-code-analysis` 0.0.25 and Tree-sitter 0.20.9.
+  [Cargo.lock](../../Cargo.lock) pins Zingolib 8.0.0 at
+  `81d799775f11e882896e8710e8af12d6d4d29a41`. Follow the
+  [checkout ledger](../../vendor/README.md#checkout-retirement-tracking)
+  for Hyper, h2, Reqwest, and Pepper. Preserve attribution, verification,
+  `make check-compat`, and the macOS runner. Leave `ci_coverage` trigger
+  retirement to the release plan's main-branch acceptance check.
+
+## Verification and review
+
+Use [selection](../testing.md#selecting-validation-by-change) and
+[validation order](../testing.md#validation-order-and-continuation) with
+[Make entrypoints](../../scripts/README.md). For this proposal check facts,
+local links, heading anchors, ASCII, and `git diff --check` only.
+
+For future implementation run the selected stages sequentially on frozen
+sources. Start with `make check-static` for tooling or broad changes and
+`make check-clippy check-compat` for runtime boundaries. Choose focused
+commands below for changed consumers. Check each filter executes nonzero
+cases and inspect warnings and negative side effects.
+
+```sh
+make test CARGO_ARGS='--lib'
+make test CARGO_ARGS='--test cli_layout --test cli_contracts --test host_policy --test shutdown --test stdio'
+make test CARGO_ARGS='--test network --test network_audit --test relay_policy --test managed --test download_limits --test media --test foreground_capacity'
+make test CARGO_ARGS='--test config --test provider_catalogs --test provider_defaults --test pricing_inspection --test catalog_selection --test routing --test deployment'
+make test CARGO_ARGS='--example provider_updates'
+make test CARGO_ARGS='--test assignment --test base --test rotation --test funding --test submission --test treasury_sync --test wallet_workflow'
+make test CARGO_ARGS='--test integration_preparation'
+```
+
+At I3 run `make check` or continue from still-valid static, Clippy, and
+compatibility results with
+`make check-default-remaining check-proving check-lifecycle check-codec`.
+Record commands, revision, profile, features, counts, and omissions.
+One gap at the baseline merits separate attention. The three feature filters
+in the [Makefile](../../Makefile) omit 15 `zcash-testutils` tests in balances
+(4), fee preview (5), SDK notes (4), and native outputs (2). Clippy compiles
+these cases. Preserve them and verify execution per module when touching
+financial tests. Decide in T1 whether to include them in routine selection.
+
+```sh
+make test CARGO_ARGS='--features zcash-testutils --lib' TEST_ARGS='treasury::balances::tests treasury::fee_preview::tests treasury::notes::tests::sdk treasury::send::native_output_tests --test-threads=1'
+```
+
+Keep Docker consensus runs separate and opt-in. For W1, if available, follow
+[regtest setup](../../tests/REGTEST.md) and run each retained parent alone.
+
+```sh
+make test CARGO_ARGS='--features zcash-regtest --lib treasury::regtest::recovery_cli_lifecycle' TEST_ARGS='--ignored --exact --nocapture --test-threads=1'
+make test CARGO_ARGS='--features zcash-regtest --lib treasury::regtest::tor_consensus_lifecycle' TEST_ARGS='--ignored --exact --nocapture --test-threads=1'
+```
+
+- **D and phase commits.** Commit any revised plan and obtain fresh independent
+  design review before implementation. Each implementation commit includes
+  consumers, regressions, and permanent guide changes. Review its exact SHA.
+  Review series defects as `--fixup` commits and separate pre-existing fixes.
+- **I1, I2, and I3.** Review the group and accumulated findings before
+  squashing. I3 requires recovery, state, and evidence parity in addition to
+  the checks above. For substantive Rust and architecture changes compare
+  CogC and CycC with `python3 scripts/complexity.py --base REF` using the
+  agreed base and [complexity discipline](../../tests/COMPLEXITY.md#review-discipline).
+  Review each warning, high-risk unchanged caller, and removed responsibility.
+  Exit with no material findings. Follow the review workflow for the
+  three-round limit, unpublished local fixups, tree parity, post-squash
+  review, and checkpoint updates.
+- **F and C.** Review the net diff from the recorded base, prior findings,
+  dependent plans, and [writing style](../writing-style.md). Apply the
+  unchanged-diff exception only if its requirements hold. Finish user review
+  before cleanup. Move outstanding work to its owner, verify durable guide
+  links in `AGENTS.md`, remove this plan and its index link unless retained
+  by request, check links and diffs, and independently review the cleanup
+  commit and final combined branch. Keep evidence and financial ledgers intact.
