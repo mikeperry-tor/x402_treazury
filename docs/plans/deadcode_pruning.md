@@ -1,10 +1,9 @@
 # Dead code and compatibility pruning before release
 
-**Status** - `D` reopened to add two standalone pre-existing bug fixes (`P0`
-and `Q0`), factual corrections, future-proofing details, and test safeguards;
-awaiting fresh design review before starting `T0`. No removal, migration, test
-change, or implementation review has begun. The audit baseline on
-`deadcode_prune_plan` is `46a550b5520437b80c9b6f2a02d9409ac59d32cb`.
+**Status** - `D` complete and design-reviewed (`016a5556`); ready to begin
+implementation at `T0`. No removal, migration, test change, or implementation
+review has begun. The audit baseline on `deadcode_prune_plan` is
+`46a550b5520437b80c9b6f2a02d9409ac59d32cb`.
 
 The project has had no release or non-developer users. Use that opportunity to
 choose a smaller first public interface. Start with unreachable branches and
@@ -35,7 +34,7 @@ Update the table in place after each boundary or at handoff.
 
 | Phase or item | Target | Commit or ref | Validation | Review | Status |
 | --- | --- | --- | --- | --- | --- |
-| [D](#d-scope-and-decision-rules) | Revise scope and agree on consumers | `c7b961b9` | Pending re-check | Design | In progress |
+| [D](#d-scope-and-decision-rules) | Revise scope and agree on consumers | `016a5556` | Links, anchors, ASCII, diff | Design clean | Done |
 | [T0](#t0-standalone-fix-for-coverage-selection) | Align coverage list and run filters | - | Pending | Exact SHA | Pending |
 | [T1](#t1-make-test-selection-verifiable-and-share-setup) | Test selection and shared fixtures | - | Pending | Exact SHA | Pending |
 | [T2](#t2-consolidate-test-scenarios) | Consolidate equivalent scenarios | - | Pending | Exact SHA | Pending |
@@ -107,9 +106,9 @@ Update the table in place after each boundary or at handoff.
     commit can render any historical archive) while fixing live runner
     `"phase"` reads and retaining read-only archive readers (`registry.rs`
     schema-1, `tor/archive.rs`, and `payment_evidence` schema-2).
-- **Next action:** Complete fresh independent design review of the updated `D`
-  scope (`P0`, `Q0`, factual corrections, and future-proofing), mark `D`
-  `Done`, and begin `T0`.
+- **Next action:** Begin `T0` (standalone fix for `scripts/coverage.sh`
+  selection and execution filters with failing-without-fix regressions in
+  `scripts/tests/coverage.sh`).
 - Keep every conditional item whose replacement cannot meet its acceptance
   criteria. Record that decision and the reason in its row. Split independent
   changes into separate commits and add subrows before executing them.
@@ -172,8 +171,8 @@ when an old behavior has no known callers.
   exception. Keep read-only inspection, offline recovery, backup, strict version
   rejection, atomic private writes, and Linux and macOS locking. Preserve
   `auto_v1_` names, `X402_*` settings, Tor token domains, and valid saved wallet
-  and financial state (outside the explicit pre-release `P1` clean break for
-  curated `source_registry_file` entries).
+  and financial state (outside the explicit one-time pre-release `P1` and `P2`
+  clean break for `source_registry_file`).
 - Keep strict active parsers, listener-owned registrations, bind before funding,
   and independent endpoint readiness. Keep central network construction,
   identity isolation, public destinations, Tor remote DNS, and no direct
