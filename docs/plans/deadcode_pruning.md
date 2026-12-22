@@ -1,15 +1,16 @@
 # Dead code and compatibility pruning before release
 
-**Status** - `D` complete and design-reviewed (`039a00ec`); ready to begin
-implementation at `T0`. No removal, migration, test change, or implementation
-review has begun. The audit baseline on `deadcode_prune_plan` is
-`46a550b5520437b80c9b6f2a02d9409ac59d32cb`.
+**Status** - `D` reopened to trim duplicated forward summaries and stale
+pre-decision prose; awaiting fresh review before starting `T0`. No removal,
+migration, test change, or implementation review has begun. The audit baseline
+on `deadcode_prune_plan` is `46a550b5520437b80c9b6f2a02d9409ac59d32cb`.
 
 The project has had no release or non-developer users. Use that opportunity to
 choose a smaller first public interface. Start with unreachable branches and
-duplicated tests. Make explicit decisions about library callers, configuration,
-and tool names before breaking them. Preserve developer wallets and evidence.
-An unreleased binary can still have signed transactions outstanding.
+duplicated tests, adopt an internal-only `src/lib.rs`, normalize configuration,
+and verify tool-name bindings before simplifying them. Preserve developer
+wallets and financial evidence. An unreleased binary can still have signed
+transactions outstanding.
 
 ## Agent handoff protocol
 
@@ -34,13 +35,13 @@ Update the table in place after each boundary or at handoff.
 
 | Phase or item | Target | Commit or ref | Validation | Review | Status |
 | --- | --- | --- | --- | --- | --- |
-| [D](#d-scope-and-decision-rules) | Revise scope and agree on consumers | `039a00ec` | Links, anchors, ASCII, diff | Design clean | Done |
+| [D](#d-execution-rules-and-invariants) | Lock scope decisions, execution rules, and invariants | `039a00ec` | Pending re-check | Design | In progress |
 | [T0](#t0-standalone-fix-for-coverage-selection) | Align coverage list and run filters | - | Pending | Exact SHA | Pending |
 | [T1](#t1-make-test-selection-verifiable-and-share-setup) | Test selection and shared fixtures | - | Pending | Exact SHA | Pending |
 | [T2](#t2-consolidate-test-scenarios) | Consolidate equivalent scenarios | - | Pending | Exact SHA | Pending |
 | [R1](#r1-remove-impossible-dispatch-and-obsolete-diagnostics) | CLI dispatch, scripts, and unused deps | - | Pending | Exact SHA | Pending |
 | [R2](#r2-simplify-unsigned-transport-choices) | Unsigned transport and fallback | - | Pending | Exact SHA | Pending |
-| [A1](#a1-choose-the-supported-server-and-payment-api) | Internal-only lib.rs and dead server or payment paths | - | Pending | Exact SHA | Pending |
+| [A1](#a1-adopt-internal-only-librs-and-prune-server-and-payment-paths) | Internal-only lib.rs and dead server or payment paths | - | Pending | Exact SHA | Pending |
 | I1a | Pause: pre-squash cross-LLM fixup review (T0 through A1) | - | Pending | Integration and cross-LLM | Pending |
 | I1b | Pause: post-squash cross-LLM clean-branch review (T0 through A1) | - | Pending | Post-squash and cross-LLM | Pending |
 | [P0](#p0-standalone-fix-for-source-refresh-scope) | Validate saved scope before refresh I/O | - | Pending | Exact SHA | Pending |
@@ -61,103 +62,30 @@ Update the table in place after each boundary or at handoff.
 
 #### Open findings and next action
 
-- **Locked `D` decisions:**
-  - **Internal-only `src/lib.rs` (`A1`, `P2`, `W2`):** `x402_treazury` is a
-    standalone Rust executable (`publish = false`) with no supported external
-    Rust library API; `src/lib.rs` exists only for `src/main.rs`, in-repo
-    `[[example]]` tools (`live_integration`, `provider_updates`, diagnostics),
-    and `tests/`. Focus `A1` and `W2` strictly on deleting dead or duplicate
-    logic, locks, and parallel execution paths (`serve_http` and
-    `force_signal`, `PaidClient::replace_payer` with `openapi_authentication.md`
-    update, `ManagedPool`'s alternate direct-payment path and `ManagedResponse`,
-    `Store::reconcile_pool`'s `complete = true` SQL branch, and redundant
-    zero-external-caller wrappers). Skip pure visibility-churn test
-    relocations and `#[doc(hidden)]` export maintenance. Document the
-    internal-only policy in `src/lib.rs`, `AGENTS.md`, `docs/architecture.md`,
-    `docs/development.md`, and `docs/network-egress.md`. (Grouping the 54
-    top-level `tests/*.rs` binaries to reduce Cargo link time is a separate
-    optional follow-up outside this plan.)
-  - **Tests, scripts, and dependencies (`T1`, `R1`):** Add the 15 omitted
-    `zcash-testutils` tests to `Makefile` and `scripts/coverage.sh` under
-    `CARGO_PROFILE_TEST_OPT_LEVEL=2`; retire `scripts/measure_startup_tor.py`
-    and `scripts/check_live_tor.py` (with their tests); remove unused direct
-    `Cargo.toml` entries `tokio-stream` and `bip0039` (updating
-    `seed_based_wallet_recovery.md`).
-  - **Catalogs and pricing (`P0`, `P1`, `P2`):** Fix pre-existing source
-    refresh scope validation in `P0`. Land `P1` before
-    `custom-pricing-adapters.md` (`CP1`-`CP3`). Use a one-time pre-release
-    clean break for `Config.pricing_key` and `P2` retired `Candidate` fields
-    with `.old` non-destructive archiving for local registries (accepting that
-    a mixed pre-release registry moves generic entries aside with curated ones
-    before v1.0, justified by zero released users, zero financial keys in
-    `source_registry_file`, and three post-v1.0 future-proofing measures:
-    pinned-default persisted `AcceptedProvider` DTO, minimal generic
-    `Candidate` serialization with per-record `sources inspect` isolation, and
-    mixed-registry v1 compatibility vectors). Gate `P2` removal of
-    `legacy_name` and `legacy_bindings` on offline remote-snapshot and
-    synthetic collision comparisons (retain if any criterion fails).
-  - **Wallets and qualification (`W0` through `Q`):** Retire refusal-only
-    `shield-refunds` and always-`None` transparent balance UI fields; remove
-    `SubmissionOutcome::Rejected`, fold `TransactionPreparer` into `Treasury`,
-    and remove `ChainQuery.anchor`; drop `PoolBalances::{orchard, sapling}`
-    while keeping the minimal `PoolBalances { ironwood: Option<u64> }`
-    container for a future post-quantum Ironwood successor pool; fix
-    `LifecycleJob.timed_out` serialization in `Q0`; remove
-    `source_budget_entries`, `max_price_usd`, and `job["phase"]` fallbacks
-    across qualification execution, planning, and `lifecycle*` report readers
-    (no retained archived phase-only ledgers require re-rendering; an earlier
-    commit can render any historical archive) while fixing live runner
-    `"phase"` reads and retaining read-only archive readers (`registry.rs`
-    schema-1, `tor/archive.rs`, and `payment_evidence` schema-2).
-- **Next action:** Begin `T0` (standalone fix for `scripts/coverage.sh`
+- **Next action:** Complete fresh independent review of this plan cleanup,
+  mark `D` `Done`, and begin `T0` (standalone fix for `scripts/coverage.sh`
   selection and execution filters with failing-without-fix regressions in
   `scripts/tests/coverage.sh`).
-- Keep every conditional item whose replacement cannot meet its acceptance
-  criteria. Record that decision and the reason in its row. Split independent
-  changes into separate commits and add subrows before executing them.
 
-## D. Scope and decision rules
+## D. Execution rules and invariants
 
-This is a static inventory of tracked first-party code. Reviewers traced Rust
-definitions, callers, constructors, SQL, serialized forms, tests, manifests,
-provider files, scripts, and CI. Searches included compatibility terms, hidden
-commands, defaulted fields, unused-code allowances, low-reference exports,
-fixture names, and repeated blocks. No builds, coverage measurements, live
-probes, private files, or external consumer survey support these findings.
-A missing text reference alone cannot establish that a macro, trait method,
-feature branch, fixture, or public export is dead.
+Scope decisions are folded directly into each phase below. Follow these rules
+throughout execution:
 
-The strongest first cuts are the duplicate capacity fixtures, ignored
-discovery test arguments, unreachable inspection branches, and unused
-transport choices. The largest potential reductions require decisions about
-tool-name reservations and public wallet APIs. Keep the
-[protocol and storage boundaries](#abstractions-worth-preserving) even if
-an application-level alias can go.
-
-Recheck each candidate at the implementation SHA. For example, start with
-the following searches and follow re-exports, generated names, and indirect
-callers. Check Git history for the failure the code originally prevented.
-
-```sh
-git grep -nEi 'legacy|compatib|deprecated|dead_code|migration|hide = true' -- src tests scripts tools
-git grep -nE 'serde\(default|user_version|IF NOT EXISTS' -- src tests/live tools
-git grep -nE 'force_signal|serve_http\(|replace_payer|shield_refund|source_budget_entries' -- src tests tools
-git ls-files -- Cargo.toml Cargo.lock Makefile build.rs .github providers examples scripts tools tests
-```
-
-For each addition record its owner, writer, last reader, proposed deletion,
-remaining invariant, and test here. Distinguish three decisions.
-
-- **Remove or consolidate** when all supported paths have the same outcome.
-  Compare side effects, cancellation, logs, and restart as well as return values.
-- **Decide first** for a change to public behavior. `publish = false` in
-  [Cargo.toml](../../Cargo.toml) still allows path and Git users. Check the
-  binary, integration crates, examples, scripts, downstream checkouts if
-  present, and developer use. Provide the replacement in the same commit.
-- **Keep** a small reader or adapter when it carries a current protocol,
-  security boundary, or recovery obligation. Prefer one current writer and a
-  narrow old reader. Avoid a general migration framework, version registry,
-  second ledger, compatibility switch, new timeout, or resource limit.
+- **Verify at the implementation SHA:** This inventory came from static code
+  inspection. Before removing any item, recheck direct and indirect callers,
+  macros, trait methods, feature branches, fixtures, and Git history for the
+  failure it originally prevented. Compare side effects, cancellation, logs,
+  and restart behavior as well as return values.
+- **Keep failing conditional cuts:** Keep every conditional item whose
+  replacement cannot meet its acceptance criteria, and record that disposition
+  and reason in its checkpoint row. Split independent changes into separate
+  commits and add subrows before executing them.
+- **Keep small protocol and recovery seams:** Preserve the
+  [protocol and storage boundaries](#abstractions-worth-preserving) even when
+  an application-level alias is removed. Prefer one current writer and a narrow
+  old reader over a general migration framework, version registry, second
+  ledger, compatibility switch, new timeout, or resource limit.
 
 ### Invariants and related work
 
@@ -192,7 +120,7 @@ Recheck shared names and schemas before implementation.
 | Runtime | [Artifacts](artifact_storage.md) and [subscriptions](deferred/stateless-mcp-subscriptions.md) need output and shutdown ownership. [Cover](deferred/http2_cover_traffic.md) and [Tor reads](deferred/zcash_tor_read_recovery.md) own future transport changes. Update [authentication](openapi_authentication.md) in `A1` as `PaidClient::replace_payer` retires so A02 replaces the client or listener instead of mutating a static signer in place. |
 | Catalogs | Land `P1` before [pricing](custom-pricing-adapters.md) (`CP1`-`CP3`) on shared provider TOMLs (`degenscan.toml`, `daedalus/provider.toml`, `nansen.toml`, `horizonpulse.toml`, and `relayshield.toml`) so `custom-pricing-adapters.md` builds on `[pricing]` instead of legacy `pricing_key` and `pricing_description` shapes; coordinate `P1` with [discovery](discovery_improvements.md) on retaining canonical `recommended_tools` in persisted curated settings; coordinate `P2` with [discovery](discovery_improvements.md) on generated-name selectors and `discovery/curated.rs`, and [authentication](openapi_authentication.md) for catalog assumptions. Leave [polling](deferred/polling_tool_support.md) and [bundles](deferred/coinbase_bundles.md) deferred. |
 | Wallets | Update [seed recovery](seed_based_wallet_recovery.md) in `R1` when removing direct `bip0039` from `Cargo.toml` (noting `bip0039` remains transitive via `zingolib`), and reconcile [sweeping](wallet_merge_sweeping.md), [managed wallets](deferred/managed_wallet_followups.md), and [swap timing](deferred/near_swap_timing_tightening.md) before narrowing APIs or readers. |
-| Tooling | Leave [portability](portability_fixes.md), [release follow-ups](deferred/release_followups.md), [vendor retirement](vendor_retirement.md), [mutation testing](deferred/mutation_testing.md) (pins `--lib discovery::tests::permissions`, `--lib rotation::base::tests`, and `--test payments`), and [live acceptance](deferred/live_integration_acceptance.md) with their owners. |
+| Tooling | Leave [portability](portability_fixes.md), [release follow-ups](deferred/release_followups.md), [vendor retirement](vendor_retirement.md), [mutation testing](deferred/mutation_testing.md) (pins `--lib discovery::tests::permissions`, `--lib rotation::base::tests`, and `--test payments`), and [live acceptance](deferred/live_integration_acceptance.md) with their owners. Grouping the 54 top-level `tests/*.rs` binaries to reduce Cargo link time is a separate optional build-speed follow-up outside this plan. |
 
 ## T0. Standalone fix for coverage selection
 
@@ -242,10 +170,10 @@ tests when they fail at different boundaries. Avoid a shared test framework.
   and `scheduler_tests.rs`. Preserve distinct quote inputs, deadlines, and the
   case where credit arrives after preparation and before broadcast.
 - Share `serve_provider` in `tests/{server,media,foreground_capacity,download_limits}.rs`
-  through `tests/support/tls.rs`, and decide whether to also share the identical
-  plaintext `serve(app: Router)` helper duplicated in those same four files
-  through a separate non-TLS loopback helper. Share the capture writer in media
-  and download limit tests. Keep plaintext loopback MCP separate from trusted
+  through `tests/support/tls.rs`, and share the identical plaintext
+  `serve(app: Router)` helper duplicated in those same four files through a
+  separate non-TLS loopback helper if it simplifies all four files. Share the
+  capture writer in media and download limit tests. Keep plaintext loopback MCP separate from trusted
   TLS providers. Share `fixture_network_config` in startup and shutdown tests
   and the two-block gRPC fixture in `tests/network.rs`. Keep TCP and Unix
   socket cleanup, identity reuse, remote DNS, and connection counts distinct.
@@ -270,8 +198,8 @@ tests when they fail at different boundaries. Avoid a shared test framework.
 
 ## T2. Consolidate test scenarios
 
-Make each proposed consolidation only after checking the distinct assertions
-below. Update [coverage](../../tests/COVERAGE.md), [startup](../../tests/STARTUP.md),
+Make each consolidation only after checking the distinct assertions below.
+Update [coverage](../../tests/COVERAGE.md), [startup](../../tests/STARTUP.md),
 [lifecycle](../../tests/LIFECYCLE.md), and [testing](../testing.md) when their
 mappings change. Move behavior-specific test removals with R2, P1, P2, W1,
 W2, or Q so a supported contract never loses its regression first.
@@ -402,19 +330,18 @@ W2, or Q so a supported contract never loses its regression first.
   uncertainty. Preserve independent insufficient-funds traversal and per-wallet
   challenge, signer, cap, and liability.
 
-## A1. Choose the supported server and payment API
+## A1. Adopt internal-only lib.rs and prune server and payment paths
 
-Under the locked `D` decision, `x402_treazury` is a standalone Rust executable
-with **no supported external Rust library API** (`publish = false` in
-[Cargo.toml](../../Cargo.toml)). `src/lib.rs` remains an internal crate shared
-by `src/main.rs`, in-repo `[[example]]` tools (`live_integration`,
-`provider_updates`, `provider_preflight`, `snapshot_spec`,
-`snapshot_agentutility`, `quote_near`, and `diagnose_credit`), and `tests/`.
-Add a top-level `//!` doc comment in `src/lib.rs` stating this internal-only
-boundary, and focus `A1` strictly on removing dead or duplicate logic, locks,
-and parallel execution paths rather than relocating working integration tests
-or maintaining `#[doc(hidden)]` exports solely to shrink `pub` visibility.
-Review against
+`x402_treazury` is a standalone Rust executable with **no supported external
+Rust library API** (`publish = false` in [Cargo.toml](../../Cargo.toml)).
+`src/lib.rs` remains an internal crate shared by `src/main.rs`, in-repo
+`[[example]]` tools (`live_integration`, `provider_updates`,
+`provider_preflight`, `snapshot_spec`, `snapshot_agentutility`, `quote_near`,
+and `diagnose_credit`), and `tests/`. Add a top-level `//!` doc comment in
+`src/lib.rs` stating this internal-only boundary, and focus `A1` strictly on
+removing dead or duplicate logic, locks, and parallel execution paths rather
+than relocating working integration tests or maintaining `#[doc(hidden)]`
+exports solely to shrink `pub` visibility. Review against
 [review decisions](../development.md#review-decisions-and-unfinished-assessments).
 
 - Retain `serve_http_with_signals` as the single HTTP loop and remove
@@ -575,8 +502,10 @@ standalone `fix(...)` commit before `P1`, aligned with
      decoder or offline converter because zero released or non-developer users
      exist, `source_registry_file` holds no wallet keys or financial
      liabilities, `.old` archiving preserves the full SQLite JSON snapshot, and
-     the three future-proofing measures below prevent repeating this break
-     after v1.0. Keep the runtime fail-closed (never auto-deleting or mutating
+     the three future-proofing measures across `P1` and `P2` (the pinned-default
+     persisted DTO and mixed-registry vectors below, plus minimal `Candidate`
+     and `Selection` serialization and per-record `sources inspect` isolation
+     in `P2`) prevent repeating this break after v1.0. Keep the runtime fail-closed (never auto-deleting or mutating
      an incompatible registry); in migration guidance, instruct developers
      while the server is stopped to move the registry file together with its
      SQLite sidecars (`-wal`, `-shm`, `-journal`, and `.owner.lock`) either
@@ -701,8 +630,7 @@ selects. Keep today's reservations unless the following comparison passes.
   fields and multiple `Visibility` variants, and `src/discovery/mod.rs`
   re-exports `Candidate`, `Lifetime`, `Selection`, and `Visibility` under
   `pub mod discovery` (narrow them to `pub(crate)`, as they have zero
-  external-crate callers). Confine historical decoding to restore if that
-  removes live branching, or retire dead `Candidate` fields cleanly under the
+  external-crate callers). Retire dead `Candidate` fields cleanly under the
   one-time pre-release break and omit empty and default fields on `Candidate`
   and `Selection` so generic registrations store only minimal active fields.
   Isolate per-record decoding in `sources inspect` (using existing per-record
@@ -892,7 +820,7 @@ mutate production state.
 
 ## W3. Keep one Store initialization path and isolate older records
 
-**Proposed consolidation.** `Store::create_with_network` and
+**Initialization consolidation.** `Store::create_with_network` and
 `open_with_network` repeat runtime fields and seven initialization calls in
 `src/rotation/store.rs`. Six of those initializers overlap `schema.sql`:
 `evidence::initialize_runtime` (`payment_resolution_history`,
@@ -916,7 +844,7 @@ reconciliation.
 **Keep compatible reads.** The [database contract](../wallet-cli.md#database-schema-and-upgrade-compatibility)
 accepts Store schema 23 and wallet format 45. Several layouts exist within
 schema 23. No schema bump, reset, dropped column, or automatic conversion is
-proposed. Test fresh creation, missing extensions, interrupted setup (between
+included. Test fresh creation, missing extensions, interrupted setup (between
 `SCHEMA` commit and extension initializers), read-only inspection, wrong-key
 rejection with nonempty WAL and rollback journals verifying byte-for-byte
 preservation, backup and restore, repeated writable open, and wrong versions
@@ -1080,11 +1008,11 @@ across financial boundaries.
 
 Use [selection](../testing.md#selecting-validation-by-change) and
 [validation order](../testing.md#validation-order-and-continuation) with
-[Make entrypoints](../../scripts/README.md). For this proposal check facts,
+[Make entrypoints](../../scripts/README.md). For plan-only edits check facts,
 local links, heading anchors, ASCII, and `git diff --check` only.
 
-For future implementation run the selected stages sequentially on frozen
-sources. Start with `make check-static` for tooling or broad changes and
+During implementation run the selected stages sequentially on frozen sources.
+Start with `make check-static` for tooling or broad changes and
 `make check-clippy check-compat` for runtime boundaries. Choose focused
 commands below for changed consumers (note `tests/shutdown.rs` is
 `#![cfg(unix)]` and exercises `serve_http_with_signals` only indirectly via the
