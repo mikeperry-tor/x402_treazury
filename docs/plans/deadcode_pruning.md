@@ -474,11 +474,21 @@ where decisions change.
    - Non-curated dynamic sources (`provider: None`) do not serialize `Config`.
      Only pre-release `source_registry_file` databases (`agent-sources.sqlite`)
      containing curated dynamic sources (`provider: Some(AcceptedProvider)`)
-     require a one-time developer reset and re-registration.
+     require migration. Keep the runtime fail-closed (never auto-deleting or
+     mutating an incompatible registry); in migration guidance, instruct
+     developers while the server is stopped to move `agent-sources.sqlite`
+     together with its SQLite sidecars (`-wal`, `-shm`, `-journal`, and
+     `.owner.lock`) aside (into an `agent-sources.old/` directory or renamed
+     with `.old`, leaving zero stale sidecars at the original path) so an
+     operator or agent can inspect or repair the saved JSON snapshot
+     (`SELECT json FROM snapshot WHERE id=1`) rather than losing it. Keep
+     `.old` backups of untracked local developer TOMLs when converting
+     `pricing_key` to `[pricing]`.
    - No `provider_updates` `capture.json` files are tracked in Git; developers
-     regenerate fresh local captures. Also remove the obsolete
-     `#[serde(default)]` fallback on `Provider.pricing` in
-     `tools/providers/provider_updates.rs` and the inline missing-`pricing`
+     archive any existing local capture directories (such as renaming them
+     `.old`) rather than deleting them before generating fresh local captures.
+     Also remove the obsolete `#[serde(default)]` fallback on `Provider.pricing`
+     in `tools/providers/provider_updates.rs` and the inline missing-`pricing`
      block inside `replay_packets_keep_failed_siblings_and_are_deterministic`
      in `tools/providers/update_compare.rs` (preserving its failed-sibling and
      deterministic-packet assertions).
@@ -583,7 +593,11 @@ selects. Keep today's reservations unless the following comparison passes.
   filter semantics and reject foreign scope. Preserve disabled records,
   tombstones, revision checks, and inspection and removal without fetching.
   Never drop a selector or widen registration authority by defaulting a missing
-  field.
+  field. If a pre-release `source_registry_file` carries retired `Candidate`
+  fields or uncollapsed `exclude_tools` selectors, use the same stopped-state
+  `.old` move (with SQLite sidecars) from `P1` so an operator or agent can
+  inspect or repair it, and keep `.old` copies of untracked local developer
+  TOMLs when migrating uncollapsed selectors.
 
 **I2 exit criteria (`P1` and `P2`):** `make check-clippy`, `make check-static`,
 and focused `I2` integration targets pass, offline pricing and naming
@@ -795,7 +809,10 @@ Keep v1 authenticated record bindings and independent codec vectors.
     `tests/live/runner/planner.rs` (plus `planner_tests.rs`) fall back from
     `max_api_payment_usdc` to legacy `max_price_usd`. Decide in `D` whether to
     remove this on execution and planning paths or retain it for resuming older
-    frozen pins.
+    frozen pins. If legacy execution-path pins or non-preparation snapshots are
+    retired, archive any leftover local pre-release preparation directories
+    aside (`.old`) rather than deleting them before creating a fresh
+    preparation run, without touching completed private financial ledgers.
   - `src/qualification/lifecycle.rs` and `src/qualification/lifecycle_restart.rs`
     still carry legacy `job["phase"]` fallbacks and phase-only fixtures (also
     in `lifecycle_capacity_tests.rs`), and two live runner readers inspect
