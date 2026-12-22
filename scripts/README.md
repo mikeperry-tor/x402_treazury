@@ -177,12 +177,10 @@ cargo clippy --locked -p treazury-complexity --target-dir target --all-targets -
   `make test CARGO_ARGS='--test crypto_vectors'`. Normal tests use committed
   vectors without `uv`.
 - **OpenAPI fixtures:** `make run CARGO_ARGS='--example snapshot_spec -- SOURCE OUTPUT'`.
-- **Tor and startup measurement:** `scripts/qualify_tor.py` (macOS live-Tor
+- **Tor qualification:** `scripts/qualify_tor.py` (macOS live-Tor
   observation; tests via
   `python3 -m unittest discover -s scripts/tests -p test_tor_qualification.py`;
-  see [tests/TOR.md](../tests/TOR.md)) and `scripts/measure_startup_tor.py`
-  (unsigned startup timing and peak RSS; see
-  [tests/STARTUP.md](../tests/STARTUP.md)).
+  see [tests/TOR.md](../tests/TOR.md)).
 
 ## Vendor source verification
 

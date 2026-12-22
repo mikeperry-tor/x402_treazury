@@ -133,8 +133,8 @@ pub struct Serve {
     input: Input,
     #[arg(long)]
     max_api_payment_usdc: Option<String>,
-    #[arg(long, default_value = "stdio", value_parser = ["stdio", "http"])]
-    transport: String,
+    #[arg(long, default_value = "stdio", value_enum)]
+    transport: super::Transport,
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
     #[arg(long, default_value = "8000")]

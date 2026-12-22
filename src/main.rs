@@ -9,7 +9,7 @@ use std::{collections::BTreeMap, time::Duration};
 use x402_treazury::{
     catalog::{self, Config},
     payment::{PaidClient, Payer, SpendPolicy},
-    server::{Server, serve_http_with_signals},
+    server::{Server, host::HostPolicy, serve_http_with_signals},
     shutdown::ShutdownSignals,
 };
 
@@ -18,6 +18,13 @@ mod stdio;
 #[cfg(test)]
 #[path = "main_tests.rs"]
 mod tests;
+
+#[derive(Clone, Copy, Default, PartialEq, clap::ValueEnum)]
+enum Transport {
+    #[default]
+    Stdio,
+    Http,
+}
 
 #[derive(Default)]
 struct Args {
@@ -46,7 +53,7 @@ struct Args {
     max_help_bytes: Option<usize>,
     max_spec_bytes: Option<usize>,
     read_timeout_seconds: Option<f64>,
-    transport: String,
+    transport: Transport,
     host: String,
     port: u16,
     bearer_token: Option<String>,
@@ -246,17 +253,15 @@ async fn run_command(command: cli::Command, matches: &clap::ArgMatches) -> Resul
     }
     validate_meta_arguments(&args, matches, leaf_definition)?;
     ensure!(
-        !args.no_auth || args.transport == "http",
+        !args.no_auth || args.transport == Transport::Http,
         "--no-auth requires --transport http"
     );
     ensure!(
-        (args.allowed_hosts.is_none() && !args.disable_host_check) || args.transport == "http",
+        (args.allowed_hosts.is_none() && !args.disable_host_check)
+            || args.transport == Transport::Http,
         "--allowed-hosts and --disable-host-check require --transport http"
     );
-    x402_treazury::server::host::HostPolicy::new(
-        args.allowed_hosts.clone(),
-        args.disable_host_check,
-    )?;
+    let host_policy = HostPolicy::new(args.allowed_hosts.clone(), args.disable_host_check)?;
     let network_override = args
         .network_config
         .as_deref()
@@ -280,21 +285,19 @@ async fn run_command(command: cli::Command, matches: &clap::ArgMatches) -> Resul
     if let Some(path) = &args.meta_config {
         return run_deployment(&args, &env, path, network_override.as_ref()).await;
     }
-    run_standalone(args, env).await
+    run_standalone(args, env, host_policy).await
 }
 
-async fn run_standalone(args: Args, env: BTreeMap<String, String>) -> Result<()> {
+async fn run_standalone(
+    args: Args,
+    env: BTreeMap<String, String>,
+    host_policy: HostPolicy,
+) -> Result<()> {
     let inspecting = args.list_tools || args.list_tags || args.check || args.route_tool.is_some();
     let policy = standalone_spend_policy(&args, &env)?;
-    let token = if args.transport == "http" {
-        let host_policy = x402_treazury::server::host::HostPolicy::new(
-            args.allowed_hosts.clone(),
-            args.disable_host_check,
-        )?;
-        if inspecting {
-            host_policy.validate_auth_enabled(!args.no_auth)?;
-            None
-        } else {
+    let http = match args.transport {
+        Transport::Stdio => None,
+        Transport::Http => {
             let token = if args.no_auth {
                 None
             } else {
@@ -303,19 +306,13 @@ async fn run_standalone(args: Args, env: BTreeMap<String, String>) -> Result<()>
                     .context("HTTP transport requires X402_MCP_BEARER_TOKEN or --bearer-token; use --no-auth to explicitly disable authentication")?)
             };
             host_policy.validate_auth(token.as_deref())?;
-            token
+            let addresses =
+                x402_treazury::network::listener_addresses(&args.host, args.port).await?;
+            Some((addresses, token))
         }
-    } else {
-        None
-    };
-    let listen = if args.transport == "http" {
-        Some(x402_treazury::network::listener_addresses(&args.host, args.port).await?)
-    } else {
-        None
     };
     let mut cfg = standalone_config(&args, &env).await?;
-    let inspecting_tools = args.list_tools || args.check || args.route_tool.is_some();
-    if !inspecting_tools && !args.list_tags {
+    if !inspecting {
         x402_treazury::provider_status::warn(cfg.name.as_deref().unwrap_or("standalone"), &cfg);
     }
     ensure!(
@@ -363,7 +360,7 @@ async fn run_standalone(args: Args, env: BTreeMap<String, String>) -> Result<()>
         catalog::BUILTIN_TOOL_PREFIX
     );
     let issues = built.issues.clone();
-    let mut tools = match (inspecting_tools, built.tools.is_empty()) {
+    let mut tools = match (inspecting, built.tools.is_empty()) {
         (true, _) => built.complete_strict()?,
         (false, true) => built.complete()?,
         (false, false) => built.tools,
@@ -382,19 +379,19 @@ async fn run_standalone(args: Args, env: BTreeMap<String, String>) -> Result<()>
         return Ok(());
     }
     catalog::enrich_pricing(&cfg, &root.document, &base, &mut tools, None);
-    let server = prepare_standalone_server(&args, &env, cfg, base, tools, policy).await?;
-    if args.transport == "stdio" {
-        serve_standalone_stdio(server).await?;
-    } else {
+    let server = prepare_standalone_server(host_policy, &env, cfg, base, tools, policy)?;
+    if let Some((addresses, token)) = http {
         if args.bearer_token.is_some() {
             tracing::warn!(
                 "Passing the MCP bearer token on the command line exposes it to process inspection; set X402_MCP_BEARER_TOKEN instead"
             );
         }
         let signals = ShutdownSignals::new()?;
-        let listener = tokio::net::TcpListener::bind(listen.as_deref().unwrap()).await?;
+        let listener = tokio::net::TcpListener::bind(addresses.as_slice()).await?;
         tracing::info!(address = %listener.local_addr()?, "MCP listening at /mcp");
         serve_http_with_signals(listener, server, token, signals).await?;
+    } else {
+        serve_standalone_stdio(server).await?;
     }
     Ok(())
 }
@@ -444,8 +441,8 @@ fn standalone_spend_policy(args: &Args, env: &BTreeMap<String, String>) -> Resul
     )
 }
 
-async fn prepare_standalone_server(
-    args: &Args,
+fn prepare_standalone_server(
+    host_policy: HostPolicy,
     env: &BTreeMap<String, String>,
     cfg: Config,
     base: String,
@@ -477,10 +474,7 @@ async fn prepare_standalone_server(
     if let Some(name) = cfg.name {
         server.name = name;
     }
-    server.host_policy = x402_treazury::server::host::HostPolicy::new(
-        args.allowed_hosts.clone(),
-        args.disable_host_check,
-    )?;
+    server.host_policy = host_policy;
     Ok(server)
 }
 
@@ -548,11 +542,7 @@ fn validate_meta_arguments(
 ) -> Result<()> {
     ensure!(
         args.network_config.is_none()
-            || !(args.qualification_snapshot
-                || args.qualification_unsigned
-                || args.qualification_managed
-                || args.qualification_parent_stdin
-                || args.qualification_binding.is_some()),
+            || !(args.qualification_snapshot || args.qualification_parent_stdin),
         "qualification requires network policy in the pinned deployment; --network-config is unavailable"
     );
     if args.meta_config.is_some() {
@@ -691,7 +681,7 @@ async fn load_deployment(
     path: &std::path::Path,
     network_override: Option<&x402_treazury::network::NetworkConfig>,
 ) -> Result<x402_treazury::deployment::Deployment> {
-    if args.list_tags || args.list_tools || args.check || args.qualification_snapshot {
+    if args.list_tags || args.list_tools || args.check {
         x402_treazury::deployment::Deployment::load_for_inspection_with_network(
             path,
             args.all_tools,

@@ -58,7 +58,8 @@ Ironwood Unified Addresses for new quotes. The
 [Ironwood-only policy](../zingo-integration.md#ironwood-only-policy) governs
 Zcash recovery and preservation of accepted journals.
 
-The application uses `bip0039`, and the lockfile includes `bip32` transitively.
+The lockfile includes `bip0039` through `zingolib` and includes `bip32`
+transitively. Add `bip0039` directly when implementing seed recovery.
 Review the `bip32` backend and API before choosing a direct dependency.
 Enabling Alloy's optional mnemonic support
 could add another derivation stack. Do not vendor a dependency merely for this work.

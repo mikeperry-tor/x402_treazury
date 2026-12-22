@@ -66,10 +66,8 @@ zingo-netutils = { git = "https://github.com/zingolabs/zingolib", rev = "81d7997
 zingo-status = { git = "https://github.com/zingolabs/zingolib", rev = "81d799775f11e882896e8710e8af12d6d4d29a41", optional = true }
 pepper-sync = { git = "https://github.com/zingolabs/zingolib", rev = "81d799775f11e882896e8710e8af12d6d4d29a41" }
 shardtree = { version = "0.8.0", default-features = false }
-bip0039 = { version = "0.14" }
 tonic = { version = "0.14", default-features = false }
 tower = { version = "0.5", features = ["util"] }
-tokio-stream = "0.1"
 alloy-primitives = { version = "1.5", features = ["secp256k1"] }
 alloy-signer = "2.0"
 secp256k1 = { version = "0.33", default-features = false, features = ["std", "rand", "recovery"] }
