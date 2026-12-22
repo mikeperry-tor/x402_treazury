@@ -444,7 +444,9 @@ executed test counts reconcile (zero silent false passes), `make check-static`
 and `make check-clippy check-compat` pass alongside focused `I1` integration
 targets, CogC and CycC review completes for `R2` and `A1`, and transport,
 shutdown, cancellation, and payer isolation hold. Record the supported
-embedding interface in [architecture](../architecture.md) and update
+embedding interface in [architecture](../architecture.md), update
+[network egress](../network-egress.md) if `SelectionPolicy` or unsigned
+transport fallback changes, and update
 [development](../development.md#review-decisions-and-unfinished-assessments)
 where decisions change.
 
@@ -472,18 +474,20 @@ where decisions change.
      and experiences a benign one-time cache miss; wallet stores and financial
      evidence do not store `Config` and are unaffected.
    - Non-curated dynamic sources (`provider: None`) do not serialize `Config`.
-     Only pre-release `source_registry_file` databases (`agent-sources.sqlite`)
-     containing curated dynamic sources (`provider: Some(AcceptedProvider)`)
-     require migration. Keep the runtime fail-closed (never auto-deleting or
-     mutating an incompatible registry); in migration guidance, instruct
-     developers while the server is stopped to move `agent-sources.sqlite`
-     together with its SQLite sidecars (`-wal`, `-shm`, `-journal`, and
-     `.owner.lock`) aside (into an `agent-sources.old/` directory or renamed
-     with `.old`, leaving zero stale sidecars at the original path) so an
-     operator or agent can inspect or repair the saved JSON snapshot
-     (`SELECT json FROM snapshot WHERE id=1`) rather than losing it. Keep
-     `.old` backups of untracked local developer TOMLs when converting
-     `pricing_key` to `[pricing]`.
+     Only pre-release `source_registry_file` databases (for example
+     `agent-sources.sqlite` or `toolbox-sources.sqlite`) containing curated
+     dynamic sources (`provider: Some(AcceptedProvider)`) require migration.
+     Keep the runtime fail-closed (never auto-deleting or mutating an
+     incompatible registry); in migration guidance, instruct developers while
+     the server is stopped to move the registry file together with its SQLite
+     sidecars (`-wal`, `-shm`, `-journal`, and `.owner.lock`) either into an
+     `.old/` directory or with `.old` placed before each sidecar suffix
+     (`<db>.old`, `<db>.old-wal`, `<db>.old-shm`, `<db>.old-journal`,
+     `<db>.old.owner.lock`), leaving zero stale sidecars at the original path
+     so `sqlite3` still pairs WAL and journal files when an operator or agent
+     inspects or repairs `SELECT json FROM snapshot WHERE id=1`. Keep `.old`
+     backups of untracked local developer TOMLs when converting `pricing_key`
+     to `[pricing]`.
    - No `provider_updates` `capture.json` files are tracked in Git; developers
      archive any existing local capture directories (such as renaming them
      `.old`) rather than deleting them before generating fresh local captures.
@@ -604,6 +608,7 @@ and focused `I2` integration targets pass, offline pricing and naming
 comparisons cover both local providers and frozen remote-provider snapshots
 plus synthetic collision regressions, and the persisted `source_registry_file`
 DTO compatibility vector passes. Update [configuration](../configuration.md),
+[configuration usage](../usage/configuration.md),
 [agent sources](../agent-sources.md),
 [provider policy](../../providers/README.md#provider-policy),
 [caveats](../../providers/CAVEATS.md), [maintenance](../provider-updates.md),
@@ -666,8 +671,10 @@ callers. Preserve the [Ironwood-only policy](../zingo-integration.md#ironwood-on
   (`Treasury::refund_address`, `Store::require_funding_source_binding`,
   `Store::require_supported_source`, and `Store::saved_funding_refund_address`).
   Assert unchanged saved inputs, no transparent queries, and no unsupported
-  spending or proving. Update [wallet administration](../wallet-cli.md) and
-  [rotation](../wallet-rotation.md).
+  spending or proving. Update [wallet administration](../wallet-cli.md),
+  [CLI usage](../usage/cli.md), [rotation](../wallet-rotation.md), and
+  [Zingo integration](../zingo-integration.md) where `shield-refunds` or
+  transparent balance output changes.
 - Decide in `D` whether to remove `SnapshotBalances::confirmed_transparent` and
   `pending_transparent` (`src/treasury/balances.rs`,
   `src/wallet_cli/output.rs`), which are always `None` in production yet print
@@ -734,14 +741,16 @@ mutate production state.
   `Treasury::allocate_capacity_kind`, plus narrowing `Store::save_sync_status`
   from `pub` to `pub(crate)` and keeping or removing the existing
   `#[cfg(test)] pub(crate)` `Store::payment_chain_query` helper. Retiring
-  `reconcile_pool` can also eliminate
-  the `complete = true` branch in `apply_chain_view`.
+  `reconcile_pool` can also eliminate the `complete = true` branch in
+  `apply_chain_view`.
 - `ChainQuery.anchor` in `rotation/base.rs` is empty in Store queries.
   Wallet captures drive verification, but derived equality still participates
   in `base/shared.rs::Key`. If retired, remove the redundant synthetic pool
   anchor pass in `tests/base.rs`. Verify coalescing only for equivalent wallet
   captures and endpoints. Preserve `ChainView` and resolution anchors, reorg
-  checks, and independent progress for changed captures.
+  checks, and independent progress for changed captures. Update
+  [architecture](../architecture.md), [development](../development.md#review-decisions-and-unfinished-assessments),
+  and [rotation](../wallet-rotation.md) if public financial APIs narrow.
 
 ## W3. Keep one Store initialization path and isolate older records
 
@@ -786,7 +795,9 @@ Use [wallet rules](../wallet-rotation.md#best-effort-wallet-rules),
 [observation](../wallet-rotation.md#wallet-observation-policy),
 [reconciliation](../wallet-rotation.md#recovery-and-reconciliation-policy),
 and [direct swaps](../configuration.md#direct-swap-control) for acceptance.
-Keep v1 authenticated record bindings and independent codec vectors.
+Keep v1 authenticated record bindings and independent codec vectors. Update
+[wallet administration](../wallet-cli.md) and [rotation](../wallet-rotation.md)
+if `wallet status --json` fields (`PoolBalances`) or Store behavior change.
 
 ## Q. Separate qualification history from execution
 
@@ -809,10 +820,12 @@ Keep v1 authenticated record bindings and independent codec vectors.
     `tests/live/runner/planner.rs` (plus `planner_tests.rs`) fall back from
     `max_api_payment_usdc` to legacy `max_price_usd`. Decide in `D` whether to
     remove this on execution and planning paths or retain it for resuming older
-    frozen pins. If legacy execution-path pins or non-preparation snapshots are
-    retired, archive any leftover local pre-release preparation directories
-    aside (`.old`) rather than deleting them before creating a fresh
-    preparation run, without touching completed private financial ledgers.
+    frozen pins. Because `live_integration prepare` already creates each new
+    run under a fresh `run_id`, keep any `registry.sqlite`-recorded evidence
+    directories at their original paths; if legacy execution-path pins or
+    non-preparation snapshots are retired, only move unrecorded or abandoned
+    local directories aside as `.old` (rather than deleting them), without
+    touching completed private financial ledgers.
   - `src/qualification/lifecycle.rs` and `src/qualification/lifecycle_restart.rs`
     still carry legacy `job["phase"]` fallbacks and phase-only fixtures (also
     in `lifecycle_capacity_tests.rs`), and two live runner readers inspect
@@ -958,8 +971,12 @@ make test CARGO_ARGS='--features zcash-regtest --lib treasury::regtest::tor_cons
 
 - **D and phase commits.** Commit any revised plan and obtain fresh independent
   design review before implementation. Each implementation commit includes
-  consumers, regressions, and permanent guide changes. Review its exact SHA.
-  Review series defects as `--fixup` commits and separate pre-existing fixes.
+  consumers, regressions, and permanent guide changes; when removing a config
+  option, CLI command, or public API, search across all maintained docs
+  (`README.md`, `README_ADVANCED.md`, `docs/`, `examples/`, `providers/`,
+  `scripts/`, and `tests/*.md`) so no stale reference survives outside the
+  primary owning guide. Review its exact SHA. Review series defects as
+  `--fixup` commits and separate pre-existing fixes.
 - **I1, I2, and I3.** Review the group and accumulated findings before
   squashing. I3 requires recovery, state, and evidence parity in addition to
   the checks above. For substantive Rust and architecture changes compare
