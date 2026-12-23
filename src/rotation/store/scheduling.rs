@@ -453,12 +453,12 @@ impl Store {
         if changed == 1 {
             let streak = if completed { 0 } else { streak };
             tx.execute("INSERT INTO funding_health(job_id,error_streak) VALUES(?1,?2) ON CONFLICT(job_id) DO UPDATE SET error_streak=excluded.error_streak",params![job,streak])?;
-        }
-        if completed {
-            tx.execute(
-                "UPDATE funding_health SET timed_out=0 WHERE job_id=?1",
-                [job],
-            )?;
+            if completed {
+                tx.execute(
+                    "UPDATE funding_health SET timed_out=0 WHERE job_id=?1",
+                    [job],
+                )?;
+            }
         }
         tx.commit()?;
         Ok(())

@@ -343,7 +343,10 @@ swap.
   reserve after `swap_timeout_seconds`. The first broadcast sets the clock in
   `funding_health.started_at`. For older records without that time, the first
   stall check persists the earliest saved provider observation or the current
-  time in `funding_health.started_at` so stall age survives restarts. The group
+  time in `funding_health.started_at` so stall age survives restarts. Only
+  the current operation can clear a completed job's timeout when publishing
+  observation health. A callback for an archived operation leaves the
+  successor unchanged. The group
   can have up to `max_unresolved_stalled_swaps` automatic releases awaiting
   settlement. A late Base credit on an uncredited wallet, conclusive expiry or
   refund of all outstanding attempts, or manual acknowledgment frees room for

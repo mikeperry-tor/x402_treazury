@@ -4217,6 +4217,22 @@ mod completion_tests {
         assert!(unchanged.quoted && current.quoted);
         assert_eq!(current.next_poll, 0);
         assert!(current.last_error.is_none());
+
+        // Completion can precede the current owner's final health publication.
+        store
+            .mark_funding_operation_timeout(&job.id, &current.operation_id)
+            .unwrap();
+        store.db.execute("UPDATE funding_jobs SET state='COMPLETE', completion_outcome='SUCCESS', readiness_requirement='1' WHERE id=?1", [&job.id]).unwrap();
+        let before = store.db.total_changes();
+        store
+            .record_funding_observation_health(&job.id, &job.operation_id, 1, 1, None)
+            .unwrap();
+        assert_eq!(store.db.total_changes(), before);
+        assert!(store.funding_job(&job.id).unwrap().unwrap().timed_out);
+        store
+            .record_funding_observation_health(&job.id, &current.operation_id, 1, 1, None)
+            .unwrap();
+        assert!(!store.funding_job(&job.id).unwrap().unwrap().timed_out);
     }
 
     #[test]
