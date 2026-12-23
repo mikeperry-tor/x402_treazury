@@ -1999,7 +1999,14 @@ fn observation_disclosure(
     };
     let count = count.unwrap_or(1);
     Ok((
-        Some(if expired { "EXPIRED" } else { status }.into()),
+        Some(
+            if expired && status != "CONFIRMED" {
+                "EXPIRED"
+            } else {
+                status
+            }
+            .into(),
+        ),
         if status == "PREPARED" && valid {
             count
         } else {
@@ -2092,10 +2099,15 @@ impl Store {
     }
 
     pub fn operation(&self, id: &str) -> Result<OperationStatus> {
-        let (facts, submission, attempts): (String, String, i64) = self.db.query_row(
-            "SELECT facts,CASE WHEN EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=o.id) THEN 'EXPIRED' ELSE submission END,attempts FROM treasury_operations o WHERE id=?1",
-            [id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
-        ).optional()?.context("operation metadata missing")?;
+        let (facts, submission, attempts, expired): (String, String, i64, bool) = self
+            .db
+            .query_row(
+                "SELECT facts,submission,attempts,EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=o.id) FROM treasury_operations o WHERE id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?
+            .context("operation metadata missing")?;
         ensure!(attempts >= 0, "invalid source disclosure count");
         ensure!(
             matches!(
@@ -2109,6 +2121,11 @@ impl Store {
             ),
             "invalid source disclosure status"
         );
+        let submission = if expired && submission != "CONFIRMED" {
+            "EXPIRED".into()
+        } else {
+            submission
+        };
         Ok(OperationStatus {
             operation_id: id.to_owned(),
             facts: self.decoded_operation_facts(id, &facts)?,

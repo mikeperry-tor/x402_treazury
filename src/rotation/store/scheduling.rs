@@ -297,8 +297,11 @@ impl Store {
             WHERE (j.quote IS NOT NULL AND NOT(typeof(j.provider_success)='integer' AND j.provider_success!=0))
                OR EXISTS(SELECT 1 FROM funding_recovery r WHERE r.job_id=j.job_id AND r.operation_id=j.operation_id AND r.quote IS NOT NULL)
             UNION ALL SELECT r.job_id,r.operation_id FROM funding_recovery r WHERE r.quote IS NOT NULL AND (EXISTS(SELECT 1 FROM outgoing x WHERE x.id=r.operation_id) OR EXISTS(SELECT 1 FROM treasury_operations t WHERE t.id=r.operation_id)) AND NOT(typeof(r.provider_success)='integer' AND r.provider_success!=0) AND (NOT(typeof(r.provider_failed)='integer' AND r.provider_failed!=0) OR EXISTS(
-             SELECT 1 FROM source_disposition_history h JOIN treasury_operations t ON t.id=h.id
-             WHERE h.id=r.operation_id AND h.submission='EXPIRED' AND t.submission='CONFIRMED'))
+             SELECT 1 FROM treasury_operations t
+             WHERE t.id=r.operation_id AND t.submission='CONFIRMED'
+               AND (EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=t.id)
+                    OR EXISTS(SELECT 1 FROM source_disposition_history h
+                              WHERE h.id=t.id AND h.submission='EXPIRED'))))
              AND NOT(typeof(r.provider_refunded)='integer' AND r.provider_refunded!=0)
              AND NOT EXISTS(SELECT 1 FROM funding_progress j WHERE j.job_id=r.job_id AND j.operation_id=r.operation_id))
             SELECT CAST(x.job_id AS BLOB),hex(x.operation_id),x.operation_id,f.rowid

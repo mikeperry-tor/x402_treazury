@@ -170,3 +170,73 @@ fn malformed_exposure_is_unknown_only_for_affected_wallet_without_repair() {
         json!(null)
     );
 }
+
+#[test]
+fn confirmed_operation_status_wins_over_stale_expiry_row() {
+    let (_dir, mut store) = current();
+    let job_id: String = store
+        .db
+        .query_row(
+            "SELECT id FROM funding_jobs ORDER BY rowid LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE funding_progress SET operation_id='operation' WHERE job_id=?1",
+            [&job_id],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE treasury_operations SET submission='CONFIRMED', attempts=1 WHERE id='operation'",
+            [],
+        )
+        .unwrap();
+    let revision = store.snapshot().unwrap().0;
+    store.save_snapshot(revision, b"later").unwrap();
+    store.db.execute_batch("PRAGMA query_only=ON").unwrap();
+    let changes = store.db.total_changes();
+    assert!(!store.reserve_expiry_refresh_needed("operation").unwrap());
+    let report = read_status(&store.db, store.network).unwrap();
+    assert_eq!(report.treasury_operations[0].submission, "CONFIRMED");
+    let job = report
+        .funding_jobs
+        .iter()
+        .find(|job| job.id == job_id)
+        .unwrap();
+    assert_eq!(job.source_status.as_deref(), Some("CONFIRMED"));
+    let lifecycle = store.qualification_lifecycle().unwrap();
+    let lifecycle_job = lifecycle["funding_jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|job| job["id"] == job_id)
+        .unwrap();
+    assert_eq!(lifecycle_job["source_status"], "CONFIRMED");
+    assert_eq!(lifecycle["source_operations"][0]["submission"], "CONFIRMED");
+    assert_eq!(
+        store.operation("operation").unwrap().submission,
+        "CONFIRMED"
+    );
+    assert_eq!(
+        store.source_observation("operation").unwrap(),
+        Some(("CONFIRMED".into(), 1))
+    );
+    assert_eq!(
+        store.observation_operation("operation").unwrap().submission,
+        "CONFIRMED"
+    );
+    assert_eq!(
+        store
+            .funding_facts(&job_id, "operation")
+            .unwrap()
+            .source_submission
+            .as_deref(),
+        Some("CONFIRMED")
+    );
+    assert_eq!(store.db.total_changes(), changes);
+}

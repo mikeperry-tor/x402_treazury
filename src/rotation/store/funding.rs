@@ -1911,11 +1911,13 @@ fn destination_obligation_pending_with_evidence(
 fn archived_source_reconfirmed(db: &Connection, operation: &str) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(
-            SELECT 1 FROM source_disposition_history h
-            JOIN treasury_operations t ON t.id=h.id
-            JOIN funding_recovery r ON r.operation_id=h.id
-            WHERE h.id=?1 AND h.submission='EXPIRED' AND t.submission='CONFIRMED'
-              AND NOT EXISTS(SELECT 1 FROM funding_progress j WHERE j.operation_id=h.id)
+            SELECT 1 FROM treasury_operations t
+            JOIN funding_recovery r ON r.operation_id=t.id
+            WHERE t.id=?1 AND t.submission='CONFIRMED'
+              AND (EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=t.id)
+                   OR EXISTS(SELECT 1 FROM source_disposition_history h
+                             WHERE h.id=t.id AND h.submission='EXPIRED'))
+              AND NOT EXISTS(SELECT 1 FROM funding_progress j WHERE j.operation_id=t.id)
         )",
         [operation],
         |row| row.get(0),
@@ -5676,6 +5678,11 @@ mod completion_tests {
 
     #[test]
     fn reconfirmed_failed_archive_resumes_status_and_credit_observation() -> Result<()> {
+        check_reconfirmed_failed_archive(false)?;
+        check_reconfirmed_failed_archive(true)
+    }
+
+    fn check_reconfirmed_failed_archive(stale_expiry: bool) -> Result<()> {
         use crate::rotation::near::SwapStatus;
 
         let (_dir, mut store, original) = fixture();
@@ -5706,9 +5713,16 @@ mod completion_tests {
         };
         assert!(store.retirement_eligible(&original.pool_id, &original.wallet_id)?);
         assert!(!observe_credit(&mut store)?);
-        store.confirm_spend(&original.operation_id)?;
-        assert!(observe_credit(&mut store)?);
+        if stale_expiry {
+            store.db.execute(
+                "UPDATE treasury_operations SET submission='CONFIRMED' WHERE id=?1",
+                [&original.operation_id],
+            )?;
+        } else {
+            store.confirm_spend(&original.operation_id)?;
+        }
         assert!(!store.retirement_eligible(&original.pool_id, &original.wallet_id)?);
+        assert!(observe_credit(&mut store)?);
         store.db.execute(
             "UPDATE pools SET name=X'FF' WHERE id=?1",
             [&original.pool_id],

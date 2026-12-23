@@ -242,7 +242,7 @@ pub(super) fn read_operations(db: &Connection) -> Result<Vec<OperationStatus>> {
     })?;
     rows.map(|row| -> Result<OperationStatus> {
         let (operation_id, facts, submission, attempts, expired) = row?;
-        let submission = if expired {
+        let submission = if expired && submission != "CONFIRMED" {
             "EXPIRED".into()
         } else {
             submission

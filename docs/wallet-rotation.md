@@ -488,12 +488,19 @@ remain available for observation.
   finite inclusive consensus expiry (40 blocks pre-NU7, 120 post-NU7), and one
   completed canonical tip scan beyond expiry plus configured depth; the SDK
   releases expired pending spend links automatically.
+  A saved confirmation takes precedence over an older expiry record. If a
+  reorg removes confirmation for an unresolved source, the Store archives
+  the old expiry evidence and reopens the original transaction unless the new
+  scan proves expiry.
 - **Archived swap observation:** After a replacement attempt opens a fresh
   operation ID, archived accepted NEAR requests retain independent exact-ID
   status polling (`DEBUG` while unresolved). A late `SUCCESS` on an archived
   attempt fulfills the initial claim and prevents undisclosed replacement
   broadcasts without closing an already-disclosed replacement's source
   liability.
+  If Zcash confirms a superseded source after the swap reported `FAILED`,
+  status and credit checks resume even before the Store archives the old
+  expiry record. Pending delivery prevents wallet retirement.
 - **No per-job recovery cutoff:** Replacement requires safe original source
   closure, an unconsumed claim, and enabled funding authority. Malformed
   advisory counters, unknown status labels, or unreadable polling timestamps
