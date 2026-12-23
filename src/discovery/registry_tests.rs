@@ -65,6 +65,114 @@ async fn endpoint_files_restore_independently_and_ephemeral_sibling_disappears()
 }
 
 #[tokio::test]
+async fn registry_crash_journals_recover_only_after_acceptance() {
+    for (wal, valid) in [(false, false), (true, false), (false, true), (true, true)] {
+        let source = crate::private_fs::tempdir().unwrap();
+        let path = source.path().join("writer.sqlite");
+        drop(store::Store::open(&path, &[]).unwrap());
+        let db = rusqlite::Connection::open(&path).unwrap();
+        if wal {
+            db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+                .unwrap();
+        }
+        db.execute(
+            "INSERT INTO snapshot VALUES(1,?1)",
+            [if valid {
+                r#"{"generation":1,"records":{}}"#
+            } else {
+                r#"{"generation":1,"records":{"00000000-0000-0000-0000-000000000001":{"retired":true}}}"#
+            }],
+        )
+        .unwrap();
+        if !wal {
+            db.execute_batch("BEGIN IMMEDIATE; DELETE FROM snapshot;")
+                .unwrap();
+            db.cache_flush().unwrap();
+        }
+        let frozen = crate::private_fs::tempdir().unwrap();
+        let sidecar = if wal {
+            "writer.sqlite-wal"
+        } else {
+            "writer.sqlite-journal"
+        };
+        let files = ["writer.sqlite", "writer.sqlite.owner.lock", sidecar];
+        for file in files {
+            let mut copy = crate::private_fs::create_file(&frozen.path().join(file)).unwrap();
+            std::io::copy(
+                &mut std::fs::File::open(source.path().join(file)).unwrap(),
+                &mut copy,
+            )
+            .unwrap();
+        }
+        let contents = || files.map(|file| std::fs::read(frozen.path().join(file)).ok());
+        let before = contents();
+        assert!(!before[2].as_ref().unwrap().is_empty());
+        let registry = frozen.path().join("writer.sqlite");
+        // Stopped inspection must recover hot rollback journals privately and
+        // inspect WAL registries without creating -shm or mutating originals,
+        // even when .owner.lock is read-only (0o400).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                frozen.path().join("writer.sqlite.owner.lock"),
+                std::fs::Permissions::from_mode(0o400),
+            )
+            .unwrap();
+        }
+        let reader =
+            crate::private_fs::open_file(&frozen.path().join("writer.sqlite.owner.lock"), false)
+                .unwrap();
+        fs2::FileExt::try_lock_shared(&reader).unwrap();
+        let inspected = store::inspect(&registry).unwrap();
+        drop(reader);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                frozen.path().join("writer.sqlite.owner.lock"),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+        }
+        assert_eq!(inspected["generation"], 1);
+        if valid {
+            assert_eq!(inspected["sources"], serde_json::json!([]));
+        } else {
+            assert_eq!(
+                inspected["sources"][0]["tools_error"],
+                "saved_record_invalid"
+            );
+        }
+        assert!(
+            contents() == before,
+            "stopped inspection changed {sidecar} or its database"
+        );
+        assert!(!frozen.path().join("writer.sqlite-shm").exists());
+        let configured = with_registry(listeners(), Some(registry.clone()));
+        if valid {
+            let _manager = open(configured).await.unwrap();
+            assert_eq!(store::inspect(&registry).unwrap()["generation"], 1);
+            continue;
+        }
+        let error = open(configured).await.err().unwrap();
+        assert!(
+            error.to_string().contains("corrupt source registry"),
+            "{error:#}"
+        );
+        assert!(
+            contents() == before,
+            "rejection changed {sidecar} or its database"
+        );
+        assert!(!frozen.path().join("writer.sqlite-shm").exists());
+        let after_rejection = store::inspect(&registry).unwrap();
+        assert_eq!(after_rejection, inspected);
+        assert!(contents() == before);
+        assert!(!frozen.path().join("writer.sqlite-shm").exists());
+    }
+}
+
+#[tokio::test]
 async fn foreign_endpoint_file_is_rejected_without_changing_saved_inputs() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("writer.sqlite");

@@ -13,6 +13,12 @@ impl ExclusiveLock {
         Ok(Self { file, owner })
     }
 
+    // Share the unlock guard, but never expose a reader as proof of ownership.
+    pub(crate) fn try_reader(file: File, owner: &'static str) -> io::Result<impl Drop> {
+        FileExt::try_lock_shared(&file)?;
+        Ok(Self { file, owner })
+    }
+
     #[cfg(test)]
     pub(crate) fn try_clone(&self) -> io::Result<File> {
         self.file.try_clone()
