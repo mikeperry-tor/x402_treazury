@@ -75,11 +75,6 @@ Update the table in place after each boundary or at handoff.
 
 - **Next action** - Pause for the user's cross-LLM review of
   `46a550b5..HEAD`. Keep F open and wait for user confirmation before C.
-- **Separate privacy limitation** - The qualification file checks in
-  `src/qualification.rs` and `tests/live/runner/files.rs` verify the owner
-  and permission bits without inspecting macOS ACLs. This predates the
-  journal fix. The shared sidecar helper checks ACLs but lacks the
-  effective user check required here.
 
 #### F review summary
 
@@ -135,6 +130,12 @@ Update the table in place after each boundary or at handoff.
   integration preparation tests with nine ignored
   (`target/pruning-f-race-unlink-green.log`). The earlier full run
   predates this standalone change.
+- **Qualification ACLs** - Additional macOS ACL checks for qualification
+  files are outside this plan. The runner and supervised process check
+  ownership and permission bits. An inherited ACL could grant additional
+  access. Review did not demonstrate exposure in a typical private
+  directory. The journal fix preserves these checks. Shared private storage
+  retains its [macOS ACL protections](../development.md#portability).
 
 #### I3 review summary
 
