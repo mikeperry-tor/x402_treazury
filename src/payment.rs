@@ -1770,9 +1770,37 @@ fn insufficient_funds(headers: &reqwest::header::HeaderMap) -> bool {
     {
         return false;
     }
-    let decoded = |name: &str| -> Option<serde_json::Value> {
-        serde_json::from_slice(&STANDARD.decode(headers.get(name)?.as_bytes()).ok()?).ok()
-    };
+    // Deserialize the fields that authorize a retry directly. A JSON Value
+    // would silently keep the last of two conflicting fields. Sellers may
+    // include additional metadata that does not participate in this decision.
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Settlement {
+        success: bool,
+        error_reason: String,
+        network: String,
+        #[serde(rename = "transaction")]
+        _transaction: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Verification {
+        #[serde(rename = "x402Version")]
+        _version: X402Version,
+        error: String,
+        #[serde(rename = "accepts")]
+        _accepts: Vec<Value>,
+    }
+    fn decoded<T: serde::de::DeserializeOwned>(
+        headers: &reqwest::header::HeaderMap,
+        name: &str,
+    ) -> Option<T> {
+        let bytes = STANDARD.decode(headers.get(name)?.as_bytes()).ok()?;
+        // Serde also accepts positional arrays for structs. Require a JSON object.
+        if !bytes.trim_ascii_start().starts_with(b"{") {
+            return None;
+        }
+        serde_json::from_str(std::str::from_utf8(&bytes).ok()?).ok()
+    }
     // A receipt describes settlement of this signed attempt. A simultaneous
     // challenge cannot override success, another failure or an unreadable receipt.
     if let Some(name) = receipts
@@ -1784,18 +1812,12 @@ fn insufficient_funds(headers: &reqwest::header::HeaderMap) -> bool {
         } else {
             "eip155:8453"
         };
-        return decoded(name).is_some_and(|v| {
-            v["success"] == false
-                && v["errorReason"] == "insufficient_funds"
-                && v["network"] == network
-                && v["transaction"].is_string()
+        return decoded::<Settlement>(headers, name).is_some_and(|v| {
+            !v.success && v.error_reason == "insufficient_funds" && v.network == network
         });
     }
-    decoded("payment-required").is_some_and(|v| {
-        (v["x402Version"] == 1 || v["x402Version"] == 2)
-            && v["error"] == "insufficient_funds"
-            && v["accepts"].is_array()
-    })
+    decoded::<Verification>(headers, "payment-required")
+        .is_some_and(|v| v.error == "insufficient_funds")
 }
 
 #[cfg(test)]
