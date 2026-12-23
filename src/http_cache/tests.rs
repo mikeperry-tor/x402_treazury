@@ -20,6 +20,48 @@ fn headers(values: &[(&str, &str)]) -> HeaderMap {
         .collect()
 }
 #[test]
+fn cache_first_open_waits_for_creator_descriptor_close() {
+    let dir = crate::private_fs::tempdir().unwrap();
+    let creator = CACHE_CREATE.lock().unwrap();
+    let path = dir.path().join("discovery-v1.sqlite");
+    let file = crate::private_fs::create_file(&path).unwrap();
+    let (send, recv) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let root = dir.path();
+        let worker = scope.spawn(move || {
+            send.send(()).unwrap();
+            let db = open(root).unwrap();
+            db.execute_batch("BEGIN IMMEDIATE").unwrap();
+            send.send(()).unwrap();
+            db
+        });
+        recv.recv().unwrap();
+        // A sibling must not take SQLite locks while the creator can release them.
+        let early = recv.recv_timeout(Duration::from_millis(100));
+        drop(file);
+        drop(creator);
+        let _writer = worker.join().unwrap();
+        assert!(matches!(
+            early,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        crate::private_fs::assert_writer_excluded(&path);
+    });
+}
+
+#[test]
+fn cache_reopen_preserves_other_connections_writer_lock() {
+    let dir = crate::private_fs::tempdir().unwrap();
+    let mut writer = open(dir.path()).unwrap();
+    let tx = writer
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    let _reader = open(dir.path()).unwrap();
+    crate::private_fs::assert_writer_excluded(&dir.path().join("discovery-v1.sqlite"));
+    tx.commit().unwrap();
+}
+
+#[test]
 fn private_http_freshness_and_validators() {
     let m = |h: &[(&str, &str)]| Metadata::from_headers(&headers(h), Duration::ZERO, None);
     assert!(m(&[]).is_none());

@@ -760,6 +760,10 @@ fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(move || tracing::dispatcher::with_default(&dispatch, work))
 }
 
+// The first creator publishes a private inode before it closes its descriptor.
+// A sibling must not acquire SQLite locks until that close has completed.
+static CACHE_CREATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn open(directory: &Path) -> Result<Connection> {
     match crate::private_fs::create_dir(directory) {
         Ok(()) => (),
@@ -773,14 +777,18 @@ fn open(directory: &Path) -> Result<Connection> {
         Err(error) => return Err(error),
     }
     let path = directory.join("discovery-v1.sqlite");
-    match crate::private_fs::create_file(&path) {
-        Ok(_) => (),
+    let creation = {
+        let _guard = CACHE_CREATE.lock().unwrap_or_else(|e| e.into_inner());
+        crate::private_fs::create_file(&path).map(drop)
+    };
+    match creation {
+        Ok(()) => (),
         Err(error)
             if error
                 .downcast_ref::<std::io::Error>()
                 .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) =>
         {
-            crate::private_fs::open_file(&path, true)?;
+            crate::private_fs::check_sqlite_database(&path)?;
         }
         Err(error) => return Err(error),
     }
@@ -788,7 +796,10 @@ fn open(directory: &Path) -> Result<Connection> {
         let sidecar = directory.join(format!("discovery-v1.sqlite{suffix}"));
         crate::private_fs::check_sqlite_sidecar(&sidecar)?;
     }
-    let db = Connection::open(path)?;
+    let db = Connection::open_with_flags(
+        directory.canonicalize()?.join("discovery-v1.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
     db.busy_timeout(Duration::from_secs(2))?;
     let page_size: i64 = db.query_row("PRAGMA page_size", [], |r| r.get(0))?;
     let page_count: i64 = db.query_row("PRAGMA page_count", [], |r| r.get(0))?;
