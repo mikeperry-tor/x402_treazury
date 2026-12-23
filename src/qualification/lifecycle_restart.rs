@@ -10,6 +10,17 @@ pub enum Checkpoint {
     SubmittedDeposit,
 }
 
+/// Only current snapshots are eligible for an operational restart.
+pub fn missed(funding: &Value, checkpoint: Checkpoint) -> bool {
+    funding["complete"] != false
+        || funding["timed_out"] != false
+        || funding["credit_recorded"] != false
+        || !funding["provider_outcome"].is_null()
+        || funding["source_status"] == "EXPIRED"
+        || (matches!(checkpoint, Checkpoint::QueuedRefill)
+            && (funding["quoted"] != false || !funding["source_status"].is_null()))
+}
+
 fn selected<'a>(
     state: &'a Value,
     pool: &str,

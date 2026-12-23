@@ -263,6 +263,10 @@ bytes, quotes, or upstream prose).
 - Service during refill requires both observations to record
   `timed_out` as false. Missing or malformed timeout evidence leaves the
   observation incomplete.
+- The submitted deposit checkpoint requires one broadcast or confirmed
+  submission before provider outcome, credit, completion, or timeout.
+  Refill readiness requires completion, recorded credit, an undisputed
+  `READY` reserve, and one confirmed source submission.
 - **Refill observation window:** Bounded by the manifest's remaining phase,
   run, and window deadlines (never lowering balances, forcing promotion, or
   artificially delaying funding).

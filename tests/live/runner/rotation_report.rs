@@ -32,7 +32,7 @@ pub(crate) fn refill_ready(state: &Value, pool: &str, job: &str, generation: u64
         .find(|j| j["id"] == job)
         .context("replacement job disappeared")?;
     ensure!(job["pool_id"] == pool, "refill job changed pool");
-    if job["phase"] != "COMPLETE" {
+    if job["complete"] != true || job["credit_recorded"] != true || job["source_status"] != "CONFIRMED" || job["timed_out"] != false {
         return Ok(false);
     }
     let wallet = selected["addresses"]
@@ -542,13 +542,16 @@ mod tests {
     fn fixture() -> Fixture {
         let phase:Phase=serde_json::from_value(json!({"id":"rotation","window":"w","cases":["d","s"],"pools":["pool"],"required":true,"scenario":{"kind":"rotation","refill_slots":1,"rounds":[{"pool":"pool","expected_price_usdc":"0.000010","depletion_cases":["d"],"service_cases":["s"]}]}})).unwrap();
         let before = json!({"schema_version":2,"treasury_id":"t","pools":[{"id":"p","name":"pool","generation":0,"addresses":[wallet("a",1,"ACTIVE","0"),wallet("b",2,"READY","100")],"reserve_claims":[{"slot":"small","enabled":true,"generation":4,"wallet_id":"b","destination_ready":true}]}],"funding_jobs":[],"source_operations":[]});
-        let after = json!({"schema_version":2,"treasury_id":"t","pools":[{"id":"p","name":"pool","generation":0,"addresses":[wallet("a",1,"RETAINED","0"),wallet("b",2,"ACTIVE","90"),wallet("c",3,"ALLOCATED","0")],"reserve_claims":[{"slot":"small","enabled":true,"generation":5,"wallet_id":"c","destination_ready":false}]}],"funding_jobs":[{"id":"j","pool_id":"p","wallet_id":"c","recipient":format!("0x{:040x}",3),"target":"100","operation_id":"op","phase":"ALLOCATED","timed_out":false}],"source_operations":[]});
+        let after = json!({"schema_version":2,"treasury_id":"t","pools":[{"id":"p","name":"pool","generation":0,"addresses":[wallet("a",1,"RETAINED","0"),wallet("b",2,"ACTIVE","90"),wallet("c",3,"ALLOCATED","0")],"reserve_claims":[{"slot":"small","enabled":true,"generation":5,"wallet_id":"c","destination_ready":false}]}],"funding_jobs":[{"id":"j","pool_id":"p","wallet_id":"c","recipient":format!("0x{:040x}",3),"target":"100","operation_id":"op","complete":false,"quoted":false,"source_status":null,"credit_recorded":false,"provider_outcome":null,"timed_out":false}],"source_operations":[]});
         let observation = json!({"session":"session","pool":"p","pool_name":"pool","observed_micros":10,"state":before,"balances":{"schema_version":2,"block_height":12,"block_hash":format!("0x{:064x}",1),"wallets":{"a":balance("0"),"b":balance("100")},"unresolved":{}}});
         let start = json!({"phase":"rotation","round":0,"request":"request","estimate":x402_treazury::qualification::depletion_estimate(&observation,"10",1).unwrap()});
         let mut ready = after.clone();
         ready["pools"][0]["addresses"][2] = wallet("c", 3, "READY", "100");
         ready["pools"][0]["reserve_claims"][0]["destination_ready"] = json!(true);
-        ready["funding_jobs"][0]["phase"] = json!("COMPLETE");
+        ready["funding_jobs"][0]["complete"] = json!(true);
+        ready["funding_jobs"][0]["credit_recorded"] = json!(true);
+        ready["funding_jobs"][0]["source_status"] = json!("CONFIRMED");
+        ready["funding_jobs"][0]["quoted"] = json!(true);
         ready["source_operations"] =
             json!([{"operation_id":"op","submission":"CONFIRMED","attempts":1}]);
         let mut events = vec![
@@ -622,8 +625,7 @@ mod tests {
             .iter_mut()
             .find(|e| e["kind"] == "application_receipt" && e["detail"]["case"] == "s")
             .unwrap();
-        receipt["detail"]["receipt"]["lifecycle"]["state"]["funding_jobs"][0]["phase"] =
-            json!("COMPLETE");
+        receipt["detail"]["receipt"]["lifecycle"]["state"]["funding_jobs"][0]["complete"] = json!(true);
         let result = phase_result(
             &phase,
             &fast,
@@ -741,8 +743,7 @@ mod tests {
             .iter_mut()
             .find(|e| e["kind"] == "application_receipt" && e["detail"]["case"] == "peer")
             .unwrap();
-        receipt["detail"]["receipt"]["lifecycle"]["state"]["funding_jobs"][0]["phase"] =
-            json!("COMPLETE");
+        receipt["detail"]["receipt"]["lifecycle"]["state"]["funding_jobs"][0]["complete"] = json!(true);
         let result = phase_result(
             &phase,
             &events,
@@ -800,7 +801,7 @@ mod tests {
         estimate["pools"][0]["addresses"][2]["balance_estimate_atomic"] = json!("0");
         assert!(refill_ready(&estimate, "p", "j", 0).unwrap());
         let mut pending = state.clone();
-        pending["funding_jobs"][0]["phase"] = json!("VERIFYING_CREDIT");
+        pending["funding_jobs"][0]["complete"] = json!(false);
         assert!(!refill_ready(&pending, "p", "j", 0).unwrap());
     }
     #[test]

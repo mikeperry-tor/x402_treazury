@@ -872,7 +872,7 @@ fn rotation_fixture() -> Fixture {
 fn rotation_states(treasury: &str) -> (Value, Value) {
     let wallet = |id, n, role| json!({"id":id,"address":format!("0x{n:040x}"),"role":role,"target":"2000000","destination_recorded":role!="ALLOCATED"});
     let before = json!({"schema_version":2,"treasury_id":treasury,"pools":[{"id":"p","name":"pool","generation":0,"addresses":[wallet("a",1,"ACTIVE"),wallet("b",2,"READY")],"reserve_claims":[{"slot":"small","enabled":true,"generation":0,"wallet_id":"b","destination_ready":true}]}],"funding_jobs":[],"source_operations":[]});
-    let after = json!({"schema_version":2,"treasury_id":treasury,"pools":[{"id":"p","name":"pool","generation":0,"addresses":[wallet("a",1,"RETAINED"),wallet("b",2,"ACTIVE"),wallet("c",3,"ALLOCATED")],"reserve_claims":[{"slot":"small","enabled":true,"generation":1,"wallet_id":"c","destination_ready":false}]}],"funding_jobs":[{"id":"job","pool_id":"p","wallet_id":"c","recipient":format!("0x{:040x}",3),"target":"2000000","operation_id":"op","phase":"ALLOCATED","timed_out":false}],"source_operations":[]});
+    let after = json!({"schema_version":2,"treasury_id":treasury,"pools":[{"id":"p","name":"pool","generation":0,"addresses":[wallet("a",1,"RETAINED"),wallet("b",2,"ACTIVE"),wallet("c",3,"ALLOCATED")],"reserve_claims":[{"slot":"small","enabled":true,"generation":1,"wallet_id":"c","destination_ready":false}]}],"funding_jobs":[{"id":"job","pool_id":"p","wallet_id":"c","recipient":format!("0x{:040x}",3),"target":"2000000","operation_id":"op","complete":false,"quoted":false,"source_status":null,"credit_recorded":false,"provider_outcome":null,"timed_out":false}],"source_operations":[]});
     (before, after)
 }
 
@@ -1044,7 +1044,10 @@ fn rotation_boundaries_require_new_jobs_and_consecutive_reserve_claims() {
     ready["pools"][0]["addresses"][2]["role"] = json!("READY");
     ready["pools"][0]["addresses"][2]["destination_recorded"] = json!(true);
     ready["pools"][0]["reserve_claims"][0]["destination_ready"] = json!(true);
-    ready["funding_jobs"][0]["phase"] = json!("COMPLETE");
+    ready["funding_jobs"][0]["complete"] = json!(true);
+        ready["funding_jobs"][0]["credit_recorded"] = json!(true);
+        ready["funding_jobs"][0]["source_status"] = json!("CONFIRMED");
+        ready["funding_jobs"][0]["quoted"] = json!(true);
     let mut rotated = ready.clone();
     rotated["pools"][0]["addresses"][1]["role"] = json!("RETAINED");
     rotated["pools"][0]["addresses"][2]["role"] = json!("ACTIVE");
@@ -1054,7 +1057,7 @@ fn rotation_boundaries_require_new_jobs_and_consecutive_reserve_claims() {
         .unwrap()
         .push(json!({"id":"d","address":address,"role":"ALLOCATED","target":"2000000","destination_recorded":false}));
     rotated["pools"][0]["reserve_claims"] = json!([{"slot":"small","enabled":true,"generation":2,"wallet_id":"d","destination_ready":false}]);
-    rotated["funding_jobs"].as_array_mut().unwrap().push(json!({"id":"second_job","pool_id":"p","wallet_id":"d","recipient":address,"target":"2000000","phase":"ALLOCATED","timed_out":false}));
+    rotated["funding_jobs"].as_array_mut().unwrap().push(json!({"id":"second_job","pool_id":"p","wallet_id":"d","recipient":address,"target":"2000000","complete":false,"quoted":false,"source_status":null,"credit_recorded":false,"provider_outcome":null,"timed_out":false}));
     // A coherent boundary may consume the next slot, but cannot change the
     // existing group's identity between rounds.
     let mut changed_before = ready.clone();

@@ -36,28 +36,21 @@ pub(super) async fn perform(
     let mut progress = Instant::now() - Duration::from_secs(15);
     let observed = loop {
         let snapshot = rotation::snapshot(state).await?;
-        if restart::observed(&snapshot, pool, job, checkpoint)? {
-            break snapshot;
-        }
         let funding = snapshot["funding_jobs"]
             .as_array()
             .context("restart jobs missing")?
             .iter()
             .find(|j| j["id"] == job)
             .context("restart replacement disappeared")?;
-        let missed = match checkpoint {
-            Checkpoint::QueuedRefill => funding["phase"] != "ALLOCATED",
-            Checkpoint::SubmittedDeposit => matches!(
-                funding["phase"].as_str(),
-                Some("SWAPPING" | "VERIFYING_CREDIT" | "COMPLETE")
-            ),
-        };
-        if missed {
+        if restart::missed(funding, checkpoint) {
             registry.event(&m.run_id, "restart_checkpoint_unobserved",
-                &json!({"phase":phase.id,"round":0,"job":job,"checkpoint":restart,"observed_phase":funding["phase"]}), now()?)?;
+                &json!({"phase":phase.id,"round":0,"job":job,"checkpoint":restart,"complete":funding["complete"],"quoted":funding["quoted"],"timed_out":funding["timed_out"],"source_status":funding["source_status"],"credit_recorded":funding["credit_recorded"],"provider_outcome":funding["provider_outcome"]}), now()?)?;
             anyhow::bail!(
                 "restart checkpoint was not observed before funding advanced; no forced restart or additional paid calls"
             );
+        }
+        if restart::observed(&snapshot, pool, job, checkpoint)? {
+            break snapshot;
         }
         if progress.elapsed() >= Duration::from_secs(15) {
             eprintln!(

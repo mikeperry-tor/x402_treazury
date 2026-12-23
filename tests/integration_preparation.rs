@@ -1388,3 +1388,86 @@ async fn prepare_unsigned(
     r.prepare(&plan, &pins, 2).unwrap();
     (r, pins)
 }
+
+#[test]
+fn restart_and_refill_follow_serialized_store_evidence() -> anyhow::Result<()> {
+    use x402_treazury::qualification::lifecycle::restart::{self, Checkpoint::*};
+    use x402_treazury::rotation::store::Store;
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("state");
+    let mut store = Store::create(&state, &tmp.path().join("key"), 1, b"fixture")?;
+    let pool = capacity_fixture::declare_and_allocate!(
+        store,
+        "pool",
+        capacity_fixture::two_reserves("1"),
+        Some(alloy_primitives::U256::from(1_000_000u64)),
+        0
+    )?;
+    let job = store.funding_jobs()?.remove(0);
+    let snapshot = store.qualification_lifecycle()?;
+    assert!(restart::observed(&snapshot, &pool, &job.id, QueuedRefill)?);
+    assert!(!rotation_report::refill_ready(
+        &snapshot, &pool, &job.id, 0
+    )?);
+    let db = rusqlite::Connection::open(state.join("state.sqlite"))?;
+    db.execute(
+        "UPDATE funding_progress SET quote=x'01' WHERE job_id=?1",
+        [&job.id],
+    )?;
+    db.execute(
+        "INSERT INTO outgoing VALUES (?1,'RESOLVED',x'01',1,x'02')",
+        [&job.operation_id],
+    )?;
+    let facts = json!({"txid":"a".repeat(64),"expiry_height":100,"amount_zatoshis":8,"fee_zatoshis":2,"deadline":1000});
+    db.execute(
+        "INSERT INTO treasury_operations VALUES (?1,?2,'CONFIRMED',1)",
+        rusqlite::params![job.operation_id, facts.to_string()],
+    )?;
+    for status in ["BROADCAST_REQUESTED", "UNKNOWN", "BROADCAST", "CONFIRMED"] {
+        db.execute("UPDATE treasury_operations SET submission=?1", [status])?;
+        let snapshot = store.qualification_lifecycle()?;
+        assert!(!restart::missed(
+            &snapshot["funding_jobs"][0],
+            SubmittedDeposit
+        ));
+        assert_eq!(
+            restart::observed(&snapshot, &pool, &job.id, SubmittedDeposit)?,
+            matches!(status, "BROADCAST" | "CONFIRMED")
+        );
+    }
+    let confirmed = store.qualification_lifecycle()?;
+    assert!(restart::observed(
+        &confirmed,
+        &pool,
+        &job.id,
+        SubmittedDeposit
+    )?);
+    db.execute(
+        "UPDATE funding_progress SET provider_success=1 WHERE job_id=?1",
+        [&job.id],
+    )?;
+    let advanced = store.qualification_lifecycle()?;
+    assert!(!restart::observed(
+        &advanced,
+        &pool,
+        &job.id,
+        SubmittedDeposit
+    )?);
+    db.execute(
+        "UPDATE wallets SET role='READY' WHERE id=?1",
+        [&job.wallet_id],
+    )?;
+    db.execute("UPDATE funding_jobs SET state='COMPLETE',completion_outcome='SUCCESS',readiness_operation=?2,readiness_requirement='1' WHERE id=?1",rusqlite::params![job.id, job.operation_id])?;
+    let ready = store.qualification_lifecycle()?;
+    assert!(rotation_report::refill_ready(&ready, &pool, &job.id, 0)?);
+    assert!(restart::missed(
+        &advanced["funding_jobs"][0],
+        SubmittedDeposit
+    ));
+    assert!(!restart::missed(&snapshot["funding_jobs"][0], QueuedRefill));
+    assert!(!restart::missed(
+        &confirmed["funding_jobs"][0],
+        SubmittedDeposit
+    ));
+    Ok(())
+}
