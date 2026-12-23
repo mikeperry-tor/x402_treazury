@@ -452,9 +452,11 @@ target/release/examples/live_integration audit-tor \
   preserve the original identity map, including discovery destinations.
   The audit never adds missing discovery identities or strips retired
   relay fields.
-- Control logs must be private and end on a complete line. Each session
-  interval requires a matching `control-completion.json`. For archives
-  without session scopes, a missing completion marker limits the audit to
+- Control logs must be private and end on a complete line. The runner
+  checks the retained bytes against the observed events before publishing
+  a completion marker. Each session interval requires a matching
+  `control-completion.json`. For archives without session scopes, a
+  missing completion marker limits the audit to
   `observed_streams_only` with exit code `3`.
 
 ### Owned-Tor receipt recovery

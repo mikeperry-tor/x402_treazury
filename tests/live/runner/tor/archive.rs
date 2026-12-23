@@ -125,8 +125,8 @@ pub fn audit_run(state: &Path, run: &str, output: &Path) -> Result<u8> {
         &payments,
         fetched,
     )?;
-    let initial: audit::Identities =
-        serde_json::from_value(document(&directory.join("identities.json"))?)?;
+    let initial_bytes = files::read_private(&directory.join("identities.json"))?;
+    let initial: audit::Identities = serde_json::from_slice(&initial_bytes)?;
     initial_identities(&initial, &expected)?;
     let (bytes, events) = read_events(&directory)?;
     let marker_path = directory.join("control-completion.json");
@@ -139,7 +139,7 @@ pub fn audit_run(state: &Path, run: &str, output: &Path) -> Result<u8> {
     let result = json!({"version":1,"run":run,"mode":"offline_reaudit",
         "events_sha256":files::hash(&bytes),"event_count":events.len(),
         "catalog_snapshot_sha256":catalogs.files["snapshot.json"],
-        "initial_identities_sha256":files::hash_file(&directory.join("identities.json"))?,
+        "initial_identities_sha256":files::hash(&initial_bytes),
         "control_evidence_complete":complete,"stream_checks":audit::verify(&expected,&events)?,
         "status":if complete {"stream_evidence_verified"} else {"observed_streams_only"},
         "scope":"Later read-only Tor stream audit; no execution, payment, scenario-completion or complete-unlinkability claim"});
