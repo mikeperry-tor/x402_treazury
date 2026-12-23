@@ -6,8 +6,8 @@ use x402_treazury::{
 };
 fn fixture() -> (Config, Value) {
     (
-        toml::from_str(include_str!("../providers/socialfetch.toml")).unwrap(),
-        serde_json::from_str(include_str!("../tests/fixtures/socialfetch_openapi.json")).unwrap(),
+        toml::from_str(include_str!("../../providers/socialfetch.toml")).unwrap(),
+        serde_json::from_str(include_str!("../fixtures/socialfetch_openapi.json")).unwrap(),
     )
 }
 #[test]

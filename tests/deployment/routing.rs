@@ -1,12 +1,10 @@
-#[path = "support/tls.rs"]
-mod tls;
+use crate::tls;
 use axum::{Router, extract::Request};
 use serde_json::json;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
-use x402_treazury::network;
 use x402_treazury::{
     catalog::{Config, build_tools},
     payment::{PaidClient, Payer, SpendPolicy},

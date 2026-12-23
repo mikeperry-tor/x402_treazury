@@ -1,6 +1,5 @@
 //! Catalog inspection uses authored prices and never requests API endpoints.
-#[path = "support/tls.rs"]
-mod tls;
+use crate::tls;
 use axum::serve::Listener as _;
 use axum::{Router, extract::Request, http::StatusCode, routing::any};
 use serde_json::{Value, json};
@@ -12,7 +11,6 @@ use std::{
     },
     time::Duration,
 };
-use x402_treazury::network;
 async fn cli(dir: &Path, args: &[&str]) -> std::process::Output {
     let trust = dir.join("fixture-network.toml");
     std::fs::write(

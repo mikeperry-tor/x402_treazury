@@ -1,6 +1,5 @@
 //! Opt-in localhost replay, not a live provider/Tor performance claim.
-#[path = "support/tls.rs"]
-mod tls;
+use crate::tls;
 use axum::serve::Listener as _;
 use axum::{
     Router,
@@ -16,7 +15,6 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use x402_treazury::network;
 use x402_treazury::{catalog::Config, deployment::Deployment};
 const LARGE_ROUTES: usize = 32;
 

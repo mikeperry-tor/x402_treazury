@@ -13,13 +13,13 @@ matching denominators and feature sets.
 | Boundary | Regression location |
 | --- | --- |
 | TLS, DNS and rebinding, SOCKS auth, pool and runtime identities | `src/network.rs` boundary tests, `tests/network.rs`, `tests/network_audit.rs` |
-| Grants, source scope, immutable invocation snapshots, concurrent mutations | `src/discovery/tests.rs`, `tests/deployment.rs`, `tests/assignment.rs` |
+| Grants, source scope, immutable invocation snapshots, concurrent mutations | `src/discovery/tests.rs`, `tests/deployment.rs`, `tests/deployment/assignment.rs` |
 | EIP-3009 and Permit2 signatures, exact payload, typed insufficient-funds traversal, retained liabilities | `tests/payments.rs`, `tests/managed.rs` |
-| Canonical balances and nonces, credit, quote binding, funding transitions | `tests/base.rs`, `src/rotation/` tests |
+| Canonical balances and nonces, credit, quote binding, funding transitions | `tests/funding/base.rs`, `src/rotation/` tests |
 | Encryption, unsupported-schema refusal, initialization, ownership, unsafe links, atomic backups | Treasury and store integrity and filesystem tests, `tests/cli_contracts.rs` |
-| MCP auth, routes, fallback, pagination, process shutdown | `tests/server.rs`, `tests/stdio.rs`, `tests/shutdown.rs`, `tests/supervision.rs` |
+| MCP auth, routes, fallback, pagination, process shutdown | `tests/server.rs`, `tests/cli_contracts/stdio.rs`, `tests/shutdown.rs`, `tests/supervision.rs` |
 | Catalog complexity, concurrent startup, authored prices, passive payment hints | `src/catalog.rs`, `tests/provider_catalogs.rs`, `tests/startup.rs`, `src/pricing/runtime.rs` tests, payment selection tests |
-| Visible byte and display bounds, typed media, error redaction | `tests/download_limits.rs`, `tests/media.rs`, `tests/confidential_errors.rs` |
+| Visible byte and display bounds, typed media, error redaction | `tests/download_limits.rs`, `tests/media.rs`, `tests/media/confidential_errors.rs` |
 | Registry claims, canonical settlement, no replay, frozen catalogs | `tests/integration_preparation.rs`, `tests/live/runner/` tests |
 
 Concurrency fixtures use multithreaded Tokio runtimes with barriers at

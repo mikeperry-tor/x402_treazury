@@ -1,5 +1,3 @@
-#[path = "support/capacity.rs"]
-mod capacity_fixture;
 use x402_treazury::treasury::Treasury;
 use zeroize::Zeroizing;
 const SEED: &str =

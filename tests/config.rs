@@ -1,3 +1,8 @@
+#[path = "config/host_policy.rs"]
+mod host_policy;
+#[path = "config/relay_shutdown.rs"]
+mod relay_shutdown;
+
 use serde_json::{Value, json};
 use std::path::Path;
 use x402_treazury::{config, deployment::Deployment};

@@ -1,12 +1,10 @@
 //! The ordinary deployment-driven wallet workflow never fetches API catalogs or funds pools.
-#[path = "support/tls.rs"]
-mod tls;
+use crate::tls;
 use axum::serve::Listener as _;
 use std::{
     path::Path,
     process::{Command, Output},
 };
-use x402_treazury::network;
 fn wallet(config: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_x402_treazury"))
         .arg("wallet")

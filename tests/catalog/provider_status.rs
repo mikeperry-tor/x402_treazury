@@ -1,8 +1,7 @@
+use crate::log_capture;
 use serde_json::{Value, json};
 use std::process::Command;
 use x402_treazury::{catalog, config, deployment::Deployment};
-#[path = "support/log_capture.rs"]
-mod log_capture;
 
 fn fixture(dir: &std::path::Path) -> Value {
     let document = json!({"openapi":"3.0.0","servers":[{"url":"https://example.invalid"}],
@@ -68,7 +67,8 @@ async fn advisory_observations_preserve_tools_and_cli_inspection_is_quiet() {
 
 #[tokio::test]
 async fn bound_sources_warn_once_before_catalog_failure() {
-    if log_capture::run_in_child("bound_sources_warn_once_before_catalog_failure") {
+    if log_capture::run_in_child("provider_status::bound_sources_warn_once_before_catalog_failure")
+    {
         return;
     }
     use tracing::instrument::WithSubscriber;
