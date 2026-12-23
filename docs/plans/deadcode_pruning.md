@@ -2,7 +2,9 @@
 
 **Status** - Implementation and I3b are complete on `deadcode_pruning`.
 The local squash, post-squash checks and independent review through
-`2d8a27b5` are complete. F awaits user confirmation before cleanup C.
+`2d8a27b5` are complete. The whole-branch review through `b5c12481`
+found issues in relay spending, saved sources and qualification. F remains open.
+Cleanup C requires a clean review and user confirmation.
 The audit and implementation baseline is
 `46a550b5520437b80c9b6f2a02d9409ac59d32cb`.
 
@@ -65,7 +67,7 @@ Update the table in place after each boundary or at handoff.
 | I3a | Pause: pre-squash cross-LLM fixup review (W0 through Q) | `f2aa121e` | I3 checks below | Local and manual reviews complete | Done |
 | I3 Store | Preserve confirmation over stale expiry | `a8478dbe` | Reorg, observation, retirement and scan demand | Clean | Done |
 | I3b | Pause: post-squash cross-LLM clean-branch review (W0 through Q) | `73f438fa..a8478dbe` | I3 checks below, W3 amended during F | Manual findings addressed, clean review passed | Done |
-| F | Whole branch and user review | `46a550b5..2d8a27b5` | Tree parity at `9f1bfbc4`, full `make check` and focused follow-up below | Local post-squash review complete, user review pending | In progress |
+| F | Whole branch and user review | `46a550b5..b5c12481` | Full check at `9f1bfbc4`, later stage results and complexity comparison below | Combined review found pre-existing defects, user confirmation pending | In progress |
 | F follow-up | Handle concurrent qualification journal removal | `8b69feda` | Static, Clippy, compatibility, qualification, and integration preparation | Clean | Done |
 | F private-fs | Share private storage validation across qualification and runner | `52a386fa` | Registry, cache, inspection, and evidence tests | Independent review complete | Done |
 | F follow-up | Review signing and frozen qualification inputs | `1fda1ced`, `8d626adb`, `353644cd..26d44705` | Full `make check` at `9f1bfbc4` | Clean | Done |
@@ -74,10 +76,73 @@ Update the table in place after each boundary or at handoff.
 
 #### Open findings and next action
 
-- **Next action** - Confirm the reviewed range `46a550b5..2d8a27b5` with
-  the user before starting C. No material review findings remain open.
+- **Next action** - Address the following pre-existing issues in separate
+  fixes with offline regressions. Revalidate changed paths and repeat the
+  independent combined review before asking the user to clear F.
+- **Paid catalog fallback** - In `src/catalog.rs`, classify
+  `expansion::ComplexityLimit` as terminal validation. In
+  `src/discovery_relay/sequence.rs`, stop traversal on the same error.
+  A complete document over depth 64 currently permits another paid read.
+  Check zero relay calls after an origin rejection and no further relay
+  after a charged attempt. Preserve invalid JSON fallback, remote source
+  failure handling and prior charges.
+- **Registry repair** - Both `State.records` and the inspection snapshot in
+  `src/discovery/store.rs` decode into maps. Duplicate UUID keys silently
+  discard the first record before scope checks. Reject duplicates on both
+  paths using a literal JSON fixture with a tombstone and a live record.
+  Check that the rejected registry and its journals remain unchanged.
+- **Tor destinations** - The unsigned and managed maps in
+  `tests/live/runner/tor/identities*.rs` overlook `ToolSpec.request_url`.
+  Share destination selection with the paid attempt check. Exercise the
+  LoneStar rates fixture in live-session and archived audit tests offline.
+  The operation and gateway use different hosts.
+- **Pending refill** - `validate_start_readiness` in
+  `src/qualification/funding/registry_state.rs` requires full inventory
+  when reopening a funded pool with positive job authority. Test the
+  second child with the same run's pending replacement, preserving payer
+  ownership, permit checks and full inventory on a fresh funded start
+  with positive job authority.
+- **Delayed allocation** - `rotation_report.rs` and `restart_report.rs`
+  require the replacement job in the promotion snapshot even when its
+  slot was still vacant. Bind the first later observation to the consumed
+  slot and generation, then verify the operation and recipient through
+  readiness. Report incomplete evidence when continuity cannot be proven.
+  Correct the service order in the live reference. Round one dispatches
+  service before sampling the restart checkpoint.
+- **Preset assumption** - Check whether a first payment on the independent
+  pool in `treasury-only.example.toml` consumes a reserve and competes
+  for one of the two planned replacement jobs. Keep the reviewed ceiling.
+- **Other review limits** - The opaque-number test in
+  `src/payment/lifetime_tests.rs` bypasses challenge normalization, which
+  can round large metadata numbers or reject them. Verify both payer paths
+  against the [offer contract](../architecture.md#payment-extensions-and-offer-metadata).
+  The W1 receiver fixtures do not exercise rebroadcast with a damaged
+  saved receiver. Check that path with synthetic signed data. Also verify
+  the observation stop rule for a released, previously credited reserve.
+  `released_credit_state` cannot recognize a later credit when
+  `prior_credit=1`. A scalar balance alone cannot prove settlement.
 
 #### F review summary
+
+- **Combined review through `b5c12481`** - One independent review covered
+  the net diff. Focused reviews covered payment and network behavior,
+  sources and pricing, wallet recovery, qualification, and tooling.
+  The range includes the Zcash
+  template defaults, treasury CI cache, grouped integration tests and
+  independent analyzer plan after `2d8a27b5`. The analyzer pin is unchanged.
+  The macOS logs `target/consolidate-check.log` and
+  `target/treasury-incremental-0d19c683.log` record separate checks.
+  Static checks, Clippy, 117 Python tests, 10 analyzer tests and 2,503
+  default application tests passed (46 ignored). The optimized
+  `zcash-testutils` stages passed 111 tests (one ignored) before grouping.
+  The before and after test lists match after mapping module names,
+  including all 46 ignored cases. This review did not rerun Cargo,
+  Linux CI, Docker, live Tor, funded operations or coverage.
+- **Complexity** - All 527 Rust files match
+  `target/complexity-runs/20261223T231638Z-7977702d` (13,522 callable
+  spaces, no exclusions). Comparing those rows with the verified
+  `46a550b5` baseline from `20261223T222308Z-051902ed` reproduces the
+  three dispositions below for `unsigned_stage`, `read` and `run_inner`.
 
 - **Local squash** - Autosquash folded 42 fixups into 17 commits. The
   resulting 67 commits above `46a550b5` keep their order and messages.
