@@ -1515,9 +1515,10 @@ catalog_cache_ttl_seconds = "indefinite" # Default; 0 disables disk caching; pos
 Deployment sources and dynamic registrations automatically coalesce a
 background refresh on a final unsigned target HTTP `404`, `405`, or `410` after
 normal retries and relay fallback finish (standalone `serve --provider` loads
-once at startup). If no configured relay can send the request, the original
-target status is final. Signed target outcomes, relay service errors, `400`
-and `422`, and price changes do not trigger refresh.
+once at startup). If no relay supports the method, headers, or body, the
+original target status is final. A destination policy rejection ends the
+call without a refresh. Signed target outcomes, relay service errors,
+`400` and `422`, and price changes do not trigger refresh.
 
 - Existing tools and price hints stay callable while refresh runs and if
   refresh fails. Accepted calls keep their active definitions and payers.
