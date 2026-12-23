@@ -298,13 +298,13 @@ fn existing_private_path(path: &Path) -> Result<()> {
     }
 }
 fn database_paths(dir: &Path) -> Result<()> {
+    existing_private_path(&dir.join("state.sqlite"))?;
     for name in [
-        "state.sqlite",
         "state.sqlite-wal",
         "state.sqlite-shm",
         "state.sqlite-journal",
     ] {
-        existing_private_path(&dir.join(name))?;
+        crate::private_fs::check_sqlite_sidecar(&dir.join(name))?;
     }
     Ok(())
 }
@@ -1128,16 +1128,44 @@ fn allocation_jobs(
     }
     Ok(jobs)
 }
-fn inspect_state<T>(dir: &Path, read: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+fn inspect_live<T>(dir: &Path, read: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
     directory(dir)?;
     database_paths(dir)?;
-    let path = dir.join("state.sqlite");
-    private_file(&path, false)?;
-    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    crate::private_fs::open_file(&dir.join("state.sqlite"), false)?;
+    // SQLite NOFOLLOW also rejects symlinked parents (e.g. macOS /var).
+    // Parent aliases are supported; the validated database leaf remains protected.
+    let dir = dir.canonicalize()?;
+    let db = Connection::open_with_flags(
+        dir.join("state.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
     let tx = db.unchecked_transaction()?;
     let result = read(&tx)?;
     tx.commit()?;
     Ok(result)
+}
+
+fn inspect_state<T>(dir: &Path, read: impl Fn(&Connection) -> Result<T>) -> Result<T> {
+    match inspect_live(dir, &read) {
+        Err(error)
+            if matches!(
+                error.downcast_ref::<rusqlite::Error>(),
+                Some(rusqlite::Error::SqliteFailure(code, _))
+                    if code.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK
+            ) =>
+        {
+            // A stopped writer left a hot journal. Recover only a copy before
+            // the writable owner has authenticated the wallet and key.
+            let _reader = ExclusiveLock::try_reader(
+                crate::private_fs::open_file(&dir.join("owner.lock"), false)?,
+                "treasury",
+            )
+            .context("state_in_use")?;
+            let snapshot = preflight::snapshot(dir)?;
+            read(&snapshot.db)
+        }
+        result => result,
+    }
 }
 
 /// Runtime identity discovery reads no financial history and grants no spending
@@ -1186,7 +1214,7 @@ pub fn static_ownership(dir: &Path) -> Result<(String, Vec<String>)> {
 }
 
 /// Public saved metadata and identity assertion from one read-only snapshot.
-/// This neither authenticates the encrypted wallet nor acquires its owner.
+/// This does not authenticate the encrypted wallet.
 pub(crate) fn preview_status(dir: &Path, expected_id: Option<&str>) -> Result<Status> {
     inspect_state(dir, |db| {
         let id = read_runtime_identity(db)?;
@@ -1201,7 +1229,7 @@ pub(crate) fn preview_status(dir: &Path, expected_id: Option<&str>) -> Result<St
 pub fn status(dir: &Path) -> Result<Status> {
     inspect_state(dir, |db| read_status(db, TreasuryNetwork::Mainnet))
 }
-/// Authenticate one committed wallet snapshot without acquiring treasury ownership.
+/// Authenticate one committed wallet snapshot without opening a writable Store.
 pub(crate) fn inspect_wallet_snapshot(
     dir: &Path,
     key_file: &Path,

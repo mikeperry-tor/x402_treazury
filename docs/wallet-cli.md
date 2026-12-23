@@ -152,8 +152,7 @@ x402_treazury wallet notes --config FILE --txid TRANSACTION_ID
 ```
 
 `wallet notes` always prints JSON, authenticating one committed schema-23,
-format-45 snapshot without acquiring an exclusive lock or making network calls
-(safe while `serve` is running).
+format-45 snapshot without making network calls. It works while `serve` runs.
 
 - Reports Ironwood notes only (including historical spent notes) alongside
   spendability limitations.
@@ -263,6 +262,10 @@ newer versions fail before mutating state without converting files.
   WAL data stays visible while `serve` holds the exclusive lock (SQLite may
   create or update WAL and SHM reader files without altering financial
   journals).
+- **Interrupted rollback:** When a stopped wallet needs SQLite rollback,
+  identity discovery, startup ownership checks, and wallet inspection take
+  the owner lock and read a recovered private copy. The original journal
+  stays in place until the wallet authenticates for writable use.
 - **Interrupted schema-23 initialization:** Empty source-disposition,
   source-quarantine, and payment-resolution tables can finish initialization under
   exclusive ownership without rewriting existing records. Stop serving and take

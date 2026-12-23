@@ -92,8 +92,9 @@ x402_treazury wallet status --config deployment.toml
 x402_treazury wallet addresses --config deployment.toml
 ```
 
-`wallet status` reads local state without network calls or an exclusive lock,
-so it works while `serve` is running. Human-readable output opens the wallet
+`wallet status` reads local state without network calls and works while
+`serve` runs. If a stopped wallet needs SQLite rollback, inspection takes the
+owner lock and recovers a private copy. Human-readable output opens the wallet
 key to report the shielded receive address, Ironwood balances (confirmed, pending,
 and spendable), managed wallet groups, and any funding errors. `wallet status
 --json` reads SQLite metadata only without opening the key; use human output or

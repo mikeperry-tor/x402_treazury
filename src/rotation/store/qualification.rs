@@ -303,19 +303,7 @@ fn lifecycle_parts(
 }
 
 pub fn qualification_state(dir: &Path) -> Result<Value> {
-    directory(dir)?;
-    database_paths(dir)?;
-    // SQLite NOFOLLOW also rejects symlinked parents (e.g. macOS /var).
-    // Parent aliases are supported; the validated database leaf remains protected.
-    let dir = dir.canonicalize()?;
-    let mut db = Connection::open_with_flags(
-        dir.join("state.sqlite"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    let tx = db.transaction()?;
-    let state = read(&tx, TreasuryNetwork::Mainnet)?;
-    tx.commit()?;
-    Ok(state)
+    super::inspect_state(dir, |db| read(db, TreasuryNetwork::Mainnet))
 }
 fn read(db: &Connection, expected_network: TreasuryNetwork) -> Result<Value> {
     use sha2::{Digest, Sha256};

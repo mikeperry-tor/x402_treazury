@@ -61,7 +61,7 @@ enum Action {
     },
     /// Display saved receive addresses without deriving new ones.
     Addresses,
-    /// Inspect saved shielded notes as JSON without syncing or taking ownership.
+    /// Inspect saved shielded notes as JSON without syncing or changing wallet state.
     Notes {
         /// Include only notes received by this transaction ID.
         #[arg(long)]
