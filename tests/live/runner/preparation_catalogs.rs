@@ -276,6 +276,38 @@ async fn inspect(
     );
     Ok(evidence.stdout.bytes)
 }
+async fn freeze_relays(
+    config: &mut MetaConfig,
+    original: &Path,
+    directory: &Path,
+    save: &mut impl FnMut(String, &[u8]) -> Result<()>,
+) -> Result<()> {
+    let Some(policy) = &mut config.relay_fallback else {
+        return Ok(());
+    };
+    policy.resolve_paths(original)?;
+    // One provider can occupy several positions or methods. Keep its shared identity.
+    let mut saved = BTreeMap::<PathBuf, PathBuf>::new();
+    for path in policy.relays.values_mut().flatten() {
+        if let Some(existing) = saved.get(path) {
+            *path = existing.clone();
+            continue;
+        }
+        let (mut settings, schema) =
+            x402_treazury::discovery_relay::qualification_bootstrap(path).await?;
+        let index = saved.len();
+        let catalog = format!("relay-{index}.json");
+        let provider = format!("relay-{index}.toml");
+        save(catalog.clone(), &schema)?;
+        settings.spec = directory.join(catalog).to_string_lossy().into_owned();
+        save(provider.clone(), toml::to_string(&settings)?.as_bytes())?;
+        let frozen = directory.join(provider);
+        saved.insert(path.clone(), frozen.clone());
+        *path = frozen;
+    }
+    Ok(())
+}
+
 pub async fn collect_catalogs(m: &Manifest, state: &Path) -> Result<(Plan, Pins)> {
     collect_catalogs_confined(m, collect(m, state).await?, None, CancellationToken::new()).await
 }
@@ -311,21 +343,19 @@ pub async fn collect_catalogs_confined(
     verify_build(&build, &pins)?;
     // Preserve the original declaring paths and consume the settings already
     // resolved for planning, including inherited providers.
-    if let Some(relay) = &mut deployment.relay_fallback {
-        relay.resolve_paths(&m.deployment)?;
-    }
     for (id, source) in &mut deployment.sources {
         let settings: Config =
             serde_json::from_value(pins.resolved_config["sources"][id]["settings"].clone())?;
         source.provider = toml::Table::try_from(settings)?;
     }
-    let inspection = toml::to_string(&deployment)?;
     let mut artifacts = BTreeMap::new();
     let mut save = |name: String, bytes: &[u8]| -> Result<()> {
         files::publish_catalog(&directory.join(&name), bytes)?;
         artifacts.insert(name, files::hash(bytes));
         Ok(())
     };
+    freeze_relays(&mut deployment, &m.deployment, &directory, &mut save).await?;
+    let inspection = toml::to_string(&deployment)?;
     save("inspection.toml".into(), inspection.as_bytes())?;
     let snapshot_args = |name: &str, text: &str| vec![
         "config".into(),
