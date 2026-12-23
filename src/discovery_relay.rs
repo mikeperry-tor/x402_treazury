@@ -13,6 +13,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 pub use policy::Policy;
 pub(crate) use sequence::SearchRelay;
+pub use sequence::qualification_bootstrap;
 /// Trusted acquisition purpose, never selected by agent arguments or target URLs.
 #[derive(Clone, Copy, Default)]
 pub(crate) enum Purpose {

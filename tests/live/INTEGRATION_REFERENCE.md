@@ -305,9 +305,11 @@ target/release/examples/live_integration authorize-registry \
   catalogs (up to 128 MiB), validates tools and arguments, reloads the frozen
   catalogs to verify exact parity, and writes an immutable `prepared` record.
   The runner writes the planned settings, including inherited provider
-  fields, to private `inspection.toml`. Both catalog inspections check the
-  supplied deployment digest before loading any sources. The frozen reload
-  must reproduce the source documents and inventory.
+  fields, to private `inspection.toml`. Configured relays use private copies
+  of their resolved settings and validated local bootstrap catalogs.
+  Both catalog inspections check the supplied deployment digest before
+  loading any sources. The frozen reload must reproduce the source documents
+  and inventory.
   Failed preparations never overwrite prior records. The runner binds each
   session to the prepared deployment digest. Both the runner and supervised
   application check the private deployment and catalog bytes they parse
@@ -380,6 +382,9 @@ Configure owned Tor inside the manifest's `[network]` table with
     --socks-port SOCKS_PORT --mcp-port MCP_PORT
   ```
 
+- **API relays** remain subject to the wallet destination audit. Freezing
+  a relay configuration does not add its host to the allowed tool origins.
+  A distinct relay destination can cause the audit to fail after dispatch.
 - **Keyless outage phase:** Configure a standalone keyless run
   (`--qualification-unsigned`) with a `tor_outage` phase (`kind = "tor_outage"`
   naming `warm_case`, `cached_case`, and `uncached_case`). The runner stops the

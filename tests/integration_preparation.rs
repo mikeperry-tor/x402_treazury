@@ -65,6 +65,22 @@ bearer_token_env="TOKEN"
     })).unwrap();
     (m, state)
 }
+fn add_relay_fixture(m: &manifest::Manifest) -> std::io::Result<()> {
+    let root = m.deployment.parent().unwrap();
+    std::fs::write(
+        root.join("relay.json"),
+        r#"{"paths":{"/curl":{"post":{}}}}"#,
+    )?;
+    std::fs::write(
+        root.join("base.toml"),
+        "relay_format='curl'\nspec='relay.json'\nbase_url='https://relay.example.com'\n",
+    )?;
+    std::fs::write(root.join("relay.toml"), "extends='base.toml'")?;
+    let mut config = std::fs::read_to_string(&m.deployment)?;
+    config.push_str("\n[relay_fallback]\nprovider_metadata=false\napi_requests=true\nrelays.GET=['relay.toml']\nrelays.POST=['relay.toml']\n");
+    std::fs::write(&m.deployment, config)
+}
+
 #[tokio::test]
 async fn production_startup_preserves_inventory_without_endpoint_pricing_probes() {
     use std::sync::{
@@ -120,7 +136,11 @@ async fn production_startup_preserves_inventory_without_endpoint_pricing_probes(
             .replace("https://example.invalid", &base)
             .replace("127.0.0.1:18777", &addr.to_string());
         std::fs::write(&m.deployment, text).unwrap();
+        add_relay_fixture(&m).unwrap();
         let (plan, pins) = preparation::collect_catalogs(&m, &state).await.unwrap();
+        // The registered application must have no dependency on the original relay files.
+        std::fs::write(tmp.path().join("base.toml"), "invalid").unwrap();
+        std::fs::write(tmp.path().join("relay.json"), "invalid").unwrap();
         let auth = registry::Authorization {
             version: 1,
             id: "reviewed".into(),
@@ -221,6 +241,7 @@ async fn registered_child_rejects_changed_frozen_source_before_serving() -> anyh
     let config = std::fs::read_to_string(&m.deployment)?
         .replace("127.0.0.1:18777", &listener.local_addr()?.to_string());
     std::fs::write(&m.deployment, config)?;
+    add_relay_fixture(&m)?;
     let (mut registry, pins) = prepare_unsigned(&m, &state).await;
     let catalogs = pins.catalogs.unwrap();
     let now = i64::try_from(x402_treazury::rotation::base::now()?)?;
@@ -237,38 +258,51 @@ async fn registered_child_rejects_changed_frozen_source_before_serving() -> anyh
         &directory.join("binding.json"),
         &serde_json::to_vec(&binding)?,
     )?;
-    let source = directory.join("source-api.json");
-    let mut document = catalogs.read("source-api.json", files::CATALOG_BYTES)?;
-    document.push(b' ');
-    std::fs::write(source, document)?;
+    let snapshot = catalogs.snapshot("snapshot.json")?;
+    let relays = &snapshot["deployment"]["relay_fallback"]["relays"];
+    assert_eq!(relays["GET"], relays["POST"]);
     drop(listener);
-    let child = process::Process::launch(
-        &m.binary,
-        &[
-            "serve",
-            "--config",
-            directory.join("deployment.toml").to_str().unwrap(),
-            "--qualification-unsigned",
-            "--qualification-parent-stdin",
-            "--qualification-binding",
-            "binding.json",
-            "--qualification-no-new-funding",
-        ]
-        .map(String::from),
-        &std::collections::BTreeMap::from([("TOKEN".into(), "fixture".into())]),
-        directory,
-        files::DOCUMENT_BYTES,
-    )?;
-    let result = child
-        .wait(
-            std::time::Duration::from_secs(m.limits.call_seconds),
-            std::time::Duration::from_secs(m.limits.cleanup_seconds),
-            tokio_util::sync::CancellationToken::new(),
-        )
-        .await?;
-    assert_eq!(result.reason, "exited");
-    assert!(!result.success && result.valid_output() && !result.forced_kill);
-    assert_eq!(registry.execution_state(&m.run_id, "read")?, "UNATTEMPTED");
+    for name in ["source-api.json", "relay-0.toml", "relay-0.json"] {
+        let path = directory.join(name);
+        let original = catalogs.read(name, files::CATALOG_BYTES)?;
+        let changed = if name.ends_with(".toml") {
+            std::str::from_utf8(&original)?
+                .replace("relay.example.com", "changed.example.com")
+                .into_bytes()
+        } else {
+            [original.as_slice(), b" "].concat()
+        };
+        assert_ne!(changed, original);
+        std::fs::write(&path, changed)?;
+        let child = process::Process::launch(
+            &m.binary,
+            &[
+                "serve",
+                "--config",
+                directory.join("deployment.toml").to_str().unwrap(),
+                "--qualification-unsigned",
+                "--qualification-parent-stdin",
+                "--qualification-binding",
+                "binding.json",
+                "--qualification-no-new-funding",
+            ]
+            .map(String::from),
+            &std::collections::BTreeMap::from([("TOKEN".into(), "fixture".into())]),
+            directory,
+            files::DOCUMENT_BYTES,
+        )?;
+        let result = child
+            .wait(
+                std::time::Duration::from_secs(m.limits.call_seconds),
+                std::time::Duration::from_secs(m.limits.cleanup_seconds),
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await?;
+        assert_eq!(result.reason, "exited");
+        assert!(!result.success && result.valid_output() && !result.forced_kill);
+        assert_eq!(registry.execution_state(&m.run_id, "read")?, "UNATTEMPTED");
+        std::fs::write(&path, original)?;
+    }
     Ok(())
 }
 

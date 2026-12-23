@@ -172,6 +172,58 @@ pub(super) enum Decision {
     Terminal(&'static str),
 }
 
+async fn frozen_relay_file(path: &Path) -> Result<Vec<u8>> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("missing frozen relay filename")?;
+    crate::qualification::read_frozen(path, name, crate::deployment::QUALIFICATION_SNAPSHOT_BYTES)
+        .await
+}
+
+async fn load_provider(provider: &Path) -> Result<(Config, Format, Vec<u8>)> {
+    let cfg = if crate::qualification::active() {
+        let bytes = frozen_relay_file(provider).await?;
+        // The saved settings are complete. Never resolve another extends path.
+        let cfg = toml::from_str(std::str::from_utf8(&bytes)?)?;
+        crate::config::validate(&cfg)?;
+        cfg
+    } else {
+        crate::config::load(provider).await?.settings
+    };
+    let format = cfg
+        .relay_format
+        .as_deref()
+        .context("relay fallback provider requires relay_format")?
+        .parse::<Format>()?;
+    ensure!(
+        !cfg.spec.starts_with("https://") && !cfg.spec.starts_with("http://"),
+        "discovery relay requires a local bootstrap catalog"
+    );
+    let bytes = if crate::qualification::active() {
+        frozen_relay_file(Path::new(&cfg.spec)).await?
+    } else {
+        tokio::fs::read(&cfg.spec).await?
+    };
+    let document = crate::catalog::parse_document(&bytes)?;
+    local_references(&document)?;
+    let tools = crate::catalog::build_tools(&cfg, &document, "relay")?;
+    ensure!(
+        tools
+            .iter()
+            .any(|tool| tool.method == "POST" && tool.path == operation(format)),
+        "discovery relay provider must expose POST {}",
+        operation(format)
+    );
+    Ok((cfg, format, bytes))
+}
+
+/// Validate the local adapter and its schema before publishing private evidence.
+pub async fn qualification_bootstrap(provider: &Path) -> Result<(Config, Vec<u8>)> {
+    let (cfg, _, bytes) = load_provider(provider).await?;
+    Ok((cfg, bytes))
+}
+
 /// Immutable bootstrap; only static discovery supplies its existing mutable cache owner.
 #[derive(Clone)]
 pub(crate) struct SearchRelay {
@@ -197,27 +249,7 @@ impl SearchRelay {
                 } else {
                     path.parent().unwrap_or(Path::new(".")).join(provider)
                 };
-                let cfg = crate::config::load(&provider).await?.settings;
-                let format = cfg
-                    .relay_format
-                    .as_deref()
-                    .context("relay fallback provider requires relay_format")?
-                    .parse::<Format>()?;
-                ensure!(
-                    !cfg.spec.starts_with("https://") && !cfg.spec.starts_with("http://"),
-                    "discovery relay requires a local bootstrap catalog"
-                );
-                let document: serde_json::Value =
-                    crate::catalog::parse_document(&tokio::fs::read(&cfg.spec).await?)?;
-                local_references(&document)?;
-                let tools = crate::catalog::build_tools(&cfg, &document, "relay")?;
-                ensure!(
-                    tools
-                        .iter()
-                        .any(|tool| tool.method == "POST" && tool.path == operation(format)),
-                    "discovery relay provider must expose POST {}",
-                    operation(format)
-                );
+                let (cfg, format, _) = load_provider(&provider).await?;
                 configured.push(Entry::new(method, position, &provider, cfg, format)?);
             }
             entries.insert(method.clone(), configured);
