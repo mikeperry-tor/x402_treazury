@@ -221,7 +221,8 @@ x402_treazury sources remove --server research --source SOURCE --config deployme
 ```
 
 Stop `serve` before refreshing or removing persisted agent-added sources.
-`sources inspect` lists stored source records, their tools, and any load error.
+`sources inspect` lists saved registrations, their tools, and any errors found
+during [inspection](../agent-sources.md#persistence-and-operator-maintenance).
 Removing a source revokes API access while keeping financial records intact.
 
 ## Recovery
