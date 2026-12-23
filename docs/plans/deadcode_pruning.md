@@ -1,7 +1,7 @@
 # Dead code and compatibility pruning before release
 
-**Status** - I1b is complete on `deadcode_pruning`. P0 through P2 are in
-progress. The next manual review is I2a, before squashing.
+**Status** - P0 through P2 are complete on `deadcode_pruning`. Paused at
+I2a for manual cross-LLM review before squashing.
 The audit and implementation baseline is
 `46a550b5520437b80c9b6f2a02d9409ac59d32cb`.
 
@@ -46,10 +46,12 @@ Update the table in place after each boundary or at handoff.
 | I1b | Pause: post-squash cross-LLM clean-branch review (T0 through A1) | `46a550b5..d1c82912`, checkpoint `59d88aa9` | I1 checks below | Local and manual reviews complete | Done |
 | I1b follow-up | Retain status on interrupted bodies | `5808b3ce` | 1,829 passed, 32 ignored | Clean | Done |
 | I1b follow-up | Distinguish oversized challenges | `9f75ead0` | 202 passed, 7 ignored | Clean | Done |
-| [P0](#p0-standalone-fix-for-source-refresh-scope) | Validate saved scope before refresh I/O | - | Pending | Exact SHA | Pending |
-| [P1](#p1-normalize-pricing-once) | Pricing declarations, clean break, and DTO | - | Pending | Exact SHA | Pending |
-| [P2](#p2-simplify-names-only-where-bindings-survive) | Selectors, overrides, and saved sources | - | Pending | Exact SHA | Pending |
-| I2a | Pause: pre-squash cross-LLM fixup review (P0 through P2) | - | Pending | Integration and cross-LLM | Pending |
+| [P0](#p0-standalone-fix-for-source-refresh-scope) | Validate saved scope before refresh I/O | `b62d3a87` | Pre-fix failure, 162 discovery tests | Clean | Done |
+| [P1](#p1-normalize-pricing-once) | Pricing declarations, clean break, and DTO | `00631f36` | Pricing comparison, cache and v1 tests | Clean | Done |
+| [P2](#p2-simplify-names-only-where-bindings-survive) | Selectors, overrides, and saved sources | `063a5b65` | Routing comparison, 208 focused tests | Clean | Done |
+| P1 fixup | Retain free tariff matching | `e3987703` for `00631f36` | Regression and I2 checks | Clean | Done |
+| P2 follow-up | Correct saved inventory guidance | `8e7dcdec` | Links, anchors and diff | Clean | Done |
+| I2a | Pause: pre-squash cross-LLM fixup review (P0 through P2) | `8c9a0e26..e3987703` | I2 checks below | Local clean, manual pending | In progress |
 | I2b | Pause: post-squash cross-LLM clean-branch review (P0 through P2) | - | Pending | Post-squash and cross-LLM | Pending |
 | [W0](#w0-standalone-fix-for-store-evidence-verification) | Remove test-only evidence bypass | - | Pending | Exact SHA | Pending |
 | [W1](#w1-remove-refusal-only-shielding-interfaces) | Unsupported shielding entry points | - | Pending | Exact SHA | Pending |
@@ -65,8 +67,68 @@ Update the table in place after each boundary or at handoff.
 
 #### Open findings and next action
 
-- **Next action** - Finish P0 through P2, validate the combined changes,
-  and pause for the I2a cross-LLM review.
+- **Next action** - Await the manual I2a cross-LLM review of
+  `8c9a0e26..e3987703` in the context of the branch since `46a550b5`.
+  Keep `e3987703` unsquashed until the manual review clears.
+
+#### I2 review summary
+
+- **P0** - A disabled record with a foreign target reached the origin before
+  the fix. CLI refresh now checks scope before network setup or payer loading.
+  Restore shares the check. The regression verifies zero origin, relay and
+  signer activity, unchanged bytes, inspection and removal.
+- **P1** - All 23 declarations now use pricing tables. The offline comparison
+  of 20 local schemas and 24 frozen remote snapshots matched byte for byte
+  across 3,081 tools, including prices, hints, descriptions, recommendations and
+  inspection fields. See `target/pruning-inventory-before.json` and
+  `target/pruning-inventory-after.json`. Of 122 candidates, two local
+  prices matched in full. ApexFaucet and Straits now keep only their
+  distinct conditions in the affected notes. RelayShield's
+  scan URL price matches the fresh snapshot but the authored price remains
+  visible after remote pricing expires. Keep other notes where units,
+  conditions or evidence differ or a matching snapshot is unavailable.
+  The listing and offer matchers still handle upstream suffixes, metered
+  labels and external offers.
+  Direct and relay cache tests exercise reacquisition. The mixed registry
+  vector and bundled round trips exercise v1 defaults and selectors.
+- **P2** - Removing original names moved LoneStar `GET /rates/rates` and
+  RegimeShift `GET /v1/asset/{asset}/vrp` from listener `two`, wallet
+  `other`, to listener `one`, wallet `payer`, under the synthetic routing
+  rules (`target/pruning-binding-inventory.json`). Sorting shorter paths
+  first and reserving help handle local collisions only. Migrating
+  `api_a_a_b` to `api_a_b` cannot distinguish catalogs containing just
+  `/a/a/b` or just `/a/b`. Keep original reservations and exclusions,
+  including filtered names. StableTravel still needs `ident_body` to
+  distinguish the body field from the path parameter. The registry
+  previously accepted missing lifetimes. Registration and
+  refresh now share the save filter. Inspection isolates malformed records.
+- **Complexity** - Verified baseline and implementation hashes for
+  `target/complexity-runs/20261223T010455Z-92c71197`. The I1
+  `PaidClient::unsigned_stage` warning and its disposition are unchanged.
+  `maintain_cli_owned` rose from 18/51 to 18/52 CogC/CycC. Keep the scope
+  check inside the refresh branch before network setup so removal stays
+  available. The paid import regression covers both outcomes.
+  `NormalizedPrice::payment_info` returned to 25/35. The initial boundary
+  review found that replacing a zero price with a free heading prevented
+  deduplication. `e3987703` restores the original amount and unit for
+  matching. The new test failed before the fix and keeps the vendor terms.
+  Description tests cover different units, currencies and metered labels.
+  `listener_tool_inventory` stayed at 21/30. Keep original and current
+  assignments together to reject cross-source conflicts before publication.
+  Routing tests cover both source orders and filtered reservations.
+- **Review and validation** - Independent design, commit and combined
+  reviews passed. The P2 review identified a pre-existing discrepancy in
+  the guide. Inspection shows saved tools before listener filtering.
+  At `e3987703`, Rust 1.100.1 passed `make check-static` against `46a550b5`,
+  `make check-clippy check-compat` and the focused `make test` commands
+  (`target/pruning-i2a-final.log`). The static stage passed 116 Python and 10
+  analyzer tests. Production checking and all-target `zcash-regtest`
+  Clippy passed. The default test profile passed 32 compatibility, 1,710
+  library, one standalone override, 126 catalog and deployment, 37 provider
+  update, 253 integration preparation and 35 cache, CLI and snapshot cases
+  (2,194 passed and 33 ignored). Local links, anchors and diff checks passed.
+  No full I3 qualification, live funds, live Tor, Docker consensus or
+  startup benchmark runs were included.
 
 #### I1 review summary
 
