@@ -658,7 +658,7 @@ async fn supported_paid_cli_refresh(state: &PaidImport) {
         .invoke(
             "writer",
             "x402_treazury_providers_add_remote",
-            json!({"spec_url":url,"name":"cli-paid"}),
+            json!({"spec_url":url,"name":"cli_paid"}),
         )
         .await
         .unwrap();
@@ -674,6 +674,83 @@ async fn supported_paid_cli_refresh(state: &PaidImport) {
         "treasury":{"state_dir":dir.path().join("untouched-state"),"key_file":dir.path().join("untouched-key")},
         "servers":{"writer":{"listen":"127.0.0.1:0","auth":false,"provider_management_local":true,"provider_management_remote":false,"raw_url_calls":false,"remote_provider_directories":["x402-list"],"wallet":"selected","source_registry_file":registry}}
     });
+    std::fs::write(&config, toml::to_string(&value).unwrap()).unwrap();
+    // Disabled or policy-invalid records must not gain a paid refresh.
+    let saved = store::Store::open(&registry, &[]).unwrap();
+    let original = saved.load().unwrap();
+    drop(saved);
+    let mut reserved_cfg = value.clone();
+    reserved_cfg["sources"] =
+        json!({"static_reserved":{"spec":schema,"base_url":"https://spec.example.com"}});
+    reserved_cfg["servers"]["writer"]["sources"] = json!(["static_reserved"]);
+    let mut routed_cfg = value.clone();
+    routed_cfg["sources"] = json!({"cli_paid":{
+        "spec":schema,"base_url":"https://spec.example.com",
+        "send_tools":[{"to":"writer","tools":["future_*"]},{"to":"exclude"}]
+    }});
+    for (case_cfg, mutate, expected_error) in [
+        (
+            &value,
+            (|record: &mut Record| {
+                record.disabled = Some("policy_or_catalog_invalid".into());
+                record.candidate.targets.push("reader".into());
+            }) as fn(&mut Record),
+            "source_scope_must_be_endpoint_local",
+        ),
+        (
+            &value,
+            |record: &mut Record| {
+                record.disabled = Some("invalid_source_name".into());
+                record.candidate.name = "invalid name".into();
+            },
+            "invalid source name",
+        ),
+        (
+            &reserved_cfg,
+            |record: &mut Record| {
+                record.disabled = Some("policy_or_catalog_invalid".into());
+                record.candidate.name = "static_reserved".into();
+            },
+            "source_name_reserved",
+        ),
+        (
+            &routed_cfg,
+            |record: &mut Record| record.disabled = Some("policy_or_catalog_invalid".into()),
+            "source_name_reserved",
+        ),
+        (
+            &value,
+            |record: &mut Record| {
+                record.disabled = Some("policy_or_catalog_invalid".into());
+                record.candidate.selection.exclude_tools.push(String::new());
+            },
+            "empty tool selector",
+        ),
+    ] {
+        std::fs::write(&config, toml::to_string(case_cfg).unwrap()).unwrap();
+        let mut saved = store::Store::open(&registry, &[]).unwrap();
+        let mut invalid = original.clone();
+        mutate(invalid.records.get_mut(&id).unwrap());
+        saved.save(&invalid).unwrap();
+        drop(saved);
+        let before = std::fs::read(&registry).unwrap();
+        let signers = state.signers.lock().unwrap().len();
+        let (result, _) = refresh_with_logs(&config, &id).await;
+        assert!(!state.calls.lock().unwrap().contains_key("cli-paid"));
+        assert_eq!(state.signers.lock().unwrap().len(), signers);
+        assert_eq!(std::fs::read(&registry).unwrap(), before);
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(
+            error.contains(expected_error),
+            "expected {expected_error}, got {error}"
+        );
+        assert_eq!(store::inspect(&registry).unwrap()["sources"][0]["id"], id);
+        maintain_cli(&config, "writer", &id, false).await.unwrap();
+        let mut saved = store::Store::open(&registry, &[]).unwrap();
+        assert!(saved.load().unwrap().records[&id].removed);
+        saved.save(&original).unwrap();
+        drop(saved);
+    }
     std::fs::write(&config, toml::to_string(&value).unwrap()).unwrap();
     // Raw-call permission cannot refresh accepted registrations or read a signing key.
     let mut raw_only = value.clone();
@@ -706,7 +783,9 @@ async fn supported_paid_cli_refresh(state: &PaidImport) {
     let saved = store::Store::open(&registry, &[]).unwrap();
     assert_eq!(saved.load().unwrap().records[&id].revision, 1);
     drop(saved);
-    std::fs::write(&config, toml::to_string(&value).unwrap()).unwrap();
+    // An exclusion-only source reserves no listener name.
+    routed_cfg["sources"]["cli_paid"]["send_tools"] = json!([{"to":"exclude"}]);
+    std::fs::write(&config, toml::to_string(&routed_cfg).unwrap()).unwrap();
     let (result, logs) = refresh_with_logs(&config, &id).await;
     result.unwrap();
     assert!(

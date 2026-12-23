@@ -521,6 +521,23 @@ impl Deployment {
         path: &Path,
         network_override: Option<&crate::network::NetworkConfig>,
     ) -> Result<serde_json::Value> {
+        let (_, _, shown) = Self::inspect_config_with_network(path, network_override).await?;
+        Ok(shown)
+    }
+
+    pub(crate) async fn validate_config_with_network(
+        path: &Path,
+        network_override: Option<&crate::network::NetworkConfig>,
+    ) -> Result<(MetaConfig, Resolution)> {
+        let (config, wallet_resolution, _) =
+            Self::inspect_config_with_network(path, network_override).await?;
+        Ok((config, wallet_resolution))
+    }
+
+    async fn inspect_config_with_network(
+        path: &Path,
+        network_override: Option<&crate::network::NetworkConfig>,
+    ) -> Result<(MetaConfig, Resolution, serde_json::Value)> {
         let mut config = MetaConfig::parse_with_network(
             &tokio::fs::read_to_string(path).await.with_context(|| {
                 format!("failed to read deployment config file '{}'", path.display())
@@ -564,9 +581,8 @@ impl Deployment {
             resolved_source["wallet"] = serde_json::to_value(&source.wallet)?;
             resolved.insert(id, resolved_source);
         }
-        Ok(
-            serde_json::json!({"source_bindings":wallet_resolution.source_bindings,"discovery_wallets":discovery_wallets,"relay_fallback":config.relay_fallback,"startup":config.startup,"network":config.network.inspection(),"version":config.version,"treasury":config.treasury,"treasury_identity":config.treasury.as_ref().map(|t| if t.id.is_empty() { "from_wallet_state_at_runtime" } else { "explicit_expected_id" }),"funding":config.funding,"base_rpc_policy":config.funding.as_ref().map(|f| f.base_rpc_policy()),"sources":resolved,"wallets":config.wallets,"servers":config.servers,"wallet_bindings":wallet_resolution.bindings,"wallet_templates":config.wallet_templates,"wallet_assignment":config.wallet_assignment,"wallet_bootstrap":wallet_resolution.bootstrap,"resolved_wallets":wallet_resolution.wallets,"generated_wallets":wallet_resolution.generated,"wallet_summary":wallet_resolution.summary}),
-        )
+        let shown = serde_json::json!({"source_bindings":wallet_resolution.source_bindings,"discovery_wallets":discovery_wallets,"relay_fallback":config.relay_fallback,"startup":config.startup,"network":config.network.inspection(),"version":config.version,"treasury":config.treasury,"treasury_identity":config.treasury.as_ref().map(|t| if t.id.is_empty() { "from_wallet_state_at_runtime" } else { "explicit_expected_id" }),"funding":config.funding,"base_rpc_policy":config.funding.as_ref().map(|f| f.base_rpc_policy()),"sources":resolved,"wallets":config.wallets,"servers":config.servers,"wallet_bindings":wallet_resolution.bindings,"wallet_templates":config.wallet_templates,"wallet_assignment":config.wallet_assignment,"wallet_bootstrap":wallet_resolution.bootstrap,"resolved_wallets":wallet_resolution.wallets,"generated_wallets":wallet_resolution.generated,"wallet_summary":wallet_resolution.summary});
+        Ok((config, wallet_resolution, shown))
     }
     pub async fn load(path: &Path) -> Result<Self> {
         Self::load_with_purpose(path, startup::CatalogPurpose::Inspection, None, false, None).await

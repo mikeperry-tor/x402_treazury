@@ -331,10 +331,12 @@ x402_treazury sources remove --server toolbox --source NAME --config deployment.
   catalog reports `tools: null` and `tools_error: "saved_catalog_invalid"`
   without hiding sibling sources.
 - `sources refresh`: requires at least one of `provider_management_local` or
-  `provider_management_remote` to be enabled on the target listener, re-fetches
-  a generic spec (or adopts the current bundled provider settings and schema
-  together), and saves the updated bytes. External pricing enrichment runs on
-  the next load rather than during offline refresh.
+  `provider_management_remote` to be enabled on the target listener. It
+  rejects saved scope outside that listener, invalid saved source names, and
+  names reserved by static sources on that listener before fetching documents
+  or loading a payer. It then fetches a generic spec or adopts the current
+  bundled settings and schema together, and saves the updated bytes.
+  External pricing enrichment runs on the next load.
 - `sources remove`: works even when both management flags are disabled, revoking
   one persisted registration (or every registration on that listener with
   `--all`) while leaving financial records and wallet history intact. For both

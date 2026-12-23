@@ -66,6 +66,17 @@ struct Record {
     built: Option<Arc<import::Built>>,
 }
 impl Record {
+    fn validate_scope(&self, owner: &str) -> Result<()> {
+        ensure!(
+            self.owner == owner
+                && self.targets == [owner]
+                && self.candidate.visibility == Visibility::Server
+                && self.candidate.targets.is_empty(),
+            "source_scope_must_be_endpoint_local"
+        );
+        Ok(())
+    }
+
     fn prepare_pricing(
         &mut self,
         client: PaidClient,
@@ -253,6 +264,28 @@ pub struct Call {
     pub tool_id: String,
     pub arguments: serde_json::Map<String, Value>,
 }
+fn validate_listener_candidate(listener: &ListenerConfig, c: &Candidate) -> Result<()> {
+    ensure!(
+        policy::EndpointPolicy::from(listener).management(),
+        "provider_management_disabled"
+    );
+    import::validate_source_name(&c.name)?;
+    for selector in c
+        .selection
+        .include_tools
+        .iter()
+        .chain(&c.selection.exclude_tools)
+    {
+        crate::deployment::pattern(selector)?;
+    }
+    ensure!(
+        c.lifetime != Lifetime::Persistent || listener.source_registry_file.is_some(),
+        "persistent_registry_missing"
+    );
+    ensure!(!listener.sources.contains(&c.name), "source_name_reserved");
+    Ok(())
+}
+
 impl Manager {
     pub fn policy(&self, owner: &str) -> policy::EndpointPolicy {
         self.listeners
@@ -274,21 +307,7 @@ impl Manager {
         self.source_client(owner).map(drop)
     }
     fn targets(&self, owner: &str, c: &Candidate) -> Result<Vec<String>> {
-        ensure!(self.enabled(owner), "provider_management_disabled");
-        import::validate_source_name(&c.name)?;
-        ensure!(
-            c.visibility == Visibility::Server && c.targets.is_empty(),
-            "source_scope_must_be_endpoint_local"
-        );
-        ensure!(
-            c.lifetime != Lifetime::Persistent
-                || self.listeners[owner].source_registry_file.is_some(),
-            "persistent_registry_missing"
-        );
-        ensure!(
-            !self.listeners[owner].sources.contains(&c.name),
-            "source_name_reserved"
-        );
+        validate_listener_candidate(&self.listeners[owner], c)?;
         Ok(vec![owner.into()])
     }
     #[cfg(test)]
@@ -484,11 +503,8 @@ impl Manager {
                 Some("owner_removed".into())
             } else {
                 self.targets(&record.owner, &c)
-                    .and_then(|targets| {
-                        ensure!(
-                            targets == record.targets,
-                            "saved source scope is not endpoint-local"
-                        );
+                    .and_then(|_| {
+                        record.validate_scope(&record.owner)?;
                         let client = self
                             .document_client(&record.owner)
                             .unwrap_or_else(|_| PaidClient::unsigned());
@@ -1457,29 +1473,86 @@ async fn maintain_cli_action(
         })
         .await?
 }
+async fn acquire_cli_refresh_document(
+    cfg: &crate::deployment::MetaConfig,
+    path: &std::path::Path,
+    owner: &str,
+    candidate: &Candidate,
+    authority: &mut Option<crate::deployment::existing_read::ExistingRead>,
+) -> Result<Document> {
+    match candidate.remote_spec() {
+        Some(url) => {
+            let options = import::options(url, candidate.provider.as_ref())?;
+            async {
+                match crate::discovery_relay::document::origin(&options).await {
+                    Ok(document) => Ok(document),
+                    Err(failure) if failure.fallback => {
+                        let relay_policy = cfg
+                            .relay_fallback
+                            .as_ref()
+                            .filter(|relay| relay.provider_metadata && relay.has_method("GET"));
+                        let Some(relay_policy) = relay_policy else {
+                            return Err(failure.error);
+                        };
+                        let relay = Arc::new(
+                            crate::discovery_relay::SearchRelay::load(relay_policy, path).await?,
+                        );
+                        let Some(prepared) =
+                            crate::discovery_relay::document::prepare_fallback(&relay, &options)?
+                        else {
+                            return Err(failure.error);
+                        };
+                        *authority = Some(
+                            crate::deployment::existing_read::ExistingRead::load(cfg, owner)
+                                .await?,
+                        );
+                        let client = authority
+                            .as_ref()
+                            .unwrap()
+                            .client()
+                            .with_document_relay(Some(relay));
+                        prepared.acquire(&client, failure).await
+                    }
+                    Err(failure) => Err(failure.error),
+                }
+            }
+            .await
+            .inspect_err(|error| {
+                crate::discovery_relay::document::log_failure(&options, error);
+            })
+        }
+        None => Ok(Document::local(curated::local_document(
+            candidate.provider.as_ref().context("provider_required")?,
+        )?)),
+    }
+}
+
 async fn maintain_cli_owned(
     path: &std::path::Path,
     owner: &str,
     operation: Maintenance,
     network_override: Option<&crate::network::NetworkConfig>,
 ) -> Result<()> {
-    if matches!(operation, Maintenance::Refresh(_)) {
-        crate::deployment::Deployment::show_config_with_network(path, network_override).await?;
-    }
-    let mut cfg = crate::deployment::MetaConfig::parse_with_network(
-        &std::fs::read_to_string(path).with_context(|| {
-            format!("failed to read deployment config file '{}'", path.display())
-        })?,
-        network_override,
-    )?;
-    if let Some(t) = &mut cfg.treasury {
-        t.resolve(path);
-    }
-    policy::resolve(&mut cfg, path);
-    let file = cfg
-        .servers
-        .get(owner)
-        .context("unknown source endpoint")?
+    let (cfg, bindings) = if matches!(operation, Maintenance::Refresh(_)) {
+        let (cfg, resolution) =
+            crate::deployment::Deployment::validate_config_with_network(path, network_override)
+                .await?;
+        (cfg, Some(resolution.source_bindings))
+    } else {
+        let mut cfg = crate::deployment::MetaConfig::parse_with_network(
+            &std::fs::read_to_string(path).with_context(|| {
+                format!("failed to read deployment config file '{}'", path.display())
+            })?,
+            network_override,
+        )?;
+        if let Some(t) = &mut cfg.treasury {
+            t.resolve(path);
+        }
+        policy::resolve(&mut cfg, path);
+        (cfg, None)
+    };
+    let listener = cfg.servers.get(owner).context("unknown source endpoint")?;
+    let file = listener
         .source_registry_file
         .as_ref()
         .context("persistent registry not configured")?;
@@ -1500,74 +1573,18 @@ async fn maintain_cli_owned(
             Maintenance::Refresh(source) => {
                 let source_id = resolve_source(&state, &source)?;
                 let record = state.records.get_mut(&source_id).unwrap();
-                ensure!(
-                    cfg.servers
-                        .get(owner)
-                        .is_some_and(|s| policy::EndpointPolicy::from(s).management()),
-                    "provider_management_disabled"
-                );
-                ensure!(
-                    record.targets == [owner] && record.candidate.visibility == Visibility::Server,
-                    "source_scope_must_be_endpoint_local"
-                );
+                // Pending send_tools targets reserve names just as they do during restore.
+                let bindings = bindings.expect("validated refresh bindings");
+                validate_listener_candidate(&bindings.listeners(&cfg)[owner], &record.candidate)?;
+                record.validate_scope(owner)?;
                 crate::network::install(cfg.network.clone())?;
                 let mut candidate = record.candidate.clone();
                 if let Some(provider) = &candidate.provider {
                     candidate.provider = Some(curated::AcceptedProvider::current(&provider.id)?);
                 }
-                let document = match candidate.remote_spec() {
-                    Some(url) => {
-                        let options = import::options(url, candidate.provider.as_ref())?;
-                        async {
-                            match crate::discovery_relay::document::origin(&options).await {
-                                Ok(document) => Ok(document),
-                                Err(failure) if failure.fallback => {
-                                    let relay_policy =
-                                        cfg.relay_fallback.as_ref().filter(|relay| {
-                                            relay.provider_metadata && relay.has_method("GET")
-                                        });
-                                    let Some(relay_policy) = relay_policy else {
-                                        return Err(failure.error);
-                                    };
-                                    let relay = Arc::new(
-                                        crate::discovery_relay::SearchRelay::load(
-                                            relay_policy,
-                                            path,
-                                        )
-                                        .await?,
-                                    );
-                                    let Some(prepared) =
-                                        crate::discovery_relay::document::prepare_fallback(
-                                            &relay, &options,
-                                        )?
-                                    else {
-                                        return Err(failure.error);
-                                    };
-                                    authority = Some(
-                                        crate::deployment::existing_read::ExistingRead::load(
-                                            &cfg, owner,
-                                        )
-                                        .await?,
-                                    );
-                                    let client = authority
-                                        .as_ref()
-                                        .unwrap()
-                                        .client()
-                                        .with_document_relay(Some(relay));
-                                    prepared.acquire(&client, failure).await
-                                }
-                                Err(failure) => Err(failure.error),
-                            }
-                        }
-                        .await
-                        .inspect_err(|error| {
-                            crate::discovery_relay::document::log_failure(&options, error);
-                        })?
-                    }
-                    None => Document::local(curated::local_document(
-                        candidate.provider.as_ref().context("provider_required")?,
-                    )?),
-                };
+                let document =
+                    acquire_cli_refresh_document(&cfg, path, owner, &candidate, &mut authority)
+                        .await?;
                 possible_payment = document.payment_may_have_occurred;
                 document.validate(|_, _, bytes| import::build(&candidate, bytes))?;
                 let bytes = (*document.body).clone();

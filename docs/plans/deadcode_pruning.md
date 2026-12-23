@@ -1,8 +1,7 @@
 # Dead code and compatibility pruning before release
 
-**Status** - T0 through A1 and both I1 cross-LLM reviews are complete on
-`deadcode_pruning`. I1b awaits user confirmation after the diagnostic fix
-and evidence update. P0 has not started.
+**Status** - I1b is complete on `deadcode_pruning`. P0 through P2 are in
+progress. The next manual review is I2a, before squashing.
 The audit and implementation baseline is
 `46a550b5520437b80c9b6f2a02d9409ac59d32cb`.
 
@@ -44,7 +43,7 @@ Update the table in place after each boundary or at handoff.
 | [R2](#r2-simplify-unsigned-transport-choices) | Unsigned transport and fallback | `748f72ec` | Clippy, compatibility, library, network, and complexity | Clean | Done |
 | [A1](#a1-adopt-internal-only-librs-and-prune-server-and-payment-paths) | Internal-only lib.rs and dead server or payment paths | `d1c82912` | Static, Clippy, compatibility, focused suites, proving, and complexity | Clean | Done |
 | I1a | Pause: pre-squash cross-LLM fixup review (T0 through A1) | `d744ef87` | I1 checks below | Local and manual reviews complete | Done |
-| I1b | Pause: post-squash cross-LLM clean-branch review (T0 through A1) | `46a550b5..d1c82912`, checkpoint `59d88aa9` | I1 checks below | Manual review complete, confirmation pending | In progress |
+| I1b | Pause: post-squash cross-LLM clean-branch review (T0 through A1) | `46a550b5..d1c82912`, checkpoint `59d88aa9` | I1 checks below | Local and manual reviews complete | Done |
 | I1b follow-up | Retain status on interrupted bodies | `5808b3ce` | 1,829 passed, 32 ignored | Clean | Done |
 | I1b follow-up | Distinguish oversized challenges | `9f75ead0` | 202 passed, 7 ignored | Clean | Done |
 | [P0](#p0-standalone-fix-for-source-refresh-scope) | Validate saved scope before refresh I/O | - | Pending | Exact SHA | Pending |
@@ -66,9 +65,8 @@ Update the table in place after each boundary or at handoff.
 
 #### Open findings and next action
 
-- **Next action** - Confirm the I1b follow-up with the user before P0.
-  The clean implementation ends at `d1c82912`. The manual review included
-  the I1a checkpoint `d744ef87` and I1b handoff `59d88aa9`.
+- **Next action** - Finish P0 through P2, validate the combined changes,
+  and pause for the I2a cross-LLM review.
 
 #### I1 review summary
 
