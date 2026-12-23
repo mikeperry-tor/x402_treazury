@@ -1418,7 +1418,7 @@ The configuration revision changes even when the old key was null. Expect
 cold catalog caches and discarded observed prices. Reacquisition can require
 Tor or a configured paid relay. Keep historical qualification pins and reports
 unchanged. Prepare and review new inputs when exact configuration equality
-fails. Wallet files (`state.sqlite` and `zingo-wallet.dat`) are unaffected.
+fails. The treasury database and key file are unaffected.
 See [saved source migration](agent-sources.md#pre-release-registry-migration)
 before starting a listener with a registry.
 
