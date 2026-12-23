@@ -216,9 +216,7 @@ async fn bootstrap(
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    files::regular(port)?;
-    files::regular(cookie)?;
-    let port_text = String::from_utf8(files::read(port)?)?;
+    let port_text = String::from_utf8(files::read_private(port)?)?;
     let address = port_text
         .trim()
         .strip_prefix("PORT=")
@@ -226,7 +224,7 @@ async fn bootstrap(
         .parse()?;
     let mut control = Control::connect(
         address,
-        &files::read(cookie)?,
+        &files::read_private(cookie)?,
         &evidence.join("tor-events.log"),
     )
     .await?;
@@ -416,7 +414,7 @@ exec {} --exact tor::owned::tests::fake_tor --ignored --nocapture
             let probe = tokio::net::TcpListener::bind(socks).await.unwrap();
             drop(probe);
             let result: serde_json::Value =
-                serde_json::from_slice(&files::read(&evidence.join("tor.process.json")).unwrap())
+                serde_json::from_slice(&files::read_private(&evidence.join("tor.process.json")).unwrap())
                     .unwrap();
             assert_eq!(result["forced_kill"], false);
             assert_eq!(result["success"], true);
@@ -445,7 +443,7 @@ exec {} --exact tor::owned::tests::fake_tor --ignored --nocapture
         let probe = tokio::net::TcpListener::bind(socks).await.unwrap();
         drop(probe);
         let result: serde_json::Value =
-            serde_json::from_slice(&files::read(&evidence.join("tor.process.json")).unwrap())
+            serde_json::from_slice(&files::read_private(&evidence.join("tor.process.json")).unwrap())
                 .unwrap();
         assert_eq!(result["forced_kill"], false);
         assert_eq!(result["valid_output"], true);

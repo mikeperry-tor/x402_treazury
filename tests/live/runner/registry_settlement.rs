@@ -28,10 +28,13 @@ impl Registry {
             .context("registry state directory missing")?;
         // Absence of signing evidence is meaningful only once accepted store work
         // has drained and this supervisor owns the treasury.
-        let _owner = owner_closed
+        let owner = owner_closed
             .then(|| files::lock(&state.join("owner.lock")))
             .transpose()?;
-        let snapshot = x402_treazury::rotation::store::qualification_state(state)?;
+        let snapshot = match owner.as_ref() {
+            Some(owner) => x402_treazury::rotation::store::qualification_state_owned(state, owner)?,
+            None => x402_treazury::rotation::store::qualification_state(state)?,
+        };
         self.apply_settlement(run, &snapshot, owner_closed)
     }
     pub(crate) fn apply_settlement(

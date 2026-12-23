@@ -294,12 +294,13 @@ target/release/examples/live_integration authorize-registry \
   (owner-only, schema 2), recording exact baseline jobs, wallets, pools,
   `cumulative_test_budget_usdc`, `cumulative_new_jobs` (paired with each
   manifest's `limits.new_funding_jobs`), and run ceilings offline.
-- The supervised process requires private binding and registry files. It
-  checks each SQLite sidecar in one lookup. A concurrent commit can
-  remove the journal before or during that lookup. Only sidecars may be
-  missing or have zero links. Each file found must be a regular file
-  owned by the effective user with no group or other permission bits.
-  Multiple links are rejected.
+- The runner and supervised process share the application's private-storage
+  validation for binding, registry, and evidence files (enforcing regular
+  files owned by the effective user, no group or other permission bits,
+  macOS ACL rejection, and no symlinks or multiple links). Optional SQLite
+  sidecars can be absent or have zero links during concurrent removal.
+  The supervised process checks live registry paths without opening extra
+  descriptors that could release another transaction's SQLite locks.
 - `prepare` pins binary build identity and SHA-256, fetches and hashes full
   catalogs (up to 128 MiB), validates tools and arguments, reloads the frozen
   catalogs to verify exact parity, and writes an immutable `prepared` record.
@@ -334,7 +335,9 @@ Use production wallet commands (`wallet init`, `wallet addresses`,
 - **Child supervision and teardown:** First `SIGINT` or `SIGTERM` cancels
   runner waits while letting the supervised `x402_treazury` process drain
   accepted work before closing. Forced exit preserves reservations and
-  journals.
+  journals. The child holds a shared lock on the registry directory through
+  exit. After supervisor loss, wait for the child to finish before reopening
+  the registry for a report or another supervisor.
 - **Accounting boundaries:** Every API authorization charges
   `total_test_budget_usdc` and `cumulative_test_budget_usdc` before disclosure.
   Wallet funding is governed separately by reviewed job counts, reserve sizes,
@@ -422,8 +425,10 @@ target/release/examples/live_integration audit-tor \
   preserve the original identity map, including discovery destinations.
   The audit never adds missing discovery identities or strips retired
   relay fields.
-- Requires `control-completion.json` for a complete audit; missing completion
-  markers leave the audit as `observed_streams_only` and exit `3`.
+- Control logs must be private and end on a complete line. Each session
+  interval requires a matching `control-completion.json`. For archives
+  without session scopes, a missing completion marker limits the audit to
+  `observed_streams_only` with exit code `3`.
 
 ### Owned-Tor receipt recovery
 

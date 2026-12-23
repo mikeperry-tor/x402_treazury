@@ -135,8 +135,7 @@ fn identities(task: &Task) -> Result<tor::audit::Identities> {
 }
 /// Hidden subprocess entry point: receives public journal facts, no wallet key or registry handle.
 pub async fn observe(path: &Path, digest: &str) -> Result<u8> {
-    files::regular(path)?;
-    let bytes = files::read(path)?;
+    let bytes = files::read_private(path)?;
     ensure!(files::hash(&bytes) == digest, "receipt task hash mismatch");
     let task: Task = serde_json::from_slice(&bytes)?;
     ensure!(
@@ -254,7 +253,7 @@ fn validate_results(
 pub async fn reconcile(state: &Path, run: &str, evidence: &Path) -> Result<u8> {
     let mut signals = StopSignals::install()?;
     let registry = Registry::open(state, false)?;
-    let _owner = files::lock(&state.join("owner.lock"))?;
+    let owner = files::lock(&state.join("owner.lock"))?;
     let manifest = registry.manifest(run)?;
     ensure!(
         manifest.network.tor_mode == crate::manifest::TorMode::Owned,
@@ -264,7 +263,7 @@ pub async fn reconcile(state: &Path, run: &str, evidence: &Path) -> Result<u8> {
     let catalogs = pins.catalogs.as_ref().context("catalog pins missing")?;
     let archive = catalogs.verify_archive(&manifest)?;
     registry.application_evidence(run)?;
-    let snapshot = store::qualification_state(state)?;
+    let snapshot = store::qualification_state_owned(state, &owner)?;
     ensure!(
         snapshot["treasury_status"]["treasury_id"] == manifest.treasury_id,
         "receipt recovery treasury mismatch"

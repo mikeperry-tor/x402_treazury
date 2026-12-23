@@ -89,6 +89,10 @@ impl Pins {
 }
 pub struct Registry {
     db: Connection,
+    // Close SQLite before removing any disposable snapshot, and keep ownership
+    // until both have dropped.
+    _snapshot: Option<x402_treazury::private_fs::TempDir>,
+    _inspection: Option<files::Ownership>,
     _lock: files::Ownership,
     root: PathBuf,
 }
@@ -110,9 +114,10 @@ impl Registry {
         let root = state.join("live-integration");
         if root.try_exists()? || root.is_symlink() {
             let mut registry = Self::open(state, false)?;
-            let _treasury_lock = files::lock(&state.join("owner.lock"))?;
+            let treasury_lock = files::lock(&state.join("owner.lock"))?;
             ensure!(
-                x402_treazury::rotation::store::status(state)?.treasury_id == auth.treasury_id,
+                x402_treazury::rotation::store::status_owned(state, &treasury_lock)?.treasury_id
+                    == auth.treasury_id,
                 "current treasury differs from registry authority"
             );
             registry.add_authorization(auth, now)?;
@@ -127,7 +132,7 @@ impl Registry {
         let lock = files::lock(&root.join("owner.lock"))?;
         let mut db = Connection::open_with_flags(
             root.join("registry.sqlite"),
-            OpenFlags::SQLITE_OPEN_READ_WRITE,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         db.execute_batch(
             "PRAGMA synchronous=FULL; PRAGMA journal_mode=DELETE; PRAGMA foreign_keys=ON;",
@@ -143,6 +148,8 @@ impl Registry {
         tx.commit()?;
         let mut registry = Self {
             db,
+            _snapshot: None,
+            _inspection: None,
             _lock: lock,
             root,
         };
@@ -157,40 +164,49 @@ impl Registry {
         // Bindings cross the child working-directory boundary; retain an absolute
         // registry location on both creation and reopen.
         let root = root.canonicalize()?;
-        for name in [
-            "owner.lock",
-            "registry.sqlite",
-            "registry.sqlite-journal",
-            "registry.sqlite-wal",
-            "registry.sqlite-shm",
-        ] {
-            let p = root.join(name);
-            if p.try_exists()? || p.is_symlink() {
-                files::regular(&p)?;
-            }
-        }
         let lock = files::lock(&root.join("owner.lock"))?;
-        x402_treazury::qualification::preflight_registry(&root)?;
-        let db = Connection::open_with_flags(
-            root.join("registry.sqlite"),
-            if read_only {
-                OpenFlags::SQLITE_OPEN_READ_ONLY
-            } else {
-                OpenFlags::SQLITE_OPEN_READ_WRITE
-            },
-        )?;
-        db.execute_batch("PRAGMA foreign_keys=ON;")?;
-        if !read_only {
-            db.execute_batch("PRAGMA synchronous=FULL; PRAGMA journal_mode=DELETE;")?;
-            db.execute_batch(x402_treazury::qualification::funding::SCHEMA)?;
+        // A child draining after supervisor loss no longer has an owner.lock
+        // holder. Exclude it while relying on stopped database files.
+        let inspection = files::Ownership::acquire(
+            x402_treazury::private_fs::directory(&root)?,
+            "qualification",
+        )
+        .context("a supervised application still has the registry open")?;
+        files::regular(&root.join("registry.sqlite"))?;
+        for suffix in ["-journal", "-wal", "-shm"] {
+            files::sqlite_sidecar(&root.join(format!("registry.sqlite{suffix}")))?;
         }
-        let check: String = db.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
-        ensure!(check == "ok", "integration registry integrity failure");
-        Ok(Self {
+        let readonly = x402_treazury::qualification::open_readonly_registry(&root)?;
+        let (db, snapshot) = if read_only {
+            readonly
+        } else {
+            drop(readonly);
+            let db = Connection::open_with_flags(
+                root.join("registry.sqlite"),
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )?;
+            (db, None)
+        };
+        // Establish the drop order before any fallible checks, keeping the
+        // exclusive directory lock through writable recovery and integrity checks.
+        let mut registry = Self {
             db,
+            _snapshot: snapshot,
+            _inspection: Some(inspection),
             _lock: lock,
             root,
-        })
+        };
+        registry.db.execute_batch("PRAGMA foreign_keys=ON;")?;
+        if !read_only {
+            registry.db.execute_batch("PRAGMA synchronous=FULL; PRAGMA journal_mode=DELETE;")?;
+            registry.db.execute_batch(x402_treazury::qualification::funding::SCHEMA)?;
+        }
+        let check: String = registry.db.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+        ensure!(check == "ok", "integration registry integrity failure");
+        if !read_only {
+            registry._inspection = None;
+        }
+        Ok(registry)
     }
     fn add_authorization(&mut self, a: &Authorization, now: i64) -> Result<()> {
         ensure!(now >= 0, "invalid registry timestamp");

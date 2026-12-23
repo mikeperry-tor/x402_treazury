@@ -305,6 +305,13 @@ fn lifecycle_parts(
 pub fn qualification_state(dir: &Path) -> Result<Value> {
     super::inspect_state(dir, |db| read(db, TreasuryNetwork::Mainnet))
 }
+
+pub fn qualification_state_owned(
+    dir: &Path,
+    _owner: &crate::private_fs::ExclusiveLock,
+) -> Result<Value> {
+    super::inspect_state_owned(dir, |db| read(db, TreasuryNetwork::Mainnet))
+}
 fn read(db: &Connection, expected_network: TreasuryNetwork) -> Result<Value> {
     use sha2::{Digest, Sha256};
     let id = read_identity(db, expected_network)?;

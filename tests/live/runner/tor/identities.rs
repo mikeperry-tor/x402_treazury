@@ -5,9 +5,11 @@ use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use x402_treazury::network::{IsolationId, NetworkContext, NetworkPolicy};
+use x402_treazury::rotation::store;
 #[path = "identities_managed.rs"]
 mod managed;
-pub use managed::{managed_map, managed_map_frozen};
+#[cfg(test)]
+pub use managed::managed_map;
 /// One mode decision for current sessions and archived interval re-audits.
 /// Frozen catalogs do not fabricate successful discovery observations.
 pub fn for_interval(
@@ -18,11 +20,20 @@ pub fn for_interval(
     payments: &[Value],
     fetched: bool,
 ) -> Result<Identities> {
-    match (m.start.pools.is_empty(), fetched) {
-        (true, true) => unsigned_map(m, snapshot, state),
-        (true, false) => unsigned_map_frozen(m, snapshot, state),
-        (false, true) => managed_map(m, snapshot, state, lookup, payments),
-        (false, false) => managed_map_frozen(m, snapshot, state, lookup, payments),
+    for_interval_status(m, snapshot, &store::status(state)?, lookup, payments, fetched)
+}
+pub(super) fn for_interval_status(
+    m: &Manifest,
+    snapshot: &Value,
+    status: &store::Status,
+    lookup: impl Fn(&str) -> Option<String>,
+    payments: &[Value],
+    fetched: bool,
+) -> Result<Identities> {
+    if m.start.pools.is_empty() {
+        unsigned_map_catalogs(m, snapshot, status, fetched)
+    } else {
+        managed::managed_map_inner(m, snapshot, status, lookup, payments, fetched)
     }
 }
 fn discovery_catalogs(m: &Manifest, snapshot: &Value, fetched: bool) -> Result<Identities> {
@@ -108,24 +119,25 @@ fn discovery_catalogs(m: &Manifest, snapshot: &Value, fetched: bool) -> Result<I
 
 /// Export every durable public address, including retired and replacement slots.
 /// In a keyless session their presence is explanatory, never permission to use them.
+#[cfg(test)]
 pub fn unsigned_map(m: &Manifest, snapshot: &Value, state: &std::path::Path) -> Result<Identities> {
-    unsigned_map_catalogs(m, snapshot, state, true)
+    unsigned_map_catalogs(m, snapshot, &store::status(state)?, true)
 }
+#[cfg(test)]
 pub fn unsigned_map_frozen(
     m: &Manifest,
     snapshot: &Value,
     state: &std::path::Path,
 ) -> Result<Identities> {
-    unsigned_map_catalogs(m, snapshot, state, false)
+    unsigned_map_catalogs(m, snapshot, &store::status(state)?, false)
 }
 fn unsigned_map_catalogs(
     m: &Manifest,
     snapshot: &Value,
-    state: &std::path::Path,
+    status: &store::Status,
     fetched: bool,
 ) -> Result<Identities> {
     let mut result = discovery_catalogs(m, snapshot, fetched)?;
-    let status = x402_treazury::rotation::store::status(state)?;
     ensure!(
         status.treasury_id == m.treasury_id,
         "identity export treasury mismatch"
@@ -173,8 +185,8 @@ fn unsigned_map_catalogs(
         "treasury",
         BTreeSet::new(),
     )?;
-    for pool in status.pools {
-        for address in pool.addresses {
+    for pool in &status.pools {
+        for address in &pool.addresses {
             add(
                 format!("evm_{}_{}", pool.name, address.id),
                 IsolationId::evm(&address.address)?,

@@ -8,8 +8,8 @@ impl Registry {
             .root
             .parent()
             .context("registry state directory missing")?;
-        let _owner = files::lock(&state.join("owner.lock"))?;
-        let snapshot = x402_treazury::rotation::store::qualification_state(state)?;
+        let owner = files::lock(&state.join("owner.lock"))?;
+        let snapshot = x402_treazury::rotation::store::qualification_state_owned(state, &owner)?;
         ensure!(
             snapshot["treasury_status"]["treasury_id"] == self.manifest(run)?.treasury_id,
             "accounting treasury mismatch"

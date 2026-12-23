@@ -62,24 +62,35 @@ impl CatalogPins {
                 "missing prepared artifact {required}"
             );
         }
+        let mut snapshot_bytes = None;
+        let mut frozen_bytes = None;
         for (name, hash) in &self.files {
             ensure!(
                 !name.contains(['/', '\\']) && name != "." && name != "..",
                 "invalid artifact name"
             );
             let path = self.directory.join(name);
-            files::regular(&path)?;
-            ensure!(
-                files::hash_file(&path)? == *hash,
-                "prepared artifact changed: {name}"
-            );
+            let actual = match name.as_str() {
+                "snapshot.json" => {
+                    let bytes = files::read_catalog(&path)?;
+                    let digest = files::hash(&bytes);
+                    snapshot_bytes = Some(bytes);
+                    digest
+                }
+                "frozen-snapshot.json" => {
+                    let bytes = files::read_catalog(&path)?;
+                    let digest = files::hash(&bytes);
+                    frozen_bytes = Some(bytes);
+                    digest
+                }
+                _ => files::hash_private(&path)?,
+            };
+            ensure!(actual == *hash, "prepared artifact changed: {name}");
         }
-        let snapshot: Value =
-            serde_json::from_slice(&files::read_catalog(&self.directory.join("snapshot.json"))?)?;
+        let snapshot: Value = serde_json::from_slice(&snapshot_bytes.expect("required snapshot"))?;
         validate_cases(m, &snapshot)?;
-        let frozen: Value = serde_json::from_slice(&files::read_catalog(
-            &self.directory.join("frozen-snapshot.json"),
-        )?)?;
+        let frozen: Value =
+            serde_json::from_slice(&frozen_bytes.expect("required frozen snapshot"))?;
         validate_cases(m, &frozen)?;
         ensure!(
             snapshot["inventory"] == frozen["inventory"],
@@ -337,8 +348,7 @@ pub async fn collect_catalogs_confined(
         Ok(())
     };
     if let Some(profile) = profile {
-        files::regular(profile)?;
-        save("client.sb".into(), &files::read(profile)?)?;
+        save("client.sb".into(), &files::read_private(profile)?)?;
     }
     save("build.json".into(), &serde_json::to_vec(&build)?)?;
     save("snapshot.json".into(), &bytes)?;

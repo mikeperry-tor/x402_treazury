@@ -64,7 +64,7 @@ mod test_log_capture;
 #[path = "../tests/support/ports.rs"]
 pub(crate) mod test_ports;
 
-mod private_fs;
+pub mod private_fs;
 
 #[cfg(test)]
 #[path = "../tests/support/exact.rs"]

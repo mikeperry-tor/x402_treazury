@@ -342,9 +342,13 @@ async fn runner_executes_concurrent_keyless_cases_once_and_retains_failures() {
     );
     assert_eq!(report["api_reserved_atomic"], 0);
     assert_eq!(r.application_evidence(&m.run_id).unwrap()["claims"], 2);
+    // Simulate lost evidence between reports, outside the owner's snapshot.
+    drop(r);
     let db = rusqlite::Connection::open(state.join("live-integration/registry.sqlite")).unwrap();
     db.execute("DELETE FROM events WHERE kind='application_finished'", [])
         .unwrap();
+    drop(db);
+    let r = registry::Registry::open(&state, true).unwrap();
     assert!(
         r.application_evidence(&m.run_id)
             .unwrap_err()

@@ -218,7 +218,7 @@ fn check_sidecars(path: &Path) -> Result<()> {
 }
 
 fn inspect_with_limit(path: &Path, max_bytes: usize) -> Result<serde_json::Value> {
-    crate::private_fs::open_file(path, false)?;
+    crate::private_fs::check_sqlite_database(path)?;
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())

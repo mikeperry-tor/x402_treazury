@@ -77,6 +77,7 @@ fn infrastructure_discovery(
         true,
     )
 }
+#[cfg(test)]
 pub fn managed_map(
     m: &Manifest,
     snapshot: &Value,
@@ -84,16 +85,7 @@ pub fn managed_map(
     lookup: impl Fn(&str) -> Option<String>,
     payments: &[Value],
 ) -> Result<Identities> {
-    managed_map_inner(m, snapshot, state, lookup, payments, true)
-}
-pub fn managed_map_frozen(
-    m: &Manifest,
-    snapshot: &Value,
-    state: &std::path::Path,
-    lookup: impl Fn(&str) -> Option<String>,
-    payments: &[Value],
-) -> Result<Identities> {
-    managed_map_inner(m, snapshot, state, lookup, payments, false)
+    managed_map_inner(m, snapshot, &store::status(state)?, lookup, payments, true)
 }
 fn validate_assignments(
     m: &Manifest,
@@ -244,16 +236,15 @@ fn reviewed_payment_url<'a>(
     Ok(url)
 }
 
-fn managed_map_inner(
+pub(super) fn managed_map_inner(
     m: &Manifest,
     snapshot: &Value,
-    state: &std::path::Path,
+    status: &store::Status,
     lookup: impl Fn(&str) -> Option<String>,
     payments: &[Value],
     fetched: bool,
 ) -> Result<Identities> {
     let mut map = discovery_catalogs(m, snapshot, fetched)?;
-    let status = x402_treazury::rotation::store::status(state)?;
     ensure!(
         status.treasury_id == m.treasury_id,
         "identity export treasury mismatch"
@@ -284,7 +275,7 @@ fn managed_map_inner(
         &status.treasury_id,
         &lookup,
     )?;
-    for pool in status.pools {
+    for pool in &status.pools {
         let declared = resolution
             .wallets
             .get(&pool.name)
@@ -303,7 +294,7 @@ fn managed_map_inner(
                 &pool.name,
             )?;
         }
-        for wallet in pool.addresses {
+        for wallet in &pool.addresses {
             let label = format!("evm_{}_{}", pool.name, wallet.id);
             insert(
                 &mut map,
@@ -471,7 +462,7 @@ mod tests {
             managed_map_inner(
                 &self.manifest,
                 &self.snapshot,
-                &self.state,
+                &store::status(&self.state)?,
                 Self::lookup,
                 payments,
                 fetched,
@@ -577,7 +568,7 @@ mod tests {
             let error = managed_map_inner(
                 m,
                 snapshot,
-                &f.state,
+                &store::status(&f.state).unwrap(),
                 Fixture::lookup,
                 std::slice::from_ref(&f.payment),
                 false,

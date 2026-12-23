@@ -180,6 +180,15 @@ fn offline_audit_rejects_retired_relay_fields_across_scopes() {
     let baseline: Value = serde_json::from_slice(&std::fs::read(baseline_output).unwrap()).unwrap();
 
     assert_eq!(baseline["status"], "stream_evidence_verified");
+    #[cfg(unix)]
+    {
+        let scope = directory.join("session-scope.json");
+        std::os::unix::fs::symlink("absent", &scope).unwrap();
+        let output = manifest.evidence_dir.join("dangling-scope.json");
+        assert!(audit_run(&state, &manifest.run_id, &output).is_err());
+        assert!(!output.exists());
+        std::fs::remove_file(scope).unwrap();
+    }
     let mut retired = vec![
         json!({"provider":"missing-legacy-provider.toml"}),
         json!({"fallbacks":{"GET":["missing-provider.toml"],"POST":[]}}),

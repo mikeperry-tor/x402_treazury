@@ -1,14 +1,13 @@
 //! Read-only verification of retained Tor intervals, including historical continuations.
-use super::{audit, identities, scope};
+use super::{
+    archive::{complete, document, read_events},
+    audit, identities, scope,
+};
 use crate::{files, manifest::Manifest};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::{collections::BTreeSet, path::Path};
 
-fn document(path: &Path) -> Result<Value> {
-    files::regular(path)?;
-    Ok(serde_json::from_slice(&files::read(path)?)?)
-}
 fn validate_identity(old: &audit::Identities, derived: &audit::Identities) -> Result<()> {
     for (name, entry) in old {
         let expected = derived
@@ -36,11 +35,12 @@ fn validate_identity(old: &audit::Identities, derived: &audit::Identities) -> Re
 }
 fn interval(
     path: &Path,
-    state: &Path,
+    status: &x402_treazury::rotation::store::Status,
     m: &Manifest,
     report: &Value,
     snapshot: &Value,
 ) -> Result<BTreeSet<String>> {
+    files::directory(path)?;
     let scope = document(&path.join("session-scope.json"))?;
     ensure!(
         scope["version"] == 1,
@@ -54,15 +54,14 @@ fn interval(
     let ids: BTreeSet<String> = raw_ids.iter().cloned().collect();
     ensure!(ids.len() == raw_ids.len(), "duplicate Tor interval session");
     let projected = scope::Sessions::including(report, &ids)?.project(m, report)?;
-    let derived = identities::for_interval(
+    let derived = identities::for_interval_status(
         &projected.manifest,
         snapshot,
-        state,
+        status,
         |name| std::env::var(name).ok(),
         &projected.payments,
         false,
     )?;
-    files::directory(path)?;
     let process = document(&path.join("tor.process.json"))?;
     ensure!(
         process["success"] == true
@@ -75,20 +74,11 @@ fn interval(
         "prior confinement was not qualified"
     );
     let map_path = path.join("identities-final.json");
-    files::regular(&map_path)?;
-    let map: audit::Identities = serde_json::from_slice(&files::read(&map_path)?)?;
+    let map: audit::Identities = serde_json::from_slice(&files::read_private(&map_path)?)?;
     validate_identity(&map, &derived)?;
-    let bytes = files::read(&path.join("tor-events.log"))?;
-    let text = std::str::from_utf8(&bytes)?;
-    let events: Vec<_> = text.lines().map(str::to_owned).collect();
-    let complete = document(&path.join("control-completion.json"))?;
-    ensure!(
-        complete["version"] == 1
-            && complete["complete"] == true
-            && complete["event_count"].as_u64() == Some(events.len() as u64)
-            && complete["events_sha256"] == files::hash(&bytes),
-        "prior Tor control evidence is incomplete or changed"
-    );
+    let (bytes, events) = read_events(path)?;
+    let marker = document(&path.join("control-completion.json"))?;
+    complete(Some(&marker), &bytes, events.len())?;
     let scopes = super::http_scopes::from_report(report, &ids)?;
     let scope_path = path.join("http-scopes.json");
     if scope_path.try_exists()? || scope_path.is_symlink() {
@@ -113,7 +103,7 @@ fn is_interval(run: &str, name: &str) -> bool {
             })
 }
 pub fn verify_intervals(
-    state: &Path,
+    status: &x402_treazury::rotation::store::Status,
     m: &Manifest,
     report: &Value,
     snapshot: &Value,
@@ -131,7 +121,7 @@ pub fn verify_intervals(
                 count <= 1000,
                 "resume exceeds 1000 prior Tor intervals; no evidence omitted"
             );
-            let ids = interval(&entry.path(), state, m, report, snapshot)?;
+            let ids = interval(&entry.path(), status, m, report, snapshot)?;
             for id in ids {
                 ensure!(
                     covered.insert(id),
@@ -178,7 +168,8 @@ mod tests {
         )
         .unwrap();
         let mut m = crate::tests::manifest();
-        m.treasury_id = store.status().unwrap().treasury_id;
+        let status = store.status().unwrap();
+        m.treasury_id = status.treasury_id.clone();
         m.start.pools.clear();
         m.cases.iter_mut().for_each(|case| case.unsigned = true);
         let snapshot = json!({"deployment":{"network":{"mode":"tor","socks_endpoint":"127.0.0.1:19050"}},
@@ -222,14 +213,27 @@ mod tests {
             json!({"version":1,"complete":true,"event_count":2,"events_sha256":files::hash(events.as_bytes())}),
         );
         assert_eq!(
-            interval(&evidence, &state, &m, &report, &snapshot).unwrap(),
+            interval(&evidence, &status, &m, &report, &snapshot).unwrap(),
             BTreeSet::from(["session".into()])
         );
         // Deliberately tamper with this temporary archive; production evidence
         // publication correctly refuses to overwrite any existing file.
+        #[cfg(unix)]
+        {
+            let log = evidence.join("tor-events.log");
+            let original = evidence.join("original.log");
+            std::fs::rename(&log, &original).unwrap();
+            std::os::unix::fs::symlink(&original, &log).unwrap();
+            assert!(interval(&evidence, &status, &m, &report, &snapshot).is_err());
+            std::fs::rename(original, log).unwrap();
+        }
+        let partial = events.trim_end().as_bytes();
+        std::fs::write(evidence.join("tor-events.log"), partial).unwrap();
+        assert!(read_events(&evidence).is_err());
+        std::fs::write(evidence.join("tor-events.log"), events).unwrap();
         std::fs::write(evidence.join("http-scopes.json"), b"[]").unwrap();
         assert!(
-            interval(&evidence, &state, &m, &report, &snapshot).is_err(),
+            interval(&evidence, &status, &m, &report, &snapshot).is_err(),
             "archive mappings must match registered session"
         );
         std::fs::write(
@@ -239,7 +243,7 @@ mod tests {
         .unwrap();
         let mut changed = report;
         changed["runtime_events"][2]["detail"]["session"] = json!("unknown");
-        assert!(interval(&evidence, &state, &m, &changed, &snapshot).is_err());
+        assert!(interval(&evidence, &status, &m, &changed, &snapshot).is_err());
     }
     #[test]
     fn retained_maps_cannot_widen_destinations_or_change_credentials() {
