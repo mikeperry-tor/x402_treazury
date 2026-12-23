@@ -287,6 +287,16 @@ on `push` to `main` and `ci_coverage` and on `pull_request` to `main`:
   (avoiding repeated `zingolib` build-script reruns while pruning workspace
   artifacts before saving). `publish-badge` runs after `check`, `treasury`, and
   `coverage` succeed on `push` to `main`.
+- **Treasury compiler cache experiment** - A successful treasury job on a
+  push to `main` saves the application's incremental compiler state after
+  dependency pruning. The key covers the runner OS and architecture, optimized
+  `zcash-testutils` profile, toolchain pin, manifest, lockfile and vendored
+  sources. Compatible commits reuse one immutable entry. Changes to those
+  inputs can leave older entries until GitHub evicts them. Other branches
+  and pull requests use incremental compilation only on a cache hit.
+  Dependencies keep their existing cache and every test stage still runs.
+  Set the Actions variable `TREASURY_INCREMENTAL` to `off` to disable the
+  experiment without changing the dependency caches.
 - **Coverage badge:** `publish-badge` writes `coverage.svg` and
   `source-revision.txt` to the root of the orphan `badges` branch (serializing
   writes via concurrency group `main-coverage-badge` and skipping superseded
@@ -294,6 +304,13 @@ on `push` to `main` and `ci_coverage` and on `pull_request` to `main`:
   proving, Docker consensus, and live tests).
 
 ### Temporary CI diagnostics
+
+Compare treasury jobs with matching dependency cache hits. Use the first
+Cargo build duration in `check-proving.log` to separate compilation from
+proving. Compare total job times including cache restore and save. The job
+summary shows the uncompressed size and hit status when incremental compilation
+is active. The cache action logs report transfer size. Compare a first save,
+a later hit and a run with the experiment disabled before assessing the gain.
 
 `scripts/ci-stage.sh` records per-stage logs, durations, and exit status under
 `target/ci-checks/`, uploaded on every `check` and `treasury` run

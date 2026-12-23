@@ -6,6 +6,16 @@ set -eu
 platform=$(uname -s)
 if [ "$1" = --cargo ]; then
     shift
+    if [ "${TREASURY_CI_INCREMENTAL:-}" = 1 ]; then
+        # Both variables override package profiles. Keep CI visible to Cargo's
+        # children while letting only the application reuse compiler state.
+        unset CI CARGO_INCREMENTAL
+        cargo=$1
+        shift
+        set -- "$cargo" --config 'env.CI="true"' \
+            --config profile.test.incremental=false \
+            --config profile.test.package.x402_treazury.incremental=true "$@"
+    fi
     if [ "$platform" = Darwin ]; then
         cargo=$1
         shift

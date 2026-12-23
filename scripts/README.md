@@ -106,6 +106,12 @@ state).
   uses `TEST_THREADS` (default 8) and codec uses one thread. These stages use
   `CARGO_PROFILE_TEST_OPT_LEVEL=2` and reuse the shared `target/debug`
   dependencies.
+- **Treasury CI experiment** - With `TREASURY_CI_INCREMENTAL=1`, the test
+  runner clears Cargo's global `CI` and `CARGO_INCREMENTAL` overrides for
+  the test command. Cargo passes `CI=true` to its children and enables
+  incremental compilation only for the application package. The separate
+  `protoc` build keeps its original settings. See the
+  [cache experiment](../docs/testing.md#github-actions-and-coverage).
 - **CI stage wrapper (`scripts/ci-stage.sh CHECK_STAGE`):** Runs one of the
   seven stages, streams combined output, writes logs, elapsed seconds, and exit
   status to `target/ci-checks/`, and appends to `GITHUB_STEP_SUMMARY` when set.
