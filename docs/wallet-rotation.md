@@ -603,6 +603,8 @@ Ironwood shortfall.
 ## Wallet observation policy
 
 Observation scope, cadence, and stop rules belong to the work requesting them.
+The Store checks that each certified balance belongs to the wallet being
+updated before caching the observation or recording credit.
 If the managed funding worker is absent or exits on its own, the treasury
 continues direct operations and uses completed Zcash scans to close accepted
 managed source transactions on confirmation or verified signed expiry.

@@ -445,6 +445,59 @@ async fn publication_rolls_back_resolution_and_first_balance_after_late_failure(
 }
 
 #[tokio::test]
+async fn rekeyed_balance_cannot_credit_or_cache_a_sibling_wallet() {
+    let mut fixture = Fixture::new().await;
+    // Order source before sibling lexicographically so BTreeMap iteration always
+    // visits the valid entry before the malformed sibling entry.
+    let (source, sibling) = if fixture.wallets[0] < fixture.wallets[1] {
+        (&fixture.wallets[0], &fixture.wallets[1])
+    } else {
+        (&fixture.wallets[1], &fixture.wallets[0])
+    };
+    let query = fixture
+        .store
+        .scoped_chain_query(&fixture.pool, vec![source.clone()], vec![])
+        .unwrap();
+    let mut view = fixture.rpc.view(query).await.unwrap();
+    let balance = view.balances.remove(source).unwrap();
+    let observation = view.observations.remove(source).unwrap();
+    let certificate = view.balance_certificates.remove(source).unwrap();
+    view.balances.insert(sibling.clone(), balance);
+    view.observations
+        .insert(sibling.clone(), observation.clone());
+    view.balance_certificates
+        .insert(sibling.clone(), certificate.clone());
+    let mut mixed = view.clone();
+    mixed.balances.insert(source.clone(), balance);
+    mixed.observations.insert(source.clone(), observation);
+    mixed
+        .balance_certificates
+        .insert(source.clone(), certificate);
+    let before = publication_rows(&fixture.store);
+    assert!(
+        fixture
+            .store
+            .record_verified_credit(sibling, view.clone())
+            .is_err()
+    );
+    assert!(
+        fixture
+            .store
+            .publish_scoped_evidence(&fixture.pool, view)
+            .is_err()
+    );
+    assert!(
+        fixture
+            .store
+            .publish_scoped_evidence(&fixture.pool, mixed)
+            .is_err()
+    );
+    assert!(!fixture.store.evidence_cache.contains_key(source));
+    assert!(!fixture.store.evidence_cache.contains_key(sibling));
+    assert_eq!(publication_rows(&fixture.store), before);
+}
+
+#[tokio::test]
 async fn scoped_publication_leaves_sibling_untouched() {
     let mut fixture = Fixture::new().await;
     let query = fixture
