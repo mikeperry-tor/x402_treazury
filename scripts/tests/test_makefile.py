@@ -69,6 +69,8 @@ bench=false
         mock = f'''#!{sys.executable}
 import json, os, pathlib, sys
 name = pathlib.Path(sys.argv[0]).name
+if os.environ.get('EXPECT_TREASURY_CI') and name == 'cargo':
+    assert ('CI' in os.environ) == (sys.argv[1] == 'run')
 if sys.argv[1:] == ['--version']:
     if os.environ.get('REQUIRE_PINNED_TOOLCHAIN') and os.environ.get('RUSTUP_TOOLCHAIN') != {self.toolchain_version!r}:
         sys.exit(41)
@@ -100,7 +102,7 @@ else:
                         CARGO_INCREMENTAL='inherited')
         for key in ('MAKEFLAGS', 'MFLAGS', 'MAKELEVEL', 'CARGO_ARGS', 'TEST_ARGS',
                     'PROFILE', 'COMPLEXITY_BASE_REF', 'TEST', 'TEST_THREADS', 'PYTHON',
-                    'LIFECYCLE_DIAGNOSTICS', 'CARGO_PROFILE_TEST_OPT_LEVEL'):
+                    'LIFECYCLE_DIAGNOSTICS', 'CARGO_PROFILE_TEST_OPT_LEVEL', 'TREASURY_CI_INCREMENTAL'):
             self.env.pop(key, None)
 
     def make(self, *args, success=True, **env):
@@ -324,6 +326,24 @@ else:
             self.assertEqual(calls[-1][4], '2', stage)
         _, calls = self.make('check-compat')
         self.assertIsNone(calls[-1][4])
+
+    def test_treasury_ci_incremental_keeps_dependencies_and_protoc_nonincremental(self):
+        stages = ('check-proving', 'check-lifecycle', 'check-codec')
+        _, calls = self.make(*stages, CI='true', CARGO_INCREMENTAL='0',
+                             TREASURY_CI_INCREMENTAL='1', EXPECT_TREASURY_CI='1')
+        expected = [args for stage in stages for _, args in self.check_stages()[stage]]
+        self.assertEqual(len(calls), 2 * len(expected))
+        for helper, test, args in zip(calls[::2], calls[1::2], expected, strict=True):
+            self.assertEqual(helper[1][0], 'run')
+            self.assertEqual(helper[2], '0')
+            self.assertIsNone(test[2])
+            self.assertEqual(test[4], '2')
+            self.assertEqual(test[1], [
+                '--config', 'env.CI="true"',
+                '--config', 'profile.test.incremental=false',
+                '--config', 'profile.test.package.x402_treazury.incremental=true',
+                *args,
+            ])
 
     def test_lifecycle_diagnostics_compiles_through_the_existing_runner(self):
         _, calls = self.make('check-lifecycle',
