@@ -191,7 +191,10 @@ sticky session required) and stdio for standalone providers.
 - **Error formatting:** Unsuccessful MCP API errors return a concise failure
   kind, the known HTTP status (distinguishing relay status from reported
   destination status), and a single warning not to auto-retry potentially
-  chargeable or uncertain write calls. Internal error chains retain sanitized
+  chargeable or uncertain write calls. If the response body fails after
+  headers arrive, diagnostics retain the status from that exchange. An
+  interrupted unsigned 402 challenge does not establish payment rejection.
+  Internal error chains retain sanitized
   upstream context and payment receipt error fields (`errorReason` and
   `errorMessage`), while logs emit only fixed safe categories without upstream
   prose.

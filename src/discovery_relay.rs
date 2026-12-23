@@ -133,18 +133,21 @@ impl RelayFailure {
                 status: None,
             };
         }
+        let provider_status = || {
+            crate::payment::ResponseFacts::from_error(error)
+                .and_then(|facts| facts.provider)
+                .map(|status| status.as_u16())
+        };
         if let Some(pin) = error.downcast_ref::<crate::payment::PinError>() {
             return Self {
                 reason: pin.code(),
-                status: crate::payment::ResponseFacts::from_error(error)
-                    .and_then(|facts| facts.provider)
-                    .map(|status| status.as_u16()),
+                status: provider_status(),
             };
         }
         if error.is::<crate::payment::IncompleteResponse>() {
             return Self {
                 reason: "partial_response",
-                status: None,
+                status: provider_status(),
             };
         }
         if let Some(http) = error.downcast_ref::<reqwest::Error>() {
@@ -155,7 +158,7 @@ impl RelayFailure {
             };
             return Self {
                 reason,
-                status: http.status().map(|s| s.as_u16()),
+                status: http.status().map(|s| s.as_u16()).or_else(provider_status),
             };
         }
         if let Some(http) = error.downcast_ref::<crate::payment::HttpFailure>() {
@@ -170,7 +173,7 @@ impl RelayFailure {
         {
             return Self {
                 reason: "download_limit",
-                status: None,
+                status: provider_status(),
             };
         }
         if let Some(admission) = error.downcast_ref::<crate::rotation::error::AdmissionError>() {
@@ -190,12 +193,12 @@ impl RelayFailure {
             };
             return Self {
                 reason,
-                status: None,
+                status: provider_status(),
             };
         }
         Self {
             reason: "payment_or_response",
-            status: None,
+            status: provider_status(),
         }
     }
     pub(crate) fn kind(&self) -> &'static str {
@@ -207,7 +210,9 @@ impl RelayFailure {
             .downcast_ref::<TargetFailure>()
             .map(|failure| Self {
                 reason: failure.reason,
-                status: failure.status,
+                status: failure
+                    .status
+                    .or_else(|| failure.response?.provider.map(|status| status.as_u16())),
             })
             .or_else(|| error.downcast_ref::<Self>().copied())
     }
@@ -1479,10 +1484,10 @@ pub(crate) mod tests {
         ) {
             return;
         }
-        for (reason, reject, stall, limit) in [
-            ("http_status", true, false, 4096),
-            ("read_inactivity", false, true, 4096),
-            ("download_limit", false, false, 16),
+        for (reason, reject, stall, limit, expected_status) in [
+            ("http_status", true, false, 4096, Some(502)),
+            ("read_inactivity", false, true, 4096, None),
+            ("download_limit", false, false, 16, Some(200)),
         ] {
             let log = tempfile::NamedTempFile::new().unwrap();
             let subscriber = tracing_subscriber::fmt()
@@ -1509,7 +1514,7 @@ pub(crate) mod tests {
                 .unwrap();
             let failure = error.downcast_ref::<TargetFailure>().unwrap();
             assert_eq!(failure.reason, reason);
-            assert_eq!(failure.status, reject.then_some(502));
+            assert_eq!(failure.status, expected_status);
             log_failure(&Config::default(), "catalog", &error);
             assert!(!format!("{error:#}").contains("PRIVATE_UPSTREAM_DETAIL"));
             assert!(

@@ -655,7 +655,7 @@ impl Entry {
                 ));
             }
             failure.possible = possible;
-            failure.response = crate::payment::ResponseFacts::from_error(&error);
+            failure.response = crate::payment::ResponseFacts::from_error(cause);
             failure.advance = typed.is_some_and(|f| f.fallback)
                 || cause
                     .downcast_ref::<reqwest::Error>()

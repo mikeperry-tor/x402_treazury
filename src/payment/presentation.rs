@@ -201,6 +201,8 @@ fn kind(error: &anyhow::Error, facts: Option<ResponseFacts>) -> &'static str {
     }
     if let Some(status) = facts.and_then(|facts| facts.provider) {
         return match status.as_u16() {
+            // A broken challenge body can precede any authorization.
+            402 if error.is::<reqwest::Error>() => "response unavailable",
             402 => "payment rejected",
             403 => "access denied",
             404 => "not found",

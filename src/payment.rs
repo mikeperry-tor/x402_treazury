@@ -1388,7 +1388,6 @@ impl PaidClient {
                             }
                             failure
                         })?;
-                diagnostics::response(&response);
                 let status = response.status();
                 let relay_rejected = self.relay_call
                     && !status.is_success()
@@ -1566,9 +1565,9 @@ async fn unsigned_response(
         c.rejected_padding(response.status());
     }
     crate::network::log_http(&response, "payment_challenge");
+    diagnostics::response(&response);
     client
         .check_response_completeness(&response)
-        .inspect_err(|_| diagnostics::response(&response))
         .context(ResponseFacts::provider(response.status()))?;
     // Collect successful unsigned bodies inside the same finite attempt sequence. A body
     // failure cannot restart payer selection or enter the signed dispatch path.

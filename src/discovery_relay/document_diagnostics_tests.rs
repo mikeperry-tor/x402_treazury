@@ -23,6 +23,48 @@ fn relay_http_status_keeps_specific_categories_through_shared_failure_caching() 
 }
 
 #[test]
+fn relay_failure_retains_provider_status_across_typed_causes() {
+    use crate::{discovery_relay::RelayFailure, rotation::error::AdmissionError};
+    let partial = anyhow::Error::new(crate::payment::IncompleteResponse::Relay).context(
+        crate::payment::ResponseFacts::provider(StatusCode::PARTIAL_CONTENT),
+    );
+    let safe = RelayFailure::from_error(&partial);
+    assert_eq!(safe.kind(), "partial_response");
+    assert_eq!(safe.status(), Some(206));
+
+    let limited = anyhow::Error::new(crate::limits::DownloadLimit {
+        kind: "payment challenge body",
+        setting: "max_response_bytes",
+        limit: 8,
+    })
+    .context(crate::payment::ResponseFacts::provider(
+        StatusCode::PAYMENT_REQUIRED,
+    ));
+    let safe = RelayFailure::from_error(&limited);
+    assert_eq!(safe.kind(), "download_limit");
+    assert_eq!(safe.status(), Some(402));
+
+    let capped = anyhow::Error::new(AdmissionError::PriceLimit("PRIVATE")).context(
+        crate::payment::ResponseFacts::provider(StatusCode::PAYMENT_REQUIRED),
+    );
+    let safe = RelayFailure::from_error(&capped);
+    assert_eq!(safe.kind(), "price_limit");
+    assert_eq!(safe.status(), Some(402));
+
+    let unknown = anyhow::Error::new(AdmissionError::OutcomeUnknown("PRIVATE"));
+    let safe = RelayFailure::from_error(&unknown);
+    assert_eq!(safe.kind(), "payment_outcome_unknown");
+    assert_eq!(safe.status(), None);
+
+    let fallback = anyhow::anyhow!("PRIVATE").context(crate::payment::ResponseFacts::provider(
+        StatusCode::PAYMENT_REQUIRED,
+    ));
+    let safe = RelayFailure::from_error(&fallback);
+    assert_eq!(safe.kind(), "payment_or_response");
+    assert_eq!(safe.status(), Some(402));
+}
+
+#[test]
 fn relay_admission_reasons_survive_presentation_and_shared_failure_caching() {
     use crate::{discovery_relay::RelayFailure, rotation::error::AdmissionError};
     for (admission, status, possible) in [

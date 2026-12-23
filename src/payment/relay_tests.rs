@@ -199,6 +199,7 @@ async fn origin(
         "large" => ([("content-type", "text/plain")], "x".repeat(100)).into_response(),
         "body-stall" => stalled(StatusCode::OK),
         "body-reset" => interrupted(StatusCode::OK),
+        "challenge-reset" => interrupted(StatusCode::PAYMENT_REQUIRED),
         "terminal404-stall" => stalled(StatusCode::NOT_FOUND),
         "terminal410-reset" => interrupted(StatusCode::GONE),
         "recover" if fixture.events(&case).len() == 1 => StatusCode::FORBIDDEN.into_response(),
@@ -246,6 +247,9 @@ async fn relay(
         signer: signed.clone(),
     });
     if signed.is_none() {
+        if kind == "relay-reset" {
+            return interrupted(StatusCode::OK);
+        }
         let unsigned = fixture
             .events(&case)
             .iter()
@@ -595,6 +599,57 @@ async fn managed_handoff(fixture: &Fixture, relay: Arc<SearchRelay>) {
     worker.await.unwrap();
 }
 
+async fn interrupted_unsigned_bodies(fixture: &Fixture, client: &PaidClient, attempts: usize) {
+    for (kind, caller, status) in [
+        (
+            "challenge-reset",
+            PaidClient::new(payer(181)),
+            StatusCode::PAYMENT_REQUIRED,
+        ),
+        ("relay-reset", client.clone(), StatusCode::OK),
+    ] {
+        let progress = SubmissionProgress::default();
+        let (result, logs) = crate::limits::tests::capture(
+            caller.execute_response_observed(route("GET", kind), &progress),
+        )
+        .await;
+        let error = result.expect_err("interrupted body");
+        let facts = ResponseFacts::from_error(&error).expect("headers arrived before reset");
+        assert_eq!(facts.provider, Some(status));
+        assert!(facts.destination.is_none() && !facts.unsigned_target);
+        assert!(!progress.possible());
+        let events = fixture.events(&format!("GET-{kind}"));
+        assert!(events.iter().all(|event| event.signer.is_none()));
+        assert_eq!(
+            events.iter().filter(|e| e.provider.is_none()).count(),
+            attempts
+        );
+        if kind == "relay-reset" {
+            for provider in [0, 1] {
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|e| e.provider == Some(provider))
+                        .count(),
+                    attempts
+                );
+            }
+        } else {
+            assert_eq!(events.len(), attempts);
+            assert!(error.is::<reqwest::Error>());
+            assert_eq!(
+                api_error_summary(&error).as_deref(),
+                Some("Provider API HTTP 402 Payment Required: response unavailable.")
+            );
+            assert!(logs.contains("last_http_status=402"), "{logs}");
+        }
+        assert_eq!(
+            crate::discovery_relay::RelayFailure::from_error(&error).status(),
+            Some(status.as_u16())
+        );
+    }
+}
+
 async fn fixture(mode: &str) {
     let fixture = Fixture::default();
     let app = axum::Router::new()
@@ -681,6 +736,10 @@ async fn fixture(mode: &str) {
         client.drain().await;
         server.abort();
         return;
+    }
+
+    if mode == "tor1" {
+        interrupted_unsigned_bodies(&fixture, &client, attempts).await;
     }
 
     // Empty manual input is the same origin/paid-relay policy as omitted input.

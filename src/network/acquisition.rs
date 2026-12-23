@@ -47,22 +47,22 @@ pub(crate) struct Failure {
 }
 impl Failure {
     pub fn transport(error: reqwest::Error) -> Self {
-        let eligible = super::eligible_retry_transport(&error);
+        Self::body(error.into())
+    }
+
+    /// Classify the cause by reference so the caller keeps the response facts.
+    /// Bounds and other local errors never authorize another acquisition.
+    pub fn body(error: anyhow::Error) -> Self {
+        let Some(transport) = error.downcast_ref::<reqwest::Error>() else {
+            return Self::local(error);
+        };
+        let eligible = super::eligible_retry_transport(transport);
         Self {
-            error: error.into(),
+            error,
             kind: FailureKind::Transport,
             retry: eligible,
             fallback: eligible,
             retry_after: None,
-        }
-    }
-
-    /// Bounded body readers retain Reqwest transport causes; bounds and other
-    /// local reader errors never become permission to buy another response.
-    pub fn body(error: anyhow::Error) -> Self {
-        match error.downcast::<reqwest::Error>() {
-            Ok(error) => Self::transport(error),
-            Err(error) => Self::local(error),
         }
     }
 

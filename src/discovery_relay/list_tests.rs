@@ -865,6 +865,7 @@ async fn smaller_cached_response_bound_keeps_typed_failure_and_payment_warning_w
         .err()
         .unwrap();
     let failure = error.downcast_ref::<TargetFailure>().unwrap();
+    assert_eq!(RelayFailure::from_error(&error).status(), Some(200));
     assert_eq!(failure.relay, Some(("curl", 1)));
     assert_eq!(failure.location, "local response policy");
     log_failure(&Config::default(), "catalog", &error);
