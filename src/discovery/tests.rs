@@ -124,8 +124,8 @@ fn spec() -> Value {
     json!({"openapi":"3.0.3","servers":[{"url":"https://api.example.com"}],"paths":{"/read":{"get":{"tags":["read"],"description":"Read item","parameters":[{"in":"query","name":"q","schema":{"type":"string"}}]}},"/write":{"post":{"tags":["write"],"description":"Write item"}}}})
 }
 
-fn candidate(name: &str, lifetime: &str, visibility: &str) -> Value {
-    json!({"name":name,"spec_url":"https://api.example.com/openapi.json","lifetime":lifetime,"visibility":visibility})
+fn candidate(name: &str, lifetime: &str) -> Value {
+    json!({"name":name,"spec_url":"https://api.example.com/openapi.json","lifetime":lifetime})
 }
 
 fn registered_id(m: &Manager, response: &Value) -> String {
@@ -233,7 +233,7 @@ async fn add(m: &Arc<Manager>, name: &str) -> Value {
 }
 #[test]
 fn imported_and_saved_catalogs_share_post_preference_and_body_routing() {
-    let c: Candidate = serde_json::from_value(candidate("demo", "process", "server")).unwrap();
+    let c: Candidate = serde_json::from_value(candidate("demo", "process")).unwrap();
     let mut doc = spec();
     doc["paths"]["/read"]["post"] = json!({"requestBody":{"content":{"application/json":{"schema":{"type":"object","properties":{"q":{"type":"string"}}}}}}});
     let bytes = serde_json::to_vec(&doc).unwrap();
@@ -255,7 +255,7 @@ fn imported_and_saved_catalogs_share_post_preference_and_body_routing() {
 
 #[test]
 fn importer_rejects_unsafe_and_expanding_documents() {
-    let c: Candidate = serde_json::from_value(candidate("demo", "process", "server")).unwrap();
+    let c: Candidate = serde_json::from_value(candidate("demo", "process")).unwrap();
     assert!(import::build(&c, &serde_json::to_vec(&spec()).unwrap()).is_ok());
     for url in [
         "file:///etc/passwd",
@@ -297,25 +297,20 @@ fn importer_rejects_unsafe_and_expanding_documents() {
 
 #[test]
 fn import_pipeline_preserves_origin_checks_and_validation_before_selection() {
-    let mut c: Candidate = serde_json::from_value(candidate("demo", "process", "server")).unwrap();
+    let mut c: Candidate = serde_json::from_value(candidate("demo", "process")).unwrap();
     let build = |c: &Candidate, doc: &Value| import::build(c, &serde_json::to_vec(doc).unwrap());
     let mut doc = spec();
     doc["servers"][0]["url"] = json!("/v1");
     assert_eq!(build(&c, &doc).unwrap().base, "https://api.example.com/v1");
-    c.base_url = Some("https://api.example.com/override".into());
     doc.as_object_mut().unwrap().remove("servers");
-    assert_eq!(
-        build(&c, &doc).unwrap().base,
-        c.base_url.as_ref().unwrap().as_str()
-    );
-    c.base_url = Some("https://api.example.com/v1?secret=value".into());
+    assert!(build(&c, &doc).is_err());
+    doc["servers"] = json!([{"url":"https://api.example.com/v1?secret=value"}]);
     assert!(
         build(&c, &doc)
             .unwrap_err()
             .to_string()
             .contains("base_url must not contain query")
     );
-    c.base_url = None;
 
     // Invalid operations are rejected even when selection would exclude them.
     c.selection.include = vec!["/write".into()];
@@ -3989,8 +3984,7 @@ async fn partial_registration_publishes_visible_issues_with_tools_and_restores_t
     document["paths"]["/unsupported"] =
         json!({"post":{"parameters":[{"name":"session","in":"cookie"}]}});
     let document = document.to_string();
-    let candidate: Candidate =
-        serde_json::from_value(candidate("partial", "persistent", "server")).unwrap();
+    let candidate: Candidate = serde_json::from_value(candidate("partial", "persistent")).unwrap();
     let id = Uuid::new_v4().to_string();
     let response = m
         .commit(

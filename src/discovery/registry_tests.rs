@@ -174,7 +174,7 @@ fn saved_record(number: u128, name: &str) -> Record {
         built: None,
         id: Uuid::from_u128(number).to_string(),
         owner: "writer".into(),
-        candidate: serde_json::from_value(candidate(name, "persistent", "server")).unwrap(),
+        candidate: serde_json::from_value(candidate(name, "persistent")).unwrap(),
         targets: vec!["writer".into()],
         revision: 1,
         hash: hash(document.as_bytes()),
@@ -593,4 +593,36 @@ async fn mixed_v1_registry_restores_accepted_settings_and_selectors() {
     let settings = &saved[&id(1)].candidate.provider.as_ref().unwrap().settings;
     assert_eq!(settings.recommended_tools, ["fixture_read"]);
     assert!(!settings.use_recommended_tools);
+}
+
+#[tokio::test]
+async fn saved_selection_survives_sibling_registration_and_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("writer.sqlite");
+    let configured = with_registry(listeners(), Some(path.clone()));
+    let mut first = saved_record(1, "first");
+    first.candidate.spec_url = "https://api.example.com/first.json".into();
+    first.candidate.selection.exclude_tools = vec!["dyn_first__write".into()];
+    let id = first.id.clone();
+    write_records(&path, vec![first]);
+    let manager = open(configured.clone()).await.unwrap();
+    register(&manager, "writer").await;
+    drop(manager);
+    let state = read_records(&path);
+    assert_eq!(state.records.len(), 2);
+    assert_eq!(
+        serde_json::to_value(&state.records[&id].candidate).unwrap(),
+        json!({"name":"first","spec_url":"https://api.example.com/first.json","selection":{"exclude_tools":["dyn_first__write"]},"lifetime":"persistent"})
+    );
+    let second = state.records.values().find(|r| r.id != id).unwrap();
+    assert_eq!(
+        serde_json::to_value(&second.candidate).unwrap(),
+        json!({"name":"saved","spec_url":"https://api.example.com/openapi.json","lifetime":"persistent"})
+    );
+    let reopened = open(configured).await.unwrap();
+    assert_eq!(reopened.catalog.read().views["writer"].len(), 3);
+    assert_eq!(
+        reopened.inner.lock().unwrap().state.records[&id].revision,
+        1
+    );
 }

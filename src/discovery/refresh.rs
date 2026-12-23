@@ -149,11 +149,7 @@ impl Manager {
                     .context("generation exhausted")?;
                 let snapshot = manager.snapshot(&state, &inner.base, state.generation)?;
                 if let Some(store) = inner.stores.get_mut(&owner) {
-                    let mut saved = state.clone();
-                    saved.records.retain(|_, record| {
-                        record.owner == owner && record.candidate.lifetime == Lifetime::Persistent
-                    });
-                    store.save(&saved)?;
+                    store.save_owner(&owner, &state)?;
                 }
                 inner.state = state;
                 manager.catalog.publish_retiring(snapshot, Some(&binding));
@@ -203,7 +199,6 @@ mod tests {
         let candidate: Candidate = serde_json::from_value(json!({
             "name":"saved", "spec_url":"https://api.example.com/openapi.json",
             "lifetime": if manager.inner.lock().unwrap().stores.is_empty() { "process" } else { "persistent" },
-            "visibility":"server",
         })).unwrap();
         let document = json!({"openapi":"3.0.3","servers":[{"url":"https://api.example.com"}],
             "paths":{"/old":{"get":{}}}})

@@ -294,3 +294,28 @@ fn unrelated_shortening_does_not_hide_an_ambiguous_catalog() {
     }});
     assert!(build_tools(&Config::default(), &root, "api").is_err());
 }
+
+#[test]
+fn arriving_short_path_cannot_bypass_an_uncollapsed_exclusion() {
+    let cfg = Config {
+        exclude_tools: vec!["api_a_a_b".into()],
+        ..Default::default()
+    };
+    for paths in [
+        vec!["/a/a/b", "/other"],
+        vec!["/a/a/b", "/a/b", "/other"],
+        vec!["/a/b", "/a/a/b", "/other"],
+    ] {
+        let operations = paths
+            .iter()
+            .map(|path| json!({"method":"GET","path":path}))
+            .collect::<Vec<_>>();
+        let tools = build_tools(&cfg, &json!({"operations":operations}), "api").unwrap();
+        assert_eq!(tools.len(), paths.len() - 1);
+        assert!(tools.iter().all(|t| t.path != "/a/a/b"));
+        if paths.len() == 3 {
+            let short = tools.iter().find(|t| t.path == "/a/b").unwrap();
+            assert!(short.matches_selector(&crate::deployment::pattern("api_a_b").unwrap(), true));
+        }
+    }
+}

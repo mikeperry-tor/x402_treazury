@@ -7,7 +7,7 @@ use serde_json::Value;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct AcceptedProvider {
+pub(crate) struct AcceptedProvider {
     pub id: String,
     #[serde(with = "persisted")]
     pub settings: Config,

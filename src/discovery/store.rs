@@ -126,16 +126,21 @@ impl Store {
             })
             .unwrap_or_else(|| Ok(State::default()))?;
         for (id, r) in &state.records {
-            ensure!(
-                id == &r.id && uuid::Uuid::parse_str(id).is_ok() && r.revision > 0,
-                "corrupt source identity"
-            );
+            validate_saved_record(id, r)?;
+            ensure!(r.revision > 0, "corrupt source revision");
             ensure!(
                 r.removed || super::hash(r.document.as_bytes()) == r.hash,
                 "corrupt source document hash"
             );
         }
         Ok(state)
+    }
+    pub(super) fn save_owner(&mut self, owner: &str, state: &State) -> Result<()> {
+        let mut saved = state.clone();
+        saved.records.retain(|_, record| {
+            record.owner == owner && record.candidate.lifetime == super::Lifetime::Persistent
+        });
+        self.save(&saved)
     }
     pub fn save(&mut self, state: &State) -> Result<()> {
         let bytes = serde_json::to_string(state)?;
@@ -151,6 +156,18 @@ impl Store {
         Ok(())
     }
 }
+fn validate_saved_record(id: &str, record: &Record) -> Result<()> {
+    ensure!(
+        id == record.id && uuid::Uuid::parse_str(id).is_ok(),
+        "corrupt source identity"
+    );
+    ensure!(
+        record.candidate.lifetime == super::Lifetime::Persistent,
+        "invalid saved source lifetime"
+    );
+    Ok(())
+}
+
 pub fn inspect(path: &Path) -> Result<serde_json::Value> {
     crate::private_fs::open_file(path, false)?;
     crate::private_fs::parent_acl(
@@ -176,13 +193,32 @@ pub fn inspect(path: &Path) -> Result<serde_json::Value> {
     let data: Option<String> = db
         .query_row("SELECT json FROM snapshot WHERE id=1", [], |r| r.get(0))
         .optional()?;
-    let state: State = data
-        .map(|s| serde_json::from_str(&s))
+    #[derive(Default, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Snapshot<'a> {
+        generation: u64,
+        #[serde(borrow)]
+        records: std::collections::BTreeMap<String, &'a serde_json::value::RawValue>,
+    }
+    let state: Snapshot<'_> = data
+        .as_deref()
+        .map(serde_json::from_str)
         .transpose()?
         .unwrap_or_default();
-    Ok(
-        serde_json::json!({"generation":state.generation,"sources":state.records.values().map(inspect_source).collect::<Vec<_>>()}),
-    )
+    let mut sources = Vec::new();
+    for (id, raw) in state.records {
+        // Keep unknown settings opaque and omit untrusted document and error text.
+        let source = match serde_json::from_str::<Record>(raw.get()) {
+            Ok(record) if validate_saved_record(&id, &record).is_ok() => inspect_source(&record),
+            _ => serde_json::json!({
+                "id": uuid::Uuid::parse_str(&id).ok().map(|_| id),
+                "tools": null,
+                "tools_error": "saved_record_invalid"
+            }),
+        };
+        sources.push(source);
+    }
+    Ok(serde_json::json!({"generation":state.generation,"sources":sources}))
 }
 
 fn inspect_source(record: &Record) -> serde_json::Value {
@@ -290,6 +326,114 @@ mod tests {
             removed: false,
             disabled: None,
         }
+    }
+
+    #[test]
+    fn incompatible_records_are_isolated_only_for_read_only_inspection() {
+        let directory = crate::private_fs::tempdir().unwrap();
+        let path = directory.path().join("registry.sqlite");
+        let store = Store::open(&path, &[]).unwrap();
+        let document = json!({"openapi":"3.0.3","paths":{"/read":{"get":{}}}});
+        let good = record(1, "good", &document);
+        let bad = record(2, "incompatible", &document);
+        for patch in [
+            json!({"lifetime":null}),
+            json!({"lifetime":"process"}),
+            json!({"visibility":"server"}),
+            json!({"targets":["reader"]}),
+            json!({"base_url":"https://private.invalid/SECRET"}),
+            json!({"selection":{"unknown":"SECRET"}}),
+            json!({"provider":{"id":"curated","settings":{"pricing_key":"x-SECRET"}}}),
+        ] {
+            let mut encoded = serde_json::to_value(&bad).unwrap();
+            let candidate = encoded["candidate"].as_object_mut().unwrap();
+            for (key, value) in patch.as_object().unwrap() {
+                if value.is_null() {
+                    candidate.remove(key);
+                } else {
+                    candidate.insert(key.clone(), value.clone());
+                }
+            }
+            let data =
+                json!({"generation":2,"records":{(good.id.clone()):good,(bad.id.clone()):encoded}});
+            store
+                .db
+                .execute(
+                    "INSERT OR REPLACE INTO snapshot(id,json) VALUES(1,?1)",
+                    [data.to_string()],
+                )
+                .unwrap();
+            let before = std::fs::read(&path).unwrap();
+            assert!(store.load().is_err());
+            let shown = inspect(&path).unwrap();
+            assert_eq!(shown["sources"][0]["tools"][0]["path"], "/read");
+            assert_eq!(
+                shown["sources"][1],
+                json!({"id":bad.id,"tools":null,"tools_error":"saved_record_invalid"})
+            );
+            assert!(!shown.to_string().contains("SECRET"));
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+        // Non-UUID and mismatched map keys are isolated without leaking arbitrary key text.
+        let mismatched_key = uuid::Uuid::from_u128(99).to_string();
+        for (bad_key, expected_id) in [
+            ("not-a-uuid-SECRET".to_owned(), Value::Null),
+            (mismatched_key.clone(), json!(mismatched_key)),
+        ] {
+            let data =
+                json!({"generation":2,"records":{(good.id.clone()):good,(bad_key):bad.clone()}});
+            store
+                .db
+                .execute(
+                    "INSERT OR REPLACE INTO snapshot(id,json) VALUES(1,?1)",
+                    [data.to_string()],
+                )
+                .unwrap();
+            let before = std::fs::read(&path).unwrap();
+            assert!(store.load().is_err());
+            let shown = inspect(&path).unwrap();
+            let invalid = shown["sources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["tools_error"] == "saved_record_invalid")
+                .unwrap();
+            assert_eq!(
+                invalid,
+                &json!({"id":expected_id,"tools":null,"tools_error":"saved_record_invalid"})
+            );
+            assert!(!shown.to_string().contains("SECRET"));
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+        // Revision zero is rejected on startup load but still shown during read-only inspection.
+        let mut zero_rev = bad.clone();
+        zero_rev.revision = 0;
+        let data = json!({"generation":2,"records":{(good.id.clone()):good,(zero_rev.id.clone()):zero_rev}});
+        store
+            .db
+            .execute(
+                "INSERT OR REPLACE INTO snapshot(id,json) VALUES(1,?1)",
+                [data.to_string()],
+            )
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let Err(error) = store.load() else {
+            panic!("revision zero must fail startup load");
+        };
+        assert!(
+            error.to_string().contains("corrupt source revision"),
+            "{error}"
+        );
+        let shown = inspect(&path).unwrap();
+        let shown_zero = shown["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == zero_rev.id)
+            .unwrap();
+        assert_eq!(shown_zero["revision"], 0);
+        assert_eq!(shown_zero["tools"][0]["path"], "/read");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
     #[test]

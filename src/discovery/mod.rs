@@ -23,7 +23,7 @@ use anyhow::{Context, Result, ensure};
 #[cfg(test)]
 use curated::AcceptedProvider;
 pub(crate) use directory::SEARCH as PROVIDERS_SEARCH;
-pub use import::{Candidate, Lifetime, Selection, Visibility};
+pub(crate) use import::{Candidate, Lifetime, Selection};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -69,10 +69,7 @@ struct Record {
 impl Record {
     fn validate_scope(&self, owner: &str) -> Result<()> {
         ensure!(
-            self.owner == owner
-                && self.targets == [owner]
-                && self.candidate.visibility == Visibility::Server
-                && self.candidate.targets.is_empty(),
+            self.owner == owner && self.targets == [owner],
             "source_scope_must_be_endpoint_local"
         );
         Ok(())
@@ -981,21 +978,13 @@ impl Manager {
         });
         let candidate = Candidate {
             name,
-            spec_url: provider
-                .as_ref()
-                .map(|p| {
-                    if p.settings.spec.starts_with("https://") {
-                        p.settings.spec.clone()
-                    } else {
-                        String::new()
-                    }
-                })
-                .unwrap_or_else(|| spec_url.unwrap()),
-            base_url: None,
+            spec_url: if provider.is_some() {
+                String::new()
+            } else {
+                spec_url.unwrap()
+            },
             provider,
             selection: Selection::default(),
-            visibility: Visibility::Server,
-            targets: vec![],
             lifetime: if self.listeners[owner].source_registry_file.is_some() {
                 Lifetime::Persistent
             } else {
@@ -1174,11 +1163,7 @@ impl Manager {
             .cloned()
             .context("registered source publication missing")?;
             if let Some(store) = inner.stores.get_mut(&owner) {
-                let mut saved = state.clone();
-                saved.records.retain(|_, record| {
-                    record.owner == owner && record.candidate.lifetime == Lifetime::Persistent
-                });
-                store.save(&saved)?;
+                store.save_owner(&owner, &state)?;
             }
             #[cfg(test)]
             if this
@@ -1582,6 +1567,7 @@ async fn maintain_cli_owned(
                 let mut candidate = record.candidate.clone();
                 if let Some(provider) = &candidate.provider {
                     candidate.provider = Some(curated::AcceptedProvider::current(&provider.id)?);
+                    candidate.spec_url.clear();
                 }
                 let document =
                     acquire_cli_refresh_document(&cfg, path, owner, &candidate, &mut authority)
@@ -1589,7 +1575,6 @@ async fn maintain_cli_owned(
                 possible_payment = document.payment_may_have_occurred;
                 document.validate(|_, _, bytes| import::build(&candidate, bytes))?;
                 let bytes = (*document.body).clone();
-                candidate.spec_url = candidate.remote_spec().unwrap_or_default().to_owned();
                 record.built = None;
                 record.candidate = candidate;
                 record.hash = hash(&bytes);

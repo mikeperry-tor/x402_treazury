@@ -305,6 +305,9 @@ centralized factory in `src/network.rs`:
 
 Version 1 stores accepted provider settings with fixed defaults. Earlier
 development builds wrote runtime configuration and extra candidate fields.
+The registry rejects retired candidate fields (`base_url`, `targets`, and
+`visibility`) and missing or nonpersistent lifetimes. A record still has
+its own required `targets` list containing exactly its owner.
 One incompatible record prevents loading the whole file, including generic
 registrations. Startup leaves incompatible data in place.
 
@@ -317,7 +320,8 @@ registrations. Startup leaves incompatible data in place.
    remain at the original path.
 3. To recover registrations, inspect a working copy of the archive with
    `SELECT json FROM snapshot WHERE id=1`. Preserve owners, revisions,
-   selectors and tombstones when repairing a copy. Otherwise re-register
+   selectors, and tombstones when repairing a copy. Keep exclusions on original
+   uncollapsed names, which still participate in filtering. Otherwise re-register
    each wanted source, including unrelated generic sources. Starting with
    an empty registry leaves all previous registrations out of service.
 
@@ -349,7 +353,11 @@ x402_treazury sources remove --server toolbox --source NAME --config deployment.
   flags are disabled) and lists persisted registrations, visible tool counts,
   enabled status, and any load error without unlocking wallets. An invalid saved
   catalog reports `tools: null` and `tools_error: "saved_catalog_invalid"`
-  without hiding sibling sources.
+  without hiding sibling sources. A record that cannot be decoded or has an
+  invalid ID or lifetime reports `saved_record_invalid` with its UUID when
+  available. Inspection shows a saved revision of zero even though startup
+  rejects it. Inspection requires a readable snapshot and supported database
+  version.
 - `sources refresh`: requires at least one of `provider_management_local` or
   `provider_management_remote` to be enabled on the target listener. It
   rejects saved scope outside that listener, invalid saved source names, and

@@ -693,7 +693,7 @@ async fn supported_paid_cli_refresh(state: &PaidImport) {
             &value,
             (|record: &mut Record| {
                 record.disabled = Some("policy_or_catalog_invalid".into());
-                record.candidate.targets.push("reader".into());
+                record.targets.push("reader".into());
             }) as fn(&mut Record),
             "source_scope_must_be_endpoint_local",
         ),

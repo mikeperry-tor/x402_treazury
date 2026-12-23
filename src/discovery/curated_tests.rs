@@ -383,7 +383,7 @@ fn curated_operation_urls_survive_restore_and_validate_actual_public_destination
     // A generic import cannot acquire cross-origin routing from vendor metadata.
     let generic: Candidate = serde_json::from_value(json!({
         "name":"generic", "spec_url":"https://api.example.com/openapi.json",
-        "base_url":"https://api.example.com"
+        "lifetime":"process"
     }))
     .unwrap();
     let built = import::build(&generic, &bytes).unwrap();
@@ -547,8 +547,10 @@ fn every_local_bundled_schema_passes_dynamic_destination_and_import_validation()
         .filter(|provider| provider.local_schema.is_some())
     {
         let accepted = AcceptedProvider::current(provider.id).unwrap();
-        let candidate: Candidate =
-            serde_json::from_value(json!({"name":"local","provider":accepted})).unwrap();
+        let candidate: Candidate = serde_json::from_value(
+            json!({"name":"local","provider":accepted,"lifetime":"process"}),
+        )
+        .unwrap();
         let bytes = crate::discovery::curated::local_document(candidate.provider.as_ref().unwrap())
             .unwrap();
         import::build(&candidate, &bytes)
@@ -724,6 +726,12 @@ async fn curated_cli_refresh_atomically_adopts_current_local_bundle_and_preserve
     );
     assert!(m.fetches.lock().unwrap().is_empty());
     drop(m);
+    let mut store = store::Store::open(&file, &[]).unwrap();
+    let mut seeded = store.load().unwrap();
+    seeded.records.get_mut(&id).unwrap().candidate.spec_url =
+        "https://stale.example.com/openapi.json".into();
+    store.save(&seeded).unwrap();
+    drop(store);
     let before = saved_curated_state(&file).records[&id].clone();
 
     maintain_cli(&deployment, "writer", &id, true)
@@ -733,6 +741,7 @@ async fn curated_cli_refresh_atomically_adopts_current_local_bundle_and_preserve
     let state = saved_curated_state(&file);
     assert_eq!(state.records.len(), 1);
     let refreshed = &state.records[&id];
+    assert!(refreshed.candidate.spec_url.is_empty());
     assert_eq!(refreshed.id, before.id);
     assert_eq!(refreshed.owner, before.owner);
     assert_eq!(refreshed.candidate.name, before.candidate.name);

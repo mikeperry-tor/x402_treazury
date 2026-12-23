@@ -111,7 +111,8 @@ async fn fixture() {
         "/v1/image":{"post":{"x-direct-url":"https://spec.example.com/direct-image","description":"Generate fixture image","parameters":[{"name":"format","in":"query","schema":{"type":"string"}}],"requestBody":{"content":{"application/json":{"schema":{"type":"object","properties":{"prompt":{"type":"string"}},"required":["prompt"]}}}}}}
     }}).to_string();
     let candidate: Candidate =
-        serde_json::from_value(json!({"name":"custom","provider":provider})).unwrap();
+        serde_json::from_value(json!({"name":"custom","provider":provider,"lifetime":"process"}))
+            .unwrap();
     let id = Uuid::new_v4().to_string();
     m.commit(
         "writer".into(),

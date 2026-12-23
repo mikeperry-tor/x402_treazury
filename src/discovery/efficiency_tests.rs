@@ -151,7 +151,7 @@ async fn generated_name_builds_once_under_the_final_name_and_keeps_failure_atomi
 
 #[test]
 fn compact_tag_projection_matches_operation_inventory_without_schema_rebuilds() {
-    let c: Candidate = serde_json::from_value(candidate("tags", "process", "server")).unwrap();
+    let c: Candidate = serde_json::from_value(candidate("tags", "process")).unwrap();
     let mut doc = spec();
     doc["paths"]["/read"]["GET"] = json!({"tags":["ignored-uppercase"]});
     doc["paths"]["/untagged"] = json!({"get":{}});
@@ -219,7 +219,11 @@ async fn changed_serialized_inputs_rebuild_and_never_persist_derived_results() {
         let mut saved = saved.clone();
         match field {
             "name" => saved["candidate"]["name"] = json!("changed"),
-            "base_url" => saved["candidate"]["base_url"] = json!("https://other.example.com"),
+            "base_url" => {
+                let mut doc = spec();
+                doc["servers"][0]["url"] = json!("https://other.example.com");
+                saved["document"] = json!(doc.to_string());
+            }
             "selection" => saved["candidate"]["selection"]["include"] = json!(["/read"]),
             "document" => {
                 let mut doc = spec();
@@ -244,7 +248,7 @@ async fn changed_serialized_inputs_rebuild_and_never_persist_derived_results() {
             ),
             "base_url" => assert_eq!(
                 record.built.as_ref().unwrap().base,
-                "https://other.example.com"
+                "https://other.example.com/"
             ),
             "selection" => assert_eq!(record.built.as_ref().unwrap().tools.len(), 1),
             "document" => assert_eq!(record.built.as_ref().unwrap().tools.len(), 3),

@@ -9,54 +9,44 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     time::Duration,
 };
-#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum Lifetime {
-    #[default]
+pub(crate) enum Lifetime {
     Process,
     Persistent,
 }
-#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum Visibility {
-    #[default]
-    Server,
-    Servers,
-    Process,
-}
-impl Visibility {
-    fn server(&self) -> bool {
-        *self == Self::Server
-    }
-}
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct Selection {
+pub(crate) struct Selection {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub exclude_tags: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub include: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub exclude: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub include_tools: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub exclude_tools: Vec<String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Candidate {
+pub(crate) struct Candidate {
     pub name: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub spec_url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub base_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<super::curated::AcceptedProvider>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Selection::is_empty")]
     pub selection: Selection,
-    #[serde(default, skip_serializing_if = "Visibility::server")]
-    pub visibility: Visibility,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub targets: Vec<String>,
-    #[serde(default)]
     pub lifetime: Lifetime,
+}
+impl Selection {
+    fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
 }
 #[derive(Clone, Debug)]
 pub struct Built {
@@ -349,11 +339,10 @@ fn resolve_base(
     spec: Option<&reqwest::Url>,
     root: &Value,
 ) -> Result<(String, reqwest::Url)> {
-    let configured = c.base_url.as_ref().or_else(|| {
-        c.provider
-            .as_ref()
-            .and_then(|p| p.settings.base_url.as_ref())
-    });
+    let configured = c
+        .provider
+        .as_ref()
+        .and_then(|p| p.settings.base_url.as_ref());
     let base = if let Some(base) = configured {
         base.clone()
     } else {
