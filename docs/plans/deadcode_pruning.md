@@ -1,11 +1,8 @@
 # Dead code and compatibility pruning before release
 
 **Status** - Implementation and I3b are complete on `deadcode_pruning`.
-F is in progress. Independent review covers the unsquashed changes through
-`9d496545`. A comment correction followed at `afa26243`. Full `make check`
-passed at `cc24d671`. The follow-up checks are recorded below.
-Local squash, post-squash review, and user confirmation remain pending
-before cleanup C.
+The local squash, post-squash checks and independent review through
+`2d8a27b5` are complete. F awaits user confirmation before cleanup C.
 The audit and implementation baseline is
 `46a550b5520437b80c9b6f2a02d9409ac59d32cb`.
 
@@ -45,43 +42,74 @@ Update the table in place after each boundary or at handoff.
 | [T2](#t2-consolidate-test-scenarios) | Consolidate equivalent scenarios | `02c597fb` | Static, Clippy, library, affected integrations, birthday, and metadata | Clean | Done |
 | [R1](#r1-remove-impossible-dispatch-and-obsolete-diagnostics) | CLI dispatch, scripts, and unused deps | `d6d3f434` | Static, Clippy, compatibility, and CLI | Clean | Done |
 | [R2](#r2-simplify-unsigned-transport-choices) | Unsigned transport and fallback | `748f72ec` | Clippy, compatibility, library, network, and complexity | Clean | Done |
-| [A1](#a1-adopt-internal-only-librs-and-prune-server-and-payment-paths) | Internal-only lib.rs and dead server or payment paths | `d1c82912` | Static, Clippy, compatibility, focused suites, proving, and complexity | Clean | Done |
-| I1a | Pause: pre-squash cross-LLM fixup review (T0 through A1) | `d744ef87` | I1 checks below | Local and manual reviews complete | Done |
-| I1b | Pause: post-squash cross-LLM clean-branch review (T0 through A1) | `46a550b5..d1c82912`, checkpoint `59d88aa9` | I1 checks below | Local and manual reviews complete | Done |
-| I1b follow-up | Retain status on interrupted bodies | `5808b3ce` | 1,829 passed, 32 ignored | Clean | Done |
-| I1b follow-up | Distinguish oversized challenges | `9f75ead0` | 202 passed, 7 ignored | Clean | Done |
-| [P0](#p0-standalone-fix-for-source-refresh-scope) | Validate saved scope before refresh I/O | `510bad2b` | Paid refresh regression and I2 checks | Clean | Done |
-| [P1](#p1-normalize-pricing-once) | Pricing declarations, clean break, and DTO | `cd1a1c1b` | Pricing comparison, cache, and v1 tests | Clean | Done |
-| [P2](#p2-simplify-names-only-where-bindings-survive) | Selectors, overrides, and saved sources | `7cb02c79` | Routing comparison and I2 checks | Clean | Done |
-| P2 follow-up | Correct saved inventory guidance | `055adc05` | Links, anchors, and diff | Clean | Done |
-| I2a | Pause: pre-squash cross-LLM fixup review (P0 through P2) | `8beba608` | I2 checks below | Local and manual reviews complete | Done |
-| I2b | Pause: post-squash cross-LLM clean-branch review (P0 through P2) | `8c9a0e26..b2dba20d` | Tree parity with `2db11c51` and I2 checks below | Manual findings addressed, clean review passed | Done |
-| [W0](#w0-standalone-fix-for-store-evidence-verification) | Remove test-only evidence bypass | `d9e95d01` | Unsigned rejection and recovery | Clean | Done |
-| [W1](#w1-remove-refusal-only-shielding-interfaces) | Unsupported shielding entry points | `31bd6649` | Wallet CLI, refunds, coverage selection | Clean | Done |
-| [W2](#w2-narrow-financial-interfaces) | Wallet and submission interfaces | `df901081` | Submission, funding, scoped evidence | Clean | Done |
-| [W3](#w3-keep-one-store-initialization-path-and-isolate-older-records) | Store initialization and record readers | `329c5200` | Journals, interrupted setup, backup, codec | Clean | Done |
-| W2 health | Ignore archived callbacks on completed successors | `7033e475` | Zero stale writes, owner cleanup | Clean | Done |
-| W3 identity | Reject ambiguous Store and receive address ownership | `fec8863b`, `67204b10` | Store integrity and wallet workflow | Clean | Done |
-| [Q0](#q0-standalone-fix-for-lifecycle-timeout-projection) | Serialize LifecycleJob timed_out and require false | `0bf3ac67` | Timeout projection and both observation endpoints | Clean | Done |
-| [Q1](#q1-standalone-fix-for-live-runner-lifecycle-readers) | Fix live-runner refill_ready and restart readers | `5a46841b` | Serialized refill and restart evidence | Clean | Done |
-| [Q](#q-separate-qualification-history-from-execution) | Qualification and archive readers | `8933cc9c` | Registry, lifecycle, Tor archive and replay | Clean | Done |
-| I3a | Pause: pre-squash cross-LLM fixup review (W0 through Q) | `046b949b` | I3 checks below | Local and manual reviews complete | Done |
-| I3 Store | Preserve confirmation over stale expiry | `be0132dc` | Reorg, observation, retirement and scan demand | Clean | Done |
-| I3b | Pause: post-squash cross-LLM clean-branch review (W0 through Q) | `7a635abe..be0132dc` | I3 checks below, W3 amended during F | Manual findings addressed, clean review passed | Done |
-| F | Whole branch and user review | `46a550b5..afa26243` | Full `make check` at `cc24d671`, follow-up checks below | Independent review complete, squash pending | In progress |
-| F follow-up | Handle concurrent qualification journal removal | `3dab5c9f` | Static, Clippy, compatibility, qualification, and integration preparation | Clean | Done |
-| F private-fs | Share private storage validation across qualification and runner | `f696e74f` with fixups `ac3da333`, `011a962d`, `1a5b38da`, `3eb86f4b`, `8040aa94`, `109d8fa8` | Registry, cache, inspection, and evidence tests | Independent review complete | Done |
-| F follow-up | Review signing and frozen qualification inputs | `59a45465..9d496545`, comment `afa26243` | Default suite at `e2e4897b`, focused checks at `9d496545` | No material findings remain | Done |
+| [A1](#a1-adopt-internal-only-librs-and-prune-server-and-payment-paths) | Internal-only lib.rs and dead server or payment paths | `fc9cb20e` | Static, Clippy, compatibility, focused suites, proving, and complexity | Clean | Done |
+| I1a | Pause: pre-squash cross-LLM fixup review (T0 through A1) | `67a714a9` | I1 checks below | Local and manual reviews complete | Done |
+| I1b | Pause: post-squash cross-LLM clean-branch review (T0 through A1) | `46a550b5..fc9cb20e`, checkpoint `173f7966` | I1 checks below | Local and manual reviews complete | Done |
+| I1b follow-up | Retain status on interrupted bodies | `506dd637` | 1,829 passed, 32 ignored | Clean | Done |
+| I1b follow-up | Distinguish oversized challenges | `35f9f0d3` | 202 passed, 7 ignored | Clean | Done |
+| [P0](#p0-standalone-fix-for-source-refresh-scope) | Validate saved scope before refresh I/O | `efc52b27` | Paid refresh regression and I2 checks | Clean | Done |
+| [P1](#p1-normalize-pricing-once) | Pricing declarations, clean break, and DTO | `28513770` | Pricing comparison, cache, and v1 tests | Clean | Done |
+| [P2](#p2-simplify-names-only-where-bindings-survive) | Selectors, overrides, and saved sources | `2ba30c24` | Routing comparison and I2 checks | Clean | Done |
+| P2 follow-up | Correct saved inventory guidance | `b1ac9ec0` | Links, anchors, and diff | Clean | Done |
+| I2a | Pause: pre-squash cross-LLM fixup review (P0 through P2) | `1def74e8` | I2 checks below | Local and manual reviews complete | Done |
+| I2b | Pause: post-squash cross-LLM clean-branch review (P0 through P2) | `80ef9649..7852de8d` | I2 checks below | Manual findings addressed, clean review passed | Done |
+| [W0](#w0-standalone-fix-for-store-evidence-verification) | Remove test-only evidence bypass | `35ad53d4` | Unsigned rejection and recovery | Clean | Done |
+| [W1](#w1-remove-refusal-only-shielding-interfaces) | Unsupported shielding entry points | `e33eabc5` | Wallet CLI, refunds, coverage selection | Clean | Done |
+| [W2](#w2-narrow-financial-interfaces) | Wallet and submission interfaces | `cb1d70db` | Submission, funding, scoped evidence | Clean | Done |
+| [W3](#w3-keep-one-store-initialization-path-and-isolate-older-records) | Store initialization and record readers | `16779e45` | Journals, interrupted setup, backup, codec | Clean | Done |
+| W2 health | Ignore archived callbacks on completed successors | `dd7893f1` | Zero stale writes, owner cleanup | Clean | Done |
+| W3 identity | Reject ambiguous Store and receive address ownership | `dd358c3b`, `4aa4f630` | Store integrity and wallet workflow | Clean | Done |
+| [Q0](#q0-standalone-fix-for-lifecycle-timeout-projection) | Serialize LifecycleJob timed_out and require false | `243dbd10` | Timeout projection and both observation endpoints | Clean | Done |
+| [Q1](#q1-standalone-fix-for-live-runner-lifecycle-readers) | Fix live-runner refill_ready and restart readers | `c261e5aa` | Serialized refill and restart evidence | Clean | Done |
+| [Q](#q-separate-qualification-history-from-execution) | Qualification and archive readers | `92b2c5e7` | Registry, lifecycle, Tor archive and replay | Clean | Done |
+| I3a | Pause: pre-squash cross-LLM fixup review (W0 through Q) | `f2aa121e` | I3 checks below | Local and manual reviews complete | Done |
+| I3 Store | Preserve confirmation over stale expiry | `a8478dbe` | Reorg, observation, retirement and scan demand | Clean | Done |
+| I3b | Pause: post-squash cross-LLM clean-branch review (W0 through Q) | `73f438fa..a8478dbe` | I3 checks below, W3 amended during F | Manual findings addressed, clean review passed | Done |
+| F | Whole branch and user review | `46a550b5..2d8a27b5` | Tree parity at `9f1bfbc4`, full `make check` and focused follow-up below | Local post-squash review complete, user review pending | In progress |
+| F follow-up | Handle concurrent qualification journal removal | `8b69feda` | Static, Clippy, compatibility, qualification, and integration preparation | Clean | Done |
+| F private-fs | Share private storage validation across qualification and runner | `52a386fa` | Registry, cache, inspection, and evidence tests | Independent review complete | Done |
+| F follow-up | Review signing and frozen qualification inputs | `1fda1ced`, `8d626adb`, `353644cd..26d44705` | Full `make check` at `9f1bfbc4` | Clean | Done |
+| F preflight | Reject incompatible qualification settings before registration | `2d8a27b5` | Clippy, compatibility and integration preparation | Clean | Done |
 | C | Move remaining work and remove plan | - | Pending | Cleanup and combined | Pending |
 
 #### Open findings and next action
 
-- **Next action** - Squash the local unpublished fixups, preserving
-  standalone fixes and checkpoints. Verify tree parity, rerun any
-  invalidated checks, and review the clean branch independently.
-  Confirm with the user before starting C.
+- **Next action** - Confirm the reviewed range `46a550b5..2d8a27b5` with
+  the user before starting C. No material review findings remain open.
 
 #### F review summary
+
+- **Local squash** - Autosquash folded 42 fixups into 17 commits. The
+  resulting 67 commits above `46a550b5` keep their order and messages.
+  The trees at `9f1bfbc4` and `cb0d56fb` match exactly.
+  The table uses the new revisions. Earlier evidence below names the
+  revisions tested at the time.
+- **Post-squash checks** - On macOS with Rust and Cargo 1.100.1, full
+  `make check COMPLEXITY_BASE_REF=46a550b5` passed at `9f1bfbc4`
+  (`target/pruning-f-post-squash-9f1bfbc4.log`). It covered 116 Python
+  tests, 10 analyzer tests, 2,501 default tests (46 ignored) and 111
+  optimized `zcash-testutils` tests (one ignored helper). Three independent
+  reviews covered the combined branch, including the relay assertions,
+  SQLite recovery and locking, test selection and frozen inputs.
+- **Qualification preflight** - Review found that serving rejected explicit
+  swap controls and managed metadata GET relays only after the registry
+  marked the run started. Both new tests reproduced the preparation gap
+  at `9f1bfbc4` (`target/pruning-f-preflight-red.log`).
+  `2d8a27b5` rejects those settings during preparation and verification.
+  A fresh review of the fix and combined branch found no material issues.
+  Static checks, Clippy, 32 compatibility tests and 263 offline qualification
+  tests passed (eight ignored, `target/pruning-f-preflight-green.log`).
+  `target/complexity-runs/20261223T222308Z-051902ed` matches all 526 source
+  files at `2d8a27b5` and covers 13,522 callable spaces with no exclusions.
+  The three review dispositions below still apply.
+  Validation of the runner fix omitted unrelated default and optimized tests.
+  Linux, Docker consensus, live Tor, funded operations, startup benchmarks
+  and full coverage remain untested in this pass.
+- **Runtime environment** - A missing transport variable or a name shared
+  with listener credentials can still end a managed run before dispatch.
+  Keep the registry authority check before the child environment is built.
+  Moving the start marker alone would leave the owned Tor evidence directory
+  in place and would not make the run reusable.
 
 - **Payments** - An interrupted unsigned 402 cannot authorize a relay fee.
   A final unsigned 405 still triggers catalog refresh when no relay
