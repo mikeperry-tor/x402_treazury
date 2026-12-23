@@ -264,7 +264,7 @@ fn record_initial_credit(
             .optional()?;
         if let Some(operation) = correlation
             && db.execute(
-                "UPDATE funding_jobs SET readiness_operation=?2,readiness_requirement=?3,readiness_capacity=?3
+                "UPDATE funding_jobs SET readiness_operation=?2,readiness_requirement=?3
                  WHERE wallet_id=?1 AND readiness_requirement IS NULL",
                 params![wallet, operation, balance.to_string()],
             )? != 0
@@ -6806,10 +6806,6 @@ mod recovery_classification_tests {
             assert!(!can_recover_facts(&facts));
             assert!(!facts.archived && facts.preparation_accepted);
             assert!(store.close_unprepared_funding(&job.id).is_err());
-            assert_eq!(
-                store.funding_job(&job.id).unwrap().unwrap().operation_id,
-                job.operation_id
-            );
             assert_eq!(
                 store.funding_job(&job.id)?.unwrap().operation_id,
                 job.operation_id

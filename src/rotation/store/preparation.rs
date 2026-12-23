@@ -6,15 +6,6 @@ use std::collections::BTreeSet;
 use zcash_protocol::{PoolType, TxId};
 use zingolib::wallet::output::OutputRef;
 
-pub(super) fn initialize(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS quarantined_sources(
-            operation_id TEXT PRIMARY KEY REFERENCES outgoing(id)
-         )",
-    )?;
-    Ok(())
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputPool {

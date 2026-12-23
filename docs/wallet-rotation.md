@@ -163,7 +163,8 @@ local USD conversion-overhead gate:
 
 - **Supported capital:** Only confirmed owned Ironwood notes count as spendable
   capital. Sapling, legacy Orchard, and transparent outputs never authorize
-  spending, shielding, or fallback.
+  spending, shielding, or fallback. Sync observations report only the
+  Ironwood pool balance when known. An absent balance remains unknown.
 - **Offline calculation:** The SDK selects inputs and calculates ZIP-317 fees;
   the application validates exact outputs and fees, journals accepted inputs,
   and runs `create_proposed_transactions` with NU7-aware consensus expiry in

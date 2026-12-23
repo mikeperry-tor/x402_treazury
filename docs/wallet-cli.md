@@ -113,6 +113,9 @@ versioned JSON) without network calls or an exclusive lock:
 - Shows the primary shielded receive address, confirmed, pending, and spendable
   Ironwood ZEC balances (from the last synced snapshot), managed wallet groups
   with non-retired wallet balances, funding jobs, and `treasury_operations`.
+- In JSON, `confirmed_pool_balances_zatoshis` includes `ironwood` when the
+  balance is known. Older observations can also contain unused `orchard` and
+  `sapling` fields. Readers accept these fields and omit them from output.
 - Displayed balances reflect the latest committed sync rather than a live RPC
   check. Human-readable `wallet status` opens the wallet key to authenticate
   the encrypted snapshot for current ZEC balances (reporting explicitly if
@@ -249,7 +252,9 @@ newer versions fail before mutating state without converting files.
 - **Stopped-state preflight:** Clean stopped databases are read in place.
   Stopped databases with nonempty SQLite journals are verified in a temporary
   private subdirectory copy that is removed afterward without altering original
-  files.
+  files. Before a writable open, the owner verifies the schema, instance,
+  network, and encryption key against this snapshot. A wrong key leaves the
+  database and its journals unchanged.
 - **Live read-only inspection:** Uses a coherent read transaction so committed
   WAL data stays visible while `serve` holds the exclusive lock (SQLite may
   create or update WAL and SHM reader files without altering financial

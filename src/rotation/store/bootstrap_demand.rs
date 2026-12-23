@@ -5,11 +5,6 @@ use super::*;
 // an accepted request is waiting to commit.
 pub(super) const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
 
-pub(super) fn initialize(db: &Connection) -> Result<()> {
-    db.execute_batch("CREATE TABLE IF NOT EXISTS bootstrap_demand(pool_id TEXT PRIMARY KEY REFERENCES pools(id)); CREATE INDEX IF NOT EXISTS funding_initial_credit ON funding_jobs(pool_id) WHERE readiness_requirement IS NOT NULL;")?;
-    Ok(())
-}
-
 impl Store {
     /// The serialized Store command remains accepted if its waiter disconnects.
     /// Recording demand never allocates, changes group authority or signs.

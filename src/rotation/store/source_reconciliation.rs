@@ -1,13 +1,6 @@
 //! Preserve existing source evidence and own only unfinished accepted work.
 use super::*;
 
-pub(crate) fn initialize(db: &Connection) -> Result<()> {
-    // A current store can be interrupted after its schema commit and before
-    // runtime history initialization. Complete that additive initialization only.
-    db.execute_batch("CREATE TABLE IF NOT EXISTS source_disposition_history(id TEXT NOT NULL REFERENCES outgoing(id), submission TEXT NOT NULL, height INTEGER, revision INTEGER REFERENCES snapshots(revision), PRIMARY KEY(id,submission,revision));")?;
-    Ok(())
-}
-
 impl Store {
     pub(crate) fn source_previously_closed(&self, id: &str) -> Result<bool> {
         Ok(self.db.query_row(

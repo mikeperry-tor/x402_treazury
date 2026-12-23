@@ -589,7 +589,7 @@ mod tests {
     fn database() -> Connection {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
-        db.execute_batch(include_str!("schema.sql")).unwrap();
+        db.execute_batch(super::super::SCHEMA).unwrap();
         db.execute("INSERT INTO pools(id,name,payment_limit,retirement_tolerance) VALUES ('pool','pool','100000000','0')",[]).unwrap();
         configure_reserves(&db, "pool", &reserves(true), None).unwrap();
         db

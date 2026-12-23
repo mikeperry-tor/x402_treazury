@@ -491,9 +491,19 @@ async fn sync_empty_chain_persists_and_resumes_without_broadcast() {
         .as_ref()
         .unwrap();
     assert_eq!(pools.ironwood, Some(0));
-    assert_eq!(pools.orchard, None);
-    assert_eq!(pools.sapling, None);
+    assert_eq!(
+        serde_json::to_value(pools).unwrap(),
+        serde_json::json!({"ironwood":0})
+    );
     let mut legacy = serde_json::to_value(&observation).unwrap();
+    legacy["confirmed_pool_balances_zatoshis"] =
+        serde_json::json!({"ironwood":0, "orchard":null, "sapling":null});
+    let previous: x402_treazury::rotation::store::SyncObservation =
+        serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(
+        previous.confirmed_pool_balances_zatoshis.unwrap().ironwood,
+        Some(0)
+    );
     legacy
         .as_object_mut()
         .unwrap()

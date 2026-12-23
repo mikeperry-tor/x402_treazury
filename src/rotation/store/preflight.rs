@@ -193,6 +193,54 @@ mod tests {
     }
 
     #[test]
+    fn wrong_key_preserves_committed_wal_and_hot_rollback_journal() {
+        use crate::rotation::store::Store;
+        for wal in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = dir.path().join("state");
+            let key = dir.path().join("key");
+            let store = Store::create(&state, &key, 1, b"fixture").unwrap();
+            let id = store.id().to_owned();
+            drop(store);
+            let source = Connection::open(state.join("state.sqlite")).unwrap();
+            if wal {
+                source.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; UPDATE instance SET birthday=2;").unwrap();
+            } else {
+                source.execute_batch("PRAGMA journal_mode=DELETE; BEGIN IMMEDIATE; UPDATE instance SET birthday=2;").unwrap();
+                source.cache_flush().unwrap();
+            }
+            let frozen = crate::private_fs::tempdir().unwrap();
+            for name in FILES.into_iter().chain(["owner.lock"]) {
+                if state.join(name).exists() {
+                    fs::copy(state.join(name), frozen.path().join(name)).unwrap();
+                }
+            }
+            private_files(frozen.path());
+            let journal = if wal {
+                "state.sqlite-wal"
+            } else {
+                "state.sqlite-journal"
+            };
+            assert!(fs::metadata(frozen.path().join(journal)).unwrap().len() > 0);
+            let before = contents(frozen.path());
+            let wrong = dir.path().join("wrong");
+            crate::private_fs::create_file(&wrong).unwrap();
+            fs::write(&wrong, [0u8; 32]).unwrap();
+            let error = Store::open(frozen.path(), &wrong, &id).err().unwrap();
+            assert!(
+                error.to_string().contains("wrong encryption key"),
+                "{error:#}"
+            );
+            assert!(
+                before == contents(frozen.path()),
+                "wrong key changed {journal} or its database"
+            );
+            let opened = Store::open(frozen.path(), &key, &id).unwrap();
+            assert_eq!(opened.snapshot().unwrap().1.as_slice(), b"fixture");
+        }
+    }
+
+    #[test]
     fn committed_wal_and_hot_rollback_journal_use_private_recovery() {
         for wal in [true, false] {
             let source = tempfile::tempdir().unwrap();

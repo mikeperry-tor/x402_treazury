@@ -981,8 +981,6 @@ impl SyncSession {
             .map_err(|_| anyhow::anyhow!("treasury balance unavailable"))?;
         observation.confirmed_pool_balances_zatoshis = Some(crate::rotation::store::PoolBalances {
             ironwood: Some(balance.into_u64()),
-            orchard: None,
-            sapling: None,
         });
         observation.confirmed_shielded_zatoshis = balance.into_u64();
         observation.spendable_shielded_zatoshis = wallet

@@ -76,7 +76,10 @@ mod qualification;
 pub use qualification::qualification_state;
 pub use reserve_replacement::ReserveRelease;
 
-const SCHEMA: &str = include_str!("store/schema.sql");
+const SCHEMA: &str = concat!(
+    include_str!("store/schema.sql"),
+    include_str!("store/extensions.sql")
+);
 #[derive(Serialize)]
 pub struct Status {
     pub schema_version: u32,
@@ -130,11 +133,11 @@ impl SyncObservation {
                 .is_some_and(|(height, tip)| height >= tip)
     }
 }
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
 pub struct PoolBalances {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ironwood: Option<u64>,
-    pub orchard: Option<u64>,
-    pub sapling: Option<u64>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -451,18 +454,23 @@ impl Store {
         )?;
         tx.execute("INSERT INTO snapshots VALUES (1,?1)", [encrypted])?;
         tx.commit()?;
-        evidence::initialize_runtime(&db)?;
-        source_reconciliation::initialize(&db)?;
-        preparation::initialize(&db)?;
-        bootstrap_demand::initialize(&db)?;
-        scheduling::initialize(&db)?;
-        direct_swap::initialize(&db)?;
-        reserve_replacement::initialize(&db)?;
+        let store = Self::initialize(db, owner, key, id, network)?;
         File::open(dir)?.sync_all()?;
         if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
             File::open(parent)?.sync_all()?;
         }
-        Ok(Self {
+        Ok(store)
+    }
+
+    fn initialize(
+        db: Connection,
+        owner: ExclusiveLock,
+        key: Zeroizing<[u8; 32]>,
+        id: String,
+        network: TreasuryNetwork,
+    ) -> Result<Self> {
+        // Store field order keeps ownership through SQLite close on setup errors too.
+        let store = Self {
             funding_restriction: Default::default(),
             funding_permits: None,
             evidence_namespace: Uuid::new_v4(),
@@ -489,7 +497,11 @@ impl Store {
             key,
             id,
             network,
-        })
+        };
+        evidence::initialize_runtime(&store.db)?;
+        reserve_replacement::initialize(&store.db)?;
+        scheduling::initialize(&store.db)?;
+        Ok(store)
     }
     pub(crate) fn network(&self) -> TreasuryNetwork {
         self.network
@@ -509,7 +521,7 @@ impl Store {
                 .context("state_in_use")?;
         database_paths(dir)?;
         private_file(&dir.join("state.sqlite"), false)?;
-        {
+        let (id, key) = {
             let preflight = preflight::snapshot(dir)?;
             let version: u32 = preflight
                 .db
@@ -518,61 +530,30 @@ impl Store {
                 version == 23,
                 "unsupported state schema; stopped-service conversion required"
             );
-        }
-        let key = read_key(key_file)?;
+            let (id, version, network, account): (String, u32, String, u32) = preflight
+                .db
+                .query_row("SELECT id,version,network,account FROM instance", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?;
+            ensure!(
+                id == expected_id,
+                "treasury ID does not match this wallet; use the treasury_id from `wallet status --state-dir PATH` (it is a UUID, not an account number)"
+            );
+            ensure!(
+                version == 1 && network == expected_network.name() && account == 0,
+                "state identity/network/schema mismatch"
+            );
+            let key = read_key(key_file)?;
+            read_snapshot(&preflight.db, &key, &id, expected_network)?;
+            (id, key)
+        };
         let db = Connection::open_with_flags(
             dir.join("state.sqlite"),
             OpenFlags::SQLITE_OPEN_READ_WRITE,
         )?;
-        let (id, version, network, account): (String, u32, String, u32) =
-            db.query_row("SELECT id,version,network,account FROM instance", [], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })?;
-        ensure!(
-            id == expected_id,
-            "treasury ID does not match this wallet; use the treasury_id from `wallet status --state-dir PATH` (it is a UUID, not an account number)"
-        );
-        ensure!(
-            version == 1 && network == expected_network.name() && account == 0,
-            "state identity/network/schema mismatch"
-        );
-        let mut store = Self {
-            funding_restriction: Default::default(),
-            funding_permits: None,
-            evidence_namespace: Uuid::new_v4(),
-            evidence_cache: Default::default(),
-            evidence_order: 0,
-            source_input_reconciliation: Some(Default::default()),
-            funding_conditions: Default::default(),
-            bootstrap_selection: None,
-            group_health: Default::default(),
-            refund_observations: Default::default(),
-            reserve_recovery_policies: Default::default(),
-            retirement_work: Default::default(),
-            #[cfg(test)]
-            inventory_failure: Default::default(),
-            group_gates: Default::default(),
-            treasury_changes: Default::default(),
-            funding_changes: Default::default(),
-            pending_bootstrap_demand: Default::default(),
-            active_insufficient_funds: Default::default(),
-            deferred_balance_refreshes: Default::default(),
-            direct_changes: Default::default(),
-            db,
-            _lock: std::sync::Arc::new(owner),
-            key,
-            id,
-            network: expected_network,
-        };
-        store.snapshot()?;
-        configure(&store.db)?;
-        evidence::initialize_runtime(&store.db)?;
-        source_reconciliation::initialize(&store.db)?;
-        preparation::initialize(&store.db)?;
-        bootstrap_demand::initialize(&store.db)?;
-        scheduling::initialize(&store.db)?;
-        direct_swap::initialize(&store.db)?;
-        reserve_replacement::initialize(&store.db)?;
+        configure(&db)?;
+        db.execute_batch(include_str!("store/extensions.sql"))?;
+        let mut store = Self::initialize(db, owner, key, id, expected_network)?;
         if store.has_confirmed_source_for_reconciliation()? {
             store.record_source_input_reconciliation(None);
         }

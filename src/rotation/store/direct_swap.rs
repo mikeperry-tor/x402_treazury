@@ -4,11 +4,6 @@ use serde_json::Value;
 mod send;
 pub use send::{DirectSendAction, DirectSendAuthority, DirectSendBinding, DirectSourceCondition};
 
-const EXTENSION: &str = "CREATE TABLE IF NOT EXISTS direct_operations(id TEXT PRIMARY KEY,owner TEXT NOT NULL,kind TEXT NOT NULL,request_id TEXT NOT NULL,payload BLOB NOT NULL,observe_receive INTEGER NOT NULL DEFAULT 0,UNIQUE(owner,kind,request_id)); CREATE INDEX IF NOT EXISTS direct_receive_demand ON direct_operations(id) WHERE observe_receive=1;";
-pub(super) fn initialize(db: &Connection) -> Result<()> {
-    db.execute_batch(EXTENSION)?;
-    Ok(())
-}
 /// Read only the indexed principals with durable direct work. This supplies
 /// startup ownership hints; encrypted status access still authenticates its owner.
 pub(crate) fn direct_operation_owners(

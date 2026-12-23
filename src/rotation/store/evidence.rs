@@ -62,26 +62,6 @@ pub(super) fn exposure(db: &Connection, wallet: &str) -> Result<U256> {
     }
     Ok(total)
 }
-#[cfg(test)]
-pub(super) fn add_exposure(db: &Connection, wallet: &str, value: U256) -> Result<()> {
-    let saved: String = db.query_row(
-        "SELECT unresolved_exposure FROM wallets WHERE id=?1",
-        [wallet],
-        |row| row.get(0),
-    )?;
-    let total = amount(&saved)?
-        .checked_add(value)
-        .context("reservation overflow")?;
-    ensure!(
-        db.execute(
-            "UPDATE wallets SET unresolved_exposure=?2 WHERE id=?1",
-            params![wallet, total.to_string()]
-        )? == 1,
-        "missing liability wallet"
-    );
-    Ok(())
-}
-
 pub(super) fn next_sequence(db: &Connection) -> Result<i64> {
     let previous: i64 = db.query_row(
         "SELECT COALESCE(MAX(reconciliation_sequence),0) FROM payment_attempts",
@@ -286,7 +266,6 @@ mod tests {
         let nonce = format!("0x{:064x}", 1);
         let valid_before = now().unwrap() + 100;
         store.db.execute("INSERT INTO payment_attempts(id,pool_id,wallet_id,generation,amount,requirements_hash,state,payer,nonce,valid_before,reconciliation_sequence) VALUES('history-proof',?1,?2,0,'7','fixture','POSSIBLY_SUBMITTED',?3,?4,?5,1)",params![pool,wallet,payer,nonce,i64::try_from(valid_before).unwrap()]).unwrap();
-        add_exposure(&store.db, &wallet, U256::from(7)).unwrap();
         let authorization = crate::rotation::base::PendingAuthorization {
             id: "history-proof".into(),
             wallet: wallet.clone(),
@@ -574,7 +553,6 @@ mod tests {
 }
 
 pub(super) fn initialize_runtime(db: &Connection) -> Result<()> {
-    recovery::initialize_history(db)?;
     db.execute_batch("CREATE TEMP TABLE evidence_generations(kind TEXT NOT NULL,scope TEXT NOT NULL,generation INTEGER NOT NULL,PRIMARY KEY(kind,scope));")?;
     Ok(())
 }

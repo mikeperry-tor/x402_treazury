@@ -17,8 +17,7 @@ pub(super) fn facts_layout_installed(db: &Connection) -> Result<bool> {
 pub(super) fn initialize(db: &Connection) -> Result<()> {
     let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
     tx.execute_batch(
-        "CREATE INDEX IF NOT EXISTS outgoing_pending ON outgoing(id) WHERE state='PREPARED';
-         CREATE INDEX IF NOT EXISTS operation_pending_preparation
+        "CREATE INDEX IF NOT EXISTS operation_pending_preparation
          ON operation_network(operation_id) WHERE preparation IS NOT NULL;",
     )?;
     if facts_layout_installed(&tx)? {
