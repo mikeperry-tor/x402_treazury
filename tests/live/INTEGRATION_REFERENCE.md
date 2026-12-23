@@ -301,6 +301,11 @@ target/release/examples/live_integration authorize-registry \
   sidecars can be absent or have zero links during concurrent removal.
   The supervised process checks live registry paths without opening extra
   descriptors that could release another transaction's SQLite locks.
+- Omit `swap_control` on every qualification listener, including status-only
+  tables. For managed runs with a nonempty `relays.GET` list, set
+  `provider_metadata = false` under `[relay_fallback]`. Managed startup
+  cannot pay for catalog discovery. Preparation checks both restrictions
+  before it freezes the catalogs.
 - `prepare` pins binary build identity and SHA-256, fetches and hashes full
   catalogs (up to 128 MiB), validates tools and arguments, reloads the frozen
   catalogs to verify exact parity, and writes an immutable `prepared` record.

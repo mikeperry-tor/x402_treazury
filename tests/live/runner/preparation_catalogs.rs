@@ -19,6 +19,7 @@ use x402_treazury::{
     build_identity::{self, BuildIdentity},
     catalog::Config,
     deployment::MetaConfig,
+    discovery_relay::Policy,
 };
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -120,15 +121,25 @@ fn execution_contract(m: &Manifest, config: &Value, confined: bool) -> Result<()
         managed || (m.cases.iter().all(|c| c.unsigned) && config["funding"]["auto_fund"] != true),
         "unsigned preparation refuses payments/automatic funding"
     );
-    ensure!(
-        config["servers"]
-            .as_object()
-            .context("missing servers")?
-            .values()
-            .all(|server| ["provider_management_local", "provider_management_remote", "raw_url_calls"].iter().all(|field| server[*field] != true)),
-        "qualification refuses provider management and raw URL calls"
-    );
+    let servers = config["servers"].as_object().context("missing servers")?;
+    for server in servers.values() {
+        ensure!(
+            server["swap_control"].is_null(),
+            "omit swap_control from qualification listeners"
+        );
+        ensure!(
+            server["provider_management_local"] != true
+                && server["provider_management_remote"] != true
+                && server["raw_url_calls"] != true,
+            "qualification refuses provider management and raw URL calls"
+        );
+    }
     if managed {
+        let relay = Option::<Policy>::deserialize(&config["relay_fallback"])?;
+        ensure!(
+            !relay.is_some_and(|p| p.provider_metadata && p.has_method("GET")),
+            "managed qualification with GET relays requires relay_fallback.provider_metadata=false"
+        );
         ensure!(
             m.limits.new_funding_jobs == 0 || config["funding"]["auto_fund"] == true,
             "positive funding plan requires auto_fund=true"
@@ -476,16 +487,56 @@ mod execution_contract_tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn qualification_requires_servers_and_rejects_each_execution_capability() {
-        let m = crate::tests::manifest();
-        let disabled = json!({"provider_management_local":false,"provider_management_remote":false,"raw_url_calls":false});
+    fn inputs(managed: bool) -> (Manifest, Value) {
+        let mut m = crate::tests::manifest();
+        if !managed {
+            m.start.pools.clear();
+            m.cases[0].unsigned = true;
+        }
+        let mode = if managed { "zcash_rotation" } else { "static" };
+        let disabled = json!({
+            "provider_management_local":false, "provider_management_remote":false,
+            "raw_url_calls":false, "swap_control":null
+        });
         let config = json!({
-            "resolved_wallets":{"pool":{"mode":"zcash_rotation"}},
+            "resolved_wallets":{"pool":{"mode":mode}},
             "treasury":{"id":m.treasury_id},
             "funding":{"confidentiality":"public"},
             "servers":{"main":disabled,"other":disabled}
         });
+        (m, config)
+    }
+
+    #[test]
+    fn managed_qualification_requires_metadata_get_relays_off() {
+        let (m, mut config) = inputs(true);
+        config["relay_fallback"] = json!({"relays":{"GET":[],"POST":["relay.toml"]}});
+        execution_contract(&m, &config, false).unwrap();
+        config["relay_fallback"]["relays"]["GET"] = json!(["relay.toml"]);
+        assert!(execution_contract(&m, &config, false).is_err());
+
+        let (unsigned, mut keyless) = inputs(false);
+        keyless["relay_fallback"] = config["relay_fallback"].clone();
+        execution_contract(&unsigned, &keyless, false).unwrap();
+        config["relay_fallback"]["provider_metadata"] = json!(false);
+        execution_contract(&m, &config, false).unwrap();
+    }
+
+    #[test]
+    fn qualification_refuses_even_status_only_swap_control() {
+        for managed in [false, true] {
+            let (m, mut config) = inputs(managed);
+            execution_contract(&m, &config, false).unwrap();
+            for receive in [false, true] {
+                config["servers"]["other"]["swap_control"] = json!({"receive":receive,"send":false});
+                assert!(execution_contract(&m, &config, false).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn qualification_requires_servers_and_rejects_each_execution_capability() {
+        let (m, config) = inputs(true);
         execution_contract(&m, &config, false).unwrap();
         for listener in ["main", "other"] {
             for permission in ["provider_management_local", "provider_management_remote", "raw_url_calls"] {
