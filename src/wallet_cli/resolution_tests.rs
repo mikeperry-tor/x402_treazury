@@ -52,7 +52,8 @@ fn command_value(command: Command) -> Value {
         Command::Status {
             state_dir,
             key_file,
-        } => json!({"kind":"status","state":state_dir,"key":key_file}),
+            treasury_id,
+        } => json!({"kind":"status","state":state_dir,"key":key_file,"id":treasury_id}),
         Command::Notes {
             state_dir,
             key_file,
@@ -495,6 +496,27 @@ fn init_resolves_paths_and_endpoint_precedence_without_reading_or_creating_state
     assert!(!dir.path().join("configs/absent").exists());
 }
 
+#[tokio::test]
+async fn status_rechecks_identity_after_state_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let key = state.join("wallet.key");
+    let original = crate::rotation::store::Store::create(&state, &key, 1, b"original").unwrap();
+    let id = original.id().to_owned();
+    drop(original);
+    std::fs::rename(&state, dir.path().join("old")).unwrap();
+    drop(crate::rotation::store::Store::create(&state, &key, 1, b"replacement").unwrap());
+    for json in [true, false] {
+        let error = show_status(state.clone(), key.clone(), Some(id.clone()), json)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("state identity mismatch"),
+            "{error:#}"
+        );
+    }
+}
+
 #[test]
 fn administrative_identity_resolution_preserves_saved_state_and_optional_assertions() {
     let dir = tempfile::tempdir().unwrap();
@@ -504,7 +526,7 @@ fn administrative_identity_resolution_preserves_saved_state_and_optional_asserti
     );
     assert_eq!(
         resolved(dir.path(), &["status", "--state-dir", "missing"])["ok"],
-        json!({"kind":"status","state":"missing","key":"missing/wallet.key"})
+        json!({"kind":"status","state":"missing","key":"missing/wallet.key","id":null})
     );
     assert_eq!(
         resolved(dir.path(), &["addresses", "--state-dir", "missing"])["ok"],
@@ -567,13 +589,11 @@ fn administrative_identity_resolution_preserves_saved_state_and_optional_asserti
                 continue;
             }
             let mut value = json!({"kind":action,"state":"state","key":"external.key"});
-            if action != "status" {
-                value["id"] = if action == "addresses" && expected.is_none() {
-                    Value::Null
-                } else {
-                    json!(id)
-                };
-            }
+            value["id"] = if matches!(action, "addresses" | "status") && expected.is_none() {
+                Value::Null
+            } else {
+                json!(id)
+            };
             if action == "backup" {
                 value["destination"] = json!("backup");
             }

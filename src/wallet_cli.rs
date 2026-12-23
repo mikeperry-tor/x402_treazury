@@ -224,6 +224,7 @@ fn resolve_args_with_network(
         Action::Status { .. } => Command::Status {
             state_dir,
             key_file,
+            treasury_id: (!treasury_id.is_empty()).then_some(treasury_id),
         },
         Action::Rename { old, new, .. } => Command::Rename {
             state_dir,
@@ -480,6 +481,7 @@ enum Command {
     Status {
         state_dir: PathBuf,
         key_file: PathBuf,
+        treasury_id: Option<String>,
     },
     /// Initialize an encrypted treasury; discover a new wallet birthday unless supplied.
     Init {
@@ -612,9 +614,10 @@ async fn run_args(
     if let Command::Status {
         state_dir,
         key_file,
+        treasury_id,
     } = command
     {
-        return show_status(state_dir, key_file, json).await;
+        return show_status(state_dir, key_file, treasury_id, json).await;
     }
     if let Command::Notes {
         state_dir,
@@ -703,22 +706,30 @@ async fn run_args(
     Ok(())
 }
 
-async fn show_status(state_dir: PathBuf, key_file: PathBuf, json: bool) -> Result<()> {
+async fn show_status(
+    state_dir: PathBuf,
+    key_file: PathBuf,
+    treasury_id: Option<String>,
+    json: bool,
+) -> Result<()> {
+    let metadata = |state_dir: PathBuf, treasury_id: Option<String>| {
+        tokio::task::spawn_blocking(move || {
+            crate::rotation::store::preview_status(&state_dir, treasury_id.as_deref())
+        })
+    };
     if json {
-        let status =
-            tokio::task::spawn_blocking(move || crate::rotation::store::status(&state_dir))
-                .await??;
+        let status = metadata(state_dir, treasury_id).await??;
         println!("{}", serde_json::to_string_pretty(&status)?);
         return Ok(());
     }
-    let inspected = crate::treasury::Treasury::inspect_status(state_dir.clone(), key_file, None)
-        .await
-        .ok();
+    let inspected =
+        crate::treasury::Treasury::inspect_status(state_dir.clone(), key_file, treasury_id.clone())
+            .await
+            .ok();
     let (status, addresses, balances) = match inspected {
         Some(inspected) => inspected,
         None => (
-            tokio::task::spawn_blocking(move || crate::rotation::store::status(&state_dir))
-                .await??,
+            metadata(state_dir, treasury_id).await??,
             serde_json::Value::Null,
             None,
         ),

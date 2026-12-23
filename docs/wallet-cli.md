@@ -108,7 +108,9 @@ x402_treazury wallet init --state-dir /private/state/treasury \
 ### `wallet status`
 
 `wallet status` prints a human-readable summary by default (`--json` emits
-versioned JSON) without network calls or an exclusive lock:
+versioned JSON) without network calls. Both formats verify any expected
+treasury ID in the same transaction that reads the report. Normal status
+reads require no exclusive lock.
 
 - Shows the primary shielded receive address, confirmed, pending, and spendable
   Ironwood ZEC balances (from the last synced snapshot), managed wallet groups
