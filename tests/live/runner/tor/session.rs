@@ -7,7 +7,7 @@ use crate::{
     registry::Registry,
 };
 use anyhow::{Context, Result, ensure};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -131,7 +131,7 @@ async fn supervise(state: &Path, m: &Manifest, allow: bool, prepare_only: bool) 
     } else {
         registry.require_unstarted(&m.run_id)?;
         let pins = registry.pins(&m.run_id)?;
-        pins.catalogs
+        let snapshot = pins.catalogs
             .as_ref()
             .context("run requires prepare")?
             .verify(m, &pins)?;
@@ -140,9 +140,12 @@ async fn supervise(state: &Path, m: &Manifest, allow: bool, prepare_only: bool) 
             current.resolved_config == pins.resolved_config,
             "configuration changed; prepare a new run"
         );
-        Some(pins)
+        Some(snapshot)
     };
-    let config: MetaConfig = toml::from_str(std::str::from_utf8(&files::read(&m.deployment)?)?)?;
+    let config: MetaConfig = match &prepared {
+        Some(snapshot) => serde_json::from_value(snapshot["deployment"].clone())?,
+        None => toml::from_str(std::str::from_utf8(&files::read(&m.deployment)?)?)?,
+    };
     let policy: NetworkPolicy = config.network;
     let endpoint = policy
         .socks_endpoint
@@ -221,15 +224,8 @@ async fn supervise(state: &Path, m: &Manifest, allow: bool, prepare_only: bool) 
             )?;
             return Ok(0);
         }
-        let pins = prepared.context("prepared pins missing")?;
+        let snapshot = prepared.context("prepared snapshot missing")?;
         let interval_scope = super::scope::Sessions::default();
-        let directory = &pins
-            .catalogs
-            .as_ref()
-            .context("catalog pins missing")?
-            .directory;
-        let snapshot: Value =
-            serde_json::from_slice(&files::read_catalog(&directory.join("snapshot.json"))?)?;
         let map = identities::for_interval(
             m,
             &snapshot,

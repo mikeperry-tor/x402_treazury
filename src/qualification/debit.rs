@@ -7,7 +7,7 @@ use crate::rotation::{
 use rusqlite::OptionalExtension;
 
 pub async fn reconcile_debit(base: &BaseRpc, store: &StoreHandle, pool: &str) -> Result<()> {
-    let Some(guard) = ACTIVE.get().filter(|g| g.managed).cloned() else {
+    let Some(guard) = active_guard().filter(|g| g.managed).cloned() else {
         return Ok(());
     };
     let binding = guard.binding.clone();

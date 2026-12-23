@@ -534,16 +534,32 @@ impl Deployment {
         Ok((config, wallet_resolution))
     }
 
+    async fn read_config(
+        path: &Path,
+        network_override: Option<&crate::network::NetworkConfig>,
+    ) -> Result<MetaConfig> {
+        let text = if crate::qualification::active() {
+            String::from_utf8(
+                crate::qualification::read_frozen(
+                    path,
+                    "deployment.toml",
+                    crate::qualification::LIMIT,
+                )
+                .await?,
+            )?
+        } else {
+            tokio::fs::read_to_string(path).await.with_context(|| {
+                format!("failed to read deployment config file '{}'", path.display())
+            })?
+        };
+        MetaConfig::parse_with_network(&text, network_override)
+    }
+
     async fn inspect_config_with_network(
         path: &Path,
         network_override: Option<&crate::network::NetworkConfig>,
     ) -> Result<(MetaConfig, Resolution, serde_json::Value)> {
-        let mut config = MetaConfig::parse_with_network(
-            &tokio::fs::read_to_string(path).await.with_context(|| {
-                format!("failed to read deployment config file '{}'", path.display())
-            })?,
-            network_override,
-        )?;
+        let mut config = Self::read_config(path, network_override).await?;
         crate::discovery::policy::resolve(&mut config, path);
         let wallet_resolution = config.validate()?;
         if let Some(t) = &mut config.treasury {
@@ -770,12 +786,7 @@ impl Deployment {
         network_override: Option<&crate::network::NetworkConfig>,
     ) -> Result<Self> {
         let purpose = purpose.for_current_operation();
-        let mut config = MetaConfig::parse_with_network(
-            &tokio::fs::read_to_string(path).await.with_context(|| {
-                format!("failed to read deployment config file '{}'", path.display())
-            })?,
-            network_override,
-        )?;
+        let mut config = Self::read_config(path, network_override).await?;
         crate::discovery::policy::resolve(&mut config, path);
         let scoped_funding = relay_env.is_some()
             && !crate::qualification::active()

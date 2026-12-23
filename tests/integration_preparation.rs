@@ -178,6 +178,29 @@ async fn production_catalogs_are_frozen_validated_and_bound_to_registry() {
         r.report(Some(&m.run_id), 3).unwrap()["execution_available"],
         true
     );
+    let deployment = artifacts.directory.join("deployment.toml");
+    let original = files::read_private(&deployment).unwrap();
+    std::fs::write(
+        &deployment,
+        [original.as_slice(), b"\n# changed\n"].concat(),
+    )
+    .unwrap();
+    assert!(
+        r.application_binding(
+            &m.run_id,
+            "changed",
+            files::hash_private(&deployment).unwrap(),
+            100
+        )
+        .is_err()
+    );
+    assert!(
+        artifacts
+            .read("deployment.toml", files::DOCUMENT_BYTES)
+            .is_err()
+    );
+    r.require_unstarted(&m.run_id).unwrap();
+    std::fs::write(deployment, original).unwrap();
     // Vendor changes after preparation do not change the frozen documents.
     std::fs::write(tmp.path().join("spec.json"), "{}").unwrap();
     artifacts.verify(&m, &pins).unwrap();
@@ -190,6 +213,65 @@ async fn production_catalogs_are_frozen_validated_and_bound_to_registry() {
             .contains("artifact changed")
     );
 }
+#[tokio::test]
+async fn registered_child_rejects_changed_frozen_source_before_serving() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (m, state) = fixture(tmp.path());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let config = std::fs::read_to_string(&m.deployment)?
+        .replace("127.0.0.1:18777", &listener.local_addr()?.to_string());
+    std::fs::write(&m.deployment, config)?;
+    let (mut registry, pins) = prepare_unsigned(&m, &state).await;
+    let catalogs = pins.catalogs.unwrap();
+    let now = i64::try_from(x402_treazury::rotation::base::now()?)?;
+    let end = registry.begin_execution(&m.run_id, now)?;
+    let binding = registry.application_binding(
+        &m.run_id,
+        "child",
+        catalogs.files["deployment.toml"].clone(),
+        end,
+    )?;
+    registry.event(&m.run_id, "application_session", &json!(binding), now)?;
+    let directory = &catalogs.directory;
+    files::publish(
+        &directory.join("binding.json"),
+        &serde_json::to_vec(&binding)?,
+    )?;
+    let source = directory.join("source-api.json");
+    let mut document = catalogs.read("source-api.json", files::CATALOG_BYTES)?;
+    document.push(b' ');
+    std::fs::write(source, document)?;
+    drop(listener);
+    let child = process::Process::launch(
+        &m.binary,
+        &[
+            "serve",
+            "--config",
+            directory.join("deployment.toml").to_str().unwrap(),
+            "--qualification-unsigned",
+            "--qualification-parent-stdin",
+            "--qualification-binding",
+            "binding.json",
+            "--qualification-no-new-funding",
+        ]
+        .map(String::from),
+        &std::collections::BTreeMap::from([("TOKEN".into(), "fixture".into())]),
+        directory,
+        files::DOCUMENT_BYTES,
+    )?;
+    let result = child
+        .wait(
+            std::time::Duration::from_secs(m.limits.call_seconds),
+            std::time::Duration::from_secs(m.limits.cleanup_seconds),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await?;
+    assert_eq!(result.reason, "exited");
+    assert!(!result.success && result.valid_output() && !result.forced_kill);
+    assert_eq!(registry.execution_state(&m.run_id, "read")?, "UNATTEMPTED");
+    Ok(())
+}
+
 #[tokio::test]
 async fn filtered_tool_and_invalid_arguments_never_prepare() {
     let tmp = tempfile::tempdir().unwrap();
@@ -308,9 +390,10 @@ async fn runner_executes_concurrent_keyless_cases_once_and_retains_failures() {
     m.phases[0].scenario = manifest::Scenario::Concurrency {
         batches: vec![vec!["read".into(), "rejected".into()]],
     };
-    let (r, _) = prepare_unsigned(&m, &state).await;
+    let (r, pins) = prepare_unsigned(&m, &state).await;
+    let digest = pins.catalogs.unwrap().files["deployment.toml"].clone();
     let binding = r
-        .application_binding(&m.run_id, "path_check", "0".repeat(64), 100)
+        .application_binding(&m.run_id, "path_check", digest, 100)
         .unwrap();
     assert_eq!(
         binding.registry,
@@ -925,12 +1008,13 @@ async fn large_catalog_evidence_preserves_full_documents_without_raising_result_
         // Normal result/document reads retain their smaller explicit bound.
         let error = files::read(&path).unwrap_err().to_string();
         assert!(error.contains("16777216 byte limit"));
-        let snapshot: serde_json::Value =
-            serde_json::from_slice(&files::read_catalog(&path).unwrap()).unwrap();
+        let snapshot = artifacts.snapshot(name).unwrap();
         assert_eq!(snapshot["sources"]["api"]["document"], document);
     }
     let frozen: serde_json::Value = serde_json::from_slice(
-        &files::read_catalog(&artifacts.directory.join("source-api.json")).unwrap(),
+        &artifacts
+            .read("source-api.json", files::CATALOG_BYTES)
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(frozen, document);
