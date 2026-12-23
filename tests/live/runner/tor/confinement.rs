@@ -27,13 +27,13 @@ pub fn profile(socks: u16, mcp: &[u16]) -> Result<String> {
     }
     Ok(result)
 }
-pub async fn qualify(runner: &Path, profile: &Path, evidence: &Path) -> Result<serde_json::Value> {
+pub async fn qualify(runner: &Path, profile: &str, evidence: &Path) -> Result<serde_json::Value> {
     let signals = crate::process::StopSignals::install()?;
     qualify_with_cancel(runner, profile, evidence, signals.stop.clone()).await
 }
 pub async fn qualify_with_cancel(
     runner: &Path,
-    profile: &Path,
+    profile: &str,
     evidence: &Path,
     stop: CancellationToken,
 ) -> Result<serde_json::Value> {
@@ -119,6 +119,32 @@ pub async fn qualify_with_cancel(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn confined_launch_uses_the_generated_profile_after_evidence_changes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let text = profile(19050, &[18000])?;
+        let evidence = dir.path().join("evidence");
+        files::create_dir(&evidence)?;
+        let path = evidence.join("client.sb");
+        files::publish(&path, text.as_bytes())?;
+        std::fs::write(&path, "invalid profile")?;
+        for (policy, success) in [(text.as_str(), true), ("invalid profile", false)] {
+            let child = Process::launch_confined(
+                Path::new("/usr/bin/true"),
+                &[],
+                &BTreeMap::new(),
+                &evidence,
+                files::DOCUMENT_BYTES,
+                Some(policy),
+            )?;
+            let result = child.wait(Duration::from_secs(15), Duration::from_secs(5), CancellationToken::new()).await?;
+            assert_eq!(result.reason, "exited");
+            assert_eq!(result.success, success);
+        }
+        Ok(())
+    }
+
     #[test]
     fn profile_only_allows_socks_egress_and_declared_inbound_ports() {
         let text = profile(19050, &[18000, 18001]).unwrap();

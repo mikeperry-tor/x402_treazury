@@ -86,10 +86,11 @@ target/release/examples/live_integration prepare \
   --state-dir /private/treasury/state --manifest /private/run.toml
 ```
 
-Preparation launches an owned Tor process under macOS `sandbox-exec`, freezes
-complete catalogs, and validates every case (execution later launches a fresh
-owned Tor process reusing the same persistent state, with separate control
-evidence; see [owned-Tor qualification](INTEGRATION_REFERENCE.md#owned-tor-qualification)).
+Preparation launches an owned Tor process and confines the catalog inspector
+with macOS `sandbox-exec`. It freezes complete catalogs and validates every
+case. Execution launches a fresh Tor process with the same persistent state
+and separate control evidence. See
+[owned-Tor qualification](INTEGRATION_REFERENCE.md#owned-tor-qualification).
 
 - Preparation continues loading sibling catalogs after a failure and saves
   stage diagnostics while refusing to publish a partial runnable inventory.

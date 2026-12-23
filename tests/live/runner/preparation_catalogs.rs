@@ -223,7 +223,7 @@ async fn inspect(
     label: &str,
     args: Vec<String>,
     deadline: Instant,
-    profile: Option<&Path>,
+    profile: Option<&str>,
     stop: CancellationToken,
 ) -> Result<Vec<u8>> {
     ensure!(
@@ -282,7 +282,7 @@ pub async fn collect_catalogs(m: &Manifest, state: &Path) -> Result<(Plan, Pins)
 pub async fn collect_catalogs_confined(
     m: &Manifest,
     state: &Path,
-    profile: Option<&Path>,
+    profile: Option<&str>,
     stop: CancellationToken,
 ) -> Result<(Plan, Pins)> {
     eprintln!("qualification preparing binary/configuration provenance and frozen catalogs");
@@ -341,7 +341,7 @@ pub async fn collect_catalogs_confined(
         Ok(())
     };
     if let Some(profile) = profile {
-        save("client.sb".into(), &files::read_private(profile)?)?;
+        save("client.sb".into(), profile.as_bytes())?;
     }
     save("build.json".into(), &serde_json::to_vec(&build)?)?;
     save("snapshot.json".into(), &bytes)?;

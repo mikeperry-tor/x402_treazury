@@ -305,21 +305,17 @@ pub async fn reconcile(state: &Path, run: &str, evidence: &Path) -> Result<u8> {
             &json!({"version":1,"run":run,"binary_sha256":files::hash_file(&runner)?,"catalog_snapshot_sha256":catalogs.files["snapshot.json"],"task_sha256":digest,"read_only":true}),
         )?,
     )?;
-    let profile = evidence.join("client.sb");
-    files::publish(
-        &profile,
-        tor::confinement::profile(
-            task.policy
-                .socks_endpoint
-                .as_ref()
-                .context("SOCKS endpoint missing")?
-                .tcp()
-                .context("owned Tor requires a TCP SOCKS endpoint")?
-                .1,
-            &[],
-        )?
-        .as_bytes(),
+    let profile = tor::confinement::profile(
+        task.policy
+            .socks_endpoint
+            .as_ref()
+            .context("SOCKS endpoint missing")?
+            .tcp()
+            .context("owned Tor requires a TCP SOCKS endpoint")?
+            .1,
+        &[],
     )?;
+    files::publish(&evidence.join("client.sb"), profile.as_bytes())?;
     tor::confinement::qualify_with_cancel(&runner, &profile, &evidence, signals.stop.clone())
         .await?;
     let tor = tor::owned::Tor::start_with_cancel(

@@ -360,9 +360,13 @@ Configure owned Tor inside the manifest's `[network]` table with
   events before spawning `x402_treazury`.
 - On macOS, `x402_treazury` runs inside a temporary `sandbox-exec` profile
   permitting only loopback MCP inbound listeners and outbound connections to
-  the dedicated Tor SOCKS port, verified with unconfined positive and confined
-  negative IPv4/IPv6 TCP and UDP DNS `EgressProbe` checks before and after Tor
-  shutdown. Run standalone confinement verification with:
+  the dedicated Tor SOCKS port. Before starting Tor, the runner checks
+  IPv4/IPv6 TCP and UDP DNS with an unconfined positive probe and a confined
+  negative probe. The outage phase repeats these checks after stopping Tor.
+  The confined probe and supervised clients use the same generated profile
+  text. The runner saves `client.sb` as private evidence and checks the launch
+  policy against the prepared digest.
+  Run standalone confinement verification with:
 
   ```sh
   target/release/examples/live_integration qualify-confinement \

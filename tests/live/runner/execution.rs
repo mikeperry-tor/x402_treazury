@@ -30,43 +30,25 @@ fn now() -> Result<i64> {
     Ok(i64::try_from(x402_treazury::rotation::base::now()?)?)
 }
 
+#[cfg(test)]
 pub async fn run(state: &Path, run: &str) -> Result<u8> {
-    run_confined(state, run, None).await
+    run_inner(state, run, None, false).await
 }
-pub async fn run_with_funding(state: &Path, run_id: &str, allow_funding: bool) -> Result<u8> {
-    if !allow_funding {
-        return run(state, run_id).await;
-    }
-    run_inner(state, run_id, None, None, true).await
-}
-pub async fn run_confined(state: &Path, run: &str, profile: Option<&Path>) -> Result<u8> {
-    run_inner(state, run, profile, None, false).await
-}
-pub async fn run_owned(
-    state: &Path,
-    run: &str,
-    profile: &Path,
-    runtime: &mut crate::tor::session::Runtime,
-) -> Result<u8> {
-    run_inner(state, run, Some(profile), Some(runtime), false).await
+pub async fn run_with_funding(state: &Path, run: &str, allow: bool) -> Result<u8> {
+    run_inner(state, run, None, allow).await
 }
 pub async fn run_owned_with_funding(
     state: &Path,
     run: &str,
-    profile: &Path,
     runtime: &mut crate::tor::session::Runtime,
     allow: bool,
 ) -> Result<u8> {
-    if !allow {
-        return run_owned(state, run, profile, runtime).await;
-    }
-    run_inner(state, run, Some(profile), Some(runtime), true).await
+    run_inner(state, run, Some(runtime), allow).await
 }
 
 async fn run_inner(
     state: &Path,
     run: &str,
-    profile: Option<&Path>,
     mut runtime: Option<&mut crate::tor::session::Runtime>,
     allow_funding: bool,
 ) -> Result<u8> {
@@ -75,7 +57,7 @@ async fn run_inner(
     let manifest = registry.manifest(run)?;
     ensure!(
         (manifest.network.tor_mode == crate::manifest::TorMode::Owned)
-            == (profile.is_some() && runtime.is_some()),
+            == runtime.is_some(),
         "owned Tor runs require the live supervised confinement context"
     );
     ensure!(
@@ -90,13 +72,10 @@ async fn run_inner(
         .context("run requires complete prepare artifacts")?;
     eprintln!("qualification verifying frozen catalog and executable provenance before serving");
     catalogs.verify(&manifest, &pins)?;
-    if let Some(profile) = profile {
+    let profile = runtime.as_ref().map(|r| r.profile.clone());
+    if let Some(profile) = &profile {
         ensure!(
-            files::hash_private(profile)?
-                == *catalogs
-                    .files
-                    .get("client.sb")
-                    .context("pinned confinement profile missing")?,
+            catalogs.files.get("client.sb") == Some(&files::hash(profile)),
             "confinement profile differs from preparation"
         );
     }
@@ -181,7 +160,7 @@ async fn run_inner(
         directory: &catalogs.directory,
         frozen: &frozen,
         environment: &environment,
-        profile,
+        profile: profile.as_deref(),
         managed,
         new_funding,
         expires_at: end,
