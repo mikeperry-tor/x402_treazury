@@ -1,7 +1,8 @@
 # Dead code and compatibility pruning before release
 
 **Status** - Implementation and I3b are complete on `deadcode_pruning`.
-F is in progress. Keep F open for manual cross-LLM review after local review.
+F is in progress. Local whole-branch review converged at `8169de55`.
+Manual cross-LLM review is pending. Cleanup has not started.
 The audit and implementation baseline is
 `46a550b5520437b80c9b6f2a02d9409ac59d32cb`.
 
@@ -64,20 +65,24 @@ Update the table in place after each boundary or at handoff.
 | I3a | Pause: pre-squash cross-LLM fixup review (W0 through Q) | `046b949b` | I3 checks below | Local and manual reviews complete | Done |
 | I3 Store | Preserve confirmation over stale expiry | `be0132dc` | Reorg, observation, retirement and scan demand | Clean | Done |
 | I3b | Pause: post-squash cross-LLM clean-branch review (W0 through Q) | `7a635abe..be0132dc` | I3 checks below, W3 amended during F | Manual findings addressed, clean review passed | Done |
-| F | Whole branch and user review | `46a550b5..784df9b3` | F checks below | Final local review in progress, manual review pending | In progress |
+| F | Whole branch and user review | `46a550b5..8169de55` | F checks below | Local review clean, manual review pending | In progress |
 | C | Move remaining work and remove plan | - | Pending | Cleanup and combined | Pending |
 
 #### Open findings and next action
 
-- **Next action** - Finish local validation and the third independent
-  whole-branch review. Pause for manual cross-LLM review before completing
-  F or starting C.
+- **Next action** - Pause for the user's cross-LLM review of
+  `46a550b5..HEAD`. Keep F open and wait for user confirmation before C.
+- **Nonblocking follow-up** - In `src/qualification.rs`, SQLite can remove
+  a journal between the existence and permission checks. This pre-existing
+  race can stop a qualification request without granting authority. Validation
+  did not reproduce it. Review it separately with concurrent writers.
 
 #### F review summary
 
 - **Payments** - An interrupted unsigned 402 cannot authorize a relay fee.
-  A final unsigned 405 still triggers catalog refresh when no relay can
-  send the request. Relay service errors remain separate from target errors.
+  A final unsigned 405 still triggers catalog refresh when no relay
+  supports the method, headers, or body. Destination policy rejections
+  and relay service errors do not trigger a refresh.
 - **Saved sources** - Validate registry compatibility on a stopped snapshot
   before recovering the original for live inspection. Misplaced bundled
   selectors block publication and refresh without blocking removal.
@@ -95,6 +100,25 @@ Update the table in place after each boundary or at handoff.
   The tree at `784df9b3` matches `c9c9692a` exactly. The checkpoint table
   reflects the rewritten W3 and later commits. Earlier validation summaries
   retain the revisions tested at the time.
+- **Final local review** - Two fresh reviewers checked the combined diff
+  through `8169de55`, amended commits, prior findings, caller behavior,
+  dependent plans and guides. No material findings remain. Only a guide
+  clarification on destination policy and this checkpoint followed.
+- **Complexity** - Verified 526 current and 522 baseline files with no
+  exclusions (`target/complexity-runs/20261223T171347Z-76341c5c`).
+  `PaidClient::execute_response_owned` rose from 34/48 to 35/48 CogC/CycC.
+  Keep the relay check with the unsigned response and payment state so
+  relay fees and target status remain distinct. The interrupted-body, 405
+  and catalog refresh payment tests cover this ordering. The I1 and I3
+  dispositions for `unsigned_stage` and `qualification::read` still apply.
+- **Final validation** - At `8169de55`, `make check` against `46a550b5`
+  passed 116 Python tests, 10 analyzer tests, compiler and all-target
+  `zcash-regtest` Clippy checks, 2,486 default tests including 32
+  compatibility tests, and 111 optimized `zcash-testutils` tests at level 2.
+  The runs ignored 45 default tests and one lifecycle helper
+  (`target/pruning-f-final.log`). Link, anchor and diff checks passed.
+  No Docker consensus, live-funded or live Tor qualification, startup
+  benchmark or full coverage run was performed during F.
 
 #### I3 review summary
 
