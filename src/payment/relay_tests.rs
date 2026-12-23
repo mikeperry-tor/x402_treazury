@@ -248,6 +248,9 @@ async fn relay(
         signer: signed.clone(),
     });
     if signed.is_none() {
+        if kind == "relay-405" {
+            return StatusCode::METHOD_NOT_ALLOWED.into_response();
+        }
         if kind == "relay-reset" {
             return interrupted(StatusCode::OK);
         }
@@ -650,6 +653,49 @@ async fn interrupted_unsigned_bodies(fixture: &Fixture, client: &PaidClient, att
     }
 }
 
+async fn unsigned_method_rejection(fixture: &Fixture) {
+    let relay = SearchRelay::fixture_methods(BTreeMap::from([(
+        "GET".into(),
+        vec![(
+            "curl".into(),
+            "https://spec.example.com/relay/0".into(),
+            Default::default(),
+        )],
+    )]))
+    .unwrap()
+    .with_policy(crate::discovery_relay::Policy {
+        api_requests: true,
+        ..Default::default()
+    });
+    let client = attached(Arc::new(relay));
+    // No relay can encode POST. Only the target rejection should refresh the catalog.
+    for (method, kind) in [("POST", "status405"), ("GET", "relay-405")] {
+        let progress = SubmissionProgress::default();
+        let error = client
+            .execute_response_observed(route(method, kind), &progress)
+            .await
+            .unwrap_err();
+        assert!(!progress.possible());
+        let events = fixture.events(&format!("{method}-{kind}"));
+        assert!(events.iter().all(|event| event.signer.is_none()));
+        let facts = ResponseFacts::from_error(&error);
+        if method == "POST" {
+            assert_eq!(events.len(), 1);
+            let facts = facts.unwrap();
+            assert_eq!(facts.provider, Some(StatusCode::METHOD_NOT_ALLOWED));
+            assert!(facts.unsigned_target);
+        } else {
+            assert_eq!(events.last().unwrap().provider, Some(0));
+            assert_eq!(
+                crate::discovery_relay::RelayFailure::from_error(&error).status(),
+                Some(405)
+            );
+            assert!(facts.is_none_or(|facts| !facts.unsigned_target));
+        }
+    }
+    client.drain().await;
+}
+
 async fn fixture(mode: &str) {
     let fixture = Fixture::default();
     let app = axum::Router::new()
@@ -740,6 +786,7 @@ async fn fixture(mode: &str) {
 
     if matches!(mode, "direct" | "tor1") {
         interrupted_unsigned_bodies(&fixture, &client, attempts).await;
+        unsigned_method_rejection(&fixture).await;
     }
 
     // Empty manual input is the same origin/paid-relay policy as omitted input.

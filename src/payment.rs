@@ -1414,7 +1414,12 @@ impl PaidClient {
                         }
                         .into(),
                     };
-                    let failure = Failure::status(error.into(), status, response.headers());
+                    let facts = ResponseFacts {
+                        unsigned_target: !self.relay_call,
+                        ..ResponseFacts::provider(status)
+                    };
+                    let failure =
+                        Failure::status(facts.attach(error.into()), status, response.headers());
                     drop(response);
                     drop(cover);
                     drop(attempt_capacity);
