@@ -217,11 +217,8 @@ async fn execute(command: Command) -> Result<u8> {
             mcp_port,
         } => {
             files::create_dir(&evidence_dir)?;
-            let profile = evidence_dir.join("client.sb");
-            files::publish(
-                &profile,
-                tor::confinement::profile(socks_port, &mcp_port)?.as_bytes(),
-            )?;
+            let profile = tor::confinement::profile(socks_port, &mcp_port)?;
+            files::publish(&evidence_dir.join("client.sb"), profile.as_bytes())?;
             let result = tor::confinement::qualify(
                 &std::env::current_exe()?.canonicalize()?,
                 &profile,

@@ -1,4 +1,4 @@
-//! One owned Tor across catalog preparation and supervised application execution.
+//! Preparation and execution each supervise a separate Tor process.
 use super::{audit, confinement, identities, owned::Tor};
 use crate::{
     execution, files,
@@ -17,7 +17,7 @@ pub struct Runtime {
     tor: Option<Tor>,
     events: Option<Vec<String>>,
     evidence: PathBuf,
-    profile: PathBuf,
+    pub(crate) profile: String,
     socks: std::net::SocketAddr,
     pub outage_completed: bool,
     pub stop: tokio_util::sync::CancellationToken,
@@ -164,7 +164,7 @@ async fn supervise(state: &Path, m: &Manifest, allow: bool, prepare_only: bool) 
         "owned Tor qualification requires a loopback SOCKS endpoint"
     );
     let ports: Vec<_> = config.servers.values().map(|s| s.listen.port()).collect();
-    let profile_text = confinement::profile(socks.port(), &ports)?;
+    let profile = confinement::profile(socks.port(), &ports)?;
     files::directory(&m.evidence_dir)
         .context("Tor evidence root must already exist and be owner-only")?;
     let interval = format!(
@@ -174,8 +174,7 @@ async fn supervise(state: &Path, m: &Manifest, allow: bool, prepare_only: bool) 
     );
     let evidence = m.evidence_dir.join(&interval);
     files::create_dir(&evidence)?;
-    let profile = evidence.join("client.sb");
-    files::publish(&profile, profile_text.as_bytes())?;
+    files::publish(&evidence.join("client.sb"), profile.as_bytes())?;
     let runner = std::env::current_exe()?.canonicalize()?;
     let confine =
         confinement::qualify_with_cancel(&runner, &profile, &evidence, signals.stop.clone())
@@ -197,7 +196,7 @@ async fn supervise(state: &Path, m: &Manifest, allow: bool, prepare_only: bool) 
         tor: Some(tor),
         events: None,
         evidence: evidence.clone(),
-        profile: profile.clone(),
+        profile,
         socks,
         outage_completed: false,
         stop: signals.stop.clone(),
@@ -213,7 +212,7 @@ async fn supervise(state: &Path, m: &Manifest, allow: bool, prepare_only: bool) 
             let (plan, pins) = preparation::collect_catalogs_confined(
                 m,
                 state,
-                Some(&profile),
+                Some(&runtime.profile),
                 signals.stop.clone(),
             )
             .await?;
@@ -246,7 +245,7 @@ async fn supervise(state: &Path, m: &Manifest, allow: bool, prepare_only: bool) 
             .context("owned Tor missing")?
             .healthy()?;
         let execution =
-            execution::run_owned_with_funding(state, &m.run_id, &profile, &mut runtime, allow)
+            execution::run_owned_with_funding(state, &m.run_id, &mut runtime, allow)
                 .await;
         let registry = Registry::open(state, true)?;
         let report = registry.report(

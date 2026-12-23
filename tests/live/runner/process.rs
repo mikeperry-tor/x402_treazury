@@ -170,20 +170,16 @@ impl Process {
         env: &BTreeMap<String, String>,
         cwd: &Path,
         limit: usize,
-        profile: Option<&Path>,
+        profile: Option<&str>,
     ) -> Result<Self> {
         if let Some(profile) = profile {
             ensure!(
                 cfg!(target_os = "macos"),
                 "macOS confinement is unavailable on this platform"
             );
-            super::files::regular(profile)?;
             let mut wrapped = vec![
-                "-f".into(),
-                profile
-                    .to_str()
-                    .context("profile path must be UTF8")?
-                    .into(),
+                "-p".into(),
+                profile.into(),
                 binary.to_str().context("binary path must be UTF8")?.into(),
             ];
             wrapped.extend_from_slice(args);

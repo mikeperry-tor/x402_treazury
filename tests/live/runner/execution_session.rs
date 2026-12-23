@@ -10,7 +10,7 @@ pub(super) struct Launcher<'a> {
     pub directory: &'a Path,
     pub frozen: &'a Path,
     pub environment: &'a BTreeMap<String, String>,
-    pub profile: Option<&'a Path>,
+    pub profile: Option<&'a str>,
     pub managed: bool,
     pub new_funding: bool,
     pub expires_at: i64,
@@ -112,12 +112,6 @@ impl<'a> Application<'a> {
             .as_ref()
             .context("restart catalog pins missing")?;
         catalogs.verify(manifest, &pins)?;
-        if let Some(profile) = self.launcher.profile {
-            ensure!(
-                catalogs.files.get("client.sb") == Some(&files::hash_private(profile)?),
-                "restart confinement profile changed"
-            );
-        }
         let next = self
             .launcher
             .launch(registry, manifest, Some(&self.current.binding))?;
