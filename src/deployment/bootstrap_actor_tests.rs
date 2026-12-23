@@ -136,11 +136,11 @@ async fn prepared_bootstrap_owner() -> (
     let waiting = quote(&second, instant);
     let original = first.clone();
     let original_quote = serde_json::to_vec(&accepted).unwrap();
-    let waiting_id = second.id.clone();
+    let waiting_job = second.clone();
     let waiting_quote = serde_json::to_vec(&waiting).unwrap();
     store
         .call(move |s| {
-            s.save_funding_quote(&original.id, &original_quote)?;
+            s.save_fixture_quote(&original, &original_quote)?;
             s.accept_preparation(
                 &original.operation_id,
                 Some(&original.pool_id),
@@ -163,7 +163,7 @@ async fn prepared_bootstrap_owner() -> (
             )?;
             let attempt = s.request_broadcast(&original.operation_id, instant, 2_000_000, false)?;
             s.broadcast_result(&original.operation_id, attempt, false)?;
-            s.save_funding_quote(&waiting_id, &waiting_quote)?;
+            s.save_fixture_quote(&waiting_job, &waiting_quote)?;
             Ok(())
         })
         .await

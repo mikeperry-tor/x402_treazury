@@ -504,7 +504,8 @@ impl Store {
         )?;
         Ok(())
     }
-    pub fn direct_source_status(&self, id: &str) -> Result<Value> {
+    #[cfg(test)]
+    pub(crate) fn direct_source_status(&self, id: &str) -> Result<Value> {
         self.project_direct_source_status(&self.direct_by_id(id)?, None)
     }
 

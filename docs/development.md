@@ -43,8 +43,8 @@ evidence warrants a focused change:
   one-time and idempotent transitions. Public Rust items serve the executable,
   tests, and repository tools. They do not define a supported external Rust API
   or expose MCP tools. Loader differences reflect distinct failure contracts.
-  Test-hook attributes stay where concrete
-  responsibilities justify them.
+  Funding fixtures use operation-bound quote acceptance and the same
+  scoped evidence publication path as the running application.
 - **Compiler baseline and arithmetic:** The application declares its minimum
   Rust version in [`Cargo.toml`](../Cargo.toml). For local toolchain selection,
   see the [build commands](../scripts/README.md#common-entrypoints). Release

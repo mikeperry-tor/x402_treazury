@@ -902,7 +902,7 @@ mod tests {
             "request": {"amount":job.target,"recipient":job.recipient},
             "response":{}, "input":50, "deadline":1_000,
         }))?;
-        store.save_funding_quote(&job.id, &quote)?;
+        store.save_fixture_quote(&job, &quote)?;
         store.accept_preparation(&job.operation_id, Some(pool), 60, None)?;
         let revision = store.snapshot()?.0;
         store.prepare_with_facts(

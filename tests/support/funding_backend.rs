@@ -1,3 +1,4 @@
+use super::credit_tests::observed_credit;
 use super::*;
 use crate::rotation::{config::WalletConfig, store::Store, transaction::TransactionFacts};
 use crate::treasury::actor::{self, ObservedCommand};
@@ -64,7 +65,7 @@ async fn concrete_backend_validates_persisted_bindings_before_command_dispatch()
     let original_job = job.clone();
     let original_quote = serde_json::to_vec(&quote).unwrap();
     store
-        .call(move |s| s.save_funding_quote(&original_job.id, &original_quote))
+        .call(move |s| s.save_fixture_quote(&original_job, &original_quote))
         .await
         .unwrap();
     // Reopening configuration under a new lookup name must resume the original
@@ -179,27 +180,27 @@ async fn concrete_backend_validates_persisted_bindings_before_command_dispatch()
     let j = other.clone();
     let encoded = serde_json::to_vec(&expired).unwrap();
     store
-        .call(move |s| s.save_funding_quote(&j.id, &encoded))
+        .call(move |s| s.save_fixture_quote(&j, &encoded))
         .await
         .unwrap();
     let error = backend.prepare(&other, &expired).await.unwrap_err();
     assert!(error.is::<crate::rotation::transaction::PreparationDeferred>());
     assert!(commands.test_is_empty());
     let archived_quote = serde_json::to_vec(&expired).unwrap();
+    let refreshed = other.clone();
     store
         .call(move |s| {
-            s.require_unstarted_preparation(&other.operation_id)?;
-            s.defer_unstarted_preparation(&other.id)?;
-            s.refresh_unprepared_quote_for_operation(&other.id, &other.operation_id)?;
+            s.require_unstarted_preparation(&refreshed.operation_id)?;
+            s.refresh_unprepared_quote_for_operation(&refreshed.id, &refreshed.operation_id)?;
             assert_eq!(
-                s.funding_status_quote(&other.id, &other.operation_id)?
+                s.funding_status_quote(&refreshed.id, &refreshed.operation_id)?
                     .as_slice(),
                 archived_quote
             );
-            s.require_unstarted_preparation(&other.operation_id)?;
-            assert!(!s.operation_pending(&other.operation_id)?);
-            let replacement = s.funding_job(&other.id)?.unwrap();
-            assert_ne!(replacement.operation_id, other.operation_id);
+            s.require_unstarted_preparation(&refreshed.operation_id)?;
+            assert!(!s.operation_pending(&refreshed.operation_id)?);
+            let replacement = s.funding_job(&refreshed.id)?.unwrap();
+            assert_ne!(replacement.operation_id, refreshed.operation_id);
             s.require_unstarted_preparation(&replacement.operation_id)?;
             Ok(())
         })
@@ -209,7 +210,7 @@ async fn concrete_backend_validates_persisted_bindings_before_command_dispatch()
     let bytes = serde_json::to_vec(&quote).unwrap();
     store
         .call(move |s| {
-            s.save_funding_quote(&j.id, &bytes)?;
+            s.save_fixture_quote(&j, &bytes)?;
             s.accept_preparation(&j.operation_id, Some(&j.pool_id), 110000, None)?;
             let revision = s.snapshot()?.0;
             s.prepare_with_facts(
@@ -257,8 +258,36 @@ async fn concrete_backend_validates_persisted_bindings_before_command_dispatch()
         panic!("wrong command")
     };
     assert_eq!(id, job.operation_id);
+    // A stale FundingJob cannot read a successor operation's quote during submit.
+    let replacement = store
+        .call({
+            let id = other.id.clone();
+            move |s| Ok(s.funding_job(&id)?.unwrap())
+        })
+        .await
+        .unwrap();
+    let mut replacement_quote = quote.clone();
+    replacement_quote.request["amount"] = json!(replacement.target);
+    replacement_quote.request["recipient"] = json!(replacement.recipient);
+    replacement_quote.response["quoteRequest"] = replacement_quote.request.clone();
+    let replacement_bytes = serde_json::to_vec(&replacement_quote).unwrap();
+    store
+        .call(move |s| s.save_fixture_quote(&replacement, &replacement_bytes))
+        .await
+        .unwrap();
+    let stale_error = backend.submit(&other).await.unwrap_err();
+    assert!(
+        stale_error
+            .to_string()
+            .contains("funding operation binding changed"),
+        "{stale_error:#}"
+    );
+    assert!(commands.test_is_empty());
     assert!(!retry);
-    let (recovered, observed) = tokio::join!(backend.recover(&job), commands.test_observe());
+    let (recovered, observed) = tokio::join!(
+        backend.recover_with_policy(&job, true),
+        commands.test_observe()
+    );
     assert!(matches!(
         recovered.unwrap().map(|result| result.outcome),
         Some(crate::treasury::recovery::RecoveryOutcome::Waiting(
@@ -280,7 +309,10 @@ async fn concrete_backend_validates_persisted_bindings_before_command_dispatch()
             .contains("funding_disabled")
     );
     assert!(commands.test_is_empty());
-    let (recovered, observed) = tokio::join!(backend.recover(&job), commands.test_observe());
+    let (recovered, observed) = tokio::join!(
+        backend.recover_with_policy(&job, true),
+        commands.test_observe()
+    );
     assert!(recovered.unwrap().is_some());
     assert!(matches!(
         observed,
@@ -308,10 +340,11 @@ async fn concrete_backend_validates_persisted_bindings_before_command_dispatch()
     let coordinator = FundingWorker::new(store.clone(), backend, 60);
     for (timed_out, proof_due) in [(false, false), (true, false), (false, true)] {
         let id = job.id.clone();
+        let operation = job.operation_id.clone();
         let current = store
             .call(move |s| {
                 if timed_out {
-                    s.mark_funding_timeout(&id)?;
+                    s.mark_funding_operation_timeout(&id, &operation)?;
                 }
                 if proof_due {
                     let revision = s.snapshot()?.0;
@@ -461,8 +494,7 @@ async fn concrete_backend_validates_persisted_bindings_before_command_dispatch()
         let due = store.balance_due(&job.wallet_id).await;
         tokio::time::advance(due.saturating_duration_since(tokio::time::Instant::now())).await;
         backend.base = super::super::base::BaseRpc::new(&format!("{url}/{path}")).unwrap();
-        let error = backend
-            .credit(&job)
+        let error = observed_credit(&backend.observations(), job.clone())
             .await
             .unwrap_err()
             .context("base_credit_unverified");
@@ -471,7 +503,9 @@ async fn concrete_backend_validates_persisted_bindings_before_command_dispatch()
         assert!(category.contains("retaining reservations"));
         assert!(!category.contains("secret"));
         let count = requests.load(std::sync::atomic::Ordering::SeqCst);
-        let cached = backend.credit(&job).await.unwrap_err();
+        let cached = observed_credit(&backend.observations(), job.clone())
+            .await
+            .unwrap_err();
         assert_eq!(safe_error(&cached, FundingStep::Credit), category);
         assert_eq!(
             requests.load(std::sync::atomic::Ordering::SeqCst),
@@ -490,7 +524,9 @@ async fn concrete_backend_validates_persisted_bindings_before_command_dispatch()
     let db = rusqlite::Connection::open(dir.path().join("state/state.sqlite")).unwrap();
     db.execute_batch("CREATE TRIGGER reject_credit BEFORE UPDATE OF readiness_requirement ON funding_jobs BEGIN SELECT RAISE(ABORT,'private sqlite path'); END;").unwrap();
     let before = serde_json::to_value(store.call(|s| s.status()).await.unwrap()).unwrap();
-    let failure = backend.credit(&job).await.unwrap_err();
+    let failure = observed_credit(&backend.observations(), job.clone())
+        .await
+        .unwrap_err();
     let category = safe_error(&failure, FundingStep::Credit);
     assert!(
         category.contains("local credit state could not be committed"),
@@ -502,7 +538,9 @@ async fn concrete_backend_validates_persisted_bindings_before_command_dispatch()
     let count = requests.load(std::sync::atomic::Ordering::SeqCst);
     db.execute_batch("DROP TRIGGER reject_credit;").unwrap();
     drop(db);
-    let cached = backend.credit(&job).await.unwrap_err();
+    let cached = observed_credit(&backend.observations(), job.clone())
+        .await
+        .unwrap_err();
     assert_eq!(safe_error(&cached, FundingStep::Credit), category);
     assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), count);
     assert_eq!(
@@ -512,8 +550,7 @@ async fn concrete_backend_validates_persisted_bindings_before_command_dispatch()
     let mut missing = job.clone();
     missing.wallet_id = "not-a-candidate".into();
     assert!(
-        backend
-            .credit(&missing)
+        observed_credit(&backend.observations(), missing.clone())
             .await
             .unwrap_err()
             .is::<crate::rotation::store::balances::AdvisoryIdentityUnavailable>()
@@ -524,11 +561,15 @@ async fn concrete_backend_validates_persisted_bindings_before_command_dispatch()
     );
     let due = store.balance_due(&job.wallet_id).await;
     tokio::time::advance(due.saturating_duration_since(tokio::time::Instant::now())).await;
-    backend.credit(&job).await.unwrap();
+    observed_credit(&backend.observations(), job.clone())
+        .await
+        .unwrap();
     // Advisory credit publication does not acquire the payment group's lock.
     let gate = store.group_gate(&job.pool_id).unwrap();
     let guard = gate.lock().await;
-    backend.credit(&job).await.unwrap();
+    observed_credit(&backend.observations(), job.clone())
+        .await
+        .unwrap();
     drop(guard);
     assert!(commands.test_is_empty());
     server.abort();

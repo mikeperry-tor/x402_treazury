@@ -67,6 +67,5 @@ pub fn query() -> ChainQuery {
             ("two".into(), format!("0x{:040x}", 2)),
         ],
         pending: vec![],
-        anchor: None,
     }
 }

@@ -283,7 +283,6 @@ mod tests {
                     query: ChainQuery {
                         wallets: vec![],
                         pending: vec![],
-                        anchor: None,
                         captures: Default::default(),
                     },
                     endpoints: vec![],

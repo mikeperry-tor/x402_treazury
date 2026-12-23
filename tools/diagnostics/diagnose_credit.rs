@@ -85,7 +85,6 @@ async fn run() -> Result<()> {
                         .map(|w| (w.id.clone(), w.address.clone()))
                         .collect(),
                     pending: vec![],
-                    anchor: None,
                 };
                 let rpc = rpc.clone();
                 let limit = limit.clone();

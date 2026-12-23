@@ -64,35 +64,46 @@ impl FundingObservations for Fake {
         Ok(quote)
     }
 
-    async fn status(&self, _: Quote) -> Result<SwapStatus> {
+    async fn status_observation(
+        &self,
+        _: Quote,
+    ) -> Result<x402_treazury::rotation::near::StatusObservation> {
         self.status_calls.fetch_add(1, Ordering::SeqCst);
         anyhow::ensure!(
             !self.status_error,
             "secret-token https://private.invalid/deposit/private-address"
         );
-        Ok((self.swap_status)())
+        Ok((self.swap_status)().into())
     }
-    async fn credit(&self, j: FundingJob) -> Result<()> {
-        self.credit_calls.fetch_add(1, Ordering::SeqCst);
-        let id = j.id.clone();
-        let job = self
-            .store
-            .call(move |s| {
-                Ok(s.funding_jobs()?
-                    .into_iter()
-                    .find(|job| job.id == id)
-                    .unwrap())
-            })
-            .await?;
-        let verifying_credit = job.provider_outcome.as_deref() == Some("SUCCESS")
-            && !job.credit_recorded
-            && !job.complete;
-        if !verifying_credit && !self.external_credit {
-            return Ok(());
-        }
-        anyhow::ensure!(self.chain_credit, "no independent Base credit");
-        let wallet = j.wallet_id.clone();
-        rpc_evidence::credit_owned(&self.store, wallet, "5000000", 13).await
+    async fn credit_observation_until(
+        &self,
+        j: FundingJob,
+        preparing: bool,
+        stop: tokio_util::sync::CancellationToken,
+    ) -> Option<x402_treazury::rotation::funding::CreditObservation> {
+        credit_observation::observe(preparing, stop, async move {
+            self.credit_calls.fetch_add(1, Ordering::SeqCst);
+            let id = j.id.clone();
+            let job = self
+                .store
+                .call(move |s| {
+                    Ok(s.funding_jobs()?
+                        .into_iter()
+                        .find(|job| job.id == id)
+                        .unwrap())
+                })
+                .await?;
+            let verifying_credit = job.provider_outcome.as_deref() == Some("SUCCESS")
+                && !job.credit_recorded
+                && !job.complete;
+            if !verifying_credit && !self.external_credit {
+                return Ok(());
+            }
+            anyhow::ensure!(self.chain_credit, "no independent Base credit");
+            let wallet = j.wallet_id.clone();
+            rpc_evidence::credit_owned(&self.store, wallet, "5000000", 13).await
+        })
+        .await
     }
 }
 impl FundingBackend for Fake {
@@ -100,11 +111,15 @@ impl FundingBackend for Fake {
     fn observations(&self) -> Self {
         self.clone()
     }
-    async fn recover(
+    async fn recover_with_policy(
         &mut self,
         _: &FundingJob,
+        allow_new_attempt: bool,
     ) -> Result<Option<x402_treazury::treasury::recovery::RecoveryObservation>> {
         use x402_treazury::treasury::recovery::RecoveryObservation;
+        if !allow_new_attempt {
+            return Ok(None);
+        }
         self.recovery_calls += 1;
         Ok(self.recovery.clone().map(|outcome| RecoveryObservation {
             source_observed: self.recovery_observed,
@@ -126,7 +141,7 @@ impl FundingBackend for Fake {
         let operation = job.operation_id.clone();
         let target = job.target.clone();
         self.store
-            .call(move |s| s.select_quote_terms(&id, &operation, &target, &target))
+            .call(move |s| s.select_quote_terms_for_attempt(&id, &operation, &target))
             .await?;
         Ok((
             Quote {
@@ -282,12 +297,14 @@ async fn base_credit_before_source_confirmation_does_not_strand_the_outbox() {
     .unwrap();
     let jobs = s.funding_jobs().unwrap();
     let job = &jobs[0];
-    s.save_funding_quote(
-        &job.id,
+    s.select_quote_terms_for_attempt(&job.id, &job.operation_id, &job.target)
+        .unwrap();
+    s.save_funding_quote_for_operation(
+        &job.id, &job.operation_id,
         &serde_json::to_vec(
-            &serde_json::json!({"request":{"amount":job.target,"recipient":job.recipient}}),
+            &serde_json::json!({"request":{"amount":job.target,"recipient":job.recipient},"response":{},"input":50,"deadline":2000000000}),
         )
-        .unwrap(),
+        .unwrap(), &job.target,
     )
     .unwrap();
     s.accept_preparation(&job.operation_id, Some(&pool), 60, None)
@@ -308,8 +325,14 @@ async fn base_credit_before_source_confirmation_does_not_strand_the_outbox() {
     .unwrap();
     s.request_broadcast(&job.operation_id, 1, 1, false).unwrap();
     rpc_evidence::credit(&mut s, &job.wallet_id, "5000000", 13).unwrap();
-    s.defer_funding(&jobs[1].id, i64::MAX as u64, None, false)
-        .unwrap();
+    s.record_funding_observation_health(
+        &jobs[1].id,
+        &jobs[1].operation_id,
+        i64::MAX as u64,
+        0,
+        None,
+    )
+    .unwrap();
     let (store, task) = StoreHandle::spawn(s);
     let worker = FundingWorker::new(
         store.clone(),
@@ -370,8 +393,14 @@ async fn fixture(
     )
     .unwrap();
     let jobs = s.funding_jobs().unwrap();
-    s.defer_funding(&jobs[1].id, i64::MAX as u64, None, false)
-        .unwrap();
+    s.record_funding_observation_health(
+        &jobs[1].id,
+        &jobs[1].operation_id,
+        i64::MAX as u64,
+        0,
+        None,
+    )
+    .unwrap();
     let now = x402_treazury::rotation::base::now().unwrap();
     s.save_sync_snapshot(
         1,
@@ -534,10 +563,10 @@ async fn timeout_degrades_pool_but_keeps_reconciling_without_resending() {
     assert!(status.funding_jobs[0].complete);
     assert!(!status.funding_jobs[0].timed_out);
     assert!(status.funding_jobs[0].last_error.is_none());
-    let completed = status.funding_jobs[0].id.clone();
+    let completed = status.funding_jobs[0].clone();
     worker
         .store
-        .call(move |s| s.mark_funding_timeout(&completed))
+        .call(move |s| s.mark_funding_operation_timeout(&completed.id, &completed.operation_id))
         .await
         .unwrap();
     assert!(
@@ -981,11 +1010,11 @@ async fn pre_preparation_sync_failure_retries_same_quote_without_recovery_or_sen
     assert_eq!(worker.backend.lock().await.sends, 0);
     let status = worker.store.call(|s| s.status()).await.unwrap();
     assert_eq!(status.treasury_operations.len(), 1);
-    let job = status.funding_jobs[0].id.clone();
+    let job = status.funding_jobs[0].clone();
     assert!(
         worker
             .store
-            .call(move |s| s.defer_unstarted_preparation(&job))
+            .call(move |s| s.require_unstarted_preparation(&job.operation_id))
             .await
             .is_err(),
         "durable preparation must not be rewound"
@@ -1004,7 +1033,13 @@ async fn uncertain_preparation_stays_quarantined_after_observation_clears_diagno
         .call(move |s| {
             let job = s.funding_jobs()?.remove(0);
             s.accept_preparation(&job.operation_id, Some(&job.pool_id), 60, None)?;
-            s.defer_funding(&job.id, now, Some("preparation_fixture_failure"), false)
+            s.record_funding_observation_health(
+                &job.id,
+                &job.operation_id,
+                now,
+                1,
+                Some("preparation_fixture_failure"),
+            )
         })
         .await
         .unwrap();
@@ -1055,11 +1090,12 @@ async fn credit_completion_clears_old_errors_and_rejects_late_stale_deferrals() 
         .unwrap();
         let jobs = s.funding_jobs().unwrap();
         for j in &jobs {
-            s.defer_funding(
+            s.record_funding_observation_health(
                 &j.id,
+                &j.operation_id,
                 100,
+                1,
                 Some("base_credit_unverified; stale failure"),
-                false,
             )
             .unwrap();
         }
@@ -1071,7 +1107,7 @@ async fn credit_completion_clears_old_errors_and_rejects_late_stale_deferrals() 
                 .map(|(id, _)| (id.clone(), 5_000_000))
                 .collect();
             let view = rpc_evidence::acquire(query, balances, 100).await;
-            s.reconcile_pool(&pool, view).unwrap();
+            s.publish_scoped_evidence(&pool, view).unwrap();
         } else {
             for j in &jobs {
                 rpc_evidence::credit(&mut s, &j.wallet_id, "5000000", 13).unwrap();
@@ -1092,21 +1128,17 @@ async fn credit_completion_clears_old_errors_and_rejects_late_stale_deferrals() 
         db.execute("UPDATE funding_progress SET last_error='funding_quote_failed; historical' WHERE job_id=?1", [&jobs[0].id]).unwrap();
         assert!(s.funding_jobs().unwrap()[0].last_error.is_none());
         // A quote/credit response can finish after a separate reconciliation credits the wallet.
-        s.defer_funding(
+        s.record_funding_observation_health(
             &jobs[0].id,
+            &jobs[0].operation_id,
             200,
+            1,
             Some("funding_quote_failed; late result"),
-            true,
         )
         .unwrap();
         assert!(s.funding_jobs().unwrap()[0].last_error.is_none());
-        s.defer_funding(
-            &jobs[0].id,
-            201,
-            Some("source_reconciliation_failed; retain reservation"),
-            false,
-        )
-        .unwrap();
+        // Historical source diagnostics remain visible even after credit.
+        db.execute("UPDATE funding_progress SET last_error='source_reconciliation_failed; retain reservation' WHERE job_id=?1", [&jobs[0].id]).unwrap();
         assert!(
             s.funding_jobs().unwrap()[0]
                 .last_error
@@ -1114,7 +1146,8 @@ async fn credit_completion_clears_old_errors_and_rejects_late_stale_deferrals() 
                 .unwrap()
                 .contains("source_reconciliation_failed")
         );
-        s.defer_funding(&jobs[0].id, 202, None, false).unwrap();
+        s.record_funding_observation_health(&jobs[0].id, &jobs[0].operation_id, 202, 0, None)
+            .unwrap();
         assert!(s.funding_jobs().unwrap()[0].last_error.is_none());
         crate::capacity_fixture::declare_and_allocate!(
             s,
@@ -1130,11 +1163,12 @@ async fn credit_completion_clears_old_errors_and_rejects_late_stale_deferrals() 
             .into_iter()
             .find(|j| j.pool_name == "b")
             .unwrap();
-        s.defer_funding(
+        s.record_funding_observation_health(
             &pending.id,
+            &pending.operation_id,
             203,
+            1,
             Some("source_reconciliation_failed; retain reservation"),
-            false,
         )
         .unwrap();
         rpc_evidence::credit(&mut s, &pending.wallet_id, "5000000", 13).unwrap();
@@ -1208,7 +1242,7 @@ async fn in_flight_credit_completion_cannot_overwrite_reconciled_wallets() {
         let p = pool.clone();
         store
             .call(move |s| {
-                s.reconcile_pool(&p, view)?;
+                s.publish_scoped_evidence(&p, view)?;
                 if disable_group {
                     s.disable_pool("a")?;
                 }
@@ -1712,10 +1746,10 @@ async fn confirmation_conflicts_preserve_facts_and_ownership_in_ordinary_and_rec
                 backend.recovery =
                     Some(RecoveryOutcome::Waiting("waiting_for_fresh_canonical_sync"));
                 drop(backend);
-                let job = before.funding_jobs[0].id.clone();
+                let job = before.funding_jobs[0].clone();
                 worker
                     .store
-                    .call(move |s| s.mark_funding_timeout(&job))
+                    .call(move |s| s.mark_funding_operation_timeout(&job.id, &job.operation_id))
                     .await
                     .unwrap();
                 bury_source_expiry(&worker.store, before.funding_jobs[0].operation_id.clone())
@@ -1779,3 +1813,6 @@ async fn confirmation_conflicts_preserve_facts_and_ownership_in_ordinary_and_rec
         }
     }
 }
+
+#[path = "support/credit_observation.rs"]
+mod credit_observation;

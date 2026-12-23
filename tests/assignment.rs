@@ -278,7 +278,7 @@ async fn seed_managed_inventory(
         if let Some(rpc) = rpc {
             let query = store.chain_query(&pool).unwrap();
             let view = BaseRpc::new(rpc).unwrap().view(query).await.unwrap();
-            store.reconcile_pool(&pool, view).unwrap();
+            store.publish_scoped_evidence(&pool, view).unwrap();
         }
     }
 }

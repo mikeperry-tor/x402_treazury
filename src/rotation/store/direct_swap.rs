@@ -222,7 +222,8 @@ impl Store {
             .context("unknown direct operation")?;
         self.direct_operation(owner, &id)
     }
-    pub fn reserve_direct(
+    #[cfg(test)]
+    pub(crate) fn reserve_direct(
         &mut self,
         owner: &str,
         kind: &str,
@@ -398,7 +399,8 @@ impl Store {
         self.direct_changes.notify_one();
         Ok(())
     }
-    pub fn save_direct_status(&mut self, id: &str, status: Value) -> Result<()> {
+    #[cfg(test)]
+    pub(crate) fn save_direct_status(&mut self, id: &str, status: Value) -> Result<()> {
         let record = self.direct_by_id(id)?;
         self.publish_direct_status(&record, status).map(|_| ())
     }
@@ -498,7 +500,8 @@ impl Store {
         }
         Ok(terminal)
     }
-    pub fn save_native_status(&mut self, id: &str, receipt: Value) -> Result<()> {
+    #[cfg(test)]
+    pub(crate) fn save_native_status(&mut self, id: &str, receipt: Value) -> Result<()> {
         self.record_native_status(id, receipt).map(|_| ())
     }
 

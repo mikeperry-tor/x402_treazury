@@ -2128,7 +2128,7 @@ wait_for_catalogs=false
             .unwrap();
         let job = state.funding_job(&id)?.unwrap();
         let quote = crate::test_funding_quote::bound(&job.target, &job.recipient, "relay");
-        state.save_funding_quote(&job.id, &quote)?;
+        state.save_fixture_quote(&job, &quote)?;
         state.accept_preparation(&job.operation_id, Some(&pool), 60, None)?;
         let revision = state.snapshot()?.0;
         state.prepare_with_facts(

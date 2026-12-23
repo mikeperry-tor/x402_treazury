@@ -144,7 +144,6 @@ pub struct PendingAuthorization {
 pub struct ChainQuery {
     pub wallets: Vec<(String, String)>,
     pub pending: Vec<PendingAuthorization>,
-    pub anchor: Option<Anchor>,
     pub captures: BTreeMap<String, EvidenceCapture>,
 }
 #[derive(Clone, Debug, serde::Serialize, PartialEq, Eq)]
@@ -978,7 +977,7 @@ mod tests {
             let writer = logs.clone();
             let subscriber = tracing_subscriber::fmt().without_time().with_ansi(false).with_env_filter("warn,x402_treazury::rotation::base=debug").with_writer(move ||writer.clone()).finish();
             let rpc = BaseRpc::new(&url).unwrap();
-            let error = rpc.view(ChainQuery{wallets:vec![],pending:vec![],anchor:None,captures:Default::default()}).with_subscriber(subscriber).await.err().unwrap();
+            let error = rpc.view(ChainQuery{wallets:vec![],pending:vec![],captures:Default::default()}).with_subscriber(subscriber).await.err().unwrap();
             let public = safe_diagnostic(&error);
             let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
             for text in [&public, &logged, &error.to_string()] {

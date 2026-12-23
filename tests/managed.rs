@@ -622,7 +622,7 @@ async fn reconcile_complete_history(h: &Harness) {
         .unwrap();
     let pool = h.pool.clone();
     h.store
-        .call(move |s| s.reconcile_pool(&pool, view))
+        .call(move |s| s.publish_scoped_evidence(&pool, view))
         .await
         .unwrap();
     let db = rusqlite::Connection::open(&h.f.db).unwrap();
@@ -1614,7 +1614,7 @@ sources=["api"]
     .unwrap();
     for job in state.funding_jobs().unwrap() {
         state
-            .defer_funding(&job.id, i64::MAX as u64, None, false)
+            .record_funding_observation_health(&job.id, &job.operation_id, i64::MAX as u64, 0, None)
             .unwrap();
     }
     let treasury_id = state.id().to_owned();

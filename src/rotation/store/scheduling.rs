@@ -435,7 +435,7 @@ impl Store {
 
     /// Report the owner's combined outcomes without granting phase/financial
     /// authority. Exact operation binding discards late archived callbacks.
-    pub(crate) fn record_funding_observation_health(
+    pub fn record_funding_observation_health(
         &mut self,
         job: &str,
         operation: &str,
@@ -489,11 +489,12 @@ mod tests {
         .unwrap();
         let job = store.funding_jobs().unwrap().remove(0);
         store
-            .defer_funding(
+            .record_funding_observation_health(
                 &job.id,
+                &job.operation_id,
                 0,
+                1,
                 Some("quote_refresh_exhausted; no preparation started"),
-                false,
             )
             .unwrap();
         store

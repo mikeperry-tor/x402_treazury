@@ -788,15 +788,15 @@ mod tests {
         .await;
         let mut incomplete = view.clone();
         incomplete.balances.clear();
-        assert!(store.reconcile_pool(&pool, incomplete).is_err());
+        assert!(store.publish_scoped_evidence(&pool, incomplete).is_err());
         assert_eq!(
             store.qualification_state().unwrap()["payment_resolutions"],
             json!([])
         );
         let mut incomplete = view.clone();
         incomplete.resolutions.remove("expired");
-        assert!(store.reconcile_pool(&pool, incomplete).is_err());
-        store.reconcile_pool(&pool, view.clone()).unwrap();
+        assert!(store.publish_scoped_evidence(&pool, incomplete).is_err());
+        store.publish_scoped_evidence(&pool, view.clone()).unwrap();
         let expected = store.qualification_state().unwrap()["payment_resolutions"].clone();
         assert_eq!(expected[0]["outcome"], "EXPIRED_UNUSED");
         assert_eq!(expected[1]["outcome"], "USED");
@@ -804,7 +804,7 @@ mod tests {
             expected[1]["height"],
             view.resolutions["used"].anchor.as_ref().unwrap().height
         );
-        store.reconcile_pool(&pool, view).unwrap();
+        store.publish_scoped_evidence(&pool, view).unwrap();
         assert_eq!(
             store.qualification_state().unwrap()["payment_resolutions"],
             expected

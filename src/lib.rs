@@ -74,6 +74,10 @@ mod exact;
 extern crate self as x402_treazury;
 
 #[cfg(test)]
+#[path = "../tests/support/credit_observation.rs"]
+mod credit_observation;
+
+#[cfg(test)]
 #[path = "../tests/support/rpc_evidence.rs"]
 mod rpc_evidence;
 

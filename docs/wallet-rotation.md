@@ -457,6 +457,9 @@ remain available for observation.
   [quarantine the exact outgoing source](wallet-cli.md#recovery-commands) to waive
   its unknown-input fence. Readable reservations, unknown inputs from other
   operations, and pending SDK reconciliation still constrain preparation.
+- **Submission preflight:** The sender checks the chain tip before the Store
+  records broadcast intent. Each submission consumes its operation's preflight.
+  Missing or mismatched preflight leaves the outcome unknown without a send.
 - **Unpublished calculation recovery:** After exclusive offline SDK
   reconstruction with no live calculation owned, a calculation without an
   outgoing journal, factual transaction, or prior source disposition closes

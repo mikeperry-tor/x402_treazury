@@ -229,8 +229,67 @@ async fn explicit_sender_checks_identity_network_expiry_and_lookup_without_retri
     assert_eq!(state.sends.lock().unwrap()[0], frame(bytes(1, &raw)));
     assert_eq!(state.tips.load(Ordering::SeqCst), tips);
     state.tip_unavailable.store(false, Ordering::SeqCst);
+    // A consumed preflight cannot be reused even with a healthy endpoint.
+    let intent =
+        BroadcastTransaction::request(&mut store, "op", now().unwrap(), 499, true).unwrap();
+    assert_eq!(
+        sender.submit(intent).await.unwrap(),
+        SubmissionOutcome::Unknown
+    );
+    assert_eq!(state.sends.lock().unwrap().len(), 1);
+    assert_eq!(state.tips.load(Ordering::SeqCst), tips);
+    // Preflight for a different operation cannot authorize this send and is consumed.
+    let mut other_store = Store::create(
+        &dir.path().join("other-state"),
+        &dir.path().join("other-key"),
+        1,
+        b"other-wallet",
+    )
+    .unwrap();
+    other_store
+        .bind_operation_recipient("other", "0x0000000000000000000000000000000000000001")
+        .unwrap();
+    other_store
+        .accept_preparation("other", None, 60, None)
+        .unwrap();
+    other_store
+        .prepare_with_facts(
+            "other",
+            1,
+            b"calculated-other",
+            &raw,
+            Some(TransactionFacts {
+                txid: zcash_transaction::txid(500),
+                expiry_height: 500,
+                amount_zatoshis: 50,
+                fee_zatoshis: 10,
+                deadline: Some(now().unwrap() + 600),
+            }),
+        )
+        .unwrap();
+    let other = PreparedTransaction::load(&other_store, "other").unwrap();
+    sender.preflight(&other, false).await.unwrap();
+    let mismatched_tips = state.tips.load(Ordering::SeqCst);
+    let intent =
+        BroadcastTransaction::request(&mut store, "op", now().unwrap(), 499, true).unwrap();
+    assert_eq!(
+        sender.submit(intent).await.unwrap(),
+        SubmissionOutcome::Unknown
+    );
+    assert_eq!(state.sends.lock().unwrap().len(), 1);
+    assert_eq!(state.tips.load(Ordering::SeqCst), mismatched_tips);
+    let other_intent =
+        BroadcastTransaction::request(&mut other_store, "other", now().unwrap(), 499, true)
+            .unwrap();
+    assert_eq!(
+        sender.submit(other_intent).await.unwrap(),
+        SubmissionOutcome::Unknown
+    );
+    assert_eq!(state.sends.lock().unwrap().len(), 1);
+    assert_eq!(state.tips.load(Ordering::SeqCst), mismatched_tips);
     for mode in [1, 2] {
         state.mode.store(mode, Ordering::SeqCst);
+        sender.preflight(&prepared, true).await.unwrap();
         assert_eq!(
             sender
                 .submit(
@@ -243,20 +302,6 @@ async fn explicit_sender_checks_identity_network_expiry_and_lookup_without_retri
         );
     }
     assert_eq!(state.sends.lock().unwrap().len(), 3); // never implicit retries
-    for mode in [4, 5] {
-        state.mode.store(mode, Ordering::SeqCst);
-        assert_eq!(
-            sender
-                .submit(
-                    BroadcastTransaction::request(&mut store, "op", now().unwrap(), 499, true)
-                        .unwrap()
-                )
-                .await
-                .unwrap(),
-            SubmissionOutcome::Unknown
-        );
-    }
-    assert_eq!(state.sends.lock().unwrap().len(), 3);
     let attempts = store.operation("op").unwrap().attempts;
     for (mode, want) in [
         (0, TransactionPresence::Mempool),
@@ -289,6 +334,7 @@ async fn explicit_sender_checks_identity_network_expiry_and_lookup_without_retri
         assert_eq!(state.sends.lock().unwrap().len(), 3);
     }
     state.mode.store(3, Ordering::SeqCst);
+    sender.preflight(&prepared, true).await.unwrap();
     let intent =
         BroadcastTransaction::request(&mut store, "op", now().unwrap(), 499, true).unwrap();
     assert!(

@@ -663,7 +663,7 @@ mod tests {
             let (_dir, mut store) = fixture(b"fixture");
             let job = allocate(&mut store);
             let quote = crate::test_funding_quote::bound(&job.target, &job.recipient, "relay");
-            store.save_funding_quote(&job.id, &quote)?;
+            store.save_fixture_quote(&job, &quote)?;
             prepared(&mut store, &job, true);
             assert_eq!(
                 store.relay_funding_obstruction(&job.pool_id, true)?,
@@ -734,7 +734,7 @@ mod tests {
         let (_dir, mut store) = fixture(b"fixture");
         let job = allocate(&mut store);
         let quote = crate::test_funding_quote::bound(&job.target, &job.recipient, "relay");
-        store.save_funding_quote(&job.id, &quote)?;
+        store.save_fixture_quote(&job, &quote)?;
         prepared(&mut store, &job, true);
         store.request_broadcast(&job.operation_id, 1, 1, false)?;
         store.confirm_spend(&job.operation_id)?;
@@ -823,8 +823,8 @@ mod tests {
 
         let refund = crate::rotation::near::test_shielded_refund(&store.network().chain());
         store
-            .save_funding_quote(
-                &job.id,
+            .save_fixture_quote(
+                &job,
                 &serde_json::to_vec(&serde_json::json!({
                     "request":{"amount":job.target, "recipient":job.recipient, "refundTo":refund},
                     "response":{}, "input":50, "deadline":1000
@@ -1338,8 +1338,8 @@ mod tests {
         let job = allocate(&mut store);
         let refund = crate::rotation::near::test_shielded_refund(&store.network().chain());
         store
-            .save_funding_quote(
-                &job.id,
+            .save_fixture_quote(
+                &job,
                 &serde_json::to_vec(&serde_json::json!({
                     "request":{"amount":job.target, "recipient":job.recipient, "refundTo":refund},
                     "response":{}, "input":50, "deadline":1000

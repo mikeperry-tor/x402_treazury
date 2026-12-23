@@ -1,5 +1,5 @@
 //! Real payment admission/signing/RPC plus a deterministic funding adapter.
-//! Consensus calculation, shielding and expiry are qualified separately in regtest.
+//! Consensus calculation and expiry are qualified separately in regtest.
 #[path = "zcash_transaction.rs"]
 mod zcash_transaction;
 use super::*;
@@ -61,26 +61,37 @@ impl FundingObservations for Funding {
         Ok(quote)
     }
 
-    async fn status(&self, quote: Quote) -> Result<SwapStatus> {
+    async fn status_observation(
+        &self,
+        quote: Quote,
+    ) -> Result<x402_treazury::rotation::near::StatusObservation> {
         if self.refund_pool.as_deref() == quote.request["pool"].as_str() {
-            return Ok(SwapStatus::Refunded);
+            return Ok(SwapStatus::Refunded.into());
         }
         self.fake.balances.lock().unwrap().insert(
             quote.request["recipient"].as_str().unwrap().into(),
             quote.request["target"].as_str().unwrap().parse()?,
         );
-        Ok(SwapStatus::Success)
+        Ok(SwapStatus::Success.into())
     }
-    async fn credit(&self, job: FundingJob) -> Result<()> {
-        let pool = job.pool_id.clone();
-        let query = self.store.call(move |s| s.chain_query(&pool)).await?;
-        let view = BaseRpc::new(&format!("{}/rpc", self.base))?
-            .view(query)
-            .await?;
-        let wallet = job.wallet_id.clone();
-        self.store
-            .call(move |s| s.record_verified_credit(&wallet, view).map(|_| ()))
-            .await
+    async fn credit_observation_until(
+        &self,
+        job: FundingJob,
+        preparing: bool,
+        stop: tokio_util::sync::CancellationToken,
+    ) -> Option<x402_treazury::rotation::funding::CreditObservation> {
+        credit_observation::observe(preparing, stop, async move {
+            let pool = job.pool_id.clone();
+            let query = self.store.call(move |s| s.chain_query(&pool)).await?;
+            let view = BaseRpc::new(&format!("{}/rpc", self.base))?
+                .view(query)
+                .await?;
+            let wallet = job.wallet_id.clone();
+            self.store
+                .call(move |s| s.record_verified_credit(&wallet, view).map(|_| ()))
+                .await
+        })
+        .await
     }
 }
 impl FundingBackend for Funding {
@@ -109,7 +120,7 @@ impl FundingBackend for Funding {
         let operation = job.operation_id.clone();
         let target = job.target.clone();
         self.store
-            .call(move |s| s.select_quote_terms(&id, &operation, &target, &target))
+            .call(move |s| s.select_quote_terms_for_attempt(&id, &operation, &target))
             .await?;
         Ok(Quote {
             sizing_preview: None,
@@ -642,3 +653,6 @@ async fn funding_and_reconciliation_progress_while_another_pool_payment_is_held(
     drop(worker);
     h.close().await;
 }
+
+#[path = "credit_observation.rs"]
+mod credit_observation;

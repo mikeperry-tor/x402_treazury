@@ -227,6 +227,10 @@ delivery without abandoning accepted calls.
 
 ## Wallet selection and network isolation
 
+Base reconciliation publishes verified evidence for the captured wallets and
+authorizations. A partial wallet query leaves other balances untouched. Each
+wallet's checkpoint governs compatibility when observations overlap.
+
 ### Bootstrap routing
 
 When `[wallet_bootstrap]` is configured, participating managed groups pay

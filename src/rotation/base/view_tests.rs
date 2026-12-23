@@ -86,7 +86,6 @@ fn query(history: bool) -> ChainQuery {
         } else {
             vec![]
         },
-        anchor: None,
         captures: BTreeMap::new(),
     }
 }

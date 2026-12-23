@@ -392,16 +392,18 @@ async fn publication_rolls_back_resolution_and_first_balance_after_late_failure(
         .unwrap();
     let view = fixture.rpc.view(query).await.unwrap();
     let before = publication_rows(&fixture.store);
-    let sibling = &fixture.wallets[1];
+    let mut order = view.balances.keys();
+    let first = order.next().unwrap();
+    let sibling = order.next().unwrap();
     fixture.store.db.execute_batch(&format!(
         "CREATE TEMP TRIGGER reject_late_publication BEFORE UPDATE OF balance ON wallets
          WHEN NEW.id='{sibling}' AND EXISTS(SELECT 1 FROM payment_resolutions WHERE attempt_id='proof')
-         AND EXISTS(SELECT 1 FROM wallets WHERE id='{}' AND balance='1000000')
+         AND EXISTS(SELECT 1 FROM wallets WHERE id='{first}' AND balance='1000000')
          AND EXISTS(SELECT 1 FROM funding_jobs WHERE readiness_requirement IS NOT NULL)
-         BEGIN SELECT RAISE(ABORT,'fixture_late_publication'); END;", fixture.wallets[0])).unwrap();
+         BEGIN SELECT RAISE(ABORT,'fixture_late_publication'); END;")).unwrap();
     let error = fixture
         .store
-        .reconcile_pool(&fixture.pool, view.clone())
+        .publish_scoped_evidence(&fixture.pool, view.clone())
         .unwrap_err();
     assert_eq!(error.to_string(), "fixture_late_publication");
     assert_eq!(publication_rows(&fixture.store), before);
@@ -420,7 +422,7 @@ async fn publication_rolls_back_resolution_and_first_balance_after_late_failure(
         .unwrap();
     fixture
         .store
-        .reconcile_pool(&fixture.pool, view.clone())
+        .publish_scoped_evidence(&fixture.pool, view.clone())
         .unwrap();
     assert_eq!(
         exposure(&fixture.store.db, &fixture.wallets[0]).unwrap(),
@@ -436,12 +438,15 @@ async fn publication_rolls_back_resolution_and_first_balance_after_late_failure(
         )
     );
     let after = publication_rows(&fixture.store);
-    fixture.store.reconcile_pool(&fixture.pool, view).unwrap();
+    fixture
+        .store
+        .publish_scoped_evidence(&fixture.pool, view)
+        .unwrap();
     assert_eq!(publication_rows(&fixture.store), after);
 }
 
 #[tokio::test]
-async fn scoped_publication_leaves_sibling_untouched_and_complete_requires_it() {
+async fn scoped_publication_leaves_sibling_untouched() {
     let mut fixture = Fixture::new().await;
     let query = fixture
         .store
@@ -449,15 +454,6 @@ async fn scoped_publication_leaves_sibling_untouched_and_complete_requires_it() 
         .unwrap();
     let view = fixture.rpc.view(query).await.unwrap();
     let before = publication_rows(&fixture.store);
-    assert_eq!(
-        fixture
-            .store
-            .reconcile_pool(&fixture.pool, view.clone())
-            .unwrap_err()
-            .to_string(),
-        "incomplete Base view"
-    );
-    assert_eq!(publication_rows(&fixture.store), before);
     fixture
         .store
         .publish_scoped_evidence(&fixture.pool, view)
@@ -468,7 +464,10 @@ async fn scoped_publication_leaves_sibling_untouched_and_complete_requires_it() 
     assert_eq!(after[1], before[1]);
     assert_eq!(after[2], before[2]);
     let next = fixture.rpc.view(fixture.query()).await.unwrap();
-    fixture.store.reconcile_pool(&fixture.pool, next).unwrap();
+    fixture
+        .store
+        .publish_scoped_evidence(&fixture.pool, next)
+        .unwrap();
     let balance: String = fixture
         .store
         .db
@@ -908,7 +907,6 @@ async fn retirement_defers_when_concurrent_proofs_do_not_establish_lineage() -> 
         );
         // Shared publishers can still apply balances and resolutions.
         f.store.publish_scoped_evidence(&f.pool, earlier.clone())?;
-        f.store.reconcile_pool(&f.pool, earlier.clone())?;
         f.store.evidence_cache.remove(&job.wallet_id);
         f.store.publish_scoped_evidence(&f.pool, earlier)?;
         assert_eq!(
@@ -965,11 +963,7 @@ async fn committed_retirement_discards_demand_from_each_publisher_and_late_compl
         };
         let view = f.rpc.view(query).await.unwrap();
         f.store.db.execute_batch("CREATE TRIGGER reject_retirement BEFORE INSERT ON wallet_retirements BEGIN SELECT RAISE(ABORT,'fixture retirement commit failure'); END;").unwrap();
-        let failed = if scoped {
-            f.store.publish_scoped_evidence(&f.pool, view.clone())
-        } else {
-            f.store.reconcile_pool(&f.pool, view.clone())
-        };
+        let failed = f.store.publish_scoped_evidence(&f.pool, view.clone());
         assert!(failed.is_err());
         assert!(f.store.retirement_work.contains_key(&wallet));
         assert_eq!(
@@ -985,11 +979,7 @@ async fn committed_retirement_discards_demand_from_each_publisher_and_late_compl
             .db
             .execute_batch("DROP TRIGGER reject_retirement")
             .unwrap();
-        if scoped {
-            f.store.publish_scoped_evidence(&f.pool, view).unwrap();
-        } else {
-            f.store.reconcile_pool(&f.pool, view).unwrap();
-        }
+        f.store.publish_scoped_evidence(&f.pool, view).unwrap();
         assert_eq!(
             f.store.db_retirement_status(&f.pool, &wallet).unwrap().0,
             "RETAINED"
@@ -1002,11 +992,7 @@ async fn committed_retirement_discards_demand_from_each_publisher_and_late_compl
             f.store.chain_query(&f.pool).unwrap()
         };
         let fresh = f.rpc.view(query).await.unwrap();
-        if scoped {
-            f.store.publish_scoped_evidence(&f.pool, fresh).unwrap();
-        } else {
-            f.store.reconcile_pool(&f.pool, fresh).unwrap();
-        }
+        f.store.publish_scoped_evidence(&f.pool, fresh).unwrap();
         assert_eq!(
             f.store
                 .db

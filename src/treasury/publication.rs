@@ -959,8 +959,8 @@ mod tests {
         owner
             .store
             .call(move |s| {
-                s.save_funding_quote(
-                    &saved_job.id,
+                s.save_fixture_quote(
+                    &saved_job,
                     &serde_json::to_vec(&serde_json::json!({
                         "request":{"amount":saved_job.target,"recipient":saved_job.recipient}
                     }))?,

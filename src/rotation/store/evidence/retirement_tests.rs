@@ -111,16 +111,12 @@ async fn retirement_keeps_exact_support_after_reopen_and_never_reactivates_on_di
     assert_eq!(role(&store, &wallet), "RETAINED");
     state.lock().unwrap().0 = 200;
     store.deny_new_funding();
-    for scoped in [true, false] {
+    {
         let query = store
             .scoped_chain_query(&pool, vec![wallet.clone()], vec![])
             .unwrap();
         let view = rpc.view(query).await.unwrap();
-        if scoped {
-            store.publish_scoped_evidence(&pool, view).unwrap();
-        } else {
-            store.reconcile_pool(&pool, view).unwrap();
-        }
+        store.publish_scoped_evidence(&pool, view).unwrap();
         assert_eq!(
             role(&store, &wallet),
             "RETAINED",
@@ -146,16 +142,12 @@ async fn retirement_keeps_exact_support_after_reopen_and_never_reactivates_on_di
     store
         .install_funding_permits(Arc::new(FundingOnlyPermits))
         .unwrap();
-    for scoped in [true, false] {
+    {
         let query = store
             .scoped_chain_query(&pool, vec![wallet.clone()], vec![])
             .unwrap();
         let view = rpc.view(query).await.unwrap();
-        if scoped {
-            store.publish_scoped_evidence(&pool, view).unwrap();
-        } else {
-            store.reconcile_pool(&pool, view).unwrap();
-        }
+        store.publish_scoped_evidence(&pool, view).unwrap();
         assert_eq!(
             role(&store, &wallet),
             "RETAINED",

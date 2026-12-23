@@ -210,18 +210,9 @@ impl BroadcastTransaction {
     }
 }
 
-pub trait TransactionPreparer {
-    /// Must check actual permission and capture selected input ownership before calculation.
-    /// Calculation never broadcasts. Return only after durable snapshot+bytes commit.
-    fn prepare(
-        &mut self,
-        request: PrepareRequest,
-    ) -> impl Future<Output = Result<PreparedTransaction>> + Send;
-}
 #[derive(Debug, PartialEq, Eq)]
 pub enum SubmissionOutcome {
     Accepted,
-    Rejected,
     Unknown,
 }
 #[derive(Debug, PartialEq, Eq)]

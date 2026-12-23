@@ -30,7 +30,7 @@ async fn save_refund_quote(owner: &mut Treasury, job: &FundingJob, deadline: u64
                 deadline,
                 deposit: Some(DEPOSIT.into()),
             };
-            s.save_funding_quote(&job.id, &serde_json::to_vec(&quote)?)
+            s.save_fixture_quote(&job, &serde_json::to_vec(&quote)?)
         })
         .await
         .unwrap();

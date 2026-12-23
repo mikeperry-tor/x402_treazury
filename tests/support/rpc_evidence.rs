@@ -86,7 +86,6 @@ pub fn credit_query(
     query.wallets.retain(|(id, _)| id == wallet);
     query.captures.retain(|id, _| id == wallet);
     query.pending.clear();
-    query.anchor = None;
     Ok(query)
 }
 

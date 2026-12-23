@@ -148,7 +148,7 @@ fn inventory_classification_is_read_only_without_keys_and_while_owned() {
     let quote =
         serde_json::to_vec(&json!({"request":{"amount":job.target,"recipient":job.recipient}}))
             .unwrap();
-    fixture.store.save_funding_quote(&job.id, &quote).unwrap();
+    fixture.store.save_fixture_quote(&job, &quote).unwrap();
     fixture
         .store
         .accept_preparation(&job.operation_id, Some(&current), 10, None)

@@ -11,12 +11,23 @@ impl FundingObservations for Reads {
     async fn quote(&self, _: ()) -> Result<Quote> {
         panic!("fixture never prepares new quotes")
     }
-    async fn status(&self, _: Quote) -> Result<SwapStatus> {
-        Ok(SwapStatus::Processing)
+    async fn status_observation(
+        &self,
+        _: Quote,
+    ) -> Result<crate::rotation::near::StatusObservation> {
+        Ok(SwapStatus::Processing.into())
     }
-    async fn credit(&self, _: FundingJob) -> Result<()> {
-        // No positive observation: the original operation remains pending.
-        Ok(())
+    async fn credit_observation_until(
+        &self,
+        _: FundingJob,
+        preparing: bool,
+        stop: tokio_util::sync::CancellationToken,
+    ) -> Option<crate::rotation::funding::CreditObservation> {
+        crate::credit_observation::observe(preparing, stop, async move {
+            // No positive observation: the original operation remains pending.
+            Ok(())
+        })
+        .await
     }
 }
 

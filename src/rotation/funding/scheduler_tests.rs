@@ -34,12 +34,23 @@ impl FundingObservations for Reads {
         }
         Ok(quote)
     }
-    async fn credit(&self, _: FundingJob) -> Result<()> {
-        self.credit_calls.fetch_add(1, Ordering::SeqCst);
-        self.credits.acquire().await.unwrap().forget();
-        Ok(())
+    async fn credit_observation_until(
+        &self,
+        _: FundingJob,
+        preparing: bool,
+        stop: tokio_util::sync::CancellationToken,
+    ) -> Option<crate::rotation::funding::CreditObservation> {
+        crate::credit_observation::observe(preparing, stop, async move {
+            self.credit_calls.fetch_add(1, Ordering::SeqCst);
+            self.credits.acquire().await.unwrap().forget();
+            Ok(())
+        })
+        .await
     }
-    async fn status(&self, quote: Quote) -> Result<SwapStatus> {
+    async fn status_observation(
+        &self,
+        quote: Quote,
+    ) -> Result<crate::rotation::near::StatusObservation> {
         let id = quote.request["fixture_job"].as_str().unwrap().to_owned();
         if let Some(gate) = self.status_gates.get(&id) {
             gate.acquire().await.unwrap().forget();
@@ -49,11 +60,12 @@ impl FundingObservations for Reads {
             self.failed_job.lock().unwrap().as_ref() != Some(&id),
             "fixture status unavailable"
         );
-        Ok(if self.processing {
+        Ok((if self.processing {
             SwapStatus::Processing
         } else {
             SwapStatus::Success
         })
+        .into())
     }
 }
 struct Source {
@@ -73,7 +85,7 @@ impl FundingBackend for Source {
         let (id, operation, target) =
             (job.id.clone(), job.operation_id.clone(), job.target.clone());
         self.store
-            .call(move |s| s.select_quote_terms(&id, &operation, &target, &target))
+            .call(move |s| s.select_quote_terms_for_attempt(&id, &operation, &target))
             .await?;
         Ok(quote(job))
     }
@@ -778,7 +790,7 @@ async fn operation_rollover_after_inventory_capture_keeps_scheduler_and_siblings
             let old = jobs[0].clone();
             let sibling = jobs[1].clone();
             state
-                .save_funding_quote(&old.id, &serde_json::to_vec(&quote(&old)).unwrap())
+                .save_fixture_quote(&old, &serde_json::to_vec(&quote(&old)).unwrap())
                 .unwrap();
             submitted(&mut state, &sibling);
             let treasury = state.id().to_owned();
@@ -900,7 +912,7 @@ fn prepared(store: &mut Store, job: &FundingJob) {
 }
 fn prepare_quote(store: &mut Store, job: &FundingJob, quote: Quote) {
     store
-        .save_funding_quote(&job.id, &serde_json::to_vec(&quote).unwrap())
+        .save_fixture_quote(job, &serde_json::to_vec(&quote).unwrap())
         .unwrap();
     store
         .require_preparation_authority(
@@ -990,7 +1002,7 @@ async fn inventory_settles_legacy_success_before_held_credit_or_no_eligible_lane
         }
         state.disable_pool("legacy").unwrap();
         assert!(state.operation_pending(&job.operation_id).unwrap());
-        assert!(!state.funding_source_ready().unwrap());
+        assert!(state.input_exclusions().unwrap().blocks_spendability());
         let (store, actor) = StoreHandle::spawn(state);
         let (started, mut source_events) = mpsc::unbounded_channel();
         let (statuses, mut status_events) = mpsc::unbounded_channel();
@@ -1047,7 +1059,7 @@ async fn inventory_settles_legacy_success_before_held_credit_or_no_eligible_lane
                 let original = s.operation(&operation)?;
                 assert_eq!(original.attempts, 1);
                 assert_eq!(original.submission, "BROADCAST_REQUESTED");
-                assert!(s.funding_source_ready()?);
+                assert!(!s.input_exclusions()?.blocks_spendability());
                 // Independent treasury work can obtain its existing acceptance fence
                 // while the successful swap's credit read remains held.
                 s.accept_preparation("independent-calculation", None, 1, None)?;
@@ -2837,16 +2849,29 @@ impl FundingObservations for InterruptedReads {
     async fn quote(&self, quote: Quote) -> Result<Quote> {
         self.reads.quote(quote).await
     }
-    async fn status(&self, quote: Quote) -> Result<SwapStatus> {
-        self.reads.status(quote).await
+    async fn status_observation(
+        &self,
+        quote: Quote,
+    ) -> Result<crate::rotation::near::StatusObservation> {
+        self.reads.status_observation(quote).await
     }
-    async fn credit(&self, job: FundingJob) -> Result<()> {
-        if self.interrupt.swap(false, Ordering::SeqCst) {
-            self.gate.acquire().await.unwrap().forget();
-            self.exited.send(()).unwrap();
-            panic!("fixture observation interrupted while source remains owned");
+    async fn credit_observation_until(
+        &self,
+        job: FundingJob,
+        preparing: bool,
+        stop: tokio_util::sync::CancellationToken,
+    ) -> Option<crate::rotation::funding::CreditObservation> {
+        if !preparing && self.interrupt.swap(false, Ordering::SeqCst) {
+            return crate::credit_observation::observe(preparing, stop, async move {
+                self.gate.acquire().await.unwrap().forget();
+                self.exited.send(()).unwrap();
+                panic!("fixture observation interrupted while source remains owned");
+            })
+            .await;
         }
-        self.reads.credit(job).await
+        self.reads
+            .credit_observation_until(job, preparing, stop)
+            .await
     }
 }
 struct RetainedSource {
@@ -3248,12 +3273,16 @@ impl FundingBackend for LocalHandoff {
         let (id, operation, target) =
             (job.id.clone(), job.operation_id.clone(), job.target.clone());
         self.store
-            .call(move |s| s.select_quote_terms(&id, &operation, &target, &target))
+            .call(move |s| s.select_quote_terms_for_attempt(&id, &operation, &target))
             .await?;
         Ok(quote(job))
     }
     async fn prepare(&mut self, job: &FundingJob, _: &Quote) -> Result<()> {
-        if !self.store.call(|s| s.funding_source_ready()).await? {
+        if self
+            .store
+            .call(|s| Ok(s.input_exclusions()?.blocks_spendability()))
+            .await?
+        {
             return Ok(());
         }
         self.events.lock().unwrap().push("prepare");
@@ -3784,7 +3813,7 @@ async fn fulfilled_publication_reply_is_successful_progress_without_source_retry
     .unwrap();
     let job = state.funding_jobs().unwrap().remove(0);
     state
-        .save_funding_quote(&job.id, &serde_json::to_vec(&quote(&job)).unwrap())
+        .save_fixture_quote(&job, &serde_json::to_vec(&quote(&job)).unwrap())
         .unwrap();
     let (store, actor) = StoreHandle::spawn(state);
     let (statuses, _status_events) = mpsc::unbounded_channel();

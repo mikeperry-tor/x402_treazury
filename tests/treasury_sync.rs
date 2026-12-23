@@ -547,7 +547,7 @@ async fn sync_empty_chain_persists_and_resumes_without_broadcast() {
     restored.configure_sync(settings);
     restored.sync_once(&CancellationToken::new()).await.unwrap();
     {
-        use x402_treazury::rotation::transaction::{PrepareRequest, TransactionPreparer};
+        use x402_treazury::rotation::transaction::PrepareRequest;
         let before = calls.lock().unwrap().len();
         let before_revision = restored.status().await.unwrap().snapshot_revision;
         let error = restored

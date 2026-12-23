@@ -97,7 +97,7 @@ impl TransactionSubmission for GrpcSubmission {
         Ok(())
     }
     async fn submit(&mut self, transaction: BroadcastTransaction) -> Result<SubmissionOutcome> {
-        let first_attempt = transaction.attempt() == 1;
+        let ready = self.ready.take();
         let transaction = transaction.transaction();
         let _identity = transaction.network_identity()?;
         let raw = decode(transaction.bytes())?;
@@ -106,16 +106,9 @@ impl TransactionSubmission for GrpcSubmission {
             .facts()
             .context("durable transaction metadata missing")?;
         let result: Result<_> = async {
-            // Normal treasury submission preflights before minting intent. Keep
-            // the legacy direct trait entry conservative if it has no preflight.
-            if !self
-                .ready
-                .as_ref()
-                .is_some_and(|(id, _, _)| id == transaction.operation_id())
-            {
-                self.preflight(transaction, !first_attempt).await?;
-            }
-            let (_, mut client, tip) = self.ready.take().context("submission preflight missing")?;
+            let (_, mut client, tip) = ready
+                .filter(|(id, _, _)| id == transaction.operation_id())
+                .context("submission preflight missing")?;
             // The existing protocol check covers the async preflight/intent gap.
             facts.require_protocol_validity(crate::rotation::base::now, tip)?;
             client

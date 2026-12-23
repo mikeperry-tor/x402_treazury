@@ -607,7 +607,7 @@ impl Store {
         }
     }
     /// Commit encrypted wallet and its observation under the same revision CAS.
-    pub fn save_sync_status(
+    pub(crate) fn save_sync_status(
         &mut self,
         expected: i64,
         bytes: &[u8],
@@ -1691,8 +1691,6 @@ impl Store {
         Ok(super::base::ChainQuery {
             wallets,
             pending,
-            // Legacy pool anchors remain audit data. Verification is wallet scoped.
-            anchor: None,
             captures,
         })
     }
@@ -1704,34 +1702,6 @@ impl Store {
             && self.funding_permits.is_none()
     }
 
-    /// Chain-only reconciliation. Never admits a payment or promotes a payer.
-    pub fn reconcile_pool(&mut self, pool: &str, view: super::base::ChainView) -> Result<()> {
-        let retirement_allowed = self.automatic_retirement_allowed();
-        let (view, incompatible) = self.prepare_scoped_evidence(view, false, retirement_allowed)?;
-        let tx = rusqlite::Transaction::new_unchecked(
-            &self.db,
-            rusqlite::TransactionBehavior::Immediate,
-        )?;
-        let depleted = apply_chain_view(
-            &tx,
-            pool,
-            &view,
-            self,
-            true,
-            ScopedBalance::Available,
-            retirement_allowed.then_some(&incompatible),
-        )?;
-        commit_chain_view(tx, pool, &view, &depleted, &mut self.retirement_work)?;
-        for wallet in &depleted.restored_payers {
-            self.note_restored_payer(pool, wallet);
-        }
-        self.note_refill_balance_change(
-            pool,
-            depleted.reserve_became_ready,
-            depleted.refill_balance_changed,
-        );
-        Ok(())
-    }
     /// Capture a bounded explicit wallet or authorization page. Historical work
     /// carries no unrelated balance inventory or pool-wide chain dependency.
     pub(crate) fn scoped_chain_query(
@@ -1779,12 +1749,11 @@ impl Store {
         Ok(super::base::ChainQuery {
             wallets,
             pending,
-            anchor: None,
             captures,
         })
     }
 
-    pub(crate) fn publish_scoped_evidence(
+    pub fn publish_scoped_evidence(
         &mut self,
         pool: &str,
         view: super::base::ChainView,
@@ -1822,7 +1791,6 @@ impl Store {
             pool,
             &view,
             self,
-            false,
             balance_mode,
             retirement_allowed.then_some(&incompatible),
         )?;
@@ -2356,29 +2324,12 @@ fn apply_chain_view(
     pool: &str,
     view: &super::base::ChainView,
     store: &Store,
-    complete: bool,
     balance_mode: ScopedBalance,
     retirement: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<ChainPublication> {
     validate_chain_balances(tx, pool, view, store.evidence_namespace)?;
     apply_chain_resolutions(tx, pool, view, store.evidence_namespace)?;
-    let rows: Vec<(String, String)> = if complete {
-        tx.prepare("SELECT id,role FROM wallets WHERE pool_id=?1 ORDER BY sequence")?
-            .query_map([pool], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?
-    } else {
-        view.balances
-            .keys()
-            .map(|wallet| {
-                tx.query_row(
-                    "SELECT id,role FROM wallets WHERE pool_id=?1 AND id=?2",
-                    params![pool, wallet],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-            })
-            .collect::<rusqlite::Result<_>>()?
-    };
-    publish_chain_balances(tx, pool, view, store, balance_mode, retirement, &rows)
+    publish_chain_balances(tx, pool, view, store, balance_mode, retirement)
 }
 
 fn validate_chain_balances(
@@ -2484,79 +2435,75 @@ fn publish_chain_balances(
     store: &Store,
     balance_mode: ScopedBalance,
     retirement: Option<&std::collections::BTreeSet<String>>,
-    rows: &[(String, String)],
 ) -> Result<ChainPublication> {
     let mut depleted = ChainPublication::default();
     let track_restoration = store.has_group_health_incident(pool);
-    for (id, role) in rows {
-        let Some(balance) = view.balances.get(id) else {
-            ensure!(role == "RETIRED", "incomplete Base view");
-            continue;
-        };
-        let observation = view.observations.get(id);
+    for (id, balance) in &view.balances {
+        let observation = &view.observations[id];
         let advisory = match balance_mode {
             ScopedBalance::Available => *balance,
-            ScopedBalance::Latest => observation.map_or(*balance, |obs| obs.latest.amount),
+            ScopedBalance::Latest => observation.latest.amount,
         };
-        let previous = tx.query_row("SELECT balance FROM wallets WHERE id=?1", [id], |row| {
-            balances::advisory_balance(row, 0)
-        })?;
+        let (role, previous) = tx.query_row(
+            "SELECT role,balance FROM wallets WHERE pool_id=?1 AND id=?2",
+            params![pool, id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    balances::advisory_balance(row, 1)?,
+                ))
+            },
+        )?;
         depleted.refill_balance_changed |=
             matches!(role.as_str(), "ACTIVE" | "READY") && previous != Some(advisory);
-        if track_restoration && balances::positive_capacity_restored(role, previous, advisory) {
+        if track_restoration && balances::positive_capacity_restored(&role, previous, advisory) {
             depleted.restored_payers.push(id.clone());
         }
         if advisory == U256::ZERO && previous.is_some_and(|value| value > U256::ZERO) {
             depleted.depleted.push(id.clone());
         }
-        store.write_chain_balance(
+        store.write_chain_balance(tx, id, advisory, &observation.confirmed.anchor)?;
+        let support =
+            evidence::check_balance(tx, store.evidence_namespace, &view.balance_certificates[id])?;
+        if funding::publish_observed_credit(
             tx,
             id,
-            advisory,
-            observation.map_or(&view.anchor, |observation| &observation.confirmed.anchor),
-        )?;
-        if let Some(certificate) = view.balance_certificates.get(id) {
-            let support = evidence::check_balance(tx, store.evidence_namespace, certificate)?;
-            if funding::publish_observed_credit(
+            support.observation.available(),
+            &store.funding_changes,
+        )? {
+            depleted.refill_balance_changed = true;
+            let address: Option<String> = tx
+                .query_row("SELECT address FROM wallets WHERE id=?1", [id], |row| {
+                    Ok(row.get_ref(0)?.as_str().ok().map(str::to_owned))
+                })
+                .optional()?
+                .flatten();
+            if store.usable_managed_signer(pool, id, address.as_deref())? {
+                depleted.reserve_became_ready = true;
+            }
+        }
+        if let Some(incompatible) = retirement
+            && !incompatible.contains(id)
+            && capacity::retire_with_verified_delivery(
                 tx,
+                pool,
                 id,
-                support.observation.available(),
-                &store.funding_changes,
-            )? {
-                depleted.refill_balance_changed = true;
-                let address: Option<String> = tx
-                    .query_row("SELECT address FROM wallets WHERE id=?1", [id], |row| {
-                        Ok(row.get_ref(0)?.as_str().ok().map(str::to_owned))
-                    })
-                    .optional()?
-                    .flatten();
-                if store.usable_managed_signer(pool, id, address.as_deref())? {
-                    depleted.reserve_became_ready = true;
-                }
-            }
-            if let Some(incompatible) = retirement
-                && !incompatible.contains(id)
-                && capacity::retire_with_verified_delivery(
-                    tx,
-                    pool,
-                    id,
-                    &support,
-                    super::base::now()?,
-                    || store.wallet_retirement_delivery_pending(id),
-                )?
-            {
-                let tolerance: String = tx.query_row(
-                    "SELECT retirement_tolerance FROM pools WHERE id=?1",
-                    [pool],
-                    |r| r.get(0),
-                )?;
-                depleted.retired_remainders.push((
-                    id.clone(),
-                    support.observation.confirmed.amount,
-                    support.observation.latest.amount,
-                    amount(&tolerance)?,
-                ));
-            }
+                &support,
+                super::base::now()?,
+                || store.wallet_retirement_delivery_pending(id),
+            )?
+        {
+            let tolerance: String = tx.query_row(
+                "SELECT retirement_tolerance FROM pools WHERE id=?1",
+                [pool],
+                |r| r.get(0),
+            )?;
+            depleted.retired_remainders.push((
+                id.clone(),
+                support.observation.confirmed.amount,
+                support.observation.latest.amount,
+                amount(&tolerance)?,
+            ));
         }
     }
     Ok(depleted)

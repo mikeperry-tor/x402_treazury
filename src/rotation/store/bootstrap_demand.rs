@@ -412,7 +412,7 @@ mod tests {
                 base::BaseRpc,
                 funding::{FundingBackend, FundingObservations, FundingWorker},
                 manager::ManagedPool,
-                near::{Quote, SwapStatus},
+                near::Quote,
                 store::funding::FundingJob,
             },
         };
@@ -439,11 +439,19 @@ mod tests {
             async fn quote(&self, _: ()) -> Result<Quote> {
                 panic!("unfunded fixture must not request quotes")
             }
-            async fn status(&self, _: Quote) -> Result<SwapStatus> {
+            async fn status_observation(
+                &self,
+                _: Quote,
+            ) -> Result<crate::rotation::near::StatusObservation> {
                 panic!("unfunded fixture has no swaps to observe")
             }
-            async fn credit(&self, _: FundingJob) -> Result<()> {
-                Ok(())
+            async fn credit_observation_until(
+                &self,
+                _: FundingJob,
+                preparing: bool,
+                stop: tokio_util::sync::CancellationToken,
+            ) -> Option<crate::rotation::funding::CreditObservation> {
+                crate::credit_observation::observe(preparing, stop, async move { Ok(()) }).await
             }
         }
         impl FundingBackend for Unfunded {

@@ -38,7 +38,7 @@ fn prepare_original(store: &mut Store, job: &FundingJob, disclose: bool) {
         .and_then(|sync| sync.height)
         .unwrap_or(1);
     store
-        .save_funding_quote(&job.id, &serde_json::to_vec(&original_quote(job)).unwrap())
+        .save_fixture_quote(job, &serde_json::to_vec(&original_quote(job)).unwrap())
         .unwrap();
     store
         .accept_preparation(&job.operation_id, Some(&job.pool_id), 60, None)
@@ -208,7 +208,11 @@ fn archived_status_pages_keep_each_original_under_one_job_across_restart() {
             .operation_id,
         current.operation_id
     );
-    assert!(store.funding_quote(&current.id).is_err());
+    assert!(
+        store
+            .funding_quote_for_operation(&current.id, &current.operation_id)
+            .is_err()
+    );
     for original in &originals {
         assert_eq!(
             store.operation(&original.operation_id).unwrap().submission,
@@ -271,19 +275,33 @@ impl FundingObservations for ArchiveReads {
     async fn quote(&self, request: Quote) -> Result<Quote> {
         self.inner.quote(request).await
     }
-    async fn credit(&self, job: FundingJob) -> Result<()> {
-        self.inner.credit(job).await
+    async fn credit_observation_until(
+        &self,
+        job: FundingJob,
+        preparing: bool,
+        stop: tokio_util::sync::CancellationToken,
+    ) -> Option<crate::rotation::funding::CreditObservation> {
+        self.inner
+            .credit_observation_until(job, preparing, stop)
+            .await
     }
-    async fn status(&self, original: Quote) -> Result<SwapStatus> {
+    async fn status_observation(
+        &self,
+        original: Quote,
+    ) -> Result<crate::rotation::near::StatusObservation> {
         let operation = original.request["fixture_job"].as_str().unwrap().to_owned();
         self.started.send(operation.clone()).unwrap();
-        self.inner.status(original).await.map(|_| {
-            if operation == self.success_operation {
-                SwapStatus::Success
-            } else {
-                SwapStatus::Processing
-            }
-        })
+        self.inner
+            .status_observation(original)
+            .await
+            .map(|_| {
+                if operation == self.success_operation {
+                    SwapStatus::Success
+                } else {
+                    SwapStatus::Processing
+                }
+            })
+            .map(Into::into)
     }
 }
 struct ArchiveSource {
@@ -321,8 +339,8 @@ async fn held_archived_success_stops_private_replacement_but_preserves_disclosed
         let current = expire_and_rotate(&mut raw, &original);
         let disclosed = stage == "disclosed";
         if stage == "untouched" {
-            raw.save_funding_quote(
-                &current.id,
+            raw.save_fixture_quote(
+                &current,
                 &serde_json::to_vec(&original_quote(&current)).unwrap(),
             )
             .unwrap();
@@ -819,9 +837,10 @@ async fn archived_status_ignores_current_phase_and_health_but_keeps_quote_integr
         quotes: None,
     };
     let outcome = reader
-        .status(serde_json::from_slice(&exact).unwrap())
+        .status_observation(serde_json::from_slice(&exact).unwrap())
         .await
-        .unwrap();
+        .unwrap()
+        .status;
     assert_eq!(observed.try_recv().unwrap(), original.operation_id);
     store
         .record_provider_outcome(&captured.id, &captured.operation_id, &outcome, 2)

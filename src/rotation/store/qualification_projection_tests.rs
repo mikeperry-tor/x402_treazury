@@ -541,8 +541,8 @@ fn funding_degraded_matches_between_status_and_narrow_lifecycle() {
         assert_eq!(narrow_pool["funding_degraded"], expected, "{label} narrow");
     };
     store
-        .save_funding_quote(
-            &job.id,
+        .save_fixture_quote(
+            &job,
             &serde_json::to_vec(
                 &json!({"request":{"amount":job.target,"recipient":job.recipient}}),
             )

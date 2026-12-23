@@ -173,7 +173,6 @@ fn query() -> ChainQuery {
     ChainQuery {
         wallets: vec![],
         pending: vec![],
-        anchor: None,
         captures: Default::default(),
     }
 }

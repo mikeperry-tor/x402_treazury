@@ -53,7 +53,6 @@ async fn fetch_help_payment_and_rpc_errors_exclude_url_credentials() {
             captures: Default::default(),
             wallets: vec![],
             pending: vec![],
-            anchor: None,
         })
         .await
         .err()
@@ -81,7 +80,13 @@ async fn fetch_help_payment_and_rpc_errors_exclude_url_credentials() {
     .unwrap();
     let job = store.funding_jobs().unwrap().remove(0);
     store
-        .defer_funding(&job.id, 100, Some(&err.to_string()), false)
+        .record_funding_observation_health(
+            &job.id,
+            &job.operation_id,
+            100,
+            1,
+            Some(&err.to_string()),
+        )
         .unwrap();
     drop(store);
     let store = x402_treazury::rotation::store::Store::open(&db, &key, &id).unwrap();

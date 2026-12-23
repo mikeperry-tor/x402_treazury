@@ -1,8 +1,6 @@
 //! Opt-in consensus tests. Public mnemonic, disposable Docker state, no peers.
 use super::*;
-use crate::rotation::transaction::{
-    PrepareRequest, SubmissionOutcome, TransactionPreparer, TransactionPresence,
-};
+use crate::rotation::transaction::{PrepareRequest, SubmissionOutcome, TransactionPresence};
 use serde_json::{Value, json};
 use std::process::Command;
 use zcash_local_net::{rpc_client::RpcRequestClient, zebra_rpc};
@@ -553,13 +551,7 @@ async fn expiry_run(cli: bool) -> Result<()> {
     if cli {
         treasury.close().await?;
         cli_fixture
-            .call(
-                "recover-expired",
-                "--operation-id",
-                &op,
-                false,
-                Some("expiry not buried"),
-            )
+            .recover_expired(&op, Some("expiry not buried"))
             .await?;
         treasury = cli_fixture.open().await?;
     }
@@ -598,9 +590,7 @@ async fn expiry_run(cli: bool) -> Result<()> {
     }
     if cli {
         treasury.close().await?;
-        let recovered = cli_fixture
-            .call("recover-expired", "--operation-id", &op, false, None)
-            .await?;
+        let recovered = cli_fixture.recover_expired(&op, None).await?;
         assert_operation(&recovered, &op, "EXPIRED", 1);
         treasury = cli_fixture.open().await?;
     } else {
@@ -734,19 +724,15 @@ impl RecoveryCli {
         treasury.configure_sync(SyncSettings::new(self.endpoint.clone(), 2)?);
         Ok(treasury)
     }
-    async fn call(
-        &self,
-        name: &str,
-        flag: &str,
-        id: &str,
-        rebroadcast: bool,
-        expected_error: Option<&str>,
-    ) -> Result<Value> {
-        eprintln!("regtest recovery CLI: {name} (rebroadcast={rebroadcast})");
-        let mut args = vec!["wallet", name, "--config", "recovery.toml", flag, id];
-        if rebroadcast {
-            args.push("--rebroadcast");
-        }
+    async fn recover_expired(&self, id: &str, expected_error: Option<&str>) -> Result<Value> {
+        let args = [
+            "wallet",
+            "recover-expired",
+            "--config",
+            "recovery.toml",
+            "--operation-id",
+            id,
+        ];
         let mut command = tokio::process::Command::new(std::env::current_exe()?);
         command
             .current_dir(&self.directory)
@@ -764,10 +750,6 @@ impl RecoveryCli {
                 "--quiet",
             ])
             .kill_on_drop(true);
-        // Read-only reconciliation and expiry work without this secret.
-        if rebroadcast {
-            command.env("TEST_SUBMISSION", &self.endpoint);
-        }
         let output = tokio::time::timeout(Duration::from_secs(180), command.output()).await??;
         let stderr = String::from_utf8(output.stderr)?;
         assert!(

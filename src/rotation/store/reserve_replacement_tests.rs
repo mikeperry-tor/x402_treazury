@@ -115,8 +115,8 @@ fn binding(store: &Store, job: &FundingJob) -> (Option<String>, i64) {
 fn balance_maintenance_settles_a_credited_reserve_after_its_source_refund() {
     let (_dir, mut store, job) = fixture();
     store
-        .save_funding_quote(
-            &job.id,
+        .save_fixture_quote(
+            &job,
             &serde_json::to_vec(&serde_json::json!({
                 "request": {"amount": job.target, "recipient": job.recipient},
             }))
@@ -425,7 +425,7 @@ fn refund_does_not_remove_urgency_for_a_newly_replaceable_slot() {
         deposit: Some("fixture-deposit".into()),
     };
     store
-        .save_funding_quote(&replacement.id, &serde_json::to_vec(&quote).unwrap())
+        .save_fixture_quote(&replacement, &serde_json::to_vec(&quote).unwrap())
         .unwrap();
     prepare_at(&mut store, &replacement, 101, u64::MAX);
     store
@@ -1093,7 +1093,7 @@ fn automatic_release_budget_rearms_after_late_credit_and_never_replays_originals
             "request": {"amount":job.target,"recipient":job.recipient},
             "response": {}, "input": 50, "deadline": 1000,
         }))?;
-        store.save_funding_quote(&job.id, &quote)?;
+        store.save_fixture_quote(job, &quote)?;
         prepare(&mut store, job);
         let first_submission = if job.id == small.id { 1 } else { 2 };
         store.request_broadcast(&job.operation_id, first_submission, 1, false)?;
@@ -1165,7 +1165,7 @@ fn automatic_release_freezes_age_for_archived_disclosure_with_unsigned_current()
         "request": {"amount":job.target,"recipient":job.recipient},
         "response": {}, "input": 50, "deadline": 1000,
     }))?;
-    store.save_funding_quote(&job.id, &quote)?;
+    store.save_fixture_quote(&job, &quote)?;
     prepare(&mut store, &job);
     store.request_broadcast(&job.operation_id, 1, 1, false)?;
     store.confirm_spend(&job.operation_id)?;
@@ -1452,7 +1452,7 @@ fn manual_ready_release_keeps_late_credit_observable_when_success_precedes_vanis
         "request": {"amount":job.target,"recipient":job.recipient},
         "response": {}, "input": 50, "deadline": 1000,
     }))?;
-    store.save_funding_quote(&job.id, &quote)?;
+    store.save_fixture_quote(&job, &quote)?;
     prepare(&mut store, &job);
     store.request_broadcast(&job.operation_id, 1, 1, false)?;
     store.confirm_spend(&job.operation_id)?;
@@ -1481,7 +1481,7 @@ fn confirmed_legacy_refund_uses_deterministic_release_without_an_automatic_allow
         "request": {"amount":job.target,"recipient":job.recipient,"refundTo":PUBLIC_REFUND_UA},
         "response": {}, "input": 50, "deadline": 1000, "deposit":"saved-deposit",
     }))?;
-    store.save_funding_quote(&job.id, &quote)?;
+    store.save_fixture_quote(&job, &quote)?;
     prepare(&mut store, &job);
     store.request_broadcast(&job.operation_id, 1, 1, false)?;
     store.confirm_spend(&job.operation_id)?;

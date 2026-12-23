@@ -215,7 +215,7 @@ async fn rotation_burst(records: Option<socks::Records>) -> Vec<BurstTrace> {
             .unwrap();
         let pool = h.pool.clone();
         h.store
-            .call(move |s| s.reconcile_pool(&pool, view))
+            .call(move |s| s.publish_scoped_evidence(&pool, view))
             .await
             .unwrap();
         h.f.used.store(false, Ordering::SeqCst);

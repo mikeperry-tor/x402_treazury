@@ -583,7 +583,7 @@ async fn new_advisory_authorization_can_resolve_and_unknown_estimate_refreshes_t
     let pool = f.pool.pool.clone();
     f.pool
         .store
-        .call(move |s| s.reconcile_pool(&pool, view))
+        .call(move |s| s.publish_scoped_evidence(&pool, view))
         .await
         .unwrap();
     let (balance, pending, resolutions): (String,i64,i64) = f.db().query_row("SELECT balance,(SELECT count(*) FROM payment_attempts WHERE state='POSSIBLY_SUBMITTED'),(SELECT count(*) FROM payment_resolutions) FROM wallets WHERE id=?1",[&f.payer.wallet],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();

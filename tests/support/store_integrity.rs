@@ -36,8 +36,8 @@ fn populated(dir: &Path) -> Store {
             b"refund snapshot",
         )
         .unwrap();
-        s.save_funding_quote(
-            &job.id,
+        s.save_fixture_quote(
+            job,
             &quote_fixture::bound(&job.target, &job.recipient, &format!("quote-{i}")),
         )
         .unwrap();
@@ -257,7 +257,9 @@ fn encrypted_record_damage_and_substitution_reject_at_real_store_boundaries() {
             let s = opened.unwrap();
             let rejected = match field {
                 "wallet" => s.wallet_secret(&status.pools[0].id, &wallet.id).is_err(),
-                "quote" => s.funding_quote(&jobs[1].id).is_err(),
+                "quote" => s
+                    .funding_quote_for_operation(&jobs[1].id, &jobs[1].operation_id)
+                    .is_err(),
                 "outgoing" => s.prepared_bytes(&jobs[1].operation_id).is_err(),
                 _ => s.refund_address(&jobs[1].id).is_err(),
             };
@@ -389,8 +391,8 @@ fn preparation_write_failures_roll_back_through_reopen() {
         )
         .unwrap();
         let job = s.funding_jobs().unwrap().remove(0);
-        s.save_funding_quote(
-            &job.id,
+        s.save_fixture_quote(
+            &job,
             &quote_fixture::bound(&job.target, &job.recipient, "quote"),
         )
         .unwrap();

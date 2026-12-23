@@ -49,7 +49,7 @@ fn legacy_write_open_consumes_no_credit_and_never_reclassifies_projection_edits(
     let id = store.id().to_owned();
 
     let quote = crate::test_funding_quote::bound(&legacy.target, &legacy.recipient, "legacy");
-    store.save_funding_quote(&legacy.id, &quote)?;
+    store.save_fixture_quote(&legacy, &quote)?;
     store.accept_preparation(&legacy.operation_id, Some(&legacy.pool_id), 60, None)?;
     let revision = store.snapshot()?.0;
     let raw = crate::rotation::store::test_support::transaction_raw(100);
@@ -161,8 +161,8 @@ fn partial_credit_after_preparation_forbids_first_deposit_and_retains_incoming_o
     allocate(&mut store, "initial");
     let job = store.funding_jobs().unwrap().remove(0);
     store
-        .save_funding_quote(
-            &job.id,
+        .save_fixture_quote(
+            &job,
             &serde_json::to_vec(
                 &serde_json::json!({"request":{"amount":job.target,"recipient":job.recipient}}),
             )
@@ -277,7 +277,7 @@ fn captured_phase_and_facts_survive_rollover_and_reopen() {
         "request": {"amount":old.target,"recipient":old.recipient}
     }))
     .unwrap();
-    store.save_funding_quote(&old.id, &quote).unwrap();
+    store.save_fixture_quote(&old, &quote).unwrap();
     let through = store.funding_work_boundary().unwrap();
     let captured = store
         .funding_work_page("", through)

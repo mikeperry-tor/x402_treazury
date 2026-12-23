@@ -427,9 +427,14 @@ async fn backup_recovery_and_registry_inspection_are_offline_and_non_destructive
     let jobs = store.funding_jobs().unwrap();
     let pending = &jobs[1];
     store
-        .save_funding_quote(
+        .select_quote_terms_for_attempt(&pending.id, &pending.operation_id, &pending.target)
+        .unwrap();
+    store
+        .save_funding_quote_for_operation(
             &pending.id,
+            &pending.operation_id,
             &quote_fixture::bound(&pending.target, &pending.recipient, "quote"),
+            &pending.target,
         )
         .unwrap();
     store
@@ -834,11 +839,12 @@ async fn bootstrap_is_catalog_free_requires_policy_and_resumes_completed_pairs()
     let projection_only = &jobs[1];
     store.close_unprepared_funding(&recovery_job.id).unwrap();
     store
-        .defer_funding(
+        .record_funding_observation_health(
             &projection_only.id,
+            &projection_only.operation_id,
             0,
+            1,
             Some("quote_refresh_exhausted; no preparation started"),
-            false,
         )
         .unwrap();
     drop(store);

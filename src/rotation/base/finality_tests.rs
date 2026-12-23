@@ -62,7 +62,6 @@ fn query() -> ChainQuery {
             nonce: format!("0x{:064x}", 1),
             valid_before: 85,
         }],
-        anchor: None,
         captures: [(
             wallet.clone(),
             EvidenceCapture {

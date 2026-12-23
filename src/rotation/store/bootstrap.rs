@@ -579,7 +579,7 @@ mod tests {
         for disabled in [false, true] {
             let (_dir, mut store, _pool) = fixture();
             let job = store.funding_jobs().unwrap().remove(0);
-            store.save_funding_quote(&job.id, &serde_json::to_vec(&serde_json::json!({"request":{"amount":job.target,"recipient":job.recipient}})).unwrap()).unwrap();
+            store.save_fixture_quote(&job, &serde_json::to_vec(&serde_json::json!({"request":{"amount":job.target,"recipient":job.recipient}})).unwrap()).unwrap();
             store
                 .accept_preparation(&job.operation_id, Some(&job.pool_id), 60, None)
                 .unwrap();
@@ -649,8 +649,8 @@ mod tests {
         let (_dir, mut store, _pool) = fixture();
         let job = store.funding_jobs().unwrap().remove(0);
         store
-            .save_funding_quote(
-                &job.id,
+            .save_fixture_quote(
+                &job,
                 &serde_json::to_vec(
                     &serde_json::json!({"request":{"amount":job.target,"recipient":job.recipient}}),
                 )
@@ -695,7 +695,7 @@ mod tests {
                 &serde_json::json!({"request":{"amount":job.target,"recipient":job.recipient}}),
             )
             .unwrap();
-            store.save_funding_quote(&job.id, &quote).unwrap();
+            store.save_fixture_quote(job, &quote).unwrap();
             store
                 .record_provider_outcome(
                     &job.id,
@@ -722,8 +722,8 @@ mod tests {
         let jobs = store.funding_jobs().unwrap();
         let job = &jobs[0];
         store
-            .save_funding_quote(
-                &job.id,
+            .save_fixture_quote(
+                job,
                 &serde_json::to_vec(&serde_json::json!({
                     "request":{"amount":job.target,"recipient":job.recipient}
                 }))
@@ -857,7 +857,7 @@ mod tests {
             .unwrap();
             let expiry = 100 + index as u32;
             let raw = crate::rotation::store::test_support::transaction_raw(expiry);
-            store.save_funding_quote(&job.id, &quote).unwrap();
+            store.save_fixture_quote(job, &quote).unwrap();
             let selected = vec![OwnedInput {
                 pool: InputPool::Orchard,
                 txid: format!("{:064x}", index + 1),
@@ -965,8 +965,8 @@ mod tests {
         let (_dir, mut store, _pool) = fixture();
         let old = store.funding_jobs().unwrap().remove(0);
         store
-            .save_funding_quote(
-                &old.id,
+            .save_fixture_quote(
+                &old,
                 &serde_json::to_vec(
                     &serde_json::json!({"request":{"amount":old.target,"recipient":old.recipient}}),
                 )
@@ -1110,11 +1110,13 @@ mod tests {
                 &serde_json::json!({"request":{"amount":job.target,"recipient":job.recipient}}),
             )
             .unwrap();
-            store.save_funding_quote(&job.id, &quote).unwrap();
+            store.save_fixture_quote(job, &quote).unwrap();
             store
                 .record_credit(&job.wallet_id, &job.target, "fixture", 100)
                 .unwrap();
-            store.mark_funding_timeout(&job.id).unwrap();
+            store
+                .mark_funding_operation_timeout(&job.id, &job.operation_id)
+                .unwrap();
         }
         let group = store
             .startup_groups(&["configured".into()])
@@ -1220,17 +1222,20 @@ mod tests {
         let jobs = store.funding_jobs().unwrap();
         for order in [[0, 1], [1, 0]] {
             for job in &jobs {
-                store.defer_funding(&job.id, 0, None, false).unwrap();
+                store
+                    .record_funding_observation_health(&job.id, &job.operation_id, 0, 0, None)
+                    .unwrap();
                 store
                     .observe_funding_condition(&job.id, &job.operation_id, None)
                     .unwrap();
             }
             store
-                .defer_funding(
+                .record_funding_observation_health(
                     &jobs[order[0]].id,
+                    &jobs[order[0]].operation_id,
                     0,
+                    1,
                     Some("treasury_insufficient_spendable_funds; fixed worker result"),
-                    false,
                 )
                 .unwrap();
             store
@@ -1248,11 +1253,12 @@ mod tests {
                 "one blocked quote cannot forecast group exhaustion"
             );
             store
-                .defer_funding(
+                .record_funding_observation_health(
                     &jobs[order[1]].id,
+                    &jobs[order[1]].operation_id,
                     0,
+                    1,
                     Some("funding_amount_limit_exceeded; fixed worker result"),
-                    false,
                 )
                 .unwrap();
             store
@@ -1291,11 +1297,12 @@ mod tests {
             StartupDisposition::Obstructed(StartupObstruction::InsufficientSpendableFunds)
         ));
         store
-            .defer_funding(
+            .record_funding_observation_health(
                 &jobs[0].id,
+                &jobs[0].operation_id,
                 0,
+                1,
                 Some("near_rate_limited; backing off"),
-                false,
             )
             .unwrap();
         store
@@ -1334,11 +1341,12 @@ mod typed_condition_tests {
         let jobs = store.funding_jobs()?;
         let captured = store.startup_groups(&["typed".into()])?.remove(0).claims;
         for job in &jobs {
-            store.defer_funding(
+            store.record_funding_observation_health(
                 &job.id,
+                &job.operation_id,
                 0,
+                1,
                 Some("funding_cost_limit_exceeded; forged policy observation"),
-                false,
             )?;
         }
         assert!(store.startup_obstruction("typed", &captured)?.is_none());
@@ -1348,7 +1356,13 @@ mod typed_condition_tests {
                 &job.operation_id,
                 Some(FundingCondition::CostLimit),
             )?;
-            store.defer_funding(&job.id, 0, Some("arbitrary diagnostic"), false)?;
+            store.record_funding_observation_health(
+                &job.id,
+                &job.operation_id,
+                0,
+                1,
+                Some("arbitrary diagnostic"),
+            )?;
         }
         assert_eq!(
             store

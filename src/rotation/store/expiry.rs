@@ -568,8 +568,8 @@ mod tests {
             0
         )?;
         let job = s.funding_jobs()?.remove(0);
-        s.save_funding_quote(
-            &job.id,
+        s.save_fixture_quote(
+            &job,
             &serde_json::to_vec(
                 &serde_json::json!({"request":{"amount":job.target,"recipient":job.recipient}}),
             )?,

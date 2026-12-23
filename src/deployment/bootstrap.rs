@@ -758,11 +758,12 @@ mod tests {
         .unwrap();
         let jobs = state.funding_jobs().unwrap();
         state
-            .defer_funding(
+            .record_funding_observation_health(
                 &jobs[0].id,
+                &jobs[0].operation_id,
                 0,
+                1,
                 Some("treasury_insufficient_spendable_funds; private fixture prose"),
-                false,
             )
             .unwrap();
         state
@@ -784,11 +785,12 @@ mod tests {
         let blocked = jobs[1].id.clone();
         store
             .call(move |s| {
-                s.defer_funding(
+                s.record_funding_observation_health(
                     &blocked,
+                    &s.funding_job(&blocked)?.unwrap().operation_id,
                     0,
+                    1,
                     Some("funding_amount_limit_exceeded; private fixture prose"),
-                    false,
                 )?;
                 let operation = s.funding_job(&blocked)?.unwrap().operation_id;
                 s.observe_funding_condition(
