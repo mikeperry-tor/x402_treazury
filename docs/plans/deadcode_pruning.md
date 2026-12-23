@@ -55,28 +55,26 @@ Update the table in place after each boundary or at handoff.
 | I2b | Pause: post-squash cross-LLM clean-branch review (P0 through P2) | `8c9a0e26..b2dba20d` | Tree parity with `2db11c51` and I2 checks below | Manual findings addressed, clean review passed | Done |
 | [W0](#w0-standalone-fix-for-store-evidence-verification) | Remove test-only evidence bypass | `d9e95d01` | Unsigned rejection and recovery | Clean | Done |
 | [W1](#w1-remove-refusal-only-shielding-interfaces) | Unsupported shielding entry points | `32611de9`, `c4e56f53` | Wallet CLI, refunds, coverage selection | Clean | Done |
-| [W2](#w2-narrow-financial-interfaces) | Wallet and submission interfaces | `82163487`, `98b604f7` | Submission, funding, scoped evidence | Clean | Done |
+| [W2](#w2-narrow-financial-interfaces) | Wallet and submission interfaces | `82163487`, `98b604f7`, `bab0b83f`, `01b77932` | Submission, funding, scoped evidence | Clean | Done |
 | [W3](#w3-keep-one-store-initialization-path-and-isolate-older-records) | Store initialization and record readers | `f8a8748e`, `7ab3f529` | Journals, interrupted setup, backup, codec | Clean | Done |
 | W2 health | Ignore archived callbacks on completed successors | `57c57c16`, `af865afa` | Zero stale writes, owner cleanup | Clean | Done |
-| W3 identity | Reject ambiguous Store and receive address ownership | `227877b3`, `7d7b778d` | Store integrity and wallet workflow | Clean | Done |
+| W3 identity | Reject ambiguous Store and receive address ownership | `227877b3`, `7d7b778d`, `d37c091d`, `b8482240` | Store integrity and wallet workflow | Clean | Done |
 | [Q0](#q0-standalone-fix-for-lifecycle-timeout-projection) | Serialize LifecycleJob timed_out and require false | `3215d645` | Timeout projection and both observation endpoints | Clean | Done |
 | [Q1](#q1-standalone-fix-for-live-runner-lifecycle-readers) | Fix live-runner refill_ready and restart readers | `d050237a` | Serialized refill and restart evidence | Clean | Done |
-| [Q](#q-separate-qualification-history-from-execution) | Qualification and archive readers | `42f3c3a7`, `596ac2df` | Registry, lifecycle, Tor archive and replay | Clean | Done |
-| I3a | Pause: pre-squash cross-LLM fixup review (W0 through Q) | `7a635abe..596ac2df` | I3 checks below | Local review passed, manual review pending | In progress |
+| [Q](#q-separate-qualification-history-from-execution) | Qualification and archive readers | `42f3c3a7`, `596ac2df`, `036aef3e`, `4ea27cda` | Registry, lifecycle, Tor archive and replay | Clean | Done |
+| I3a | Pause: pre-squash cross-LLM fixup review (W0 through Q) | `7a635abe..01b77932` | I3 checks below | Local review passed, manual review pending | In progress |
 | I3b | Pause: post-squash cross-LLM clean-branch review (W0 through Q) | - | Pending | Post-squash and cross-LLM | Pending |
 | F | Whole branch and user review | - | Pending | Combined | Pending |
 | C | Move remaining work and remove plan | - | Pending | Cleanup and combined | Pending |
 
 #### Open findings and next action
 
-- **Next action** - Pause for manual I3a cross-LLM review of
-  `7a635abe..596ac2df`, including the five unsquashed fixups. Address
-  material findings and repeat invalidated checks before I3b. The reviewed
-  implementation ends at `596ac2df5a2e44a4d9ae4d4b4ead1675383c44d9`.
-- **Scope of evidence** - Store projections constrain source and provider
-  statuses and emit `destination_disputed`. Malformed historical JSON can
-  supply unknown status strings or omit that dispute field. The readers
-  do not independently validate those cases. Neither supplies live authority.
+- **Next action** - Pause at I3a with all eleven fixups unsquashed.
+  The first manual review produced three fixups after `f3cc15a1`.
+  The full implementation range including local follow-up is
+  `7a635abe..01b77932`. The reviewed implementation ends at
+  `01b779320b38deb695d93f72d3177896410b4eb1`. Await cross-LLM clearance
+  before the I3b squash and clean review.
 
 #### I3 review summary
 
@@ -88,22 +86,37 @@ Update the table in place after each boundary or at handoff.
   Missing submission preflight yields an unknown outcome without sending.
   Keep separate first-broadcast and verified replacement guards. Capacity
   wrappers support integration fixtures with an active treasury owner.
-  `98b604f7` shares the durable preparation check. `57c57c16` and
-  `af865afa` preserve successor health when an old callback arrives.
+  `98b604f7` shared the durable preparation check. `bab0b83f` removed
+  the remaining wrapper and bound submission to the current operation.
+  `01b77932` retrieves the quote and verifies that binding in one query.
+  `57c57c16` and `af865afa` preserve successor health when an old
+  callback arrives.
 - **W3** - The wrong-key regression changed the original WAL before the
   fix. Both journal formats now remain byte-identical. `7ab3f529` verifies
   read-only inspection before interrupted setup resumes. `227877b3` and
   `7d7b778d` extend single-instance checks to writable opens and address
-  inspection. Schema 23, wallet format 45 and v1 bindings remain intact.
+  inspection. `d37c091d` applies the check to status and qualification.
+  `b8482240` confines birthday decoding to full status so a damaged
+  reporting field cannot block identity checks or recovery. Schema 23,
+  wallet format 45 and v1 bindings remain intact.
 - **Q0 through Q** - Regressions reproduced missing timeout evidence,
   missed submission checkpoints and unrecognized confirmed refills.
   Schema-1 registry rejection preserves hot rollback journals. `596ac2df`
   rejects omitted lifecycle fields even after credit and requires the
   original discovery identities in session-scoped audits. Later optional
-  EVM identities remain possible. The work did not move private ledgers.
+  EVM identities remain possible. `036aef3e` checks registry schema before
+  child writes, distinguishes malformed snapshots from missed checkpoints,
+  and requires explicit destination dispute evidence. `4ea27cda` rejects
+  unknown status strings. Regressions reproduced false service overlap,
+  restart misclassification and blocked recovery before the fixes.
+  The work did not move private ledgers.
 - **Complexity** - Against `46a550b5`, all 526 current files and the
-  baseline hashes were verified without exclusions. The sole warning,
-  `PaidClient::unsigned_stage`, retains the I1 disposition.
+  baseline hashes were verified without exclusions.
+  `PaidClient::unsigned_stage` retains the I1 disposition. Store
+  `qualification::read` rose from 3/41 to 3/42 CogC/CycC. Keep the
+  identity check before history scans in the same transaction.
+  `snapshot_row_bound_rejects_with_warning_and_consumer_error` verifies
+  schema rejection before row-limit diagnostics.
   `publish_chain_balances` fell from 26/40 to 17/32 CogC/CycC and
   `Store::open_with_network` from 1/28 to 1/16. `validate_source` at
   6/24 now compares accepted preparations and operation digests without
@@ -117,8 +130,8 @@ Update the table in place after each boundary or at handoff.
   tests), `make check-clippy check-compat` (including all-target
   `zcash-regtest` Clippy), then
   `make check-default-remaining check-proving check-lifecycle check-codec`
-  at `596ac2df` (`target/pruning-i3afinal.log`). The default profile passed
-  2,476 tests including 32 compatibility tests, with 45 ignored. Optimized
+  at `01b77932` (`target/pruning-crossfinal.log`). The default profile passed
+  2,479 tests including 32 compatibility tests, with 45 ignored. Optimized
   `zcash-testutils` at level 2 passed 4 proving, 4 balance, 5 fee preview,
   4 SDK note, 2 native output, 91 lifecycle and 1 codec test, with one
   ignored lifecycle subprocess helper. Links, anchors and diff checks passed.
