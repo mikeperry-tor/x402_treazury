@@ -1252,7 +1252,7 @@ impl PaidClient {
         diagnostics::stage("response_body");
         let status = response.status();
         let facts = ResponseFacts {
-            unsigned_target: unsigned_promotion.is_some(),
+            unsigned_target: !self.relay_call && unsigned_promotion.is_some(),
             ..ResponseFacts::provider(status)
         };
         let result = self
@@ -1296,7 +1296,13 @@ impl PaidClient {
         }
         // An earlier signed wallet remains chargeable, even on a later wallet's
         // unsigned failure. Qualification's unsigned-only mode grants no fee.
-        if unsigned_only || progress.possible() {
+        // A transport failure while reading the final origin challenge does
+        // not authorize a relay fee, even after unsigned Tor retries.
+        if unsigned_only
+            || progress.possible()
+            || ResponseFacts::from_error(&failure.error)
+                .is_some_and(|facts| facts.provider == Some(reqwest::StatusCode::PAYMENT_REQUIRED))
+        {
             return Err(failure.error);
         }
         crate::discovery_relay::api::fallback(
