@@ -294,6 +294,12 @@ target/release/examples/live_integration authorize-registry \
   (owner-only, schema 2), recording exact baseline jobs, wallets, pools,
   `cumulative_test_budget_usdc`, `cumulative_new_jobs` (paired with each
   manifest's `limits.new_funding_jobs`), and run ceilings offline.
+- The supervised process requires private binding and registry files. It
+  checks each SQLite sidecar in one lookup. A concurrent commit can
+  remove the journal before or during that lookup. Only sidecars may be
+  missing or have zero links. Each file found must be a regular file
+  owned by the effective user with no group or other permission bits.
+  Multiple links are rejected.
 - `prepare` pins binary build identity and SHA-256, fetches and hashes full
   catalogs (up to 128 MiB), validates tools and arguments, reloads the frozen
   catalogs to verify exact parity, and writes an immutable `prepared` record.
