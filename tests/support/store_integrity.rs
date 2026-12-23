@@ -141,12 +141,14 @@ fn invalid_or_ambiguous_runtime_identity_is_rejected_without_repair() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         let store = populated(dir.path());
+        let id = store.id().to_owned();
         store.db.execute_batch(statement).unwrap();
         drop(store);
         let state = dir.path().join("state");
         let before = fs::read(state.join("state.sqlite")).unwrap();
         assert!(treasury_id(&state).is_err());
         assert!(static_ownership(&state).is_err());
+        assert!(Store::open(&state, &dir.path().join("key"), &id).is_err());
         assert_eq!(fs::read(state.join("state.sqlite")).unwrap(), before);
     }
 }

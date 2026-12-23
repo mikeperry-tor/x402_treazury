@@ -523,25 +523,10 @@ impl Store {
         private_file(&dir.join("state.sqlite"), false)?;
         let (id, key) = {
             let preflight = preflight::snapshot(dir)?;
-            let version: u32 = preflight
-                .db
-                .query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            ensure!(
-                version == 23,
-                "unsupported state schema; stopped-service conversion required"
-            );
-            let (id, version, network, account): (String, u32, String, u32) = preflight
-                .db
-                .query_row("SELECT id,version,network,account FROM instance", [], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-                })?;
+            let id = read_identity(&preflight.db, expected_network)?;
             ensure!(
                 id == expected_id,
                 "treasury ID does not match this wallet; use the treasury_id from `wallet status --state-dir PATH` (it is a UUID, not an account number)"
-            );
-            ensure!(
-                version == 1 && network == expected_network.name() && account == 0,
-                "state identity/network/schema mismatch"
             );
             let key = read_key(key_file)?;
             read_snapshot(&preflight.db, &key, &id, expected_network)?;
@@ -1162,6 +1147,10 @@ pub fn treasury_id(dir: &Path) -> Result<String> {
 }
 
 fn read_runtime_identity(db: &Connection) -> Result<String> {
+    read_identity(db, TreasuryNetwork::Mainnet)
+}
+
+fn read_identity(db: &Connection, expected_network: TreasuryNetwork) -> Result<String> {
     let schema: u32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     ensure!(
         schema == 23,
@@ -1175,7 +1164,7 @@ fn read_runtime_identity(db: &Connection) -> Result<String> {
     let network: String = row.get(2)?;
     let account: u32 = row.get(3)?;
     ensure!(
-        version == 1 && network == "mainnet" && account == 0,
+        version == 1 && network == expected_network.name() && account == 0,
         "state identity/network/schema mismatch"
     );
     ensure!(!Uuid::parse_str(&id)?.is_nil(), "invalid state identity");

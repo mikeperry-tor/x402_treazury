@@ -253,7 +253,8 @@ newer versions fail before mutating state without converting files.
   Stopped databases with nonempty SQLite journals are verified in a temporary
   private subdirectory copy that is removed afterward without altering original
   files. Before a writable open, the owner verifies the schema, instance,
-  network, and encryption key against this snapshot. A wrong key leaves the
+  network, and encryption key against this snapshot. The instance must have
+  exactly one valid treasury UUID. A wrong key leaves the
   database and its journals unchanged.
 - **Live read-only inspection:** Uses a coherent read transaction so committed
   WAL data stays visible while `serve` holds the exclusive lock (SQLite may
