@@ -27,7 +27,7 @@ challenge, admission, or commit boundaries (`--test-threads=1` serializes test
 cases, not callers inside a test), asserting observable overlap and unchanged
 state on refusal.
 
-Optional proving, direct native send, transparent-shielding refusal, expiry,
+Optional proving, direct native send, expiry,
 and Docker consensus paths live in [LIFECYCLE.md](LIFECYCLE.md) and
 [REGTEST.md](REGTEST.md), and live-Tor confinement checks live in
 [TOR.md](TOR.md). Run optional suites separately, never remove guards to raise

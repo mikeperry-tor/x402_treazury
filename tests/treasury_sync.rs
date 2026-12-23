@@ -655,14 +655,7 @@ spec="nonexistent.json"
         )
     );
     assert!(human.contains("Saved pending shielded incoming/change: 0.00000000 ZEC"));
-    assert!(
-        human.contains(
-            "Saved confirmed transparent balance: unknown (snapshot balance unavailable)"
-        )
-    );
-    assert!(
-        human.contains("Saved pending transparent balance: unknown (snapshot balance unavailable)")
-    );
+    assert!(!human.contains("transparent balance"));
     assert!(human.contains("Only Ironwood funds are supported."));
     assert!(human.contains("Primary ZEC address:"));
     assert!(
@@ -1004,31 +997,6 @@ async fn refund_address_and_derivation_range_survive_encrypted_reopen() {
     ).unwrap()
     };
     let before_rows = rows();
-    for job in &jobs {
-        let error = treasury
-            .shield_refund(job.id.clone(), &CancellationToken::new())
-            .await
-            .err()
-            .expect("transparent-input shielding must be unsupported");
-        assert!(error.to_string().contains("unsupported"));
-    }
-    assert!(
-        calls.lock().unwrap().is_empty(),
-        "no scan, lookup or submission RPC"
-    );
-    let after = treasury.status().await.unwrap();
-    assert_eq!(after.snapshot_revision, before.snapshot_revision);
-    assert_eq!(after.outgoing_pending, before.outgoing_pending);
-    assert_eq!(
-        after.treasury_operations.len(),
-        before.treasury_operations.len()
-    );
-    assert_eq!(after.funding_jobs.len(), before.funding_jobs.len());
-    assert_eq!(
-        rows(),
-        before_rows,
-        "no UUID-backed owner or financial journal created"
-    );
     treasury.close().await.unwrap();
     let config = dir.path().join("refunds.toml");
     std::fs::write(&config, format!("version=1\nservers={{}}\n[treasury]\nstate_dir='state'\nkey_file='key'\nindexer_url='{endpoint}'\n")).unwrap();
@@ -1043,11 +1011,8 @@ async fn refund_address_and_derivation_range_survive_encrypted_reopen() {
         .await
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "{stderr}");
-    assert!(
-        stderr.contains("unsupported") && stderr.contains("Ironwood"),
-        "{stderr}"
-    );
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("shield-refunds"), "{stderr}");
     assert!(
         calls.lock().unwrap().is_empty(),
         "unsupported CLI operation must not contact the indexer"
@@ -1067,6 +1032,7 @@ async fn refund_address_and_derivation_range_survive_encrypted_reopen() {
         before.treasury_operations.len()
     );
     assert!(!status.outgoing_pending);
+    assert_eq!(status.funding_jobs.len(), before.funding_jobs.len());
     reopened.close().await.unwrap();
     server.abort();
 }

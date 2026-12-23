@@ -660,7 +660,6 @@ async fn wallet_recovery_argument_errors_are_legible_without_submission_credenti
     for (command, flag) in [
         ("reconcile", "--operation-id"),
         ("recover-expired", "--operation-id"),
-        ("shield-refunds", "--job-id"),
     ] {
         assert!(
             bad(run(

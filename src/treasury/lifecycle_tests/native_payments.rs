@@ -1,5 +1,4 @@
-//! Recovery scenarios formerly exercised by automatic shielding, now using
-//! accepted Ironwood native payments. Transparent shielding is explicitly rejected.
+//! Ironwood native payments, cancellation, and restart recovery.
 use super::*;
 use pepper_sync::wallet::OutputInterface;
 use serde_json::json;
@@ -285,33 +284,6 @@ async fn ironwood_pending_bytes_survive_lost_response_restart_and_independent_wo
             .all(|operation| operation.submission == "CONFIRMED" && operation.attempts == 1)
     );
     assert!(status.funding_jobs.is_empty());
-    owner.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn transparent_shielding_is_rejected_before_state_or_network_side_effects() {
-    let (_dir, mut owner) = unfunded_fixture().await;
-    let before = owner.store.call(|s| s.snapshot()).await.unwrap();
-    for stopped in [false, true] {
-        let stop = CancellationToken::new();
-        if stopped {
-            stop.cancel();
-        }
-        assert!(
-            owner
-                .shield_refund("not-a-funding-job".into(), &stop)
-                .await
-                .is_err(),
-            "transparent shielding is unsupported"
-        );
-        assert!(owner.healthy && owner.running.is_none());
-        assert!(owner.status().await.unwrap().treasury_operations.is_empty());
-        assert_eq!(owner.store.call(|s| s.snapshot()).await.unwrap(), before);
-    }
-    owner
-        .maintain_pending_sources(&mut NoSubmission, &CancellationToken::new())
-        .await
-        .unwrap();
     owner.close().await.unwrap();
 }
 

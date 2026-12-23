@@ -577,8 +577,7 @@ Ironwood shortfall.
   USDC credit belongs to the original wallet, and scans requested by other
   work still check its saved refund receivers.
 - **No transparent shielding:** Returned Ironwood receipts become spendable
-  under normal SDK confirmation rules. Transparent-input shielding and
-  `wallet shield-refunds` are unsupported and fail closed.
+  under normal SDK confirmation rules. The wallet cannot shield transparent inputs.
 - **Encrypted storage and backups:** `rotation/store.rs` stores snapshots, EVM
   keys, funding and outgoing journals, roles, calculations, and authorizations
   in one owner-only SQLite database (schema 23), encrypting sensitive records

@@ -847,29 +847,11 @@ fn quarantine_requires_an_exact_operation_and_runs_without_network() -> Result<(
 }
 
 #[test]
-fn transparent_shielding_rejects_before_config_or_wallet_io() {
-    let dir = tempfile::tempdir().unwrap();
-    let result = resolve_in(
-        dir.path(),
-        &[
-            "shield-refunds",
-            "--job-id",
-            "unfunded",
-            "--config",
-            "missing.toml",
-        ],
-        &[("X402_RESOLUTION_EXECUTE", "1")],
-        false,
-        true,
-    );
-    assert!(
-        result["result"]["error"]
-            .as_str()
-            .unwrap()
-            .contains("unsupported"),
-        "{result}"
-    );
-    assert!(!dir.path().join("missing.toml").exists());
+fn removed_shielding_command_is_rejected_by_clap() {
+    let error = WalletArgs::try_parse_from(["wallet", "shield-refunds", "--job-id", "unfunded"])
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), clap::error::ErrorKind::InvalidSubcommand);
 }
 
 #[test]

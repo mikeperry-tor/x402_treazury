@@ -3710,7 +3710,13 @@ mod completion_tests {
             UnifiedAddress::from_receivers(shielded.orchard().cloned(), None, Some(t), None, None)
                 .unwrap()
                 .encode(&chain);
-        for refund in [transparent, mixed.as_str()] {
+        let tex = Address::Tex([0; 20]).encode(&chain);
+        for refund in [
+            transparent,
+            mixed.as_str(),
+            tex.as_str(),
+            "invalid refund encoding",
+        ] {
             let (_dir, mut store, job) = fixture();
             let quote = crate::rotation::near::Quote {
                 sizing_preview: None,
@@ -3748,6 +3754,12 @@ mod completion_tests {
                     .unwrap()
                     .as_slice(),
                 saved.as_slice()
+            );
+            assert_eq!(
+                store
+                    .saved_funding_refund_address(&job.id, &job.operation_id)
+                    .unwrap(),
+                None
             );
             // Model work already accepted under the prior policy; publication and
             // later observation keep its immutable original instead of re-admitting inputs.

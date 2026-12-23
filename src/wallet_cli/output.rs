@@ -164,14 +164,6 @@ pub(super) fn status(
                         b.spendable_shielded
                     }),
                 ),
-                (
-                    "Saved confirmed transparent balance",
-                    balances.and_then(|b| b.confirmed_transparent),
-                ),
-                (
-                    "Saved pending transparent balance",
-                    balances.and_then(|b| b.pending_transparent),
-                ),
             ] {
                 writeln!(text, "{label}: {}", saved_zec(amount)).unwrap();
             }

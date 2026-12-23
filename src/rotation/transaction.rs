@@ -335,7 +335,7 @@ mod validity_tests {
         facts.deadline = None;
         assert!(
             facts
-                .require_protocol_validity(|| panic!("shielding does not need wall time"), 9)
+                .require_protocol_validity(|| panic!("native sends do not need wall time"), 9)
                 .is_ok()
         );
         assert!(facts.require_protocol_validity(|| Ok(u64::MAX), 9).is_ok());

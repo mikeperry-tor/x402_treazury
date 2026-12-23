@@ -491,63 +491,6 @@ async fn run() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "opt-in regtest API compatibility; transparent shielding must reject without side effects"]
-async fn transparent_refund_shielding_is_unsupported() -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(900), refunds_run(false)).await?
-}
-async fn refunds_run(cli: bool) -> Result<()> {
-    // The old positive per-address transparent shielding fixture is intentionally
-    // unsupported. Generic restart, expiry, reorg and submission ownership remain
-    // covered by native Ironwood fixtures below and the synthetic-chain suite.
-    let dir = tempfile::tempdir()?;
-    let state = dir.path().join("state");
-    let key = dir.path().join("key");
-    let mut treasury = Treasury::create_with_network(
-        state.clone(),
-        key.clone(),
-        1,
-        Some(Zeroizing::new(SEED.into())),
-        TreasuryNetwork::Regtest,
-    )
-    .await?;
-    let id = treasury.status().await?.treasury_id;
-    let snapshot = treasury.store.call(|s| s.snapshot()).await?;
-    let stop = CancellationToken::new();
-    let error = treasury
-        .shield_refund("unsupported-transparent-refund".into(), &stop)
-        .await
-        .err()
-        .context("transparent shielding unexpectedly succeeded")?;
-    ensure!(error.to_string().contains("unsupported"), "{error}");
-    ensure!(
-        treasury.running.is_none() && treasury.status().await?.treasury_operations.is_empty(),
-        "unsupported shielding accepted financial work"
-    );
-    assert_eq!(treasury.store.call(|s| s.snapshot()).await?, snapshot);
-    treasury.close().await?;
-    if cli {
-        let fixture = RecoveryCli::new(dir.path(), &id, "http://127.0.0.1:1")?;
-        fixture
-            .call(
-                "shield-refunds",
-                "--job-id",
-                "unsupported-transparent-refund",
-                false,
-                Some("Transparent-input shielding is unsupported"),
-            )
-            .await?;
-        let reopened = fixture.open().await?;
-        assert_eq!(reopened.store.call(|s| s.snapshot()).await?, snapshot);
-        ensure!(
-            reopened.status().await?.treasury_operations.is_empty(),
-            "unsupported CLI shielding accepted financial work"
-        );
-        reopened.close().await?;
-    }
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Docker; isolated expiry recovery with unspent-input proof"]
 async fn expired_ambiguous_deposit_releases_only_after_chain_proof() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(900), expiry_run(false)).await?
@@ -740,7 +683,6 @@ async fn tor_consensus_lifecycle() -> Result<()> {
         ..Default::default()
     })?;
     run().await?;
-    refunds_run(false).await?;
     expiry_run(false).await?;
     let records = proxy.records.lock().unwrap();
     ensure!(records.len() >= 6, "no proxied consensus activity");
@@ -859,9 +801,5 @@ fn assert_operation(output: &Value, id: &str, submission: &str, attempts: u64) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Docker; production recovery CLI handlers in isolated regtest child processes"]
 async fn recovery_cli_lifecycle() -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(1800), async {
-        refunds_run(true).await?;
-        expiry_run(true).await
-    })
-    .await?
+    tokio::time::timeout(Duration::from_secs(1800), async { expiry_run(true).await }).await?
 }

@@ -313,9 +313,6 @@ x402_treazury wallet recover-expired --config deployment.toml --operation-id UUI
   bytes within expiry.
 - **`wallet recover-expired`:** Requires one completed canonical tip scan
   beyond signed finite expiry plus configured confirmation depth.
-- **`wallet shield-refunds`:** Unsupported under the
-  [Ironwood-only policy](zingo-integration.md#ironwood-only-policy) and fails
-  before calculation or network I/O.
 - **`wallet pool`:** Removed. Declare managed reserves in TOML and run
   `wallet bootstrap --config FILE` or `serve`.
 

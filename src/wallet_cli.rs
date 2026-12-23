@@ -113,12 +113,6 @@ enum Action {
         #[arg(long)]
         operation_id: String,
     },
-    /// Unsupported: wallet transparent-input shielding is disabled.
-    #[command(hide = true)]
-    ShieldRefunds {
-        #[arg(long)]
-        job_id: String,
-    },
     /// Close proven-unprepared work; use configured recover for another attempt.
     #[command(hide = true)]
     RecoverUnprepared {
@@ -169,20 +163,11 @@ fn resolve_args(args: WalletArgs) -> Result<Command> {
     resolve_args_with_network(args, policy.as_ref())
 }
 
-fn require_supported_action(action: &Action) -> Result<()> {
-    anyhow::ensure!(
-        !matches!(action, Action::ShieldRefunds { .. }),
-        "Transparent refund shielding is unsupported; ZEC treasury operations use Ironwood only"
-    );
-    Ok(())
-}
-
 fn resolve_args_with_network(
     args: WalletArgs,
     policy: Option<&crate::network::NetworkConfig>,
 ) -> Result<Command> {
     use anyhow::Context;
-    require_supported_action(&args.command)?;
     if matches!(args.command, Action::Preview { .. }) {
         return Ok(Command::Preview {
             meta_config: args
@@ -535,7 +520,6 @@ async fn run_args(
     args: WalletArgs,
     network: crate::rotation::store::TreasuryNetwork,
 ) -> Result<()> {
-    require_supported_action(&args.command)?;
     let json = match &args.command {
         Action::Init { json, .. }
         | Action::Sync { json, .. }
