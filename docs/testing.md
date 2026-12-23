@@ -196,6 +196,21 @@ application targets only).
    sequentially because CLI fixtures share `target/debug/x402_treazury`.
    Coordinate external Cargo and editor checks manually.
 
+### Selecting integration tests
+
+Related suites share a test binary when their process-wide network and
+tracing settings agree. For a file under `tests/<target>/`, select the
+target with Cargo and the module with the test harness. For example,
+run `tests/deployment/assignment.rs` with
+
+```sh
+make test CARGO_ARGS='--test deployment' TEST_ARGS='assignment::'
+```
+
+Use the full module path for `--exact` and for isolated child tests.
+The four compatibility targets stay separate so `make check-compat`
+can run them before the other default tests.
+
 ### Test executable startup
 
 On macOS, Make test targets run through
@@ -228,7 +243,7 @@ localhost sockets rather than provoking a failure first:
 
 | Target selection | Runtime requirements |
 | --- | --- |
-| `crypto_vectors`, `headers`, `provider_catalogs`, `managed_config`, `network_audit`, `cli_layout` | Socket-free targets (local computation, files, and CLI child processes); run in the normal sandbox. |
+| `crypto_vectors`, `catalog`, `provider_catalogs`, `managed_config`, `network_audit` | Socket-free targets (local computation, files, and CLI child processes); run in the normal sandbox. |
 | `network`, `startup`, `cli_contracts`, `config` | Include localhost socket fixtures; run with localhost socket access. |
 | `make test`, `make check` | Full suites requiring localhost socket access. |
 
@@ -240,12 +255,12 @@ lifecycle coverage to avoid a permission prompt.
 
 | Area | Test scope |
 | --- | --- |
-| Catalog, config, and providers | Schema projection, structural budgets, `prefer_post`, `send_tools`, `response_mappings`, pricing descriptions, cache acceptance, alias refresh, pricing retirement, and pinned local catalogs (`src/catalog.rs`, `tests/provider_catalogs.rs`, `tests/config.rs`, `tests/catalog_selection.rs`). |
-| MCP, deployment, and discovery | Listener auth and Host validation, local, remote, and raw authority, manual raw headers (`discovery::raw::tests`, `TRACE` redaction, header-capacity overflow), directory subsets, immutable invocation snapshots, concurrent registration, deferred startup, foreground drain (`tests/foreground_capacity.rs`, `tests/shutdown.rs`, `tests/supervision.rs`). |
-| Payments and managed rotation | Local EIP-3009 and Permit2 signing, cap and asset checks, journal-before-disclosure, narrow structured insufficient-funds traversal, advisory selection, passive hints, atomic `READY` promotion, early rotation, and automatic retirement (`tests/payments.rs`, `tests/managed.rs`, `tests/base.rs`). |
+| Catalog, config, and providers | Schema projection, structural budgets, `prefer_post`, `send_tools`, `response_mappings`, pricing descriptions, cache acceptance, alias refresh, pricing retirement, and pinned local catalogs (`src/catalog.rs`, `tests/provider_catalogs.rs`, `tests/config.rs`, `tests/catalog/catalog_selection.rs`). |
+| MCP, deployment, and discovery | Listener auth and Host validation, local, remote, and raw authority, manual raw headers (`discovery::raw::tests`, `TRACE` redaction, header-capacity overflow), directory subsets, immutable invocation snapshots, concurrent registration, deferred startup, foreground drain (`tests/media/foreground_capacity.rs`, `tests/shutdown.rs`, `tests/supervision.rs`). |
+| Payments and managed rotation | Local EIP-3009 and Permit2 signing, cap and asset checks, journal-before-disclosure, narrow structured insufficient-funds traversal, advisory selection, passive hints, atomic `READY` promotion, early rotation, and automatic retirement (`tests/payments.rs`, `tests/managed.rs`, `tests/funding/base.rs`). |
 | Treasury, Store, and funding | Encrypted persistence, schema-23 preflight, Ironwood-only proposals, offline calculation ownership, publication retries, synthetic proving, deep reorgs, managed refund replacement, and backups (`tests/funding.rs`, `tests/treasury_sync.rs`, `tests/rotation.rs`, [LIFECYCLE.md](../tests/LIFECYCLE.md)). |
 | Network and Tor isolation | Authenticated fake SOCKS, wire-credential correlation, pre-I/O cache race isolation, TLS retry and post-header corruption (`network::tls_retry_tests`), `Retry-After` waits, HTTP and gRPC inactivity, zero-stream-capacity cancellation, relay fallback, and `tests/network_audit.rs` (`tests/network.rs`, `rotation::base::tor_*`). |
-| Output and resource limits | Exact byte bounds, visible rejections and logs, no partial cache writes, no paid retry on oversized bodies, inline image extraction (`tests/download_limits.rs`, `tests/media.rs`, `tests/confidential_errors.rs`). |
+| Output and resource limits | Exact byte bounds, visible rejections and logs, no partial cache writes, no paid retry on oversized bodies, inline image extraction (`tests/download_limits.rs`, `tests/media.rs`, `tests/media/confidential_errors.rs`). |
 | Live runner offline tests | Registry reservations, budget atomicity, lifecycle schema-2 projection, content assertions, report composition, Tor audit interpretation, and preset parity (`tests/integration_preparation.rs`, `tests/live/runner/`). |
 | Documentation, logs, comments, and advisory/error prose | Do not test exact wording. Assert behavior, status codes, redaction, and structured flags instead. |
 

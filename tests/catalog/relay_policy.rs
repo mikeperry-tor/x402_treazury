@@ -206,25 +206,25 @@ fn relay_bootstrap_assets_preserve_complete_primary_catalogs_and_internal_refs()
             "agproxy",
             "agproxy",
             "agproxy-openapi.json",
-            include_str!("../providers/agproxy-openapi.json"),
+            include_str!("../../providers/agproxy-openapi.json"),
         ),
         (
             "horizonpulse",
             "horizonpulse",
             "horizonpulse-openapi.json",
-            include_str!("../providers/horizonpulse-openapi.json"),
+            include_str!("../../providers/horizonpulse-openapi.json"),
         ),
         (
             "curl",
             "curl",
             "openapi.json",
-            include_str!("../providers/curl/openapi.json"),
+            include_str!("../../providers/curl/openapi.json"),
         ),
         (
             "readfetch",
             "readfetch",
             "readfetch-openapi.json",
-            include_str!("../providers/readfetch-openapi.json"),
+            include_str!("../../providers/readfetch-openapi.json"),
         ),
     ] {
         let provider = x402_treazury::providers::get(id).unwrap();
@@ -239,13 +239,13 @@ fn relay_bootstrap_assets_preserve_complete_primary_catalogs_and_internal_refs()
         assert!(Path::new(relative).is_relative());
     }
     let agproxy: Value =
-        serde_json::from_str(include_str!("../providers/agproxy-openapi.json")).unwrap();
+        serde_json::from_str(include_str!("../../providers/agproxy-openapi.json")).unwrap();
     assert!(
         agproxy["paths"]["/x402/proxy"]["post"].is_object(),
         "pin the complete reusable catalog, not just the relay fetch operation"
     );
     let horizon: Value =
-        serde_json::from_str(include_str!("../providers/horizonpulse-openapi.json")).unwrap();
+        serde_json::from_str(include_str!("../../providers/horizonpulse-openapi.json")).unwrap();
     assert!(
         horizon["paths"]["/api/sec/company-facts"]["post"]["requestBody"].is_object(),
         "retain non-relay company-facts request contracts"
@@ -257,7 +257,7 @@ fn relay_bootstrap_assets_preserve_complete_primary_catalogs_and_internal_refs()
             .is_none()
     );
     let readfetch: Value =
-        serde_json::from_str(include_str!("../providers/readfetch-openapi.json")).unwrap();
+        serde_json::from_str(include_str!("../../providers/readfetch-openapi.json")).unwrap();
     assert!(readfetch["paths"]["/v1/fetch"]["post"].is_object());
     assert!(readfetch["paths"]["/v1/text"]["post"].is_object());
     assert!(readfetch["paths"].get("/v1/claims").is_some());

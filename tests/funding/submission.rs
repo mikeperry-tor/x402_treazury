@@ -39,8 +39,7 @@ fn number(tag: u8, n: u64) -> Vec<u8> {
 fn frame(v: Vec<u8>) -> Vec<u8> {
     [vec![0], (v.len() as u32).to_be_bytes().to_vec(), v].concat()
 }
-#[path = "support/zcash_transaction.rs"]
-mod zcash_transaction;
+use crate::zcash_transaction;
 #[derive(Clone)]
 struct Mock {
     tip_unavailable: Arc<AtomicBool>,

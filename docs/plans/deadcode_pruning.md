@@ -571,7 +571,7 @@ Recheck shared names and schemas before implementation.
 | Runtime | [Artifacts](artifact_storage.md) and [subscriptions](deferred/stateless-mcp-subscriptions.md) need output and shutdown ownership. [Cover](deferred/http2_cover_traffic.md) and [Tor reads](deferred/zcash_tor_read_recovery.md) own future transport changes. Update [authentication](openapi_authentication.md) in `A1` as `PaidClient::replace_payer` retires so A02 replaces the client or listener instead of mutating a static signer in place. |
 | Catalogs | Land `P1` before [pricing](custom-pricing-adapters.md) (`CP1`-`CP3`) on shared provider TOMLs (`degenscan.toml`, `daedalus/provider.toml`, `nansen.toml`, `horizonpulse.toml`, and `relayshield.toml`) so `custom-pricing-adapters.md` builds on `[pricing]` instead of legacy `pricing_key` and `pricing_description` shapes; coordinate `P1` with [discovery](discovery_improvements.md) on retaining canonical `recommended_tools` in persisted curated settings; coordinate `P2` with [discovery](discovery_improvements.md) on generated-name selectors and `discovery/curated.rs`, and [authentication](openapi_authentication.md) for catalog assumptions. Leave [polling](deferred/polling_tool_support.md) and [bundles](deferred/coinbase_bundles.md) deferred. |
 | Wallets | Update [seed recovery](seed_based_wallet_recovery.md) in `R1` when removing direct `bip0039` from `Cargo.toml` (noting `bip0039` remains transitive via `zingolib`), and reconcile [sweeping](wallet_merge_sweeping.md), [managed wallets](deferred/managed_wallet_followups.md), and [swap timing](deferred/near_swap_timing_tightening.md) before narrowing APIs or readers. |
-| Tooling | Leave [portability](portability_fixes.md), [release follow-ups](deferred/release_followups.md), [vendor retirement](vendor_retirement.md), [mutation testing](deferred/mutation_testing.md) (pins `--lib discovery::tests::permissions`, `--lib rotation::base::tests`, and `--test payments`), and [live acceptance](deferred/live_integration_acceptance.md) with their owners. Grouping the 54 top-level `tests/*.rs` binaries to reduce Cargo link time is a separate optional build-speed follow-up outside this plan. |
+| Tooling | Leave [portability](portability_fixes.md), [release follow-ups](deferred/release_followups.md), [vendor retirement](vendor_retirement.md), [mutation testing](deferred/mutation_testing.md) (pins `--lib discovery::tests::permissions`, `--lib rotation::base::tests`, and `--test payments`), and [live acceptance](deferred/live_integration_acceptance.md) with their owners. Integration test grouping is separate from this plan. See [test selection](../testing.md#selecting-integration-tests). |
 
 ## T0. Standalone fix for coverage selection
 
@@ -672,7 +672,7 @@ W2, or Q so a supported contract never loses its regression first.
   Keep racing registration and remote-only cases. Share curated record setup
   and deferred deployment relay setup while retaining failure, recovery, and
   warning deduplication.
-- **Providers.** Combine the future-operation loops in `tests/provider_defaults.rs`
+- **Providers.** Combine the future-operation loops in `tests/provider_catalogs/provider_defaults.rs`
   and `tests/provider_catalogs.rs` using provider-specific expectations for
   public GET, POST body routing, and opt-in recommendations. Separate one
   synthetic help behavior from the bundled help availability checks in
@@ -1087,8 +1087,8 @@ standalone `fix(...)` commit before `P1`, aligned with
    pricing tests (`src/catalog/{advertised_tests,description_tests,recommendation_tests}.rs`),
    `tools/providers/update_compare.rs` (`Config { pricing_key: ... }`),
    and remaining test callers (`tests/deployment.rs`,
-   `tests/pricing_inspection.rs`, `tests/credit_pricing.rs`,
-   `tests/provider_catalogs.rs`, `tests/startup_benchmark.rs`,
+   `tests/cli_contracts/pricing_inspection.rs`, `tests/catalog/credit_pricing.rs`,
+   `tests/provider_catalogs.rs`, `tests/deployment/startup_benchmark.rs`,
    `src/deployment/deferred.rs`, `src/payment/hint_tests.rs`, and
    `src/main_tests.rs`) with typed inheritance, rejected `pricing_key` TOML
    input, and distinct amount, unit, and currency cases.
@@ -1275,9 +1275,9 @@ mutate production state.
   unchecked callers bypass superseded-source checks or breaks verified
   replacements; keep the guard boundary explicit (including caller
   `src/rotation/store/scheduling_tests.rs`). For `GrpcSubmission::submit`,
-  `tests/submission.rs` currently relies on the fallback preflight after
+  `tests/funding/submission.rs` currently relies on the fallback preflight after
   consuming `self.ready`; if fallback preflight is removed, migrate
-  `tests/submission.rs` to call `preflight` before each `submit` and fail
+  `tests/funding/submission.rs` to call `preflight` before each `submit` and fail
   closed (`SubmissionOutcome::Unknown`, zero broadcasts) when `ready` is
   absent. Keep durable single-use intent, original transaction bytes and
   identity, checks after awaits, superseded-source reconciliation, and native
@@ -1331,7 +1331,7 @@ mutate production state.
     opening `Treasury`, without moving unrelated integration tests).
 - Remove `ChainQuery.anchor` in `rotation/base.rs` (always empty in Store
   queries, yet participates in `base/shared.rs::Key` equality) and remove the
-  redundant synthetic pool anchor pass in `tests/base.rs`. Verify coalescing
+  redundant synthetic pool anchor pass in `tests/funding/base.rs`. Verify coalescing
   only for equivalent wallet captures and endpoints. Preserve `ChainView` and
   resolution anchors, reorg checks, and independent progress for changed
   captures. Update [architecture](../architecture.md),
@@ -1619,17 +1619,17 @@ Start with `make check-static` for tooling or broad changes and
 `make check-clippy check-compat` for runtime boundaries. Choose focused
 commands below for changed consumers (note `tests/shutdown.rs` is
 `#![cfg(unix)]` and exercises `serve_http_with_signals` only indirectly via the
-compiled binary, and `startup_benchmark` is an opt-in ignored benchmark).
+compiled binary, and `deployment` includes an opt-in ignored startup benchmark).
 Check each filter executes nonzero cases and inspect warnings and negative side
 effects.
 
 ```sh
 make test CARGO_ARGS='--lib'
-make test CARGO_ARGS='--test cli_layout --test cli_contracts --test host_policy --test startup --test supervision --test shutdown --test stdio --test snapshot_boundary --test log_capture --test provider_status'
-make test CARGO_ARGS='--test network --test network_audit --test relay_policy --test relay_shutdown --test payments --test server --test managed --test download_limits --test media --test foreground_capacity --test confidential_errors --test cache_warm --test headers'
-make test CARGO_ARGS='--test config --test provider_catalogs --test provider_defaults --test pricing --test credit_pricing --test pricing_inspection --test catalog_selection --test tool_filters --test provider_contract_repairs --test routing --test deployment --test deployment_provider_updates --test remote_provider_updates --test public_demo_profiles --test socialfetch'
+make test CARGO_ARGS='--test cli_contracts --test startup --test supervision --test shutdown --test snapshot_boundary --test managed_config'
+make test CARGO_ARGS='--test network --test network_audit --test payments --test server --test managed --test download_limits --test media'
+make test CARGO_ARGS='--test config --test provider_catalogs --test catalog --test deployment'
 make test CARGO_ARGS='--example provider_updates'
-make test CARGO_ARGS='--test assignment --test base --test base_failover --test base_failover_tor --test rotation --test funding --test submission --test treasury --test treasury_sync --test wallet_workflow --test wallet_group_preview --test managed_config'
+make test CARGO_ARGS='--test base_failover_tor --test rotation --test funding --test treasury_sync'
 make test CARGO_ARGS='--test integration_preparation'
 ```
 

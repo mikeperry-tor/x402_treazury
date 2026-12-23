@@ -77,7 +77,7 @@ live providers, live settlement, or live Tor.
 ## Reproducible measurement
 
 ```sh
-make test CARGO_ARGS='--test startup_benchmark' TEST_ARGS='--ignored --nocapture'
+make test CARGO_ARGS='--test deployment' TEST_ARGS='startup_benchmark::representative_startup_replay --exact --ignored --nocapture'
 ```
 
 This ignored benchmark runs three synthetic OpenAPI specs across five sources

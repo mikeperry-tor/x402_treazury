@@ -1,5 +1,4 @@
-#[path = "support/log_capture.rs"]
-mod log_capture;
+use crate::log_capture;
 
 #[test]
 #[should_panic(expected = "Isolated log-capture test did not execute successfully")]
@@ -9,7 +8,7 @@ fn empty_child_selection_is_not_reported_as_success() {
 
 #[test]
 fn failing_child_is_not_reported_as_success() {
-    const NAME: &str = "failing_child_is_not_reported_as_success";
+    const NAME: &str = "log_capture_tests::failing_child_is_not_reported_as_success";
     if std::env::var("TREAZURY_LOG_CAPTURE_CHILD").as_deref() == Ok(NAME) {
         panic!("intentional log-capture child failure");
     }

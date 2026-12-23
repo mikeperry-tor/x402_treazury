@@ -54,7 +54,7 @@ async fn research_source(source: &str, schema: &str) -> Vec<Inventory> {
 
 #[tokio::test]
 async fn otto_removed_generative_routes_preserve_remaining_research_destinations() {
-    let doc = include_str!("fixtures/otto_routing_openapi.json");
+    let doc = include_str!("../fixtures/otto_routing_openapi.json");
     let parsed: Value = serde_json::from_str(doc).unwrap();
     assert!(parsed["paths"].get("/generate-meme").is_none());
     assert!(parsed["paths"].get("/video-gen").is_none());
@@ -88,8 +88,11 @@ async fn otto_removed_generative_routes_preserve_remaining_research_destinations
 
 #[tokio::test]
 async fn agproxy_selects_only_raw_fetch_on_web() {
-    let inventory =
-        research_source("agproxy", include_str!("../providers/agproxy-openapi.json")).await;
+    let inventory = research_source(
+        "agproxy",
+        include_str!("../../providers/agproxy-openapi.json"),
+    )
+    .await;
     assert_eq!(inventory.len(), 1);
     assert_eq!(inventory[0].server, "web");
     let names: BTreeSet<_> = inventory[0]
@@ -170,7 +173,7 @@ async fn repaired_csv_weather_and_post_utilities_preserve_research_desk_distribu
 async fn authored_market_groundwater_and_history_additions_have_intended_destinations() {
     let apex = research_source(
         "apexfaucet",
-        include_str!("../providers/apexfaucet-openapi.json"),
+        include_str!("../../providers/apexfaucet-openapi.json"),
     )
     .await;
     let finance = apex
@@ -194,7 +197,7 @@ async fn authored_market_groundwater_and_history_additions_have_intended_destina
             .flat_map(|server| &server.tools)
             .any(|entry| entry.tool.path == "/api/x402/pay-safe-credits")
     );
-    let locus = research_source("locus", include_str!("../providers/locus/openapi.json")).await;
+    let locus = research_source("locus", include_str!("../../providers/locus/openapi.json")).await;
     let property = locus
         .iter()
         .find(|server| server.server == "property")
@@ -211,8 +214,11 @@ async fn authored_market_groundwater_and_history_additions_have_intended_destina
             .iter()
             .any(|entry| entry.tool.name == "locus_locus_before_you_sign_dossier")
     );
-    let straits =
-        research_source("straits", include_str!("../providers/straits/openapi.json")).await;
+    let straits = research_source(
+        "straits",
+        include_str!("../../providers/straits/openapi.json"),
+    )
+    .await;
     let world = straits
         .iter()
         .find(|server| server.server == "world")

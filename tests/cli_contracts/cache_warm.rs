@@ -1,8 +1,6 @@
 //! Explicit direct warming in a separate process, with no wallet keys or paid I/O.
-#[path = "support/tls.rs"]
-mod tls;
+use crate::tls;
 use axum::serve::Listener as _;
-use x402_treazury::network;
 const FIXTURE_CA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tls/ca.pem");
 use axum::{
     Router,

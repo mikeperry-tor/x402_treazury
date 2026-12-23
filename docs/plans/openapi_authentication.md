@@ -334,7 +334,7 @@ explicit simplification/disposition decisions under the complexity guide. Genera
 reports stay under ignored `target/`; helper extraction alone is not simplification.
 
 Run focused tests through Makefile entrypoints first, selecting socket-capable
-execution before localhost fixtures. Likely owners include `tests/headers.rs`,
+execution before localhost fixtures. Likely owners include `tests/catalog/headers.rs`,
 `tests/config.rs`, `tests/managed_config.rs`, `tests/network_audit.rs`, payment and
 rotation module tests, and discovery raw-call tests. Select exact test names after
 implementation and verify nonzero counts, forbidden side effects and test wiring.
