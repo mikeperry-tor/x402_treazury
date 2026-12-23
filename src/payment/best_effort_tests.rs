@@ -899,6 +899,16 @@ async fn v1_receipts_govern_traversal_and_preserve_each_authorization() {
     }
 }
 #[tokio::test]
+async fn signed_insufficient_funds_does_not_replay_other_methods() {
+    for method in ["PUT", "PATCH", "DELETE"] {
+        let (success, signed, requests, _) = run(method, Wire::Settlement, 1).await;
+        assert!(!success);
+        assert_eq!(signed.len(), 1);
+        assert_eq!(requests.len(), 2);
+    }
+}
+
+#[tokio::test]
 async fn insufficient_funds_traverses_once_with_original_get_and_post_and_isolated_challenges() {
     for method in ["GET", "POST"] {
         for wire in [Wire::Verification, Wire::Settlement] {

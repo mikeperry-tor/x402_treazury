@@ -835,7 +835,7 @@ impl PaidClient {
         failed: String,
         status: reqwest::StatusCode,
         cost: alloy_primitives::U256,
-        private: bool,
+        policy: &ChallengePolicy<'_>,
     ) -> Result<crate::rotation::manager::PaymentCandidateHandle> {
         use crate::rotation::store::HealthTrigger;
         // Retain this rejection only on local exits before the next exchange.
@@ -845,11 +845,16 @@ impl PaidClient {
         };
         retry.rejected.push(failed.clone());
         let _ = retry.pool.note_insufficient(failed.clone()).await;
-        if private {
+        if policy.private {
             self.report_funding_outage(retry.rejected.clone(), HealthTrigger::Exhausted)
                 .await;
             return Err(anyhow::Error::new(PrivatePayerHandoff).context(rejected));
         }
+        ensure!(
+            policy.payer_fallback,
+            anyhow::anyhow!("insufficient_funds: this method cannot be retried after signing")
+                .context(rejected)
+        );
         retry.attempted.push(failed);
         let next = retry
             .pool
@@ -872,7 +877,7 @@ impl PaidClient {
         retry: &mut ManagedRetryState<'_>,
         failed_wallet: String,
         error: anyhow::Error,
-        signer_fallback: bool,
+        payer_fallback: bool,
         observed_price: Option<&crate::output::ObservedPrice>,
         challenge_facts: ResponseFacts,
     ) -> Result<crate::rotation::manager::PaymentCandidateHandle> {
@@ -880,7 +885,7 @@ impl PaidClient {
         let Some(reason) = error.downcast_ref::<WalletSignerFailure>() else {
             return Err(error);
         };
-        if !signer_fallback {
+        if !payer_fallback {
             self.report_funding_outage(retry.rejected.clone(), HealthTrigger::DamagedSigner)
                 .await;
             return Err(error);
@@ -934,7 +939,7 @@ struct ChallengeStage {
 struct ChallengePolicy<'a> {
     private: bool,
     unsigned_only: bool,
-    signer_fallback: bool,
+    payer_fallback: bool,
     progress: &'a SubmissionProgress,
     operation: Option<crate::pricing::runtime::OperationKey>,
     observed_price: &'a mut Option<crate::output::ObservedPrice>,
@@ -948,7 +953,7 @@ impl PaidClient {
         attempt_capacity: &mut Vec<crate::network::DiscoveryPermit>,
         retry_state: Option<&mut ManagedRetryState<'_>>,
         candidate: Option<crate::rotation::manager::PaymentCandidateHandle>,
-        policy: ChallengePolicy<'_>,
+        mut policy: ChallengePolicy<'_>,
     ) -> Result<ChallengeOutcome> {
         diagnostics::stage("challenge_preparation");
         if policy.unsigned_only {
@@ -1010,7 +1015,7 @@ impl PaidClient {
                 crate::rotation::manager::AdmissionObservation {
                     observed_price: Some(&mut *policy.observed_price),
                     progress: policy.progress,
-                    hint: policy.operation.zip(stage.receipt),
+                    hint: policy.operation.take().zip(stage.receipt),
                     promotion: Some((&stage.selected, &stage.transport)),
                     through: retry_state.through,
                     attempted: &retry_state.attempted,
@@ -1040,7 +1045,7 @@ impl PaidClient {
                             failed_wallet,
                             status,
                             cost,
-                            policy.private,
+                            &policy,
                         )
                         .await?;
                     return Ok(ChallengeOutcome::Retry {
@@ -1078,7 +1083,7 @@ impl PaidClient {
                         retry_state,
                         failed_wallet,
                         error,
-                        policy.signer_fallback,
+                        policy.payer_fallback,
                         policy.observed_price.as_ref(),
                         challenge_facts,
                     )
@@ -1132,7 +1137,7 @@ impl PaidClient {
         let mut paid_submission = false;
         let mut extensions_omitted = false;
         // Each new payer must get its own challenge on its own transport.
-        let signer_fallback =
+        let payer_fallback =
             !private && matches!(request.method().as_str(), "GET" | "HEAD" | "POST");
         let mut candidate = match &self.managed {
             Some(pool) if !unsigned_only => {
@@ -1200,7 +1205,7 @@ impl PaidClient {
                         ChallengePolicy {
                             private,
                             unsigned_only,
-                            signer_fallback,
+                            payer_fallback,
                             progress,
                             operation: operation.clone(),
                             observed_price,

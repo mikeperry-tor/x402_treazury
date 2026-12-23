@@ -413,15 +413,18 @@ groups).
 
 ## Payment reconciliation
 
-- **Insufficient-funds traversal:** Managed `PaidClient` calls may try each
-  remaining eligible wallet once only after a signed attempt receives a pinned
+- **Insufficient-funds traversal:** For unrestricted `GET`, `HEAD`, and
+  eligible x402 `POST` calls, a managed client may try each remaining
+  eligible wallet once only after a signed attempt receives a pinned
   structured insufficient-funds `402` response (`PAYMENT-REQUIRED` with exact
   `error: insufficient_funds` or failed `PAYMENT-RESPONSE` with that exact
   `errorReason`). Each attempt uses that wallet's own transport and fresh
   challenge; all prior signed authorizations remain potentially chargeable.
   Settlement receipts (`PAYMENT-RESPONSE` and `X-PAYMENT-RESPONSE`) take
   precedence over simultaneous challenges. The client does not retry if a
-  protocol header or a JSON field used for this decision appears twice.
+  protocol header repeats or the record used for the decision contains
+  duplicate JSON keys. Other methods still request balance reconciliation
+  after a recognized rejection.
   Other HTTP errors, transport errors, malformed replies, and
   successful responses never trigger another wallet attempt.
 - **Canonical Base proofs (`rotation/base.rs`):** Verify chain ID, the
