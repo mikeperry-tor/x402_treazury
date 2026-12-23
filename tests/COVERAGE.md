@@ -56,8 +56,10 @@ codec coverage.
   proving, codec, and consensus selections stay at 1 thread. Condition runs
   publish separately to `target/coverage-condition` and
   `target/coverage-condition-financial`. The financial supplement runs proving,
-  balances, fee preview, SDK notes, and native outputs (1 thread each), lifecycle (`TEST_THREADS`), and codec isolation (1 thread)
-  sequentially under `zcash-testutils` (asserting nonzero tests per filter).
+  balances, fee preview, SDK notes, and native outputs with one thread each.
+  Lifecycle uses `TEST_THREADS` and codec isolation uses one thread. The
+  selections run sequentially under `zcash-testutils`. Each filter must run
+  at least one passing test.
   Keep selections identical across baseline and final runs. Because
   `tools/protoc` uses a sibling target directory, application Cargo initializes
   the coverage target root first.

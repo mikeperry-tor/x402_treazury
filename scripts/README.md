@@ -101,10 +101,10 @@ state).
 - **Combined `make check` flow:** Runs static, tooling, complexity, and
   provenance checks; `check-clippy`; `check-compat`; `check-default-remaining`
   (deriving remaining targets from locked Cargo metadata so the four compat
-  targets run once); and then `zcash-testutils` proving, balances, fee preview, SDK notes,
-  native outputs (1 thread each), lifecycle
-  (`TEST_THREADS`, default 8), and codec (1 thread) with
-  `CARGO_PROFILE_TEST_OPT_LEVEL=2` reusing the shared `target/debug`
+  targets run once). The `zcash-testutils` stages then run proving, balances,
+  fee preview, SDK notes, and native outputs with one thread each. Lifecycle
+  uses `TEST_THREADS` (default 8) and codec uses one thread. These stages use
+  `CARGO_PROFILE_TEST_OPT_LEVEL=2` and reuse the shared `target/debug`
   dependencies.
 - **CI stage wrapper (`scripts/ci-stage.sh CHECK_STAGE`):** Runs one of the
   seven stages, streams combined output, writes logs, elapsed seconds, and exit

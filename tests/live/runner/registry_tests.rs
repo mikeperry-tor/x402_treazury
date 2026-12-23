@@ -1286,7 +1286,6 @@ fn unsigned_dependency() -> Fixture {
     f.manifest.cases[0].reserve_usdc = "0".into();
     let mut next = f.manifest.cases[0].clone();
     next.id = "next".into();
-
     f.manifest.cases.push(next);
     f.manifest.phases[0].pools.clear();
     f.manifest.phases[0].scenario = crate::manifest::Scenario::Unsigned {};

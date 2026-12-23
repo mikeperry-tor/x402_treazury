@@ -281,22 +281,22 @@ mod tests {
     }
 
     fn check_request(case: &crate::manifest::Case, legacy: &Value) {
-            if matches!(case.id.as_str(), "sweep_arkham" | "sweep_agentfund") {
-                assert_eq!(
-                    case.arguments
-                        .keys()
-                        .map(String::as_str)
-                        .collect::<Vec<_>>(),
-                    ["body"]
-                );
-                assert_eq!(&case.arguments["body"], &legacy["arguments"]);
-            } else {
-                assert_eq!(
-                    serde_json::to_value(&case.arguments).unwrap(),
-                    serde_json::to_value(&legacy["arguments"]).unwrap()
-                );
-            }
-            assert_eq!(case.tool, legacy["tool"].as_str().unwrap());
-            assert_eq!(case.reserve_usdc, legacy["reserve_usdc"].as_str().unwrap());
+        if matches!(case.id.as_str(), "sweep_arkham" | "sweep_agentfund") {
+            assert_eq!(
+                case.arguments
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                ["body"]
+            );
+            assert_eq!(&case.arguments["body"], &legacy["arguments"]);
+        } else {
+            assert_eq!(
+                serde_json::to_value(&case.arguments).unwrap(),
+                serde_json::to_value(&legacy["arguments"]).unwrap()
+            );
+        }
+        assert_eq!(case.tool, legacy["tool"].as_str().unwrap());
+        assert_eq!(case.reserve_usdc, legacy["reserve_usdc"].as_str().unwrap());
     }
 }

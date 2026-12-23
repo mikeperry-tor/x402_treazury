@@ -1,8 +1,8 @@
 # Dead code and compatibility pruning before release
 
-**Status** - T0 through A1 and the I1a review are complete on
-`deadcode_pruning`. I1b awaits manual cross-LLM review of the clean commits
-through `d744ef87`. P0 has not started.
+**Status** - T0 through A1 and both I1 cross-LLM reviews are complete on
+`deadcode_pruning`. I1b awaits user confirmation after the diagnostic fix
+and evidence update. P0 has not started.
 The audit and implementation baseline is
 `46a550b5520437b80c9b6f2a02d9409ac59d32cb`.
 
@@ -43,8 +43,10 @@ Update the table in place after each boundary or at handoff.
 | [R1](#r1-remove-impossible-dispatch-and-obsolete-diagnostics) | CLI dispatch, scripts, and unused deps | `d6d3f434` | Static, Clippy, compatibility, and CLI | Clean | Done |
 | [R2](#r2-simplify-unsigned-transport-choices) | Unsigned transport and fallback | `748f72ec` | Clippy, compatibility, library, network, and complexity | Clean | Done |
 | [A1](#a1-adopt-internal-only-librs-and-prune-server-and-payment-paths) | Internal-only lib.rs and dead server or payment paths | `d1c82912` | Static, Clippy, compatibility, focused suites, proving, and complexity | Clean | Done |
-| I1a | Pause: pre-squash cross-LLM fixup review (T0 through A1) | `46a550b5..d744ef87` | I1 checks below | Local and manual reviews complete | Done |
-| I1b | Pause: post-squash cross-LLM clean-branch review (T0 through A1) | `46a550b5..d744ef87` | I1 checks below | Local clean, manual pending | In progress |
+| I1a | Pause: pre-squash cross-LLM fixup review (T0 through A1) | `d744ef87` | I1 checks below | Local and manual reviews complete | Done |
+| I1b | Pause: post-squash cross-LLM clean-branch review (T0 through A1) | `46a550b5..d1c82912`, checkpoint `59d88aa9` | I1 checks below | Manual review complete, confirmation pending | In progress |
+| I1b follow-up | Retain status on interrupted bodies | `5808b3ce` | 1,829 passed, 32 ignored | Clean | Done |
+| I1b follow-up | Distinguish oversized challenges | `9f75ead0` | 202 passed, 7 ignored | Clean | Done |
 | [P0](#p0-standalone-fix-for-source-refresh-scope) | Validate saved scope before refresh I/O | - | Pending | Exact SHA | Pending |
 | [P1](#p1-normalize-pricing-once) | Pricing declarations, clean break, and DTO | - | Pending | Exact SHA | Pending |
 | [P2](#p2-simplify-names-only-where-bindings-survive) | Selectors, overrides, and saved sources | - | Pending | Exact SHA | Pending |
@@ -64,9 +66,9 @@ Update the table in place after each boundary or at handoff.
 
 #### Open findings and next action
 
-- **Next action** - Run the I1b cross-LLM review on the clean range
-  `46a550b5..d744ef87`. Resolve any material findings and confirm the
-  result with the user before P0.
+- **Next action** - Confirm the I1b follow-up with the user before P0.
+  The clean implementation ends at `d1c82912`. The manual review included
+  the I1a checkpoint `d744ef87` and I1b handoff `59d88aa9`.
 
 #### I1 review summary
 
@@ -80,25 +82,36 @@ Update the table in place after each boundary or at handoff.
   default mode and verify that failed runs preserve the previous report.
 - **T1** - Isolated child checks require a passing summary or a dedicated
   exit code for the atomic payment crash fixture. Log capture checks the
-  same anchored summary inline. Keep the TCP and Unix
-  SOCKS loops separate for their binding, cancellation, and cleanup rules.
+  same anchored summary inline. Keep the TCP and Unix SOCKS loops separate
+  for their binding, cancellation, and cleanup rules.
 - **T2** - Restored the missing metadata key case through Make. The mixed
   offer test covers cap, asset, and network rejection. Advisory preparation
-  checks the saved payer and balance after reopen. Ordinary providers cover
+  checks the saved payer and balance after reopen. Provider tests cover
   catalog arrivals inside and outside naming anchors. Bundled offline help
   and synthetic routing cover the former combined help case. Three optimized
-  birthday cases passed.
+  birthday cases passed (see `target/pruning-t2c.log`).
 - **R1** - Keep the analyzer and grammar adapters. The isolated Git trial at
   `50f61cd7` fetched unrelated submodules and stopped before lockfile
   generation completed. Five additional Git sources would require separate
   provenance checks. Native parser parity remains unverified.
-- **R2 and A1** - The unsigned retry closure was the sole complexity warning.
-  Its CogC/CycC fell from 27/22 to 23/21 and its parent from 36/39 to 32/37.
-  Keep resource release and authority checks together. The HTTP loop fell
-  from 5/10 to 1/5. Managed admission stayed at 17/39. Static clients keep
-  their own signers. The concurrent payment test now fails if the clients
-  exchange identities, even when both expected signers appear. External
-  pricing tests observe enrichment without storing a duplicate source URL.
+- **R2 and A1** - The `acquisition::run` closure in
+  `PaidClient::unsigned_stage` was the only unmatched complexity warning.
+  Its CogC/CycC fell from 27/22 to 23/21 and the parent fell from 36/39
+  to 32/37. Release the response, cover lease, and capacity before waiting
+  and rechecking retry authority. The relay capacity and Tor wait cases in
+  `src/payment/relay_retry_tests.rs` and `src/payment/tor_wait_tests.rs`
+  exercise this ordering. `src/network/tls_retry_tests.rs` checks the
+  unsigned TLS retry boundary.
+  `PaidClient::execute_response_owned` fell from 34/48 to 34/47 and
+  `ManagedPool::pay_with_cover_observed` stayed at 17/39. Keep signer
+  selection and journal ownership together through cancellation. See
+  `src/payment/best_effort_tests.rs` and
+  `src/rotation/manager/ownership_tests.rs`. The HTTP loop moved from
+  `serve_http_inner` (5/10) to `serve_http_with_signals` (1/5).
+  `tests/shutdown.rs` checks disconnect, graceful drain, and forced exit.
+  Static clients keep their own signers. The concurrent payment test fails
+  if clients exchange identities. External pricing tests observe enrichment
+  without storing a duplicate source URL.
 - **Validation** - Rust 1.100.1, `make check-static COMPLEXITY_BASE_REF=46a550b`,
   `make check-clippy` with `zcash-regtest`, and `make check-compat` passed.
   The default `make test` selections and compatibility suite passed 2,284
@@ -108,10 +121,23 @@ Update the table in place after each boundary or at handoff.
   At test optimization level 2, `make check-proving` ran 4 proving,
   4 balances, 5 fee preview, 4 SDK notes, and 2 native output cases with
   `zcash-testutils`. The optimized store death regression also passed.
-  After squashing, the T0 coverage fixtures, Clippy, 32 compatibility
-  cases, 89 qualification cases, and 253 integration preparation cases
-  passed again. The repeated tests are included in the totals above.
-  See `target/pruning-i1b*.log` and `target/complexity/report.md`.
+  See `target/pruning-i1b.log` and `target/pruning-i1b-final.log` for
+  pre-squash checks. After squashing, Clippy, 32 compatibility cases,
+  89 qualification cases, and 253 integration preparation cases passed
+  again (`target/pruning-i1b-clean.log`). The totals count each case once.
+  The T0 fixture also ran separately against `69b4a51d`.
+- **I1b follow-up** - An interrupted unsigned challenge lost its HTTP status
+  before the fix. The regression now checks the origin and relay statuses,
+  attempt counts, and absence of signatures. Clippy, compatibility, the
+  library, and focused integrations passed (`target/pruning-diag-check.log`).
+  At `5808b3ce`, `make check-static` repeated the coverage fixtures and the
+  complexity comparison against `46a550b5` with clean tracked inputs.
+  See `target/pruning-diag-static.log` and
+  `target/complexity-runs/20261223T002538Z-fbea8650/report.md`.
+  A separate regression caught a misleading rejection message for an
+  oversized unsigned challenge. After the fix, Clippy, compatibility,
+  payment, managed wallet, and download limit checks passed
+  (`target/pruning-limit-check.log`).
   Validation used local fixtures. Full coverage collection, live-funded
   qualification, live Tor, and Docker consensus remain outside this run.
 

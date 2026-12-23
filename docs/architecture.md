@@ -194,11 +194,11 @@ sticky session required) and stdio for standalone providers.
   chargeable or uncertain write calls. If the response body fails after
   headers arrive, diagnostics retain the status from that exchange. An
   interrupted or oversized unsigned 402 challenge does not establish payment
-  rejection. Errors identify any exceeded limit and warn about previous
-  authorizations that may charge. Internal error chains retain sanitized
-  upstream context and payment receipt error fields (`errorReason` and
-  `errorMessage`), while logs emit only fixed safe categories without upstream
-  prose.
+  rejection. Errors identify any exceeded limit and advise against repeating
+  the call if an earlier authorization may charge. Internal error chains
+  retain sanitized upstream context and payment receipt error fields
+  (`errorReason` and `errorMessage`). Logs emit only fixed safe categories
+  without upstream prose.
 
 ## Financial and network ownership
 

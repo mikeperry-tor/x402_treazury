@@ -357,8 +357,8 @@ impl ManagedPool {
                 .await
                 .context(facts)?;
             // Complete the owned request before accepting financial liability.
-            // Direct Rust callers can supply a full HTTP header map; inserting
-            // the actual version's signature is the only capacity check needed.
+            // The header map may be full. Inserting the selected version's
+            // signature checks capacity before admission.
             let header = if offer.version == 1 {
                 "x-payment"
             } else {

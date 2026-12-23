@@ -485,8 +485,8 @@ pub fn http_app_with_auth(server: Server, token: Option<String>) -> Result<axum:
 
 pub const FORCE_SHUTDOWN_MESSAGE: &str = "forced shutdown; unfinished paid operations may have unknown outcomes; reservations remain for recovery";
 
-/// Only explicit operator force requests may bypass process teardown. Library
-/// callers receive this marker; the executable exits without joining workers.
+/// Only explicit operator force requests may bypass process teardown.
+/// The executable handles this marker by exiting without joining workers.
 #[derive(Debug)]
 pub struct ForcedShutdown;
 impl std::fmt::Display for ForcedShutdown {
