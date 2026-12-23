@@ -320,10 +320,15 @@ registrations. Startup leaves incompatible data in place.
    remain at the original path.
 3. To recover registrations, inspect a working copy of the archive with
    `SELECT json FROM snapshot WHERE id=1`. Preserve owners, revisions,
-   selectors, and tombstones when repairing a copy. Keep exclusions on original
-   uncollapsed names, which still participate in filtering. Otherwise re-register
-   each wanted source, including unrelated generic sources. Starting with
-   an empty registry leaves all previous registrations out of service.
+   selectors, and tombstones when repairing a copy. Keep `include_tools` and
+   `exclude_tools` in `candidate.selection` for generic sources, using
+   names under `dyn_<name>__`. For bundled sources, keep these fields in
+   `candidate.provider.settings` with canonical provider names. Filtering
+   runs before the bundled tools receive the registration prefix.
+   Keep exclusions on original uncollapsed names.
+   If you skip the repair, re-register each wanted source, including
+   unrelated generic sources. Starting with an empty registry leaves all
+   previous registrations out of service.
 
 ## Persistence and operator maintenance
 
