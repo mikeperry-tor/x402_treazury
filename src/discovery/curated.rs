@@ -1,4 +1,5 @@
 //! Accepted provider contracts, independent of the currently shipped bundle.
+mod persisted;
 use crate::catalog::{self, Config};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -8,6 +9,7 @@ use serde_json::Value;
 #[serde(deny_unknown_fields)]
 pub struct AcceptedProvider {
     pub id: String,
+    #[serde(with = "persisted")]
     pub settings: Config,
 }
 

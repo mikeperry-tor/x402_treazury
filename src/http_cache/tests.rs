@@ -204,6 +204,50 @@ async fn catalog(url: &str, cfg: &Config) -> Result<serde_json::Value> {
     cfg.spec = url.to_owned();
     catalog::load_and_commit_json_discovery(&cfg, crate::network::global()).await
 }
+#[test]
+fn legacy_revision_keeps_pricing_named_overrides_intact() {
+    let cfg = Config {
+        overrides: serde_json::json!({"pricing": {"description": "Quote"}}),
+        ..Default::default()
+    };
+    let legacy = serde_json::to_string(&cfg)
+        .unwrap()
+        .replace(r#""overrides":"#, r#""pricing_key":null,"overrides":"#);
+    assert_eq!(
+        pre_migration_revision(&cfg),
+        alloy_primitives::hex::encode(Sha256::digest(legacy.as_bytes()))
+    );
+}
+
+#[tokio::test]
+async fn pricing_migration_reacquires_a_fresh_direct_catalog_and_retires_prices() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, origin, task) = fixture().await;
+    let mut cfg = config(dir.path());
+    cfg.spec = url.clone();
+    cfg.cache_revision = Some(pre_migration_revision(&cfg));
+    catalog(&url, &cfg).await.unwrap();
+    catalog(&url, &cfg).await.unwrap();
+    assert_eq!(origin.lock().unwrap().calls.len(), 1);
+    let slot = Slot::new(&cfg, &url, "catalog", cfg.max_spec_bytes).unwrap();
+    let hints = slot.read().await.unwrap().hints.unwrap();
+    let key = hints.operation("GET", "/read");
+    key.learn(
+        alloy_primitives::U256::from(9),
+        crate::pricing::runtime::received().unwrap(),
+    );
+    assert!(key.get().is_some());
+    cfg.cache_revision = None;
+    for _ in 0..2 {
+        assert_eq!(catalog(&url, &cfg).await.unwrap()["value"], 1);
+    }
+    assert!(key.get().is_none());
+    let calls = &origin.lock().unwrap().calls;
+    assert_eq!(calls.len(), 2);
+    assert!(!calls[1].contains_key("if-none-match"));
+    task.abort();
+}
+
 #[tokio::test]
 async fn catalogs_survive_reopen_revalidate_replace_and_never_serve_stale_errors() {
     let dir = tempfile::tempdir().unwrap();

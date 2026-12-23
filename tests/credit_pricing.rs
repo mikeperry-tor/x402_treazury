@@ -12,7 +12,7 @@ fn tariff() -> Value {
 }
 fn tools(metadata: Value) -> Vec<catalog::ToolSpec> {
     let cfg = Config {
-        pricing_key: Some("credits_text".into()),
+        pricing: Some(Config::catalog_pricing("credits_text").unwrap()),
         credit_pricing: Some(CreditPricing {
             credit_cost_key: "credit_tariff".into(),
             usdc_per_credit: "0.014".into(),

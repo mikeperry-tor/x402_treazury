@@ -1052,4 +1052,18 @@ impl Slot {
 }
 
 #[cfg(test)]
+pub(crate) fn pre_migration_revision(cfg: &crate::catalog::Config) -> String {
+    let settings = serde_json::to_string(cfg).unwrap();
+    // The old nullable key followed exclude_tags, before optional pricing tables.
+    // Overrides can themselves contain tools named pricing or credit_pricing.
+    let anchor = format!(
+        r#""exclude_tags":{}"#,
+        serde_json::to_string(&cfg.exclude_tags).unwrap()
+    );
+    let previous = settings.replacen(&anchor, &format!(r#"{anchor},"pricing_key":null"#), 1);
+    assert_ne!(settings, previous);
+    alloy_primitives::hex::encode(Sha256::digest(previous.as_bytes()))
+}
+
+#[cfg(test)]
 mod price_tests;

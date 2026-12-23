@@ -101,7 +101,6 @@ struct Provider {
     config: Option<Config>,
     inputs: Vec<Read>,
     asset: Option<Read>,
-    #[serde(default)]
     pricing: Vec<Read>,
     evidence: Option<Evidence>,
     outcome: String,
@@ -283,11 +282,11 @@ async fn capture_provider(
     // The configured external pricing document is the provider's own authority.
     // Pricing evidence is advisory, so it stays out of the schema-affecting inputs.
     let mut pricing = vec![];
-    if let Ok(Some(configured)) = cfg.effective_pricing()
+    if let Some(configured) = &cfg.pricing
         && configured.source != "catalog"
     {
         pricing.push(pending_read(&Source {
-            url: configured.source,
+            url: configured.source.clone(),
             purpose: "pricing".into(),
         }));
     }

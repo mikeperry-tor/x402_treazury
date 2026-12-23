@@ -410,3 +410,187 @@ async fn saved_names_must_be_unambiguous_and_live_ids_take_precedence() {
     assert_eq!(std::fs::read(&file).unwrap(), before_repeat);
     assert!(!read_records(&file).records[&collision_id].removed);
 }
+
+#[test]
+fn v1_provider_defaults_are_independent_of_runtime_settings() {
+    let minimal = json!({"id":"example","settings":{"spec":"schema.json"}});
+    let mut provider: AcceptedProvider = serde_json::from_value(minimal.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&provider).unwrap(), minimal);
+    let settings = &mut provider.settings;
+    assert_eq!(settings.overrides, json!({}));
+    assert!(
+        settings.prefer_post && !settings.http_cache_enabled && !settings.use_recommended_tools
+    );
+    assert_eq!(
+        (
+            settings.max_response_bytes,
+            settings.max_help_bytes,
+            settings.max_spec_bytes
+        ),
+        (16777216, 4194304, 33554432)
+    );
+    assert_eq!(
+        settings.catalog_cache_ttl_seconds,
+        crate::catalog::CacheLifetime::Indefinite
+    );
+    let limits = &settings.image_limits;
+    assert_eq!(
+        (
+            limits.max_image_bytes,
+            limits.max_total_bytes,
+            limits.max_images
+        ),
+        (4194304, 8388608, 4)
+    );
+
+    // A future runtime default of six images still needs an explicit v1 value.
+    settings.image_limits.max_images = 6;
+    settings.prefer_post = false;
+    settings.max_spec_bytes = 42;
+    let saved = serde_json::to_value(&provider).unwrap();
+    assert_eq!(
+        saved["settings"],
+        json!({"spec":"schema.json","image_limits":{"max_images":6},"prefer_post":false,"max_spec_bytes":42})
+    );
+    let restored: AcceptedProvider = serde_json::from_value(saved).unwrap();
+    assert_eq!(restored.settings.image_limits.max_images, 6);
+
+    let full = json!({"id":"example","settings":{"spec":"schema.json",
+    "pricing":{"source":"catalog","format":"payment-info"},
+    "credit_pricing":{"credit_cost_key":"cost","usdc_per_credit":"1"},
+    "response_mappings":{"read":{"images":[{"pointer":"/image"}]}}}});
+    let decoded: AcceptedProvider = serde_json::from_value(full.clone()).unwrap();
+    assert!(!decoded.settings.pricing.as_ref().unwrap().usd_as_usdc);
+    assert!(matches!(
+        decoded.settings.response_mappings["read"].images[0].encoding,
+        crate::output::ImageEncoding::Base64
+    ));
+    assert_eq!(serde_json::to_value(decoded).unwrap(), full);
+    for path in [
+        "",
+        "/pricing",
+        "/credit_pricing",
+        "/response_mappings/read",
+        "/response_mappings/read/images/0",
+    ] {
+        let mut invalid = full.clone();
+        invalid["settings"].pointer_mut(path).unwrap()["unknown"] = true.into();
+        assert!(serde_json::from_value::<AcceptedProvider>(invalid).is_err());
+    }
+    for shipped in crate::providers::all() {
+        let original = AcceptedProvider::current(shipped.id).unwrap();
+        let saved = serde_json::to_vec(&original).unwrap();
+        let restored: AcceptedProvider = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(
+            serde_json::to_value(original.settings).unwrap(),
+            serde_json::to_value(restored.settings).unwrap(),
+            "{}",
+            shipped.id
+        );
+    }
+    for unprepared in [
+        crate::catalog::Config {
+            spec: "schema.json".into(),
+            http_cache_enabled: true,
+            ..Default::default()
+        },
+        crate::catalog::Config {
+            spec: "schema.json".into(),
+            http_cache_enabled: false,
+            use_recommended_tools: true,
+            ..Default::default()
+        },
+        crate::catalog::Config {
+            spec: "schema.json".into(),
+            http_cache_enabled: false,
+            cover_traffic: Some(crate::cover::example_config()),
+            ..Default::default()
+        },
+    ] {
+        let provider = AcceptedProvider {
+            id: "example".into(),
+            settings: unprepared,
+        };
+        assert!(serde_json::to_value(&provider).is_err());
+    }
+}
+
+#[tokio::test]
+async fn mixed_v1_registry_restores_accepted_settings_and_selectors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("writer.sqlite");
+    let mut records = serde_json::Map::new();
+    for (n, name) in [
+        (1, "curated"),
+        (2, "generic"),
+        (3, "disabled"),
+        (4, "removed"),
+    ] {
+        let id = Uuid::from_u128(n).to_string();
+        let mut candidate = json!({"name":name,"lifetime":"persistent"});
+        if n == 1 {
+            candidate["provider"] = json!({"id":"fixture","settings":{"spec":"local.json","recommended_tools":["fixture_read"],"exclude_tools":["fixture_write"]}});
+        } else {
+            candidate["spec_url"] = json!(format!("https://api.example.com/{name}.json"));
+            candidate["selection"] = json!({"exclude_tools":[format!("dyn_{name}__write")]});
+        }
+        let document = if n == 4 {
+            String::new()
+        } else {
+            spec().to_string()
+        };
+        records.insert(id.clone(),json!({"id":id,"owner":"writer","targets":["writer"],"revision":n+4,
+        "format":1,"candidate":candidate,"hash":hash(document.as_bytes()),"document":document,
+        "accepted_at":1,"updated_at":2,"removed":n==4,"disabled":if n==3 {Some("invalid_source_name")}else{None}}));
+    }
+    let id = |n| Uuid::from_u128(n).to_string();
+    records[&id(3)]["candidate"]["name"] = "invalid name".into();
+    let vector = json!({"generation":17,"records":records});
+    let mut invalid = vector.clone();
+    invalid["records"][id(1)]["candidate"]["provider"]["settings"]["image_limits"] =
+        json!({"unknown":true});
+    assert!(serde_json::from_value::<State>(invalid).is_err());
+    let state: State = serde_json::from_value(vector).unwrap();
+    store::Store::open(&path, &[])
+        .unwrap()
+        .save(&state)
+        .unwrap();
+    let shown = store::inspect(&path).unwrap();
+    assert_eq!(shown["generation"], 17);
+    assert_eq!(shown["sources"][0]["tools"][0]["name"], "dyn_curated__read");
+    assert_eq!(
+        shown["sources"][1]["tools"],
+        json!([{"name":"dyn_generic__read","method":"GET","path":"/read"}])
+    );
+    assert_eq!(shown["sources"][2]["disabled"], "invalid_source_name");
+    assert_eq!(shown["sources"][3]["removed"], true);
+    let manager = open(with_registry(listeners(), Some(path))).await.unwrap();
+    assert_eq!(manager.catalog.read().views["writer"].len(), 2);
+    let inner = manager.inner.lock().unwrap();
+    let saved = &inner.state.records;
+    assert_eq!(saved.len(), 4);
+    for (key, r) in &state.records {
+        let current = &saved[key];
+        assert_eq!(
+            (
+                &current.id,
+                current.revision,
+                &current.owner,
+                &current.targets,
+                current.removed,
+                &current.disabled
+            ),
+            (
+                &r.id,
+                r.revision,
+                &r.owner,
+                &r.targets,
+                r.removed,
+                &r.disabled
+            )
+        );
+    }
+    let settings = &saved[&id(1)].candidate.provider.as_ref().unwrap().settings;
+    assert_eq!(settings.recommended_tools, ["fixture_read"]);
+    assert!(!settings.use_recommended_tools);
+}

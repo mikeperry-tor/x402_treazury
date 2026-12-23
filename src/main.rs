@@ -817,8 +817,7 @@ async fn standalone_config(args: &Args, env: &BTreeMap<String, String>) -> Resul
     string_field!(prefix, "X402_MCP_GENERIC_PREFIX");
     string_field!(name, "X402_MCP_GENERIC_NAME");
     if let Some(key) = env.get("X402_MCP_GENERIC_PRICING_KEY") {
-        cfg.pricing = None;
-        cfg.pricing_key = Some(key.clone());
+        cfg.pricing = Some(catalog::Config::catalog_pricing(key)?);
     }
     if let Some(value) = env.get("X402_MCP_GENERIC_MAX_DESCRIPTION_CHARS") {
         cfg.max_description_chars = Some(value.parse().context("invalid max_description_chars")?);

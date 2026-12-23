@@ -874,11 +874,11 @@ async fn remote_catalogs_progress_together_before_complete_inventory_publication
             .replace("exclude_tools = [\"alpha_hidden\"]", "exclude_tools = []")
             .replace(
                 "spec = \"alpha.json\"",
-                &format!("spec='{base}/alpha'\nbase_url='{base}/alpha'\npricing_key='pricing'"),
+                &format!("spec='{base}/alpha'\nbase_url='{base}/alpha'\npricing={{source='catalog',format='payment-info',key='pricing'}}"),
             )
             .replace(
                 "spec = \"beta.json\"",
-                &format!("spec='{base}/beta'\nbase_url='{base}/beta'\npricing_key='pricing'"),
+                &format!("spec='{base}/beta'\nbase_url='{base}/beta'\npricing={{source='catalog',format='payment-info',key='pricing'}}"),
             ),
     );
     let pending =

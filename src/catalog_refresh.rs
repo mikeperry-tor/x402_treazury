@@ -157,7 +157,7 @@ mod tests {
         assert!(hints.operation("GET", "/first").get().is_some());
         binding.retire();
         let price = crate::pricing::advertised::NormalizedPrice::parse(
-            &crate::pricing::advertised::PricingConfig::legacy(""),
+            &crate::pricing::advertised::PricingConfig::catalog("pricing"),
             &serde_json::json!({"price":{"currency":"USD","amount":"9"}}),
         );
         for tool in &tools {

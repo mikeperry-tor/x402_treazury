@@ -24,6 +24,11 @@ pub enum Visibility {
     Servers,
     Process,
 }
+impl Visibility {
+    fn server(&self) -> bool {
+        *self == Self::Server
+    }
+}
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Selection {
@@ -40,14 +45,15 @@ pub struct Candidate {
     pub name: String,
     #[serde(default)]
     pub spec_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<super::curated::AcceptedProvider>,
     #[serde(default)]
     pub selection: Selection,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Visibility::server")]
     pub visibility: Visibility,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<String>,
     #[serde(default)]
     pub lifetime: Lifetime,
@@ -444,7 +450,7 @@ fn selected_tools(c: &Candidate, root: &Value) -> Result<(catalog::CatalogBuild,
         exclude: c.selection.exclude.clone(),
         tags: c.selection.tags.clone(),
         exclude_tags: c.selection.exclude_tags.clone(),
-        pricing_key: Some("x-payment-info".into()),
+        pricing: Some(Config::catalog_pricing("x-payment-info")?),
         ..Default::default()
     };
     validate_source_name(&c.name)?;

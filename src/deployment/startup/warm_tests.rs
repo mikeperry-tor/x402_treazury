@@ -91,6 +91,21 @@ sources=['api']
     let direct_catalog = Slot::new(&cfg, &cfg.spec, "catalog", cfg.max_spec_bytes).unwrap();
     let relay_catalog =
         crate::discovery_relay::slot(&cfg, &cfg.spec, "catalog", cfg.max_spec_bytes).unwrap();
+    // A paid relay snapshot was fresh under the previous configuration.
+    let mut previous = cfg.clone();
+    previous.cache_revision = Some(crate::http_cache::pre_migration_revision(&cfg));
+    let prior =
+        crate::discovery_relay::slot(&previous, &cfg.spec, "catalog", cfg.max_spec_bytes).unwrap();
+    prior.write(Some(catalog.clone())).await.unwrap();
+    let load = |cfg| crate::catalog::load_and_commit_json_discovery(cfg, crate::network::global());
+    assert!(load(&previous).await.unwrap()["operations"].is_array());
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+    for _ in 0..2 {
+        assert!(load(&cfg).await.unwrap()["paths"].is_object());
+    }
+    assert_eq!(fixture.signed.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 2);
+
     direct_catalog.write(Some(catalog.clone())).await;
     relay_catalog.write(Some(catalog.clone())).await;
     let selected = ["api".to_owned()].into_iter().collect();
@@ -108,11 +123,11 @@ sources=['api']
         assert_eq!(results[0].catalog_cache, Some("fresh_via_relay"));
         assert_eq!(
             fixture.calls.load(Ordering::SeqCst),
-            if relay_catalog_fresh { 2 } else { 4 }
+            if relay_catalog_fresh { 4 } else { 6 }
         );
         assert_eq!(
             fixture.signed.load(Ordering::SeqCst),
-            if relay_catalog_fresh { 1 } else { 2 }
+            if relay_catalog_fresh { 2 } else { 3 }
         );
     }
     task.abort();

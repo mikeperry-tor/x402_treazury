@@ -77,7 +77,7 @@ async fn inspect(case: Case) -> Value {
         let tools=catalog::build_catalog(&cfg,&root,cfg.prefix.as_deref().unwrap_or("api"))?
             .complete_strict()?;
         Ok::<_,anyhow::Error>(json!({"status":"pass","local":!cfg.spec.starts_with("https://"),"tools":tools.len(),
-            "pricing_key":cfg.pricing_key,"pricing_probe":"not_attempted; production startup eligibility/cache tested separately"}))
+            "pricing_key":cfg.pricing.as_ref().and_then(|pricing| pricing.catalog_key()),"pricing_probe":"not_attempted; production startup eligibility/cache tested separately"}))
     }.await;
     report["spec_catalog"] = match spec_result {
         Ok(v) => v,

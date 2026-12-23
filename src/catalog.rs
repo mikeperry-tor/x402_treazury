@@ -273,7 +273,6 @@ pub struct Config {
     pub prefer_post: bool,
     pub tags: Vec<String>,
     pub exclude_tags: Vec<String>,
-    pub pricing_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pricing: Option<crate::pricing::advertised::PricingConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -295,22 +294,11 @@ impl Config {
         overrides::check_issues(&self.override_container_issues())
     }
 
-    pub fn effective_pricing(&self) -> Result<Option<crate::pricing::advertised::PricingConfig>> {
-        use crate::pricing::advertised::PricingConfig;
-        if let Some(pricing) = &self.pricing {
-            pricing.validate()?;
-            if let Some(key) = &self.pricing_key {
-                ensure!(
-                    pricing.source == "catalog"
-                        && pricing.format == crate::pricing::advertised::PricingFormat::PaymentInfo
-                        && pricing.catalog_key() == Some(key.as_str()),
-                    "pricing_key contradicts explicit pricing settings"
-                );
-            }
-            Ok(Some(pricing.clone()))
-        } else {
-            Ok(self.pricing_key.as_deref().map(PricingConfig::legacy))
-        }
+    /// Translate the standalone operation key into a complete pricing declaration.
+    pub fn catalog_pricing(key: &str) -> Result<PricingConfig> {
+        let pricing = PricingConfig::catalog(key);
+        pricing.validate()?;
+        Ok(pricing)
     }
 
     /// Compile advice once for an operator inventory; tool contracts stay unchanged.
@@ -378,7 +366,6 @@ impl Default for Config {
             prefer_post: true,
             tags: vec![],
             exclude_tags: vec![],
-            pricing_key: None,
             pricing: None,
             credit_pricing: None,
             overrides: json!({}),
@@ -2131,9 +2118,12 @@ fn validate_catalog_selectors(cfg: &Config) -> Result<()> {
 }
 
 fn embedded_pricing(cfg: &Config, root: &Value) -> Result<Option<PricingConfig>> {
-    Ok(match cfg.effective_pricing()? {
-        Some(pricing) if pricing.catalog_key().is_some() => Some(pricing),
-        None if root.get("paths").is_none() => Some(PricingConfig::legacy("pricing")),
+    Ok(match &cfg.pricing {
+        Some(pricing) => {
+            pricing.validate()?;
+            pricing.catalog_key().map(|_| pricing.clone())
+        }
+        None if root.get("paths").is_none() => Some(PricingConfig::catalog("pricing")),
         _ => None,
     })
 }

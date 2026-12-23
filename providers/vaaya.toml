@@ -7,9 +7,13 @@ prefix = "vaaya"
 recommended_tools = ["vaaya_onesearch", "vaaya_fundable_company_search", "vaaya_fundable_company", "vaaya_edgar_entities", "vaaya_edgar_filings", "vaaya_edgar_document", "vaaya_tako_search", "vaaya_tako_contents", "vaaya_recallradar_search", "vaaya_recallradar_get", "vaaya_help"]
 exclude = ["/api/run/agentfax/send", "/api/run/agentmail", "/api/run/mailbox/send", "/api/run/autoexchange/run", "/api/run/vaaya/fetch", "/api/run/codestorage", "/api/run/files", "/api/run/letta", "/api/run/mem0", "/api/run/zep", "/api/run/modal", "/api/run/colors/generate", "/api/run/gener8ion-yung-lean-storm/generate", "/api/run/crw/crawl", "/api/run/crw/crawl_status", "/api/run/crw/extract", "/api/run/crw/extract_status", "/api/run/cueframe/create_project", "/api/run/cueframe/put_composition", "/api/run/cueframe/render", "/api/run/cueframe/upload", "/api/run/fal/upload", "/api/run/icypeas/domain-scan", "/api/run/icypeas/email-search", "/api/run/icypeas/email-verification", "/api/run/icypeas/result", "/api/run/nyne/company-funders", "/api/run/nyne/person-interactions", "/api/run/openfunnel/tam-build", "/api/run/openrouter/decisions", "/api/run/martin-estate/purchase", "/api/run/sayer-and-stone/purchase", "/api/run/postalform/order", "/api/run/twocaptcha/solve", "/api/run/twocaptcha/result"]
 include = ["/api/run/vaaya", "/api/run", ""]
-pricing_key = "x-payment-info"
 help_url = "https://vaaya.ai/llms.txt"
 instructions_text = "Research uses ok/data/charged_cents; preserve source dates and partial results. Verify company identity and funding against source articles. TheirStack jobs needs a date or company condition. Resolve EDGAR CIKs; missing matches do not prove nonregistration. Firecrawl crawl/extract completeness is unqualified: no follow-up polling or paid replay. Hosted assets remain links."
+
+[pricing]
+source = "catalog"
+format = "payment-info"
+key = "x-payment-info"
 
 [overrides.vaaya_fundable_company]
 description = "Retrieve a company and its latest funding round, investors and source articles. Supply one of id, domain, linkedin or crunchbase. Vendor sampling mismatched 1 of 10 entities; total_raised can lag the attached round. Verify identity and prefer dated deal evidence."

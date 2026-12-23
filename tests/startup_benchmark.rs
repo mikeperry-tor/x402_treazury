@@ -74,7 +74,7 @@ async fn representative_startup_replay() {
         .into_iter()
         .map(|document| {
             let settings = Config {
-                pricing_key: Some("x-payment-info".into()),
+                pricing: Some(Config::catalog_pricing("x-payment-info").unwrap()),
                 ..Config::default()
             };
             (settings, document)
@@ -111,7 +111,7 @@ async fn representative_startup_replay() {
             let name = format!("p{alias:02}");
             names.push(name.clone());
             config += &format!(
-                "[sources.{name}]\nspec='{base}/spec/{index}'\nbase_url='{base}/api/{index}'\nprefix='{name}'\npricing_key='x-payment-info'\n"
+                "[sources.{name}]\nspec='{base}/spec/{index}'\nbase_url='{base}/api/{index}'\nprefix='{name}'\npricing={{source='catalog',format='payment-info',key='x-payment-info'}}\n"
             );
         }
         config += &format!(

@@ -65,7 +65,7 @@ to `POST` before naming (use `prefer_post = false` to expose both methods):
   still govern payment.
 - **Botsmith and Kronos:** Use `format = "x402"` for dollar-string `x-x402`
   prices (USDC on Base).
-- **Exa and AGProxy:** Keep `pricing_key` display-only because published ranges
+- **Exa and AGProxy:** Keep catalog prices display-only because published ranges
   depend on request options or traffic.
 - **StableEnrich, GLIM, ShopSocial, CompanyRecords, and HealthTravel:** Parse
   nested USD decimal tariffs without confusing MPP or Stellar 7-decimal atomic
@@ -741,7 +741,7 @@ Pinned `horizonpulse-openapi.json` (`/api` anchor with `""` fallback, 7 default
 - **Excluded:** `POST /api/feedback` (unprotected persistent write) and
   `POST /api/vuln/lockfile` (missing `requestBody` and requires body-bound
   `lockfileBindingNonce` incompatible with random EIP-3009 nonces).
-- **Pricing:** Omits `pricing_key` because `x-payment-info.amount` holds atomic
+- **Pricing:** Omits `[pricing]` because `x-payment-info.amount` holds atomic
   units (`10000` for $0.01) while `priceUsd` and `x-premium-payment-info` are
   unconsumed by the generic adapter; `/.well-known/x402` is advisory only.
 - **Relay (`/api/http`, $0.01):** Supports `GET`, `POST`, `HEAD`, `PUT`,

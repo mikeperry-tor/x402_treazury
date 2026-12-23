@@ -1680,7 +1680,7 @@ base_url='{base}'
 [sources.priced]
 spec='priced.json'
 base_url='{base}'
-pricing_key='pricing'
+pricing={{source='catalog',format='payment-info',key='pricing'}}
 [sources.failed]
 spec='{base}/spec'
 base_url='{base}'
@@ -3619,7 +3619,7 @@ wait_for_catalogs=false
         let (_dir, mut running, _catalog, _fixture, relay, api) = prepared(false, true, None).await;
         let runtime = &mut running.deferred;
         let mut config = runtime.deployment.sources["healthy"].config.clone();
-        config.pricing_key = Some("pricing".into());
+        config.pricing = Some(crate::catalog::Config::catalog_pricing("pricing").unwrap());
         let authored = Source::from_document(
             "healthy",
             config,

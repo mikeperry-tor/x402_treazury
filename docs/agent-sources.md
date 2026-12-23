@@ -301,6 +301,26 @@ centralized factory in `src/network.rs`:
   use discovery-origin identities (or the pinned wallet identity when a paid
   relay or directory fee applies), with no direct fallback.
 
+## Pre-release registry migration
+
+Version 1 stores accepted provider settings with fixed defaults. Earlier
+development builds wrote runtime configuration and extra candidate fields.
+One incompatible record prevents loading the whole file, including generic
+registrations. Startup leaves incompatible data in place.
+
+1. Stop the server and all registry writers. Check each listener's
+   `source_registry_file`. Keep wallet databases in place.
+2. Move the database and every existing sidecar (`-wal`, `-shm`, `-journal`,
+   and `.owner.lock`) together into a new private `.old/` directory, keeping
+   the original filenames so SQLite can pair them. Choose a fresh directory
+   if it already exists. Never overwrite an archive. Verify that no sidecars
+   remain at the original path.
+3. To recover registrations, inspect a working copy of the archive with
+   `SELECT json FROM snapshot WHERE id=1`. Preserve owners, revisions,
+   selectors and tombstones when repairing a copy. Otherwise re-register
+   each wanted source, including unrelated generic sources. Starting with
+   an empty registry leaves all previous registrations out of service.
+
 ## Persistence and operator maintenance
 
 When `source_registry_file` is set on a listener, registrations are stored in

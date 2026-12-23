@@ -127,7 +127,15 @@ async fn standalone_environment_pricing_replaces_the_file_declaration() {
         "x-environment".into(),
     )]);
     let cfg = super::standalone_config(&args, &environment).await.unwrap();
-    assert!(cfg.pricing.is_none());
+    assert_eq!(
+        cfg.pricing.as_ref().unwrap().catalog_key(),
+        Some("x-environment")
+    );
+    for key in ["", "   "] {
+        let env =
+            std::collections::BTreeMap::from([("X402_MCP_GENERIC_PRICING_KEY".into(), key.into())]);
+        assert!(super::standalone_config(&args, &env).await.is_err());
+    }
     let document = serde_json::json!({"paths":{"/items":{"get":{
         "x-file":{"price":"$0.02"},
         "x-environment":{"amount":"0.03","currency":"USD","unit":"request"}

@@ -71,7 +71,7 @@ impl PricingConfig {
         );
         Ok(())
     }
-    pub fn legacy(key: &str) -> Self {
+    pub(crate) fn catalog(key: &str) -> Self {
         Self {
             source: "catalog".into(),
             format: PricingFormat::PaymentInfo,
@@ -225,6 +225,8 @@ impl NormalizedPrice {
             .map(str::to_owned);
         let declared_unit = enclosing_field(price, block, "unit");
         result.unit = effective_unit(config, declared_unit);
+        // Keep the original amount and unit for copied listings. A free
+        // declaration can replace the numeric heading after this step.
         let legacy_unit = result.unit.as_deref();
         let dynamic = mode.is_some_and(is_dynamic_mode);
         let label = evidence_label(origin, mode, result.unit.is_none());

@@ -319,7 +319,7 @@ fn digest_tariffs_work_by_default_and_defer_to_external_pricing() {
     assert!(tool.description.ends_with("Cost: unknown."));
     assert!(tool.advertised_pricing.amount().is_none());
     let cfg = Config {
-        pricing_key: Some("x-declared".into()),
+        pricing: Some(Config::catalog_pricing("x-declared").unwrap()),
         ..Default::default()
     };
     for cfg in [Config::default(), cfg] {
@@ -335,7 +335,7 @@ fn digest_tariffs_work_by_default_and_defer_to_external_pricing() {
 #[test]
 fn a_partial_metered_range_remains_visible_during_an_observed_call() {
     let cfg = Config {
-        pricing_key: Some("x-price".into()),
+        pricing: Some(Config::catalog_pricing("x-price").unwrap()),
         ..Default::default()
     };
     let root = json!({"paths":{"/read":{"get":{"summary":"Read records.",

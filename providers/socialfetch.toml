@@ -16,13 +16,17 @@ exclude_operations = ["GET /health", "GET /v1/monitors", "POST /v1/monitors"]
 exclude = ["/v1/whoami", "/v1/balance", "/v1/monitors/{id}", "/v1/webhook-endpoints", "/v1/webhook-deliveries"]
 include = ["/v1", ""]
 exclude_tags = ["Auth"]
-pricing_key = "x-socialfetch-credits-pricing"
 # API-origin catalog/help ignored byte ranges in the 2026-10-16 probe; HTTP/2
 # cover requires 206 responses. Canonical docs use a different origin.
 cover_traffic_enabled = false
 instructions_text = "LinkedIn routes are available in v1 and v2. Preserve lookupStatus, partial results, and provenance."
 
 help_url = "https://www.socialfetch.dev/llms.txt"
+
+[pricing]
+source = "catalog"
+format = "payment-info"
+key = "x-socialfetch-credits-pricing"
 
 [overrides.socialfetch_help]
 description = "Read Social Fetch's API guide. API-key setup and monitor/webhook workflows describe another product; use exposed tools. Fetched on demand and cached for this process."

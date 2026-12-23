@@ -90,7 +90,11 @@ always govern payment. See
 
 ### Pricing capture
 
-- Freezes `[pricing]` and `pricing_key` from provider TOML and captures
+Archive local capture directories from older builds under unused private
+names before recapturing. Replay requires the pricing reads array even when
+it is empty.
+
+- Freezes `[pricing]` from provider TOML and captures
   configured external `[pricing] source` URLs plus `purpose = "pricing"` entries
   from `tools/providers/evidence.toml` as separate advisory reads.
 - Pricing capture failures never block schema candidates or alter schema

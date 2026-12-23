@@ -7,10 +7,14 @@ spec = "https://x402.forgemesh.io/openapi.json"
 name = "ForgeMesh Utility Grid"
 base_url = "https://x402.forgemesh.io"
 prefix = "forgemesh"
-pricing_key = "x-payment-info"
 read_timeout_seconds = 90
 help_url = "https://x402.forgemesh.io/llms.txt"
 instructions_text = "All paid operations use POST JSON bodies. Several routes are aliases over the same upstream data; compare returned fields and observation dates rather than route names."
+
+[pricing]
+source = "catalog"
+format = "payment-info"
+key = "x-payment-info"
 
 [overrides.forgemesh_menu]
 description = "Read the live route menu of paid ForgeMesh tools and prices."

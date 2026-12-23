@@ -9,9 +9,13 @@ exclude = ["/api/v1/credits/buy", "/api/v1/alerts/subscriptions", "/mcp"]
 # Free feedback persists a message without an x402 execution gate.
 # Decision GETs require unsupported CSV-array query serialization.
 exclude_operations = ["POST /api/v1/feedback", "GET /api/v1/decision", "GET /api/v1/decision/{symbol}"]
-pricing_key = "x-payment-info"
 help_url = "https://api.marketintelligenceapi.com/llms.txt"
 instructions_text = "Preserve timestamps, source attribution, module availability and measured track records. Several flow metrics share one underlying trade source; do not count them as independent evidence. Missing coverage is not a neutral market signal."
+
+[pricing]
+source = "catalog"
+format = "payment-info"
+key = "x-payment-info"
 
 [overrides.marketintelligence_intelligence_opportunities.params]
 constraints = "Optional filters such as window, minBuyPressure, minVolumeUsd, minConfidence and minIndependentSources belong inside this object. universe and include are arrays in the POST body."

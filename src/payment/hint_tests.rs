@@ -513,7 +513,7 @@ async fn managed_mcp_outputs_keep_their_offer_across_success_media_and_errors() 
     let f = fixture().await;
     let mut tools = crate::catalog::build_tools(
         &crate::catalog::Config {
-            pricing_key: Some("x-price".into()),
+            pricing: Some(crate::catalog::Config::catalog_pricing("x-price").unwrap()),
             ..Default::default()
         },
         &json!({"paths":{"/items":{"get":{

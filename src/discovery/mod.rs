@@ -20,7 +20,8 @@ use crate::{
     payment::PaidClient,
 };
 use anyhow::{Context, Result, ensure};
-pub use curated::AcceptedProvider;
+#[cfg(test)]
+use curated::AcceptedProvider;
 pub(crate) use directory::SEARCH as PROVIDERS_SEARCH;
 pub use import::{Candidate, Lifetime, Selection, Visibility};
 use serde::{Deserialize, Serialize};
@@ -89,11 +90,11 @@ impl Record {
         let Some(provider) = &self.candidate.provider else {
             return Ok(None);
         };
-        if provider
-            .settings
-            .effective_pricing()?
-            .is_none_or(|pricing| pricing.source == "catalog")
-        {
+        let Some(pricing) = &provider.settings.pricing else {
+            return Ok(None);
+        };
+        pricing.validate()?;
+        if pricing.source == "catalog" {
             return Ok(None);
         }
         let root = Arc::new(crate::catalog::parse_document(self.document.as_bytes())?);

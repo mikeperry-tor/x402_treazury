@@ -78,7 +78,7 @@ description = "Rank current Hyperliquid funding spreads against Binance, Bybit, 
 
 [overrides.apexfaucet_funding_rates]
 description = "Read perp funding rates across Hyperliquid, Binance, Bybit, Bitget and Gate with native funding intervals, hourly normalization, volume and open interest. Boards require $5 million 24-hour volume on one venue and quotes from two venues. Preserves venue failures; Hyperliquid uses USDC and the other venues use USDT. No fee-adjusted spread ranking."
-pricing_description = "Cost: ~$0.001/call [spec]. Fewer than two answering venues is refused before payment."
+pricing_description = "Fewer than two answering venues is refused before payment."
 
 [overrides.apexfaucet_pay_preflight]
 description = "Screen an Arc payee and optionally check and record a payment fingerprint. Supply resource, nonce and amount together for the duplicate check; otherwise it is NOT_CHECKED and records nothing. Returns signed observations without sending funds."

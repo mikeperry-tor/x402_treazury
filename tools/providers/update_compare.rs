@@ -398,13 +398,13 @@ fn pricing_section(
     let current = provider
         .config
         .as_ref()
-        .and_then(|cfg| cfg.effective_pricing().ok().flatten());
+        .and_then(|cfg| cfg.pricing.as_ref());
     let previous = prior
         .and_then(|(_, provider)| provider.config.as_ref())
-        .and_then(|cfg| cfg.effective_pricing().ok().flatten());
+        .and_then(|cfg| cfg.pricing.as_ref());
     let catalog_key = runtime["pricing"]["catalog_key"]
         .as_str()
-        .or_else(|| current.as_ref().and_then(|pricing| pricing.catalog_key()));
+        .or_else(|| current.and_then(|pricing| pricing.catalog_key()));
     let external_source = current
         .as_ref()
         .filter(|pricing| pricing.source != "catalog")
@@ -666,11 +666,11 @@ mod tests {
                 .contains("$0.01/call")
         );
 
-        let legacy = Config {
-            pricing_key: Some("x-openapi-price".into()),
+        let configured = Config {
+            pricing: Some(Config::catalog_pricing("x-openapi-price").unwrap()),
             ..cfg()
         };
-        let view = projection(&legacy, &root).unwrap();
+        let view = projection(&configured, &root).unwrap();
         assert_eq!(view["pricing"]["catalog_key"], "pricing");
         assert_eq!(view["pricing"]["pricing_metadata_operations"], 1);
 
@@ -1443,17 +1443,6 @@ mod tests {
             selected: BTreeMap::new(),
             providers: vec![failed, valid],
         };
-        let mut legacy = serde_json::to_value(&report).unwrap();
-        for provider in legacy["providers"].as_array_mut().unwrap() {
-            provider.as_object_mut().unwrap().remove("pricing");
-        }
-        let decoded: Run = serde_json::from_value(legacy).unwrap();
-        assert!(
-            decoded
-                .providers
-                .iter()
-                .all(|provider| provider.pricing.is_empty())
-        );
         std::fs::write(
             run.join("capture.json"),
             serde_json::to_vec(&report).unwrap(),
@@ -1526,7 +1515,7 @@ mod tests {
             json!({"amount":"0.01","currency":"USD"});
         let raw = serde_json::to_vec(&schema).unwrap();
         let mut cfg = cfg();
-        cfg.pricing_key = Some("x-payment-info".into());
+        cfg.pricing = Some(Config::catalog_pricing("x-payment-info").unwrap());
         let mut new = provider(run, &raw);
         new.config = Some(cfg.clone());
         let packet = compare_provider(run, &new, None).unwrap();
@@ -1544,7 +1533,7 @@ mod tests {
         // A configured key that no longer appears is a relocation candidate, not
         // proof that the operation is free.
         let mut moved = cfg;
-        moved.pricing_key = Some("x-new-price".into());
+        moved.pricing = Some(Config::catalog_pricing("x-new-price").unwrap());
         new.config = Some(moved);
         let relocated = compare_provider(run, &new, None).unwrap();
         assert_eq!(
@@ -1571,7 +1560,8 @@ mod tests {
         let raw = serde_json::to_vec(&spec()).unwrap();
         for authored in [false, true] {
             let mut previous = provider(run, &raw);
-            previous.config.as_mut().unwrap().pricing_key = Some("x-payment-info".into());
+            previous.config.as_mut().unwrap().pricing =
+                Some(Config::catalog_pricing("x-payment-info").unwrap());
             if authored {
                 previous.asset = Some(captured(run, "authored.json", "committed asset", &raw));
                 previous.evidence = Some(Evidence {

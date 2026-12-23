@@ -744,7 +744,7 @@ Provider files loaded through `extends` declare `overrides` and
 `response_mappings` directly.
 
 For standalone serving, `X402_MCP_GENERIC_PRICING_KEY` replaces the file's
-pricing declaration with the legacy catalog key. Standalone `config show`
+pricing declaration with a catalog `payment-info` key. Standalone `config show`
 reports file settings.
 
 ### Source tool distribution
@@ -1318,10 +1318,9 @@ usd_as_usdc = true # Opt in to treating reviewed USD tariffs as 1:1 USDC hints.
 ```
 
 - **Catalog formats:** `payment-info` reads structured operation metadata
-  (`pricing_key` is shorthand for `source = "catalog"`,
-  `format = "payment-info"`). `x402` defaults to `x-x402` and parses
-  dollar-prefixed `price` strings. A local `pricing` or `pricing_key` replaces
-  both inherited pricing settings as one unit.
+  under `x-payment-info` by default. `x402` defaults to `x-x402` and parses
+  dollar-prefixed `price` strings. Set `key` for a different operation field.
+  A local `pricing` table replaces the entire inherited table.
   A catalog with a top-level `operations` array can supply a structured
   `pricing` field on each operation. The compiler reads it as `payment-info`
   by default. The configured key selects an OpenAPI field. An operations
@@ -1382,7 +1381,11 @@ for maintaining advertised evidence.
 Providers with structured credit tariffs can display approximate USDC costs:
 
 ```toml
-pricing_key = "x-socialfetch-credits-pricing" # Read vendor billing terms.
+[pricing]
+source = "catalog"
+format = "payment-info"
+key = "x-socialfetch-credits-pricing"
+
 [credit_pricing]
 credit_cost_key = "x-socialfetch-pricing"
 usdc_per_credit = "0.014"
@@ -1400,6 +1403,24 @@ failure charges remain visible. Malformed metadata leaves vendor
 terms in place and logs one `WARN` summary per catalog build. `DEBUG` logs
 per-tool failure reasons without raw metadata.
 SocialFetch uses `0.014` USDC per credit as a fixed display estimate.
+
+### Pre-release pricing migration
+
+Replace each standalone `pricing_key` with a `[pricing]` table using
+`source = "catalog"`, `format = "payment-info"`, and the old value as `key`.
+For a deployment source use `[sources.NAME.pricing]`. Leave `unit` unset and
+`usd_as_usdc` false. If both forms existed, keep the validated table alone.
+TOML rejects the old key. The standalone `X402_MCP_GENERIC_PRICING_KEY`
+override still replaces the full table and rejects blank keys. `config show`
+reads TOML directly and omits the old JSON field.
+
+The configuration revision changes even when the old key was null. Expect
+cold catalog caches and discarded observed prices. Reacquisition can require
+Tor or a configured paid relay. Keep historical qualification pins and reports
+unchanged. Prepare and review new inputs when exact configuration equality
+fails. Wallet files (`state.sqlite` and `zingo-wallet.dat`) are unaffected.
+See [saved source migration](agent-sources.md#pre-release-registry-migration)
+before starting a listener with a registry.
 
 ### Observed prices and description overrides
 

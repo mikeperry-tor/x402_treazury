@@ -1151,12 +1151,12 @@ async fn warm_source(
     else {
         anyhow::bail!("cache warming cannot defer catalog discovery");
     };
-    let pricing_config = source.config.effective_pricing()?;
+    let pricing_config = &source.config.pricing;
     let mut pricing = CacheWarmPricing {
         status: match pricing_config {
             None => "not_configured",
             Some(_) if !source.tools.iter().any(|tool| tool.help_url.is_none()) => "not_attempted",
-            Some(ref cfg) if cfg.source == "catalog" => "catalog",
+            Some(cfg) if cfg.source == "catalog" => "catalog",
             Some(_) => "ready",
         },
         failure: None,
@@ -1183,7 +1183,7 @@ async fn warm_source(
         && let Some(pricing_config) = pricing_config
     {
         let mut cfg = source.config.clone();
-        cfg.spec = pricing_config.source;
+        cfg.spec = pricing_config.source.clone();
         pricing.catalog_cache = Some(catalog_cache_status(&cfg).await);
     }
     let catalog_cache = catalog_cache_status(&source.config).await;
