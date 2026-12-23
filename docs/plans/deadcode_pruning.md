@@ -1,7 +1,8 @@
 # Dead code and compatibility pruning before release
 
 **Status** - W0 through Q and I3a are complete on `deadcode_pruning`.
-I3b is in progress. The clean commits await manual cross-LLM review.
+I3b is in progress.
+Manual review findings are resolved. Awaiting approval for F.
 The audit and implementation baseline is
 `46a550b5520437b80c9b6f2a02d9409ac59d32cb`.
 
@@ -54,23 +55,23 @@ Update the table in place after each boundary or at handoff.
 | I2b | Pause: post-squash cross-LLM clean-branch review (P0 through P2) | `8c9a0e26..b2dba20d` | Tree parity with `2db11c51` and I2 checks below | Manual findings addressed, clean review passed | Done |
 | [W0](#w0-standalone-fix-for-store-evidence-verification) | Remove test-only evidence bypass | `d9e95d01` | Unsigned rejection and recovery | Clean | Done |
 | [W1](#w1-remove-refusal-only-shielding-interfaces) | Unsupported shielding entry points | `31bd6649` | Wallet CLI, refunds, coverage selection | Clean | Done |
-| [W2](#w2-narrow-financial-interfaces) | Wallet and submission interfaces | `35b010e1` | Submission, funding, scoped evidence | Clean | Done |
-| [W3](#w3-keep-one-store-initialization-path-and-isolate-older-records) | Store initialization and record readers | `ca74125d` | Journals, interrupted setup, backup, codec | Clean | Done |
-| W2 health | Ignore archived callbacks on completed successors | `d04f4ac7` | Zero stale writes, owner cleanup | Clean | Done |
-| W3 identity | Reject ambiguous Store and receive address ownership | `249691fd`, `fe21ef40` | Store integrity and wallet workflow | Clean | Done |
-| [Q0](#q0-standalone-fix-for-lifecycle-timeout-projection) | Serialize LifecycleJob timed_out and require false | `d8263d01` | Timeout projection and both observation endpoints | Clean | Done |
-| [Q1](#q1-standalone-fix-for-live-runner-lifecycle-readers) | Fix live-runner refill_ready and restart readers | `93482afe` | Serialized refill and restart evidence | Clean | Done |
-| [Q](#q-separate-qualification-history-from-execution) | Qualification and archive readers | `7ba8a380` | Registry, lifecycle, Tor archive and replay | Clean | Done |
-| I3a | Pause: pre-squash cross-LLM fixup review (W0 through Q) | `963362ba` | I3 checks below | Local and manual reviews complete | Done |
-| I3b | Pause: post-squash cross-LLM clean-branch review (W0 through Q) | `7a635abe..963362ba` | Tree parity with `c0cf8f2b` and I3 checks below | Local review passed, manual review pending | In progress |
+| [W2](#w2-narrow-financial-interfaces) | Wallet and submission interfaces | `df901081` | Submission, funding, scoped evidence | Clean | Done |
+| [W3](#w3-keep-one-store-initialization-path-and-isolate-older-records) | Store initialization and record readers | `ddd35eac` | Journals, interrupted setup, backup, codec | Clean | Done |
+| W2 health | Ignore archived callbacks on completed successors | `4b8a4652` | Zero stale writes, owner cleanup | Clean | Done |
+| W3 identity | Reject ambiguous Store and receive address ownership | `2faa123b`, `8f35df27` | Store integrity and wallet workflow | Clean | Done |
+| [Q0](#q0-standalone-fix-for-lifecycle-timeout-projection) | Serialize LifecycleJob timed_out and require false | `5a9bee05` | Timeout projection and both observation endpoints | Clean | Done |
+| [Q1](#q1-standalone-fix-for-live-runner-lifecycle-readers) | Fix live-runner refill_ready and restart readers | `15a5d697` | Serialized refill and restart evidence | Clean | Done |
+| [Q](#q-separate-qualification-history-from-execution) | Qualification and archive readers | `7c110569` | Registry, lifecycle, Tor archive and replay | Clean | Done |
+| I3a | Pause: pre-squash cross-LLM fixup review (W0 through Q) | `62b1602f` | I3 checks below | Local and manual reviews complete | Done |
+| I3 Store | Preserve confirmation over stale expiry | `afc158d6` | Reorg, observation, retirement and scan demand | Clean | Done |
+| I3b | Pause: post-squash cross-LLM clean-branch review (W0 through Q) | `7a635abe..afc158d6` | Tree parity with `7380fe43` and I3 checks below | Manual findings addressed, clean review passed, awaiting user confirmation | In progress |
 | F | Whole branch and user review | - | Pending | Combined | Pending |
 | C | Move remaining work and remove plan | - | Pending | Cleanup and combined | Pending |
 
 #### Open findings and next action
 
-- **Next action** - Pause for the I3b cross-LLM review of the clean branch
-  from `46a550b5` through `963362ba417a18132b88383b7c98437a1dda0131`.
-  The I3 implementation ends at `7ba8a380`. Wait for clearance before F.
+- **Next action** - Confirm with the user before starting F. The reviewed
+  branch spans `46a550b5..afc158d6`. Record I3b as done after clearance.
 
 #### I3 review summary
 
@@ -133,6 +134,18 @@ Update the table in place after each boundary or at handoff.
   `make test` passed 29 focused qualification and lifecycle tests and
   255 integration preparation tests (`target/pruning-i3bclean.log`).
   The identical source tree preserves the other I3a results.
+
+- **I3b follow-up** - The second squash folded five fixups into `df901081`
+  and `afc158d6`. The tree matches `7380fe43` exactly. A mismatched
+  submission consumes preflight without sending. A confirmed source takes
+  precedence over stale expiry for reporting, observation and retirement.
+  Reorg recovery archives stale evidence before reopening the original or
+  recording fresh expiry. Independent clean review found no material issues.
+  Only the commit message changed after review of `b558e23a`.
+  `make check` against `46a550b5` passed 2,481 default
+  tests, 111 optimized `zcash-testutils` tests, 116 Python tests and 10
+  analyzer tests (`target/pruning-i3bfinal.log`). 46 Rust tests were
+  ignored. The complexity review found no new warnings since I3a.
 
 #### I2 review summary
 
