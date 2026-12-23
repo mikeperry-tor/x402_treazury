@@ -288,9 +288,11 @@ impl Runtime {
         for (name, server) in self.deployment.build_servers(&self.wallets) {
             let mut tools = server.catalog.read().views["default"].clone();
             for tool in &mut tools {
-                if let Some((id, _)) = self.deployment.selected[&name]
-                    .iter()
-                    .find(|(_, selected)| selected.name == tool.tool.name)
+                // Registered runs must keep the prepared tools and pricing for every case.
+                if !crate::qualification::active()
+                    && let Some((id, _)) = self.deployment.selected[&name]
+                        .iter()
+                        .find(|(_, selected)| selected.name == tool.tool.name)
                 {
                     tool.refresh = self.refreshes.get(id).cloned();
                 }
