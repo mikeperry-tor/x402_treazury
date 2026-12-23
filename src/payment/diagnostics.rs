@@ -236,6 +236,7 @@ pub(crate) fn finish<T>(result: &Result<T>, progress: &SubmissionProgress, relay
         .unwrap_or_else(|| match result {
             Err(error) if error.is::<super::PrivatePayerHandoff>() => "private_payer_handoff",
             Err(error) if error.is::<super::IncompleteResponse>() => "partial_response",
+            Err(error) if error.is::<crate::limits::DownloadLimit>() => "download_limit",
             Err(error) if error.is::<super::HttpFailure>() => "http_status",
             Err(error) if error.is::<crate::rotation::error::AdmissionError>() => {
                 "payment_admission_or_dispatch"
@@ -321,6 +322,7 @@ fn failure_reason(kind: &str, transport: Option<&str>) -> &'static str {
         (_, Some(_)) => "The HTTP request or response failed during transport",
         ("http_status", None) => "The server returned an unsuccessful HTTP status",
         ("partial_response", None) => "The server returned an incomplete response",
+        ("download_limit", None) => "The response exceeded the configured download limit",
         ("private_payer_handoff", None) => {
             "Private request headers cannot be sent under another wallet; this call has stopped"
         }

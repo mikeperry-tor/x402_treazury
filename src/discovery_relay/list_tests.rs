@@ -866,7 +866,7 @@ async fn smaller_cached_response_bound_keeps_typed_failure_and_payment_warning_w
         .unwrap();
     let failure = error.downcast_ref::<TargetFailure>().unwrap();
     assert_eq!(RelayFailure::from_error(&error).status(), Some(200));
-    assert_eq!(failure.relay, Some(("curl", 1)));
+    assert_eq!(failure.relay, Some((Format::Curl, 1)));
     assert_eq!(failure.location, "local response policy");
     log_failure(&Config::default(), "catalog", &error);
     let logs = std::fs::read_to_string(log.path()).unwrap();
@@ -1471,7 +1471,7 @@ async fn retained_uncertain_relays_are_identified_without_another_acquisition() 
         .unwrap();
     for error in [cached_error, error] {
         let failure = error.downcast_ref::<TargetFailure>().unwrap();
-        assert_eq!(failure.relay, Some(("agproxy", 2)));
+        assert_eq!(failure.relay, Some((Format::Agproxy, 2)));
         assert_eq!(failure.location, "relay response validation");
         assert!(failure.advance);
         assert!(failure.possible);
@@ -1605,7 +1605,7 @@ async fn uncertain_failures_exhaust_the_authored_list_and_preserve_all_possible_
             .unwrap();
         assert!(error.is::<document::PossiblePayment>());
         let failure = error.downcast_ref::<TargetFailure>().unwrap();
-        assert_eq!(failure.relay, Some(("agproxy", 3)));
+        assert_eq!(failure.relay, Some((Format::Agproxy, 3)));
         assert!(failure.advance);
     }
     harness.assert_order(&[

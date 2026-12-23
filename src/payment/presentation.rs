@@ -201,8 +201,10 @@ fn kind(error: &anyhow::Error, facts: Option<ResponseFacts>) -> &'static str {
     }
     if let Some(status) = facts.and_then(|facts| facts.provider) {
         return match status.as_u16() {
-            // A broken challenge body can precede any authorization.
-            402 if error.is::<reqwest::Error>() => "response unavailable",
+            // Reading a challenge can fail before any authorization.
+            402 if error.is::<reqwest::Error>() || error.is::<crate::limits::DownloadLimit>() => {
+                "response unavailable"
+            }
             402 => "payment rejected",
             403 => "access denied",
             404 => "not found",
@@ -370,6 +372,15 @@ mod tests {
         assert!(text.contains("max_response_bytes=123"));
         assert!(text.contains("no partial content returned"));
         assert_eq!(text.matches(RETRY_GUIDANCE).count(), 1);
+
+        let challenge = crate::limits::exceeded("payment challenge body", "max_response_bytes", 8)
+            .context(ResponseFacts::provider(StatusCode::PAYMENT_REQUIRED));
+        let text = present(&challenge).unwrap();
+        assert!(text.starts_with("Provider API HTTP 402 Payment Required: response unavailable."));
+        assert!(text.contains("max_response_bytes=8"));
+        assert!(!text.contains(RETRY_GUIDANCE));
+        let prior_payment = present(&challenge.context(PossiblePayment)).unwrap();
+        assert_eq!(prior_payment.matches(RETRY_GUIDANCE).count(), 1);
     }
 
     #[test]

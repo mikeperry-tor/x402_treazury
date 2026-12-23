@@ -296,11 +296,11 @@ struct TargetFailure {
     definitive: bool,
     reason: &'static str,
     status: Option<u16>,
-    limit: Option<(&'static str, usize)>,
+    limit: Option<crate::limits::DownloadLimit>,
     advance: bool,
     possible: bool,
     retry_after: Option<crate::network::RetryAfter>,
-    relay: Option<(&'static str, usize)>,
+    relay: Option<(adapters::Format, usize)>,
     location: &'static str,
     response: Option<crate::payment::ResponseFacts>,
 }
@@ -320,15 +320,13 @@ impl TargetFailure {
         }
     }
     fn at_relay(mut self, entry: &sequence::Entry, location: &'static str) -> Self {
-        self.relay = Some((sequence::label(entry.format), entry.position + 1));
+        self.relay = Some((entry.format, entry.position + 1));
         self.location = location;
         self
     }
     fn error(self, possible: bool) -> anyhow::Error {
         let error = match self.limit {
-            Some((setting, limit)) => {
-                crate::limits::exceeded("relayed discovery body", setting, limit).context(self)
-            }
+            Some(limit) => anyhow::Error::new(limit).context(self),
             None => self.into(),
         };
         let error = match self.response {
@@ -890,7 +888,7 @@ pub(crate) fn log_failure(cfg: &Config, stage: &str, error: &anyhow::Error) {
             .is_some_and(|failure| failure.possible);
     let target_failure = error.downcast_ref::<TargetFailure>();
     tracing::warn!(
-        relay_format = target_failure.and_then(|f| f.relay.map(|r| r.0)),
+        relay_format = target_failure.and_then(|f| f.relay.map(|r| sequence::label(r.0))),
         relay_position = target_failure.and_then(|f| f.relay.map(|r| r.1)),
         failure_location = target_failure.map(|f| f.location),
         fallback_outcome = target_failure.map(|f| if f.advance {

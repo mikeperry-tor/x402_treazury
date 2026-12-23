@@ -492,31 +492,25 @@ impl Prepared {
                             timeout,
                         )
                         .await;
-                    let definitive = match &exchange {
-                        Ok(_) => true,
-                        Err(failure) => failure.definitive,
-                    };
-                    let outcome = exchange
-                        .map(|(response, elapsed, possible, provider_status)| {
-                            Arc::new(Response {
-                                status: response.status,
-                                provider_status,
-                                headers: response.headers,
-                                body: response.body,
-                                final_url: response.final_url,
-                                delay: elapsed,
-                                received: Instant::now(),
-                                cache_key: cache
-                                    .as_ref()
-                                    .map(|cache| cache_key(cache.scope, entry))
-                                    .unwrap_or_else(|| entry.key.clone()),
-                                via: label(entry.format).into(),
-                                payment_may_have_occurred: any_payment || possible,
-                            })
+                    let outcome = exchange.map(|(response, elapsed, possible, provider_status)| {
+                        Arc::new(Response {
+                            status: response.status,
+                            provider_status,
+                            headers: response.headers,
+                            body: response.body,
+                            final_url: response.final_url,
+                            delay: elapsed,
+                            received: Instant::now(),
+                            cache_key: cache
+                                .as_ref()
+                                .map(|cache| cache_key(cache.scope, entry))
+                                .unwrap_or_else(|| entry.key.clone()),
+                            via: label(entry.format).into(),
+                            payment_may_have_occurred: any_payment || possible,
                         })
-                        .map_err(|outcome| outcome.failure);
+                    });
                     if let Some(cache) = &cache {
-                        cache.publish(entry, outcome.clone(), definitive).await;
+                        cache.publish(entry, outcome.clone()).await;
                     }
                     drop(guard);
                     outcome
@@ -583,7 +577,13 @@ fn checked_cached(
     if response.body.len() > limit {
         let mut failure = TargetFailure::new("response_rejected", None, false)
             .at_relay(entry, "local response policy");
-        failure.limit = Some((setting, limit));
+        let rejected = crate::limits::DownloadLimit {
+            kind: "relayed discovery body",
+            setting,
+            limit,
+        };
+        rejected.warn();
+        failure.limit = Some(rejected);
         failure.response = Some(crate::payment::ResponseFacts {
             provider: response.provider_status,
             destination: StatusCode::from_u16(response.status).ok(),
@@ -597,13 +597,9 @@ fn checked_cached(
     }
     Ok(response)
 }
-/// A single provider exchange owns payment evidence and envelope validation.
-/// The ordered traversal alone owns static publication.
-struct ExchangeFailure {
-    failure: TargetFailure,
-    definitive: bool,
-}
 impl Entry {
+    /// Each exchange classifies its own payment evidence and envelope.
+    /// The ordered traversal owns static publication.
     #[allow(clippy::too_many_arguments)]
     async fn exchange(
         &self,
@@ -616,7 +612,7 @@ impl Entry {
         outer_limit: Option<usize>,
         help_limit: usize,
         timeout: Option<Duration>,
-    ) -> std::result::Result<(Decoded, Duration, bool, Option<StatusCode>), ExchangeFailure> {
+    ) -> std::result::Result<(Decoded, Duration, bool, Option<StatusCode>), TargetFailure> {
         let scoped = self.client(client, outer_limit, help_limit, timeout);
         let progress = crate::payment::SubmissionProgress::default();
         let started = Instant::now();
@@ -647,12 +643,9 @@ impl Entry {
             let safe = RelayFailure::from_error(cause);
             let mut failure = TargetFailure::new(safe.reason, safe.status, false)
                 .at_relay(self, "relay service request");
-            if cause.is::<crate::limits::DownloadLimit>() {
+            if let Some(limit) = cause.downcast_ref::<crate::limits::DownloadLimit>() {
                 failure.location = "local response policy";
-                failure.limit = Some((
-                    "max_response_bytes",
-                    outer_limit.unwrap_or(self.cfg.max_response_bytes),
-                ));
+                failure.limit = Some(*limit);
             }
             failure.possible = possible;
             failure.response = crate::payment::ResponseFacts::from_error(cause);
@@ -678,10 +671,8 @@ impl Entry {
                     .as_secs_f64(),
                 "Configured relay request failed"
             );
-            ExchangeFailure {
-                failure,
-                definitive: !possible,
-            }
+            failure.definitive = !possible;
+            failure
         })?;
         let response = self
             .format
@@ -700,9 +691,9 @@ impl Entry {
                 let mut failure = TargetFailure::new(reason, None, !local).at_relay(self, location);
                 failure.possible = possible;
                 failure.response = provider_status.map(crate::payment::ResponseFacts::provider);
-                if error.is::<crate::limits::DownloadLimit>() {
-                    failure.limit = Some((setting, limit));
-                }
+                failure.limit = error
+                    .downcast_ref::<crate::limits::DownloadLimit>()
+                    .copied();
                 tracing::debug!(
                     relay_format = label(self.format),
                     relay_position = self.position + 1,
@@ -712,10 +703,8 @@ impl Entry {
                     advance_permitted = failure.advance,
                     "Configured paid relay response could not be used"
                 );
-                ExchangeFailure {
-                    failure,
-                    definitive: attributable || local || !possible,
-                }
+                failure.definitive = attributable || local || !possible;
+                failure
             })?;
         // Refine only accepted complete responses: incomplete delivery must
         // retain the consumer's advancement decision.
@@ -779,10 +768,7 @@ impl Entry {
                     advance_permitted = advance,
                     "Configured paid relay reported an unusable target response"
                 );
-                Err(ExchangeFailure {
-                    failure,
-                    definitive: true,
-                })
+                Err(failure)
             }
         }
     }
@@ -891,13 +877,9 @@ impl<'a> StaticRequest<'a> {
     async fn publish(
         &self,
         entry: &Entry,
-        mut outcome: std::result::Result<Arc<Response>, TargetFailure>,
-        definitive: bool,
+        outcome: std::result::Result<Arc<Response>, TargetFailure>,
     ) {
         let mut state = self.state.lock().await;
-        if let Err(failure) = &mut outcome {
-            failure.definitive = definitive;
-        }
         state.outcomes.insert(self.key(entry), outcome);
         state.changes.notify_waiters();
     }

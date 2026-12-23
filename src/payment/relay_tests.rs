@@ -197,6 +197,7 @@ async fn origin(
         }
         "origin-image-invalid" => ([("content-type", "image/png")], "not a PNG").into_response(),
         "large" => ([("content-type", "text/plain")], "x".repeat(100)).into_response(),
+        "large-challenge" => (StatusCode::PAYMENT_REQUIRED, "PRIVATE_CHALLENGE").into_response(),
         "body-stall" => stalled(StatusCode::OK),
         "body-reset" => interrupted(StatusCode::OK),
         "challenge-reset" => interrupted(StatusCode::PAYMENT_REQUIRED),
@@ -249,6 +250,9 @@ async fn relay(
     if signed.is_none() {
         if kind == "relay-reset" {
             return interrupted(StatusCode::OK);
+        }
+        if kind == "relay-large-challenge" {
+            return (StatusCode::PAYMENT_REQUIRED, "PRIVATE_CHALLENGE").into_response();
         }
         let unsigned = fixture
             .events(&case)
@@ -1135,6 +1139,38 @@ async fn fixture(mode: &str) {
     let small = client
         .clone()
         .with_download_limits(8, crate::limits::HELP_BYTES);
+    for kind in ["large-challenge", "relay-large-challenge"] {
+        let progress = SubmissionProgress::default();
+        let (result, logs) = crate::limits::tests::capture(
+            small.execute_response_observed(route("GET", kind), &progress),
+        )
+        .await;
+        let error = result.unwrap_err();
+        let limit = error
+            .downcast_ref::<crate::limits::DownloadLimit>()
+            .unwrap();
+        assert_eq!(
+            (limit.kind, limit.setting, limit.limit),
+            ("payment challenge body", "max_response_bytes", 8)
+        );
+        assert_eq!(
+            ResponseFacts::from_error(&error).unwrap().provider,
+            Some(StatusCode::PAYMENT_REQUIRED)
+        );
+        assert!(!progress.possible());
+        let events = fixture.events(&format!("GET-{kind}"));
+        assert!(events.iter().all(|event| event.signer.is_none()));
+        assert_eq!(
+            events.len(),
+            if kind == "large-challenge" {
+                1
+            } else {
+                attempts + 1
+            }
+        );
+        assert!(logs.contains("failure_kind=\"download_limit\""), "{logs}");
+        assert!(!logs.contains("PRIVATE_CHALLENGE"));
+    }
     let error = small
         .execute_response(route("GET", "large"))
         .await

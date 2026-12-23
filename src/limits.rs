@@ -111,7 +111,7 @@ pub(crate) async fn send_capacity<T>(
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct DownloadLimit {
     pub kind: &'static str,
     pub setting: &'static str,
@@ -129,7 +129,7 @@ impl std::fmt::Display for DownloadLimit {
 impl std::error::Error for DownloadLimit {}
 
 impl DownloadLimit {
-    fn warn(&self) {
+    pub(crate) fn warn(&self) {
         // Never include destinations, headers, excerpts or credentials.
         tracing::warn!(
             resource = self.kind,

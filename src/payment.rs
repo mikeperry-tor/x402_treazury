@@ -1586,7 +1586,12 @@ async fn unsigned_response(
             .version(response.version());
         *buffered.headers_mut().expect("valid status") = response.headers().clone();
         let status = response.status();
-        let bytes = crate::limits::read(response, limit, "API response", "max_response_bytes")
+        let kind = if status == reqwest::StatusCode::PAYMENT_REQUIRED {
+            "payment challenge body"
+        } else {
+            "API response"
+        };
+        let bytes = crate::limits::read(response, limit, kind, "max_response_bytes")
             .await
             .context(ResponseFacts::provider(status))?;
         buffered.body(bytes)?.into()
