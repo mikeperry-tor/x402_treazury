@@ -191,7 +191,20 @@ impl Tor {
             previously_healthy && output.success && output.valid_output() && !output.forced_kill,
             "owned Tor did not stop with complete qualification evidence"
         );
-        events
+        let events = events?;
+        let bytes = files::read_private(&evidence.join("tor-events.log"))?;
+        let observed = events.iter().flat_map(|line| line.as_bytes().iter().chain(b"\n"));
+        ensure!(
+            bytes.iter().eq(observed),
+            "retained Tor log differs from observed control events"
+        );
+        let marker = serde_json::json!({"version":1,"complete":true,
+            "event_count":events.len(),"events_sha256":files::hash(&bytes)});
+        files::publish(
+            &evidence.join("control-completion.json"),
+            &serde_json::to_vec_pretty(&marker)?,
+        )?;
+        Ok(events)
     }
 }
 async fn bootstrap(
@@ -398,7 +411,7 @@ exec {} --exact tor::owned::tests::fake_tor --ignored --nocapture
             ..Default::default()
         };
         let data = root.join("persistent");
-        for n in 1..=2 {
+        for n in 1..=3 {
             let evidence = root.join(format!("session-{n}"));
             files::create_dir(&evidence).unwrap();
             let mut tor = Tor::start(&script, &data, &evidence, &policy)
@@ -409,7 +422,15 @@ exec {} --exact tor::owned::tests::fake_tor --ignored --nocapture
                 std::fs::read_to_string(data.join("fixture-starts")).unwrap(),
                 n.to_string()
             );
-            assert!(tor.stop(&evidence).await.unwrap().is_empty());
+            let marker = evidence.join("control-completion.json");
+            if n == 3 {
+                std::fs::write(evidence.join("tor-events.log"), b"unobserved\n").unwrap();
+                assert!(tor.stop(&evidence).await.is_err());
+                assert!(!marker.exists());
+            } else {
+                assert!(tor.stop(&evidence).await.unwrap().is_empty());
+                assert!(marker.exists());
+            }
             // The owned listener is closed, and the next instance can reuse the data/port.
             let probe = tokio::net::TcpListener::bind(socks).await.unwrap();
             drop(probe);

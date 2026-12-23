@@ -383,12 +383,6 @@ pub async fn reconcile(state: &Path, run: &str, evidence: &Path) -> Result<u8> {
     .await;
     // Always reap the owned Tor, including launch/parse/cancellation failures.
     let events = tor.stop(&evidence).await?;
-    files::publish(
-        &evidence.join("control-completion.json"),
-        &serde_json::to_vec_pretty(
-            &json!({"version":1,"complete":true,"event_count":events.len(),"events_sha256":files::hash_file(&evidence.join("tor-events.log"))?}),
-        )?,
-    )?;
     let (observations, scopes) = outcome?;
     let audit = tor::audit::verify_with_scopes(&expected, &scopes, &events)?;
     files::publish(

@@ -32,14 +32,7 @@ impl Runtime {
     }
     async fn stop(&mut self) -> Result<()> {
         if let Some(tor) = self.tor.take() {
-            let events = tor.stop(&self.evidence).await?;
-            let path = self.evidence.join("tor-events.log");
-            files::publish(
-                &self.evidence.join("control-completion.json"),
-                &serde_json::to_vec_pretty(&json!({"version":1,"complete":true,
-                    "event_count":events.len(),"events_sha256":files::hash_file(&path)?}))?,
-            )?;
-            self.events = Some(events);
+            self.events = Some(tor.stop(&self.evidence).await?);
         }
         ensure!(
             self.events.is_some(),
