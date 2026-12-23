@@ -55,23 +55,46 @@ Update the table in place after each boundary or at handoff.
 | [W0](#w0-standalone-fix-for-store-evidence-verification) | Remove test-only evidence bypass | `d9e95d01` | Unsigned rejection and recovery | Clean | Done |
 | [W1](#w1-remove-refusal-only-shielding-interfaces) | Unsupported shielding entry points | `31bd6649` | Wallet CLI, refunds, coverage selection | Clean | Done |
 | [W2](#w2-narrow-financial-interfaces) | Wallet and submission interfaces | `df901081` | Submission, funding, scoped evidence | Clean | Done |
-| [W3](#w3-keep-one-store-initialization-path-and-isolate-older-records) | Store initialization and record readers | `ddd35eac` | Journals, interrupted setup, backup, codec | Clean | Done |
-| W2 health | Ignore archived callbacks on completed successors | `4b8a4652` | Zero stale writes, owner cleanup | Clean | Done |
-| W3 identity | Reject ambiguous Store and receive address ownership | `2faa123b`, `8f35df27` | Store integrity and wallet workflow | Clean | Done |
-| [Q0](#q0-standalone-fix-for-lifecycle-timeout-projection) | Serialize LifecycleJob timed_out and require false | `5a9bee05` | Timeout projection and both observation endpoints | Clean | Done |
-| [Q1](#q1-standalone-fix-for-live-runner-lifecycle-readers) | Fix live-runner refill_ready and restart readers | `15a5d697` | Serialized refill and restart evidence | Clean | Done |
-| [Q](#q-separate-qualification-history-from-execution) | Qualification and archive readers | `7c110569` | Registry, lifecycle, Tor archive and replay | Clean | Done |
-| I3a | Pause: pre-squash cross-LLM fixup review (W0 through Q) | `62b1602f` | I3 checks below | Local and manual reviews complete | Done |
-| I3 Store | Preserve confirmation over stale expiry | `afc158d6` | Reorg, observation, retirement and scan demand | Clean | Done |
-| I3b | Pause: post-squash cross-LLM clean-branch review (W0 through Q) | `7a635abe..afc158d6` | Tree parity with `7380fe43` and I3 checks below | Manual findings addressed, clean review passed | Done |
-| F | Whole branch and user review | `46a550b5..791c0b71` | I3b checks below | Local review in progress, manual review pending | In progress |
+| [W3](#w3-keep-one-store-initialization-path-and-isolate-older-records) | Store initialization and record readers | `329c5200` | Journals, interrupted setup, backup, codec | Clean | Done |
+| W2 health | Ignore archived callbacks on completed successors | `7033e475` | Zero stale writes, owner cleanup | Clean | Done |
+| W3 identity | Reject ambiguous Store and receive address ownership | `fec8863b`, `67204b10` | Store integrity and wallet workflow | Clean | Done |
+| [Q0](#q0-standalone-fix-for-lifecycle-timeout-projection) | Serialize LifecycleJob timed_out and require false | `0bf3ac67` | Timeout projection and both observation endpoints | Clean | Done |
+| [Q1](#q1-standalone-fix-for-live-runner-lifecycle-readers) | Fix live-runner refill_ready and restart readers | `5a46841b` | Serialized refill and restart evidence | Clean | Done |
+| [Q](#q-separate-qualification-history-from-execution) | Qualification and archive readers | `8933cc9c` | Registry, lifecycle, Tor archive and replay | Clean | Done |
+| I3a | Pause: pre-squash cross-LLM fixup review (W0 through Q) | `046b949b` | I3 checks below | Local and manual reviews complete | Done |
+| I3 Store | Preserve confirmation over stale expiry | `be0132dc` | Reorg, observation, retirement and scan demand | Clean | Done |
+| I3b | Pause: post-squash cross-LLM clean-branch review (W0 through Q) | `7a635abe..be0132dc` | I3 checks below, W3 amended during F | Manual findings addressed, clean review passed | Done |
+| F | Whole branch and user review | `46a550b5..784df9b3` | F checks below | Final local review in progress, manual review pending | In progress |
 | C | Move remaining work and remove plan | - | Pending | Cleanup and combined | Pending |
 
 #### Open findings and next action
 
-- **Next action** - Review the combined diff from `46a550b5`, including
-  prior findings and dependent plans. Pause for manual cross-LLM review
-  before completing F or starting C.
+- **Next action** - Finish local validation and the third independent
+  whole-branch review. Pause for manual cross-LLM review before completing
+  F or starting C.
+
+#### F review summary
+
+- **Payments** - An interrupted unsigned 402 cannot authorize a relay fee.
+  A final unsigned 405 still triggers catalog refresh when no relay can
+  send the request. Relay service errors remain separate from target errors.
+- **Saved sources** - Validate registry compatibility on a stopped snapshot
+  before recovering the original for live inspection. Misplaced bundled
+  selectors block publication and refresh without blocking removal.
+- **Wallets** - Check the observation against its wallet before caching
+  evidence. Both status formats retain the expected treasury ID through
+  the read. Startup and inspection recover hot rollback journals privately.
+  Store setup errors keep the owner lock until SQLite closes.
+- **Review and validation** - The first two independent rounds covered
+  the combined branch and the fixes. At `031e6e2e`, `make check` passed
+  (`target/pruning-f-full.log`). Four additional regressions reproduced
+  the lock, rollback, registry inspection and 405 failures. After the fixes,
+  `make check-clippy` and 570 focused library tests passed, with five
+  ignored subprocess helpers (`target/pruning-f-round2-green.log`).
+  The squash folded three fixups into `329c5200`, `1c7783fa` and `ab9ccdef`.
+  The tree at `784df9b3` matches `c9c9692a` exactly. The checkpoint table
+  reflects the rewritten W3 and later commits. Earlier validation summaries
+  retain the revisions tested at the time.
 
 #### I3 review summary
 
@@ -766,8 +789,8 @@ standalone `fix(...)` commit before `P1`, aligned with
      observed prices (`src/http_cache.rs:541`), and reacquisition can require
      Tor availability or a configured paid relay. Document and test cold-start
      reacquisition using previously warmed direct and relay caches. Wallet
-     stores (`state.sqlite`, `zingo-wallet.dat`) do not store `Config` and are
-     unaffected; qualification snapshots (`src/deployment.rs:877`) and
+     state in `state.sqlite` does not include `Config`. Qualification
+     snapshots (`src/deployment.rs:877`) and
      persisted pins (`tests/live/runner/registry.rs:608`) do embed provider
      settings and enforce exact configuration equality
      (`tests/live/runner/tor/session.rs:138`), so preserve historical pins and
