@@ -425,6 +425,9 @@ target/release/examples/live_integration audit-tor \
   preserve the original identity map, including discovery destinations.
   The audit never adds missing discovery identities or strips retired
   relay fields.
+- One paid case can require multiple wallet streams. Each signed attempt
+  needs its own attempt ID, the same session claim, and the exact wallet
+  ID from the treasury.
 - Control logs must be private and end on a complete line. The runner
   checks the retained bytes against the observed events before publishing
   a completion marker. Each session interval requires a matching

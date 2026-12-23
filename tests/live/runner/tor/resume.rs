@@ -175,7 +175,11 @@ mod tests {
         let snapshot = json!({"deployment":{"network":{"mode":"tor","socks_endpoint":"127.0.0.1:19050"}},
             "sources":{"api":{"settings":{"help_url":"https://help.test/llms.txt"}}},
             "inventory":[{"server":"main","tools":[{"source":"api","name":"api_read","help_url":"https://help.test/llms.txt"}]}]});
-        let map = identities::unsigned_map_frozen(&m, &snapshot, &state).unwrap();
+        let identities_for = |payments: &[Value]| {
+            identities::for_interval_status(&m, &snapshot, &status, |_| None, payments, false)
+        };
+        let map = identities_for(&[]).unwrap();
+        assert!(identities_for(&[json!({"case":m.cases[0].id,"wallet":"w1"})]).is_err());
         let discovery = map
             .values()
             .find(|identity| identity.targets.contains("help.test:443"))

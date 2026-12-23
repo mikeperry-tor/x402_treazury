@@ -31,6 +31,10 @@ pub(super) fn for_interval_status(
     fetched: bool,
 ) -> Result<Identities> {
     if m.start.pools.is_empty() {
+        ensure!(
+            payments.is_empty(),
+            "unsigned Tor interval cannot include payment attempts"
+        );
         unsigned_map_catalogs(m, snapshot, status, fetched)
     } else {
         managed::managed_map_inner(m, snapshot, status, lookup, payments, fetched)
@@ -122,14 +126,6 @@ fn discovery_catalogs(m: &Manifest, snapshot: &Value, fetched: bool) -> Result<I
 #[cfg(test)]
 pub fn unsigned_map(m: &Manifest, snapshot: &Value, state: &std::path::Path) -> Result<Identities> {
     unsigned_map_catalogs(m, snapshot, &store::status(state)?, true)
-}
-#[cfg(test)]
-pub fn unsigned_map_frozen(
-    m: &Manifest,
-    snapshot: &Value,
-    state: &std::path::Path,
-) -> Result<Identities> {
-    unsigned_map_catalogs(m, snapshot, &store::status(state)?, false)
 }
 fn unsigned_map_catalogs(
     m: &Manifest,

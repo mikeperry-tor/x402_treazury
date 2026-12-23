@@ -109,13 +109,9 @@ pub fn audit_run(state: &Path, run: &str, output: &Path) -> Result<u8> {
         Some(run),
         i64::try_from(x402_treazury::rotation::base::now()?)?,
     )?;
-    let payments: Vec<_> = report["runtime_events"]
-        .as_array()
-        .context("runtime events missing")?
-        .iter()
-        .filter(|e| e["kind"] == "application_payment")
-        .map(|e| e["detail"].clone())
-        .collect();
+    let payments = super::scope::Sessions::default()
+        .project(&manifest, &report)?
+        .payments;
     let fetched = !manifest.start.pools.is_empty();
     let expected = identities::for_interval_status(
         &manifest,

@@ -322,9 +322,9 @@ pub(super) fn managed_map_inner(
         }
     }
     ensure!(
-        payments.iter().all(|p| map.keys().any(|label| p["wallet"]
-            .as_str()
-            .is_some_and(|id| label.ends_with(&format!("_{id}"))))),
+        payments.iter().all(|p| status.pools.iter().any(|pool|
+            pool.addresses.iter().any(|wallet| p["wallet"] == wallet.id)
+        )),
         "payment wallet absent from final identity export"
     );
     Ok(map)
@@ -548,6 +548,11 @@ mod tests {
                 "payment identity differs from durable wallet",
             ),
             ("case", json!("missing"), "payment case missing"),
+            (
+                "wallet",
+                json!(format!("pool_{}", f.payment["wallet"].as_str().unwrap())),
+                "payment wallet absent from final identity export",
+            ),
             (
                 "wallet",
                 json!("missing"),
