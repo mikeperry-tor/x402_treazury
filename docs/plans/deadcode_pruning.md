@@ -1,10 +1,11 @@
 # Dead code and compatibility pruning before release
 
 **Status** - Implementation and I3b are complete on `deadcode_pruning`.
-F is in progress. Local whole-branch review converged at `8169de55`.
-The standalone qualification fix at `3dab5c9f` passed local review.
-Manual cross-LLM review of the updated branch is pending. Cleanup has
-not started.
+F is in progress. Cross-LLM whole-branch review findings, simplifications,
+and private-storage consolidation landed as unsquashed `--fixup` commits plus
+standalone `f696e74f` through `011a962d`, passing full `make check` and Round 3
+independent confirmation review. Local-branch squash, post-squash review, and
+user confirmation remain pending before cleanup C.
 The audit and implementation baseline is
 `46a550b5520437b80c9b6f2a02d9409ac59d32cb`.
 
@@ -67,14 +68,17 @@ Update the table in place after each boundary or at handoff.
 | I3a | Pause: pre-squash cross-LLM fixup review (W0 through Q) | `046b949b` | I3 checks below | Local and manual reviews complete | Done |
 | I3 Store | Preserve confirmation over stale expiry | `be0132dc` | Reorg, observation, retirement and scan demand | Clean | Done |
 | I3b | Pause: post-squash cross-LLM clean-branch review (W0 through Q) | `7a635abe..be0132dc` | I3 checks below, W3 amended during F | Manual findings addressed, clean review passed | Done |
-| F | Whole branch and user review | `46a550b5..8169de55` | F checks below | Local review clean, manual review pending | In progress |
-| F follow-up | Handle concurrent qualification journal removal | `3dab5c9f` | Static, Clippy, compatibility, qualification and integration preparation | Clean | Done |
+| F | Whole branch and user review | `46a550b5..011a962d` (unsquashed fixups + `f696e74f`) | Full `make check` at `011a962d` (`target/pruning-f-crossllm-full.log`) | Cross-LLM review findings fixed; Round 3 confirmation clean; squash pending | In progress |
+| F follow-up | Handle concurrent qualification journal removal | `3dab5c9f` | Static, Clippy, compatibility, qualification, and integration preparation | Clean | Done |
+| F private-fs | Share private storage validation across qualification and runner | `f696e74f` (with fixups `ac3da333`, `011a962d`) | Full `make check` at `011a962d` | Clean (Round 3) | Done |
 | C | Move remaining work and remove plan | - | Pending | Cleanup and combined | Pending |
 
 #### Open findings and next action
 
-- **Next action** - Pause for the user's cross-LLM review of
-  `46a550b5..HEAD`. Keep F open and wait for user confirmation before C.
+- **Next action** - Review the unsquashed `--fixup` commits (`2446d18e..011a962d`)
+  and standalone `f696e74f`, then squash local `--fixup` commits (verifying
+  empty tree parity, rerunning invalidated checks, and passing post-squash
+  review) and confirm with the user before starting C.
 
 #### F review summary
 
@@ -103,39 +107,74 @@ Update the table in place after each boundary or at handoff.
   through `8169de55`, amended commits, prior findings, caller behavior,
   dependent plans and guides. The destination policy clarification
   followed. The standalone qualification change below has its own review.
-- **Complexity** - Verified 526 current and 522 baseline files with no
-  exclusions (`target/complexity-runs/20261223T171347Z-76341c5c`).
-  `PaidClient::execute_response_owned` rose from 34/48 to 35/48 CogC/CycC.
-  Keep the relay check with the unsigned response and payment state so
-  relay fees and target status remain distinct. The interrupted-body, 405
-  and catalog refresh payment tests cover this ordering. The I1 and I3
-  dispositions for `unsigned_stage` and `qualification::read` still apply.
-- **Whole-branch validation** - At `8169de55`, `make check` against `46a550b5`
-  passed 116 Python tests, 10 analyzer tests, compiler and all-target
-  `zcash-regtest` Clippy checks, 2,486 default tests including 32
-  compatibility tests, and 111 optimized `zcash-testutils` tests at level 2.
-  The runs ignored 45 default tests and one lifecycle helper
-  (`target/pruning-f-final.log`). Link, anchor and diff checks passed.
-  No Docker consensus, live-funded or live Tor qualification, startup
-  benchmark or full coverage run was performed during F.
-- **Qualification follow-up** - The supervised process now checks each
-  optional SQLite sidecar in one lookup. Regressions reproduced both a
-  missing journal after commit and a zero-link file after unlink. Unsafe
-  sidecars block claims. Required files still need one link. Independent
-  review covered the fix, fixup and clean commit. The tree at `3dab5c9f`
-  matches `f0dea67a`. Static checks against `46a550b5` found no new
-  complexity warnings. Four registry tests passed again after the squash
-  (`target/pruning-f-race-final.log`). `make check-clippy check-compat` and focused
-  `make test` runs passed 32 compatibility, 94 qualification and 255
-  integration preparation tests with nine ignored
-  (`target/pruning-f-race-unlink-green.log`). The earlier full run
-  predates this standalone change.
-- **Qualification ACLs** - Additional macOS ACL checks for qualification
-  files are outside this plan. The runner and supervised process check
-  ownership and permission bits. An inherited ACL could grant additional
-  access. Review did not demonstrate exposure in a typical private
-  directory. The journal fix preserves these checks. Shared private storage
-  retains its [macOS ACL protections](../development.md#portability).
+- **Cross-LLM whole-branch review and consolidation (`2446d18e..011a962d`)** -
+  Seven parallel read-only reviewers audited `46a550b5..2446d18e` across
+  runtime, catalog/discovery, rotation store, treasury/CLI, qualification/tests,
+  docs/complexity, and cross-cutting SQLite/security invariants. All material,
+  minor, doc, and simplification items were resolved as `--fixup` commits
+  against their introducing parents plus standalone `f696e74f` (`private_fs`
+  consolidation):
+  - Stopped `sources inspect` now recovers hot rollback journals privately and
+    inspects stopped WAL registries without creating `-shm`, while `0o400`
+    `.owner.lock` files remain inspectable and `Store::open_and_load` re-checks
+    sidecars under `.owner.lock` and preserves `O_NOFOLLOW` leaf checks
+    (`5868f20e`, `c4118b84`, `081287e6`, `a928a728` -> `ab9ccdef`).
+  - `discovery::import::selected_tools` now rejects misplaced generic selectors
+    on bundled sources so `sources inspect` surfaces `saved_catalog_invalid`
+    (`eab81382` -> `648d5d06`).
+  - `rotation::store::database_paths` tolerates concurrently unlinked sidecars
+    via `check_sqlite_sidecar`, `inspect_live` opens `state.sqlite` read-only
+    with `SQLITE_OPEN_NOFOLLOW`, `inspect_state` opens `owner.lock` read-only,
+    and `qualification_state` routes through `inspect_state` (`643592dc`,
+    `ab9cac05`, `793c43c8` -> `1c7783fa`).
+  - `validate_balance_bindings` pre-validates balance cross-map bindings before
+    `evidence_cache` mutations with deterministic multi-wallet ordering
+    (`59033815`, `41031423`, `a8e7c32a` -> `117e3d28`).
+  - `reserve_expiry_refresh_needed` (`current_stale`) and regtest
+    `operation_cost` preserve `CONFIRMED` over stale `expired_operations`
+    (`ee80b34a` -> `be0132dc`), and `rotation/transaction.rs` drops the stale
+    shielding panic text (`671e6d5a` -> `31bd6649`).
+  - `RelayFailure::from_error` retains `ResponseFacts.provider` HTTP status
+    across typed/fallback arms (`7b91140e`, `4269ed70` -> `5808b3ce`);
+    oversized unsigned 402 responses label `"payment challenge body"` and log
+    `failure_kind="download_limit"` (`041fae99`, `09e3c174`, `0d4f21a6` ->
+    `9f75ead0`); `PaidClient::handle_challenge` extracts 402 handling out of
+    `execute_response_owned` (`1b6beb9d`, `e35fb3ee` -> `d1c82912`).
+  - Tor archive/resume checks reject dangling symlinks on `session-scope.json`
+    and `http-scopes.json`, and `tests/live/INTEGRATION_REFERENCE.md` removes
+    internal branch-squash and commit-chronology prose (`ec172fe4` ->
+    `8933cc9c`).
+  - **Private storage & ACL consolidation (`f696e74f`, fixups `ac3da333`,
+    `011a962d`)** - `src/private_fs.rs` now enforces `uid == geteuid()`
+    alongside mode, single-link, `O_NOFOLLOW`, and macOS ACL checks with zero
+    new platform-specific ACL code outside `private_fs.rs`. `src/qualification.rs`
+    and `tests/live/runner/files.rs` delegate file, directory, sidecar, and
+    lock checks directly to `private_fs`. `Registry::open` acquires `owner.lock`
+    before checking sidecars and uses single-pass `open_readonly_registry` with
+    error-safe drop order for stopped hot-rollback registries. Owner-held
+    runner paths (`Registry::authorize`, baseline, accounting, settlement,
+    receipt recovery, and Tor archive audits) use `status_owned` and
+    `qualification_state_owned` without self-contending on `state/owner.lock`.
+    Dead `preflight_registry`, `managed_map_frozen`, and duplicate
+    `verify_intervals*` wrappers were removed.
+- **Complexity** - At `011a962d`, verified 526 current files (13,475 callable
+  spaces) against `46a550b5` with zero exclusions
+  (`target/complexity-runs/20261223T185249Z-2d7e05e7`). Extracting
+  `PaidClient::handle_challenge` cleared the `execute_response_owned` warning,
+  leaving only the two previously dispositioned I1 and I3 warnings
+  (`PaidClient::unsigned_stage::<anonymous>` at 23 and `qualification::read`
+  at 42).
+- **Whole-branch validation** - At `011a962d`, full `make check
+  COMPLEXITY_BASE_REF=46a550b5` passed `cargo fmt --check`, coverage guards,
+  116 Python tests, 10 complexity analyzer tests, vendor and Pepper
+  verification, production and all-target `zcash-regtest` Clippy with warning
+  gate, 2,493 default tests (including 32 compatibility tests, 45 ignored),
+  and 111 optimized `zcash-testutils` tests at level 2 (19 proving/balance/fee/
+  SDK-note/native-output, 91 lifecycle with 1 ignored subprocess helper, and 1
+  codec) (`target/pruning-f-crossllm-full.log`). Three rounds of independent
+  review on `2446d18e..011a962d` converged cleanly at `011a962d` (Round 3
+  zero material or minor findings). No Docker consensus, live-funded, live Tor,
+  startup benchmark, or full coverage run was performed during F.
 
 #### I3 review summary
 
