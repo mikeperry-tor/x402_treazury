@@ -1,8 +1,7 @@
 # Dead code and compatibility pruning before release
 
-**Status** - W0 through Q and I3a are complete on `deadcode_pruning`.
-I3b is in progress.
-Manual review findings are resolved. Awaiting approval for F.
+**Status** - Implementation and I3b are complete on `deadcode_pruning`.
+F is in progress. Keep F open for manual cross-LLM review after local review.
 The audit and implementation baseline is
 `46a550b5520437b80c9b6f2a02d9409ac59d32cb`.
 
@@ -36,7 +35,7 @@ Update the table in place after each boundary or at handoff.
 
 | Phase or item | Target | Commit or ref | Validation | Review | Status |
 | --- | --- | --- | --- | --- | --- |
-| [D](#d-execution-rules-and-invariants) | Lock scope decisions, execution rules, and invariants | `406a823e` | Links, anchors, ASCII, diff | Design clean | Done |
+| [D](#d-execution-rules-and-invariants) | Lock scope decisions, execution rules, and invariants | `c074f313` | Links, anchors, ASCII, diff | Design clean | Done |
 | [T0](#t0-standalone-fix-for-coverage-selection) | Align coverage list and run filters | `69b4a51d` | Coverage failure fixtures and static checks | Clean | Done |
 | [T1](#t1-make-test-selection-verifiable-and-share-setup) | Test selection and shared fixtures | `13403f35` | Static, Clippy, focused passes, proving, and store death | Clean | Done |
 | [T2](#t2-consolidate-test-scenarios) | Consolidate equivalent scenarios | `02c597fb` | Static, Clippy, library, affected integrations, birthday, and metadata | Clean | Done |
@@ -64,14 +63,15 @@ Update the table in place after each boundary or at handoff.
 | [Q](#q-separate-qualification-history-from-execution) | Qualification and archive readers | `7c110569` | Registry, lifecycle, Tor archive and replay | Clean | Done |
 | I3a | Pause: pre-squash cross-LLM fixup review (W0 through Q) | `62b1602f` | I3 checks below | Local and manual reviews complete | Done |
 | I3 Store | Preserve confirmation over stale expiry | `afc158d6` | Reorg, observation, retirement and scan demand | Clean | Done |
-| I3b | Pause: post-squash cross-LLM clean-branch review (W0 through Q) | `7a635abe..afc158d6` | Tree parity with `7380fe43` and I3 checks below | Manual findings addressed, clean review passed, awaiting user confirmation | In progress |
-| F | Whole branch and user review | - | Pending | Combined | Pending |
+| I3b | Pause: post-squash cross-LLM clean-branch review (W0 through Q) | `7a635abe..afc158d6` | Tree parity with `7380fe43` and I3 checks below | Manual findings addressed, clean review passed | Done |
+| F | Whole branch and user review | `46a550b5..791c0b71` | I3b checks below | Local review in progress, manual review pending | In progress |
 | C | Move remaining work and remove plan | - | Pending | Cleanup and combined | Pending |
 
 #### Open findings and next action
 
-- **Next action** - Confirm with the user before starting F. The reviewed
-  branch spans `46a550b5..afc158d6`. Record I3b as done after clearance.
+- **Next action** - Review the combined diff from `46a550b5`, including
+  prior findings and dependent plans. Pause for manual cross-LLM review
+  before completing F or starting C.
 
 #### I3 review summary
 
