@@ -67,6 +67,8 @@ fn open_or_create(path: &Path) -> Result<File> {
         Err(error) => Err(error),
     }
 }
+const MAX_REGISTRY_STATE_BYTES: usize = 256 * 1024 * 1024;
+
 impl Store {
     pub fn open(path: &Path, protected: &[PathBuf]) -> Result<Self> {
         let path = normalized(path)?;
@@ -118,7 +120,7 @@ impl Store {
             .map(|s| {
                 crate::limits::check(
                     s.len(),
-                    256 * 1024 * 1024,
+                    MAX_REGISTRY_STATE_BYTES,
                     "registry size limit",
                     "hardcoded_registry_state_bytes",
                 )?;
@@ -146,7 +148,7 @@ impl Store {
         let bytes = serde_json::to_string(state)?;
         crate::limits::check(
             bytes.len(),
-            256 * 1024 * 1024,
+            MAX_REGISTRY_STATE_BYTES,
             "registry size limit",
             "hardcoded_registry_state_bytes",
         )?;
@@ -169,6 +171,10 @@ fn validate_saved_record(id: &str, record: &Record) -> Result<()> {
 }
 
 pub fn inspect(path: &Path) -> Result<serde_json::Value> {
+    inspect_with_limit(path, MAX_REGISTRY_STATE_BYTES)
+}
+
+fn inspect_with_limit(path: &Path, max_bytes: usize) -> Result<serde_json::Value> {
     crate::private_fs::open_file(path, false)?;
     crate::private_fs::parent_acl(
         path.parent()
@@ -202,7 +208,15 @@ pub fn inspect(path: &Path) -> Result<serde_json::Value> {
     }
     let state: Snapshot<'_> = data
         .as_deref()
-        .map(serde_json::from_str)
+        .map(|s| {
+            crate::limits::check(
+                s.len(),
+                max_bytes,
+                "registry size limit",
+                "hardcoded_registry_state_bytes",
+            )?;
+            serde_json::from_str(s).map_err(anyhow::Error::from)
+        })
         .transpose()?
         .unwrap_or_default();
     let mut sources = Vec::new();
@@ -326,6 +340,25 @@ mod tests {
             removed: false,
             disabled: None,
         }
+    }
+
+    #[test]
+    fn inspect_rejects_snapshots_exceeding_the_registry_size_limit() {
+        let directory = crate::private_fs::tempdir().unwrap();
+        let path = directory.path().join("registry.sqlite");
+        let mut store = Store::open(&path, &[]).unwrap();
+        let document = json!({"openapi":"3.0.3","paths":{"/read":{"get":{}}}});
+        let saved = record(1, "oversized", &document);
+        let state = State {
+            generation: 1,
+            records: [(saved.id.clone(), saved)].into_iter().collect(),
+        };
+        store.save(&state).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let error = inspect_with_limit(&path, 16).unwrap_err().to_string();
+        assert!(error.contains("registry size limit"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(inspect(&path).unwrap()["sources"][0]["name"], "oversized");
     }
 
     #[test]
