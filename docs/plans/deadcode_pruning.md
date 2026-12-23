@@ -1,11 +1,10 @@
 # Dead code and compatibility pruning before release
 
 **Status** - Implementation and I3b are complete on `deadcode_pruning`.
-F is in progress. Cross-LLM whole-branch review findings, simplifications,
-and private-storage consolidation landed as unsquashed `--fixup` commits plus
-standalone `f696e74f` through `011a962d`, passing full `make check` and Round 3
-independent confirmation review. Local-branch squash, post-squash review, and
-user confirmation remain pending before cleanup C.
+F is in progress. The review of changes since `2446d18e` covers the
+unsquashed fixes through `8cb797db`. Full `make check` passed at `011a962d`.
+The follow-up passed the selected checks below. Local squash, post-squash
+review, and user confirmation remain pending before cleanup C.
 The audit and implementation baseline is
 `46a550b5520437b80c9b6f2a02d9409ac59d32cb`.
 
@@ -68,17 +67,17 @@ Update the table in place after each boundary or at handoff.
 | I3a | Pause: pre-squash cross-LLM fixup review (W0 through Q) | `046b949b` | I3 checks below | Local and manual reviews complete | Done |
 | I3 Store | Preserve confirmation over stale expiry | `be0132dc` | Reorg, observation, retirement and scan demand | Clean | Done |
 | I3b | Pause: post-squash cross-LLM clean-branch review (W0 through Q) | `7a635abe..be0132dc` | I3 checks below, W3 amended during F | Manual findings addressed, clean review passed | Done |
-| F | Whole branch and user review | `46a550b5..011a962d` (unsquashed fixups + `f696e74f`) | Full `make check` at `011a962d` (`target/pruning-f-crossllm-full.log`) | Cross-LLM review findings fixed; Round 3 confirmation clean; squash pending | In progress |
+| F | Whole branch and user review | `46a550b5..8cb797db` | Full `make check` at `011a962d`, selected follow-up checks below | Independent review complete, squash pending | In progress |
 | F follow-up | Handle concurrent qualification journal removal | `3dab5c9f` | Static, Clippy, compatibility, qualification, and integration preparation | Clean | Done |
-| F private-fs | Share private storage validation across qualification and runner | `f696e74f` (with fixups `ac3da333`, `011a962d`) | Full `make check` at `011a962d` | Clean (Round 3) | Done |
+| F private-fs | Share private storage validation across qualification and runner | `f696e74f` with fixups `ac3da333`, `011a962d`, `1a5b38da`, `3eb86f4b`, `8040aa94` | Registry, cache, inspection, and evidence tests | Independent review complete | Done |
 | C | Move remaining work and remove plan | - | Pending | Cleanup and combined | Pending |
 
 #### Open findings and next action
 
-- **Next action** - Review the unsquashed `--fixup` commits (`2446d18e..011a962d`)
-  and standalone `f696e74f`, then squash local `--fixup` commits (verifying
-  empty tree parity, rerunning invalidated checks, and passing post-squash
-  review) and confirm with the user before starting C.
+- **Next action** - Squash the local unpublished fixups, preserving
+  standalone fixes and checkpoints. Verify tree parity, rerun any
+  invalidated checks, and review the clean branch independently.
+  Confirm with the user before starting C.
 
 #### F review summary
 
@@ -175,6 +174,35 @@ Update the table in place after each boundary or at handoff.
   review on `2446d18e..011a962d` converged cleanly at `011a962d` (Round 3
   zero material or minor findings). No Docker consensus, live-funded, live Tor,
   startup benchmark, or full coverage run was performed during F.
+
+- **Review of changes since `2446d18e`** - Independent reviewers checked
+  the committed fixes and the combined diff, including payment authority,
+  concurrent SQLite access, and qualification evidence. Round 3 found
+  no unresolved material issues at `8cb797db`.
+  - Payments reject ambiguous signing and retry evidence (`2c0ba372`,
+    `10e4b5f0`, `f20f316e`). Signed retries respect method and isolation
+    rules (`a75d67b3`, `3acd9869`). Relay errors retain the challenge
+    limit and provider status (`aa0483c3`, `24c2e5fe`).
+  - Stopped source inspectors share a lock (`4217533b`). Live validation
+    preserves SQLite writer locks. Private cache creation closes its
+    descriptor before another local worker opens SQLite (`3ad22ca8`,
+    `a26b014f`). The private storage fixes listed above exclude draining
+    children from stopped snapshots and read evidence from validated files.
+  - Tor completion binds the exact observed log to its marker. Audits
+    check each attempt against a same-session claim and exact wallet ID
+    across all intervals (`5438a066`, `963d9d9d`, `8cb797db`).
+  - On macOS, static checks passed. At `963d9d9d`, 2,151 selected
+    default tests passed and 42 were ignored. See
+    `target/pruning-f-followup-check.log` and
+    `target/pruning-f-followup-r2-continuation.log`. At `8cb797db`,
+    `make fmt-check` and `make check-clippy check-compat` passed.
+    Including compatibility, 2,101 tests passed and 37 were ignored
+    (`target/pruning-f-followup-r3-validation.log`).
+    Complexity against `46a550b5` covered 526 files and 13,494 callable
+    spaces with no exclusions and retained the two warnings above
+    (`target/complexity-runs/20261223T203451Z-7c87deae`). This follow-up
+    omitted the full default and optimized suites, Linux, Docker, and
+    live checks.
 
 #### I3 review summary
 
