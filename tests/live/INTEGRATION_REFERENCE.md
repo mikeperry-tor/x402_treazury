@@ -304,6 +304,10 @@ target/release/examples/live_integration authorize-registry \
 - `prepare` pins binary build identity and SHA-256, fetches and hashes full
   catalogs (up to 128 MiB), validates tools and arguments, reloads the frozen
   catalogs to verify exact parity, and writes an immutable `prepared` record.
+  The runner writes the planned settings, including inherited provider
+  fields, to private `inspection.toml`. Both catalog inspections check the
+  supplied deployment digest before loading any sources. The frozen reload
+  must reproduce the source documents and inventory.
   Failed preparations never overwrite prior records. The runner binds each
   session to the prepared deployment digest. Both the runner and supervised
   application check the private deployment and catalog bytes they parse

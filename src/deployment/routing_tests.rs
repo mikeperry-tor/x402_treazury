@@ -971,7 +971,7 @@ async fn serving_selection_preserves_cross_listener_cover_ownership() {
                 );
         }
         std::fs::write(&path, toml::to_string(&snapshot_config).unwrap()).unwrap();
-        let (snapshot, _) = Deployment::inspect_catalogs(&path).await;
+        let (snapshot, _) = Deployment::inspect_catalogs(&path, None).await;
         assert_eq!(snapshot.is_ok(), bootstrap, "{:?}", snapshot.err());
         let error = deployment.refresh_selection(true).unwrap_err();
         assert!(

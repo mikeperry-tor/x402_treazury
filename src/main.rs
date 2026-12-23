@@ -37,6 +37,7 @@ struct Args {
     check: bool,
     explain_routing: bool,
     qualification_snapshot: bool,
+    qualification_config_sha256: Option<String>,
     qualification_binding: Option<std::path::PathBuf>,
     show_config: bool,
     config: Option<String>,
@@ -561,6 +562,7 @@ fn validate_meta_arguments(
                         "qualification_managed",
                         "qualification_parent_stdin",
                         "qualification_snapshot",
+                        "qualification_config_sha256",
                         "qualification_binding"
                     ]
                     .contains(&id.as_str()),
@@ -622,7 +624,12 @@ async fn run_deployment(
         }
     }
     if args.qualification_snapshot {
-        return inspect_deployment_snapshot(path, &mut parent).await;
+        return inspect_deployment_snapshot(
+            path,
+            args.qualification_config_sha256.as_deref(),
+            &mut parent,
+        )
+        .await;
     }
     let loading = load_deployment(args, env, path, network_override);
     let mut deployment = tokio::select! {
@@ -653,10 +660,11 @@ async fn run_deployment(
 
 async fn inspect_deployment_snapshot(
     path: &std::path::Path,
+    digest: Option<&str>,
     parent: &mut x402_treazury::supervision::Parent,
 ) -> Result<()> {
     let (result, stages) = tokio::select! {
-        result = x402_treazury::deployment::Deployment::inspect_catalogs(path) => result,
+        result = x402_treazury::deployment::Deployment::inspect_catalogs(path, digest) => result,
         closed = parent.closed() => { closed?; anyhow::bail!("qualification supervisor closed during catalog inspection"); }
     };
     let mut snapshot = match &result {
