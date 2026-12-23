@@ -1,8 +1,9 @@
 # Dead code and compatibility pruning before release
 
 **Status** - Implementation and I3b are complete on `deadcode_pruning`.
-F is in progress. The review of changes since `2446d18e` covers the
-unsquashed fixes through `cc24d671`. Full `make check` passed at `cc24d671`.
+F is in progress. Independent review covers the unsquashed changes through
+`9d496545`. A comment correction followed at `afa26243`. Full `make check`
+passed at `cc24d671`. The follow-up checks are recorded below.
 Local squash, post-squash review, and user confirmation remain pending
 before cleanup C.
 The audit and implementation baseline is
@@ -67,9 +68,10 @@ Update the table in place after each boundary or at handoff.
 | I3a | Pause: pre-squash cross-LLM fixup review (W0 through Q) | `046b949b` | I3 checks below | Local and manual reviews complete | Done |
 | I3 Store | Preserve confirmation over stale expiry | `be0132dc` | Reorg, observation, retirement and scan demand | Clean | Done |
 | I3b | Pause: post-squash cross-LLM clean-branch review (W0 through Q) | `7a635abe..be0132dc` | I3 checks below, W3 amended during F | Manual findings addressed, clean review passed | Done |
-| F | Whole branch and user review | `46a550b5..cc24d671` | Full `make check` at `cc24d671` | Independent review complete, squash pending | In progress |
+| F | Whole branch and user review | `46a550b5..afa26243` | Full `make check` at `cc24d671`, follow-up checks below | Independent review complete, squash pending | In progress |
 | F follow-up | Handle concurrent qualification journal removal | `3dab5c9f` | Static, Clippy, compatibility, qualification, and integration preparation | Clean | Done |
 | F private-fs | Share private storage validation across qualification and runner | `f696e74f` with fixups `ac3da333`, `011a962d`, `1a5b38da`, `3eb86f4b`, `8040aa94`, `109d8fa8` | Registry, cache, inspection, and evidence tests | Independent review complete | Done |
+| F follow-up | Review signing and frozen qualification inputs | `59a45465..9d496545`, comment `afa26243` | Default suite at `e2e4897b`, focused checks at `9d496545` | No material findings remain | Done |
 | C | Move remaining work and remove plan | - | Pending | Cleanup and combined | Pending |
 
 #### Open findings and next action
@@ -223,6 +225,40 @@ Update the table in place after each boundary or at handoff.
     lifecycle with 1 ignored subprocess helper, and 1 codec). Linux,
     Docker consensus, live-funded, live Tor, startup benchmark, and full
     coverage checks remain omitted.
+
+- **Review of `59a45465..9d496545`** - Three independent review rounds
+  covered the new fixups and their combined effect. The last pass found
+  no remaining material issue. The only later source edit corrected the
+  comment on separate Tor process lifetimes (`afa26243`).
+  - `dead5cc6` targets `10e4b5f0`. A reserved JSON key could turn an
+    object into a string amount during signing. The shared decoder rejects
+    it before disclosure. `4f3f76e7` targets `963d9d9d` and tests the same
+    unsigned Tor interval with and without payment evidence.
+  - The runner and registered application check the deployment and source
+    bytes they consume (`427d3b65`, `43676949`). A final unsigned removal
+    response cannot refresh a frozen tool or trigger pricing (`78caa86d`).
+    Inspections use the planned provider settings (`e2e4897b`). The runner
+    freezes relay settings and local schemas too (`9d496545`). The wallet
+    destination audit still applies to relay traffic.
+  - Confined probes and launches share the generated sandbox profile
+    (`dc393e47`, `9b112f64`). `run_inner` keeps the digest check before
+    application launch. Copying the profile from the owned runtime lets
+    the launcher reuse it across restarts while the outage phase mutates
+    the runtime. This replaces two wrappers and a separate profile argument.
+    Inclusive CycC rose from 57 to 58 for that closure. Own CycC stayed at
+    49 and CogC at 11. The sandbox launch, outage and restart tests cover
+    these boundaries. The earlier I1 and I3 dispositions still apply.
+  - On macOS at `e2e4897b`, `make check-static` against `46a550b5`,
+    `make check-clippy check-compat` and `make check-default-remaining`
+    passed with 2,501 default tests and 46 ignored
+    (`target/pruning-f-followup-r5-validation.log`). At `9d496545`, static
+    checks, Clippy, compatibility and the focused library and consumer
+    suites passed with 2,185 distinct application tests and 39 ignored
+    (`target/pruning-f-followup-r5-final.log`). The complexity report
+    `target/complexity-runs/20261223T220536Z-7a519aec` covers 526 files
+    and 13,519 callable spaces with zero exclusions. This pass omitted
+    optimized test features, Linux, Docker, live funds, live Tor, startup
+    benchmarks and full coverage.
 
 #### I3 review summary
 
