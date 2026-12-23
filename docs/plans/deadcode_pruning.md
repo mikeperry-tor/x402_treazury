@@ -2,7 +2,9 @@
 
 **Status** - Implementation and I3b are complete on `deadcode_pruning`.
 F is in progress. Local whole-branch review converged at `8169de55`.
-Manual cross-LLM review is pending. Cleanup has not started.
+The standalone qualification fix at `3dab5c9f` passed local review.
+Manual cross-LLM review of the updated branch is pending. Cleanup has
+not started.
 The audit and implementation baseline is
 `46a550b5520437b80c9b6f2a02d9409ac59d32cb`.
 
@@ -66,16 +68,18 @@ Update the table in place after each boundary or at handoff.
 | I3 Store | Preserve confirmation over stale expiry | `be0132dc` | Reorg, observation, retirement and scan demand | Clean | Done |
 | I3b | Pause: post-squash cross-LLM clean-branch review (W0 through Q) | `7a635abe..be0132dc` | I3 checks below, W3 amended during F | Manual findings addressed, clean review passed | Done |
 | F | Whole branch and user review | `46a550b5..8169de55` | F checks below | Local review clean, manual review pending | In progress |
+| F follow-up | Handle concurrent qualification journal removal | `3dab5c9f` | Static, Clippy, compatibility, qualification and integration preparation | Clean | Done |
 | C | Move remaining work and remove plan | - | Pending | Cleanup and combined | Pending |
 
 #### Open findings and next action
 
 - **Next action** - Pause for the user's cross-LLM review of
   `46a550b5..HEAD`. Keep F open and wait for user confirmation before C.
-- **Nonblocking follow-up** - In `src/qualification.rs`, SQLite can remove
-  a journal between the existence and permission checks. This pre-existing
-  race can stop a qualification request without granting authority. Validation
-  did not reproduce it. Review it separately with concurrent writers.
+- **Separate privacy limitation** - The qualification file checks in
+  `src/qualification.rs` and `tests/live/runner/files.rs` verify the owner
+  and permission bits without inspecting macOS ACLs. This predates the
+  journal fix. The shared sidecar helper checks ACLs but lacks the
+  effective user check required here.
 
 #### F review summary
 
@@ -102,8 +106,8 @@ Update the table in place after each boundary or at handoff.
   retain the revisions tested at the time.
 - **Final local review** - Two fresh reviewers checked the combined diff
   through `8169de55`, amended commits, prior findings, caller behavior,
-  dependent plans and guides. No material findings remain. Only a guide
-  clarification on destination policy and this checkpoint followed.
+  dependent plans and guides. The destination policy clarification
+  followed. The standalone qualification change below has its own review.
 - **Complexity** - Verified 526 current and 522 baseline files with no
   exclusions (`target/complexity-runs/20261223T171347Z-76341c5c`).
   `PaidClient::execute_response_owned` rose from 34/48 to 35/48 CogC/CycC.
@@ -111,7 +115,7 @@ Update the table in place after each boundary or at handoff.
   relay fees and target status remain distinct. The interrupted-body, 405
   and catalog refresh payment tests cover this ordering. The I1 and I3
   dispositions for `unsigned_stage` and `qualification::read` still apply.
-- **Final validation** - At `8169de55`, `make check` against `46a550b5`
+- **Whole-branch validation** - At `8169de55`, `make check` against `46a550b5`
   passed 116 Python tests, 10 analyzer tests, compiler and all-target
   `zcash-regtest` Clippy checks, 2,486 default tests including 32
   compatibility tests, and 111 optimized `zcash-testutils` tests at level 2.
@@ -119,6 +123,18 @@ Update the table in place after each boundary or at handoff.
   (`target/pruning-f-final.log`). Link, anchor and diff checks passed.
   No Docker consensus, live-funded or live Tor qualification, startup
   benchmark or full coverage run was performed during F.
+- **Qualification follow-up** - The supervised process now checks each
+  optional SQLite sidecar in one lookup. Regressions reproduced both a
+  missing journal after commit and a zero-link file after unlink. Unsafe
+  sidecars block claims. Required files still need one link. Independent
+  review covered the fix, fixup and clean commit. The tree at `3dab5c9f`
+  matches `f0dea67a`. Static checks against `46a550b5` found no new
+  complexity warnings. Four registry tests passed again after the squash
+  (`target/pruning-f-race-final.log`). `make check-clippy check-compat` and focused
+  `make test` runs passed 32 compatibility, 94 qualification and 255
+  integration preparation tests with nine ignored
+  (`target/pruning-f-race-unlink-green.log`). The earlier full run
+  predates this standalone change.
 
 #### I3 review summary
 
