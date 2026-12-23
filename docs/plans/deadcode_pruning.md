@@ -2,9 +2,9 @@
 
 **Status** - Implementation and I3b are complete on `deadcode_pruning`.
 F is in progress. The review of changes since `2446d18e` covers the
-unsquashed fixes through `8cb797db`. Full `make check` passed at `011a962d`.
-The follow-up passed the selected checks below. Local squash, post-squash
-review, and user confirmation remain pending before cleanup C.
+unsquashed fixes through `cc24d671`. Full `make check` passed at `cc24d671`.
+Local squash, post-squash review, and user confirmation remain pending
+before cleanup C.
 The audit and implementation baseline is
 `46a550b5520437b80c9b6f2a02d9409ac59d32cb`.
 
@@ -67,9 +67,9 @@ Update the table in place after each boundary or at handoff.
 | I3a | Pause: pre-squash cross-LLM fixup review (W0 through Q) | `046b949b` | I3 checks below | Local and manual reviews complete | Done |
 | I3 Store | Preserve confirmation over stale expiry | `be0132dc` | Reorg, observation, retirement and scan demand | Clean | Done |
 | I3b | Pause: post-squash cross-LLM clean-branch review (W0 through Q) | `7a635abe..be0132dc` | I3 checks below, W3 amended during F | Manual findings addressed, clean review passed | Done |
-| F | Whole branch and user review | `46a550b5..8cb797db` | Full `make check` at `011a962d`, selected follow-up checks below | Independent review complete, squash pending | In progress |
+| F | Whole branch and user review | `46a550b5..cc24d671` | Full `make check` at `cc24d671` | Independent review complete, squash pending | In progress |
 | F follow-up | Handle concurrent qualification journal removal | `3dab5c9f` | Static, Clippy, compatibility, qualification, and integration preparation | Clean | Done |
-| F private-fs | Share private storage validation across qualification and runner | `f696e74f` with fixups `ac3da333`, `011a962d`, `1a5b38da`, `3eb86f4b`, `8040aa94` | Registry, cache, inspection, and evidence tests | Independent review complete | Done |
+| F private-fs | Share private storage validation across qualification and runner | `f696e74f` with fixups `ac3da333`, `011a962d`, `1a5b38da`, `3eb86f4b`, `8040aa94`, `109d8fa8` | Registry, cache, inspection, and evidence tests | Independent review complete | Done |
 | C | Move remaining work and remove plan | - | Pending | Cleanup and combined | Pending |
 
 #### Open findings and next action
@@ -191,18 +191,38 @@ Update the table in place after each boundary or at handoff.
   - Tor completion binds the exact observed log to its marker. Audits
     check each attempt against a same-session claim and exact wallet ID
     across all intervals (`5438a066`, `963d9d9d`, `8cb797db`).
-  - On macOS, static checks passed. At `963d9d9d`, 2,151 selected
-    default tests passed and 42 were ignored. See
-    `target/pruning-f-followup-check.log` and
-    `target/pruning-f-followup-r2-continuation.log`. At `8cb797db`,
-    `make fmt-check` and `make check-clippy check-compat` passed.
-    Including compatibility, 2,101 tests passed and 37 were ignored
-    (`target/pruning-f-followup-r3-validation.log`).
-    Complexity against `46a550b5` covered 526 files and 13,494 callable
-    spaces with no exclusions and retained the two warnings above
-    (`target/complexity-runs/20261223T203451Z-7c87deae`). This follow-up
-    omitted the full default and optimized suites, Linux, Docker, and
-    live checks.
+  - On macOS, `target/pruning-f-followup-check.log` established
+    `check-static` before the `aa0483c3` Clippy fix. At `963d9d9d`, 2,151
+    selected default tests passed and 42 were ignored
+    (`target/pruning-f-followup-r2-continuation.log`). At `8cb797db`,
+    `make fmt-check` and `make check-clippy check-compat` passed, and
+    2,101 tests (including compatibility) passed with 37 ignored
+    (`target/pruning-f-followup-r3-validation.log`), with complexity run
+    `target/complexity-runs/20261223T203451Z-7c87deae`.
+  - Round 4 review of `2f4b43f8..59a45465` added four targeted fixups:
+    unpinned non-v1 `PAYMENT-REQUIRED` headers now clear `body` instead of
+    falling back to an unrecorded v1 body (`aecf96b6` -> `10e4b5f0`);
+    `private_fs::check_sqlite_path` rejects unsupported OSes early,
+    writable `Registry::open` holds `_inspection` through PRAGMAs, schema
+    DDL, and `PRAGMA quick_check`, and `files::hash_private` hashes
+    validated descriptors directly (`109d8fa8` -> `f696e74f`);
+    `for_interval_status` rejects non-empty `payments` when
+    `start.pools` is empty (`75c5a526` -> `963d9d9d`); and stopped
+    `inspect_state` hot-journal recovery uses `ExclusiveLock::try_reader`
+    consistently with `discovery::store` (`cc24d671` -> `1c7783fa`).
+    Independent confirmation review found zero material issues. At
+    `cc24d671`, full `make check COMPLEXITY_BASE_REF=46a550b5` passed on
+    macOS (`target/pruning-f-followup-r4-full.log`): `cargo fmt --check`,
+    coverage guards, 116 Python tests, 10 complexity analyzer tests,
+    complexity run `target/complexity-runs/20261223T213338Z-a88d63bd`
+    (526 files, 13,497 callable spaces, zero exclusions, retaining the
+    two I1 and I3 warnings above), vendor and Pepper verification,
+    production and all-target `zcash-regtest` Clippy with zero warnings,
+    2,498 default tests (32 compatibility and 2,466 remaining, 46
+    ignored), and 111 optimized `zcash-testutils` tests (19 proving, 91
+    lifecycle with 1 ignored subprocess helper, and 1 codec). Linux,
+    Docker consensus, live-funded, live Tor, startup benchmark, and full
+    coverage checks remain omitted.
 
 #### I3 review summary
 
