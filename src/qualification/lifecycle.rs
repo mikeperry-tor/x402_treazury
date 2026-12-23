@@ -1,6 +1,7 @@
 //! Structural lifecycle checks over case-correlated durable observations.
 //! These helpers grant no execution, allocation or payment authority.
 use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -269,31 +270,89 @@ fn validate_allocated_consumption(
     Ok(Some((*id).to_owned()))
 }
 
-fn pending(job: &Value) -> bool {
-    if job["timed_out"] != false {
-        return false;
-    }
-    if let Some(complete) = job["complete"].as_bool() {
-        !complete
+fn required_nullable_string<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer)
+}
+
+/// Factual fields emitted by current Store lifecycle and status projections.
+/// Every field is required on the wire; nullable fields must appear explicitly as `null`.
+#[derive(Clone, Debug, Deserialize)]
+pub struct CurrentJob {
+    pub complete: bool,
+    pub timed_out: bool,
+    pub quoted: bool,
+    pub credit_recorded: bool,
+    #[serde(deserialize_with = "required_nullable_string")]
+    pub source_status: Option<String>,
+    #[serde(deserialize_with = "required_nullable_string")]
+    pub provider_outcome: Option<String>,
+}
+
+impl CurrentJob {
+    pub fn is_pending(&self) -> bool {
+        !self.complete
+            && !self.timed_out
             && !matches!(
-                job["provider_outcome"].as_str(),
+                self.provider_outcome.as_deref(),
                 Some("FAILED" | "REFUNDED" | "INCOMPLETE_DEPOSIT")
             )
-            && job["source_status"].as_str() != Some("EXPIRED")
-    } else {
-        matches!(
-            job["phase"].as_str(),
-            Some(
-                "ALLOCATED"
-                    | "QUOTED"
-                    | "PREPARING"
-                    | "PREPARED"
-                    | "DEPOSIT_PENDING"
-                    | "SWAPPING"
-                    | "VERIFYING_CREDIT"
-            )
-        )
+            && self.source_status.as_deref() != Some("EXPIRED")
     }
+
+    pub fn is_pre_preparation(&self) -> bool {
+        !self.complete
+            && !self.timed_out
+            && !self.credit_recorded
+            && self.source_status.is_none()
+            && self.provider_outcome.is_none()
+    }
+
+    pub fn is_ready_for_refill(&self) -> bool {
+        self.complete
+            && self.credit_recorded
+            && self.source_status.as_deref() == Some("CONFIRMED")
+            && !self.timed_out
+    }
+
+    pub fn stage(&self) -> &str {
+        self.source_status
+            .as_deref()
+            .unwrap_or(if self.quoted { "QUOTED" } else { "ALLOCATED" })
+    }
+}
+
+/// Parse required current-schema funding-job fields without defaulting omitted keys.
+pub fn parse_job(job: &Value) -> Result<CurrentJob> {
+    let status =
+        CurrentJob::deserialize(job).context("lifecycle job evidence missing or malformed")?;
+    ensure!(
+        matches!(
+            status.source_status.as_deref(),
+            None | Some(
+                "PREPARING"
+                    | "PREPARED"
+                    | "BROADCAST_REQUESTED"
+                    | "BROADCAST"
+                    | "UNKNOWN"
+                    | "CONFIRMED"
+                    | "EXPIRED"
+            )
+        ),
+        "unrecognized lifecycle source status"
+    );
+    ensure!(
+        matches!(
+            status.provider_outcome.as_deref(),
+            None | Some("SUCCESS" | "FAILED" | "REFUNDED" | "INCOMPLETE_DEPOSIT")
+        ),
+        "unrecognized lifecycle provider outcome"
+    );
+    Ok(status)
 }
 /// A conservative full signed-request interval inside an observed pending job.
 /// A fast completion or missing observation returns None, never manufactured success.
@@ -362,7 +421,10 @@ pub fn refill_service(
             "refill job binding or operation changed during call"
         );
     }
-    if !pending(old) || !pending(new) {
+    let (Ok(old_status), Ok(new_status)) = (parse_job(old), parse_job(new)) else {
+        return Ok(None);
+    };
+    if !old_status.is_pending() || !new_status.is_pending() {
         return Ok(None);
     }
     let times = [
@@ -382,21 +444,8 @@ pub fn refill_service(
         times[1] < times[2],
         "refill signed-request interval has no duration"
     );
-    let stage = |job: &Value| {
-        job.get("source_status")
-            .filter(|v| !v.is_null())
-            .cloned()
-            .or_else(|| job.get("phase").cloned())
-            .unwrap_or_else(|| {
-                if job["quoted"] == true {
-                    json!("QUOTED")
-                } else {
-                    json!("ALLOCATED")
-                }
-            })
-    };
     Ok(Some(
-        json!({"case":payment["case"],"job":job,"pool":old["pool_id"],"payment_pool":payment["pool"],"pending_before":stage(old),"pending_after":stage(new),"scope":"verified paid signed-request future through final headers bracketed by same-job pending observations in one application session"}),
+        json!({"case":payment["case"],"job":job,"pool":old["pool_id"],"payment_pool":payment["pool"],"pending_before":old_status.stage(),"pending_after":new_status.stage(),"scope":"verified paid signed-request future through final headers bracketed by same-job pending observations in one application session"}),
     ))
 }
 
@@ -423,7 +472,7 @@ mod tests {
         after["pools"][0]["addresses"][2]["role"] = json!("READY");
         after["pools"][0]["addresses"][2]["destination_recorded"] = json!(true);
         after["pools"][0]["reserve_claims"][0]["destination_ready"] = json!(true);
-        after["funding_jobs"][0]["phase"] = json!("SWAPPING");
+        after["funding_jobs"][0]["source_status"] = json!("CONFIRMED");
         assert_eq!(
             consumed_reserve(&before, &after, "p").unwrap().as_deref(),
             Some("replacement")
@@ -458,6 +507,16 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(result["payment_pool"], "other_pool");
+        for field in ["source_status", "provider_outcome"] {
+            let mut invalid = payment.clone();
+            invalid["lifecycle"]["funding_jobs"][0][field] = json!("UNRECOGNIZED");
+            assert!(
+                refill_service(&invalid, &receipt, &debit, "replacement")
+                    .unwrap()
+                    .is_none(),
+                "{field}"
+            );
+        }
         for timeout in [
             None,
             Some(json!(true)),
@@ -472,7 +531,6 @@ mod tests {
                 } else {
                     &mut end["receipt"]["lifecycle"]["state"]["funding_jobs"][0]
                 };
-                job["complete"] = json!(false);
                 if let Some(value) = &timeout {
                     job["timed_out"] = value.clone();
                 } else {
@@ -486,7 +544,7 @@ mod tests {
             }
         }
         let mut fast = receipt.clone();
-        fast["receipt"]["lifecycle"]["state"]["funding_jobs"][0]["phase"] = json!("COMPLETE");
+        fast["receipt"]["lifecycle"]["state"]["funding_jobs"][0]["complete"] = json!(true);
         assert!(
             refill_service(&payment, &fast, &debit, "replacement")
                 .unwrap()

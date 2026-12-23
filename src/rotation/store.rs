@@ -9,7 +9,7 @@ pub mod direct_swap;
 #[cfg(test)]
 mod io_failure_tests;
 pub(crate) mod observation;
-mod preflight;
+pub(crate) mod preflight;
 #[cfg(test)]
 mod query_tests;
 mod refunds;

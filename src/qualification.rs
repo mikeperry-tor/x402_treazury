@@ -123,18 +123,36 @@ fn connection(binding: &Binding) -> Result<Connection> {
             .file_name()
             .context("registry filename missing")?,
     );
+    let readonly = Connection::open_with_flags(
+        &database,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    readonly.busy_timeout(Duration::from_secs(5))?;
+    check_registry_version(&readonly)?;
+    drop(readonly);
     let db = Connection::open_with_flags(
         database,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
     db.busy_timeout(Duration::from_secs(5))?;
+    check_registry_version(&db)?;
+    db.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?;
+    Ok(db)
+}
+
+/// The parent holds the registry owner lock and has no active child.
+pub fn preflight_registry(root: &Path) -> Result<()> {
+    let snapshot = crate::rotation::store::preflight::snapshot_named(root, "registry.sqlite")?;
+    check_registry_version(&snapshot.db)
+}
+
+fn check_registry_version(db: &Connection) -> Result<()> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     ensure!(
         version == 2,
-        "historical qualification registries are read-only; preserve their evidence and prepare new USDC-budget authority"
+        "unsupported integration registry schema, preserve the original registry and use schema 2"
     );
-    db.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?;
-    Ok(db)
+    Ok(())
 }
 fn now() -> Result<i64> {
     Ok(i64::try_from(crate::rotation::base::now()?)?)
@@ -625,6 +643,58 @@ mod tests {
                 .unwrap();
             assert_eq!(count, 1);
         }
+    }
+    #[test]
+    fn child_connection_rejects_schema_1_without_recovering_hot_rollback_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.sqlite");
+        let db = Connection::open(&source).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode=DELETE; PRAGMA user_version=1; BEGIN IMMEDIATE; PRAGMA user_version=2;",
+        )
+        .unwrap();
+        db.cache_flush().unwrap();
+        let frozen = crate::private_fs::tempdir().unwrap();
+        for (src, dst) in [
+            ("source.sqlite", "registry.sqlite"),
+            ("source.sqlite-journal", "registry.sqlite-journal"),
+        ] {
+            let mut target = crate::private_fs::create_file(&frozen.path().join(dst)).unwrap();
+            std::io::copy(
+                &mut std::fs::File::open(dir.path().join(src)).unwrap(),
+                &mut target,
+            )
+            .unwrap();
+        }
+        assert!(
+            frozen
+                .path()
+                .join("registry.sqlite-journal")
+                .metadata()
+                .unwrap()
+                .len()
+                > 0
+        );
+        let contents = || {
+            let mut map = std::collections::BTreeMap::new();
+            for entry in std::fs::read_dir(frozen.path()).unwrap() {
+                let entry = entry.unwrap();
+                map.insert(entry.file_name(), std::fs::read(entry.path()).unwrap());
+            }
+            map
+        };
+        let before = contents();
+        let binding = Binding {
+            version: 1,
+            run: "run".into(),
+            session: "session".into(),
+            registry: frozen.path().join("registry.sqlite"),
+            pin_digest: String::new(),
+            config_sha256: String::new(),
+            expires_at: 0,
+        };
+        assert!(connection(&binding).is_err());
+        assert_eq!(contents(), before);
     }
 }
 

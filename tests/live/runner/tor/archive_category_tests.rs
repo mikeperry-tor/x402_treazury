@@ -1,4 +1,4 @@
-//! Retired relay configuration remains readable only through the offline archive.
+//! Offline audits require the same deployment fields for all archive scopes.
 use super::*;
 use crate::{
     planner,
@@ -13,14 +13,14 @@ use x402_treazury::{
 };
 
 #[test]
-fn old_relay_config_preserves_offline_managed_identity_audit_without_live_authority() {
+fn offline_audit_rejects_retired_relay_fields_across_scopes() {
     const CHILD: &str = "TREAZURY_ARCHIVE_CATEGORY_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .env_clear()
             .envs(std::env::var("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
             .env(CHILD, "1")
-            .args(["--exact", "tor::archive::category_tests::old_relay_config_preserves_offline_managed_identity_audit_without_live_authority", "--nocapture"])
+            .args(["--exact", "tor::archive::category_tests::offline_audit_rejects_retired_relay_fields_across_scopes", "--nocapture"])
             .output().unwrap();
         crate::exact::assert_passed(&output);
         return;
@@ -179,6 +179,7 @@ fn old_relay_config_preserves_offline_managed_identity_audit_without_live_author
     );
     let baseline: Value = serde_json::from_slice(&std::fs::read(baseline_output).unwrap()).unwrap();
 
+    assert_eq!(baseline["status"], "stream_evidence_verified");
     let mut retired = vec![
         json!({"provider":"missing-legacy-provider.toml"}),
         json!({"fallbacks":{"GET":["missing-provider.toml"],"POST":[]}}),
@@ -215,27 +216,29 @@ fn old_relay_config_preserves_offline_managed_identity_audit_without_live_author
                 rusqlite::params![raw_pins, files::hash(raw_pins.as_bytes()), manifest.run_id],
             )
             .unwrap();
-        let raw_manifest: String = database
-            .query_row(
-                "SELECT manifest FROM runs WHERE id=?1",
-                [&manifest.run_id],
-                |row| row.get(0),
+        let mut archived = manifest.clone();
+        if ordinal % 2 == 1 {
+            archived.start.pools.clear();
+        }
+        let raw_manifest = serde_json::to_string(&archived).unwrap();
+        database
+            .execute(
+                "UPDATE runs SET manifest=?1 WHERE id=?2",
+                rusqlite::params![raw_manifest, manifest.run_id],
             )
             .unwrap();
+        if ordinal == 2 {
+            publish("session-scope.json", &json!({"version":1}));
+        }
         let event_count: i64 = database
             .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
             .unwrap();
         let output = manifest
             .evidence_dir
             .join(format!("historical-audit-{ordinal}.json"));
-        assert_eq!(audit_run(&state, &manifest.run_id, &output).unwrap(), 0);
-        let observed: Value = serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
-        assert_eq!(observed["stream_checks"], baseline["stream_checks"]);
-        assert_eq!(
-            observed["initial_identities_sha256"],
-            baseline["initial_identities_sha256"]
-        );
-        assert_eq!(observed["identity_export_corrections"], json!([]));
+        let error = audit_run(&state, &manifest.run_id, &output).unwrap_err();
+        assert_eq!(error.to_string(), "unsupported archived deployment");
+        assert!(!output.exists());
         assert_eq!(
             std::fs::read(artifact_directory.join("snapshot.json")).unwrap(),
             bytes

@@ -1442,6 +1442,38 @@ fn restart_and_refill_follow_serialized_store_evidence() -> anyhow::Result<()> {
         &job.id,
         SubmittedDeposit
     )?);
+    // Real serialized expired operations project submission='EXPIRED' with 0 or 1 attempts.
+    db.execute(
+        "INSERT INTO expired_operations VALUES (?1,101,1)",
+        [&job.operation_id],
+    )?;
+    for (submission, attempts) in [("PREPARED", 0), ("UNKNOWN", 1)] {
+        db.execute(
+            "UPDATE treasury_operations SET submission=?1,attempts=?2",
+            rusqlite::params![submission, attempts],
+        )?;
+        let expired = store.qualification_lifecycle()?;
+        assert_eq!(expired["funding_jobs"][0]["source_status"], "EXPIRED");
+        assert_eq!(expired["source_operations"][0]["submission"], "EXPIRED");
+        assert!(restart::missed(
+            &expired["funding_jobs"][0],
+            SubmittedDeposit
+        ));
+        assert!(!restart::observed(
+            &expired,
+            &pool,
+            &job.id,
+            SubmittedDeposit
+        )?);
+    }
+    db.execute(
+        "DELETE FROM expired_operations WHERE id=?1",
+        [&job.operation_id],
+    )?;
+    db.execute(
+        "UPDATE treasury_operations SET submission='CONFIRMED',attempts=1",
+        [],
+    )?;
     db.execute(
         "UPDATE funding_progress SET provider_success=1 WHERE job_id=?1",
         [&job.id],

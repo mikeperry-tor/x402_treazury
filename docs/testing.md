@@ -330,6 +330,10 @@ circuits. Current status across verification layers:
 | Confidential Zcash swaps and managed Permit2 `upto` | Outside current scope | Managed pools support public Base USDC v1 and v2 `exact` EIP-3009 only. |
 | Live shielded-refund end-to-end delivery | Unqualified | Dry quotes verify format acceptance; live refund observation requires explicit operator review (`tests/live/INTEGRATION_REFERENCE.md#shielded-refund-evidence-and-qualification`). |
 
+Registry schema 2, refill checkpoint evidence, and Tor archive rejection
+are covered by offline fixtures. See [retained observations](../tests/live/INTEGRATION_REFERENCE.md#pricing-and-retained-observations)
+for historical readers. These checks do not qualify a funded run.
+
 ## Live runner regression map
 
 Shared runner unit tests run once in `tests/integration_preparation.rs`

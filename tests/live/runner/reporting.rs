@@ -94,13 +94,6 @@ fn semantic_category(value: &Value) -> &'static str {
     }
 }
 pub fn markdown(report: &Value) -> Result<String> {
-    if report["historical_registry"] == true {
-        ensure!(report["version"] == 1, "unsupported historical report version");
-        return Ok(format!("# Historical live integration registry\n\nRead-only ZEC-budget evidence; no new execution or USDC budget authority is granted.\n\nHistorical API ceiling: {}; historical source ceiling: {} zatoshis; reviewed job ceiling: {}; cases: {}.\n\nThe original private registry retains the detailed evidence unchanged.\n",
-            dollars(atomics(&report["historical_api_ceiling_atomic"])?),
-            atomics(&report["historical_source_ceiling_zatoshis"])?,
-            atomics(&report["new_job_ceiling"])?, atomics(&report["case_count"])?));
-    }
     ensure!(report["version"] == 2, "unsupported report version");
     let cases = report["cases"].as_array().context("report cases missing")?;
     ensure!(

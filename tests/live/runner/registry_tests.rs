@@ -1045,9 +1045,9 @@ fn rotation_boundaries_require_new_jobs_and_consecutive_reserve_claims() {
     ready["pools"][0]["addresses"][2]["destination_recorded"] = json!(true);
     ready["pools"][0]["reserve_claims"][0]["destination_ready"] = json!(true);
     ready["funding_jobs"][0]["complete"] = json!(true);
-        ready["funding_jobs"][0]["credit_recorded"] = json!(true);
-        ready["funding_jobs"][0]["source_status"] = json!("CONFIRMED");
-        ready["funding_jobs"][0]["quoted"] = json!(true);
+    ready["funding_jobs"][0]["credit_recorded"] = json!(true);
+    ready["funding_jobs"][0]["source_status"] = json!("CONFIRMED");
+    ready["funding_jobs"][0]["quoted"] = json!(true);
     let mut rotated = ready.clone();
     rotated["pools"][0]["addresses"][1]["role"] = json!("RETAINED");
     rotated["pools"][0]["addresses"][2]["role"] = json!("ACTIVE");
@@ -1259,27 +1259,42 @@ fn accounting_report_rejects_changed_authorization_baseline() {
 include!("registry_report_tests.rs");
 
 #[test]
-fn historical_zec_budget_registry_is_read_only_without_reinterpreting_evidence() {
+fn unsupported_registry_preserves_hot_rollback_journal() -> anyhow::Result<()> {
+    use std::fs;
     let f = Fixture::new();
-    let r = f.open();
-    drop(r);
-    let path = f.state.join("live-integration/registry.sqlite");
-    let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute_batch("ALTER TABLE authorizations RENAME COLUMN budget TO api; ALTER TABLE authorizations ADD COLUMN source INTEGER NOT NULL DEFAULT 17; PRAGMA user_version=1;").unwrap();
-    drop(db);
-    let before = std::fs::read(&path).unwrap();
-    let error = Registry::open(&f.state, false).err().unwrap().to_string();
-    assert!(error.contains("read-only"));
-    assert_eq!(std::fs::read(&path).unwrap(), before);
-    let r = Registry::open(&f.state, true).unwrap();
-    let report = r.report(None, 10).unwrap();
-    assert_eq!(report["historical_registry"], true);
-    assert_eq!(report["historical_source_ceiling_zatoshis"], 17);
-    assert_eq!(report["execution_available"], false);
-    assert!(report.get("total_test_budget_atomic").is_none());
-    assert!(crate::reporting::markdown(&report).unwrap().contains("historical source ceiling: 17 zatoshis"));
-    drop(r);
-    assert_eq!(std::fs::read(&path).unwrap(), before);
+    drop(f.open());
+    let root = f.state.join("live-integration");
+    let db = rusqlite::Connection::open(root.join("registry.sqlite"))?;
+    db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA user_version=1; BEGIN IMMEDIATE; PRAGMA user_version=2;")?;
+    db.cache_flush()?;
+    let copy = f.state.join("stopped");
+    files::create_dir(&copy)?;
+    let private = copy.join("live-integration");
+    files::create_dir(&private)?;
+    for name in ["owner.lock", "registry.sqlite", "registry.sqlite-journal"] {
+        let mut target = files::create_file(&private.join(name))?;
+        std::io::copy(&mut fs::File::open(root.join(name))?, &mut target)?;
+    }
+    assert!(private.join("registry.sqlite-journal").metadata()?.len() > 0);
+    let contents = || -> anyhow::Result<std::collections::BTreeMap<_, _>> {
+        fs::read_dir(&private)?
+            .map(|entry| {
+                let entry = entry?;
+                Ok((entry.file_name(), fs::read(entry.path())?))
+            })
+            .collect()
+    };
+    let before = contents()?;
+    for read_only in [true, false] {
+        let err = Registry::open(&copy, read_only).err().unwrap();
+        assert!(
+            err.to_string()
+                .contains("unsupported integration registry schema"),
+            "{err:#}"
+        );
+        assert!(before == contents()?);
+    }
+    Ok(())
 }
 
 fn unsigned_dependency() -> Fixture {

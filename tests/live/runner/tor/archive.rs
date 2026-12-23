@@ -22,36 +22,13 @@ fn complete(marker: Option<&Value>, bytes: &[u8], count: usize) -> Result<bool> 
     );
     Ok(true)
 }
-fn initial_identities(
-    initial: &audit::Identities,
-    current: &audit::Identities,
-) -> Result<Vec<String>> {
-    let mut corrections = Vec::new();
-    for (label, identity) in current
-        .iter()
-        .filter(|(label, id)| id.kind != "evm" && !initial.contains_key(*label))
-    {
-        // Older managed exports omitted the public NEAR token-catalog identity.
-        // Permit only this fixed production derivation, and only when the same
-        // destination was already authorized for an EVM identity. Never infer
-        // credentials or destinations from observed STREAM events.
-        let origin = x402_treazury::rotation::near::ORIGIN;
-        let url = reqwest::Url::parse(origin)?;
-        let target = format!("{}:443", url.host_str().context("NEAR host missing")?);
-        ensure!(
-            label == &format!("discovery_{}", files::hash(origin))
-                && identity.kind == "discovery"
-                && identity.permitted
-                && !identity.required
-                && identity.required_targets.is_empty()
-                && identity.targets == [target.clone()].into()
-                && initial
-                    .values()
-                    .any(|old| old.kind == "evm" && old.permitted && old.targets.contains(&target)),
-            "discovery/treasury identity set differs from original observation"
-        );
-        corrections.push("near_token_catalog_discovery_omitted_by_original_export".into());
-    }
+fn initial_identities(initial: &audit::Identities, current: &audit::Identities) -> Result<()> {
+    ensure!(
+        current
+            .iter()
+            .all(|(label, identity)| identity.kind == "evm" || initial.contains_key(label)),
+        "discovery/treasury identity set differs from original observation"
+    );
     for (label, old) in initial {
         let new = current
             .get(label)
@@ -67,7 +44,7 @@ fn initial_identities(
             );
         }
     }
-    Ok(corrections)
+    Ok(())
 }
 pub fn audit_run(state: &Path, run: &str, output: &Path) -> Result<u8> {
     let registry = Registry::open(state, true)?;
@@ -79,27 +56,16 @@ pub fn audit_run(state: &Path, run: &str, output: &Path) -> Result<u8> {
         .catalogs
         .as_ref()
         .context("run has no frozen catalog evidence")?;
-    let mut snapshot = catalogs.verify_archive(&manifest)?;
-    // The archive bytes were verified above. The retired relay section does not
-    // affect wallet/transport identity derivation; ignore it only in this
-    // offline observation, never in live preparation or current session policy.
-    if let Some(deployment) = snapshot
-        .get_mut("deployment")
-        .and_then(Value::as_object_mut)
-    {
-        deployment.remove("discovery_relay");
-    }
+    let snapshot = catalogs.verify_archive(&manifest)?;
     ensure!(
         manifest.network.tor_mode == crate::manifest::TorMode::Owned,
         "offline Tor audit requires an originally owned-Tor run"
     );
-    let current = manifest.evidence_dir.join(format!("{run}-tor-run"));
-    let directory = if current.try_exists()? {
-        current
-    } else {
-        manifest.evidence_dir.join(format!("{run}-tor"))
-    };
-    if directory.join("session-scope.json").try_exists()? {
+    serde_json::from_value::<x402_treazury::deployment::MetaConfig>(snapshot["deployment"].clone())
+        .context("unsupported archived deployment")?;
+    let directory = manifest.evidence_dir.join(format!("{run}-tor-run"));
+    let scope_path = directory.join("session-scope.json");
+    if scope_path.try_exists()? || scope_path.is_symlink() {
         let report = registry.report(
             Some(run),
             i64::try_from(x402_treazury::rotation::base::now()?)?,
@@ -136,9 +102,7 @@ pub fn audit_run(state: &Path, run: &str, output: &Path) -> Result<u8> {
         .filter(|e| e["kind"] == "application_payment")
         .map(|e| e["detail"].clone())
         .collect();
-    // Historical managed exports included fetched catalogs; preserve that scope.
-    let fetched =
-        !manifest.start.pools.is_empty() || !directory.ends_with(format!("{run}-tor-run"));
+    let fetched = !manifest.start.pools.is_empty();
     let expected = identities::for_interval(
         &manifest,
         &snapshot,
@@ -149,7 +113,7 @@ pub fn audit_run(state: &Path, run: &str, output: &Path) -> Result<u8> {
     )?;
     let initial: audit::Identities =
         serde_json::from_value(document(&directory.join("identities.json"))?)?;
-    let corrections = initial_identities(&initial, &expected)?;
+    initial_identities(&initial, &expected)?;
     let event_path = directory.join("tor-events.log");
     files::regular(&event_path)?;
     let bytes = files::read(&event_path)?;
@@ -172,7 +136,6 @@ pub fn audit_run(state: &Path, run: &str, output: &Path) -> Result<u8> {
         "events_sha256":files::hash(&bytes),"event_count":events.len(),
         "catalog_snapshot_sha256":catalogs.files["snapshot.json"],
         "initial_identities_sha256":files::hash_file(&directory.join("identities.json"))?,
-        "identity_export_corrections":corrections,
         "control_evidence_complete":complete,"stream_checks":audit::verify(&expected,&events)?,
         "status":if complete {"stream_evidence_verified"} else {"observed_streams_only"},
         "scope":"Later read-only Tor stream audit; no execution, payment, scenario-completion or complete-unlinkability claim"});
@@ -189,7 +152,7 @@ pub fn audit_run(state: &Path, run: &str, output: &Path) -> Result<u8> {
 mod tests {
     use super::*;
     #[test]
-    fn legacy_near_discovery_correction_cannot_add_destinations() {
+    fn omitted_near_discovery_is_rejected_even_for_an_existing_destination() {
         let origin = x402_treazury::rotation::near::ORIGIN;
         let label = format!("discovery_{}", files::hash(origin));
         let target = "1click.chaindefuser.com:443".to_owned();
@@ -197,7 +160,7 @@ mod tests {
             user: "user".into(),
             password: "wallet".into(),
             kind: "evm".into(),
-            targets: [target.clone()].into(),
+            targets: [target].into(),
             permitted: true,
             required: false,
             required_targets: Default::default(),
@@ -205,36 +168,15 @@ mod tests {
         let initial = audit::Identities::from([("evm_pool_wallet".into(), wallet.clone())]);
         let mut current = initial.clone();
         current.insert(
-            label.clone(),
+            label,
             audit::Identity {
                 password: "production-derived-discovery".into(),
                 kind: "discovery".into(),
                 ..wallet
             },
         );
-        assert_eq!(
-            initial_identities(&initial, &current).unwrap(),
-            ["near_token_catalog_discovery_omitted_by_original_export"]
-        );
-        assert!(initial_identities(&current, &current).unwrap().is_empty());
-        assert!(initial_identities(&audit::Identities::new(), &current).is_err());
-        let mut unpermitted = initial.clone();
-        unpermitted.values_mut().next().unwrap().permitted = false;
-        assert!(initial_identities(&unpermitted, &current).is_err());
-        let mut changed = current.clone();
-        changed
-            .get_mut(&label)
-            .unwrap()
-            .targets
-            .insert("other.example:443".into());
-        assert!(initial_identities(&initial, &changed).is_err());
-        let mut changed = current.clone();
-        changed.get_mut(&label).unwrap().required = true;
-        assert!(initial_identities(&initial, &changed).is_err());
-        let mut changed = current.clone();
-        let identity = changed.remove(&label).unwrap();
-        changed.insert("other_discovery".into(), identity);
-        assert!(initial_identities(&initial, &changed).is_err());
+        assert!(initial_identities(&initial, &current).is_err());
+        initial_identities(&current, &current).unwrap();
     }
     #[test]
     fn reaudit_preserves_original_tokens_and_endpoint_constraints() {

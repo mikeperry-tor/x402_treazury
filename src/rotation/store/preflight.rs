@@ -4,20 +4,26 @@ use anyhow::Result;
 use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
 
-pub(super) struct Snapshot {
+pub(crate) struct Snapshot {
     pub db: Connection,
     // SQLite closes before the private temporary directory is removed.
     _directory: Option<crate::private_fs::TempDir>,
 }
 
 pub(super) fn snapshot(dir: &Path) -> Result<Snapshot> {
+    snapshot_named(dir, "state.sqlite")
+}
+
+pub(crate) fn snapshot_named(dir: &Path, database: &str) -> Result<Snapshot> {
+    let wal = format!("{database}-wal");
+    let rollback = format!("{database}-journal");
     let mut sources = Vec::with_capacity(3);
     let mut needs_recovery = false;
-    for name in ["state.sqlite", "state.sqlite-wal", "state.sqlite-journal"] {
+    for name in [database, &wal, &rollback] {
         let source = match crate::private_fs::open_file(&dir.join(name), false) {
             Ok(file) => file,
             Err(error)
-                if name != "state.sqlite"
+                if name != database
                     && error
                         .downcast_ref::<std::io::Error>()
                         .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
@@ -27,7 +33,7 @@ pub(super) fn snapshot(dir: &Path) -> Result<Snapshot> {
             Err(error) => return Err(error),
         };
         let metadata = source.metadata()?;
-        needs_recovery |= name != "state.sqlite" && metadata.len() != 0;
+        needs_recovery |= name != database && metadata.len() != 0;
         sources.push((name, source));
     }
     if !needs_recovery {
@@ -35,7 +41,7 @@ pub(super) fn snapshot(dir: &Path) -> Result<Snapshot> {
         // handle's lifetime. SQLite reads pages on demand and creates no journals
         // or SHM, even when the database header records WAL mode. Do not use this
         // path with journal data: immutable SQLite deliberately ignores it.
-        let mut uri = reqwest::Url::from_file_path(std::path::absolute(dir.join("state.sqlite"))?)
+        let mut uri = reqwest::Url::from_file_path(std::path::absolute(dir.join(database))?)
             .map_err(|()| anyhow::anyhow!("invalid preflight database path"))?;
         uri.set_query(Some("immutable=1"));
         let db = Connection::open_with_flags(
@@ -60,7 +66,7 @@ pub(super) fn snapshot(dir: &Path) -> Result<Snapshot> {
         std::io::copy(&mut source, &mut destination)?;
     }
     let db = Connection::open_with_flags(
-        temporary.path().join("state.sqlite"),
+        temporary.path().join(database),
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     db.execute_batch("PRAGMA query_only=ON;")?;

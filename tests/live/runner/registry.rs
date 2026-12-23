@@ -170,6 +170,7 @@ impl Registry {
             }
         }
         let lock = files::lock(&root.join("owner.lock"))?;
+        x402_treazury::qualification::preflight_registry(&root)?;
         let db = Connection::open_with_flags(
             root.join("registry.sqlite"),
             if read_only {
@@ -178,11 +179,6 @@ impl Registry {
                 OpenFlags::SQLITE_OPEN_READ_WRITE
             },
         )?;
-        let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        ensure!(
-            version == 2 || (read_only && version == 1),
-            "unsupported integration registry schema: historical ZEC-budget registries are read-only; preserve their evidence and use a separately authorized registry for new USDC-budget execution"
-        );
         db.execute_batch("PRAGMA foreign_keys=ON;")?;
         if !read_only {
             db.execute_batch("PRAGMA synchronous=FULL; PRAGMA journal_mode=DELETE;")?;
@@ -421,17 +417,6 @@ impl Registry {
         Ok(serde_json::from_value(value)?)
     }
     pub fn report(&self, run: Option<&str>, now: i64) -> Result<Value> {
-        let version: i64 = self.db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version == 1 {
-            let (authorization, api, source, jobs): (String, i64, i64, i64) = self.db.query_row(
-                "SELECT id,api,source,jobs FROM authorizations ORDER BY seq DESC LIMIT 1",
-                [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
-            let cases: i64 = self.db.query_row("SELECT COUNT(*) FROM cases WHERE ?1 IS NULL OR run=?1", [run], |r| r.get(0))?;
-            return Ok(json!({"version":1,"historical_registry":true,"execution_available":false,
-                "authorization":authorization,"historical_api_ceiling_atomic":api,
-                "historical_source_ceiling_zatoshis":source,"new_job_ceiling":jobs,"case_count":cases,
-                "next_step":"Historical ZEC-budget evidence remains unchanged and read-only; its monetary values are not USDC test-budget authority. Use a separately authorized registry for new execution."}));
-        }
         self.check_report_bounds(run)?;
         let rows = self.report_case_rows(run, now)?;
         let consumed: i64 = self.db.query_row(

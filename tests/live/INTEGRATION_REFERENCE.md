@@ -143,6 +143,16 @@ Current manifests reject the retired `pricing_checks` field (the observation
 reader still tolerates it in archived manifests alongside historical
 `application_pricing` events without rewriting saved evidence).
 
+Reports and execution require registry schema 2. Opening an unsupported
+registry leaves the database and its journals unchanged. Current runs
+require `max_api_payment_usdc`, explicit job evidence, and preparation
+and archive lists in both the registry baseline and the Store snapshot.
+Original proposal amounts are reporting data. They grant no authority.
+
+Use Git revision `46a550b5` for offline inspection of schema-1 registries,
+phase-only lifecycle reports, or older Tor exports. Keep the original
+evidence in place. Do not use historical reports as execution authority.
+
 ## Report output
 
 ```sh
@@ -262,7 +272,9 @@ bytes, quotes, or upstream prose).
   Round 2 repeats without restarting.
 - Service during refill requires both observations to record
   `timed_out` as false. Missing or malformed timeout evidence leaves the
-  observation incomplete.
+  observation incomplete. Source status and provider outcome must be
+  explicit nulls or recognized Store values. An unknown value cannot
+  establish paid service or a restart checkpoint.
 - The submitted deposit checkpoint requires one broadcast or confirmed
   submission before provider outcome, credit, completion, or timeout.
   Refill readiness requires completion, recorded credit, an undisputed
@@ -279,7 +291,7 @@ target/release/examples/live_integration authorize-registry \
 ```
 
 - Stores the authorization ledger in `<state-dir>/live-integration/registry.sqlite`
-  (owner-only, WAL mode), recording exact baseline jobs, wallets, pools,
+  (owner-only, schema 2), recording exact baseline jobs, wallets, pools,
   `cumulative_test_budget_usdc`, `cumulative_new_jobs` (paired with each
   manifest's `limits.new_funding_jobs`), and run ceilings offline.
 - `prepare` pins binary build identity and SHA-256, fetches and hashes full
@@ -399,6 +411,11 @@ target/release/examples/live_integration audit-tor \
   expected SOCKS credentials, confinement probe results, and required target
   coverage from retained control logs, printing sanitized verification output
   without mutating financial evidence.
+- Use the original `{run}-tor-run` directory and a deployment accepted by
+  the current configuration parser. Managed and unsigned archives must
+  preserve the original identity map, including discovery destinations.
+  The audit never adds missing discovery identities or strips retired
+  relay fields.
 - Requires `control-completion.json` for a complete audit; missing completion
   markers leave the audit as `observed_streams_only` and exit `3`.
 

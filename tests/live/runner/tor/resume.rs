@@ -28,9 +28,9 @@ fn validate_identity(old: &audit::Identities, derived: &audit::Identities) -> Re
     ensure!(
         derived
             .iter()
-            .filter(|(_, v)| v.required)
+            .filter(|(_, v)| v.kind != "evm" || v.required)
             .all(|(name, _)| old.contains_key(name)),
-        "prior Tor map omitted a required identity"
+        "prior Tor map omitted a discovery, treasury, or required wallet identity"
     );
     Ok(())
 }
@@ -40,7 +40,6 @@ fn interval(
     m: &Manifest,
     report: &Value,
     snapshot: &Value,
-    fetched: bool,
 ) -> Result<BTreeSet<String>> {
     let scope = document(&path.join("session-scope.json"))?;
     ensure!(
@@ -48,7 +47,7 @@ fn interval(
         "prior Tor interval lacks supported session scope; observation only"
     );
     ensure!(
-        scope["catalogs_fetched"] == fetched,
+        scope["catalogs_fetched"] == false,
         "Tor interval catalog scope differs from its preparation kind"
     );
     let raw_ids: Vec<String> = serde_json::from_value(scope["sessions"].clone())?;
@@ -61,7 +60,7 @@ fn interval(
         state,
         |name| std::env::var(name).ok(),
         &projected.payments,
-        fetched,
+        false,
     )?;
     files::directory(path)?;
     let process = document(&path.join("tor.process.json"))?;
@@ -92,7 +91,7 @@ fn interval(
     );
     let scopes = super::http_scopes::from_report(report, &ids)?;
     let scope_path = path.join("http-scopes.json");
-    if scope_path.try_exists()? {
+    if scope_path.try_exists()? || scope_path.is_symlink() {
         let archived: Vec<x402_treazury::network::ScopeObservation> =
             serde_json::from_value(document(&scope_path)?)?;
         ensure!(
@@ -105,16 +104,13 @@ fn interval(
     audit::verify_with_scopes(&map, &scopes, &events)?;
     Ok(ids)
 }
-fn interval_kind(run: &str, name: &str) -> Option<bool> {
-    if name == format!("{run}-tor-run") {
-        return Some(false);
-    }
-    if name == format!("{run}-tor") {
-        return Some(true);
-    }
-    name.strip_prefix(&format!("{run}-tor-resume_"))
-        .filter(|suffix| uuid::Uuid::parse_str(suffix).is_ok_and(|id| id.to_string() == *suffix))
-        .map(|_| false)
+fn is_interval(run: &str, name: &str) -> bool {
+    name == format!("{run}-tor-run")
+        || name
+            .strip_prefix(&format!("{run}-tor-resume_"))
+            .is_some_and(|suffix| {
+                uuid::Uuid::parse_str(suffix).is_ok_and(|id| id.to_string() == suffix)
+            })
 }
 pub fn verify_intervals(
     state: &Path,
@@ -129,13 +125,13 @@ pub fn verify_intervals(
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_str().context("non-UTF8 Tor evidence path")?;
-        if let Some(fetched) = interval_kind(&m.run_id, name) {
+        if is_interval(&m.run_id, name) {
             count += 1;
             ensure!(
                 count <= 1000,
                 "resume exceeds 1000 prior Tor intervals; no evidence omitted"
             );
-            let ids = interval(&entry.path(), state, m, report, snapshot, fetched)?;
+            let ids = interval(&entry.path(), state, m, report, snapshot)?;
             for id in ids {
                 ensure!(
                     covered.insert(id),
@@ -162,17 +158,12 @@ mod tests {
     #[test]
     fn other_runs_with_similar_names_are_not_adopted_as_intervals() {
         let suffix = "11111111-1111-4111-8111-111111111111";
-        assert_eq!(interval_kind("run", "run-tor"), Some(true));
-        assert_eq!(
-            interval_kind("run", &format!("run-tor-resume_{suffix}")),
-            Some(false)
-        );
-        assert_eq!(
-            interval_kind("run", &format!("run-tor-resume_{suffix}-tor")),
-            None
-        );
-        assert_eq!(interval_kind("run", "run-tor-resume_not_a_uuid"), None);
-        assert_eq!(interval_kind("run", "other-tor"), None);
+        assert!(is_interval("run", "run-tor-run"));
+        assert!(is_interval("run", &format!("run-tor-resume_{suffix}")));
+        assert!(!is_interval("run", "run-tor"));
+        assert!(!is_interval("run", &format!("run-tor-resume_{suffix}-tor")));
+        assert!(!is_interval("run", "run-tor-resume_not_a_uuid"));
+        assert!(!is_interval("run", "other-tor"));
     }
     #[test]
     fn unsigned_interval_reaudit_uses_registered_scope_and_keyless_permissions() {
@@ -231,14 +222,14 @@ mod tests {
             json!({"version":1,"complete":true,"event_count":2,"events_sha256":files::hash(events.as_bytes())}),
         );
         assert_eq!(
-            interval(&evidence, &state, &m, &report, &snapshot, false).unwrap(),
+            interval(&evidence, &state, &m, &report, &snapshot).unwrap(),
             BTreeSet::from(["session".into()])
         );
         // Deliberately tamper with this temporary archive; production evidence
         // publication correctly refuses to overwrite any existing file.
         std::fs::write(evidence.join("http-scopes.json"), b"[]").unwrap();
         assert!(
-            interval(&evidence, &state, &m, &report, &snapshot, false).is_err(),
+            interval(&evidence, &state, &m, &report, &snapshot).is_err(),
             "archive mappings must match registered session"
         );
         std::fs::write(
@@ -248,7 +239,7 @@ mod tests {
         .unwrap();
         let mut changed = report;
         changed["runtime_events"][2]["detail"]["session"] = json!("unknown");
-        assert!(interval(&evidence, &state, &m, &changed, &snapshot, false).is_err());
+        assert!(interval(&evidence, &state, &m, &changed, &snapshot).is_err());
     }
     #[test]
     fn retained_maps_cannot_widen_destinations_or_change_credentials() {
@@ -263,6 +254,11 @@ mod tests {
         };
         let derived = audit::Identities::from([("payer".into(), identity)]);
         validate_identity(&derived, &derived).unwrap();
+        let mut optional = derived.clone();
+        optional.get_mut("payer").unwrap().required = false;
+        validate_identity(&audit::Identities::new(), &optional).unwrap();
+        optional.get_mut("payer").unwrap().kind = "discovery".into();
+        assert!(validate_identity(&audit::Identities::new(), &optional).is_err());
         for field in ["host", "password", "permission", "required"] {
             let mut changed = derived.clone();
             let payer = changed.get_mut("payer").unwrap();

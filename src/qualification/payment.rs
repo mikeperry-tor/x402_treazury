@@ -121,7 +121,6 @@ pub(super) fn reviewed_wallet(
     let cap = crate::payment::SpendPolicy::dollars(
         profile
             .get("max_api_payment_usdc")
-            .or_else(|| profile.get("max_price_usd"))
             .unwrap_or(&Value::Null)
             .as_str()
             .context("pinned wallet cap missing")?,

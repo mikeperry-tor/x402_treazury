@@ -12,7 +12,7 @@ fn capacity_fixture() -> (Value, Value) {
         "id":"p","name":"pool","generation":0,
         "addresses":[wallet("old",1,"RETAINED"),wallet("ready",2,"ACTIVE"),wallet("new",3,"ALLOCATED")],
         "reserve_claims":[{"slot":"small","enabled":true,"generation":5,"wallet_id":"new","destination_ready":false}]
-    }],"funding_jobs":[{"id":"replacement","pool_id":"p","wallet_id":"new","recipient":format!("0x{:040x}",3),"target":"2000000","operation_id":"op","phase":"ALLOCATED","timed_out":false}]});
+    }],"funding_jobs":[{"id":"replacement","pool_id":"p","wallet_id":"new","recipient":format!("0x{:040x}",3),"target":"2000000","operation_id":"op","complete":false,"quoted":false,"source_status":null,"credit_recorded":false,"provider_outcome":null,"timed_out":false}]});
     (before, after)
 }
 
@@ -304,7 +304,7 @@ fn capacity_vacant_and_allocated_preserve_funding_history_and_scope() {
         } else {
             capacity_fixture()
         };
-        let history = json!({"id":"history","pool_id":"other","wallet_id":"historic","recipient":"opaque","target":"17","phase":"COMPLETE"});
+        let history = json!({"id":"history","pool_id":"other","wallet_id":"historic","recipient":"opaque","target":"17","complete":true,"timed_out":false});
         before["funding_jobs"]
             .as_array_mut()
             .unwrap()
@@ -469,7 +469,7 @@ fn capacity_replacement_identity_correlation_and_readiness_matrix() {
                 after["pools"][0]["addresses"][2]["role"] = json!(role);
                 after["pools"][0]["addresses"][2]["destination_recorded"] = json!(recorded);
                 after["pools"][0]["reserve_claims"][0]["destination_ready"] = json!(ready);
-                after["funding_jobs"][0]["phase"] = json!("SWAPPING");
+                after["funding_jobs"][0]["source_status"] = json!("CONFIRMED");
                 if (role == "READY") == recorded && (role != "READY" || ready) {
                     assert_eq!(
                         consumed_reserve(&before, &after, "p").unwrap(),

@@ -143,7 +143,6 @@ fn case_bindings(
             let cap = usdc(
                 profile
                     .get("max_api_payment_usdc")
-                    .or_else(|| profile.get("max_price_usd"))
                     .unwrap_or(&Value::Null)
                     .as_str()
                     .context("wallet cap missing")?,
@@ -355,7 +354,6 @@ fn validate_rounds(
         let cap = usdc(
             config["resolved_wallets"][&round.pool]
                 .get("max_api_payment_usdc")
-                .or_else(|| config["resolved_wallets"][&round.pool].get("max_price_usd"))
                 .unwrap_or(&Value::Null)
                 .as_str()
                 .context("rotation pool cap missing")?,

@@ -176,7 +176,10 @@ fn validate_incomplete_jobs(
     // unprepared refill can remain paused in a zero-funding run, or outside the
     // selected pool scope. Its permit stays owned and charged to the old run.
     for (id, job) in jobs {
-        if job["complete"] == true || job["phase"] == "COMPLETE" {
+        if job["complete"]
+            .as_bool()
+            .context("funding completion missing")?
+        {
             continue;
         }
         let owned: bool = db.query_row(
@@ -268,16 +271,10 @@ fn bootstrap_claims<'a>(
 }
 
 fn retained_unprepared_job(db: &Connection, job: &Value, current: &Value) -> Result<bool> {
-    let pre_preparation = if job.get("complete").is_some() {
-        job["complete"] == false
-            && job["source_status"].is_null()
-            && job["credit_recorded"] != true
-            && job["provider_outcome"].is_null()
-            && job["timed_out"] != true
-    } else {
-        matches!(job["phase"].as_str(), Some("ALLOCATED" | "QUOTED"))
+    let Ok(status) = crate::qualification::lifecycle::parse_job(job) else {
+        return Ok(false);
     };
-    if !pre_preparation {
+    if !status.is_pre_preparation() {
         return Ok(false);
     }
     let known: bool = db.query_row(
@@ -285,20 +282,10 @@ fn retained_unprepared_job(db: &Connection, job: &Value, current: &Value) -> Res
         params![name(job, "id")?, name(job, "pool_name")?],
         |r| r.get(0),
     )?;
-    let unprepared = if current.get("source_preparations").is_some() {
-        let archived = array(current, "unprepared_archives")?;
-        !array(current, "source_preparations")?.iter().any(|source| {
-            source["job_id"] == job["id"] && !archived.contains(&source["operation_id"])
-        })
-    } else {
-        // Legacy snapshots lack current Store preparation evidence. Preserve
-        // their conservative original-run boundary rather than infer absence.
-        !db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM funding_source_attempts WHERE job=?1 AND released=0)",
-            [name(job, "id")?],
-            |r| r.get::<_, bool>(0),
-        )?
-    };
+    let archived = array(current, "unprepared_archives")?;
+    let unprepared = !array(current, "source_preparations")?
+        .iter()
+        .any(|source| source["job_id"] == job["id"] && !archived.contains(&source["operation_id"]));
     let bound = array(&current["treasury_status"], "pools")?
         .iter()
         .any(|pool| {
@@ -315,51 +302,8 @@ fn retained_unprepared_job(db: &Connection, job: &Value, current: &Value) -> Res
     Ok(known && bound && unprepared)
 }
 fn validate_source(db: &Connection, old: &Value, current: &Value) -> Result<()> {
-    if current.get("source_preparations").is_some() || old.get("source_preparations").is_some() {
-        return validate_preparations(db, old, current);
-    }
-    let before = index(array(old, "source_budget_entries")?, "id")?;
-    let after = index(array(current, "source_budget_entries")?, "id")?;
-    for (id, prior) in &before {
-        if let Some(now) = after.get(id) {
-            ensure!(
-                now["requested"] == prior["requested"]
-                    && now["original_day"] == prior["original_day"],
-                "baseline source reservation changed"
-            );
-            ensure!(
-                now["consumed"]
-                    .as_u64()
-                    .zip(prior["consumed"].as_u64())
-                    .is_some_and(|(now, old)| now >= old),
-                "baseline source spending regressed"
-            );
-        } else {
-            ensure!(
-                prior["consumed"] == 0
-                    && array(current, "unprepared_archives")?
-                        .iter()
-                        .any(|x| x == id),
-                "baseline source exposure disappeared without unprepared recovery"
-            );
-        }
-    }
-    for id in after.keys() {
-        if before.contains_key(id) {
-            continue;
-        }
-        let (job, pool): (String,String) = db.query_row("SELECT s.job,p.pool FROM funding_source_attempts s JOIN funding_permits p ON p.job=s.job WHERE s.operation=?1 AND s.released=0", [*id], |r| Ok((r.get(0)?,r.get(1)?))).context("source exposure outside registry baseline/permits")?;
-        ensure!(
-            array(&current["treasury_status"], "funding_jobs")?
-                .iter()
-                .any(|j| j["id"] == job && j["pool_name"] == pool),
-            "reserved source operation lacks its allocated funding job"
-        );
-    }
-    Ok(())
-}
-// Current snapshots expose immutable ownership, never a parallel capital ledger.
-fn validate_preparations(db: &Connection, old: &Value, current: &Value) -> Result<()> {
+    array(old, "unprepared_archives")?;
+    array(current, "unprepared_archives")?;
     let before = index(array(old, "source_preparations")?, "operation_id")?;
     let after = index(array(current, "source_preparations")?, "operation_id")?;
     let old_ops = index(
@@ -391,6 +335,18 @@ fn validate_preparations(db: &Connection, old: &Value, current: &Value) -> Resul
             "prepared source facts or bytes changed"
         );
     }
+    for (id, operation) in operations {
+        let entry = after
+            .get(id)
+            .context("prepared source lacks accepted ownership")?;
+        let raw = name(operation, "prepared_record_sha256")?;
+        ensure!(
+            raw.len() == 64
+                && raw.bytes().all(|b| b.is_ascii_hexdigit())
+                && entry["prepared_record_sha256"] == raw,
+            "prepared record digest mismatch"
+        );
+    }
     for (id, entry) in after {
         let digest = name(entry, "preparation_sha256")?;
         ensure!(
@@ -411,14 +367,6 @@ fn validate_preparations(db: &Connection, old: &Value, current: &Value) -> Resul
             "accepted source operation lacks its allocated funding job"
         );
     }
-    ensure!(
-        operations.keys().all(|id| current["source_preparations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|entry| entry["operation_id"] == *id)),
-        "prepared source lacks accepted ownership"
-    );
     Ok(())
 }
 
@@ -553,10 +501,10 @@ mod tests {
                     {"id":"a","address":"0xa","role":"ACTIVE"},
                     {"id":"b","address":"0xb","role":"READY"}]}],
                 "funding_jobs":[
-                    {"id":"ja","pool_id":"p","pool_name":"pool","wallet_id":"a","recipient":"0xa","phase":"COMPLETE"},
-                    {"id":"jb","pool_id":"p","pool_name":"pool","wallet_id":"b","recipient":"0xb","phase":"COMPLETE"}]
+                    {"id":"ja","pool_id":"p","pool_name":"pool","wallet_id":"a","recipient":"0xa","complete":true},
+                    {"id":"jb","pool_id":"p","pool_name":"pool","wallet_id":"b","recipient":"0xb","complete":true}]
             },
-            "payment_attempts":[],"source_budget_entries":[],
+            "payment_attempts":[],"source_preparations":[], "lifecycle":{"source_operations":[]},
             "pending_source_operations":[],"unprepared_archives":[]
         });
         db.execute_batch("ALTER TABLE identity ADD COLUMN baseline TEXT; ALTER TABLE identity ADD COLUMN baseline_hash TEXT;").unwrap();
@@ -582,9 +530,7 @@ mod tests {
 
     #[test]
     fn original_preparations_survive_replacement_and_reject_changed_or_unowned_work() {
-        let (_dir, guard, db, mut before) = fixture();
-        before["source_preparations"] = json!([]);
-        before["lifecycle"] = json!({"source_operations":[]});
+        let (_dir, guard, db, before) = fixture();
         let job = guard
             .reserve_allocations("treasury", "pool", &[2])
             .unwrap()
@@ -600,7 +546,7 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(json!({"id":job,"pool_name":"pool","operation_id":"replacement"}));
-        current["source_preparations"] = json!([{"operation_id":"expired","job_id":job,"pool_name":"pool","preparation_sha256":"a".repeat(64)}, {"operation_id":"replacement","job_id":job,"pool_name":"pool","preparation_sha256":"b".repeat(64)}]);
+        current["source_preparations"] = json!([{"operation_id":"expired","prepared_record_sha256":"c".repeat(64),"job_id":job,"pool_name":"pool","preparation_sha256":"a".repeat(64)}, {"operation_id":"replacement","job_id":job,"pool_name":"pool","preparation_sha256":"b".repeat(64)}]);
         current["lifecycle"]["source_operations"] = json!([{"operation_id":"expired","submission":"EXPIRED","facts":{"amount_zatoshis":20,"fee_zatoshis":11},"prepared_record_sha256":"c".repeat(64)}]);
         // Actual accepted costs come from Store facts, independently of the
         // first proposal (30) recorded before a failed acceptance/retry.
@@ -648,9 +594,6 @@ mod tests {
     #[test]
     fn zero_funding_run_can_use_active_wallet_while_prior_unprepared_refill_stays_owned() {
         let (_dir, guard, db, mut state) = fixture();
-        state["source_preparations"] = json!([]);
-        state["lifecycle"] = json!({"source_operations":[]});
-        baseline(&db, &state);
         db.execute(
             "INSERT INTO runs(id,manifest) SELECT 'previous',manifest FROM runs LIMIT 1",
             [],
@@ -663,7 +606,7 @@ mod tests {
             .unwrap()
             .push(json!({"id":"c","address":"0xc","role":"ALLOCATED"}));
         state["treasury_status"]["funding_jobs"].as_array_mut().unwrap().push(
-            json!({"id":"jc","pool_id":"p","pool_name":"pool","wallet_id":"c","recipient":"0xc","phase":"QUOTED"}));
+            json!({"id":"jc","pool_id":"p","pool_name":"pool","wallet_id":"c","recipient":"0xc","complete":false,"quoted":true,"source_status":null,"credit_recorded":false,"provider_outcome":null,"timed_out":false}));
         assert!(
             guard.validate_state(&state).is_err(),
             "positive funding cannot adopt another run's job"
@@ -703,15 +646,18 @@ mod tests {
             )
             .unwrap();
         assert_eq!(permit, ("previous".into(), "pool".into()));
-        for phase in [
-            "PREPARING",
-            "PREPARED",
-            "DEPOSIT_PENDING",
-            "RECOVERY_REQUIRED",
+        for (field, value) in [
+            ("source_status", json!("PREPARING")),
+            ("source_status", json!("PREPARED")),
+            ("source_status", json!("BROADCAST")),
+            ("timed_out", json!(true)),
+            ("provider_outcome", json!("FAILED")),
+            ("credit_recorded", json!(true)),
+            ("quoted", Value::Null),
         ] {
             let mut changed = state.clone();
-            changed["treasury_status"]["funding_jobs"][2]["phase"] = json!(phase);
-            assert!(guard.validate_state(&changed).is_err(), "{phase}");
+            changed["treasury_status"]["funding_jobs"][2][field] = value;
+            assert!(guard.validate_state(&changed).is_err(), "{field}");
         }
         for (field, value) in [
             ("recipient", "different"),
@@ -740,7 +686,7 @@ mod tests {
                 .is_err()
         );
         // A proposal-only observation does not own Store work. A real accepted
-        // calculation does, even if its display phase still says QUOTED.
+        // calculation does, even when the job only reports a quote.
         state["source_preparations"] = json!([{"operation_id":"op","job_id":"jc","pool_name":"pool","preparation_sha256":"a".repeat(64)}]);
         assert!(guard.validate_state(&state).is_err());
         // The same boundary covers an archived signed/resolved predecessor.
@@ -808,7 +754,7 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(json!({"id":"c","address":"0xc","role":"ALLOCATED"}));
-        state["treasury_status"]["funding_jobs"].as_array_mut().unwrap().push(json!({"id":"jc","pool_id":"p","pool_name":"pool","wallet_id":"c","recipient":"0xc","phase":"QUOTED"}));
+        state["treasury_status"]["funding_jobs"].as_array_mut().unwrap().push(json!({"id":"jc","pool_id":"p","pool_name":"pool","wallet_id":"c","recipient":"0xc","complete":false,"quoted":true,"source_status":null,"credit_recorded":false,"provider_outcome":null,"timed_out":false}));
         guard.validate_state(&state).unwrap();
         assert!(guard.reserve_allocations("treasury", "pool", &[2]).is_err());
         assert!(
@@ -836,9 +782,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(retained, ("previous".into(), "pool".into()));
-        state["treasury_status"]["funding_jobs"][2]["phase"] = json!("PREPARED");
+        state["treasury_status"]["funding_jobs"][2]["source_status"] = json!("PREPARED");
         assert!(guard.validate_state(&state).is_err());
-        state["treasury_status"]["funding_jobs"][2]["phase"] = json!("QUOTED");
+        state["treasury_status"]["funding_jobs"][2]["source_status"] = Value::Null;
         db.execute("INSERT INTO funding_source_attempts(operation,job,input_zatoshis) VALUES('old_operation','jc',100)", []).unwrap();
         guard.validate_state(&state).unwrap();
         assert!(guard.check_preparation("treasury", "jc").is_err());
@@ -926,9 +872,12 @@ mod tests {
                         json!("different")
                 }
                 1 => changed["treasury_status"]["pools"] = json!([]),
-                2 => changed["treasury_status"]["funding_jobs"][0]["phase"] = json!("PREPARING"),
+                2 => changed["treasury_status"]["funding_jobs"][0]["complete"] = Value::Null,
                 3 => changed["pending_source_operations"] = json!(["unknown"]),
-                4 => changed["source_budget_entries"] = json!([{"id":"unknown","requested":1}]),
+                4 => {
+                    changed["source_preparations"] =
+                        json!([{"operation_id":"unknown","preparation_sha256":"a".repeat(64)}])
+                }
                 5 => {
                     changed["payment_attempts"] =
                         json!([{"id":"unknown","state":"POSSIBLY_SUBMITTED"}])
@@ -945,26 +894,22 @@ mod tests {
         assert!(guard.validate_state(&state).is_err());
     }
     #[test]
-    fn source_baseline_only_releases_durably_archived_unprepared_reservations() {
-        let (_dir, guard, db, mut state) = fixture();
-        state["source_budget_entries"] =
-            json!([{"id":"old","requested":100,"original_day":1,"reserved":100,"consumed":0}]);
-        baseline(&db, &state);
-        let mut current = state.clone();
-        current["source_budget_entries"] = json!([]);
-        assert!(guard.validate_state(&current).is_err());
-        current["unprepared_archives"] = json!(["old"]);
-        guard.validate_state(&current).unwrap();
-        state["source_budget_entries"][0]["consumed"] = json!(10);
-        baseline(&db, &state);
-        assert!(guard.validate_state(&current).is_err());
-        current = state.clone();
-        current["source_budget_entries"][0]["consumed"] = json!(9);
-        assert!(guard.validate_state(&current).is_err());
+    fn missing_source_evidence_never_reserves_new_authority() {
+        let (_dir, guard, db, state) = fixture();
+        let original = permit_rows(&db);
+        for field in ["source_preparations", "unprepared_archives"] {
+            let mut missing = state.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            for (old, current) in [(&state, &missing), (&missing, &state), (&missing, &missing)] {
+                baseline(&db, old);
+                assert!(guard.validate_state(current).is_err());
+                assert_eq!(permit_rows(&db), original);
+            }
+        }
     }
     #[test]
     fn known_registry_allocation_can_resume_but_cannot_disable_an_existing_pool() {
-        let (_dir, guard, _db, mut state) = fixture();
+        let (_dir, guard, db, mut state) = fixture();
         // Current-run reservations may account for a replacement not in baseline.
         let job = guard
             .reserve_allocations("treasury", "pool", &[2])
@@ -974,7 +919,7 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(json!({"id":"c","address":"0xc","role":"ALLOCATED"}));
-        state["treasury_status"]["funding_jobs"].as_array_mut().unwrap().push(json!({"id":job,"pool_id":"p","pool_name":"pool","wallet_id":"c","recipient":"0xc","phase":"ALLOCATED"}));
+        state["treasury_status"]["funding_jobs"].as_array_mut().unwrap().push(json!({"id":job,"pool_id":"p","pool_name":"pool","wallet_id":"c","recipient":"0xc","complete":false,"quoted":false,"source_status":null,"credit_recorded":false,"provider_outcome":null,"timed_out":false}));
         guard.validate_state(&state).unwrap();
         state["treasury_status"]["pools"][0]["name"] = json!("other");
         assert!(guard.validate_state(&state).is_err());
@@ -983,14 +928,18 @@ mod tests {
         guard
             .reserve_preparation("treasury", &job, "operation", 100)
             .unwrap();
-        state["source_budget_entries"] = json!([{"id":"operation","requested":100,"original_day":1,"reserved":100,"consumed":0}]);
+        state["source_preparations"] = json!([{"operation_id":"operation","job_id":job,"pool_name":"pool","preparation_sha256":"a".repeat(64)}]);
         state["pending_source_operations"] = json!(["operation"]);
         guard.validate_state(&state).unwrap();
-        // The first proposal can differ from the Store-accepted cost after a
-        // proven unstarted retry. Identity, not that observation, supplies scope.
-        state["source_budget_entries"][0]["requested"] = json!(101);
-        guard.validate_state(&state).unwrap();
-        state["source_budget_entries"][0]["id"] = json!("unowned");
+        state["source_preparations"][0]["operation_id"] = json!("unowned");
+        assert!(guard.validate_state(&state).is_err());
+        state["source_preparations"][0]["operation_id"] = json!("operation");
+        db.execute(
+            "UPDATE funding_source_attempts SET released=1 WHERE operation='operation'",
+            [],
+        )
+        .unwrap();
+        state["pending_source_operations"] = json!([]);
         assert!(guard.validate_state(&state).is_err());
     }
     #[test]

@@ -59,69 +59,72 @@ pub(super) fn payment_evidence(
             .and_then(|value| amount(value).ok())
             .map(|value| value.to_string());
         payment["balance_evidence"] = json!({"schema_version":3,"estimate_atomic":estimate});
-        payment["ownership_evidence_version"] = json!(1);
-        crate::qualification::validate_admission_balance(&payment)?;
     } else {
-        // The journal captured these exact values under the same group gate. Reading
-        // its keyed record never scans historical liabilities or substitutes a newer
-        // mutable wallet snapshot for the original admission support.
-        let cost = amount(
-            payment["amount"]
-                .as_str()
-                .context("admitted amount missing")?,
-        )?;
-        let evidence = &mut payment["balance_evidence"];
-        let before = amount(
-            evidence["reserved_before_atomic"]
-                .as_str()
-                .context("admitted prior exposure missing")?,
-        )?;
-        let after = before
-            .checked_add(cost)
-            .context("admission accounting reservation overflow")?;
-        let balance = amount(
-            evidence["confirmed_balance_atomic"]
-                .as_str()
-                .context("admitted balance missing")?,
-        )?;
-        evidence["reserved_after_atomic"] = json!(after.to_string());
-        evidence["available_after_atomic"] = json!(
-            balance
-                .checked_sub(after)
-                .context("admission accounting exceeds observed balance")?
-                .to_string()
-        );
-        let encoded = evidence["support"]
-            .as_str()
-            .context("unsupported admission evidence: original exact support missing")?;
-        let support: super::evidence::BalanceSupport =
-            serde_json::from_str(encoded).context("malformed exact admission support")?;
-        support.observation.validate()?;
-        ensure!(
-            balance == support.observation.available()
-                && evidence["block_height"].as_u64()
-                    == Some(support.observation.confirmed.anchor.height)
-                && evidence["block_hash"].as_str()
-                    == Some(support.observation.confirmed.anchor.hash.as_str()),
-            "admission balance disagrees with exact support"
-        );
-        evidence
-            .as_object_mut()
-            .context("admission evidence missing")?
-            .extend(
-                crate::qualification::observed_balance(&support.observation)
-                    .as_object()
-                    .expect("balance evidence object")
-                    .clone(),
-            );
-        evidence["support"] = serde_json::to_value(support)?;
-        payment["ownership_evidence_version"] = json!(1);
-        crate::qualification::validate_admission_balance(&payment)?;
+        exact_admission_balance(&mut payment)?;
     }
+    payment["ownership_evidence_version"] = json!(1);
+    crate::qualification::validate_admission_balance(&payment)?;
     payment["lifecycle"] = read_lifecycle(db, expected_network, None)
         .unwrap_or_else(|_| json!({"available":false,"reason":"status_observation_unavailable"}));
     Ok(payment)
 }
+fn exact_admission_balance(payment: &mut Value) -> Result<()> {
+    // The journal captured these exact values under the same group gate. Reading
+    // its keyed record never scans historical liabilities or substitutes a newer
+    // mutable wallet snapshot for the original admission support.
+    let cost = amount(
+        payment["amount"]
+            .as_str()
+            .context("admitted amount missing")?,
+    )?;
+    let evidence = &mut payment["balance_evidence"];
+    let before = amount(
+        evidence["reserved_before_atomic"]
+            .as_str()
+            .context("admitted prior exposure missing")?,
+    )?;
+    let after = before
+        .checked_add(cost)
+        .context("admission accounting reservation overflow")?;
+    let balance = amount(
+        evidence["confirmed_balance_atomic"]
+            .as_str()
+            .context("admitted balance missing")?,
+    )?;
+    evidence["reserved_after_atomic"] = json!(after.to_string());
+    evidence["available_after_atomic"] = json!(
+        balance
+            .checked_sub(after)
+            .context("admission accounting exceeds observed balance")?
+            .to_string()
+    );
+    let encoded = evidence["support"]
+        .as_str()
+        .context("unsupported admission evidence: original exact support missing")?;
+    let support: super::evidence::BalanceSupport =
+        serde_json::from_str(encoded).context("malformed exact admission support")?;
+    support.observation.validate()?;
+    ensure!(
+        balance == support.observation.available()
+            && evidence["block_height"].as_u64()
+                == Some(support.observation.confirmed.anchor.height)
+            && evidence["block_hash"].as_str()
+                == Some(support.observation.confirmed.anchor.hash.as_str()),
+        "admission balance disagrees with exact support"
+    );
+    evidence
+        .as_object_mut()
+        .context("admission evidence missing")?
+        .extend(
+            crate::qualification::observed_balance(&support.observation)
+                .as_object()
+                .expect("balance evidence object")
+                .clone(),
+        );
+    evidence["support"] = serde_json::to_value(support)?;
+    Ok(())
+}
+
 // The same projection fields adapt either complete Status or narrow SQL rows.
 #[derive(serde::Serialize)]
 struct LifecycleJob {

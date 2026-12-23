@@ -238,7 +238,7 @@ fn planner_deployment_validation_preserves_exact_first_failures() {
     }
 }
 #[test]
-fn planner_case_bindings_cap_fallback_and_reservation_boundaries() {
+fn planner_case_bindings_require_current_cap_and_reservation_boundaries() {
     let m = manifest();
     let mut cfg = config();
     cfg["resolved_wallets"]["pool"]
@@ -246,6 +246,8 @@ fn planner_case_bindings_cap_fallback_and_reservation_boundaries() {
         .unwrap()
         .remove("max_api_payment_usdc");
     cfg["resolved_wallets"]["pool"]["max_price_usd"] = json!("0.02");
+    assert_eq!(planner_error(&m,&cfg),"wallet cap missing");
+    cfg["resolved_wallets"]["pool"]["max_api_payment_usdc"] = json!("0.02");
     let mut equality = m.clone();
     equality.limits.total_test_budget_usdc = "0.02".into();
     assert_eq!(

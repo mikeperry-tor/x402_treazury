@@ -32,7 +32,8 @@ pub(crate) fn refill_ready(state: &Value, pool: &str, job: &str, generation: u64
         .find(|j| j["id"] == job)
         .context("replacement job disappeared")?;
     ensure!(job["pool_id"] == pool, "refill job changed pool");
-    if job["complete"] != true || job["credit_recorded"] != true || job["source_status"] != "CONFIRMED" || job["timed_out"] != false {
+    let status = x402_treazury::qualification::lifecycle::parse_job(job)?;
+    if !status.is_ready_for_refill() {
         return Ok(false);
     }
     let wallet = selected["addresses"]
@@ -55,7 +56,7 @@ pub(crate) fn refill_ready(state: &Value, pool: &str, job: &str, generation: u64
         .context("refill current claim missing")?;
     ensure!(
         wallet["destination_recorded"] == true
-            && wallet["destination_disputed"].is_null()
+            && wallet.get("destination_disputed").is_some_and(Value::is_null)
             && claim["enabled"] == true
             && claim["destination_ready"] == true,
         "completed refill lacks undisputed destination support"
@@ -625,7 +626,8 @@ mod tests {
             .iter_mut()
             .find(|e| e["kind"] == "application_receipt" && e["detail"]["case"] == "s")
             .unwrap();
-        receipt["detail"]["receipt"]["lifecycle"]["state"]["funding_jobs"][0]["complete"] = json!(true);
+        receipt["detail"]["receipt"]["lifecycle"]["state"]["funding_jobs"][0]["complete"] =
+            json!(true);
         let result = phase_result(
             &phase,
             &fast,
@@ -743,7 +745,8 @@ mod tests {
             .iter_mut()
             .find(|e| e["kind"] == "application_receipt" && e["detail"]["case"] == "peer")
             .unwrap();
-        receipt["detail"]["receipt"]["lifecycle"]["state"]["funding_jobs"][0]["complete"] = json!(true);
+        receipt["detail"]["receipt"]["lifecycle"]["state"]["funding_jobs"][0]["complete"] =
+            json!(true);
         let result = phase_result(
             &phase,
             &events,
@@ -795,6 +798,35 @@ mod tests {
                 refill_ready(&wrong, "p", "j", 0).unwrap_err().to_string(),
                 error,
                 "{pointer}"
+            );
+        }
+        let mut omitted_dispute = state.clone();
+        omitted_dispute["pools"][0]["addresses"][2]
+            .as_object_mut()
+            .unwrap()
+            .remove("destination_disputed");
+        assert_eq!(
+            refill_ready(&omitted_dispute, "p", "j", 0)
+                .unwrap_err()
+                .to_string(),
+            "completed refill lacks undisputed destination support"
+        );
+        for field in [
+            "complete",
+            "timed_out",
+            "quoted",
+            "credit_recorded",
+            "source_status",
+            "provider_outcome",
+        ] {
+            let mut malformed = state.clone();
+            malformed["funding_jobs"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            assert!(
+                refill_ready(&malformed, "p", "j", 0).is_err(),
+                "{field} omission must fail fast"
             );
         }
         let mut estimate = state.clone();

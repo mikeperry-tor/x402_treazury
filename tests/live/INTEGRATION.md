@@ -75,6 +75,12 @@ target/release/examples/live_integration authorize-registry \
 
 ## 3. Prepare complete catalogs
 
+Use a fresh `run_id` for each preparation. Keep registered evidence at its
+original path, including completed private ledgers. If an abandoned local
+directory was never registered, move it aside with a `.old` suffix. See
+[retained observations](INTEGRATION_REFERENCE.md#pricing-and-retained-observations)
+for older formats.
+
 ```sh
 target/release/examples/live_integration prepare \
   --state-dir /private/treasury/state --manifest /private/run.toml
