@@ -332,7 +332,9 @@ so live `sources inspect` works before the first write.
    `exclude_tools` in `candidate.selection` for generic sources, using
    names under `dyn_<name>__`. For bundled sources, keep these fields in
    `candidate.provider.settings` with canonical provider names. Filtering
-   runs before the bundled tools receive the registration prefix.
+   runs before the bundled tools receive the registration prefix. A bundled
+   source with nonempty generic selectors is disabled on restore and cannot
+   be refreshed. Inspection and removal remain available.
    Keep exclusions on original uncollapsed names.
    If you skip the repair, re-register each wanted source, including
    unrelated generic sources. Starting with an empty registry leaves all

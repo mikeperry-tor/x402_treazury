@@ -268,6 +268,10 @@ fn validate_listener_candidate(listener: &ListenerConfig, c: &Candidate) -> Resu
         "provider_management_disabled"
     );
     import::validate_source_name(&c.name)?;
+    ensure!(
+        c.provider.is_none() || c.selection.is_empty(),
+        "bundled source selectors belong in provider settings"
+    );
     for selector in c
         .selection
         .include_tools

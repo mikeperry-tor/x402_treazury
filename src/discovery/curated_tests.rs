@@ -709,6 +709,51 @@ fn saved_curated_state(path: &std::path::Path) -> State {
 }
 
 #[tokio::test]
+async fn misplaced_bundled_exclusion_blocks_restore_and_refresh_but_allows_removal() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("registry.sqlite");
+    let deployment = operator_config(directory.path(), &file);
+    let m = manager(Some(file.clone())).await;
+    let mut provider = authored();
+    provider.id = "relayshield-phone-reputation".into();
+    let id = commit_curated_with(&m, "custom", provider).await;
+    drop(m);
+    let mut state = saved_curated_state(&file);
+    state
+        .records
+        .get_mut(&id)
+        .unwrap()
+        .candidate
+        .selection
+        .exclude_tools = vec!["dyn_custom__read".into()];
+    store::Store::open(&file, &[])
+        .unwrap()
+        .save(&state)
+        .unwrap();
+    let before = std::fs::read(&file).unwrap();
+    let restored = manager(Some(file.clone())).await;
+    assert!(restored.catalog.read().views["writer"].is_empty());
+    drop(restored);
+    assert!(
+        maintain_cli(&deployment, "writer", &id, true)
+            .await
+            .is_err()
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    let inspected = store::inspect(&file).unwrap();
+    assert_eq!(inspected["sources"][0]["id"], id);
+    assert_eq!(inspected["sources"][0]["tools"], serde_json::Value::Null);
+    assert_eq!(
+        inspected["sources"][0]["tools_error"],
+        "saved_catalog_invalid"
+    );
+    maintain_cli(&deployment, "writer", &id, false)
+        .await
+        .unwrap();
+    assert!(saved_curated_state(&file).records[&id].removed);
+}
+
+#[tokio::test]
 async fn curated_cli_refresh_atomically_adopts_current_local_bundle_and_preserves_identity() {
     let directory = tempfile::tempdir().unwrap();
     let file = directory.path().join("registry.sqlite");

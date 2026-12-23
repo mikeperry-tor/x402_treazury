@@ -44,7 +44,7 @@ pub(crate) struct Candidate {
     pub lifetime: Lifetime,
 }
 impl Selection {
-    fn is_empty(&self) -> bool {
+    pub(super) fn is_empty(&self) -> bool {
         self == &Self::default()
     }
 }
@@ -431,6 +431,10 @@ impl Candidate {
 
 fn selected_tools(c: &Candidate, root: &Value) -> Result<(catalog::CatalogBuild, Option<String>)> {
     if let Some(provider) = &c.provider {
+        anyhow::ensure!(
+            c.selection.is_empty(),
+            "bundled source selectors belong in provider settings"
+        );
         return super::curated::build(provider, &c.name, root);
     }
     let cfg = Config {
