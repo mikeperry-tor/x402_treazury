@@ -427,8 +427,7 @@ impl Manager {
             let mut stores = BTreeMap::new();
             let mut state = State::default();
             for (owner, file) in registries {
-                let store = store::Store::open(&file, &protected)?;
-                let saved = store.load()?;
+                let (store, saved) = store::Store::open_and_load(&file, &protected)?;
                 ensure!(
                     saved.records.values().all(|record| record.owner == owner),
                     "source registry belongs to another endpoint"
@@ -441,6 +440,9 @@ impl Manager {
                     );
                 }
                 stores.insert(owner, store);
+            }
+            for store in stores.values() {
+                store.finish_recovery()?;
             }
             Ok((stores, state))
         })
@@ -1543,8 +1545,8 @@ async fn maintain_cli_owned(
         .as_ref()
         .context("persistent registry not configured")?;
     ensure!(file.is_file(), "source registry does not exist");
-    let mut store = store::Store::open(file, &policy::protected_paths(&cfg, path))?;
-    let mut state = store.load()?;
+    let (mut store, mut state) =
+        store::Store::open_and_load(file, &policy::protected_paths(&cfg, path))?;
     ensure!(
         state.records.values().all(|record| record.owner == owner),
         "source registry belongs to another endpoint"

@@ -309,7 +309,15 @@ The registry rejects retired candidate fields (`base_url`, `targets`, and
 `visibility`) and missing or nonpersistent lifetimes. A record still has
 its own required `targets` list containing exactly its owner.
 One incompatible record prevents loading the whole file, including generic
-registrations. Startup leaves incompatible data in place.
+registrations. Startup and operator maintenance check compatibility under
+the owner lock. If recovery is needed, SQLite reads a private copy first.
+Rejection preserves the original database and its journals. Stopped
+`sources inspect` shares the owner lock with other inspectors and recovers
+journals on a private copy. A live writer holds the lock exclusively.
+Inspection uses SQLite's read-only connection for a live registry or a
+standalone database without its lock file. Once all registries pass
+compatibility and ownership checks, startup completes recovery on the originals
+so live `sources inspect` works before the first write.
 
 1. Stop the server and all registry writers. Check each listener's
    `source_registry_file`. Keep wallet databases in place.

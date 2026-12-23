@@ -440,7 +440,7 @@ async fn unsupported_and_malformed_registry_snapshots_do_not_overwrite_or_publis
         );
         assert_eq!(catalog.read().generation, 0);
         assert!(catalog.read().views.values().all(Vec::is_empty));
-        // Inspection does not acquire ownership or repair saved identity metadata.
+        // Inspection leaves saved identity metadata unchanged.
         let inspected = store::inspect(&file);
         assert_eq!(inspected.is_err(), inspect_rejects);
         if let Ok(inspected) = inspected {
@@ -462,7 +462,10 @@ async fn unsupported_and_malformed_registry_snapshots_do_not_overwrite_or_publis
             1
         );
         // A failed Manager open releases exclusive ownership for operator repair.
-        assert!(store::Store::open(&file, &[]).is_ok());
+        let lock =
+            crate::private_fs::open_file(&tmp.path().join("registry.sqlite.owner.lock"), true)
+                .unwrap();
+        crate::private_fs::ExclusiveLock::acquire(lock, "source_registry").unwrap();
     }
 }
 
@@ -780,18 +783,23 @@ fn registry_protected_aliases_and_sidecars_preserve_targets() {
             assert_eq!(std::fs::read(&protected).unwrap(), b"private sentinel");
         }
     }
-    for suffix in [".owner.lock", "-wal", "-shm", "-journal"] {
+    for suffix in ["", ".owner.lock", "-wal", "-shm", "-journal"] {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("registry.sqlite");
-        let missing = tmp.path().join("missing");
-        symlink(
-            &missing,
-            tmp.path().join(format!("registry.sqlite{suffix}")),
-        )
-        .unwrap();
+        let target = tmp.path().join("target");
+        if suffix.is_empty() {
+            // A writable empty target would be initialized if the leaf were followed.
+            crate::private_fs::create_file(&target).unwrap();
+        }
+        symlink(&target, tmp.path().join(format!("registry.sqlite{suffix}"))).unwrap();
         assert!(store::Store::open(&file, &[]).is_err());
-        assert!(!missing.exists());
-        assert!(!file.exists());
+        if suffix.is_empty() {
+            assert!(std::fs::read(&target).unwrap().is_empty());
+            assert!(!tmp.path().join("target.owner.lock").exists());
+        } else {
+            assert!(!target.exists());
+            assert!(!file.exists());
+        }
     }
     let tmp = tempfile::tempdir().unwrap();
     let parent = tmp.path().join("protected");

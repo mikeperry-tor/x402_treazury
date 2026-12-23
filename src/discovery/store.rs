@@ -11,6 +11,16 @@ pub struct Store {
     // Keep ownership until SQLite has closed (fields drop in declaration order).
     _lock: crate::private_fs::ExclusiveLock,
 }
+fn parent_normalized(path: &Path) -> Result<PathBuf> {
+    let absolute = if path.is_relative() {
+        std::env::current_dir()?.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let parent = absolute.parent().context("registry parent missing")?;
+    let name = absolute.file_name().context("invalid registry path")?;
+    Ok(normalized(parent)?.join(name))
+}
 fn normalized(path: &Path) -> Result<PathBuf> {
     if path.is_relative() {
         return normalized(&std::env::current_dir()?.join(path));
@@ -70,50 +80,73 @@ fn open_or_create(path: &Path) -> Result<File> {
 const MAX_REGISTRY_STATE_BYTES: usize = 256 * 1024 * 1024;
 
 impl Store {
+    #[cfg(test)]
     pub fn open(path: &Path, protected: &[PathBuf]) -> Result<Self> {
-        let path = normalized(path)?;
+        Self::open_and_load(path, protected).map(|(store, _)| store)
+    }
+
+    pub fn open_and_load(path: &Path, protected: &[PathBuf]) -> Result<(Self, State)> {
+        protect(path, protected)?;
+        let path = parent_normalized(path)?;
         protect(&path, protected)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         crate::private_fs::parent_acl(path.parent().context("registry parent missing")?)?;
-        for suffix in [".owner.lock", "-journal", "-wal", "-shm"] {
-            let sidecar = PathBuf::from(format!("{}{suffix}", path.display()));
-            match crate::private_fs::open_file(&sidecar, false) {
-                Ok(_) => (),
-                Err(error)
-                    if error
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        drop(open_or_create(&path)?);
+        check_sidecars(&path)?;
         let lock = open_or_create(&PathBuf::from(format!("{}.owner.lock", path.display())))?;
         let lock = crate::private_fs::ExclusiveLock::acquire(lock, "source_registry")
             .context("source registry already owned")?;
-        let db = Connection::open(&path)?;
-        let version: u32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        check_sidecars(&path)?;
+        drop(open_or_create(&path)?);
+        // SQLite can recover a journal on the first read. Decode the stopped
+        // registry under ownership before allowing recovery on the original.
+        let snapshot = crate::rotation::store::preflight::snapshot_named(
+            path.parent().context("registry parent missing")?,
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .context("invalid registry name")?,
+        )?;
+        let version: u32 = snapshot
+            .db
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?;
         ensure!(version <= 1, "unsupported source registry version");
-        if version == 0 {
-            let count: u32 = db.query_row(
+        let state = if version == 0 {
+            let count: u32 = snapshot.db.query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type='table'",
                 [],
                 |r| r.get(0),
             )?;
             ensure!(count == 0, "unrecognized source registry");
+            State::default()
+        } else {
+            Self::read(&snapshot.db)?
+        };
+        drop(snapshot);
+        let db = Connection::open(&path)?;
+        if version == 0 {
             db.execute_batch("BEGIN IMMEDIATE; CREATE TABLE snapshot(id INTEGER PRIMARY KEY CHECK(id=1),json TEXT NOT NULL); PRAGMA user_version=1; COMMIT;")?;
         }
-        Ok(Self { db, _lock: lock })
+        Ok((Self { db, _lock: lock }, state))
+    }
+    // SQLite defers rollback until the first read. Recover the original only
+    // after all registries pass admission, before live read-only inspection.
+    pub(super) fn finish_recovery(&self) -> Result<()> {
+        let version: u32 = self.db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        ensure!(version == 1, "unsupported source registry version");
+        Ok(())
     }
     #[cfg(test)]
     pub fn reject_writes(&self) {
         self.db.execute_batch("PRAGMA query_only=ON").unwrap();
     }
+    #[cfg(test)]
     pub fn load(&self) -> Result<State> {
+        Self::read(&self.db)
+    }
+    fn read(db: &Connection) -> Result<State> {
         use rusqlite::OptionalExtension;
-        let data: Option<String> = self
-            .db
+        let data: Option<String> = db
             .query_row("SELECT json FROM snapshot WHERE id=1", [], |r| r.get(0))
             .optional()?;
         let state: State = data
@@ -174,25 +207,60 @@ pub fn inspect(path: &Path) -> Result<serde_json::Value> {
     inspect_with_limit(path, MAX_REGISTRY_STATE_BYTES)
 }
 
+fn check_sidecars(path: &Path) -> Result<()> {
+    for suffix in ["-journal", "-wal", "-shm"] {
+        crate::private_fs::check_sqlite_sidecar(&PathBuf::from(format!(
+            "{}{suffix}",
+            path.display()
+        )))?;
+    }
+    Ok(())
+}
+
 fn inspect_with_limit(path: &Path, max_bytes: usize) -> Result<serde_json::Value> {
     crate::private_fs::open_file(path, false)?;
-    crate::private_fs::parent_acl(
-        path.parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new(".")),
-    )?;
-    for suffix in ["-journal", "-wal", "-shm"] {
-        let sidecar = PathBuf::from(format!("{}{suffix}", path.display()));
-        match crate::private_fs::open_file(&sidecar, false) {
-            Ok(_) => (),
-            Err(error)
-                if error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {}
-            Err(error) => return Err(error),
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    crate::private_fs::parent_acl(parent)?;
+    check_sidecars(path)?;
+    let parent = parent.canonicalize()?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("invalid registry name")?;
+    let database = parent.join(file_name);
+    let lock_path = PathBuf::from(format!("{}.owner.lock", database.display()));
+    let stopped_lock = match crate::private_fs::open_file(&lock_path, false) {
+        Ok(file) => match crate::private_fs::ExclusiveLock::try_reader(file, "source_registry") {
+            Ok(lock) => Some(lock),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => None,
+            Err(error) => return Err(error.into()),
+        },
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            None
         }
+        Err(error) => return Err(error),
+    };
+    if let Some(_lock) = stopped_lock {
+        // When stopped, inspect under ownership via preflight so hot rollback
+        // journals recover privately and WAL registries do not create -shm.
+        let snapshot = crate::rotation::store::preflight::snapshot_named(&parent, file_name)?;
+        return inspect_connection(&snapshot.db, max_bytes);
     }
-    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let db = Connection::open_with_flags(
+        &database,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    inspect_connection(&db, max_bytes)
+}
+
+fn inspect_connection(db: &Connection, max_bytes: usize) -> Result<serde_json::Value> {
     let version: u32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     ensure!(version == 1, "unsupported source registry version");
     use rusqlite::OptionalExtension;
