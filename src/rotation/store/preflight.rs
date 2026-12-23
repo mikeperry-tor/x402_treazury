@@ -229,6 +229,40 @@ mod tests {
             };
             assert!(fs::metadata(frozen.path().join(journal)).unwrap().len() > 0);
             let before = contents(frozen.path());
+            if !wal {
+                use crate::rotation::store;
+                let path = frozen.path();
+                fs::set_permissions(path.join("owner.lock"), fs::Permissions::from_mode(0o400))
+                    .unwrap();
+                assert_eq!(store::treasury_id(path).unwrap(), id);
+                let held_reader = crate::private_fs::ExclusiveLock::try_reader(
+                    crate::private_fs::open_file(&path.join("owner.lock"), false).unwrap(),
+                    "treasury",
+                )
+                .unwrap();
+                assert_eq!(store::treasury_id(path).unwrap(), id);
+                drop(held_reader);
+                assert!(
+                    store::direct_operation_owners(path, Some(&id))
+                        .unwrap()
+                        .is_empty()
+                );
+                assert_eq!(store::preview_status(path, Some(&id)).unwrap().birthday, 1);
+                assert_eq!(
+                    store::inspect_note_snapshot(path, &key, Some(&id))
+                        .unwrap()
+                        .treasury_id,
+                    id
+                );
+                assert_eq!(
+                    store::qualification_state(path).unwrap()["treasury_status"]["treasury_id"],
+                    id
+                );
+                assert!(store::preview_status(path, Some("wrong")).is_err());
+                fs::set_permissions(path.join("owner.lock"), fs::Permissions::from_mode(0o600))
+                    .unwrap();
+                assert!(before == contents(path));
+            }
             let wrong = dir.path().join("wrong");
             crate::private_fs::create_file(&wrong).unwrap();
             fs::write(&wrong, [0u8; 32]).unwrap();
@@ -291,6 +325,37 @@ mod tests {
             assert_eq!(before, contents(frozen.path()));
             assert!(!frozen.path().join("state.sqlite-shm").exists());
         }
+    }
+
+    #[test]
+    fn live_inspection_accepts_readonly_database_and_tolerates_missing_sidecars() {
+        use crate::rotation::store::{self, Store};
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let key = dir.path().join("key");
+        let store = Store::create(&state, &key, 1, b"fixture").unwrap();
+        let id = store.id().to_owned();
+        drop(store);
+        let db_path = state.join("state.sqlite");
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o400)).unwrap();
+        assert_eq!(store::treasury_id(&state).unwrap(), id);
+        assert_eq!(
+            store::preview_status(&state, Some(&id)).unwrap().birthday,
+            1
+        );
+        assert_eq!(
+            store::qualification_state(&state).unwrap()["treasury_status"]["treasury_id"],
+            id
+        );
+        // Unsafe sidecars still fail read-only inspection.
+        let sidecar = state.join("state.sqlite-journal");
+        crate::private_fs::create_file(&sidecar)
+            .unwrap()
+            .set_permissions(fs::Permissions::from_mode(0o644))
+            .unwrap();
+        assert!(store::treasury_id(&state).is_err());
+        fs::remove_file(&sidecar).unwrap();
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600)).unwrap();
     }
 
     #[test]
