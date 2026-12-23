@@ -307,7 +307,9 @@ target/release/examples/live_integration authorize-registry \
   Failed preparations never overwrite prior records. The runner binds each
   session to the prepared deployment digest. Both the runner and supervised
   application check the private deployment and catalog bytes they parse
-  against the saved digests, including after a restart.
+  against the saved digests, including after a restart. Registered sessions
+  keep their frozen tools after an unsigned 404, 405 or 410. These responses
+  cannot start a new catalog or pricing request.
 
 ## Wallet setup and readiness
 

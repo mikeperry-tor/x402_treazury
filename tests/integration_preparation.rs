@@ -331,7 +331,17 @@ async fn runner_executes_concurrent_keyless_cases_once_and_retains_failures() {
     let count = Arc::new(AtomicUsize::new(0));
     let active = Arc::new(AtomicUsize::new(0));
     let maximum = Arc::new(AtomicUsize::new(0));
-    let mut app = Router::new();
+    let prices = Arc::new(AtomicUsize::new(0));
+    let seen = prices.clone();
+    let mut app = Router::new()
+        .route("/gone", get(|| async { StatusCode::GONE }))
+        .route(
+            "/prices",
+            get(move || async move {
+                seen.fetch_add(1, Ordering::SeqCst);
+                "{}"
+            }),
+        );
     for (path, paid) in [("/read", false), ("/paid", true)] {
         let count = count.clone();
         let active = active.clone();
@@ -374,21 +384,28 @@ async fn runner_executes_concurrent_keyless_cases_once_and_retains_failures() {
         .unwrap()
         .replace("https://example.invalid", &base)
         .replace("127.0.0.1:18777", &addr.to_string());
+    let text =
+        format!("{text}\n[sources.api.pricing]\nsource='{base}/prices'\nformat='x402-discovery'\n");
     std::fs::write(&m.deployment, text).unwrap();
     let spec_path = tmp.path().join("spec.json");
     let mut spec: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&spec_path).unwrap()).unwrap();
+    spec["paths"]["/gone"] = json!({"get":{}});
     spec["paths"]["/paid"] = json!({"get":{}});
     std::fs::write(spec_path, spec.to_string()).unwrap();
     let mut case = m.cases[0].clone();
     case.id = "rejected".into();
     case.tool = "api_paid".into();
     case.arguments.clear();
+    m.cases.push(case.clone());
+    case.id = "removed".into();
+    case.tool = "api_gone".into();
     m.cases.push(case);
-    m.limits.max_in_flight = 2;
+    m.limits.max_in_flight = 3;
+    m.phases[0].cases.push("removed".into());
     m.phases[0].cases.push("rejected".into());
     m.phases[0].scenario = manifest::Scenario::Concurrency {
-        batches: vec![vec!["read".into(), "rejected".into()]],
+        batches: vec![vec!["removed".into(), "read".into(), "rejected".into()]],
     };
     let (r, pins) = prepare_unsigned(&m, &state).await;
     let digest = pins.catalogs.unwrap().files["deployment.toml"].clone();
@@ -406,6 +423,8 @@ async fn runner_executes_concurrent_keyless_cases_once_and_retains_failures() {
     assert_eq!(execution::run(&state, &m.run_id).await.unwrap(), 2);
     assert_eq!(count.load(Ordering::SeqCst), 2);
     assert_eq!(maximum.load(Ordering::SeqCst), 2);
+    // A final unsigned 410 cannot refresh a frozen source or fetch new prices.
+    assert_eq!(prices.load(Ordering::SeqCst), 0);
     assert!(
         execution::run(&state, &m.run_id)
             .await
@@ -424,7 +443,7 @@ async fn runner_executes_concurrent_keyless_cases_once_and_retains_failures() {
             .all(|c| c["execution"] == "COMPLETED" && c["settlement"] == "NOT_SIGNED")
     );
     assert_eq!(report["api_reserved_atomic"], 0);
-    assert_eq!(r.application_evidence(&m.run_id).unwrap()["claims"], 2);
+    assert_eq!(r.application_evidence(&m.run_id).unwrap()["claims"], 3);
     // Simulate lost evidence between reports, outside the owner's snapshot.
     drop(r);
     let db = rusqlite::Connection::open(state.join("live-integration/registry.sqlite")).unwrap();
