@@ -1,4 +1,4 @@
-//! Inspect a stopped, exclusively owned database without touching its journals.
+//! Inspect a stopped database without touching its journals.
 //! The caller must retain the application owner lock throughout this snapshot.
 use anyhow::Result;
 use rusqlite::{Connection, OpenFlags};
@@ -8,6 +8,12 @@ pub(crate) struct Snapshot {
     pub db: Connection,
     // SQLite closes before the private temporary directory is removed.
     _directory: Option<crate::private_fs::TempDir>,
+}
+
+impl Snapshot {
+    pub(crate) fn into_parts(self) -> (Connection, Option<crate::private_fs::TempDir>) {
+        (self.db, self._directory)
+    }
 }
 
 pub(super) fn snapshot(dir: &Path) -> Result<Snapshot> {
@@ -37,17 +43,18 @@ pub(crate) fn snapshot_named(dir: &Path, database: &str) -> Result<Snapshot> {
         sources.push((name, source));
     }
     if !needs_recovery {
-        // Exclusive application ownership makes the source immutable for this
+        // Excluding writers makes the source immutable for this
         // handle's lifetime. SQLite reads pages on demand and creates no journals
         // or SHM, even when the database header records WAL mode. Do not use this
         // path with journal data: immutable SQLite deliberately ignores it.
-        let mut uri = reqwest::Url::from_file_path(std::path::absolute(dir.join(database))?)
+        let mut uri = reqwest::Url::from_file_path(dir.canonicalize()?.join(database))
             .map_err(|()| anyhow::anyhow!("invalid preflight database path"))?;
         uri.set_query(Some("immutable=1"));
         let db = Connection::open_with_flags(
             uri.as_str(),
             OpenFlags::SQLITE_OPEN_READ_ONLY
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW
                 | OpenFlags::SQLITE_OPEN_URI,
         )?;
         return Ok(Snapshot {

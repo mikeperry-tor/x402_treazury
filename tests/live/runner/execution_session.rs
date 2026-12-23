@@ -43,13 +43,12 @@ impl<'a> Application<'a> {
         self.current.child.running()
     }
     pub(super) fn config(&self) -> Result<MetaConfig> {
+        let bytes = files::read_private(self.launcher.frozen)?;
         ensure!(
-            files::hash_file(self.launcher.frozen)? == self.current.binding.config_sha256,
+            files::hash(&bytes) == self.current.binding.config_sha256,
             "application configuration changed during run"
         );
-        Ok(toml::from_str(std::str::from_utf8(&files::read(
-            self.launcher.frozen,
-        )?)?)?)
+        Ok(toml::from_str(std::str::from_utf8(&bytes)?)?)
     }
     pub(super) async fn close(
         &mut self,
@@ -115,7 +114,7 @@ impl<'a> Application<'a> {
         catalogs.verify(manifest, &pins)?;
         if let Some(profile) = self.launcher.profile {
             ensure!(
-                catalogs.files.get("client.sb") == Some(&files::hash_file(profile)?),
+                catalogs.files.get("client.sb") == Some(&files::hash_private(profile)?),
                 "restart confinement profile changed"
             );
         }
@@ -179,7 +178,7 @@ impl Launcher<'_> {
                 .context("session name missing")?
                 .to_str()
                 .context("session name must be UTF8")?,
-            files::hash_file(self.frozen)?,
+            files::hash_private(self.frozen)?,
             self.expires_at,
         )?;
         if let Some(previous) = previous {

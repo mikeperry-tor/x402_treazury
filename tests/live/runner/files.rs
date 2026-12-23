@@ -1,85 +1,55 @@
 //! Private, bounded evidence and registry filesystem operations.
 use anyhow::{Context, Result, ensure};
-use fs2::FileExt;
 use sha2::{Digest, Sha256};
-#[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::{
-    fs::{File, OpenOptions},
+    fs::File,
     io::{Read, Write},
     path::Path,
 };
 pub const DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
 pub const CATALOG_BYTES: usize = x402_treazury::deployment::QUALIFICATION_SNAPSHOT_BYTES;
+pub type Ownership = x402_treazury::private_fs::ExclusiveLock;
 pub fn regular(path: &Path) -> Result<()> {
-    let m = std::fs::symlink_metadata(path)?;
-    ensure!(
-        m.is_file() && !m.file_type().is_symlink(),
-        "expected ordinary file: {}",
-        path.display()
-    );
-    #[cfg(unix)]
-    ensure!(
-        m.nlink() == 1 && m.mode() & 0o077 == 0 && m.uid() == unsafe { libc::geteuid() },
-        "file must be owner-only and singly linked: {}",
-        path.display()
-    );
+    x402_treazury::private_fs::open_file(path, false)
+        .with_context(|| format!("file must be owner-only and singly linked: {}", path.display()))?;
     Ok(())
 }
+pub fn sqlite_sidecar(path: &Path) -> Result<()> {
+    x402_treazury::private_fs::check_sqlite_sidecar(path)
+        .with_context(|| format!("SQLite sidecar must be private: {}", path.display()))
+}
 pub fn directory(path: &Path) -> Result<()> {
-    let m = std::fs::symlink_metadata(path)?;
-    ensure!(
-        m.is_dir() && !m.file_type().is_symlink(),
-        "expected ordinary directory"
-    );
-    #[cfg(unix)]
-    ensure!(
-        m.mode() & 0o077 == 0 && m.uid() == unsafe { libc::geteuid() },
-        "directory must be owner-only"
-    );
+    x402_treazury::private_fs::directory(path)?;
     Ok(())
 }
 pub fn create_dir(path: &Path) -> Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    builder.mode(0o700);
-    builder.create(path)?;
+    x402_treazury::private_fs::create_dir(path)?;
     File::open(path.parent().context("missing parent")?)?.sync_all()?;
     Ok(())
 }
 pub fn create_file(path: &Path) -> Result<File> {
-    let mut options = OpenOptions::new();
-    options.write(true).read(true).create_new(true);
-    #[cfg(unix)]
-    options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    Ok(options.open(path)?)
-}
-pub struct Ownership(File);
-impl Drop for Ownership {
-    fn drop(&mut self) {
-        let _ = fs2::FileExt::unlock(&self.0);
-    }
+    x402_treazury::private_fs::create_file(path)
 }
 pub fn lock(path: &Path) -> Result<Ownership> {
-    regular(path)?;
-    let mut options = OpenOptions::new();
-    options.read(true).write(true);
-    #[cfg(unix)]
-    options.custom_flags(libc::O_NOFOLLOW);
-    let file = options.open(path)?;
-    file.try_lock_exclusive()
-        .context("another process owns this registry/treasury")?;
-    Ok(Ownership(file))
+    let file = x402_treazury::private_fs::open_file(path, true)?;
+    x402_treazury::private_fs::ExclusiveLock::acquire(file, "qualification")
+        .context("another process owns this registry/treasury")
 }
 pub fn read(path: &Path) -> Result<Vec<u8>> {
+    read_from(File::open(path)?, path, DOCUMENT_BYTES)
+}
+pub fn read_private(path: &Path) -> Result<Vec<u8>> {
     read_bounded(path, DOCUMENT_BYTES)
 }
 pub fn read_catalog(path: &Path) -> Result<Vec<u8>> {
     read_bounded(path, CATALOG_BYTES)
 }
 fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    read_from(x402_treazury::private_fs::open_file(path, false)?, path, limit)
+}
+fn read_from(file: File, path: &Path, limit: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    File::open(path)?
+    file
         .take(limit as u64 + 1)
         .read_to_end(&mut bytes)?;
     ensure!(
@@ -93,8 +63,13 @@ pub fn hash(bytes: impl AsRef<[u8]>) -> String {
     alloy_primitives::hex::encode(Sha256::digest(bytes.as_ref()))
 }
 pub fn hash_file(path: &Path) -> Result<String> {
+    hash_from(File::open(path)?)
+}
+pub fn hash_private(path: &Path) -> Result<String> {
+    hash_from(x402_treazury::private_fs::open_file(path, false)?)
+}
+fn hash_from(mut file: File) -> Result<String> {
     const LIMIT: u64 = 2 * 1024 * 1024 * 1024;
-    let mut file = File::open(path)?;
     let mut hash = Sha256::new();
     let mut count = 0u64;
     let mut buf = [0u8; 65536];

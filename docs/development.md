@@ -24,9 +24,11 @@ abstraction with equivalent correctness and security contracts.
     parents reject file-inheriting grants (non-inheriting parent grants remain
     valid). Linux owner-only modes constrain POSIX ACL masks (default ACLs can
     remain), and SQLite copies the private database mode to its sidecars.
-  - The HTTP cache validates unlinked SQLite sidecars with zero links for
-    regular-file type, private mode, and macOS ACLs (rejecting multiple links),
-    while standard private-file opens require one link. See
+  - Live SQLite validation checks file metadata and macOS ACLs without
+    opening the database or shared memory file. Closing another descriptor
+    can release the process's SQLite locks. Only optional sidecars can be
+    absent or have zero links during removal. All files must be regular,
+    owned by the effective user, private, and free of additional links. See
     [portability assessments](plans/portability_fixes.md) for remaining Unix
     namespace-authority work.
 - **Platform-specific evidence:** [Release reproducibility](reproducible-builds.md)

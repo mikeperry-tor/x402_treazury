@@ -92,7 +92,7 @@ async fn run_inner(
     catalogs.verify(&manifest, &pins)?;
     if let Some(profile) = profile {
         ensure!(
-            files::hash_file(profile)?
+            files::hash_private(profile)?
                 == *catalogs
                     .files
                     .get("client.sb")
@@ -142,7 +142,7 @@ async fn run_inner(
         .context("run execution deadline expired; no new work allowed")?;
     let deadline = Instant::now() + Duration::from_secs(seconds as u64);
     let frozen = catalogs.directory.join("deployment.toml");
-    let config: MetaConfig = toml::from_str(std::str::from_utf8(&files::read(&frozen)?)?)?;
+    let config: MetaConfig = toml::from_str(std::str::from_utf8(&files::read_private(&frozen)?)?)?;
     let new_funding = funding_enabled(&manifest, &config, allow_funding)?;
     let mut environment = BTreeMap::new();
     let mut clients = BTreeMap::new();

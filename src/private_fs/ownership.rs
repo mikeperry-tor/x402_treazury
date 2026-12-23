@@ -2,13 +2,13 @@
 use fs2::FileExt;
 use std::{fs::File, io};
 
-pub(crate) struct ExclusiveLock {
+pub struct ExclusiveLock {
     file: File,
     owner: &'static str,
 }
 
 impl ExclusiveLock {
-    pub(crate) fn acquire(file: File, owner: &'static str) -> io::Result<Self> {
+    pub fn acquire(file: File, owner: &'static str) -> io::Result<Self> {
         file.try_lock_exclusive()?;
         Ok(Self { file, owner })
     }

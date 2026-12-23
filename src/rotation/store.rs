@@ -73,7 +73,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 mod qualification;
-pub use qualification::qualification_state;
+pub use qualification::{qualification_state, qualification_state_owned};
 pub use reserve_replacement::ReserveRelease;
 
 const SCHEMA: &str = concat!(
@@ -284,21 +284,8 @@ pub struct Store {
     key: Zeroizing<[u8; 32]>,
     id: String,
 }
-fn existing_private_path(path: &Path) -> Result<()> {
-    match crate::private_fs::open_file(path, false) {
-        Ok(_) => Ok(()),
-        Err(error)
-            if error
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            Ok(())
-        }
-        Err(error) => Err(error),
-    }
-}
 fn database_paths(dir: &Path) -> Result<()> {
-    existing_private_path(&dir.join("state.sqlite"))?;
+    crate::private_fs::check_sqlite_database(&dir.join("state.sqlite"))?;
     for name in [
         "state.sqlite-wal",
         "state.sqlite-shm",
@@ -1131,7 +1118,6 @@ fn allocation_jobs(
 fn inspect_live<T>(dir: &Path, read: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
     directory(dir)?;
     database_paths(dir)?;
-    crate::private_fs::open_file(&dir.join("state.sqlite"), false)?;
     // SQLite NOFOLLOW also rejects symlinked parents (e.g. macOS /var).
     // Parent aliases are supported; the validated database leaf remains protected.
     let dir = dir.canonicalize()?;
@@ -1145,15 +1131,17 @@ fn inspect_live<T>(dir: &Path, read: impl FnOnce(&Connection) -> Result<T>) -> R
     Ok(result)
 }
 
+fn is_readonly_rollback(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<rusqlite::Error>(),
+        Some(rusqlite::Error::SqliteFailure(code, _))
+            if code.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK
+    )
+}
+
 fn inspect_state<T>(dir: &Path, read: impl Fn(&Connection) -> Result<T>) -> Result<T> {
     match inspect_live(dir, &read) {
-        Err(error)
-            if matches!(
-                error.downcast_ref::<rusqlite::Error>(),
-                Some(rusqlite::Error::SqliteFailure(code, _))
-                    if code.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK
-            ) =>
-        {
+        Err(error) if is_readonly_rollback(&error) => {
             // A stopped writer left a hot journal. Recover only a copy before
             // the writable owner has authenticated the wallet and key.
             let _reader = ExclusiveLock::try_reader(
@@ -1161,6 +1149,19 @@ fn inspect_state<T>(dir: &Path, read: impl Fn(&Connection) -> Result<T>) -> Resu
                 "treasury",
             )
             .context("state_in_use")?;
+            let snapshot = preflight::snapshot(dir)?;
+            read(&snapshot.db)
+        }
+        result => result,
+    }
+}
+
+pub(super) fn inspect_state_owned<T>(
+    dir: &Path,
+    read: impl Fn(&Connection) -> Result<T>,
+) -> Result<T> {
+    match inspect_live(dir, &read) {
+        Err(error) if is_readonly_rollback(&error) => {
             let snapshot = preflight::snapshot(dir)?;
             read(&snapshot.db)
         }
@@ -1228,6 +1229,9 @@ pub(crate) fn preview_status(dir: &Path, expected_id: Option<&str>) -> Result<St
 
 pub fn status(dir: &Path) -> Result<Status> {
     inspect_state(dir, |db| read_status(db, TreasuryNetwork::Mainnet))
+}
+pub fn status_owned(dir: &Path, _owner: &crate::private_fs::ExclusiveLock) -> Result<Status> {
+    inspect_state_owned(dir, |db| read_status(db, TreasuryNetwork::Mainnet))
 }
 /// Authenticate one committed wallet snapshot without opening a writable Store.
 pub(crate) fn inspect_wallet_snapshot(

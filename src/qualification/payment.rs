@@ -321,16 +321,7 @@ mod tests {
             [serde_json::to_string(&binding).unwrap()],
         )
         .unwrap();
-        (
-            dir,
-            Arc::new(Guard {
-                binding,
-                managed: true,
-                origin: Instant::now(),
-                slots: Arc::new(tokio::sync::Semaphore::new(64)),
-            }),
-            db,
-        )
+        (dir, Guard::new(binding, true).unwrap(), db)
     }
     fn attempt(amount: &str) -> Value {
         json!({"attempt_id":"attempt","pool":"pool_uuid","pool_name":"pool","wallet":"wallet_uuid","generation":0,"amount":amount,"address":"0x00","requirements_hash":"hash"})
@@ -517,12 +508,7 @@ mod tests {
             [serde_json::to_string(&binding).unwrap()],
         )
         .unwrap();
-        let second = Arc::new(Guard {
-            binding,
-            managed: true,
-            origin: Instant::now(),
-            slots: Arc::new(tokio::sync::Semaphore::new(64)),
-        });
+        let second = Guard::new(binding, true).unwrap();
         let (first, second) = tokio::join!(claim(first), claim(second));
         let first = first
             .invoke(async { payment_context().unwrap().unwrap() })

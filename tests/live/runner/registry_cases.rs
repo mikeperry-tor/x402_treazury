@@ -216,7 +216,7 @@ impl Registry {
             params![run, id],
             |r| r.get(0),
         )?;
-        let bytes = files::read(&self.root.join(format!(
+        let bytes = files::read_private(&self.root.join(format!(
             "response-{}.bin",
             files::hash(format!("{run}:{id}"))
         )))?;

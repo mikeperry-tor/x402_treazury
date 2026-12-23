@@ -99,6 +99,10 @@ fn provider_assertions_gate_dependencies_without_rewriting_mcp_or_payment_eviden
             .state
             .join("live-integration")
             .join(format!("response-{}.bin", files::hash("test_run:call")));
+        let alias = response.with_extension("alias");
+        std::fs::hard_link(&response, &alias).unwrap();
+        assert!(r.response("test_run", "call").is_err());
+        std::fs::remove_file(alias).unwrap();
         std::fs::write(response, b"changed evidence").unwrap();
         let report = r.report(Some("test_run"), 13).unwrap();
         assert_eq!(report["provider_semantics"][0]["status"], "invalid");
@@ -384,6 +388,25 @@ fn legacy_baseline_is_immutable_and_active_treasury_is_refused() {
         db.query_row::<String, _, _>("SELECT baseline FROM identity", [], |r| r.get(0))
             .unwrap()
     );
+}
+
+#[test]
+fn draining_child_excludes_stopped_registry_snapshots() {
+    let f = Fixture::new();
+    let owner = f.open();
+    let directory = f.state.join("live-integration");
+    let child = std::fs::File::open(&directory).unwrap();
+    fs2::FileExt::try_lock_shared(&child).unwrap();
+    drop(owner);
+    for read_only in [true, false] {
+        assert!(Registry::open(&f.state, read_only).is_err());
+    }
+    drop(child);
+    let report = Registry::open(&f.state, true).unwrap();
+    let next = std::fs::File::open(directory).unwrap();
+    assert!(fs2::FileExt::try_lock_shared(&next).is_err());
+    drop(report);
+    fs2::FileExt::try_lock_shared(&next).unwrap();
 }
 
 #[test]
@@ -1294,6 +1317,101 @@ fn unsupported_registry_preserves_hot_rollback_journal() -> anyhow::Result<()> {
         );
         assert!(before == contents()?);
     }
+    Ok(())
+}
+
+#[test]
+fn readonly_open_and_baseline_capture_recover_hot_rollback_journals_privately() -> anyhow::Result<()>
+{
+    use std::fs;
+    let f = Fixture::new();
+    drop(f.open());
+    let root = f.state.join("live-integration");
+    let registry = root.join("registry.sqlite");
+    let db = rusqlite::Connection::open(&registry)?;
+    db.execute_batch("PRAGMA journal_mode=WAL;")?;
+    drop(db);
+    let readonly = Registry::open(&f.state, true)?;
+    assert_eq!(readonly.report(None, 5)?["authorization"], f.auth.id);
+    assert!(!root.join("registry.sqlite-shm").exists());
+    assert!(!root.join("registry.sqlite-wal").exists());
+    drop(readonly);
+    let db = rusqlite::Connection::open(&registry)?;
+    db.execute_batch(
+        "PRAGMA journal_mode=DELETE; BEGIN IMMEDIATE; DELETE FROM authorizations; DELETE FROM identity;",
+    )?;
+    db.cache_flush()?;
+    let copy = f.state.join("stopped-schema2");
+    files::create_dir(&copy)?;
+    let private = copy.join("live-integration");
+    files::create_dir(&private)?;
+    for name in ["owner.lock", "registry.sqlite", "registry.sqlite-journal"] {
+        let mut target = files::create_file(&private.join(name))?;
+        std::io::copy(&mut fs::File::open(root.join(name))?, &mut target)?;
+    }
+    assert!(private.join("registry.sqlite-journal").metadata()?.len() > 0);
+    let contents = || -> anyhow::Result<std::collections::BTreeMap<_, _>> {
+        fs::read_dir(&private)?
+            .map(|entry| {
+                let entry = entry?;
+                Ok((entry.file_name(), fs::read(entry.path())?))
+            })
+            .collect()
+    };
+    let before = contents()?;
+    let opened = Registry::open(&copy, true)?;
+    let report = opened.report(None, 5)?;
+    assert_eq!(report["authorization"], f.auth.id);
+    assert_eq!(report["version"], 2);
+    drop(opened);
+    assert!(before == contents()?);
+
+    // Baseline capture holds state/owner.lock and must still recover a stopped
+    // wallet hot rollback journal without self-contending on owner.lock.
+    let wallet_db = rusqlite::Connection::open(f.state.join("state.sqlite"))?;
+    wallet_db.execute_batch(
+        "PRAGMA journal_mode=DELETE; BEGIN IMMEDIATE; UPDATE instance SET birthday=999;",
+    )?;
+    wallet_db.cache_flush()?;
+    let wallet_copy = f.state.join("stopped-wallet");
+    files::create_dir(&wallet_copy)?;
+    for name in ["owner.lock", "state.sqlite", "state.sqlite-journal"] {
+        let mut target = files::create_file(&wallet_copy.join(name))?;
+        std::io::copy(&mut fs::File::open(f.state.join(name))?, &mut target)?;
+    }
+    let wallet_before: std::collections::BTreeMap<_, _> = fs::read_dir(&wallet_copy)?
+        .map(|entry| {
+            let entry = entry?;
+            Ok::<_, anyhow::Error>((entry.file_name(), fs::read(entry.path())?))
+        })
+        .collect::<anyhow::Result<_>>()?;
+    let owner = files::lock(&wallet_copy.join("owner.lock"))?;
+    let snapshot =
+        x402_treazury::rotation::store::qualification_state_owned(&wallet_copy, &owner)?;
+    assert_eq!(snapshot["treasury_status"]["treasury_id"], f.auth.treasury_id);
+    assert_eq!(
+        x402_treazury::rotation::store::status_owned(&wallet_copy, &owner)?.treasury_id,
+        f.auth.treasury_id
+    );
+    drop(owner);
+    let wallet_after: std::collections::BTreeMap<_, _> = fs::read_dir(&wallet_copy)?
+        .map(|entry| {
+            let entry = entry?;
+            Ok::<_, anyhow::Error>((entry.file_name(), fs::read(entry.path())?))
+        })
+        .collect::<anyhow::Result<_>>()?;
+    assert!(wallet_after == wallet_before);
+
+    // Existing-registry authorization holds state/owner.lock and must also
+    // succeed against a stopped wallet with a hot rollback journal.
+    drop(Registry::authorize(&wallet_copy, &f.auth, 5)?);
+    let mut next_auth = f.auth.clone();
+    next_auth.id = "auth_after_hot_journal".into();
+    let authorized = Registry::authorize(&wallet_copy, &next_auth, 6)?;
+    assert_eq!(
+        authorized.report(None, 7)?["authorization"],
+        "auth_after_hot_journal"
+    );
     Ok(())
 }
 

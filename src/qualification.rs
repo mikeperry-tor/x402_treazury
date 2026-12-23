@@ -74,41 +74,31 @@ struct Guard {
     slots: Arc<tokio::sync::Semaphore>,
     origin: Instant,
     managed: bool,
+    // The child can outlive the supervisor while draining accepted work.
+    _registry: std::fs::File,
+}
+impl Guard {
+    fn new(binding: Binding, managed: bool) -> Result<Arc<Self>> {
+        let root = binding
+            .registry
+            .parent()
+            .context("registry parent missing")?;
+        let directory = crate::private_fs::directory(root)?;
+        fs2::FileExt::try_lock_shared(&directory).context("registry inspection in progress")?;
+        Ok(Arc::new(Self {
+            binding,
+            managed,
+            origin: Instant::now(),
+            slots: Arc::new(tokio::sync::Semaphore::new(64)),
+            _registry: directory,
+        }))
+    }
 }
 fn identifier(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 100
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-}
-fn private(path: &Path) -> Result<()> {
-    validate_private(&std::fs::symlink_metadata(path)?, false)
-}
-fn validate_private(m: &std::fs::Metadata, allow_unlinked: bool) -> Result<()> {
-    ensure!(
-        m.is_file() && !m.file_type().is_symlink(),
-        "qualification evidence must be an ordinary file"
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        ensure!(
-            (m.nlink() == 1 || (allow_unlinked && m.nlink() == 0))
-                && m.mode() & 0o077 == 0
-                && m.uid() == unsafe { libc::geteuid() },
-            "qualification evidence must be owner-only and singly linked"
-        );
-    }
-    Ok(())
-}
-fn private_sidecar(path: &Path) -> Result<()> {
-    // A commit can remove the journal before lookup or after path resolution.
-    // In the latter case we still check the unlinked file's owner and mode.
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) => validate_private(&metadata, true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-    }
 }
 fn bounded(text: String) -> Result<Value> {
     ensure!(
@@ -118,16 +108,17 @@ fn bounded(text: String) -> Result<Value> {
     Ok(serde_json::from_str(&text)?)
 }
 fn connection(binding: &Binding) -> Result<Connection> {
-    private(&binding.registry)?;
+    crate::private_fs::check_sqlite_database(&binding.registry)?;
     for suffix in ["-journal", "-wal", "-shm"] {
         let sidecar = PathBuf::from(format!("{}{suffix}", binding.registry.display()));
-        private_sidecar(&sidecar)?;
+        crate::private_fs::check_sqlite_sidecar(&sidecar)?;
     }
     let canonical_parent = binding
         .registry
         .parent()
         .context("registry parent missing")?
         .canonicalize()?;
+    crate::private_fs::parent_acl(&canonical_parent)?;
     let database = canonical_parent.join(
         binding
             .registry
@@ -152,9 +143,13 @@ fn connection(binding: &Binding) -> Result<Connection> {
 }
 
 /// The parent holds the registry owner lock and has no active child.
-pub fn preflight_registry(root: &Path) -> Result<()> {
+/// Keep the snapshot directory until the returned connection closes.
+pub fn open_readonly_registry(
+    root: &Path,
+) -> Result<(Connection, Option<crate::private_fs::TempDir>)> {
     let snapshot = crate::rotation::store::preflight::snapshot_named(root, "registry.sqlite")?;
-    check_registry_version(&snapshot.db)
+    check_registry_version(&snapshot.db)?;
+    Ok(snapshot.into_parts())
 }
 
 fn check_registry_version(db: &Connection) -> Result<()> {
@@ -244,11 +239,9 @@ pub fn managed_permits() -> Option<Arc<dyn crate::rotation::restriction::Funding
 
 fn install_mode(path: &Path, config: &Path, managed: bool) -> Result<()> {
     use std::io::Read;
-    private(path)?;
+    let file = crate::private_fs::open_file(path, false)?;
     let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(LIMIT as u64 + 1)
-        .read_to_end(&mut bytes)?;
+    file.take(LIMIT as u64 + 1).read_to_end(&mut bytes)?;
     ensure!(
         bytes.len() <= LIMIT,
         "qualification binding exceeds {LIMIT}-byte limit"
@@ -262,8 +255,9 @@ fn install_mode(path: &Path, config: &Path, managed: bool) -> Result<()> {
         crate::build_identity::inputs::file_hash(config)? == binding.config_sha256,
         "qualification configuration binding differs"
     );
-    let db = connection(&binding)?;
-    let manifest = authority(&db, &binding, now()?)?;
+    let guard = Guard::new(binding, managed)?;
+    let db = connection(&guard.binding)?;
+    let manifest = authority(&db, &guard.binding, now()?)?;
     if !managed {
         require_unsigned(&manifest)?;
     }
@@ -285,17 +279,10 @@ fn install_mode(path: &Path, config: &Path, managed: bool) -> Result<()> {
         );
     }
     ensure!(
-        ACTIVE
-            .set(Arc::new(Guard {
-                binding,
-                managed,
-                origin: Instant::now(),
-                slots: Arc::new(tokio::sync::Semaphore::new(64))
-            }))
-            .is_ok(),
+        ACTIVE.set(guard.clone()).is_ok(),
         "qualification guard already installed"
     );
-    install_scope_observer(ACTIVE.get().expect("installed qualification guard").clone())?;
+    install_scope_observer(guard)?;
     Ok(())
 }
 fn install_scope_observer(guard: Arc<Guard>) -> Result<()> {
@@ -515,6 +502,11 @@ mod tests {
     }
     pub(super) fn fixture() -> (tempfile::TempDir, Arc<Guard>, Connection) {
         let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         let path = dir.path().join("registry.sqlite");
         let file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
         file.persist(&path).unwrap();
@@ -543,8 +535,8 @@ mod tests {
             [now().unwrap() + 600],
         )
         .unwrap();
-        let guard = Arc::new(Guard {
-            binding: Binding {
+        let guard = Guard::new(
+            Binding {
                 version: 1,
                 run: "run".into(),
                 session: "session".into(),
@@ -553,10 +545,9 @@ mod tests {
                 config_sha256: "unused".into(),
                 expires_at: now().unwrap() + 600,
             },
-            origin: Instant::now(),
-            managed: false,
-            slots: Arc::new(tokio::sync::Semaphore::new(64)),
-        });
+            false,
+        )
+        .unwrap();
         db.execute(
             "INSERT INTO events(run,kind,detail,at) VALUES('run','application_session',?1,0)",
             [serde_json::to_string(&guard.binding).unwrap()],
@@ -656,6 +647,26 @@ mod tests {
         }
     }
     #[test]
+    fn concurrent_registry_validation_preserves_sqlite_writer_locks() {
+        for mode in ["DELETE", "WAL"] {
+            let (dir, guard, mut writer) = fixture();
+            let root = crate::private_fs::directory(dir.path()).unwrap();
+            assert_eq!(
+                fs2::FileExt::try_lock_exclusive(&root).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            writer.pragma_update(None, "journal_mode", mode).unwrap();
+            let tx = writer
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            let reader = connection(&guard.binding).unwrap();
+            crate::private_fs::assert_writer_excluded(&guard.binding.registry);
+            tx.commit().unwrap();
+            reader.execute_batch("BEGIN IMMEDIATE; ROLLBACK").unwrap();
+        }
+    }
+
+    #[test]
     fn child_accepts_journal_removal_during_registry_validation() {
         let (dir, guard, mut writer) = fixture();
         let journal = dir.path().join("registry.sqlite-journal");
@@ -667,9 +678,14 @@ mod tests {
         assert!(journal.try_exists().unwrap());
         tx.commit().unwrap();
         assert!(!journal.try_exists().unwrap());
-        private_sidecar(&journal).unwrap();
-        assert!(private(&journal).is_err());
-        assert!(private_sidecar(&guard.binding.registry.join("not-a-directory")).is_err());
+        crate::private_fs::check_sqlite_sidecar(&journal).unwrap();
+        assert!(crate::private_fs::open_file(&journal, false).is_err());
+        assert!(
+            crate::private_fs::check_sqlite_sidecar(
+                &guard.binding.registry.join("not-a-directory")
+            )
+            .is_err()
+        );
         let reader = connection(&guard.binding).unwrap();
         let state: String = reader
             .query_row("SELECT execution FROM cases", [], |r| r.get(0))
@@ -677,22 +693,41 @@ mod tests {
         assert_eq!(state, "UNATTEMPTED");
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn only_private_sidecars_may_be_unlinked_during_lookup() {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let dir = tempfile::tempdir().unwrap();
-        let journal = dir.path().join("registry.sqlite-journal");
-        let file = crate::private_fs::create_file(&journal).unwrap();
-        std::fs::remove_file(&journal).unwrap();
-        // Model the attributes seen when unlink follows path resolution.
-        let removed = file.metadata().unwrap();
-        assert_eq!(removed.nlink(), 0);
-        validate_private(&removed, true).unwrap();
-        assert!(validate_private(&removed, false).is_err());
-        file.set_permissions(std::fs::Permissions::from_mode(0o644))
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn child_rejects_acl_exposed_registry_sidecar_before_claiming_work() {
+        let (dir, guard, db) = fixture();
+        let sidecar = dir.path().join("registry.sqlite-journal");
+        crate::private_fs::create_file(&sidecar).unwrap();
+        assert!(
+            std::process::Command::new("/bin/chmod")
+                .arg("+a")
+                .arg("everyone allow read")
+                .arg(&sidecar)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            claim_with(guard.clone(), "listener", "read", &args(), &id())
+                .await
+                .is_err()
+        );
+        let claims: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE kind='application_claim'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
-        assert!(validate_private(&file.metadata().unwrap(), true).is_err());
+        assert_eq!(claims, 0);
+        std::fs::remove_file(sidecar).unwrap();
+        claim_with(guard, "listener", "read", &args(), &id())
+            .await
+            .unwrap()
+            .finish(false, None)
+            .await
+            .unwrap();
     }
 
     #[cfg(unix)]
@@ -714,7 +749,7 @@ mod tests {
                     .set_permissions(std::fs::Permissions::from_mode(0o644))
                     .unwrap(),
             }
-            assert!(private_sidecar(&sidecar).is_err());
+            assert!(crate::private_fs::check_sqlite_sidecar(&sidecar).is_err());
             assert!(
                 claim_with(guard.clone(), "listener", "read", &args(), &id())
                     .await
