@@ -16,7 +16,7 @@ use x402_types::scheme::client::{PaymentCandidate, PaymentSelector};
 mod bootstrap_tests;
 mod challenge;
 pub use challenge::X402Version;
-pub(crate) use challenge::{PinError, bound_challenge};
+pub(crate) use challenge::{PinError, bound_challenge, decode_payment_header};
 #[cfg(test)]
 mod challenge_tests;
 mod document_identity;
@@ -1493,11 +1493,11 @@ impl PaidClient {
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .map(|v| v.split(';').next().unwrap().trim().to_ascii_lowercase());
-        let detail = response
-            .headers()
-            .get("payment-required")
-            .and_then(|h| STANDARD.decode(h.as_bytes()).ok())
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        let mut challenges = response.headers().get_all("payment-required").iter();
+        let detail = challenges
+            .next()
+            .filter(|_| challenges.next().is_none())
+            .and_then(|h| decode_payment_header(h.as_bytes()))
             .and_then(|v| v.get("error").cloned());
         let facts = ResponseFacts {
             insufficient_funds: status == reqwest::StatusCode::PAYMENT_REQUIRED
@@ -1770,37 +1770,7 @@ fn insufficient_funds(headers: &reqwest::header::HeaderMap) -> bool {
     {
         return false;
     }
-    // Deserialize the fields that authorize a retry directly. A JSON Value
-    // would silently keep the last of two conflicting fields. Sellers may
-    // include additional metadata that does not participate in this decision.
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Settlement {
-        success: bool,
-        error_reason: String,
-        network: String,
-        #[serde(rename = "transaction")]
-        _transaction: String,
-    }
-    #[derive(serde::Deserialize)]
-    struct Verification {
-        #[serde(rename = "x402Version")]
-        _version: X402Version,
-        error: String,
-        #[serde(rename = "accepts")]
-        _accepts: Vec<Value>,
-    }
-    fn decoded<T: serde::de::DeserializeOwned>(
-        headers: &reqwest::header::HeaderMap,
-        name: &str,
-    ) -> Option<T> {
-        let bytes = STANDARD.decode(headers.get(name)?.as_bytes()).ok()?;
-        // Serde also accepts positional arrays for structs. Require a JSON object.
-        if !bytes.trim_ascii_start().starts_with(b"{") {
-            return None;
-        }
-        serde_json::from_str(std::str::from_utf8(&bytes).ok()?).ok()
-    }
+    let decoded = |name: &str| decode_payment_header(headers.get(name)?.as_bytes());
     // A receipt describes settlement of this signed attempt. A simultaneous
     // challenge cannot override success, another failure or an unreadable receipt.
     if let Some(name) = receipts
@@ -1812,12 +1782,18 @@ fn insufficient_funds(headers: &reqwest::header::HeaderMap) -> bool {
         } else {
             "eip155:8453"
         };
-        return decoded::<Settlement>(headers, name).is_some_and(|v| {
-            !v.success && v.error_reason == "insufficient_funds" && v.network == network
+        return decoded(name).is_some_and(|v| {
+            v["success"] == false
+                && v["errorReason"] == "insufficient_funds"
+                && v["network"] == network
+                && v["transaction"].is_string()
         });
     }
-    decoded::<Verification>(headers, "payment-required")
-        .is_some_and(|v| v.error == "insufficient_funds")
+    decoded("payment-required").is_some_and(|v| {
+        (v["x402Version"] == 1 || v["x402Version"] == 2)
+            && v["error"] == "insufficient_funds"
+            && v["accepts"].is_array()
+    })
 }
 
 #[cfg(test)]
