@@ -261,7 +261,7 @@ pub async fn reconcile(state: &Path, run: &str, evidence: &Path) -> Result<u8> {
     );
     let pins = registry.pins(run)?;
     let catalogs = pins.catalogs.as_ref().context("catalog pins missing")?;
-    let archive = catalogs.verify_archive(&manifest)?;
+    let (archive, _) = catalogs.verify_archive(&manifest)?;
     registry.application_evidence(run)?;
     let snapshot = store::qualification_state_owned(state, &owner)?;
     ensure!(

@@ -36,28 +36,14 @@ pub fn lock(path: &Path) -> Result<Ownership> {
         .context("another process owns this registry/treasury")
 }
 pub fn read(path: &Path) -> Result<Vec<u8>> {
-    read_from(File::open(path)?, path, DOCUMENT_BYTES)
+    x402_treazury::qualification::read_document(File::open(path)?, path, DOCUMENT_BYTES)
 }
 pub fn read_private(path: &Path) -> Result<Vec<u8>> {
     read_bounded(path, DOCUMENT_BYTES)
 }
-pub fn read_catalog(path: &Path) -> Result<Vec<u8>> {
-    read_bounded(path, CATALOG_BYTES)
-}
 fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
-    read_from(x402_treazury::private_fs::open_file(path, false)?, path, limit)
-}
-fn read_from(file: File, path: &Path, limit: usize) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    file
-        .take(limit as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() <= limit,
-        "document exceeds {limit} byte limit: {}",
-        path.display()
-    );
-    Ok(bytes)
+    let file = x402_treazury::private_fs::open_file(path, false)?;
+    x402_treazury::qualification::read_document(file, path, limit)
 }
 pub fn hash(bytes: impl AsRef<[u8]>) -> String {
     alloy_primitives::hex::encode(Sha256::digest(bytes.as_ref()))

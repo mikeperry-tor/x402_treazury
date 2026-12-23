@@ -68,7 +68,7 @@ pub fn audit_run(state: &Path, run: &str, output: &Path) -> Result<u8> {
         .catalogs
         .as_ref()
         .context("run has no frozen catalog evidence")?;
-    let snapshot = catalogs.verify_archive(&manifest)?;
+    let (snapshot, _) = catalogs.verify_archive(&manifest)?;
     ensure!(
         manifest.network.tor_mode == crate::manifest::TorMode::Owned,
         "offline Tor audit requires an originally owned-Tor run"

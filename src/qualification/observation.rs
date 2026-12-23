@@ -8,7 +8,7 @@ pub(crate) struct PoolObservation {
     started_micros: u128,
 }
 pub(crate) async fn pool_observation(pool: &str) -> Option<PoolObservation> {
-    let guard = ACTIVE.get().filter(|g| g.managed)?.clone();
+    let guard = active_guard().filter(|g| g.managed)?.clone();
     let pool = pool.to_owned();
     match tokio::task::spawn_blocking(move || pending(guard, &pool)).await {
         Ok(Ok(value)) => value,

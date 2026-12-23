@@ -135,14 +135,16 @@ async fn run_inner(
         );
         return summarize(&registry, &manifest);
     }
+    let frozen = catalogs.directory.join("deployment.toml");
+    let config: MetaConfig = toml::from_str(std::str::from_utf8(
+        &catalogs.read("deployment.toml", files::DOCUMENT_BYTES)?,
+    )?)?;
     let end = registry.begin_execution(run, now()?)?;
     let seconds = end
         .checked_sub(now()?)
         .filter(|s| *s > 0)
         .context("run execution deadline expired; no new work allowed")?;
     let deadline = Instant::now() + Duration::from_secs(seconds as u64);
-    let frozen = catalogs.directory.join("deployment.toml");
-    let config: MetaConfig = toml::from_str(std::str::from_utf8(&files::read_private(&frozen)?)?)?;
     let new_funding = funding_enabled(&manifest, &config, allow_funding)?;
     let mut environment = BTreeMap::new();
     let mut clients = BTreeMap::new();
@@ -793,13 +795,11 @@ async fn prepare_execution(
     stop: &CancellationToken,
 ) -> Result<Value> {
     let pins = registry.pins(&m.run_id)?;
-    let dir = &pins
+    let snapshot = pins
         .catalogs
         .as_ref()
         .context("catalog pins missing")?
-        .directory;
-    let snapshot: Value =
-        serde_json::from_slice(&files::read_catalog(&dir.join("snapshot.json"))?)?;
+        .snapshot("snapshot.json")?;
     ready(
         clients,
         &snapshot,

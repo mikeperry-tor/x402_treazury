@@ -320,11 +320,12 @@ impl Registry {
         expires_at: i64,
     ) -> Result<x402_treazury::qualification::Binding> {
         ensure!(identifier(session), "invalid application session ID");
-        let pin_digest = self.db.query_row(
-            "SELECT digest FROM pins WHERE run=?1 ORDER BY revision DESC LIMIT 1",
-            [run],
-            |r| r.get(0),
-        )?;
+        let (pins, pin_digest) = self.pins_with_digest(run)?;
+        let catalogs = pins.catalogs.context("catalog pins missing")?;
+        ensure!(
+            catalogs.files.get("deployment.toml") == Some(&config_sha256),
+            "application configuration differs from preparation"
+        );
         Ok(x402_treazury::qualification::Binding {
             version: 1,
             run: run.into(),
@@ -390,13 +391,16 @@ impl Registry {
         Ok(end)
     }
     pub fn pins(&self, run: &str) -> Result<Pins> {
+        Ok(self.pins_with_digest(run)?.0)
+    }
+    fn pins_with_digest(&self, run: &str) -> Result<(Pins, String)> {
         let (raw, digest): (String, String) = self.db.query_row(
             "SELECT payload,digest FROM pins WHERE run=?1 ORDER BY revision DESC LIMIT 1",
             [run],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         ensure!(files::hash(&raw) == digest, "registry pin digest mismatch");
-        Ok(serde_json::from_str(&raw)?)
+        Ok((serde_json::from_str(&raw)?, digest))
     }
     pub fn event(&self, run: &str, kind: &str, detail: &Value, now: i64) -> Result<()> {
         ensure!(now >= 0 && identifier(kind), "invalid registry event");

@@ -29,23 +29,23 @@ pub struct CatalogPins {
     pub files: BTreeMap<String, String>,
 }
 impl CatalogPins {
-    pub fn verify(&self, m: &Manifest, pins: &Pins) -> Result<()> {
+    pub fn verify(&self, m: &Manifest, pins: &Pins) -> Result<Value> {
         execution_contract(
             m,
             &pins.resolved_config,
             self.files.contains_key("client.sb"),
         )?;
-        self.verify_archive(m)?;
+        let (snapshot, _) = self.verify_archive(m)?;
         ensure!(
             files::hash_file(&m.binary)? == pins.binary_sha256,
             "prepared executable changed"
         );
         verify_build(&self.build, pins)?;
-        Ok(())
+        Ok(snapshot)
     }
     /// Validate immutable retained evidence without granting permission to run a
     /// changed executable. Post-run observers may use a newer implementation.
-    pub fn verify_archive(&self, m: &Manifest) -> Result<Value> {
+    pub fn verify_archive(&self, m: &Manifest) -> Result<(Value, Value)> {
         files::directory(&self.directory)?;
         ensure!(
             self.directory == m.evidence_dir.join(&m.run_id),
@@ -62,41 +62,34 @@ impl CatalogPins {
                 "missing prepared artifact {required}"
             );
         }
-        let mut snapshot_bytes = None;
-        let mut frozen_bytes = None;
         for (name, hash) in &self.files {
             ensure!(
                 !name.contains(['/', '\\']) && name != "." && name != "..",
                 "invalid artifact name"
             );
-            let path = self.directory.join(name);
-            let actual = match name.as_str() {
-                "snapshot.json" => {
-                    let bytes = files::read_catalog(&path)?;
-                    let digest = files::hash(&bytes);
-                    snapshot_bytes = Some(bytes);
-                    digest
-                }
-                "frozen-snapshot.json" => {
-                    let bytes = files::read_catalog(&path)?;
-                    let digest = files::hash(&bytes);
-                    frozen_bytes = Some(bytes);
-                    digest
-                }
-                _ => files::hash_private(&path)?,
-            };
-            ensure!(actual == *hash, "prepared artifact changed: {name}");
+            if !matches!(name.as_str(), "snapshot.json" | "frozen-snapshot.json") {
+                ensure!(
+                    files::hash_private(&self.directory.join(name))? == *hash,
+                    "prepared artifact changed: {name}"
+                );
+            }
         }
-        let snapshot: Value = serde_json::from_slice(&snapshot_bytes.expect("required snapshot"))?;
+        let snapshot = self.snapshot("snapshot.json")?;
         validate_cases(m, &snapshot)?;
-        let frozen: Value =
-            serde_json::from_slice(&frozen_bytes.expect("required frozen snapshot"))?;
+        let frozen = self.snapshot("frozen-snapshot.json")?;
         validate_cases(m, &frozen)?;
         ensure!(
             snapshot["inventory"] == frozen["inventory"],
             "frozen catalog inventory changed"
         );
-        Ok(snapshot)
+        Ok((snapshot, frozen))
+    }
+    pub fn snapshot(&self, name: &str) -> Result<Value> {
+        Ok(serde_json::from_slice(&self.read(name, files::CATALOG_BYTES)?)?)
+    }
+    pub fn read(&self, name: &str, limit: usize) -> Result<Vec<u8>> {
+        let digest = self.files.get(name).context("missing prepared artifact")?;
+        x402_treazury::qualification::read_prepared(&self.directory.join(name), digest, limit)
     }
 }
 fn execution_contract(m: &Manifest, config: &Value, confined: bool) -> Result<()> {

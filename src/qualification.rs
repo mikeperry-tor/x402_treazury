@@ -33,7 +33,52 @@ use std::{
     time::{Duration, Instant},
 };
 pub(crate) const LIMIT: usize = 16 * 1024 * 1024;
-static ACTIVE: OnceLock<Arc<Guard>> = OnceLock::new();
+static ACTIVE: OnceLock<Session> = OnceLock::new();
+
+struct Session {
+    guard: Arc<Guard>,
+    directory: PathBuf,
+    files: std::collections::BTreeMap<String, String>,
+}
+
+fn active_guard() -> Option<&'static Arc<Guard>> {
+    ACTIVE.get().map(|session| &session.guard)
+}
+
+pub fn read_prepared(path: &Path, digest: &str, limit: usize) -> Result<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+    let bytes = read_document(crate::private_fs::open_file(path, false)?, path, limit)?;
+    ensure!(
+        alloy_primitives::hex::encode(Sha256::digest(&bytes)) == digest,
+        "prepared artifact changed: {}",
+        path.display()
+    );
+    Ok(bytes)
+}
+
+pub fn read_document(file: std::fs::File, path: &Path, limit: usize) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= limit,
+        "document exceeds {limit} byte limit: {}",
+        path.display()
+    );
+    Ok(bytes)
+}
+
+pub(crate) async fn read_frozen(path: &Path, name: &str, limit: usize) -> Result<Vec<u8>> {
+    let session = ACTIVE.get().context("qualification session missing")?;
+    let expected = session.directory.join(name);
+    ensure!(path == expected, "unexpected qualification artifact path");
+    let digest = session
+        .files
+        .get(name)
+        .context("qualification artifact missing")?;
+    tokio::task::spawn_blocking(move || read_prepared(&expected, digest, limit)).await?
+}
+
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum FailureCategory {
@@ -164,6 +209,9 @@ fn now() -> Result<i64> {
     Ok(i64::try_from(crate::rotation::base::now()?)?)
 }
 fn authority(db: &Connection, binding: &Binding, at: i64) -> Result<Value> {
+    Ok(session_authority(db, binding, at)?.0)
+}
+fn session_authority(db: &Connection, binding: &Binding, at: i64) -> Result<(Value, Value)> {
     ensure!(
         at < binding.expires_at,
         "qualification start authority expired"
@@ -211,7 +259,7 @@ fn authority(db: &Connection, binding: &Binding, at: i64) -> Result<Value> {
         manifest["treasury_id"] == treasury,
         "qualification treasury binding differs"
     );
-    Ok(manifest)
+    Ok((manifest, pins))
 }
 fn require_unsigned(manifest: &Value) -> Result<()> {
     ensure!(
@@ -231,33 +279,32 @@ pub fn install_managed(path: &Path, config: &Path) -> Result<()> {
     install_mode(path, config, true)
 }
 pub fn managed_permits() -> Option<Arc<dyn crate::rotation::restriction::FundingPermits>> {
-    ACTIVE.get().filter(|g| g.managed).map(|g| {
+    active_guard().filter(|g| g.managed).map(|g| {
         Arc::new(funding::registry::RegistryPermits::new(g.binding.clone()))
             as Arc<dyn crate::rotation::restriction::FundingPermits>
     })
 }
 
 fn install_mode(path: &Path, config: &Path, managed: bool) -> Result<()> {
-    use std::io::Read;
     let file = crate::private_fs::open_file(path, false)?;
-    let mut bytes = Vec::new();
-    file.take(LIMIT as u64 + 1).read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() <= LIMIT,
-        "qualification binding exceeds {LIMIT}-byte limit"
-    );
-    let binding: Binding = serde_json::from_slice(&bytes)?;
+    let binding: Binding = serde_json::from_slice(&read_document(file, path, LIMIT)?)?;
     ensure!(
         binding.version == 1 && identifier(&binding.run) && identifier(&binding.session),
         "invalid qualification binding"
     );
-    ensure!(
-        crate::build_identity::inputs::file_hash(config)? == binding.config_sha256,
-        "qualification configuration binding differs"
-    );
     let guard = Guard::new(binding, managed)?;
     let db = connection(&guard.binding)?;
-    let manifest = authority(&db, &guard.binding, now()?)?;
+    let (manifest, mut pins) = session_authority(&db, &guard.binding, now()?)?;
+    let session = Session {
+        guard: guard.clone(),
+        directory: serde_json::from_value(pins["catalogs"]["directory"].take())?,
+        files: serde_json::from_value(pins["catalogs"]["files"].take())?,
+    };
+    ensure!(
+        config == session.directory.join("deployment.toml")
+            && session.files.get("deployment.toml") == Some(&guard.binding.config_sha256),
+        "qualification configuration binding differs"
+    );
     if !managed {
         require_unsigned(&manifest)?;
     }
@@ -279,7 +326,7 @@ fn install_mode(path: &Path, config: &Path, managed: bool) -> Result<()> {
         );
     }
     ensure!(
-        ACTIVE.set(guard.clone()).is_ok(),
+        ACTIVE.set(session).is_ok(),
         "qualification guard already installed"
     );
     install_scope_observer(guard)?;
@@ -310,7 +357,7 @@ pub async fn claim(
     arguments: &serde_json::Map<String, Value>,
     id: &rmcp::model::RequestId,
 ) -> Result<Option<Claim>> {
-    let Some(guard) = ACTIVE.get().cloned() else {
+    let Some(guard) = active_guard().cloned() else {
         return Ok(None);
     };
     claim_with(guard, server, tool, arguments, id)

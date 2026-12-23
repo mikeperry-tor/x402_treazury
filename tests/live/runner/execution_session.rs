@@ -43,11 +43,11 @@ impl<'a> Application<'a> {
         self.current.child.running()
     }
     pub(super) fn config(&self) -> Result<MetaConfig> {
-        let bytes = files::read_private(self.launcher.frozen)?;
-        ensure!(
-            files::hash(&bytes) == self.current.binding.config_sha256,
-            "application configuration changed during run"
-        );
+        let bytes = x402_treazury::qualification::read_prepared(
+            self.launcher.frozen,
+            &self.current.binding.config_sha256,
+            files::DOCUMENT_BYTES,
+        )?;
         Ok(toml::from_str(std::str::from_utf8(&bytes)?)?)
     }
     pub(super) async fn close(

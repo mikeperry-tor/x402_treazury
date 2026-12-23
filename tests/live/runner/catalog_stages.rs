@@ -29,9 +29,8 @@ pub fn project(snapshot: &Value, sources: &BTreeSet<String>, phase: &str) -> Res
 
 pub fn report(pins: &crate::registry::Pins, m: &crate::manifest::Manifest) -> Result<Value> {
     let Some(catalogs) = &pins.catalogs else { return Ok(json!([])); };
-    let snapshot = catalogs.verify_archive(m)?;
+    let (snapshot, frozen) = catalogs.verify_archive(m)?;
     let sources = pins.resolved_config["sources"].as_object().context("missing pinned catalog sources")?.keys().cloned().collect();
-    let frozen: Value = serde_json::from_slice(&crate::files::read_catalog(&catalogs.directory.join("frozen-snapshot.json"))?)?;
     Ok(json!([project(&snapshot, &sources, "initial_inspection")?, project(&frozen, &sources, "frozen_reload")?]))
 }
 
