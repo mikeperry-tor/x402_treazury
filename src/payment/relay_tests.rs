@@ -604,17 +604,13 @@ async fn managed_handoff(fixture: &Fixture, relay: Arc<SearchRelay>) {
 }
 
 async fn interrupted_unsigned_bodies(fixture: &Fixture, client: &PaidClient, attempts: usize) {
-    for (kind, caller, status) in [
-        (
-            "challenge-reset",
-            PaidClient::new(payer(181)),
-            StatusCode::PAYMENT_REQUIRED,
-        ),
-        ("relay-reset", client.clone(), StatusCode::OK),
+    for (kind, status) in [
+        ("challenge-reset", StatusCode::PAYMENT_REQUIRED),
+        ("relay-reset", StatusCode::OK),
     ] {
         let progress = SubmissionProgress::default();
         let (result, logs) = crate::limits::tests::capture(
-            caller.execute_response_observed(route("GET", kind), &progress),
+            client.execute_response_observed(route("GET", kind), &progress),
         )
         .await;
         let error = result.expect_err("interrupted body");
@@ -742,7 +738,7 @@ async fn fixture(mode: &str) {
         return;
     }
 
-    if mode == "tor1" {
+    if matches!(mode, "direct" | "tor1") {
         interrupted_unsigned_bodies(&fixture, &client, attempts).await;
     }
 
