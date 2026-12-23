@@ -270,6 +270,9 @@ fn validate_allocated_consumption(
 }
 
 fn pending(job: &Value) -> bool {
+    if job["timed_out"] != false {
+        return false;
+    }
     if let Some(complete) = job["complete"].as_bool() {
         !complete
             && !matches!(
@@ -277,7 +280,6 @@ fn pending(job: &Value) -> bool {
                 Some("FAILED" | "REFUNDED" | "INCOMPLETE_DEPOSIT")
             )
             && job["source_status"].as_str() != Some("EXPIRED")
-            && job["timed_out"] != true
     } else {
         matches!(
             job["phase"].as_str(),
@@ -456,6 +458,33 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(result["payment_pool"], "other_pool");
+        for timeout in [
+            None,
+            Some(json!(true)),
+            Some(Value::Null),
+            Some(json!("false")),
+            Some(json!(0)),
+        ] {
+            for at_start in [true, false] {
+                let (mut start, mut end) = (payment.clone(), receipt.clone());
+                let job = if at_start {
+                    &mut start["lifecycle"]["funding_jobs"][0]
+                } else {
+                    &mut end["receipt"]["lifecycle"]["state"]["funding_jobs"][0]
+                };
+                job["complete"] = json!(false);
+                if let Some(value) = &timeout {
+                    job["timed_out"] = value.clone();
+                } else {
+                    job.as_object_mut().unwrap().remove("timed_out");
+                }
+                assert!(
+                    refill_service(&start, &end, &debit, "replacement")
+                        .unwrap()
+                        .is_none()
+                );
+            }
+        }
         let mut fast = receipt.clone();
         fast["receipt"]["lifecycle"]["state"]["funding_jobs"][0]["phase"] = json!("COMPLETE");
         assert!(

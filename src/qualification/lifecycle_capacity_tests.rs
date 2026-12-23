@@ -12,7 +12,7 @@ fn capacity_fixture() -> (Value, Value) {
         "id":"p","name":"pool","generation":0,
         "addresses":[wallet("old",1,"RETAINED"),wallet("ready",2,"ACTIVE"),wallet("new",3,"ALLOCATED")],
         "reserve_claims":[{"slot":"small","enabled":true,"generation":5,"wallet_id":"new","destination_ready":false}]
-    }],"funding_jobs":[{"id":"replacement","pool_id":"p","wallet_id":"new","recipient":format!("0x{:040x}",3),"target":"2000000","operation_id":"op","phase":"ALLOCATED"}]});
+    }],"funding_jobs":[{"id":"replacement","pool_id":"p","wallet_id":"new","recipient":format!("0x{:040x}",3),"target":"2000000","operation_id":"op","phase":"ALLOCATED","timed_out":false}]});
     (before, after)
 }
 

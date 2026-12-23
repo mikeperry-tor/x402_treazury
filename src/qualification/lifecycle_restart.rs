@@ -341,7 +341,7 @@ mod tests {
             {"id":"active","address":"0x01","role":"ACTIVE","target":"2000000"},
             {"id":"replacement","address":"0x02","role":"ALLOCATED","target":"2000000"}
         ]}],"funding_jobs":[{"id":"j","pool_id":"p","wallet_id":"replacement","recipient":"0x02",
-            "operation_id":"op","phase":"ALLOCATED","target":"2000000"}],"source_operations":[]})
+            "operation_id":"op","phase":"ALLOCATED","timed_out":false,"target":"2000000"}],"source_operations":[]})
     }
     fn submitted() -> Value {
         let mut state = queued();

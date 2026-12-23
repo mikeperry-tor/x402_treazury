@@ -260,6 +260,9 @@ bytes, quotes, or upstream prose).
   post-restart snapshots) -> dispatches service calls from both pools while
   refill is pending -> verifies independent Base credit and Zcash confirmation.
   Round 2 repeats without restarting.
+- Service during refill requires both observations to record
+  `timed_out` as false. Missing or malformed timeout evidence leaves the
+  observation incomplete.
 - **Refill observation window:** Bounded by the manifest's remaining phase,
   run, and window deadlines (never lowering balances, forcing promotion, or
   artificially delaying funding).

@@ -95,11 +95,11 @@ fn fixture() -> (tempfile::TempDir, Store) {
     (dir, store)
 }
 
-// Independent copy of the PRE-Q2 published field contract, deliberately not using
+// Independent copy of the published field contract, deliberately not using
 // the new row adapters/serializer/hash stream. Small fixed synthetic states only.
 fn baseline(db: &Connection, status: &Status) -> Value {
     use sha2::{Digest, Sha256};
-    let jobs: Vec<_> = status.funding_jobs.iter().map(|job| json!({"id":job.id,"pool_id":job.pool_id,"pool_name":job.pool_name,"wallet_id":job.wallet_id,"recipient":job.recipient,"target":job.target,"operation_id":job.operation_id,"quoted":job.quoted,"source_status":job.source_status,"credit_recorded":job.credit_recorded,"complete":job.complete,"provider_outcome":job.provider_outcome})).collect();
+    let jobs: Vec<_> = status.funding_jobs.iter().map(|job| json!({"id":job.id,"pool_id":job.pool_id,"pool_name":job.pool_name,"wallet_id":job.wallet_id,"recipient":job.recipient,"target":job.target,"operation_id":job.operation_id,"quoted":job.quoted,"source_status":job.source_status,"credit_recorded":job.credit_recorded,"complete":job.complete,"provider_outcome":job.provider_outcome,"timed_out":job.timed_out})).collect();
     let operations: Vec<_> = status.treasury_operations.iter().map(|operation| {
         let raw: Vec<u8> = db.query_row("SELECT raw FROM outgoing WHERE id=?1", [&operation.operation_id], |row| row.get(0)).unwrap();
         json!({"operation_id":operation.operation_id,"submission":operation.submission,"attempts":operation.attempts,"facts":operation.facts,"prepared_record_sha256":alloy_primitives::hex::encode(Sha256::digest(raw))})
@@ -237,6 +237,7 @@ fn complete_lifecycle_matches_independent_baseline_fields_order_nulls_and_identi
                 "credit_recorded",
                 "complete",
                 "provider_outcome",
+                "timed_out",
             ])
         );
     }

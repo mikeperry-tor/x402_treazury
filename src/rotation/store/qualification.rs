@@ -133,7 +133,6 @@ struct LifecycleJob {
     credit_recorded: bool,
     complete: bool,
     provider_outcome: Option<String>,
-    #[serde(skip)]
     timed_out: bool,
 }
 impl From<&funding::FundingJob> for LifecycleJob {
