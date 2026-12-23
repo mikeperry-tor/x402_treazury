@@ -82,7 +82,9 @@ fn identifier(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 fn private(path: &Path) -> Result<()> {
-    let m = std::fs::symlink_metadata(path)?;
+    validate_private(&std::fs::symlink_metadata(path)?, false)
+}
+fn validate_private(m: &std::fs::Metadata, allow_unlinked: bool) -> Result<()> {
     ensure!(
         m.is_file() && !m.file_type().is_symlink(),
         "qualification evidence must be an ordinary file"
@@ -91,11 +93,22 @@ fn private(path: &Path) -> Result<()> {
     {
         use std::os::unix::fs::MetadataExt;
         ensure!(
-            m.nlink() == 1 && m.mode() & 0o077 == 0 && m.uid() == unsafe { libc::geteuid() },
+            (m.nlink() == 1 || (allow_unlinked && m.nlink() == 0))
+                && m.mode() & 0o077 == 0
+                && m.uid() == unsafe { libc::geteuid() },
             "qualification evidence must be owner-only and singly linked"
         );
     }
     Ok(())
+}
+fn private_sidecar(path: &Path) -> Result<()> {
+    // A commit can remove the journal before lookup or after path resolution.
+    // In the latter case we still check the unlinked file's owner and mode.
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => validate_private(&metadata, true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 fn bounded(text: String) -> Result<Value> {
     ensure!(
@@ -108,9 +121,7 @@ fn connection(binding: &Binding) -> Result<Connection> {
     private(&binding.registry)?;
     for suffix in ["-journal", "-wal", "-shm"] {
         let sidecar = PathBuf::from(format!("{}{suffix}", binding.registry.display()));
-        if sidecar.try_exists()? || sidecar.is_symlink() {
-            private(&sidecar)?;
-        }
+        private_sidecar(&sidecar)?;
     }
     let canonical_parent = binding
         .registry
@@ -644,6 +655,89 @@ mod tests {
             assert_eq!(count, 1);
         }
     }
+    #[test]
+    fn child_accepts_journal_removal_during_registry_validation() {
+        let (dir, guard, mut writer) = fixture();
+        let journal = dir.path().join("registry.sqlite-journal");
+        writer.execute_batch("PRAGMA journal_mode=DELETE").unwrap();
+        let tx = writer.transaction().unwrap();
+        tx.execute("UPDATE cases SET execution='UNATTEMPTED'", [])
+            .unwrap();
+        // Reproduce a writer committing between the old existence and privacy checks.
+        assert!(journal.try_exists().unwrap());
+        tx.commit().unwrap();
+        assert!(!journal.try_exists().unwrap());
+        private_sidecar(&journal).unwrap();
+        assert!(private(&journal).is_err());
+        assert!(private_sidecar(&guard.binding.registry.join("not-a-directory")).is_err());
+        let reader = connection(&guard.binding).unwrap();
+        let state: String = reader
+            .query_row("SELECT execution FROM cases", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(state, "UNATTEMPTED");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_private_sidecars_may_be_unlinked_during_lookup() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("registry.sqlite-journal");
+        let file = crate::private_fs::create_file(&journal).unwrap();
+        std::fs::remove_file(&journal).unwrap();
+        // Model the attributes seen when unlink follows path resolution.
+        let removed = file.metadata().unwrap();
+        assert_eq!(removed.nlink(), 0);
+        validate_private(&removed, true).unwrap();
+        assert!(validate_private(&removed, false).is_err());
+        file.set_permissions(std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        assert!(validate_private(&file.metadata().unwrap(), true).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn child_rejects_unsafe_registry_sidecars_before_claiming_work() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let (dir, guard, db) = fixture();
+        for suffix in ["journal", "wal", "shm"] {
+            let sidecar = dir.path().join(format!("registry.sqlite-{suffix}"));
+            match suffix {
+                "journal" => symlink(dir.path().join("missing"), &sidecar).unwrap(),
+                "wal" => {
+                    let original = dir.path().join("other");
+                    crate::private_fs::create_file(&original).unwrap();
+                    std::fs::hard_link(original, &sidecar).unwrap();
+                }
+                _ => crate::private_fs::create_file(&sidecar)
+                    .unwrap()
+                    .set_permissions(std::fs::Permissions::from_mode(0o644))
+                    .unwrap(),
+            }
+            assert!(private_sidecar(&sidecar).is_err());
+            assert!(
+                claim_with(guard.clone(), "listener", "read", &args(), &id())
+                    .await
+                    .is_err()
+            );
+            std::fs::remove_file(sidecar).unwrap();
+        }
+        let claims: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE kind='application_claim'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(claims, 0);
+        claim_with(guard, "listener", "read", &args(), &id())
+            .await
+            .unwrap()
+            .finish(false, None)
+            .await
+            .unwrap();
+    }
+
     #[test]
     fn child_connection_rejects_schema_1_without_recovering_hot_rollback_journal() {
         let dir = tempfile::tempdir().unwrap();
