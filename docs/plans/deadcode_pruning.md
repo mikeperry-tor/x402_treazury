@@ -1,7 +1,8 @@
 # Dead code and compatibility pruning before release
 
 **Status** - P0 through P2 are complete on `deadcode_pruning`. The I2b
-manual review is complete. Its fixups await squashing and clean review.
+manual review, squash, and local clean review are complete. Paused for
+user confirmation before W0.
 The audit and implementation baseline is
 `46a550b5520437b80c9b6f2a02d9409ac59d32cb`.
 
@@ -46,12 +47,12 @@ Update the table in place after each boundary or at handoff.
 | I1b | Pause: post-squash cross-LLM clean-branch review (T0 through A1) | `46a550b5..d1c82912`, checkpoint `59d88aa9` | I1 checks below | Local and manual reviews complete | Done |
 | I1b follow-up | Retain status on interrupted bodies | `5808b3ce` | 1,829 passed, 32 ignored | Clean | Done |
 | I1b follow-up | Distinguish oversized challenges | `9f75ead0` | 202 passed, 7 ignored | Clean | Done |
-| [P0](#p0-standalone-fix-for-source-refresh-scope) | Validate saved scope before refresh I/O | `eb61a966` | Paid refresh regression and I2 checks | Clean | Done |
-| [P1](#p1-normalize-pricing-once) | Pricing declarations, clean break, and DTO | `bd064110` | Pricing comparison, cache, and v1 tests | Clean | Done |
-| [P2](#p2-simplify-names-only-where-bindings-survive) | Selectors, overrides, and saved sources | `536dee1b` | Routing comparison and I2 checks | Clean | Done |
-| P2 follow-up | Correct saved inventory guidance | `0d813b10` | Links, anchors, and diff | Clean | Done |
-| I2a | Pause: pre-squash cross-LLM fixup review (P0 through P2) | `886c817b` | I2 checks below | Local and manual reviews complete | Done |
-| I2b | Pause: post-squash cross-LLM clean-branch review (P0 through P2) | `8c9a0e26..83d2560a` (plus I2b fixups and `12e1bcb5`) | Tree parity at `886c817b` and I2 checks below | Local clean, manual review addressed in fixups | In progress |
+| [P0](#p0-standalone-fix-for-source-refresh-scope) | Validate saved scope before refresh I/O | `510bad2b` | Paid refresh regression and I2 checks | Clean | Done |
+| [P1](#p1-normalize-pricing-once) | Pricing declarations, clean break, and DTO | `cd1a1c1b` | Pricing comparison, cache, and v1 tests | Clean | Done |
+| [P2](#p2-simplify-names-only-where-bindings-survive) | Selectors, overrides, and saved sources | `7cb02c79` | Routing comparison and I2 checks | Clean | Done |
+| P2 follow-up | Correct saved inventory guidance | `055adc05` | Links, anchors, and diff | Clean | Done |
+| I2a | Pause: pre-squash cross-LLM fixup review (P0 through P2) | `8beba608` | I2 checks below | Local and manual reviews complete | Done |
+| I2b | Pause: post-squash cross-LLM clean-branch review (P0 through P2) | `8c9a0e26..b2dba20d` | Tree parity with `2db11c51` and I2 checks below | Manual findings addressed, clean review passed | In progress |
 | [W0](#w0-standalone-fix-for-store-evidence-verification) | Remove test-only evidence bypass | - | Pending | Exact SHA | Pending |
 | [W1](#w1-remove-refusal-only-shielding-interfaces) | Unsupported shielding entry points | - | Pending | Exact SHA | Pending |
 | [W2](#w2-narrow-financial-interfaces) | Wallet and submission interfaces | - | Pending | Exact SHA | Pending |
@@ -66,11 +67,8 @@ Update the table in place after each boundary or at handoff.
 
 #### Open findings and next action
 
-- **Next action** - Review `git log --oneline 83d2560a..HEAD`. Fold the P0,
-  P1, and P2 fixups into their phase commits and the plan fixups into
-  `83d2560a`. Keep `12e1bcb5` standalone. Verify tree parity, refresh the
-  commit IDs, rerun affected checks, and independently review the clean
-  commits. Confirm with the user before starting W0.
+- **Next action** - Await user confirmation before W0. No I2 fixups or
+  material findings remain. Mark I2b Done when starting the next group.
 
 #### I2 review summary
 
@@ -108,15 +106,15 @@ Update the table in place after each boundary or at handoff.
   previously accepted missing lifetimes. Registration and
   refresh now share the save filter. Inspection isolates malformed records.
 - **Complexity** - Verified baseline and implementation hashes for
-  `target/complexity-runs/20261223T015508Z-8cd8d0aa`. The I1
+  `target/complexity-runs/20261223T024923Z-d90ac1ef`. The I1
   `PaidClient::unsigned_stage` warning and its disposition are unchanged.
-  `maintain_cli_owned` fell from 18/51 to 10/39 CogC/CycC. It retains
+  `maintain_cli_owned` fell from 18/51 to 12/38 CogC/CycC. It retains
   scope validation and payer cleanup. `acquire_cli_refresh_document`
   (6/16) handles document reads and fallback only after validation.
   The paid import regression covers rejection and successful fallback.
   `NormalizedPrice::payment_info` returned to 25/35. The initial boundary
   review found that replacing a zero price with a free heading prevented
-  deduplication. `bd064110` restores the original amount and unit for
+  deduplication. `cd1a1c1b` restores the original amount and unit for
   matching. The new test failed before the fix and keeps the vendor terms.
   Description tests cover different units, currencies, and metered labels.
   `listener_tool_inventory` stayed at 21/30. Keep original and current
@@ -125,34 +123,27 @@ Update the table in place after each boundary or at handoff.
 - **Review and validation** - Independent design, commit, and combined
   reviews passed. The P2 review identified a pre-existing discrepancy in
   the guide. Inspection shows saved tools before listener filtering.
-  The local squash folded six fixups into P0 through P2. The tree at
-  `886c817b` matches `6deeb212` exactly. Commit `83d2560a` also clarified `sources
-  inspect` in `docs/usage/cli.md`. The paid refresh fixture passed at
-  `eb61a966`, and all six focused tests passed at `bd064110`. The fixture
-  switches from candidate targets to record targets in P2. Independent
-  review covered the clean commits and the combined branch.
-  At `886c817b`, Rust 1.100.1 passed `make check-static` against `46a550b5`,
-  `make check-clippy check-compat`, and the focused `make test` commands
-  (`target/pruning-i2b.log`). The static stage passed 116 Python and 10
-  analyzer tests. Production checking and all-target `zcash-regtest`
-  Clippy passed. The default test profile passed 32 compatibility, 1,710
-  library, one standalone override, 126 catalog and deployment, 37 provider
-  update, 253 integration preparation, and 35 cache, CLI, and snapshot cases
-  (2,194 passed and 33 ignored). After the I2b manual review, `12e1bcb5`
-  enforced the 256 MiB snapshot size limit in `store::inspect`, and follow-up
-  fixups addressed pre-I/O selector validation, single-read refresh config
-  validation, curated `spec_url` clearing, `store::inspect` edge-case tests,
-  `docs/usage/configuration.md` layout, `providers/degenscan.toml` comment
-  placement, and `pre_migration_revision` key anchoring. Checks with `make fmt-check`,
-  `make check-clippy`, and focused tests (including 2 `--example
-  provider_preflight`, 196 `discovery::`, 31 `http_cache`, 13 `warm_tests`,
-  19 `config`, 15 `deployment`, and 43 `provider_catalogs` cases) passed.
-  A tool named `pricing` caused the migration fixture to insert the retired
-  field in the overrides map. The regression failed before `79263e3c`, which
-  restores the field after `exclude_tags`. Formatting, Clippy, compatibility,
-  focused library and integration tests, and provider preflight passed
-  (588 passed, six ignored in `target/pruning-i2bfix.log`).
-  Local links, anchors, and diff checks passed.
+  The second I2 squash folded six fixups into P0, P1, P2, and the I2b
+  checkpoint (`d4591804`). The standalone registry size fix (`b2dba20d`)
+  checks the 256 MiB limit before JSON decoding. Its tree matches
+  `2db11c51` exactly. Independent reviews covered each clean I2 commit
+  and the combined branch from `46a550b5`. The recovery guide now
+  distinguishes generic and bundled tool selectors (`60f2f6c0`).
+  Refresh now uses the validated deployment configuration, rejects
+  invalid selectors before acquisition, and clears stale bundled URLs.
+  A tool named `pricing` exposed a cache migration fixture error. The
+  regression failed before the fixture restored the retired field after
+  `exclude_tags`. The paid refresh fixture passed at `510bad2b`. All seven
+  focused tests passed at `cd1a1c1b` (`target/pruning-i2brephases.log`).
+  At `b2dba20d`, Rust 1.100.1 passed `make check-static` against `46a550b5`,
+  `make check-clippy check-compat`, and the I2 `make test` commands plus
+  provider preflight (`target/pruning-i2breclean.log`). The static checks
+  passed 116 Python and 10 analyzer tests. Production checking and
+  all-target `zcash-regtest` Clippy passed. The default test profile passed
+  32 compatibility, 1,712 library, one standalone override, 126 catalog
+  and deployment, 37 provider update, 253 integration preparation,
+  35 cache, CLI, and snapshot, and two provider preflight cases
+  (2,198 passed and 33 ignored). Local links, anchors, and diff checks passed.
   No full I3 qualification, live funds, live Tor, Docker consensus, or
   startup benchmark runs were included.
 
