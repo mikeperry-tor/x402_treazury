@@ -254,8 +254,11 @@ newer versions fail before mutating state without converting files.
   private subdirectory copy that is removed afterward without altering original
   files. Before a writable open, the owner verifies the schema, instance,
   network, and encryption key against this snapshot. The instance must have
-  exactly one valid treasury UUID. A wrong key leaves the
-  database and its journals unchanged.
+  exactly one valid treasury UUID. Status, qualification, and address
+  inspection apply the same identity check before reading state or decrypting
+  the snapshot. A wrong key leaves the database and its journals unchanged.
+  An invalid birthday prevents a full status report. It does not prevent
+  identity checks, note inspection, or opening the Store for recovery.
 - **Live read-only inspection:** Uses a coherent read transaction so committed
   WAL data stays visible while `serve` holds the exclusive lock (SQLite may
   create or update WAL and SHM reader files without altering financial

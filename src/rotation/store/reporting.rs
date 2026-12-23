@@ -64,7 +64,7 @@ impl RetirementAccounting {
 }
 
 pub(super) fn runtime_status(store: &Store) -> Result<Status> {
-    let mut status = read_status(&store.db)?;
+    let mut status = read_status(&store.db, store.network)?;
     enrich_runtime_pools(store, &mut status.pools)?;
     Ok(status)
 }

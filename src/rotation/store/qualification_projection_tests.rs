@@ -118,7 +118,7 @@ fn keys(value: &Value) -> BTreeSet<&str> {
 #[test]
 fn complete_lifecycle_matches_independent_baseline_fields_order_nulls_and_identities() {
     let (_dir, store) = fixture();
-    let status = read_status(&store.db).unwrap();
+    let status = read_status(&store.db, store.network).unwrap();
     let expected = baseline(&store.db, &status);
     let before = store.db.total_changes();
     let actual = store.qualification_lifecycle().unwrap();
@@ -394,7 +394,7 @@ fn raw_record_hashes_and_expiry_are_exact_without_exporting_or_validating_signed
 #[test]
 fn keyed_admission_uses_existing_transaction_and_optional_lifecycle_never_hides_bad_keyed_facts() {
     let (_dir, store) = fixture();
-    let status = read_status(&store.db).unwrap();
+    let status = read_status(&store.db, store.network).unwrap();
     let pool = &status.pools[0];
     let wallet = &pool.addresses[0];
     let generation = pool.reserve_claims[0].generation;
@@ -406,7 +406,7 @@ fn keyed_admission_uses_existing_transaction_and_optional_lifecycle_never_hides_
         [&pool.id],
     )
     .unwrap();
-    let payment = payment_evidence(&tx, "new").unwrap();
+    let payment = payment_evidence(&tx, "new", store.network).unwrap();
     assert_eq!(payment["attempt_id"], "new");
     assert_eq!(
         payment["lifecycle"]["pools"][0]["reserve_claims"][0]["generation"],
@@ -418,7 +418,7 @@ fn keyed_admission_uses_existing_transaction_and_optional_lifecycle_never_hides_
     );
     tx.execute("UPDATE treasury_operations SET facts='not-json'", [])
         .unwrap();
-    let optional = payment_evidence(&tx, "new").unwrap();
+    let optional = payment_evidence(&tx, "new", store.network).unwrap();
     assert_eq!(
         optional["lifecycle"],
         json!({"available":false,"reason":"status_observation_unavailable"})
@@ -428,7 +428,7 @@ fn keyed_admission_uses_existing_transaction_and_optional_lifecycle_never_hides_
     tx.execute("UPDATE payment_attempts SET amount='0' WHERE id='new'", [])
         .unwrap();
     assert!(
-        payment_evidence(&tx, "new").is_err(),
+        payment_evidence(&tx, "new", store.network).is_err(),
         "invalid original admission is required even when lifecycle is unavailable"
     );
     drop(tx);
@@ -454,7 +454,7 @@ fn all_collections_use_the_passed_pinned_sql_snapshot_after_another_writer_commi
             |row| row.get(0),
         )
         .unwrap();
-    let before = baseline(&tx, &read_status(&tx).unwrap());
+    let before = baseline(&tx, &read_status(&tx, store.network).unwrap());
     {
         let change = writer.transaction().unwrap();
         change
@@ -475,7 +475,7 @@ fn all_collections_use_the_passed_pinned_sql_snapshot_after_another_writer_commi
         change.commit().unwrap();
     }
     assert_eq!(
-        read_lifecycle(&tx, None).unwrap(),
+        read_lifecycle(&tx, store.network, None).unwrap(),
         before,
         "collection reads cannot mix old wallets with new jobs/operations"
     );

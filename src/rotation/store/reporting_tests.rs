@@ -60,7 +60,7 @@ fn current_status_projects_expiry_without_mutating_journals() {
         .unwrap();
     store.db.execute_batch("PRAGMA query_only=ON").unwrap();
     let changes = store.db.total_changes();
-    let report = read_status(&store.db).unwrap();
+    let report = read_status(&store.db, store.network).unwrap();
     assert_eq!(report.schema_version, 6);
     assert_eq!(report.state_schema_version, 23);
     assert_eq!(report.treasury_id, store.id());
@@ -89,7 +89,7 @@ fn current_status_projects_expiry_without_mutating_journals() {
     ).unwrap();
     assert_eq!(saved, ("PREPARED".into(), raw));
     assert_eq!(
-        serde_json::to_value(read_status(&store.db).unwrap()).unwrap(),
+        serde_json::to_value(read_status(&store.db, store.network).unwrap()).unwrap(),
         serde_json::to_value(report).unwrap()
     );
     assert_eq!(store.db.total_changes(), changes);
@@ -115,7 +115,7 @@ fn malformed_status_observations_and_operation_facts_fail_without_repair() {
         };
         store.db.execute_batch("PRAGMA query_only=ON").unwrap();
         let changes = store.db.total_changes();
-        let error = read_status(&store.db)
+        let error = read_status(&store.db, store.network)
             .err()
             .expect("invalid persisted JSON cannot become partial status");
         assert!(error.is::<serde_json::Error>());
@@ -134,7 +134,7 @@ fn malformed_status_observations_and_operation_facts_fail_without_repair() {
 #[test]
 fn malformed_exposure_is_unknown_only_for_affected_wallet_without_repair() {
     let (_dir, store) = current();
-    let report = read_status(&store.db).unwrap();
+    let report = read_status(&store.db, store.network).unwrap();
     let pool = &report.pools[0];
     let damaged = &pool.addresses[0];
     let sibling = &pool.addresses[1];
@@ -144,7 +144,7 @@ fn malformed_exposure_is_unknown_only_for_affected_wallet_without_repair() {
     ).unwrap();
     store.db.execute_batch("PRAGMA query_only=ON").unwrap();
     let changes = store.db.total_changes();
-    let observed = read_status(&store.db).unwrap();
+    let observed = read_status(&store.db, store.network).unwrap();
     let wallets = &observed.pools[0].addresses;
     assert_eq!(wallets.len(), 2);
     assert_eq!(wallets[0].id, damaged.id);

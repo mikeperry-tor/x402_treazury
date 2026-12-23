@@ -134,6 +134,29 @@ fn unsupported_schema_boundaries_reject_without_mutating_accepted_work() {
 }
 
 #[test]
+fn identity_and_recovery_do_not_depend_on_reporting_birthday() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let key = dir.path().join("key");
+    let store = Store::create(&state, &key, 42, b"original").unwrap();
+    let id = store.id().to_owned();
+    store
+        .db
+        .execute("UPDATE instance SET birthday=-1", [])
+        .unwrap();
+    assert!(store.status().is_err());
+    drop(store);
+
+    assert_eq!(treasury_id(&state).unwrap(), id);
+    let snapshot = inspect_note_snapshot(&state, &key, Some(&id)).unwrap();
+    assert_eq!(snapshot.bytes.as_slice(), b"original");
+    let reopened = Store::open(&state, &key, &id).unwrap();
+    assert_eq!(reopened.snapshot().unwrap().1.as_slice(), b"original");
+    reopened.qualification_lifecycle().unwrap();
+    assert!(reopened.status().is_err());
+}
+
+#[test]
 fn invalid_or_ambiguous_runtime_identity_is_rejected_without_repair() {
     for statement in [
         "UPDATE instance SET id='invalid-uuid'",
@@ -143,11 +166,18 @@ fn invalid_or_ambiguous_runtime_identity_is_rejected_without_repair() {
         let store = populated(dir.path());
         let id = store.id().to_owned();
         store.db.execute_batch(statement).unwrap();
+        assert!(store.qualification_lifecycle().is_err());
+        assert!(store.qualification_state().is_err());
+        assert!(store.status().is_err());
         drop(store);
         let state = dir.path().join("state");
         let before = fs::read(state.join("state.sqlite")).unwrap();
         assert!(treasury_id(&state).is_err());
         assert!(static_ownership(&state).is_err());
+        assert!(status(&state).is_err());
+        assert!(preview_status(&state, None).is_err());
+        assert!(qualification_state(&state).is_err());
+        assert!(inspect_wallet_snapshot(&state, &dir.path().join("key"), None).is_err());
         assert!(Store::open(&state, &dir.path().join("key"), &id).is_err());
         assert_eq!(fs::read(state.join("state.sqlite")).unwrap(), before);
     }

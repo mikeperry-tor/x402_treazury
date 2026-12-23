@@ -1194,12 +1194,12 @@ pub(crate) fn preview_status(dir: &Path, expected_id: Option<&str>) -> Result<St
             expected_id.is_none_or(|expected| expected == id),
             "state identity mismatch"
         );
-        read_status(db)
+        read_status_with_identity(db, id)
     })
 }
 
 pub fn status(dir: &Path) -> Result<Status> {
-    inspect_state(dir, read_status)
+    inspect_state(dir, |db| read_status(db, TreasuryNetwork::Mainnet))
 }
 /// Authenticate one committed wallet snapshot without acquiring treasury ownership.
 pub(crate) fn inspect_wallet_snapshot(
@@ -1209,20 +1209,13 @@ pub(crate) fn inspect_wallet_snapshot(
 ) -> Result<(Status, Zeroizing<Vec<u8>>)> {
     let key = read_key(key_file)?;
     inspect_state(dir, |db| {
-        let status = read_status(db)?;
+        let id = read_runtime_identity(db)?;
         ensure!(
-            expected_id.is_none_or(|id| id == status.treasury_id),
+            expected_id.is_none_or(|expected| expected == id),
             "state identity mismatch"
         );
-        let (network, account): (String, u32) =
-            db.query_row("SELECT network,account FROM instance", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })?;
-        ensure!(
-            network == TreasuryNetwork::Mainnet.name() && account == 0,
-            "state identity/network/schema mismatch"
-        );
-        let (_, bytes) = read_snapshot(db, &key, &status.treasury_id, TreasuryNetwork::Mainnet)?;
+        let status = read_status_with_identity(db, id.clone())?;
+        let (_, bytes) = read_snapshot(db, &key, &id, TreasuryNetwork::Mainnet)?;
         Ok((status, bytes))
     })
 }
@@ -1256,18 +1249,18 @@ pub(crate) fn inspect_note_snapshot(
     })
 }
 
-fn read_status(db: &Connection) -> Result<Status> {
-    let version: u32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    ensure!(
-        version == 23,
-        "unsupported state schema; stopped-service conversion required"
-    );
-    let (id, birthday, instance_version): (String, u32, u32) =
-        db.query_row("SELECT id,birthday,version FROM instance", [], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })?;
-    ensure!(instance_version == 1, "unsupported state schema");
-    let revision = db.query_row("SELECT MAX(revision) FROM snapshots", [], |r| r.get(0))?;
+fn read_status(db: &Connection, expected_network: TreasuryNetwork) -> Result<Status> {
+    let id = read_identity(db, expected_network)?;
+    read_status_with_identity(db, id)
+}
+
+fn read_status_with_identity(db: &Connection, id: String) -> Result<Status> {
+    let version = 23;
+    let (birthday, revision) = db.query_row(
+        "SELECT birthday, (SELECT MAX(revision) FROM snapshots) FROM instance WHERE id=?1",
+        [&id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
     let mut pools = reporting::read_pools(db)?;
     let sync: Option<SyncObservation> = db
         .query_row(
@@ -1931,8 +1924,11 @@ impl Store {
             // The separate qualification journal claims this case before the
             // financial commit can dispatch. A crash between databases keeps
             // the case charged, never grants permission to retry it.
-            let qualification_deadline =
-                context.record(&qualification::payment_evidence(&tx, &admission.id)?)?;
+            let qualification_deadline = context.record(&qualification::payment_evidence(
+                &tx,
+                &admission.id,
+                self.network,
+            )?)?;
             let clock = super::base::now()?;
             ensure!(
                 clock < auth.valid_before && clock < u64::try_from(qualification_deadline)?,
