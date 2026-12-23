@@ -236,6 +236,8 @@ pub struct Check {
     explain_routing: bool,
     #[arg(long, hide = true, requires = "meta_config")]
     qualification_snapshot: bool,
+    #[arg(long, hide = true, requires = "qualification_snapshot")]
+    qualification_config_sha256: Option<String>,
 }
 
 impl From<Input> for Args {
@@ -351,6 +353,7 @@ impl From<Configuration> for Args {
                 check: true,
                 explain_routing: check.explain_routing,
                 qualification_snapshot: check.qualification_snapshot,
+                qualification_config_sha256: check.qualification_config_sha256,
                 ..check.input.into()
             },
         }

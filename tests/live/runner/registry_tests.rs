@@ -472,7 +472,7 @@ sources=["api"]
     let manifest = dir.join("manifest.toml");
     std::fs::write(&manifest, toml::to_string(&f.manifest).unwrap()).unwrap();
     let mut registry = Registry::authorize(&f.state, &f.auth, now as i64).unwrap();
-    let (plan, pins) = crate::preparation::collect(&f.manifest, &f.state)
+    let crate::preparation::Inputs { plan, pins, .. } = crate::preparation::collect(&f.manifest, &f.state)
         .await
         .unwrap();
     registry.prepare(&plan, &pins, now as i64).unwrap();

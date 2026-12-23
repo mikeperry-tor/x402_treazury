@@ -12,7 +12,6 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use x402_treazury::{deployment::MetaConfig, network::NetworkPolicy};
 pub struct Runtime {
     tor: Option<Tor>,
     events: Option<Vec<String>>,
@@ -126,27 +125,25 @@ async fn supervise(state: &Path, m: &Manifest, allow: bool, prepare_only: bool) 
     let (managed, outage_required) = qualification_policy(m, allow || prepare_only)?;
     let mut signals = crate::process::StopSignals::install()?;
     let mut registry = Registry::open(state, false)?;
+    if !prepare_only {
+        registry.require_unstarted(&m.run_id)?;
+    }
+    let inputs = preparation::collect(m, state).await?;
     let prepared = if prepare_only {
         None
     } else {
-        registry.require_unstarted(&m.run_id)?;
         let pins = registry.pins(&m.run_id)?;
         let snapshot = pins.catalogs
             .as_ref()
             .context("run requires prepare")?
             .verify(m, &pins)?;
-        let (_, current) = preparation::collect(m, state).await?;
         ensure!(
-            current.resolved_config == pins.resolved_config,
+            inputs.pins.resolved_config == pins.resolved_config,
             "configuration changed; prepare a new run"
         );
         Some(snapshot)
     };
-    let config: MetaConfig = match &prepared {
-        Some(snapshot) => serde_json::from_value(snapshot["deployment"].clone())?,
-        None => toml::from_str(std::str::from_utf8(&files::read(&m.deployment)?)?)?,
-    };
-    let policy: NetworkPolicy = config.network;
+    let policy = inputs.deployment.network.clone();
     let endpoint = policy
         .socks_endpoint
         .as_ref()
@@ -163,7 +160,7 @@ async fn supervise(state: &Path, m: &Manifest, allow: bool, prepare_only: bool) 
         socks.ip().is_loopback(),
         "owned Tor qualification requires a loopback SOCKS endpoint"
     );
-    let ports: Vec<_> = config.servers.values().map(|s| s.listen.port()).collect();
+    let ports: Vec<_> = inputs.deployment.servers.values().map(|s| s.listen.port()).collect();
     let profile = confinement::profile(socks.port(), &ports)?;
     files::directory(&m.evidence_dir)
         .context("Tor evidence root must already exist and be owner-only")?;
@@ -211,7 +208,7 @@ async fn supervise(state: &Path, m: &Manifest, allow: bool, prepare_only: bool) 
         if prepare_only {
             let (plan, pins) = preparation::collect_catalogs_confined(
                 m,
-                state,
+                inputs,
                 Some(&runtime.profile),
                 signals.stop.clone(),
             )

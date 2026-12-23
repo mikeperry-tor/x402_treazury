@@ -483,7 +483,8 @@ sources=["api"]
             .join("state/http-cache/discovery-v1.sqlite")
             .is_file()
     );
-    let (inspected, observations) = crate::deployment::Deployment::inspect_catalogs(&path).await;
+    let (inspected, observations) =
+        crate::deployment::Deployment::inspect_catalogs(&path, None).await;
     inspected.unwrap();
     assert_eq!(observations.len(), 1);
     assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 3);

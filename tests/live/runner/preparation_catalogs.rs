@@ -277,16 +277,20 @@ async fn inspect(
     Ok(evidence.stdout.bytes)
 }
 pub async fn collect_catalogs(m: &Manifest, state: &Path) -> Result<(Plan, Pins)> {
-    collect_catalogs_confined(m, state, None, CancellationToken::new()).await
+    collect_catalogs_confined(m, collect(m, state).await?, None, CancellationToken::new()).await
 }
 pub async fn collect_catalogs_confined(
     m: &Manifest,
-    state: &Path,
+    inputs: super::Inputs,
     profile: Option<&str>,
     stop: CancellationToken,
 ) -> Result<(Plan, Pins)> {
     eprintln!("qualification preparing binary/configuration provenance and frozen catalogs");
-    let (plan, mut pins) = collect(m, state).await?;
+    let super::Inputs {
+        plan,
+        mut pins,
+        mut deployment,
+    } = inputs;
     execution_contract(m, &pins.resolved_config, profile.is_some())?;
     files::directory(&m.evidence_dir)?;
     let directory = m.evidence_dir.join(&m.run_id);
@@ -305,17 +309,38 @@ pub async fn collect_catalogs_confined(
         .await?,
     )?;
     verify_build(&build, &pins)?;
+    // Preserve the original declaring paths and consume the settings already
+    // resolved for planning, including inherited providers.
+    if let Some(relay) = &mut deployment.relay_fallback {
+        relay.resolve_paths(&m.deployment)?;
+    }
+    for (id, source) in &mut deployment.sources {
+        let settings: Config =
+            serde_json::from_value(pins.resolved_config["sources"][id]["settings"].clone())?;
+        source.provider = toml::Table::try_from(settings)?;
+    }
+    let inspection = toml::to_string(&deployment)?;
+    let mut artifacts = BTreeMap::new();
+    let mut save = |name: String, bytes: &[u8]| -> Result<()> {
+        files::publish_catalog(&directory.join(&name), bytes)?;
+        artifacts.insert(name, files::hash(bytes));
+        Ok(())
+    };
+    save("inspection.toml".into(), inspection.as_bytes())?;
+    let snapshot_args = |name: &str, text: &str| vec![
+        "config".into(),
+        "check".into(),
+        "--config".into(),
+        directory.join(name).to_string_lossy().into_owned(),
+        "--qualification-snapshot".into(),
+        "--qualification-config-sha256".into(),
+        files::hash(text),
+    ];
     let bytes = inspect(
         m,
         &directory,
         "catalog",
-        vec![
-            "config".into(),
-            "check".into(),
-            "--config".into(),
-            m.deployment.to_string_lossy().into_owned(),
-            "--qualification-snapshot".into(),
-        ],
+        snapshot_args("inspection.toml", &inspection),
         deadline,
         profile,
         stop.clone(),
@@ -334,12 +359,6 @@ pub async fn collect_catalogs_confined(
             "prepared listeners require fixed literal loopback addresses"
         );
     }
-    let mut artifacts = BTreeMap::new();
-    let mut save = |name: String, bytes: &[u8]| -> Result<()> {
-        files::publish_catalog(&directory.join(&name), bytes)?;
-        artifacts.insert(name, files::hash(bytes));
-        Ok(())
-    };
     if let Some(profile) = profile {
         save("client.sb".into(), profile.as_bytes())?;
     }
@@ -362,29 +381,15 @@ pub async fn collect_catalogs_confined(
         );
         // Preserve authored descriptions and policy. No startup price probe
         // or runtime reconstruction changes the frozen expected inventory.
-        source.provider = toml::Value::try_from(settings)?
-            .as_table()
-            .context("source settings must be table")?
-            .clone();
+        source.provider = toml::Table::try_from(settings)?;
     }
-    save(
-        "deployment.toml".into(),
-        toml::to_string(&config)?.as_bytes(),
-    )?;
+    let text = toml::to_string(&config)?;
+    save("deployment.toml".into(), text.as_bytes())?;
     let frozen = inspect(
         m,
         &directory,
         "frozen-catalog",
-        vec![
-            "config".into(),
-            "check".into(),
-            "--config".into(),
-            directory
-                .join("deployment.toml")
-                .to_string_lossy()
-                .into_owned(),
-            "--qualification-snapshot".into(),
-        ],
+        snapshot_args("deployment.toml", &text),
         deadline,
         profile,
         stop.clone(),
@@ -395,6 +400,12 @@ pub async fn collect_catalogs_confined(
         snapshot["inventory"] == frozen_value["inventory"],
         "frozen catalog changed tool inventory"
     );
+    for id in config.sources.keys() {
+        ensure!(
+            snapshot["sources"][id]["document"] == frozen_value["sources"][id]["document"],
+            "frozen catalog changed source document"
+        );
+    }
     save("frozen-snapshot.json".into(), &frozen)?;
     ensure!(
         x402_treazury::deployment::Deployment::show_config(&m.deployment).await?

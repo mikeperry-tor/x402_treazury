@@ -514,6 +514,12 @@ fn managed_wallet_policy(
 }
 
 impl Deployment {
+    /// Return the deployment and the plan inputs from the same offline inspection.
+    pub async fn qualification_inputs(path: &Path) -> Result<(MetaConfig, serde_json::Value)> {
+        let (config, _, shown) = Self::inspect_config_with_network(path, None).await?;
+        Ok((config, shown))
+    }
+
     pub async fn show_config(path: &Path) -> Result<serde_json::Value> {
         Self::show_config_with_network(path, None).await
     }
@@ -601,7 +607,7 @@ impl Deployment {
         Ok((config, wallet_resolution, shown))
     }
     pub async fn load(path: &Path) -> Result<Self> {
-        Self::load_with_purpose(path, startup::CatalogPurpose::Inspection, None, false, None).await
+        Self::load_for_inspection(path, false).await
     }
     /// Strict operator inspection; bypassing advice retains all ordinary filters.
     pub async fn load_for_inspection(path: &Path, all_tools: bool) -> Result<Self> {
@@ -617,14 +623,21 @@ impl Deployment {
             startup::CatalogPurpose::Inspection,
             None,
             all_tools,
-            network_override,
+            Self::read_config(path, network_override).await?,
         )
         .await
     }
     /// Warn for listener-bound sources before catalog I/O, including failed fetches.
     /// Keyless serving keeps provider warnings but cannot bootstrap or pay a relay.
     pub async fn load_for_unsigned_serving(path: &Path) -> Result<Self> {
-        Self::load_with_purpose(path, startup::CatalogPurpose::Serving, None, false, None).await
+        Self::load_with_purpose(
+            path,
+            startup::CatalogPurpose::Serving,
+            None,
+            false,
+            Self::read_config(path, None).await?,
+        )
+        .await
     }
     pub async fn load_for_serving_with_relay(
         path: &Path,
@@ -644,7 +657,7 @@ impl Deployment {
             startup::CatalogPurpose::Serving,
             Some((env, restriction)),
             false,
-            network_override,
+            Self::read_config(path, network_override).await?,
         )
         .await
     }
@@ -783,10 +796,9 @@ impl Deployment {
             crate::rotation::restriction::FundingRestriction,
         )>,
         all_tools: bool,
-        network_override: Option<&crate::network::NetworkConfig>,
+        mut config: MetaConfig,
     ) -> Result<Self> {
         let purpose = purpose.for_current_operation();
-        let mut config = Self::read_config(path, network_override).await?;
         crate::discovery::policy::resolve(&mut config, path);
         let scoped_funding = relay_env.is_some()
             && !crate::qualification::active()
@@ -894,8 +906,30 @@ impl Deployment {
     /// Credential-free qualification snapshot, returned only by an explicit CLI inspection.
     pub async fn inspect_catalogs(
         path: &Path,
+        digest: Option<&str>,
     ) -> (Result<Self>, Vec<catalog_evidence::Observation>) {
-        catalog_evidence::capture(Self::load(path)).await
+        catalog_evidence::capture(async {
+            let Some(digest) = digest else {
+                return Self::load(path).await;
+            };
+            let file = path.to_owned();
+            let digest = digest.to_owned();
+            let bytes = tokio::task::spawn_blocking(move || {
+                crate::qualification::read_prepared(&file, &digest, QUALIFICATION_SNAPSHOT_BYTES)
+            })
+            .await??;
+            let config = MetaConfig::parse_with_network(std::str::from_utf8(&bytes)?, None)?;
+            drop(bytes);
+            Self::load_with_purpose(
+                path,
+                startup::CatalogPurpose::Inspection,
+                None,
+                false,
+                config,
+            )
+            .await
+        })
+        .await
     }
     pub fn qualification_snapshot(&self) -> serde_json::Value {
         let sources: BTreeMap<_,_> = self.sources.iter().map(|(id, s)| (id.clone(), serde_json::json!({"settings":s.config,"document":s.document,"base_url":s.base_url}))).collect();

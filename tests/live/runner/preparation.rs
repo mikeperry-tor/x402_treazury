@@ -6,9 +6,16 @@ use super::{
 };
 use anyhow::{Context, Result, ensure};
 use std::{path::Path, process::Command};
+pub struct Inputs {
+    pub plan: Plan,
+    pub pins: Pins,
+    pub deployment: x402_treazury::deployment::MetaConfig,
+}
+
 /// No executable is launched, no catalog/network/secret is read.
-pub async fn collect(manifest: &Manifest, state: &Path) -> Result<(Plan, Pins)> {
-    let config = x402_treazury::deployment::Deployment::show_config(&manifest.deployment).await?;
+pub async fn collect(manifest: &Manifest, state: &Path) -> Result<Inputs> {
+    let (deployment, config) =
+        x402_treazury::deployment::Deployment::qualification_inputs(&manifest.deployment).await?;
     let plan = planner::build(manifest, &config)?;
     let configured = Path::new(
         config["treasury"]["state_dir"]
@@ -31,7 +38,7 @@ pub async fn collect(manifest: &Manifest, state: &Path) -> Result<(Plan, Pins)> 
         qualification: "configuration_only".into(),
         catalogs: None,
     };
-    Ok((plan, pins))
+    Ok(Inputs { plan, pins, deployment })
 }
 
 fn git(repo: &Path, args: &[&str]) -> Result<Vec<u8>> {

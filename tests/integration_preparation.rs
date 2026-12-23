@@ -273,6 +273,65 @@ async fn registered_child_rejects_changed_frozen_source_before_serving() -> anyh
 }
 
 #[tokio::test]
+async fn catalog_inspection_uses_the_planned_provider_and_checks_the_private_copy()
+-> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (m, state) = fixture(tmp.path());
+    let dir = tmp.path().join("provider");
+    std::fs::create_dir(&dir)?;
+    let provider = dir.join("source.toml");
+    std::fs::write(&provider, "spec = '../spec.json'")?;
+    let text = std::fs::read_to_string(&m.deployment)?
+        .replace("spec=\"spec.json\"", "extends='provider/source.toml'");
+    std::fs::write(&m.deployment, text)?;
+    let inputs = preparation::collect(&m, &state).await?;
+    // Change an inherited setting between planning and the first child.
+    std::fs::write(&provider, "spec = 'missing.json'")?;
+    let result = preparation::collect_catalogs_confined(
+        &m,
+        inputs,
+        None,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    assert!(result.is_err());
+    let evidence = m.evidence_dir.join(&m.run_id);
+    let snapshot: serde_json::Value =
+        serde_json::from_slice(&files::read_private(&evidence.join("catalog.stdout"))?)?;
+    assert!(snapshot["sources"]["api"]["document"]["paths"]["/read"].is_object());
+
+    let copy = evidence.join("inspection.toml");
+    let original = files::read_private(&copy)?;
+    let changed = std::str::from_utf8(&original)?
+        .replace("https://example.invalid", "https://changed.invalid");
+    assert_ne!(original, changed.as_bytes());
+    std::fs::write(&copy, changed)?;
+    for (digest, success) in [
+        (files::hash(&original), false),
+        (files::hash_private(&copy)?, true),
+    ] {
+        let output = tokio::process::Command::new(&m.binary)
+            .env_clear()
+            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
+            .args(["config", "check", "--config"])
+            .arg(&copy)
+            .args([
+                "--qualification-snapshot",
+                "--qualification-config-sha256",
+                &digest,
+            ])
+            .output()
+            .await?;
+        assert_eq!(output.status.success(), success);
+        let snapshot: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        if !success {
+            assert_eq!(snapshot["catalog_stages"], json!([]));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn filtered_tool_and_invalid_arguments_never_prepare() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut m, state) = fixture(tmp.path());
