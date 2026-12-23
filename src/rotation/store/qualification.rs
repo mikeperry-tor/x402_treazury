@@ -372,7 +372,7 @@ fn read(db: &Connection) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rotation::base::{Anchor, AuthorizationOutcome, AuthorizationResolution, ChainView};
+    use crate::rotation::base::Anchor;
     #[test]
     fn malformed_advisory_estimates_export_unknown_without_hiding_other_wallets() {
         let dir = tempfile::tempdir().unwrap();
@@ -757,8 +757,8 @@ mod tests {
             operation["prepared_record_sha256"]
         );
     }
-    #[test]
-    fn canonical_resolution_snapshot_is_atomic_idempotent_and_survives_reopen() {
+    #[tokio::test]
+    async fn canonical_resolution_snapshot_is_atomic_idempotent_and_survives_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
         let key = dir.path().join("key");
@@ -773,63 +773,38 @@ mod tests {
         )
         .unwrap();
         let wallets = store.status().unwrap().pools.remove(0).addresses;
-        for (id, wallet) in ["used", "expired"].into_iter().zip(&wallets) {
-            store.db.execute("INSERT INTO payment_attempts(id,pool_id,wallet_id,generation,amount,requirements_hash,state) VALUES(?1,?2,?3,0,'1','hash','POSSIBLY_SUBMITTED')",
-                params![id,pool,wallet.id]).unwrap();
-            super::evidence::add_exposure(&store.db, &wallet.id, U256::from(1)).unwrap();
+        let used = format!("0x{:064x}", 1);
+        for (index, (id, wallet)) in ["used", "expired"].into_iter().zip(&wallets).enumerate() {
+            let nonce = format!("0x{:064x}", index + 1);
+            store.db.execute("INSERT INTO payment_attempts(id,pool_id,wallet_id,generation,amount,requirements_hash,state,payer,nonce,valid_before,reconciliation_sequence) SELECT ?1,?2,id,0,'1','hash','POSSIBLY_SUBMITTED',address,?3,1,?4 FROM wallets WHERE id=?5",
+                params![id, pool, nonce, i64::try_from(index + 1).unwrap(), wallet.id]).unwrap();
         }
-        let view = || ChainView {
-            observations: Default::default(),
-            balance_certificates: Default::default(),
-            resolution_certificates: Default::default(),
-
-            anchor: Anchor {
-                height: 10,
-                hash: "block".into(),
-            },
-            balances: wallets
-                .iter()
-                .map(|w| (w.id.clone(), U256::from(1_000_000)))
-                .collect(),
-            released: vec!["used".into(), "expired".into()],
-            resolutions: [
-                (
-                    "used".into(),
-                    AuthorizationResolution {
-                        anchor: None,
-                        outcome: AuthorizationOutcome::Used,
-                        block_time: 100,
-                    },
-                ),
-                (
-                    "expired".into(),
-                    AuthorizationResolution {
-                        anchor: None,
-                        outcome: AuthorizationOutcome::ExpiredUnused,
-                        block_time: 100,
-                    },
-                ),
-            ]
-            .into(),
-        };
-        let mut incomplete = view();
+        let view = crate::rpc_evidence::acquire_with_used_nonce(
+            store.chain_query(&pool).unwrap(),
+            wallets.iter().map(|w| (w.id.clone(), 1_000_000)).collect(),
+            100,
+            Some(used),
+        )
+        .await;
+        let mut incomplete = view.clone();
         incomplete.balances.clear();
         assert!(store.reconcile_pool(&pool, incomplete).is_err());
         assert_eq!(
             store.qualification_state().unwrap()["payment_resolutions"],
             json!([])
         );
-        let mut incomplete = view();
+        let mut incomplete = view.clone();
         incomplete.resolutions.remove("expired");
         assert!(store.reconcile_pool(&pool, incomplete).is_err());
-        store.reconcile_pool(&pool, view()).unwrap();
+        store.reconcile_pool(&pool, view.clone()).unwrap();
         let expected = store.qualification_state().unwrap()["payment_resolutions"].clone();
         assert_eq!(expected[0]["outcome"], "EXPIRED_UNUSED");
         assert_eq!(expected[1]["outcome"], "USED");
-        assert_eq!(expected[1]["height"], 10);
-        // This certificate-free fixture checks qualification publication. Real
-        // certificate conflicts are covered by evidence::preparation_tests.
-        store.reconcile_pool(&pool, view()).unwrap();
+        assert_eq!(
+            expected[1]["height"],
+            view.resolutions["used"].anchor.as_ref().unwrap().height
+        );
+        store.reconcile_pool(&pool, view).unwrap();
         assert_eq!(
             store.qualification_state().unwrap()["payment_resolutions"],
             expected

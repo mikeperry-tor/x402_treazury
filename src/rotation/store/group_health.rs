@@ -838,10 +838,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn restored_payer_clears_dedup_at_commit_with_worker_stopped() -> Result<()> {
-        use crate::rotation::base::{Anchor, ChainView};
-
+    #[tokio::test]
+    async fn restored_payer_clears_dedup_at_commit_with_worker_stopped() -> Result<()> {
         let (_dir, mut store, job) = fixture()?;
         let (pool, wallet) = (&job.pool_id, &job.wallet_id);
         let rejected = std::slice::from_ref(wallet);
@@ -879,21 +877,9 @@ mod tests {
             store.group_health.emitted[pool][&(Blocker::WorkerStopped, None)],
             Severity::Error
         );
-        store.publish_scoped_evidence(
-            pool,
-            ChainView {
-                anchor: Anchor {
-                    height: 1,
-                    hash: format!("0x{:064x}", 1),
-                },
-                balances: BTreeMap::from([(wallet.clone(), U256::ONE)]),
-                observations: BTreeMap::new(),
-                balance_certificates: BTreeMap::new(),
-                resolution_certificates: BTreeMap::new(),
-                released: Vec::new(),
-                resolutions: BTreeMap::new(),
-            },
-        )?;
+        let query = crate::rpc_evidence::credit_query(&store, wallet)?;
+        let view = crate::rpc_evidence::acquire(query, [(wallet.clone(), 1)].into(), 100).await;
+        store.publish_scoped_evidence(pool, view)?;
         assert!(!store.has_group_health_incident(pool));
         store.report_group_health(pool, rejected, HealthTrigger::Exhausted)?;
         assert_eq!(

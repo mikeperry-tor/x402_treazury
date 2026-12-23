@@ -1,8 +1,7 @@
 # Dead code and compatibility pruning before release
 
 **Status** - P0 through P2 are complete on `deadcode_pruning`. The I2b
-manual review, squash, and local clean review are complete. Paused for
-user confirmation before W0.
+review is complete. W0 through Q are in progress toward I3a.
 The audit and implementation baseline is
 `46a550b5520437b80c9b6f2a02d9409ac59d32cb`.
 
@@ -52,7 +51,7 @@ Update the table in place after each boundary or at handoff.
 | [P2](#p2-simplify-names-only-where-bindings-survive) | Selectors, overrides, and saved sources | `7cb02c79` | Routing comparison and I2 checks | Clean | Done |
 | P2 follow-up | Correct saved inventory guidance | `055adc05` | Links, anchors, and diff | Clean | Done |
 | I2a | Pause: pre-squash cross-LLM fixup review (P0 through P2) | `8beba608` | I2 checks below | Local and manual reviews complete | Done |
-| I2b | Pause: post-squash cross-LLM clean-branch review (P0 through P2) | `8c9a0e26..b2dba20d` | Tree parity with `2db11c51` and I2 checks below | Manual findings addressed, clean review passed | In progress |
+| I2b | Pause: post-squash cross-LLM clean-branch review (P0 through P2) | `8c9a0e26..b2dba20d` | Tree parity with `2db11c51` and I2 checks below | Manual findings addressed, clean review passed | Done |
 | [W0](#w0-standalone-fix-for-store-evidence-verification) | Remove test-only evidence bypass | - | Pending | Exact SHA | Pending |
 | [W1](#w1-remove-refusal-only-shielding-interfaces) | Unsupported shielding entry points | - | Pending | Exact SHA | Pending |
 | [W2](#w2-narrow-financial-interfaces) | Wallet and submission interfaces | - | Pending | Exact SHA | Pending |
@@ -67,8 +66,8 @@ Update the table in place after each boundary or at handoff.
 
 #### Open findings and next action
 
-- **Next action** - Await user confirmation before W0. No I2 fixups or
-  material findings remain. Mark I2b Done when starting the next group.
+- **Next action** - Continue W0 through Q from `7a635abe`. Pause at I3a
+  for cross-LLM review before squashing any fixups.
 
 #### I2 review summary
 

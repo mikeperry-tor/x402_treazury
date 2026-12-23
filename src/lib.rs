@@ -73,6 +73,10 @@ mod exact;
 #[cfg(test)]
 extern crate self as x402_treazury;
 
+#[cfg(test)]
+#[path = "../tests/support/rpc_evidence.rs"]
+mod rpc_evidence;
+
 #[test]
 fn misspelled_child_selector_fails_even_on_successful_exit() {
     let output = std::process::Command::new(std::env::current_exe().unwrap())

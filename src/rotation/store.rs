@@ -2362,18 +2362,18 @@ fn apply_chain_view(
 ) -> Result<ChainPublication> {
     validate_chain_balances(tx, pool, view, store.evidence_namespace)?;
     apply_chain_resolutions(tx, pool, view, store.evidence_namespace)?;
-    let rows: Vec<(String, String, String)> = if complete {
-        tx.prepare("SELECT id,role,target FROM wallets WHERE pool_id=?1 ORDER BY sequence")?
-            .query_map([pool], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+    let rows: Vec<(String, String)> = if complete {
+        tx.prepare("SELECT id,role FROM wallets WHERE pool_id=?1 ORDER BY sequence")?
+            .query_map([pool], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?
     } else {
         view.balances
             .keys()
             .map(|wallet| {
                 tx.query_row(
-                    "SELECT id,role,target FROM wallets WHERE pool_id=?1 AND id=?2",
+                    "SELECT id,role FROM wallets WHERE pool_id=?1 AND id=?2",
                     params![pool, wallet],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
             })
             .collect::<rusqlite::Result<_>>()?
@@ -2387,20 +2387,12 @@ fn validate_chain_balances(
     view: &super::base::ChainView,
     namespace: Uuid,
 ) -> Result<()> {
-    #[cfg(not(test))]
     ensure!(
         view.observations.len() == view.balances.len()
             && view.balance_certificates.len() == view.balances.len()
             && view.resolution_certificates.len() == view.resolutions.len(),
         "missing verified evidence certificates"
     );
-    if !view.observations.is_empty() {
-        ensure!(
-            view.observations.len() == view.balances.len()
-                && view.balance_certificates.len() == view.observations.len(),
-            "missing verified balance certificates"
-        );
-    }
     for (wallet, observation) in &view.observations {
         observation.validate()?;
         let certificate = view
@@ -2459,19 +2451,17 @@ fn apply_chain_resolutions(
             super::base::AuthorizationOutcome::Used => "USED",
             super::base::AuthorizationOutcome::ExpiredUnused => "EXPIRED_UNUSED",
         };
-        let support = view
+        let certificate = view
             .resolution_certificates
             .get(id)
-            .map(|certificate| {
-                ensure!(
-                    certificate.anchor() == anchor
-                        && certificate.outcome() == &resolution.outcome
-                        && certificate.block_time() == resolution.block_time,
-                    "resolution_certificate_binding_mismatch"
-                );
-                evidence::check_resolution(tx, namespace, certificate)
-            })
-            .transpose()?;
+            .context("missing verified resolution certificate")?;
+        ensure!(
+            certificate.anchor() == anchor
+                && certificate.outcome() == &resolution.outcome
+                && certificate.block_time() == resolution.block_time,
+            "resolution_certificate_binding_mismatch"
+        );
+        let support = evidence::check_resolution(tx, namespace, certificate)?;
         let changed = tx.execute("UPDATE payment_attempts SET state='RESOLVED' WHERE id=?1 AND pool_id=?2 AND state='POSSIBLY_SUBMITTED'",params![id,pool])?;
         if changed == 1 {
             let wallet: String = tx.query_row(
@@ -2481,9 +2471,7 @@ fn apply_chain_resolutions(
             )?;
             tx.execute("INSERT INTO payment_resolutions(attempt_id,outcome,height,hash,block_time,support) VALUES(?1,?2,?3,?4,?5,?6)",
                 params![id,outcome,i64::try_from(anchor.height)?,anchor.hash,i64::try_from(resolution.block_time)?,support])?;
-            if support.is_some() {
-                evidence::advance_checkpoint(tx, &wallet, anchor, outcome == "USED")?;
-            }
+            evidence::advance_checkpoint(tx, &wallet, anchor, outcome == "USED")?;
         }
     }
     Ok(())
@@ -2496,11 +2484,11 @@ fn publish_chain_balances(
     store: &Store,
     balance_mode: ScopedBalance,
     retirement: Option<&std::collections::BTreeSet<String>>,
-    rows: &[(String, String, String)],
+    rows: &[(String, String)],
 ) -> Result<ChainPublication> {
     let mut depleted = ChainPublication::default();
     let track_restoration = store.has_group_health_incident(pool);
-    for (id, role, _target) in rows {
+    for (id, role) in rows {
         let Some(balance) = view.balances.get(id) else {
             ensure!(role == "RETIRED", "incomplete Base view");
             continue;
@@ -2569,50 +2557,6 @@ fn publish_chain_balances(
                     amount(&tolerance)?,
                 ));
             }
-        }
-        #[cfg(test)]
-        if view.balance_certificates.is_empty()
-            && role == "ALLOCATED"
-            && *balance >= amount(_target)?
-        {
-            // Legacy unsigned unit views exercise role mechanics only. Production
-            // reaches readiness exclusively through the verified branch above.
-            let address: String =
-                tx.query_row("SELECT address FROM wallets WHERE id=?1", [id], |r| {
-                    r.get(0)
-                })?;
-            let point = super::base::evidence::BalancePoint {
-                anchor: super::base::Anchor {
-                    height: view.anchor.height,
-                    hash: format!("0x{:064x}", view.anchor.height),
-                },
-                amount: *balance,
-            };
-            let support = evidence::BalanceSupport {
-                checkpoint: None,
-                observation: super::base::evidence::BalanceObservation {
-                    wallet: id.clone(),
-                    address,
-                    network: "eip155:8453".into(),
-                    asset: crate::payment::USDC.into(),
-                    endpoint: "a".repeat(64),
-                    confirmed: point.clone(),
-                    latest: super::base::evidence::BalancePoint {
-                        anchor: super::base::Anchor {
-                            height: view.anchor.height + 1,
-                            hash: format!("0x{:064x}", view.anchor.height + 1),
-                        },
-                        amount: point.amount,
-                    },
-                    confirmations: 1,
-                },
-            };
-            depleted.reserve_became_ready |= funding::publish_observed_credit(
-                tx,
-                id,
-                support.observation.available(),
-                &store.funding_changes,
-            )?;
         }
     }
     Ok(depleted)

@@ -355,6 +355,33 @@ fn publication_rows(store: &Store) -> Vec<Vec<Vec<rusqlite::types::Value>>> {
 }
 
 #[tokio::test]
+async fn unsigned_publication_cannot_change_balances_claims_roles_or_resolutions() {
+    for missing_balance in [true, false] {
+        let mut fixture = Fixture::new().await;
+        fixture.chain.lock().unwrap().1 = 1_000_000;
+        fixture.authorization();
+        let query = fixture.store.chain_query(&fixture.pool).unwrap();
+        let mut view = fixture.rpc.view(query).await.unwrap();
+        assert_eq!(view.resolution_certificates.len(), 1);
+        assert_eq!(view.balance_certificates.len(), 2);
+        if missing_balance {
+            view.balance_certificates.clear();
+            view.observations.clear();
+        } else {
+            view.resolution_certificates.clear();
+        }
+        let before = publication_rows(&fixture.store);
+        assert!(
+            fixture
+                .store
+                .publish_scoped_evidence(&fixture.pool, view)
+                .is_err()
+        );
+        assert_eq!(publication_rows(&fixture.store), before);
+    }
+}
+
+#[tokio::test]
 async fn publication_rolls_back_resolution_and_first_balance_after_late_failure() {
     let mut fixture = Fixture::new().await;
     fixture.chain.lock().unwrap().1 = 1_000_000;

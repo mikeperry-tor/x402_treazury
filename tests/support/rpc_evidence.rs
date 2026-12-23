@@ -4,6 +4,15 @@ use std::collections::BTreeMap;
 use x402_treazury::rotation::base::{BaseRpc, ChainQuery, ChainView, now};
 
 pub async fn acquire(query: ChainQuery, amounts: BTreeMap<String, u64>, head: u64) -> ChainView {
+    acquire_with_used_nonce(query, amounts, head, None).await
+}
+
+pub async fn acquire_with_used_nonce(
+    query: ChainQuery,
+    amounts: BTreeMap<String, u64>,
+    head: u64,
+    used: Option<String>,
+) -> ChainView {
     use axum::{Json, Router, routing::post};
     use serde_json::{Value, json};
     let balances: BTreeMap<String, u64> = query
@@ -24,6 +33,7 @@ pub async fn acquire(query: ChainQuery, amounts: BTreeMap<String, u64>, head: u6
     let timestamp = now().unwrap();
     let app = Router::new().route("/",post(move |Json(request): Json<Value>| {
         let balances = balances.clone();
+        let used = used.clone();
         async move {
             let result = match request["method"].as_str().unwrap() {
                 "eth_chainId" => json!("0x2105"),
@@ -41,7 +51,7 @@ pub async fn acquire(query: ChainQuery, amounts: BTreeMap<String, u64>, head: u6
                         let address = format!("0x{}", &data[data.len()-40..])
                             .parse::<alloy_primitives::Address>().unwrap().to_string();
                         balances[&address]
-                    } else { 0 };
+                    } else { u64::from(used.as_ref().is_some_and(|nonce| data.ends_with(nonce.trim_start_matches("0x")))) };
                     json!(format!("0x{amount:064x}"))
                 },
                 other => panic!("unexpected mutation or unsupported fixture RPC: {other}"),
