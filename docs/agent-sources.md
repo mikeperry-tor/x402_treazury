@@ -350,8 +350,9 @@ x402_treazury sources remove --server toolbox --source NAME --config deployment.
 ```
 
 - `sources inspect`: works while `serve` is running (even when both management
-  flags are disabled) and lists persisted registrations, visible tool counts,
-  enabled status, and any load error without unlocking wallets. An invalid saved
+  flags are disabled) without unlocking wallets. It lists saved tools before
+  listener filtering and reports the stored `disabled` and `removed` fields.
+  Current availability can differ from this inventory. An invalid saved
   catalog reports `tools: null` and `tools_error: "saved_catalog_invalid"`
   without hiding sibling sources. A record that cannot be decoded or has an
   invalid ID or lifetime reports `saved_record_invalid` with its UUID when
