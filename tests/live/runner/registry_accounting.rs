@@ -2,14 +2,20 @@ use super::*;
 impl Registry {
     pub fn capture_accounting(&self, run: &str, session: &str, now: i64) -> Result<()> {
         self.validate_accounting_session(run, session, now)?;
-        let exists: bool = self.db.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE run=?1 AND kind='accounting_observed' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.session')=?2)",params![run,session],|r|r.get(0))?;
+        let exists = events::unique(
+            &self.db,
+            run,
+            "accounting_observed",
+            |e: &events::AccountingObserved| e.session == session,
+        )?
+        .is_some();
         ensure!(!exists, "duplicate accounting session");
         let state = self
             .root
             .parent()
             .context("registry state directory missing")?;
         let owner = files::lock(&state.join("owner.lock"))?;
-        let snapshot = x402_treazury::rotation::store::qualification_state_owned(state, &owner, x402_treazury::rotation::store::ExpectedIdentity::MustMatch(&self.manifest(run)?.treasury_id))?;
+        let snapshot = serde_json::to_value(x402_treazury::rotation::store::qualification_state_owned(state, &owner, x402_treazury::rotation::store::ExpectedIdentity::MustMatch(&self.manifest(run)?.treasury_id))?)?;
 
         let data = crate::accounting::capture(&snapshot)?;
         let attempts = self.source_attribution_rows(run)?;
@@ -39,9 +45,18 @@ impl Registry {
             !session.is_empty() && at >= 0,
             "invalid accounting session/time"
         );
-        let count:i64=self.db.query_row("SELECT COUNT(*) FROM events WHERE run=?1 AND kind='application_session' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.session')=?2 AND at<=?3",params![run,session,at],|r|r.get(0))?;
+        let count = events::count(&self.db, run, "application_session", |time, b: &Binding| {
+            b.session == session && b.run == run && time <= at
+        })?;
         ensure!(count == 1, "accounting lacks registered session");
-        let closed:i64=self.db.query_row("SELECT COUNT(*) FROM events WHERE run=?1 AND kind='child_finished' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.session')=?2 AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.success')=1 AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.forced_kill')=0 AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.valid_output')=1 AND at<=?3",params![run,session,at],|r|r.get(0))?;
+        let closed = events::count(
+            &self.db,
+            run,
+            "child_finished",
+            |time, e: &events::ChildFinished| {
+                e.session == session && e.success && !e.forced_kill && e.valid_output && time <= at
+            },
+        )?;
         ensure!(closed == 1, "accounting lacks clean owned child exit");
         Ok(())
     }

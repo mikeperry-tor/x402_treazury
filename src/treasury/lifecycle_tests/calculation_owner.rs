@@ -1153,7 +1153,7 @@ async fn accepted_managed_fixed_and_ranged_quotes_keep_original_authority_after_
             let operation = accepted.clone();
             let before = store
                 .call(move |s| {
-                    let state = s.qualification_state()?;
+                    let state = serde_json::json!(s.qualification_state()?);
                     assert_eq!(state["source_preparations"].as_array().unwrap().len(), 1);
                     assert_eq!(state["source_preparations"][0]["operation_id"], operation);
                     Ok((
@@ -1257,7 +1257,7 @@ async fn accepted_managed_fixed_and_ranged_quotes_keep_original_authority_after_
                 );
                 assert_eq!(s.operation(&job.operation_id)?.attempts, 0);
                 assert_eq!(s.operation(&job.operation_id)?.submission, "PREPARED");
-                let state = s.qualification_state()?;
+                let state = serde_json::json!(s.qualification_state()?);
                 assert_eq!(state["source_preparations"].as_array().unwrap().len(), 1);
                 assert_eq!(
                     state["source_preparations"][0]["preparation_sha256"],

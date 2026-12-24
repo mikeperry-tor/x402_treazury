@@ -447,7 +447,9 @@ async fn endpoint(
                         "admission_evidence_version":2,"ownership_evidence_version":1,
                         "payer_role":"ACTIVE","reserve_slot":null,"claim_generation":null,
                         "balance_evidence":{"schema_version":3,"estimate_atomic":null},
-                        "amount":"1","attempt_id":"attempt","pool":"pool","wallet":"w","generation":0
+                        "amount":"1","attempt_id":"attempt","pool":"pool","wallet":"w","generation":0,
+                        "address":"0x00","requirements_hash":"hash","pool_name":"pool","admitted_micros":1,
+                        "lifecycle":{"available":false,"reason":"status_observation_unavailable"}
                     })));
                     events.push(("application_receipt", json!({
                         "case":id,"session":session,"attempt_id":"attempt",
@@ -456,7 +458,7 @@ async fn endpoint(
                 }
                 events.push((
                     "application_finished",
-                    json!({"case":id,"session":session,"is_error":false,"finished_micros":2}),
+                    json!({"case":id,"session":session,"is_error":false,"elapsed_ms":0,"finished_micros":2}),
                 ));
                 for (kind, detail) in events {
                     db.execute(
@@ -779,7 +781,7 @@ async fn rotation_early_guards_preserve_attempted_state_and_reject_second_baseli
             let estimate =
                 x402_treazury::qualification::depletion_estimate(&observation, "10000", 1).unwrap();
             f.registry
-                .event(
+                .seed_observation(
                     &f.manifest.run_id,
                     "application_pool_observation",
                     &observation,

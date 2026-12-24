@@ -126,7 +126,10 @@ fn complete_lifecycle_matches_independent_baseline_fields_order_nulls_and_identi
     let before = store.db.total_changes();
     let actual = store.qualification_lifecycle().unwrap();
     assert_eq!(actual, expected);
-    assert_eq!(store.qualification_state().unwrap()["lifecycle"], expected);
+    assert_eq!(
+        serde_json::json!(store.qualification_state().unwrap())["lifecycle"],
+        expected
+    );
     assert_eq!(store.db.total_changes(), before);
     assert_eq!(
         keys(&actual),
@@ -536,7 +539,7 @@ fn funding_degraded_matches_between_status_and_narrow_lifecycle() {
         .find(|j| j.pool_id == pool)
         .unwrap();
     let check_parity = |store: &Store, expected: bool, label: &str| {
-        let full = store.qualification_state().unwrap()["lifecycle"].clone();
+        let full = serde_json::json!(store.qualification_state().unwrap())["lifecycle"].clone();
         let narrow = store.qualification_lifecycle().unwrap();
         let full_pool = full["pools"]
             .as_array()

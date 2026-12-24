@@ -877,7 +877,7 @@ mod tests {
             }],
         };
         store.accept_preparation("operation", None, 60, Some(manifest.clone()))?;
-        let before = store.qualification_state()?;
+        let before = serde_json::json!(store.qualification_state()?);
         assert_eq!(
             before["pending_source_operations"],
             serde_json::json!(["operation"])
@@ -915,7 +915,7 @@ mod tests {
             2
         );
         assert_eq!(store.prepared_inputs("operation")?, manifest.inputs);
-        let after = store.qualification_state()?;
+        let after = serde_json::json!(store.qualification_state()?);
         assert_eq!(
             before["source_preparations"][0]["preparation_sha256"],
             after["source_preparations"][0]["preparation_sha256"]

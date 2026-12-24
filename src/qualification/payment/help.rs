@@ -41,8 +41,7 @@ pub async fn record(
         let mut db=connection(&context.guard.binding)?;
         let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         context.require_claim(&tx)?;
-        let count:i64=tx.query_row("SELECT COUNT(*) FROM events WHERE run=?1 AND kind='application_help' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.case')=?2",
-            params![context.guard.binding.run,context.claim.case],|r|r.get(0))?;
+        let count=events::count(&tx,&context.guard.binding.run,"application_help",|_,e:&events::ApplicationHelp| e.case==context.claim.case)?;
         ensure!(count==if started {0} else {1},"duplicate/out-of-order help evidence; at most one start and completion per case");
         let event=json!({"case":context.claim.case,"session":context.guard.binding.session,"observed_micros":context.elapsed_micros(),"cache":cache,"result":detail});
         tx.execute("INSERT INTO events(run,kind,detail,at) VALUES(?1,'application_help',?2,?3)",params![context.guard.binding.run,event.to_string(),now()?])?;

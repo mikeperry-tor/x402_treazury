@@ -704,7 +704,7 @@ async fn run_private(
     )
     .unwrap();
     assert_eq!(
-        restored.qualification_state().unwrap()["payment_attempts"]
+        serde_json::json!(restored.qualification_state().unwrap())["payment_attempts"]
             .as_array()
             .unwrap()
             .len(),

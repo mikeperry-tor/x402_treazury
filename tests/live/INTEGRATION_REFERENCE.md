@@ -180,6 +180,13 @@ require `max_api_payment_usdc`, explicit job evidence, and preparation
 and archive lists in both the registry baseline and the Store snapshot.
 Original proposal amounts are reporting data. They grant no authority.
 
+The registry stores an event's kind separately from its JSON object. Claims
+keep the case ID and payments keep the attempt ID at the top level so the
+same unique indexes cover older and current rows. New preparation events
+store a `qualification` field. Historical records can contain the plain
+text `configuration_only` or `catalogs_prepared`. Readers preserve the
+original evidence and count charges across all runs.
+
 Use Git revision `46a550b5` for offline inspection of schema-1 registries,
 phase-only lifecycle reports, or older Tor exports. Keep the original
 evidence in place. Do not use historical reports as execution authority.
@@ -253,8 +260,15 @@ separate manifests against the same cumulative registry.
   preparation (still rejecting prepared or pending transactions and unresolved
   payments).
 - Positive-funding runs require `funding.auto_fund = true`, registry job
-  authority, and `--allow-funding`; selected pools require ready active and
-  standby wallets at fresh startup (or bootstrap in `treasury_only` mode).
+  authority, and `--allow-funding`. At fresh startup, each selected funded
+  pool needs an eligible payer and a `READY` wallet in each enabled slot.
+  A `READY` wallet can itself be the payer. For two-pool service, provide
+  an `ACTIVE` independent payer with enough funds for the service calls
+  so its first payment does not consume a replacement slot.
+  When the runner restarts the application within the same `funded_pools`
+  run, each selected pool still needs an eligible payer. Each enabled
+  reserve slot that lacks a ready wallet must hold a pending refill for
+  that pool under the run's original permit.
   Zero-job authority installs `--qualification-no-new-funding` regardless of
   `--allow-funding`.
 
@@ -380,11 +394,10 @@ target/release/examples/live_integration authorize-registry \
 Use production wallet commands (`wallet init`, `wallet addresses`,
 `wallet sync`, `wallet backup`, `wallet status`) before authorization.
 
-- **Starting modes:** `start.mode` supports `funded_pools` (verifies existing
-  pools have ready `ACTIVE` wallets and, for positive-funding selected pools,
-  `READY` wallets with no unresolved payments or conflicting source work) and
-  `treasury_only` (starts from empty pools and waits for production bootstrap
-  jobs). Unsigned runs use `start.mode = "funded_pools"` with `pools = []`,
+- **Starting modes:** `start.mode` supports `funded_pools` under the
+  [pool adoption rules](#funding-and-pool-adoption) and `treasury_only`,
+  which starts from empty pools and waits for production bootstrap jobs.
+  Unsigned runs use `start.mode = "funded_pools"` with `pools = []`,
   `total_test_budget_usdc = "0"`, and `unsigned = true` on every case,
   launching under `--qualification-unsigned` without funded EVM wallets.
 - **Preflight checks:** Verifies DB schema 23, treasury UUID, wallet key

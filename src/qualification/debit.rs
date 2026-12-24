@@ -4,7 +4,7 @@ use crate::rotation::{
     base::{BaseRpc, TransferExpectation, TransferProof},
     store::StoreHandle,
 };
-use rusqlite::OptionalExtension;
+use std::collections::BTreeMap;
 
 pub async fn reconcile_debit(base: &BaseRpc, store: &StoreHandle, pool: &str) -> Result<()> {
     let Some(guard) = active_guard().filter(|g| g.managed).cloned() else {
@@ -21,7 +21,7 @@ pub async fn reconcile_debit(base: &BaseRpc, store: &StoreHandle, pool: &str) ->
     let snapshot = store.call(|s| s.qualification_state()).await?;
     let binding = guard.binding.clone();
     let (candidate, expected) = tokio::task::spawn_blocking(move || {
-        let expected = checked_expectation(&binding, &candidate, &snapshot)?;
+        let expected = checked_expectation(&binding, &candidate, &serde_json::to_value(snapshot)?)?;
         Ok::<_, anyhow::Error>((candidate, expected))
     })
     .await??;
@@ -46,35 +46,68 @@ fn candidate(binding: &Binding, pool: &str) -> Result<Option<Candidate>> {
     let db = connection(binding)?;
     // One receipt per reconciliation pass. Oldest checked goes last, so a missing
     // receipt cannot indefinitely starve later payments in the same pool.
-    // Registry events mix JSON observations and plain-text preparation markers.
-    // SQLite can reorder predicates and simplify kind-based CASE expressions.
-    // Guard extraction with json_valid itself, but explicitly refuse malformed
-    // observations of relevant kinds so the guard cannot silently discard them.
-    let malformed: i64 = db.query_row(
-        "SELECT COUNT(*) FROM events WHERE run=?1 AND kind IN
-        ('application_payment','application_receipt','application_debit_verified','application_debit_check')
-        AND NOT json_valid(detail)", [&binding.run], |r| r.get(0))?;
-    ensure!(
-        malformed == 0,
-        "malformed structured payment observation; debit verification refused"
-    );
-    let query = format!("SELECT {},{} FROM events p JOIN events r ON r.run=p.run
-        AND r.kind='application_receipt'
-        AND json_extract(CASE WHEN json_valid(r.detail) THEN r.detail END,'$.case')=json_extract(CASE WHEN json_valid(p.detail) THEN p.detail END,'$.case')
-        AND json_extract(CASE WHEN json_valid(r.detail) THEN r.detail END,'$.attempt_id')=json_extract(CASE WHEN json_valid(p.detail) THEN p.detail END,'$.attempt_id')
-        WHERE p.run=?1 AND p.kind='application_payment' AND json_extract(CASE WHEN json_valid(p.detail) THEN p.detail END,'$.pool')=?2
-        AND json_extract(CASE WHEN json_valid(r.detail) THEN r.detail END,'$.receipt.classification')='seller_success'
-        AND NOT EXISTS(SELECT 1 FROM events v WHERE v.run=p.run AND v.kind='application_debit_verified'
-          AND json_extract(CASE WHEN json_valid(v.detail) THEN v.detail END,'$.attempt_id')=json_extract(CASE WHEN json_valid(p.detail) THEN p.detail END,'$.attempt_id'))", crate::qualification::document_column("p.detail"),crate::qualification::document_column("r.detail"));
-    let count: i64 = db.query_row(
-        &format!("SELECT COUNT(*) FROM ({query})"),
-        params![binding.run, pool],
-        |r| r.get(0),
+    let tx = db.unchecked_transaction()?;
+    let run = &binding.run;
+    let mut last = BTreeMap::new();
+    events::visit(
+        &tx,
+        run,
+        "application_debit_check",
+        |seq, _, e: events::ApplicationDebitCheck| {
+            last.insert(e.attempt_id, seq);
+            Ok(())
+        },
     )?;
-    ensure!(
-        count <= 10000,
-        "debit verification queue exceeds 10000 receipts"
-    );
+    let mut pending = BTreeMap::new();
+    events::visit(
+        &tx,
+        run,
+        "application_payment",
+        |seq, _, p: events::ApplicationPayment| {
+            if p.pool == pool {
+                let key = (*last.get(&p.attempt_id).unwrap_or(&0), seq);
+                ensure!(
+                    pending
+                        .insert(p.attempt_id.clone(), (key, p.case, seq))
+                        .is_none(),
+                    "duplicate payment attempt"
+                );
+            }
+            Ok(())
+        },
+    )?;
+    events::visit(
+        &tx,
+        run,
+        "application_debit_verified",
+        |_, _, e: events::ApplicationDebitCheck| {
+            pending.remove(&e.attempt_id);
+            Ok(())
+        },
+    )?;
+    let mut best = None;
+    let mut count = 0;
+    events::visit(
+        &tx,
+        run,
+        "application_receipt",
+        |seq, _, r: events::ApplicationReceipt| {
+            if let Some((key, case, payment)) = pending.get(&r.attempt_id)
+                && r.case == *case
+                && r.receipt["classification"] == "seller_success"
+            {
+                count += 1;
+                ensure!(
+                    count <= 10000,
+                    "debit verification queue exceeds 10000 receipts"
+                );
+                best = Some(best.map_or((*key, *payment, seq), |old| {
+                    std::cmp::min(old, (*key, *payment, seq))
+                }));
+            }
+            Ok(())
+        },
+    )?;
     if count > 1 {
         tracing::info!(
             pending_receipts = count,
@@ -82,14 +115,20 @@ fn candidate(binding: &Binding, pool: &str) -> Result<Option<Candidate>> {
             "qualification debit verification backlog; remaining receipts stay queued for later reconciliation passes"
         );
     }
-    let row: Option<(String,String)> = db.query_row(
-        &format!("{query} ORDER BY COALESCE((SELECT MAX(c.seq) FROM events c WHERE c.run=p.run
-          AND c.kind='application_debit_check' AND json_extract(CASE WHEN json_valid(c.detail) THEN c.detail END,'$.attempt_id')=json_extract(CASE WHEN json_valid(p.detail) THEN p.detail END,'$.attempt_id')),0),p.seq LIMIT 1"),
-        params![binding.run,pool], |r| Ok((crate::qualification::row_document(r,0)?,crate::qualification::row_document(r,1)?))).optional()?;
-    row.map(|(payment, receipt)| {
+    let load = |seq: i64| {
+        bounded(tx.query_row(
+            &format!(
+                "SELECT {} FROM events WHERE seq=?1",
+                document_column("detail")
+            ),
+            [seq],
+            |r| row_document(r, 0),
+        )?)
+    };
+    best.map(|(_, payment, receipt)| {
         Ok(Candidate {
-            payment: bounded(payment)?,
-            receipt: bounded(receipt)?,
+            payment: load(payment)?,
+            receipt: load(receipt)?,
         })
     })
     .transpose()
@@ -236,8 +275,11 @@ fn record(binding: &Binding, candidate: &Candidate, result: Check) -> Result<()>
         params![binding.run, event.to_string(), now()?],
     )?;
     if let Some(proof) = proof {
-        let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE run=?1 AND kind='application_debit_verified' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.attempt_id')=?2)",
-            params![binding.run,event["attempt_id"].as_str()], |r|r.get(0))?;
+        let exists = events::debit_verified(
+            &tx,
+            &binding.run,
+            event["attempt_id"].as_str().context("missing attempt")?,
+        )?;
         if !exists {
             event["proof"] = serde_json::to_value(proof)?;
             tx.execute("INSERT INTO events(run,kind,detail,at) VALUES(?1,'application_debit_verified',?2,?3)",
@@ -253,7 +295,7 @@ mod tests {
     use super::*;
     fn add(db: &Connection, id: &str, session: &str) -> Value {
         let payment = json!({"case":id,"attempt_id":id,"session":session,"pool":"pool","wallet":"w","generation":0,
-            "amount":"7","address":format!("0x{:040x}",1),"requirements_hash":"requirements"});
+            "amount":"7","address":format!("0x{:040x}",1),"requirements_hash":"requirements","pool_name":"pool","stage":"signed_admission_pending","admitted_micros":1,"admission_evidence_version":2,"ownership_evidence_version":1,"payer_role":"ACTIVE","reserve_slot":null,"claim_generation":null,"balance_evidence":{"schema_version":3,"estimate_atomic":null},"lifecycle":{"available":false,"reason":"status_observation_unavailable"}});
         let receipt = json!({"case":id,"attempt_id":id,"session":session,
             "receipt":{"classification":"seller_success","network":"eip155:8453","transaction":format!("0x{:064x}",2)}});
         for (kind, event) in [
@@ -406,7 +448,7 @@ mod tests {
     #[test]
     fn pending_receipts_do_not_starve_others_and_verified_records_are_idempotent() {
         let (_dir, guard, db) = super::super::tests::fixture();
-        // Production `prepared` markers contain raw digests, not JSON. Include
+        // Legacy registries include plain-text preparation markers. Include
         // unrelated malformed prose and real indexes so query planning cannot
         // accidentally hide a join-order dependency in the regression.
         db.execute_batch(

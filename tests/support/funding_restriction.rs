@@ -593,16 +593,18 @@ fn uncertain_preparation_keeps_the_same_operation_and_permit_after_restart() {
 #[test]
 fn qualification_snapshot_accepts_parent_alias_but_refuses_database_symlink() {
     let (dir, store, _) = fixture();
-    let expected = store.qualification_state().unwrap();
+    let expected = serde_json::json!(store.qualification_state().unwrap());
     drop(store);
     let aliases = tempfile::tempdir().unwrap();
     std::os::unix::fs::symlink(dir.path(), aliases.path().join("parent")).unwrap();
     assert_eq!(
-        qualification_state(
-            &aliases.path().join("parent/state"),
-            crate::rotation::store::ExpectedIdentity::Unbound
-        )
-        .unwrap(),
+        serde_json::json!(
+            qualification_state(
+                &aliases.path().join("parent/state"),
+                crate::rotation::store::ExpectedIdentity::Unbound
+            )
+            .unwrap()
+        ),
         expected
     );
     let database = dir.path().join("state/state.sqlite");

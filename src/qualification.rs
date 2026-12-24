@@ -37,7 +37,10 @@ use std::{
 pub const LIMIT: usize = 16 * 1024 * 1024;
 static ACTIVE: OnceLock<Session> = OnceLock::new();
 
+pub mod archive;
 pub mod contract;
+pub mod events;
+pub mod state;
 pub(crate) fn inputs() -> Option<&'static contract::QualificationInputs> {
     ACTIVE.get().map(|session| &session.inputs)
 }
@@ -110,7 +113,7 @@ pub fn failure_category(error: &anyhow::Error) -> FailureCategory {
     }
     FailureCategory::Other
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Binding {
     pub version: u32,
@@ -207,9 +210,11 @@ fn session_authority(db: &Connection, binding: &Binding, at: i64) -> Result<(Val
         at < binding.expires_at,
         "qualification start authority expired"
     );
-    let registered:String=db.query_row(&format!("SELECT {} FROM events WHERE run=?1 AND kind='application_session' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.session')=?2 ORDER BY seq DESC LIMIT 1", document_column("detail")),params![binding.run,binding.session],|r|row_document(r,0))?;
+    let registered = events::unique::<Binding>(db, &binding.run, "application_session", |b| {
+        b.session == binding.session
+    })?;
     ensure!(
-        bounded(registered)? == serde_json::to_value(binding)?,
+        registered.as_ref() == Some(binding),
         "qualification session binding differs from registry"
     );
     let (raw, digest): (String, String) = db.query_row(

@@ -2,7 +2,7 @@ use super::*;
 use std::collections::BTreeMap;
 pub(super) fn capture(state: &Path, treasury: &str) -> Result<(files::Ownership, Value)> {
     let owner = files::lock(&state.join("owner.lock"))?;
-    let mut snapshot = x402_treazury::rotation::store::qualification_state_owned(state, &owner, x402_treazury::rotation::store::ExpectedIdentity::MustMatch(treasury))?;
+    let mut snapshot = serde_json::to_value(x402_treazury::rotation::store::qualification_state_owned(state, &owner, x402_treazury::rotation::store::ExpectedIdentity::MustMatch(treasury))?)?;
 
     let mut hashes = BTreeMap::new();
     let mut locks = vec![];

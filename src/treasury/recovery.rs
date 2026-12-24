@@ -1339,7 +1339,7 @@ mod tests {
                     assert!(!facts.credit_needed() && !facts.status_needed());
                     assert!(facts.archived);
                     assert!(s.require_unstarted_preparation(&original).is_err());
-                    let report = s.qualification_state()?;
+                    let report = serde_json::json!(s.qualification_state()?);
                     assert!(
                         !report["pending_source_operations"]
                             .as_array()

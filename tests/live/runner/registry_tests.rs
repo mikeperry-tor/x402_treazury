@@ -282,7 +282,7 @@ fn authorization_revisions_preserve_baseline_and_charged_reservations() {
     );
     r.reserve_batch("test_run", "one", &["call".into()], 10)
         .unwrap();
-    r.event("test_run", "application_payment", &json!({"attempt_id":"held_authorization","amount":"20000"}), 10).unwrap();
+    r.seed_observation("test_run", "application_payment", &json!({"attempt_id":"held_authorization","amount":"20000"}), 10).unwrap();
     drop(r);
     // An explicit new authorization cannot erase consumption; duplicate authorization IDs fail.
     assert!(Registry::authorize(&f.state, &f.auth, 10).is_err());
@@ -609,7 +609,7 @@ fn exhausted_cumulative_budget_preserves_unstarted_paid_runs() {
 
     r.begin_execution("test_run", 3).unwrap();
     for (id, at) in [("test_run", 4), ("partial", 6)] {
-        r.event(
+        r.seed_observation(
             id,
             "application_payment",
             &json!({"case":"call","amount":"20000","attempt_id":id}),
@@ -720,7 +720,7 @@ fn managed_application_report_distinguishes_admission_from_settlement_and_refuse
             .reserve_batch("test_run", "batch", &["call".into()], 10)
             .unwrap();
         registry.dispatching("test_run", "call").unwrap();
-        registry.event("test_run", "application_claim", &json!({"case":"call","session":"session","server":"main","source":"api","tool":"api_read","mode":"managed","started_micros":0}), 10).unwrap();
+        registry.seed_observation("test_run", "application_claim", &json!({"case":"call","session":"session","server":"main","source":"api","tool":"api_read","mode":"managed","started_micros":0}), 10).unwrap();
         let mut event = json!({"case":"call","session":"session","stage":"signed_admission_pending","admission_evidence_version":2,"ownership_evidence_version":1,"payer_role":"ACTIVE","reserve_slot":null,"claim_generation":null,"balance_evidence":{"schema_version":3,"estimate_atomic":null},"amount":"1","attempt_id":"attempt"});
         if version == 0 {
             event["stage"] = json!("admitted_before_signing");
@@ -732,7 +732,7 @@ fn managed_application_report_distinguishes_admission_from_settlement_and_refuse
             event["admission_evidence_version"] = json!(version);
         }
         registry
-            .event("test_run", "application_payment", &event, 10)
+            .seed_observation("test_run", "application_payment", &event, 10)
             .unwrap();
         if version != 2 {
             assert!(registry.application_evidence("test_run").is_err());
@@ -742,7 +742,7 @@ fn managed_application_report_distinguishes_admission_from_settlement_and_refuse
         assert_eq!(evidence["payment_attempts_correlated"], 1);
         assert!(evidence["scope"].as_str().unwrap().contains("settlement"));
         registry
-            .event("test_run", "application_payment", &event, 10)
+            .seed_observation("test_run", "application_payment", &event, 10)
             .unwrap();
         assert!(registry.application_evidence("test_run").is_err());
     }
@@ -795,15 +795,15 @@ fn settlement_observation_requires_canonical_reason_or_drained_unsigned_evidence
         r.reserve_batch("test_run", "batch", &["call".into()], 10)
             .unwrap();
         r.dispatching("test_run", "call").unwrap();
-        r.event("test_run", "application_claim", &json!({"case":"call","session":"session","server":"main","source":"api","tool":"api_read","mode":"managed","started_micros":0}), 10).unwrap();
-        r.event(
+        r.seed_observation("test_run", "application_claim", &json!({"case":"call","session":"session","server":"main","source":"api","tool":"api_read","mode":"managed","started_micros":0}), 10).unwrap();
+        r.seed_observation(
             "test_run",
             "application_finished",
-            &json!({"case":"call","session":"session","is_error":false,"finished_micros":1}),
+            &json!({"case":"call","session":"session","is_error":false,"elapsed_ms":0,"finished_micros":1}),
             10,
         )
         .unwrap();
-        r.event("test_run", "application_payment", &json!({"case":"call","session":"session","stage":"signed_admission_pending","admission_evidence_version":2,"ownership_evidence_version":1,"payer_role":"ACTIVE","reserve_slot":null,"claim_generation":null,"balance_evidence":{"schema_version":3,"estimate_atomic":null},"amount":"1","attempt_id":"attempt","pool":"p","wallet":"w","generation":0}), 10).unwrap();
+        r.seed_observation("test_run", "application_payment", &json!({"case":"call","session":"session","admitted_micros":0,"pool_name":"pool","requirements_hash":"hash","lifecycle":{"available":false,"reason":"status_observation_unavailable"},"address":"fixture","stage":"signed_admission_pending","admission_evidence_version":2,"ownership_evidence_version":1,"payer_role":"ACTIVE","reserve_slot":null,"claim_generation":null,"balance_evidence":{"schema_version":3,"estimate_atomic":null},"amount":"1","attempt_id":"attempt","pool":"p","wallet":"w","generation":0}), 10).unwrap();
         r.finish_managed("test_run", "call", Some(EMPTY_MCP_SUCCESS), true)
             .unwrap();
         let mut snapshot = json!({"treasury_status":{"treasury_id":f.manifest.treasury_id},"payment_attempts":[],"payment_resolutions":[]});
@@ -844,18 +844,18 @@ fn later_success_never_hides_an_earlier_pending_authorization() {
         r.reserve_batch("test_run", "batch", &["call".into()], 10)
             .unwrap();
         r.dispatching("test_run", "call").unwrap();
-        r.event("test_run","application_claim",&json!({"case":"call","session":"s","server":"main","source":"api","tool":"api_read","mode":"managed","started_micros":0}),10).unwrap();
-        r.event(
+        r.seed_observation("test_run","application_claim",&json!({"case":"call","session":"s","server":"main","source":"api","tool":"api_read","mode":"managed","started_micros":0}),10).unwrap();
+        r.seed_observation(
             "test_run",
             "application_finished",
-            &json!({"case":"call","session":"s","is_error":false,"finished_micros":1}),
+            &json!({"case":"call","session":"s","is_error":false,"elapsed_ms":0,"finished_micros":1}),
             10,
         )
         .unwrap();
         let mut attempts = Vec::new();
         let mut resolutions = Vec::new();
         for (id, outcome) in [("a", earlier), ("b", Some("USED"))] {
-            r.event("test_run","application_payment",&json!({"case":"call","session":"s","stage":"signed_admission_pending","admission_evidence_version":2,"ownership_evidence_version":1,"payer_role":"ACTIVE","reserve_slot":null,"claim_generation":null,"balance_evidence":{"schema_version":3,"estimate_atomic":null},"amount":"1","address":format!("0x{:040x}",1),"attempt_id":id,"pool":"p","wallet":id,"generation":0}),10).unwrap();
+            r.seed_observation("test_run","application_payment",&json!({"case":"call","session":"s","admitted_micros":0,"pool_name":"pool","requirements_hash":"hash","lifecycle":{"available":false,"reason":"status_observation_unavailable"},"stage":"signed_admission_pending","admission_evidence_version":2,"ownership_evidence_version":1,"payer_role":"ACTIVE","reserve_slot":null,"claim_generation":null,"balance_evidence":{"schema_version":3,"estimate_atomic":null},"amount":"1","address":format!("0x{:040x}",1),"attempt_id":id,"pool":"p","wallet":id,"generation":0}),10).unwrap();
             attempts.push(json!({"id":id,"pool":"p","wallet":id,"generation":0,"amount":"1","state":if outcome.is_some(){"RESOLVED"}else{"POSSIBLY_SUBMITTED"}}));
             if let Some(outcome) = outcome {
                 resolutions.push(json!({"attempt_id":id,"outcome":outcome,"height":12,"hash":"block","block_time":100}));
@@ -880,7 +880,7 @@ fn later_success_never_hides_an_earlier_pending_authorization() {
         let transaction = format!("0x{:064x}", 2);
         let receipt = json!({"case":"call","session":"s","attempt_id":"b","receipt":{
             "classification":"seller_success","network":"eip155:8453","transaction":transaction,"payer":payer}});
-        r.event("test_run", "application_receipt", &receipt, 12)
+        r.seed_observation("test_run", "application_receipt", &receipt, 12)
             .unwrap();
         let proof = json!({"case":"call","session":"s","attempt_id":"b","status":"verified","proof":{
             "transaction":transaction,"block_height":42,"block_hash":format!("0x{:064x}",4),
@@ -900,10 +900,10 @@ fn seller_receipts_are_correlated_but_never_promoted_to_chain_evidence() {
         .unwrap();
     r.dispatching("test_run", "call").unwrap();
     let payer = format!("0x{:040x}", 1);
-    r.event("test_run","application_claim",&json!({"case":"call","session":"s","server":"main","source":"api","tool":"api_read","mode":"managed","started_micros":0}),10).unwrap();
-    r.event("test_run","application_payment",&json!({"case":"call","session":"s","stage":"signed_admission_pending","admission_evidence_version":2,"ownership_evidence_version":1,"payer_role":"ACTIVE","reserve_slot":null,"claim_generation":null,"balance_evidence":{"schema_version":3,"estimate_atomic":null},"amount":"1","attempt_id":"a","address":payer}),10).unwrap();
+    r.seed_observation("test_run","application_claim",&json!({"case":"call","session":"s","server":"main","source":"api","tool":"api_read","mode":"managed","started_micros":0}),10).unwrap();
+    r.seed_observation("test_run","application_payment",&json!({"case":"call","session":"s","admitted_micros":0,"pool_name":"pool","requirements_hash":"hash","lifecycle":{"available":false,"reason":"status_observation_unavailable"},"pool":"fixture","wallet":"fixture","generation":0,"stage":"signed_admission_pending","admission_evidence_version":2,"ownership_evidence_version":1,"payer_role":"ACTIVE","reserve_slot":null,"claim_generation":null,"balance_evidence":{"schema_version":3,"estimate_atomic":null},"amount":"1","attempt_id":"a","address":payer}),10).unwrap();
     let receipt = json!({"case":"call","session":"s","attempt_id":"a","receipt":{"classification":"seller_success","network":"eip155:8453","transaction":format!("0x{:064x}",2),"payer":payer}});
-    r.event("test_run", "application_receipt", &receipt, 10)
+    r.seed_observation("test_run", "application_receipt", &receipt, 10)
         .unwrap();
     let evidence = r.application_evidence("test_run").unwrap();
     assert_eq!(evidence["seller_receipts"]["recorded"], 1);
@@ -925,7 +925,7 @@ fn seller_receipts_are_correlated_but_never_promoted_to_chain_evidence() {
             .is_err()
     );
     assert_eq!(r.report(Some("test_run"), 10).unwrap(), before);
-    r.record_receipt_observations("test_run", std::slice::from_ref(&proof), 10)
+    r.record_receipt_observations("test_run", &[proof.clone(),proof.clone()], 10)
         .unwrap();
     let after = r.report(Some("test_run"), 10).unwrap();
     r.record_receipt_observations("test_run", std::slice::from_ref(&proof), 11)
@@ -934,19 +934,19 @@ fn seller_receipts_are_correlated_but_never_promoted_to_chain_evidence() {
     assert_eq!(reserved(&r), 20000);
     assert_eq!(before["cases"], after["cases"]);
     assert_eq!(r.verified_debits("test_run").unwrap().len(), 1);
-    let mut earlier = json!({"case":"call","session":"s","stage":"signed_admission_pending","admission_evidence_version":2,"ownership_evidence_version":1,"payer_role":"ACTIVE","reserve_slot":null,"claim_generation":null,"balance_evidence":{"schema_version":3,"estimate_atomic":null},"amount":"1","attempt_id":"earlier","address":payer});
-    r.event("test_run", "application_payment", &earlier, 10)
+    let mut earlier = json!({"case":"call","session":"s","admitted_micros":0,"pool_name":"pool","requirements_hash":"hash","lifecycle":{"available":false,"reason":"status_observation_unavailable"},"pool":"fixture","wallet":"fixture","generation":0,"stage":"signed_admission_pending","admission_evidence_version":2,"ownership_evidence_version":1,"payer_role":"ACTIVE","reserve_slot":null,"claim_generation":null,"balance_evidence":{"schema_version":3,"estimate_atomic":null},"amount":"1","attempt_id":"earlier","address":payer});
+    r.seed_observation("test_run", "application_payment", &earlier, 10)
         .unwrap();
     assert!(
         r.verified_debits("test_run").unwrap().is_empty(),
         "later debit cannot hide unresolved earlier charge"
     );
     let observed = json!({"case":"call","attempts":[{"attempt_id":"earlier","resolution":{"attempt_id":"earlier","outcome":"EXPIRED_UNUSED","height":42,"hash":format!("0x{:064x}",4),"block_time":1000}}]});
-    r.event("test_run", "payment_observed", &observed, 10)
+    r.seed_observation("test_run", "payment_observed", &observed, 10)
         .unwrap();
     assert_eq!(r.verified_debits("test_run").unwrap().len(), 1);
     earlier["attempt_id"] = json!("unknown");
-    r.event("test_run", "application_payment", &earlier, 10)
+    r.seed_observation("test_run", "application_payment", &earlier, 10)
         .unwrap();
     assert!(r.verified_debits("test_run").unwrap().is_empty());
     let db = rusqlite::Connection::open(f.state.join("live-integration/registry.sqlite")).unwrap();
@@ -965,7 +965,7 @@ fn seller_receipts_are_correlated_but_never_promoted_to_chain_evidence() {
         [receipt.to_string()],
     )
     .unwrap();
-    r.event("test_run", "application_receipt", &receipt, 10)
+    r.seed_observation("test_run", "application_receipt", &receipt, 10)
         .unwrap();
     assert!(r.application_evidence("test_run").is_err());
 }
@@ -1089,7 +1089,7 @@ fn rotation_boundary_durably_skips_only_unused_tail_without_refunding_attempts()
     r.reserve_batch(run, "service_batch", &["service".into()], 11)
         .unwrap();
     assert_eq!(reserved(&r), 40000);
-    r.event(run, "application_claim", &json!({"case":"extra"}), 12)
+    r.seed_observation(run, "application_claim", &json!({"case":"extra"}), 12)
         .unwrap();
     assert!(r.validated_skips(run).is_err());
     assert!(r.report(None, 12).is_err());
@@ -1236,7 +1236,7 @@ fn pool_observation_requests_are_single_pending_and_responses_are_correlated() {
         config_sha256: "fixture".into(),
         expires_at: 100,
     };
-    r.event(
+    r.seed_observation(
         run,
         "application_session",
         &serde_json::to_value(binding).unwrap(),
@@ -1252,8 +1252,8 @@ fn pool_observation_requests_are_single_pending_and_responses_are_correlated() {
     assert!(r.pool_observation(run, &request).unwrap().is_none());
     assert!(r.request_pool_observation(run, "p", "pool", 11).is_err());
     let response = json!({"request":request,"pool":"p","pool_name":"pool","session":"session",
-        "query_started_micros":10,"observed_micros":20,"state":{"treasury_id":f.manifest.treasury_id}});
-    r.event(run, "application_pool_observation", &response, 12)
+        "query_started_micros":10,"observed_micros":20,"balances":{},"state":{"treasury_id":f.manifest.treasury_id}});
+    r.seed_observation(run, "application_pool_observation", &response, 12)
         .unwrap();
     assert_eq!(
         r.pool_observation(run, &request).unwrap().unwrap(),
@@ -1288,10 +1288,10 @@ fn pool_observation_requests_are_single_pending_and_responses_are_correlated() {
     let mut wrong = response.clone();
     wrong["request"] = json!(next);
     wrong["session"] = json!("stale_session");
-    r.event(run, "application_pool_observation", &wrong, 14)
+    r.seed_observation(run, "application_pool_observation", &wrong, 14)
         .unwrap();
     assert!(r.pool_observation(run, &next).is_err());
-    r.event(run, "application_pool_observation", &response, 15)
+    r.seed_observation(run, "application_pool_observation", &response, 15)
         .unwrap();
     assert!(r.pool_observation(run, &request).is_err());
 }
@@ -1303,13 +1303,13 @@ fn accounting_capture_requires_clean_session_and_exclusive_owner_and_survives_re
     f.prepare(&mut r);
     let run = &f.manifest.run_id;
     assert!(r.capture_accounting(run, "session", 10).is_err());
-    r.event(run, "application_session", &json!({"session":"session"}), 3)
+    r.seed_observation(run, "application_session", &json!({"version":1,"run":run,"registry":"fixture","pin_digest":"fixture","config_sha256":"fixture","expires_at":100,"session":"session"}), 3)
         .unwrap();
     assert!(r.capture_accounting(run, "session", 10).is_err());
-    r.event(
+    r.seed_observation(
         run,
         "child_finished",
-        &json!({"session":"session","success":true,"forced_kill":false,"valid_output":true}),
+        &json!({"session":"session","pid":1,"reason":"finished","exit_code":0,"success":true,"forced_kill":false,"valid_output":true}),
         8,
     )
     .unwrap();
@@ -1359,12 +1359,12 @@ fn source_attribution_is_bound_to_run_and_frozen_at_capture() {
         )
         .unwrap();
     }
-    r.event(&run, "application_session", &json!({"session":"s"}), 3)
+    r.seed_observation(&run, "application_session", &json!({"version":1,"run":run,"registry":"fixture","pin_digest":"fixture","config_sha256":"fixture","expires_at":100,"session":"s"}), 3)
         .unwrap();
-    r.event(
+    r.seed_observation(
         &run,
         "child_finished",
-        &json!({"session":"s","success":true,"forced_kill":false,"valid_output":true}),
+        &json!({"session":"s","pid":1,"reason":"finished","exit_code":0,"success":true,"forced_kill":false,"valid_output":true}),
         4,
     )
     .unwrap();
@@ -1512,7 +1512,7 @@ fn readonly_open_and_baseline_capture_recover_hot_rollback_journals_privately() 
     let owner = files::lock(&wallet_copy.join("owner.lock"))?;
     let snapshot =
         x402_treazury::rotation::store::qualification_state_owned(&wallet_copy,&owner,x402_treazury::rotation::store::ExpectedIdentity::Unbound)?;
-    assert_eq!(snapshot["treasury_status"]["treasury_id"], f.auth.treasury_id);
+    assert_eq!(snapshot.treasury_status.treasury_id, f.auth.treasury_id);
     assert_eq!(
         x402_treazury::rotation::store::status_owned(&wallet_copy,&owner,x402_treazury::rotation::store::ExpectedIdentity::Unbound)?.treasury_id,
         f.auth.treasury_id
@@ -1568,18 +1568,18 @@ fn concurrency_dependency_requires_overlap_in_each_batch() {
             for id in batch {
                 r.dispatching("test_run", &id).unwrap();
                 let start = if !overlap && id == "last" { 2 } else { 0 };
-                r.event("test_run","application_claim",&json!({"case":id,"session":"s","server":"main","source":"api","tool":"api_read","mode":"unsigned","started_micros":start}),10).unwrap();
-                r.event(
+                r.seed_observation("test_run","application_claim",&json!({"case":id,"session":"s","server":"main","source":"api","tool":"api_read","mode":"unsigned","started_micros":start}),10).unwrap();
+                r.seed_observation(
                     "test_run",
                     "application_finished",
-                    &json!({"case":id,"session":"s","finished_micros":start+2,"is_error":false}),
+                    &json!({"case":id,"session":"s","elapsed_ms":0,"finished_micros":start+2,"is_error":false}),
                     10,
                 )
                 .unwrap();
                 r.event(
                     "test_run",
                     "mcp_finished",
-                    &json!({"case":id,"mcp_started_ms":0,"mcp_finished_ms":1}),
+                    &json!({"case":id,"mcp_started_ms":0,"mcp_finished_ms":1,"scope":"fixture"}),
                     10,
                 )
                 .unwrap();
@@ -1635,7 +1635,7 @@ fn reliability_dependency_requires_the_earlier_dispatch_only() {
     )
     .unwrap();
     assert_scenario_dependency(&mut r, false);
-    r.event(
+    r.seed_observation(
         "test_run",
         "mcp_dispatch_intent",
         &json!({"case":"call"}),
@@ -1700,4 +1700,23 @@ fn dispatch_first(f: &Fixture) -> Registry {
         .unwrap();
     r.dispatching("test_run", "call").unwrap();
     r
+}
+
+#[test]
+fn current_flat_events_share_uniqueness_with_existing_registry_rows() {
+    use x402_treazury::qualification::events::QualificationEvent;
+    let f=Fixture::new();
+    let mut r=f.open();
+    f.prepare(&mut r);
+    r.begin_execution("test_run",3).unwrap();
+    for (kind, legacy, current) in [
+        ("application_claim",json!({"case":"call","session":"old"}),json!({"case":"call","session":"new","server":"main","source":"api","tool":"read","mode":"managed","started_micros":0})),
+        ("application_payment",json!({"attempt_id":"attempt","amount":"1"}),json!({"attempt_id":"attempt","amount":"1","case":"call","session":"s","reserve_slot":null,"claim_generation":null,"pool":"p","pool_name":"pool","wallet":"w","generation":0,"address":"0x00","stage":"signed_admission_pending","requirements_hash":"hash","admission_evidence_version":2,"ownership_evidence_version":1,"payer_role":"ACTIVE","admitted_micros":1,"balance_evidence":{"schema_version":3,"estimate_atomic":null},"lifecycle":{"available":false,"reason":"status_observation_unavailable"}})),
+    ] {
+        let db=report_db(&f);
+        db.execute("INSERT INTO events(run,kind,detail,at) VALUES('test_run',?1,?2,4)",rusqlite::params![kind,legacy.to_string()]).unwrap();
+        let event=QualificationEvent::decode(kind,&current.to_string()).unwrap();
+        let error=db.execute("INSERT INTO events(run,kind,detail,at) VALUES('test_run',?1,?2,5)",rusqlite::params![event.kind(),serde_json::to_string(&event).unwrap()]).unwrap_err();
+        assert_eq!(error.sqlite_error_code(),Some(rusqlite::ErrorCode::ConstraintViolation));
+    }
 }
