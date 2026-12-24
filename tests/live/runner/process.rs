@@ -270,8 +270,16 @@ impl Process {
         Ok(self.child.try_wait()?.is_some())
     }
     pub async fn wait(
-        mut self,
+        self,
         timeout: Duration,
+        cleanup: Duration,
+        stop: CancellationToken,
+    ) -> Result<Evidence> {
+        self.wait_until(Instant::now() + timeout, cleanup, stop).await
+    }
+    pub async fn wait_until(
+        mut self,
+        deadline: Instant,
         cleanup: Duration,
         stop: CancellationToken,
     ) -> Result<Evidence> {
@@ -279,8 +287,11 @@ impl Process {
             biased;
             _ = self.fault.cancelled() => "output_failure",
             _ = stop.cancelled() => "cancelled",
-            _ = tokio::time::sleep(timeout) => "deadline",
-            result = self.child.wait() => { result?; "exited" },
+            _ = tokio::time::sleep_until(deadline) => "deadline",
+            result = self.child.wait() => {
+                result?;
+                if Instant::now() < deadline { "exited" } else { "deadline" }
+            },
         };
         self.shutdown(reason, cleanup).await
     }
@@ -520,6 +531,23 @@ mod tests {
             .await
             .unwrap()
     }
+    #[tokio::test]
+    async fn late_wait_does_not_restart_the_inspection_budget() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let stop = CancellationToken::new();
+        let mut child = Process::launch(Path::new("/bin/sh"), &["-c".into(), "exit 0".into()],
+            &BTreeMap::new(), dir.path(), 128, (&stop, None))?;
+        let deadline = Instant::now();
+        while !child.exited()? {
+            tokio::task::yield_now().await;
+        }
+        let evidence = child.wait_until(deadline, Duration::from_secs(2), stop).await?;
+        assert!(evidence.success);
+        assert_eq!(evidence.reason, "deadline");
+        assert!(!evidence.completed_in_time());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn bounded_output_and_minimal_environment_are_explicit() {
         let e = shell(

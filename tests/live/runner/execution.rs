@@ -26,7 +26,7 @@ mod restart;
 mod rotation;
 #[path = "execution_session.rs"]
 mod session;
-fn now() -> Result<i64> {
+pub(crate) fn now() -> Result<i64> {
     Ok(i64::try_from(x402_treazury::rotation::base::now()?)?)
 }
 

@@ -289,13 +289,7 @@ async fn execute(command: Command) -> Result<u8> {
             if input.network.tor_mode == manifest::TorMode::Owned {
                 return tor::session::prepare(&state_dir, &input).await;
             }
-            let mut registry = registry::Registry::open(&state_dir, false)?;
-            let (plan, pins) = preparation::collect_catalogs(&input, &state_dir).await?;
-            registry.prepare(&plan, &pins, now)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&registry.report(Some(&input.run_id), now)?)?
-            );
+            preparation::prepare_direct(&input, &state_dir).await?;
         }
         Command::Report {
             state_dir,
