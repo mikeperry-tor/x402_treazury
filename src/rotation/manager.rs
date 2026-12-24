@@ -395,11 +395,15 @@ impl ManagedPool {
         // This bound attempt owns its own signature. A seller response never erases it.
         let signed_request_started = qualification.as_ref().map(|c| c.elapsed_micros());
         diagnostics::stage("signed_request");
-        let result = http.execute(retry).await.map_err(|_| {
-            anyhow::anyhow!(AdmissionError::OutcomeUnknown(
-                "signed request transport failed"
-            ))
-        });
+        // Relay traversal needs the transport classification. The signed
+        // attempt remains journaled regardless of the next relay's result.
+        let result = http
+            .execute(retry)
+            .await
+            .map_err(reqwest::Error::without_url)
+            .context(AdmissionError::OutcomeUnknown(
+                "signed request transport failed",
+            ));
         if let Ok(response) = &result {
             diagnostics::response(response);
         }

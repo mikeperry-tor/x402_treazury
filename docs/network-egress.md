@@ -144,8 +144,10 @@ followed by ordered paid relay fallback (`[relay_fallback.relays]` `GET`,
   own `relay_format` (`curl`, `agproxy`, `horizonpulse`, `readfetch`) and
   unsigned Tor retry count, with recursive fallback disabled. Adapters skip
   requests whose headers or body they cannot preserve before paying. A relay
-  service error, relay `402`, or malformed envelope advances to the next
-  provider while preserving possible charges; a decoded **target** `402` is
+  service error (including an eligible transport failure before headers),
+  relay `402`, or malformed envelope advances to the next configured entry.
+  Each entry gets its own challenge and any prior authorization remains
+  potentially chargeable. A decoded **target** `402` is
   terminal and never signed. Any prior signed target attempt suppresses API
   relay fallback.
 - **Locking and concurrency:** Static relay requests serialize per relay

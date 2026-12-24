@@ -276,6 +276,9 @@ async fn relay(
         fixture.signed_held.cancel();
         fixture.signed_release.cancelled().await;
     }
+    if kind == "relay-header-stall" && provider == 0 {
+        return std::future::pending().await;
+    }
     if kind == "uncertain" {
         return (StatusCode::BAD_GATEWAY, "PRIVATE_RELAY_ERROR").into_response();
     }
@@ -558,6 +561,29 @@ async fn managed_handoff(fixture: &Fixture, relay: Arc<SearchRelay>) {
         }
         relay_signatures += signed;
     }
+    let output = client
+        .clone()
+        .with_timeout(Duration::from_millis(500))
+        .execute_response(route("GET", "relay-header-stall"))
+        .await
+        .unwrap();
+    assert!(output.relay_payment_may_have_occurred);
+    assert_eq!(output.bytes, b"relay result");
+    let events = fixture.events("GET-relay-header-stall");
+    assert_eq!(
+        events
+            .iter()
+            .map(|e| (e.provider, e.signer.is_some()))
+            .collect::<Vec<_>>(),
+        [
+            (None, false),
+            (Some(0), false),
+            (Some(0), true),
+            (Some(1), false),
+            (Some(1), true)
+        ]
+    );
+    relay_signatures += 2;
     assert_eq!(fixture.rpc_calls.load(Ordering::SeqCst), 0);
     client.drain().await;
     let unchanged_pool = pool.clone();
@@ -599,7 +625,15 @@ async fn managed_handoff(fixture: &Fixture, relay: Arc<SearchRelay>) {
         .unwrap()
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
-    assert_eq!(payers, vec![wallets[0].1.clone(), wallets[1].1.clone()]);
+    assert_eq!(
+        payers,
+        vec![
+            wallets[0].1.clone(),
+            wallets[1].1.clone(),
+            wallets[1].1.clone(),
+            wallets[1].1.clone()
+        ]
+    );
     drop(db);
     drop(client);
     drop(store);
