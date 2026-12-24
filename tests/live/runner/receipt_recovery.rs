@@ -66,23 +66,14 @@ fn select(report: &Value, snapshot: &Value) -> Result<Vec<Candidate>> {
     let events = report["runtime_events"]
         .as_array()
         .context("runtime evidence missing")?;
+    let verified=crate::registry::by_attempt(events,"application_debit_verified")?;
+    let receipts=crate::registry::by_attempt(events,"application_receipt")?;
     let mut candidates = Vec::new();
     for event in events.iter().filter(|e| e["kind"] == "application_payment") {
         let payment = &event["detail"];
-        if events.iter().any(|e| {
-            e["kind"] == "application_debit_verified"
-                && e["detail"]["attempt_id"] == payment["attempt_id"]
-        }) {
-            continue;
-        }
-        let mut receipts = events.iter().filter(|e| {
-            e["kind"] == "application_receipt" && e["detail"]["attempt_id"] == payment["attempt_id"]
-        });
-        let Some(receipt) = receipts.next() else {
-            continue;
-        };
-        ensure!(receipts.next().is_none(), "duplicate receipt observation");
-        let receipt = &receipt["detail"];
+        let id=payment["attempt_id"].as_str().context("payment attempt missing")?;
+        if verified.contains_key(id){continue;}
+        let Some(&receipt)=receipts.get(id) else{continue};
         if receipt["receipt"]["classification"] != "seller_success" {
             continue;
         }
@@ -262,12 +253,11 @@ pub async fn reconcile(state: &Path, run: &str, evidence: &Path) -> Result<u8> {
     let pins = registry.pins(run)?;
     let catalogs = pins.catalogs.as_ref().context("catalog pins missing")?;
     let (archive, _) = catalogs.verify_archive(&manifest)?;
-    registry.application_evidence(run)?;
     let snapshot = json!(store::qualification_state_owned(state, &owner, x402_treazury::rotation::store::ExpectedIdentity::MustMatch(&manifest.treasury_id))?);
 
     let config: ObservationConfig = x402_treazury::config_io::decode_json(&archive["deployment"])?;
     let funding = config.funding.config()?;
-    let candidates = select(&registry.report(Some(run), now()?)?, &snapshot)?;
+    let candidates = select(&registry.receipt_evidence_for_recovery(run)?, &snapshot)?;
     if candidates.is_empty() {
         println!("No unverified successful seller receipts to observe; no requests sent");
         return Ok(0);

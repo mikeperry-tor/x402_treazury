@@ -81,7 +81,7 @@ async fn run_inner(
     }
     let inspection = crate::resumption::inspect(
         &manifest,
-        &registry.report(Some(run), now()?)?,
+        &registry.projection(&manifest,true)?.evidence,
         u64::try_from(now()?)?,
     )?;
     if inspection["eligible"]
@@ -189,16 +189,7 @@ async fn run_inner(
         registry.observe_settlement(run, true)?;
         registry.capture_accounting(run, &application.current.binding.session, now()?)?;
     }
-    let mut report = registry.report(Some(run), now()?)?;
-    report["cover_evidence"] = cover_value;
-    report["application_evidence"] = match &application_evidence {
-        Ok(value) => value.clone(),
-        Err(_) => json!({"status":"invalid_or_incomplete"}),
-    };
-    files::publish(
-        &application.current.directory.join("results.json"),
-        &serde_json::to_vec_pretty(&report)?,
-    )?;
+    crate::publish_result(&registry,run,now()?,&application.current.directory,cover_value,application_evidence.as_ref().ok())?;
     ensure!(
         complete,
         "child did not finish with complete evidence; see private process record"
@@ -207,10 +198,7 @@ async fn run_inner(
     cover_report::require_samples(&cover?)?;
     if let Err(error) = outcome {
         eprintln!("qualification incomplete: {error:#}");
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&registry.report(Some(run), now()?)?)?
-        );
+        crate::print_run(&registry,run,now()?)?;
         return Ok(3);
     }
     summarize(&registry, &manifest)
@@ -234,7 +222,8 @@ async fn signal_stop(stop: CancellationToken) {
     stop.cancel();
 }
 fn summarize(registry: &Registry, m: &Manifest) -> Result<u8> {
-    let report = registry.report(Some(&m.run_id), now()?)?;
+    let projection=registry.projection(m,true)?;
+    let report=&projection.evidence;
     registry.application_evidence(&m.run_id)?;
     let outage_qualified = report["runtime_events"]
         .as_array()
@@ -248,7 +237,7 @@ fn summarize(registry: &Registry, m: &Manifest) -> Result<u8> {
     }
     let cases = report["cases"].as_array().context("report cases missing")?;
     let skipped = registry.validated_skips(&m.run_id)?;
-    let debits = registry.verified_debits(&m.run_id)?;
+    let debits = &projection.debits;
     let concurrency = report["concurrency"]
         .as_array()
         .context("concurrency report missing")?;
@@ -261,9 +250,9 @@ fn summarize(registry: &Registry, m: &Manifest) -> Result<u8> {
     let rotation_complete = rotation
         .iter()
         .all(|r| matches!(r["status"].as_str(), Some("passed" | "failed")));
-    let (provider_complete, provider_passed) = crate::semantics::qualification(&report, None)?;
-    let (help_complete, help_passed) = crate::help::qualification(&report, None)?;
-    let (reliability_complete, reliability_passed) = crate::reliability::qualification(&report)?;
+    let (provider_complete, provider_passed) = crate::semantics::qualification(report, None)?;
+    let (help_complete, help_passed) = crate::help::qualification(report, None)?;
+    let (reliability_complete, reliability_passed) = crate::reliability::qualification(report)?;
     let complete = help_complete
         && reliability_complete
         && provider_complete
@@ -278,7 +267,7 @@ fn summarize(registry: &Registry, m: &Manifest) -> Result<u8> {
                     c["settlement"].as_str(),
                     Some("NOT_SIGNED" | "USED" | "EXPIRED_UNUSED")
                 )
-                && debit_complete(c, m, &debits)
+                && debit_complete(c, m, debits)
         });
     let passed = help_passed
         && reliability_passed
@@ -300,7 +289,7 @@ fn summarize(registry: &Registry, m: &Manifest) -> Result<u8> {
                     Some("NOT_SIGNED" | "USED" | "EXPIRED_UNUSED")
                 )
         });
-    println!("{}", serde_json::to_string_pretty(&report)?);
+    crate::print_run(registry,&m.run_id,now()?)?;
     Ok(if !complete {
         3
     } else if !passed {
@@ -317,9 +306,12 @@ pub(crate) fn debit_complete(
     let Some(id) = case["case"].as_str() else {
         return false;
     };
+    has_debit(id,case["settlement"].as_str(),case["semantic"].as_str(),manifest,debits)
+}
+fn has_debit(id:&str,settlement:Option<&str>,semantic:Option<&str>,manifest:&Manifest,debits:&BTreeMap<String,Value>)->bool{
     let requires_payment = manifest.cases.iter().any(|c| c.id == id && !c.unsigned);
-    if case["settlement"] == "USED" || (requires_payment && case["semantic"] == "PASSED") {
-        case["settlement"] == "USED" && debits.contains_key(id)
+    if settlement==Some("USED")||(requires_payment && semantic==Some("PASSED")){
+        settlement==Some("USED") && debits.contains_key(id)
     } else {
         true
     }
@@ -570,7 +562,7 @@ impl ExecutionContext<'_> {
         }
         let batch = format!("batch_{}", files::hash(ids.join(":")));
         // Refusal stops this round's batches, but the controller still finalizes.
-        if let Err(error) = registry.reserve_batch(&m.run_id, &batch, ids, now()?) {
+        if let Err(error) = registry.reserve_at(&m.run_id, &batch, ids, ||{ ensure!(Instant::now()<phase_deadline&&!self.stop.is_cancelled(),"phase closed before reservation"); now() }) {
             eprintln!("phase {} cannot dispatch: {error:#}", phase.id);
             return Ok(BatchOutcome::StopRound);
         }

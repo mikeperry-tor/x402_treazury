@@ -80,10 +80,7 @@ pub fn audit_run(state: &Path, run: &str, output: &Path) -> Result<u8> {
     let status = x402_treazury::rotation::store::status_owned(state, &treasury, x402_treazury::rotation::store::ExpectedIdentity::MustMatch(&manifest.treasury_id))?;
     let scope_path = directory.join("session-scope.json");
     if scope_path.try_exists()? || scope_path.is_symlink() {
-        let report = registry.report(
-            Some(run),
-            i64::try_from(x402_treazury::rotation::base::now()?)?,
-        )?;
+        let report = registry.network_evidence(run)?;
         let count =
             super::resume::verify_intervals(&status, &manifest, &report, &snapshot)?;
         let result = json!({"version":1,"run":run,"qualification":"qualified","tor_intervals":count,
@@ -105,10 +102,7 @@ pub fn audit_run(state: &Path, run: &str, output: &Path) -> Result<u8> {
         confinement["status"] == "qualified",
         "original confinement checks incomplete"
     );
-    let report = registry.report(
-        Some(run),
-        i64::try_from(x402_treazury::rotation::base::now()?)?,
-    )?;
+    let report = registry.network_evidence(run)?;
     let payments = super::scope::Sessions::default()
         .project(&manifest, &report)?
         .payments;

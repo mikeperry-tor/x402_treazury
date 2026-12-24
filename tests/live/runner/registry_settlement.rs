@@ -1,24 +1,50 @@
 //! Observe production evidence; never infer settlement from an MCP/seller result.
 use super::*;
-/// Canonical outcomes published by validated settlement observation. Missing is unknown.
-pub(crate) fn attempt_outcome<'a>(events: &'a [Value], case: &str, attempt: &Value) -> Result<Option<&'a str>> {
-    let mut found = None;
-    for event in events.iter().filter(|e| e["kind"] == "payment_observed" && e["detail"]["case"] == case) {
-        if let Some(attempts) = event["detail"]["attempts"].as_array() {
-            for row in attempts.iter().filter(|r| r["attempt_id"] == *attempt) {
-                ensure!(found.is_none(), "duplicate canonical authorization outcome");
-                let outcome = row["resolution"]["outcome"].as_str().context("canonical outcome missing")?;
-                ensure!(row["resolution"]["attempt_id"]==*attempt
-                    && row["resolution"]["height"].as_u64().is_some()
-                    && row["resolution"]["block_time"].as_u64().is_some()
-                    && row["resolution"]["hash"].as_str().is_some_and(|s|!s.is_empty()),
-                    "canonical attempt observation incomplete");
-                ensure!(matches!(outcome,"USED"|"EXPIRED_UNUSED"), "unknown canonical authorization outcome");
-                found = Some(outcome);
-            }
+/// An attempt belongs to exactly one admission in the run.
+pub(crate) fn outcomes(events: &[Value]) -> Result<std::collections::BTreeMap<&str, &str>> {
+    indexed_outcomes(events, &by_attempt(events, "application_payment")?)
+}
+
+pub(super) fn indexed_outcomes<'a>(
+    events: &'a [Value],
+    admissions: &std::collections::BTreeMap<&str, &Value>,
+) -> Result<std::collections::BTreeMap<&'a str, &'a str>> {
+    let mut result = std::collections::BTreeMap::new();
+    for event in events.iter().filter(|e| e["kind"] == "payment_observed") {
+        let detail = &event["detail"];
+        let case = detail["case"]
+            .as_str()
+            .context("observed payment case missing")?;
+        for row in detail["attempts"].as_array().into_iter().flatten() {
+            let attempt = row["attempt_id"]
+                .as_str()
+                .context("observed attempt missing")?;
+            ensure!(
+                admissions.get(attempt).is_some_and(|payment| payment["case"] == case),
+                "canonical observation differs from payment admission"
+            );
+            let resolution = &row["resolution"];
+            ensure!(
+                resolution["attempt_id"] == attempt
+                    && resolution["height"].as_u64().is_some()
+                    && resolution["block_time"].as_u64().is_some()
+                    && resolution["hash"].as_str().is_some_and(|s| !s.is_empty()),
+                "canonical attempt observation incomplete"
+            );
+            let outcome = resolution["outcome"]
+                .as_str()
+                .context("canonical outcome missing")?;
+            ensure!(
+                matches!(outcome, "USED" | "EXPIRED_UNUSED"),
+                "unknown canonical authorization outcome"
+            );
+            ensure!(
+                result.insert(attempt, outcome).is_none(),
+                "duplicate canonical authorization outcome"
+            );
         }
     }
-    Ok(found)
+    Ok(result)
 }
 impl Registry {
     pub fn observe_settlement(&mut self, run: &str, owner_closed: bool) -> Result<()> {
@@ -32,8 +58,19 @@ impl Registry {
             .then(|| files::lock(&state.join("owner.lock")))
             .transpose()?;
         let snapshot = match owner.as_ref() {
-            Some(owner) => x402_treazury::rotation::store::qualification_state_owned(state, owner, x402_treazury::rotation::store::ExpectedIdentity::MustMatch(&self.manifest(run)?.treasury_id))?,
-            None => x402_treazury::rotation::store::qualification_state(state, x402_treazury::rotation::store::ExpectedIdentity::MustMatch(&self.manifest(run)?.treasury_id))?,
+            Some(owner) => x402_treazury::rotation::store::qualification_state_owned(
+                state,
+                owner,
+                x402_treazury::rotation::store::ExpectedIdentity::MustMatch(
+                    &self.manifest(run)?.treasury_id,
+                ),
+            )?,
+            None => x402_treazury::rotation::store::qualification_state(
+                state,
+                x402_treazury::rotation::store::ExpectedIdentity::MustMatch(
+                    &self.manifest(run)?.treasury_id,
+                ),
+            )?,
         };
         self.apply_settlement(run, &serde_json::to_value(snapshot)?, owner_closed)
     }
@@ -92,61 +129,72 @@ impl Registry {
             }
             let completion = completed.contains(&case.id);
             let mut evidence = json!({"case":case.id,"owner_closed":owner_closed});
-            let mut outcomes=Vec::new();
-            let mut pending=false;
-            let mut canonical=Vec::new();
+            let mut outcomes = Vec::new();
+            let mut pending = false;
+            let mut canonical = Vec::new();
             for payment in admitted.get(&case.id).into_iter().flatten() {
                 let outcome = {
-                let attempt = attempts.iter().find(|a| a["id"] == payment["attempt_id"]);
-                let resolution = resolutions
-                    .iter()
-                    .find(|r| r["attempt_id"] == payment["attempt_id"]);
-                if let Some(attempt) = attempt {
-                    for (field, recorded) in [
-                        ("pool", "pool"),
-                        ("wallet", "wallet"),
-                        ("generation", "generation"),
-                        ("amount", "amount"),
-                    ] {
-                        ensure!(
-                            attempt[field] == payment[recorded],
-                            "payment evidence changed: {field}"
-                        );
-                    }
-                    if let Some(resolution) = resolution {
-                        ensure!(
-                            attempt["state"] == "RESOLVED"
-                                && resolution["height"].as_u64().is_some()
-                                && resolution["block_time"].as_u64().is_some()
-                                && resolution["hash"].as_str().is_some_and(|s| !s.is_empty()),
-                            "invalid canonical payment resolution"
-                        );
-                        let outcome = resolution["outcome"]
-                            .as_str()
-                            .context("resolution outcome missing")?;
-                        ensure!(
-                            matches!(outcome, "USED" | "EXPIRED_UNUSED"),
-                            "unknown payment resolution"
-                        );
-                        canonical.push(json!({"attempt_id":payment["attempt_id"],"resolution":resolution}));
-                        Some(outcome.to_owned())
+                    let attempt = attempts.iter().find(|a| a["id"] == payment["attempt_id"]);
+                    let resolution = resolutions
+                        .iter()
+                        .find(|r| r["attempt_id"] == payment["attempt_id"]);
+                    if let Some(attempt) = attempt {
+                        for (field, recorded) in [
+                            ("pool", "pool"),
+                            ("wallet", "wallet"),
+                            ("generation", "generation"),
+                            ("amount", "amount"),
+                        ] {
+                            ensure!(
+                                attempt[field] == payment[recorded],
+                                "payment evidence changed: {field}"
+                            );
+                        }
+                        if let Some(resolution) = resolution {
+                            ensure!(
+                                attempt["state"] == "RESOLVED"
+                                    && resolution["height"].as_u64().is_some()
+                                    && resolution["block_time"].as_u64().is_some()
+                                    && resolution["hash"].as_str().is_some_and(|s| !s.is_empty()),
+                                "invalid canonical payment resolution"
+                            );
+                            let outcome = resolution["outcome"]
+                                .as_str()
+                                .context("resolution outcome missing")?;
+                            ensure!(
+                                matches!(outcome, "USED" | "EXPIRED_UNUSED"),
+                                "unknown payment resolution"
+                            );
+                            canonical.push(
+                                json!({"attempt_id":payment["attempt_id"],"resolution":resolution}),
+                            );
+                            Some(outcome.to_owned())
+                        } else {
+                            None
+                        }
                     } else {
-                        None
+                        ensure!(
+                            resolution.is_none(),
+                            "canonical resolution lacks payment attempt"
+                        );
+                        (owner_closed && completion).then(|| "NOT_SIGNED".into())
                     }
-                } else {
-                    ensure!(
-                        resolution.is_none(),
-                        "canonical resolution lacks payment attempt"
-                    );
-                    (owner_closed && completion).then(|| "NOT_SIGNED".into())
-                }
                 };
-                match outcome {Some(outcome)=>outcomes.push(outcome),None=>pending=true}
+                match outcome {
+                    Some(outcome) => outcomes.push(outcome),
+                    None => pending = true,
+                }
             }
-            evidence["attempts"]=json!(canonical);
-            let outcome=if pending {None} else if outcomes.iter().any(|v| v=="USED") {Some("USED".to_owned())}
-                else if outcomes.iter().any(|v|v=="EXPIRED_UNUSED") {Some("EXPIRED_UNUSED".to_owned())}
-                else {(owner_closed && completion).then(||"NOT_SIGNED".to_owned())};
+            evidence["attempts"] = json!(canonical);
+            let outcome = if pending {
+                None
+            } else if outcomes.iter().any(|v| v == "USED") {
+                Some("USED".to_owned())
+            } else if outcomes.iter().any(|v| v == "EXPIRED_UNUSED") {
+                Some("EXPIRED_UNUSED".to_owned())
+            } else {
+                (owner_closed && completion).then(|| "NOT_SIGNED".to_owned())
+            };
             if let Some(outcome) = outcome {
                 evidence["outcome"] = json!(outcome);
                 tx.execute("UPDATE cases SET settlement=?3 WHERE run=?1 AND id=?2 AND settlement='PENDING'",

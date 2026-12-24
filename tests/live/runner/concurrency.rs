@@ -29,7 +29,36 @@ fn event<'a>(events: &'a [Value], kind: &str, case: &str) -> Result<Option<&'a V
     );
     Ok(found)
 }
+fn add_debit(
+    nonces: &mut BTreeSet<(alloy_primitives::Address, alloy_primitives::B256)>,
+    totals: &mut BTreeMap<String, alloy_primitives::U256>,
+    wallet: &str,
+    proof: &Value,
+) -> Result<()> {
+    let payer = proof["payer"]
+        .as_str()
+        .context("proof payer missing")?
+        .parse::<alloy_primitives::Address>()?;
+    let nonce = proof["nonce"]
+        .as_str()
+        .context("proof nonce missing")?
+        .parse::<alloy_primitives::B256>()?;
+    ensure!(
+        nonces.insert((payer, nonce)),
+        "concurrent calls reused an authorization nonce"
+    );
+    let amount = proof["amount_atomic"]
+        .as_str()
+        .context("proof amount missing")?
+        .parse::<alloy_primitives::U256>()?;
+    let total = totals.entry(wallet.to_owned()).or_default();
+    *total = total
+        .checked_add(amount)
+        .context("concurrent debit total overflow")?;
+    Ok(())
+}
 fn batch(m: &Manifest, config: &Value, events: &[Value], ids: &[String]) -> Result<Value> {
+    let outcomes = crate::registry::outcomes(events)?;
     let mut mcp = Vec::new();
     let mut application = Vec::new();
     let mut payment_work = Vec::new();
@@ -100,7 +129,9 @@ fn batch(m: &Manifest, config: &Value, events: &[Value], ids: &[String]) -> Resu
                 );
             };
             let debit = find("application_debit_verified")?;
-            let unused = crate::registry::attempt_outcome(events, id, &payment["attempt_id"])?
+            let unused = outcomes
+                .get(payment["attempt_id"].as_str().context("attempt missing")?)
+                .copied()
                 == Some("EXPIRED_UNUSED");
             if unused {
                 ensure!(debit.is_none(), "unused authorization has a debit proof");
@@ -131,27 +162,7 @@ fn batch(m: &Manifest, config: &Value, events: &[Value], ids: &[String]) -> Resu
             }
             x402_treazury::qualification::validate_admission_balance(payment)?;
             if let Some(debit) = debit {
-                let proof = &debit["proof"];
-                let payer = proof["payer"]
-                    .as_str()
-                    .context("proof payer missing")?
-                    .parse::<alloy_primitives::Address>()?;
-                let nonce = proof["nonce"]
-                    .as_str()
-                    .context("proof nonce missing")?
-                    .parse::<alloy_primitives::B256>()?;
-                ensure!(
-                    nonces.insert((payer, nonce)),
-                    "concurrent calls reused an authorization nonce"
-                );
-                let amount = proof["amount_atomic"]
-                    .as_str()
-                    .context("proof amount missing")?
-                    .parse::<alloy_primitives::U256>()?;
-                let total = totals.entry(wallet.to_owned()).or_default();
-                *total = total
-                    .checked_add(amount)
-                    .context("concurrent debit total overflow")?;
+                add_debit(&mut nonces, &mut totals, wallet, &debit["proof"])?;
             }
             let receipt = &receipt["receipt"];
             // Older evidence is still useful, but cannot prove these interval assertions.

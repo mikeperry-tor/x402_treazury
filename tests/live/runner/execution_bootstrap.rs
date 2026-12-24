@@ -49,14 +49,24 @@ pub(super) async fn wait(
             _ = ticks.tick() => {},
         }
         let state = state.to_owned();
-        let treasury=manifest.treasury_id.clone();
+        let treasury = manifest.treasury_id.clone();
         let snapshot = tokio::task::spawn_blocking(move || {
-            x402_treazury::rotation::store::qualification_state(&state,x402_treazury::rotation::store::ExpectedIdentity::MustMatch(&treasury))
+            x402_treazury::rotation::store::qualification_state(
+                &state,
+                x402_treazury::rotation::store::ExpectedIdentity::MustMatch(&treasury),
+            )
         })
         .await??;
-        let snapshot=serde_json::to_value(snapshot)?;
-        funding_reason = if snapshot["treasury_status"]["funding_jobs"].as_array().is_some_and(|jobs| jobs.iter().any(|job|
-            job["last_error"].as_str().is_some_and(|error| error.starts_with("treasury_insufficient_spendable_funds")))) {
+        let snapshot = serde_json::to_value(snapshot)?;
+        funding_reason = if snapshot["treasury_status"]["funding_jobs"]
+            .as_array()
+            .is_some_and(|jobs| {
+                jobs.iter().any(|job| {
+                    job["last_error"].as_str().is_some_and(|error| {
+                        error.starts_with("treasury_insufficient_spendable_funds")
+                    })
+                })
+            }) {
             "the treasury has insufficient spendable ZEC for funding or its funds could not yet be assessed"
         } else {
             "funding or destination confirmation has not completed"
@@ -126,27 +136,45 @@ pub(super) async fn wait_evidence(
         return Ok(WaitOutcome::Finished);
     }
     let mut progress = Instant::now() - Duration::from_secs(15);
+    // Only canonical settlement can progress while dispatch is paused.
+    // Recheck all assertions inside the eventual reservation transaction.
+    let mut check_scenarios = matches!(scope, WaitScope::Dependencies(_));
     let mut terminal_reported = std::collections::BTreeSet::new();
     loop {
         registry.observe_settlement(&manifest.run_id, false)?;
-        let report = registry.report(Some(&manifest.run_id), now()?)?;
-        let debits = registry.verified_debits(&manifest.run_id)?;
-        for case in report["cases"].as_array().context("case report missing")? {
-            if case["execution"] == "COMPLETED"
-                && case["semantic"] == "PASSED"
+        let projection = registry.projection(manifest, check_scenarios)?;
+        for case in &projection.cases {
+            if case.execution == "COMPLETED"
+                && case.semantic == "PASSED"
                 && terminal_without_debit(case)
-                && !super::debit_complete(case, manifest, &debits)
+                && !complete(case, manifest, &projection.debits)
+                && terminal_reported.insert(case.case.clone())
             {
-                let id = case["case"].as_str().context("case ID missing")?;
-                if terminal_reported.insert(id.to_owned()) {
-                    eprintln!(
-                        "qualification case {id}: terminal {} authorization cannot establish a paid success; ending its debit wait without retrying, qualification remains incomplete",
-                        case["settlement"].as_str().unwrap_or("unknown")
-                    );
-                }
+                eprintln!(
+                    "qualification case {} has terminal {} authorization without paid success. Ending its debit wait without retrying",
+                    case.case, case.settlement
+                );
             }
         }
-        let waiting = waiting_count(&report, manifest, scope, &debits)?;
+        let waiting = waiting_for(
+            &projection.cases,
+            &projection.admitted,
+            !check_scenarios
+                || match scope {
+                    WaitScope::Dependencies(p) => p.depends_on.iter().all(|id| {
+                        projection
+                            .phases
+                            .get(id)
+                            .is_some_and(|phase| phase.scenario != ScenarioStatus::Failed)
+                    }),
+                    _ => true,
+                },
+            manifest,
+            scope,
+            &projection.debits,
+        )?;
+        drop(projection);
+        check_scenarios = false;
         if waiting == 0 {
             return Ok(WaitOutcome::Finished);
         }
@@ -175,59 +203,84 @@ pub(super) async fn wait_evidence(
     }
 }
 
-fn terminal_without_debit(case: &Value) -> bool {
-    matches!(
-        case["settlement"].as_str(),
-        Some("EXPIRED_UNUSED" | "NOT_SIGNED")
+use crate::registry::projection::{CaseRow, ScenarioStatus};
+use std::collections::BTreeSet;
+fn terminal_without_debit(case: &CaseRow) -> bool {
+    matches!(case.settlement.as_str(), "EXPIRED_UNUSED" | "NOT_SIGNED")
+}
+fn complete(case: &CaseRow, m: &Manifest, debits: &BTreeMap<String, Value>) -> bool {
+    super::has_debit(
+        &case.case,
+        Some(&case.settlement),
+        Some(&case.semantic),
+        m,
+        debits,
     )
 }
-
+#[cfg(test)]
 pub(crate) fn waiting_count(
     report: &Value,
     manifest: &Manifest,
     scope: WaitScope<'_>,
     debits: &BTreeMap<String, Value>,
 ) -> Result<usize> {
-    let cases = report["cases"].as_array().context("case report missing")?;
-    let selected = |case: &&Value| match scope {
+    let cases: Vec<CaseRow> = x402_treazury::config_io::decode_json(&report["cases"])?;
+    let admitted = report["runtime_events"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| e["kind"] == "application_payment")
+        .filter_map(|e| e["detail"]["case"].as_str().map(str::to_owned))
+        .collect();
+    let mut eligible = true;
+    if let WaitScope::Dependencies(p) = scope {
+        for phase in manifest
+            .phases
+            .iter()
+            .filter(|phase| p.depends_on.contains(&phase.id))
+        {
+            eligible &= ScenarioStatus::evaluate(report, phase)? != ScenarioStatus::Failed;
+        }
+    }
+    waiting_for(&cases, &admitted, eligible, manifest, scope, debits)
+}
+fn waiting_for(
+    cases: &[CaseRow],
+    admitted: &BTreeSet<String>,
+    eligible: bool,
+    manifest: &Manifest,
+    scope: WaitScope<'_>,
+    debits: &BTreeMap<String, Value>,
+) -> Result<usize> {
+    let selected = |case: &&CaseRow| match scope {
         WaitScope::All => true,
         WaitScope::Dependencies(phase) => phase.depends_on.iter().any(|id| {
             manifest
                 .phases
                 .iter()
-                .any(|p| p.id == *id && p.cases.iter().any(|c| case["case"] == *c))
+                .any(|p| p.id == *id && p.cases.contains(&case.case))
         }),
         WaitScope::Round(round) => round
             .depletion_cases
             .iter()
             .chain(&round.service_cases)
-            .any(|id| case["case"] == *id),
+            .any(|id| case.case == *id),
     };
     let selected: Vec<_> = cases
         .iter()
         .filter(selected)
-        .filter(|c| c["execution"] != "SKIPPED_TARGET_REACHED")
+        .filter(|c| c.execution != "SKIPPED_TARGET_REACHED")
         .collect();
-    let admitted = |case: &Value| {
-        report["runtime_events"].as_array().is_some_and(|events| {
-            events
-                .iter()
-                .any(|e| e["kind"] == "application_payment" && e["detail"]["case"] == case["case"])
-        })
-    };
-    let successful = |c: &Value| c["execution"] == "COMPLETED" && c["semantic"] == "PASSED";
-    let observable = |c: &Value| admitted(c) && !terminal_without_debit(c);
-    if let WaitScope::Dependencies(phase) = scope {
+    let successful = |c: &CaseRow| c.execution == "COMPLETED" && c.semantic == "PASSED";
+    let observable = |c: &CaseRow| admitted.contains(&c.case) && !terminal_without_debit(c);
+    if let WaitScope::Dependencies(_) = scope {
         // Waiting can resolve a pending debit, but cannot create an admission
         // or repair a failed assertion. Never change settlement here.
-        if selected.iter().any(|c| {
-            !successful(c) || (!observable(c) && !super::debit_complete(c, manifest, debits))
-        }) || !Registry::scenario_dependencies_match(
-            report,
-            manifest,
-            &phase.depends_on,
-            &["passed", "incomplete"],
-        )? {
+        if selected
+            .iter()
+            .any(|c| !successful(c) || (!observable(c) && !complete(c, manifest, debits)))
+            || !eligible
+        {
             return Ok(0);
         }
     }
@@ -235,7 +288,7 @@ pub(crate) fn waiting_count(
     let waiting = selected
         .iter()
         .filter(|c| successful(c) && observable(c))
-        .filter(|c| c["settlement"] == "PENDING" || !super::debit_complete(c, manifest, debits))
+        .filter(|c| c.settlement == "PENDING" || !complete(c, manifest, debits))
         .count();
 
     Ok(waiting)
@@ -299,7 +352,13 @@ mod tests {
         );
         assert!(ready(&snapshot, &names).unwrap());
         store.disable_pool("a").unwrap();
-        assert!(!ready(&serde_json::json!(store.qualification_state().unwrap()), &names).unwrap());
+        assert!(
+            !ready(
+                &serde_json::json!(store.qualification_state().unwrap()),
+                &names
+            )
+            .unwrap()
+        );
     }
     #[test]
     fn readiness_requires_each_enabled_groups_current_inventory_and_serving_identity() {
