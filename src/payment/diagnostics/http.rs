@@ -1,5 +1,4 @@
 //! Fixed projections of untrusted HTTP metadata, never payment authority.
-use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
 
 #[derive(Clone, Copy, Debug)]
@@ -46,11 +45,8 @@ fn header_object(
     if values.next().is_some() {
         return Err("duplicate");
     }
-    let decoded = STANDARD
-        .decode(header.as_bytes())
-        .map_err(|_| "malformed")?;
-    match serde_json::from_slice::<Value>(&decoded) {
-        Ok(Value::Object(value)) => Ok(value),
+    match crate::payment::decode_payment_header(header.as_bytes()) {
+        Some(Value::Object(value)) => Ok(value),
         _ => Err("malformed"),
     }
 }

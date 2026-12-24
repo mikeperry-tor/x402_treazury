@@ -5,6 +5,7 @@ use crate::payment::signer::EvmSigner;
 use crate::rotation::error::WalletSignerFailure;
 use alloy_primitives::U256;
 use anyhow::{Context, Result, ensure};
+#[cfg(test)]
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
 use std::sync::Arc;
@@ -1740,9 +1741,7 @@ fn insufficient_funds(headers: &reqwest::header::HeaderMap) -> bool {
     {
         return false;
     }
-    let decoded = |name: &str| -> Option<serde_json::Value> {
-        serde_json::from_slice(&STANDARD.decode(headers.get(name)?.as_bytes()).ok()?).ok()
-    };
+    let decoded = |name: &str| decode_payment_header(headers.get(name)?.as_bytes());
     // A receipt describes settlement of this signed attempt. A simultaneous
     // challenge cannot override success, another failure or an unreadable receipt.
     if let Some(name) = receipts

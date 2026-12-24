@@ -1,4 +1,5 @@
 //! Bounded seller claims, never canonical chain evidence. No payload/signature is retained.
+#[cfg(test)]
 use base64::{Engine, prelude::BASE64_STANDARD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -45,11 +46,7 @@ fn parse_network(raw: &[u8], network: &str) -> Value {
     }
     let digest = alloy_primitives::hex::encode(Sha256::digest(raw));
     let mut result = json!({"classification":"malformed","header_sha256":digest});
-    let Some(value) = BASE64_STANDARD
-        .decode(raw)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-    else {
+    let Some(value) = crate::payment::decode_payment_header(raw) else {
         return result;
     };
     let Some(success) = value["success"].as_bool() else {
@@ -114,6 +111,8 @@ mod tests {
                 .extend(patch.as_object().unwrap().clone());
             assert_eq!(parse(encode(v).as_bytes())["classification"], "malformed");
         }
+        let conflicting = BASE64_STANDARD.encode(r#"{"success":true,"success":false}"#);
+        assert_eq!(parse(conflicting.as_bytes())["classification"], "malformed");
         assert_eq!(parse(b"not base64")["classification"], "malformed");
         let failure =
             parse(encode(json!({"success":false,"errorReason":"sensitive reason"})).as_bytes());
