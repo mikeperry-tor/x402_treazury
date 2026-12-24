@@ -267,6 +267,8 @@ independent reserve-slot generations, `ACTIVE`, `READY`, `RETAINED`, and
 order, and SHA-256 digests of exact encrypted prepared records (no keys, signed
 bytes, quotes, or upstream prose).
 
+- Each rotation round requires a fresh pool observation in its registered
+  session before the round starts. A promotion must follow that start.
 - **Natural `READY` consumption:** Stops depletion when a payment journal
   consumes the captured `READY` reserve slot (recording exact slot and
   generation), marking unused suffix cases `SKIPPED_TARGET_REACHED`.
@@ -278,9 +280,7 @@ bytes, quotes, or upstream prose).
   runner checks its `prepared_record_sha256` across the checkpoint, drain,
   and reopening. It then verifies independent Base credit and Zcash
   confirmation. Round 2 repeats without a restart.
-  In each session, the fresh pool observation must precede the round
-  start, which must precede promotion. Round 2 takes its observation
-  after the first refill is ready.
+  Round 2 takes its observation after the first refill is ready.
 - Promotion advances the consumed slot's generation by one even if the
   slot remains vacant. Both generations must be nonnegative integers in
   the Store's signed 64-bit range. The report keeps the

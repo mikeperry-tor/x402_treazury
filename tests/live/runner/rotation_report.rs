@@ -75,16 +75,22 @@ pub(crate) fn refill_ready(state: &Value, pool: &str, job: &str, generation: u64
     );
     Ok(true)
 }
-fn event<'a>(events: &'a [Value], kind: &str, field: &str, id: &str) -> Result<Option<&'a Value>> {
+pub(crate) fn unique<'a>(
+    events: &'a [Value],
+    kind: &str,
+    field: &str,
+    value: &str,
+) -> Result<Option<(usize, &'a Value)>> {
     let mut found = events
         .iter()
-        .filter(|e| e["kind"] == kind && e["detail"][field] == id);
-    let value = found.next().map(|e| &e["detail"]);
+        .enumerate()
+        .filter(|(_, e)| e["kind"] == kind && e["detail"][field] == value);
+    let result = found.next().map(|(i, e)| (i, &e["detail"]));
     ensure!(
         found.next().is_none(),
         "duplicate rotation evidence: {kind}"
     );
-    Ok(value)
+    Ok(result)
 }
 fn round_index(detail: &Value) -> Result<usize> {
     Ok(usize::try_from(
@@ -122,6 +128,35 @@ pub(crate) fn round_event<'a>(
     }
     Ok(found)
 }
+// Read from the ordered transcript. The registry separately validates
+// the observation against its request, treasury and timing evidence.
+pub(crate) fn round_baseline<'a>(
+    events: &'a [Value],
+    phase: &str,
+    index: usize,
+    count: usize,
+) -> Result<Option<(&'a Value, usize, &'a Value)>> {
+    let Some((at, start)) = round_event(events, "rotation_started", phase, index, count)? else {
+        return Ok(None);
+    };
+    let request = start["request"]
+        .as_str()
+        .context("rotation start request missing")?;
+    let (observed_at, observation) =
+        unique(events, "application_pool_observation", "request", request)?
+            .context("rotation baseline observation missing")?;
+    let session = observation["session"]
+        .as_str()
+        .context("rotation session missing")?;
+    let (registered_at, _) = unique(events, "application_session", "session", session)?
+        .context("rotation session not registered")?;
+    let promotion = round_event(events, "rotation_promotion", phase, index, count)?;
+    ensure!(
+        registered_at < observed_at && observed_at < at && promotion.is_none_or(|(p, _)| at < p),
+        "rotation baseline events are out of order"
+    );
+    Ok(Some((start, observed_at, observation)))
+}
 pub(crate) fn report(registry: &Registry, m: &Manifest, report: &Value) -> Result<Value> {
     let events = report["runtime_events"]
         .as_array()
@@ -142,21 +177,20 @@ pub(crate) fn report(registry: &Registry, m: &Manifest, report: &Value) -> Resul
         };
         let mut round_results = Vec::new();
         for index in 0..rounds.len() {
-            let mut result =
-                match round_event(events, "rotation_started", &phase.id, index, rounds.len())? {
-                    Some((_, start)) => {
-                        let observation = registry
-                            .pool_observation(
-                                &m.run_id,
-                                start["request"]
-                                    .as_str()
-                                    .context("rotation start request missing")?,
-                            )?
-                            .context("rotation baseline observation missing")?;
-                        phase_result(phase, events, cases, start, &observation, &config, &proofs)?
-                    }
-                    None => json!({"status":"incomplete","reason":"rotation not started"}),
-                };
+            let mut result = match round_baseline(events, &phase.id, index, rounds.len())? {
+                Some((start, _, _)) => {
+                    let observation = registry
+                        .pool_observation(
+                            &m.run_id,
+                            start["request"]
+                                .as_str()
+                                .context("rotation start request missing")?,
+                        )?
+                        .context("rotation baseline observation missing")?;
+                    phase_result(phase, events, cases, start, &observation, &config, &proofs)?
+                }
+                None => json!({"status":"incomplete","reason":"rotation not started"}),
+            };
             result["round"] = json!(index);
             round_results.push(result);
         }
@@ -443,8 +477,8 @@ fn case_outcomes(
             unresolved.push(id.clone());
             continue;
         }
-        let claim =
-            event(events, "application_claim", "case", id)?.context("rotation claim missing")?;
+        let (_, claim) =
+            unique(events, "application_claim", "case", id)?.context("rotation claim missing")?;
         let wallet = &config["wallet_bindings"]
             [claim["server"].as_str().context("claim listener missing")?]
             [claim["source"].as_str().context("claim source missing")?]["wallet"];
@@ -680,6 +714,29 @@ mod tests {
             proofs,
         )
     }
+    #[test]
+    fn single_round_baseline_orders_the_registered_observation_start_and_promotion() {
+        let events = [
+            json!({"kind":"application_session","detail":{"session":"s"}}),
+            json!({"kind":"application_pool_observation","detail":{"session":"s","request":"q"}}),
+            json!({"kind":"rotation_started","detail":{"phase":"rotation","round":0,"request":"q"}}),
+            json!({"kind":"rotation_promotion","detail":{"phase":"rotation","round":0}}),
+        ];
+        for len in 2..=4 {
+            assert_eq!(
+                round_baseline(&events[..len], "rotation", 0, 1)
+                    .unwrap()
+                    .is_some(),
+                len >= 3
+            );
+        }
+        for at in 0..3 {
+            let mut swapped = events.clone();
+            swapped.swap(at, at + 1);
+            assert!(round_baseline(&swapped, "rotation", 0, 1).is_err());
+        }
+    }
+
     #[test]
     fn promotion_service_and_confirmed_refill_are_all_required() {
         let (phase, events, cases, start, observation, config, mut proofs) = fixture();

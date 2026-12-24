@@ -1,6 +1,7 @@
 //! Authenticate the supervisor's restart transcript against registered sessions,
 //! process completion, round baselines and durable funding continuity.
 use crate::manifest::{Manifest, Phase, Restart, Scenario};
+use crate::rotation_report::{round_baseline, unique};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use x402_treazury::qualification::{
@@ -8,20 +9,6 @@ use x402_treazury::qualification::{
     lifecycle::restart::{self, Checkpoint},
 };
 
-fn unique<'a>(
-    events: &'a [Value],
-    kind: &str,
-    field: &str,
-    value: &str,
-) -> Result<Option<(usize, &'a Value)>> {
-    let mut found = events
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| e["kind"] == kind && e["detail"][field] == value);
-    let result = found.next().map(|(i, e)| (i, &e["detail"]));
-    ensure!(found.next().is_none(), "duplicate restart evidence: {kind}");
-    Ok(result)
-}
 pub(crate) fn report(events: &[Value], manifest: &Manifest, phase: &Phase) -> Result<Value> {
     let Scenario::Lifecycle {
         restart,
@@ -111,7 +98,7 @@ pub(crate) fn report(events: &[Value], manifest: &Manifest, phase: &Phase) -> Re
     let event = |kind, index| {
         crate::rotation_report::round_event(events, kind, &phase.id, index, rounds.len())
     };
-    let (promoted_at, promotion) =
+    let (_, promotion) =
         event("rotation_promotion", 0)?.context("restart first promotion missing")?;
     ensure!(
         rounds.len() == 2
@@ -153,35 +140,24 @@ pub(crate) fn report(events: &[Value], manifest: &Manifest, phase: &Phase) -> Re
         ready_at.is_none_or(|at| completed_at < at),
         "first refill readiness preceded restart completion"
     );
-    let second_promotion = event("rotation_promotion", 1)?.map_or(events.len(), |(at, _)| at);
-    for (index, expected_session, after, before) in [
-        (0, &previous.session, old_at, promoted_at),
-        (
-            1,
-            &next.session,
-            ready_at.unwrap_or(completed_at),
-            second_promotion,
-        ),
-    ] {
-        let Some((at, start)) = event("rotation_started", index)? else {
+    for (index, expected_session) in [(0, &previous.session), (1, &next.session)] {
+        let Some((_, observed_at, observation)) =
+            round_baseline(events, &phase.id, index, rounds.len())?
+        else {
             return Ok(
                 json!({"status":"incomplete","reason":"rotation round lacks a session baseline"}),
             );
         };
-        let request = start["request"]
-            .as_str()
-            .context("round observation request missing")?;
-        let (observed_at, observation) =
-            unique(events, "application_pool_observation", "request", request)?
-                .context("restart round observation missing")?;
         ensure!(
             observation["session"] == *expected_session,
             "rotation used another restart session"
         );
-        ensure!(
-            after < observed_at && observed_at < at && at < before,
-            "rotation baseline lies outside its restart interval"
-        );
+        if index == 1 {
+            ensure!(
+                ready_at.unwrap_or(completed_at) < observed_at,
+                "second round observation preceded reopening or first refill readiness"
+            );
+        }
     }
     Ok(
         json!({"status":"passed","checkpoint":restart,"from_session":previous.session,"to_session":next.session,"continuity":continuity}),
