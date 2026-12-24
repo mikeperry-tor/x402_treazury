@@ -63,7 +63,7 @@ pub(super) async fn perform(
     let mut progress = Instant::now() - Duration::from_secs(15);
     let observed = loop {
         let snapshot = rotation::snapshot(state,&m.treasury_id).await?;
-        check_stop(wait.stop)?;
+        check_observation(application.running()?, wait.deadline, wait.stop)?;
         match evaluate_checkpoint(&snapshot, pool, job, checkpoint)? {
             CheckpointState::Observed => break snapshot,
             CheckpointState::Missed(funding) => {
@@ -129,6 +129,7 @@ pub(super) async fn perform(
     .await?;
     let reopened = rotation::snapshot(state,&m.treasury_id).await?;
     let continuity = restart::continuity(&observed, &drained, &reopened, pool, job, checkpoint)?;
+    check_observation(application.running()?, wait.deadline, wait.stop)?;
     registry.event(&m.run_id, "restart_completed", &json!({"phase":phase.id,"round":0,
         "previous_binding":previous,"binding":application.current.binding,"state":reopened,"continuity":continuity}), now()?)?;
     Ok(())

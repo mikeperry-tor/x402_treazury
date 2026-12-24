@@ -839,6 +839,42 @@ async fn rotation_early_guards_preserve_attempted_state_and_reject_second_baseli
                 &f.registry, &f.manifest, &f.manifest.phases[0], &request,
                 application.running().unwrap(), Instant::now() + Duration::from_secs(5), &stop
             ).await.is_err());
+            let active = CancellationToken::new();
+            let expired = bootstrap::wait_evidence(
+                &mut f.registry,
+                &f.manifest,
+                bootstrap::WaitScope::Dependencies(&f.manifest.phases[0]),
+                application.running().unwrap(),
+                Instant::now(),
+                &active,
+            ).await.unwrap();
+            assert!(matches!(expired, bootstrap::WaitOutcome::DependencyDeadline));
+            // Unsigned sessions go directly to the final registry projection.
+            let mut unsigned = f.manifest.clone();
+            unsigned.start.pools.clear();
+            let context = ExecutionContext {
+                manifest: &unsigned,
+                clients: &BTreeMap::new(),
+                snapshot: &Value::Null,
+                origin: Instant::now(),
+                stop: &active,
+            };
+            let phase = &unsigned.phases[0];
+            let run_end = Instant::now() + Duration::from_secs(30);
+            assert!(!context.prerequisites_ready(
+                &mut f.registry, phase, application.running().unwrap(), Instant::now(), run_end,
+            ).await.unwrap());
+            assert!(context.prerequisites_ready(
+                &mut f.registry, phase, application.running().unwrap(), run_end, run_end,
+            ).await.unwrap());
+            assert!(rotation::await_baseline(
+                &f.registry, &f.manifest, &f.manifest.phases[0], &request,
+                application.running().unwrap(), Instant::now(), &active
+            ).await.is_err());
+            assert!(rotation::await_baseline(
+                &f.registry, &f.manifest, &f.manifest.phases[0], &request,
+                application.running().unwrap(), Instant::now() + Duration::from_secs(5), &active
+            ).await.is_ok());
             f.registry.event(&f.manifest.run_id,"rotation_started",&json!({"phase":f.manifest.phases[0].id,"round":0,"request":request,"estimate":estimate}),now().unwrap()).unwrap();
         }
         let before = f

@@ -73,6 +73,7 @@ pub(super) async fn wait(
             "funding or destination confirmation has not completed"
         };
         if ready(&snapshot, &manifest.start.pools)? {
+            check_observation(child, deadline, stop)?;
             registry.event(
                 &manifest.run_id,
                 "bootstrap_ready",
@@ -118,6 +119,13 @@ pub(crate) enum WaitScope<'a> {
 pub(super) enum WaitOutcome {
     Finished,
     DependencyDeadline,
+}
+
+fn evidence_deadline(scope: WaitScope<'_>) -> Result<WaitOutcome> {
+    if matches!(scope, WaitScope::Dependencies(_)) {
+        return Ok(WaitOutcome::DependencyDeadline);
+    }
+    anyhow::bail!("payment observation deadline reached")
 }
 
 /// Keep the child reconciliation tasks alive while successful dispatched cases
@@ -180,13 +188,13 @@ pub(super) async fn wait_evidence(
         )?;
         drop(projection);
         check_scenarios = false;
+        check_application(child, stop)?;
+        if Instant::now() >= deadline {
+            return evidence_deadline(scope);
+        }
         if waiting == 0 {
             return Ok(WaitOutcome::Finished);
         }
-        ensure!(
-            !child.exited()? && !child.fault.is_cancelled(),
-            "application failed while awaiting payment evidence"
-        );
         if progress.elapsed() >= Duration::from_secs(15) {
             eprintln!(
                 "qualification awaiting canonical payment evidence for {waiting} cases; no paid calls are retried"
@@ -197,12 +205,7 @@ pub(super) async fn wait_evidence(
             biased;
             _ = stop.cancelled() => anyhow::bail!("payment observation cancelled; reservations remain held"),
             _ = child.fault.cancelled() => anyhow::bail!("application failed while awaiting payment evidence"),
-            _ = tokio::time::sleep_until(deadline) => {
-                if matches!(scope, WaitScope::Dependencies(_)) {
-                    return Ok(WaitOutcome::DependencyDeadline);
-                }
-                anyhow::bail!("payment observation deadline reached; unresolved debit evidence remains incomplete")
-            }
+            _ = tokio::time::sleep_until(deadline) => return evidence_deadline(scope),
             _ = tokio::time::sleep(Duration::from_secs(1)) => {},
         }
     }

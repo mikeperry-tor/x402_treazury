@@ -234,6 +234,19 @@ fn check_stop(stop: &CancellationToken) -> Result<()> {
     Ok(())
 }
 
+fn check_application(child: &mut Process, stop: &CancellationToken) -> Result<()> {
+    check_stop(stop)?;
+    ensure!(!child.exited()? && !child.fault.is_cancelled(), "application failed during qualification observation");
+    Ok(())
+}
+
+// A store or registry read can outlive the wait that started it.
+fn check_observation(child: &mut Process, deadline: Instant, stop: &CancellationToken) -> Result<()> {
+    check_application(child, stop)?;
+    ensure!(Instant::now() < deadline, "qualification observation deadline reached");
+    Ok(())
+}
+
 async fn inventory(client: &mcp::Client, expected: &Value, limit: usize, deadline: Instant, stop: &CancellationToken) -> Result<()> {
     tokio::select! {
         biased;
@@ -280,6 +293,7 @@ async fn ready(
             .find(|i| i["server"] == *name)
             .context("missing prepared listener")?;
         inventory(client, expected, limit, deadline, stop).await?;
+        check_observation(child, deadline, stop)?;
     }
     Ok(())
 }
@@ -306,41 +320,11 @@ async fn execute(
         let Some(phase_deadline) = phase_deadline(m, phase, deadline)? else {
             continue;
         };
-        if !m.start.pools.is_empty() && !phase.depends_on.is_empty() {
-            let outcome = bootstrap::wait_evidence(
-                registry,
-                m,
-                bootstrap::WaitScope::Dependencies(phase),
-                child.running()?,
-                phase_deadline,
-                stop,
-            )
-            .await?;
-            if matches!(outcome, bootstrap::WaitOutcome::DependencyDeadline)
-                || Instant::now() >= phase_deadline
-            {
-                let process = child.running()?;
-                ensure!(
-                    Instant::now() < deadline
-                        && !stop.is_cancelled()
-                        && !process.fault.is_cancelled()
-                        && !process.exited()?,
-                    "execution ended while awaiting prerequisite evidence"
-                );
-                eprintln!(
-                    "phase {} skipped because its deadline passed while checking prerequisites",
-                    phase.id
-                );
-                continue;
-            }
-        }
-        // Refuse a dependent phase before starting rotation or stopping Tor.
-        // Reservation still checks the evidence for each batch.
-        if !phase.depends_on.is_empty() && !registry.dependencies_ready(&m.run_id, &phase.id)? {
-            eprintln!(
-                "phase {} skipped because prerequisites have not passed",
-                phase.id
-            );
+        if !phase.depends_on.is_empty()
+            && !execution.prerequisites_ready(
+                registry, phase, child.running()?, phase_deadline, deadline,
+            ).await?
+        {
             continue;
         }
         prepare_outage(
@@ -401,6 +385,41 @@ enum BatchOutcome {
 }
 
 impl ExecutionContext<'_> {
+    // Decide before starting rotation or stopping Tor. Reservation still
+    // checks the evidence for each batch.
+    async fn prerequisites_ready(
+        &self,
+        registry: &mut Registry,
+        phase: &Phase,
+        child: &mut Process,
+        phase_deadline: Instant,
+        run_deadline: Instant,
+    ) -> Result<bool> {
+        let m = self.manifest;
+        let waited = if m.start.pools.is_empty() {
+            bootstrap::WaitOutcome::Finished
+        } else {
+            bootstrap::wait_evidence(
+                registry, m, bootstrap::WaitScope::Dependencies(phase),
+                child, phase_deadline, self.stop,
+            ).await?
+        };
+        let ready = matches!(waited, bootstrap::WaitOutcome::Finished)
+            && registry.dependencies_ready(&m.run_id, &phase.id)?;
+        check_observation(child, run_deadline, self.stop)?;
+        if Instant::now() >= phase_deadline {
+            eprintln!(
+                "phase {} skipped because its deadline passed while checking prerequisites",
+                phase.id
+            );
+            return Ok(false);
+        }
+        if !ready {
+            eprintln!("phase {} skipped because prerequisites have not passed", phase.id);
+        }
+        Ok(ready)
+    }
+
     async fn run_round(
         &self,
         registry: &mut Registry,

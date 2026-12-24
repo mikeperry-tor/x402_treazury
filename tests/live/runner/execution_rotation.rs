@@ -41,14 +41,7 @@ pub(super) async fn tick(
     deadline: Instant,
     stop: &CancellationToken,
 ) -> Result<()> {
-    ensure!(
-        !child.exited()? && !child.fault.is_cancelled(),
-        "application failed while observing rotation"
-    );
-    ensure!(
-        Instant::now() < deadline,
-        "rotation observation deadline reached; retained evidence is incomplete"
-    );
+    check_observation(child, deadline, stop)?;
     tokio::select! {
         biased;
         _ = stop.cancelled() => anyhow::bail!("rotation cancelled; accepted work remains durable"),
@@ -83,7 +76,7 @@ pub(super) async fn await_baseline(
     let mut progress = Instant::now() - Duration::from_secs(15);
     loop {
         if let Some(observation) = registry.pool_observation(&m.run_id, request)? {
-            check_stop(stop)?;
+            check_observation(child, deadline, stop)?;
             return Ok(observation);
         }
         if progress.elapsed() >= Duration::from_secs(15) {
@@ -210,11 +203,12 @@ impl Controller {
             .as_str()
             .context("rotation pool ID missing")?
             .to_owned();
-        check_stop(stop)?;
+        check_observation(child, deadline, stop)?;
         let request = registry.request_pool_observation(&m.run_id, &pool, &round.pool, now()?)?;
         let observation =
             await_baseline(registry, m, phase, &request, child, deadline, stop).await?;
         let (estimate, generation) = estimate_baseline(&observation, &pool, phase, &round, prior)?;
+        check_observation(child, deadline, stop)?;
         registry.event(
             &m.run_id,
             "rotation_started",
@@ -251,6 +245,7 @@ impl Controller {
                 &state,
                 &self.pool,
             )? {
+                check_observation(child, deadline, stop)?;
                 return Ok((&self.state, &self.pool, job));
             }
             tick(child, deadline, stop).await?;
@@ -301,6 +296,7 @@ impl Controller {
             return Ok(());
         }
         let after = snapshot(&self.state, &self.treasury_id).await?;
+        check_observation(child, deadline, stop)?;
         let changed = self.payer_changed(&after)?;
         if self.consumed {
             let observed = x402_treazury::qualification::lifecycle::consumed_reserve(
@@ -378,6 +374,7 @@ impl Controller {
             let expected_generation = self.generation;
             if crate::rotation_report::refill_ready(&state, &self.pool, &job, expected_generation)?
             {
+                check_observation(child, deadline, stop)?;
                 registry.event(
                     &m.run_id,
                     "rotation_refill_ready",
