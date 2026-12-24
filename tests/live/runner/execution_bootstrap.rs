@@ -152,7 +152,7 @@ pub(super) async fn wait_evidence(
             if case.execution == "COMPLETED"
                 && case.semantic == "PASSED"
                 && terminal_without_debit(case)
-                && !complete(case, manifest, &projection.debits)
+                && !complete(case, manifest, &projection.payments.proofs)
                 && terminal_reported.insert(case.case.clone())
             {
                 eprintln!(
@@ -176,7 +176,7 @@ pub(super) async fn wait_evidence(
                 },
             manifest,
             scope,
-            &projection.debits,
+            &projection.payments.proofs,
         )?;
         drop(projection);
         check_scenarios = false;

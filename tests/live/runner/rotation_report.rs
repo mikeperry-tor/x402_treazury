@@ -111,7 +111,7 @@ pub(crate) fn assess(
     m: &Manifest,
     events: &[Value],
     cases: &[CaseRow],
-    proofs: &std::collections::BTreeMap<String, Value>,
+    payments: &crate::registry::VerifiedPayments,
 ) -> Result<(Section, PassedRounds)> {
     let mut passed = PassedRounds::new();
     let config = registry.pins(&m.run_id)?.resolved_config;
@@ -137,7 +137,7 @@ pub(crate) fn assess(
                         )?
                         .context("rotation baseline observation missing")?;
                     let (result, generation) =
-                        evaluate_round(phase, events, cases, start, &observation, &config, proofs)?;
+                        evaluate_round(phase, events, cases, start, &observation, &config, payments)?;
                     if let Some(generation) = generation {
                         passed.insert((phase.id.clone(), index), generation);
                     }
@@ -195,7 +195,7 @@ fn evaluate_round(
     start: &Value,
     observation: &Value,
     config: &Value,
-    proofs: &std::collections::BTreeMap<String, Value>,
+    payments: &crate::registry::VerifiedPayments,
 ) -> Result<(Assessment, Option<u64>)> {
     let rounds = match &phase.scenario {
         Scenario::Rotation { rounds, .. }
@@ -269,7 +269,7 @@ fn evaluate_round(
         cases,
         observation,
         config,
-        proofs,
+        payments,
         &promotion,
     )?;
     let Some((_, ready)) = round_event(
@@ -329,7 +329,9 @@ fn phase_result(
         })
         .collect();
     let (assessment, generation) =
-        evaluate_round(phase, events, &cases, start, observation, config, proofs)?;
+        evaluate_round(phase, events, &cases, start, observation, config, &crate::registry::VerifiedPayments {
+            proofs: proofs.clone(), outcomes: crate::registry::outcomes(events)?,
+        })?;
     let result = serde_json::to_value(assessment)?;
     assert_eq!(generation.is_some(), result["rotation_status"] == "passed");
     Ok(result)
@@ -494,10 +496,10 @@ fn case_outcomes(
     cases: &[CaseRow],
     observation: &Value,
     config: &Value,
-    proofs: &std::collections::BTreeMap<String, Value>,
+    payments: &crate::registry::VerifiedPayments,
     promotion: &Promotion<'_>,
 ) -> Result<CaseOutcomes> {
-    let outcomes = crate::registry::outcomes(events)?;
+    let crate::registry::VerifiedPayments { proofs, outcomes } = payments;
     let job = promotion.job;
     let mut overlap = Vec::new();
     let mut admission_failed = false;

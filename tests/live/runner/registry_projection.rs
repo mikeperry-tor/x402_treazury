@@ -56,7 +56,7 @@ pub(crate) struct PhaseReadiness {
 pub(crate) struct QualificationProjection {
     pub phases: BTreeMap<String, PhaseReadiness>,
     pub admitted: BTreeSet<String>,
-    pub debits: BTreeMap<String, Value>,
+    pub payments: VerifiedPayments,
     pub cases: Vec<CaseRow>,
     pub evaluation: Option<Evaluation>,
     pub skipped: BTreeSet<String>,
@@ -67,7 +67,7 @@ impl QualificationProjection {
         cases: Vec<CaseRow>,
         events: &[CurrentEvent],
         skipped: BTreeSet<String>,
-        debits: BTreeMap<String, Value>,
+        payments: VerifiedPayments,
     ) -> Result<Self> {
         let mut phases = BTreeMap::new();
         let mut admitted = BTreeSet::new();
@@ -121,7 +121,7 @@ impl QualificationProjection {
                 let settled = if case.unsigned {
                     row.settlement == "NOT_SIGNED"
                 } else {
-                    row.settlement == "USED" && debits.contains_key(id)
+                    row.settlement == "USED" && payments.proofs.contains_key(id)
                 };
                 ready &= row.execution == "COMPLETED" && row.semantic == "PASSED" && settled;
             }
@@ -130,7 +130,7 @@ impl QualificationProjection {
         Ok(Self {
             phases,
             admitted,
-            debits,
+            payments,
             cases,
             evaluation: None,
             skipped,
@@ -140,6 +140,7 @@ impl QualificationProjection {
 
 pub(super) enum Scope {
     Payments,
+    Claims,
     Dispatch,
     Scenarios,
 }
@@ -158,9 +159,11 @@ impl CurrentEvent {
 
 impl Registry {
     pub(super) fn current_events(&self, run: &str, scope: Scope) -> Result<Vec<CurrentEvent>> {
+        let limit = if matches!(scope, Scope::Claims) { 20000 } else { 50000 };
         let mut statement = self.db.prepare(
             &format!("SELECT kind,{},at FROM events WHERE run=?1 AND (
-                kind='application_payment' OR (?4 AND kind IN ('application_receipt','application_debit_verified','payment_observed'))
+                (?5 AND kind IN ('application_claim','application_finished'))
+                OR (NOT ?5 AND kind='application_payment') OR (?4 AND kind IN ('application_receipt','application_debit_verified','payment_observed'))
                 OR (?2 AND kind IN ('rotation_started','restart_requested','restart_drained','restart_completed'))
                 OR (?3 AND kind IN ('execution_started','execution_resumed','cover_observed','funding_execution',
                     'bootstrap_wait_started','bootstrap_wait_progress','bootstrap_ready','mcp_dispatch_intent',
@@ -168,19 +171,21 @@ impl Registry {
                     'application_help','application_challenge','application_debit_check','application_finished',
                     'tor_outage_started','tor_outage_qualified','rotation_promotion','pool_observation_requested',
                     'application_pool_observation','rotation_refill_ready','application_session','restart_checkpoint_unobserved'))
-             ) ORDER BY seq LIMIT 50001", document_column("detail")),
+             ) ORDER BY seq LIMIT ?6", document_column("detail")),
         )?;
         let mut rows = statement.query(params![
             run,
-            !matches!(scope, Scope::Payments),
+            matches!(scope, Scope::Scenarios | Scope::Dispatch),
             matches!(scope, Scope::Scenarios),
-            !matches!(scope, Scope::Dispatch)
+            matches!(scope, Scope::Scenarios | Scope::Payments),
+            matches!(scope, Scope::Claims),
+            i64::try_from(limit + 1)?
         ])?;
         let mut records = Vec::new();
         while let Some(row) = rows.next()? {
             ensure!(
-                records.len() < 50000,
-                "projection exceeds 50000 runtime events"
+                records.len() < limit,
+                "projection exceeds {limit} runtime events"
             );
             records.push(CurrentEvent {
                 detail: QualificationEvent::decode(
@@ -195,17 +200,7 @@ impl Registry {
 }
 
 impl Registry {
-    pub(crate) fn projection(
-        &self,
-        m: &Manifest,
-        scenarios: bool,
-    ) -> Result<QualificationProjection> {
-        let tx = self
-            .db
-            .is_autocommit()
-            .then(|| self.db.unchecked_transaction())
-            .transpose()?;
-        let run = &m.run_id;
+    pub(super) fn case_rows(&self, run: &str) -> Result<Vec<CaseRow>> {
         let rows = self
             .db
             .prepare(
@@ -221,6 +216,21 @@ impl Registry {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub(crate) fn projection(
+        &self,
+        m: &Manifest,
+        scenarios: bool,
+    ) -> Result<QualificationProjection> {
+        let tx = self
+            .db
+            .is_autocommit()
+            .then(|| self.db.unchecked_transaction())
+            .transpose()?;
+        let run = &m.run_id;
+        let rows = self.case_rows(run)?;
         ensure!(
             rows.len() == m.cases.len(),
             "case inventory differs from manifest"
@@ -234,18 +244,18 @@ impl Registry {
         let records = self.current_events(run, scope)?;
         // Without scenario evaluation, keep the separate payment and dispatch
         // row budgets. Neither projection can crowd the other out.
-        let debits = if scenarios {
+        let payments = if scenarios {
             super::debits::verified(&records)?
         } else {
-            self.verified_debits(run)?
+            super::debits::verified(&self.current_events(run, Scope::Payments)?)?
         };
-        let mut result = QualificationProjection::from_run(m, rows, &records, skipped, debits)?;
+        let mut result = QualificationProjection::from_run(m, rows, &records, skipped, payments)?;
         if scenarios {
             let events = records
                 .iter()
                 .map(|e| e.observation(run))
                 .collect::<Result<Vec<_>>>()?;
-            let (_, count, completion) = self.application_observation(run, &result.debits)?;
+            let (_, count, completion) = Self::application_observation(m, &result.cases, &records, &result.payments.proofs)?;
             let claims = decisions::Application::Verified(count);
             let timeline = events
                 .iter()
@@ -253,7 +263,7 @@ impl Registry {
                 .collect();
             let outage = events.iter().any(|e| e["kind"] == "tor_outage_qualified");
             let decisions =
-                self.evaluate_scenarios(m, &result.cases, &events, claims, Ok(&result.debits))?;
+                self.evaluate_scenarios(m, &result.cases, &events, claims, Ok(&result.payments))?;
             for phase in &m.phases {
                 result
                     .phases
@@ -343,7 +353,7 @@ impl QualificationProjection {
                     Some(&c.settlement),
                     Some(&c.semantic),
                     m,
-                    &self.debits,
+                    &self.payments.proofs,
                 )
             {
                 return Ok(Outcome::Incomplete);
