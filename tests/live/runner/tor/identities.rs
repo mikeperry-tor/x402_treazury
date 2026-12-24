@@ -138,6 +138,11 @@ fn tool_url<'a>(snapshot: &'a Value, tool: &'a Value) -> Result<&'a str> {
     )
 }
 
+fn endpoint(host: &str, url: &reqwest::Url) -> Result<String> {
+    let port = url.port_or_known_default().context("endpoint port missing")?;
+    Ok(format!("{host}:{port}").to_ascii_lowercase())
+}
+
 fn discovery_catalogs(m: &Manifest, snapshot: &Value, fetched: bool) -> Result<IdentityMap> {
     let policy: NetworkPolicy =
         x402_treazury::config_io::decode_json(&snapshot["deployment"]["network"])?;
@@ -151,12 +156,7 @@ fn discovery_catalogs(m: &Manifest, snapshot: &Value, fetched: bool) -> Result<I
         );
         let origin = url.origin().ascii_serialization();
         let key = IdentityKey::Discovery(origin.clone());
-        let target = format!(
-            "{}:{}",
-            url.host_str().context("origin host missing")?,
-            url.port_or_known_default().context("origin port missing")?
-        )
-        .to_ascii_lowercase();
+        let target = endpoint(url.host_str().context("origin host missing")?, &url)?;
         insert(
             &mut result,
             &context,
@@ -256,11 +256,7 @@ fn unsigned_map_catalogs(
         for url in funding.base_rpc_urls(|_| None)? {
             let url = reqwest::Url::parse(&url)?;
             let origin = url.origin().ascii_serialization();
-            let target = format!(
-                "{}:{}",
-                url.host_str().context("RPC host missing")?,
-                url.port_or_known_default().context("RPC port missing")?
-            );
+            let target = endpoint(url.host_str().context("RPC host missing")?, &url)?;
             add(
                 IdentityKey::Discovery(origin.clone()),
                 IsolationId::discovery(&origin)?,

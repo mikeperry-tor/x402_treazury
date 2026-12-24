@@ -32,10 +32,7 @@ pub(super) fn complete(marker: Option<&Value>, bytes: &[u8], count: usize) -> Re
         return Ok(false);
     };
     ensure!(
-        marker["version"] == 1
-            && marker["complete"] == true
-            && marker["event_count"].as_u64() == Some(count as u64)
-            && marker["events_sha256"] == files::hash(bytes),
+        *marker == super::seal::completion_marker(&files::hash(bytes), count, None),
         "Tor control completion marker disagrees with retained events"
     );
     Ok(true)
@@ -216,6 +213,9 @@ mod tests {
         assert!(complete(Some(&marker), bytes, 1).unwrap());
         assert!(complete(Some(&marker), b"650 CIRC 2 BUILT\n", 1).is_err());
         assert!(complete(Some(&marker), bytes, 2).is_err());
+        let mut extra = marker;
+        extra["other"] = json!(false);
+        assert!(complete(Some(&extra), bytes, 1).is_err());
     }
 }
 

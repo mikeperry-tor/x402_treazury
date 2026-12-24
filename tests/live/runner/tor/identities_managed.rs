@@ -15,13 +15,7 @@ fn target(url: &str) -> Result<String> {
     let host = url
         .domain()
         .context("Tor identity target requires a remote hostname")?;
-    Ok(format!(
-        "{}:{}",
-        host,
-        url.port_or_known_default()
-            .context("endpoint port missing")?
-    )
-    .to_ascii_lowercase())
+    endpoint(host, &url)
 }
 fn infrastructure_discovery(
     map: &mut IdentityMap,
