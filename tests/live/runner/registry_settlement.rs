@@ -78,7 +78,7 @@ impl Registry {
             let mut pending=false;
             let mut canonical=Vec::new();
             for raw in &payments {
-                let payment: Value = serde_json::from_str(raw)?;
+                let payment: Value = parse_json(raw.as_bytes())?;
                 let outcome = {
                 let attempt = attempts.iter().find(|a| a["id"] == payment["attempt_id"]);
                 let resolution = resolutions

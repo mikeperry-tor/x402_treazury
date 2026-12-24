@@ -138,7 +138,7 @@ fn validate(db: &Connection, m: &Manifest, run: &str) -> Result<BTreeSet<String>
     let mut consumed = BTreeSet::new();
     let mut generations = std::collections::BTreeMap::new();
     for raw in rows {
-        let event: Value = serde_json::from_str(&raw)?;
+        let event: Value = parse_json(raw.as_bytes())?;
         let phase_id = event["phase"].as_str().context("promotion phase missing")?;
         let index = usize::try_from(event["round"].as_u64().context("promotion round missing")?)?;
         ensure!(
@@ -200,7 +200,7 @@ fn validate(db: &Connection, m: &Manifest, run: &str) -> Result<BTreeSet<String>
             event["replacement_job"] == json!(job),
             "promotion replacement evidence changed"
         );
-        let ids: Vec<String> = serde_json::from_value(event["skipped"].clone())?;
+        let ids: Vec<String> = x402_treazury::config_io::decode_json(&event["skipped"])?;
         ensure!(
             ids.len() < round.depletion_cases.len() && round.depletion_cases.ends_with(&ids),
             "skipped calls must be the unused suffix after at least one depletion call"
