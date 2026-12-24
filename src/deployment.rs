@@ -627,13 +627,21 @@ impl Deployment {
         path: &Path,
         network_override: Option<&crate::network::NetworkConfig>,
     ) -> Result<MetaConfig> {
-        let mut config = Self::read_config(path, network_override).await?;
+        let config = Self::inspection_paths(path, network_override).await?;
         config.validate_version()?;
+        crate::discovery::policy::validate_registry_path(&config, path)?;
+        Ok(config)
+    }
+
+    async fn inspection_paths(
+        path: &Path,
+        network_override: Option<&crate::network::NetworkConfig>,
+    ) -> Result<MetaConfig> {
+        let mut config = Self::read_config(path, network_override).await?;
         crate::discovery::policy::resolve(&mut config, path);
         if let Some(t) = &mut config.treasury {
             t.resolve(path);
         }
-        crate::discovery::policy::validate_registry_path(&config, path)?;
         Ok(config)
     }
 
@@ -641,8 +649,9 @@ impl Deployment {
         path: &Path,
         network_override: Option<&crate::network::NetworkConfig>,
     ) -> Result<(MetaConfig, Resolution, serde_json::Value)> {
-        let config = Self::registry_config(path, network_override).await?;
+        let config = Self::inspection_paths(path, network_override).await?;
         let wallet_resolution = config.validate()?;
+        crate::discovery::policy::validate_registry_path(&config, path)?;
         let discovery_wallets = config
             .relay_fallback
             .as_ref()
