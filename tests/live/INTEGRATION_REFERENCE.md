@@ -435,6 +435,8 @@ target/release/examples/live_integration authorize-registry \
 - `prepare` pins binary build identity and SHA-256, fetches and hashes full
   catalogs (up to 128 MiB), validates tools and arguments, reloads the frozen
   catalogs to verify exact parity, and writes an immutable `prepared` record.
+  The registry digest covers the exact stored pin bytes. The supervisor
+  reads pins, catalog metadata, and build identity as named JSON objects.
   At execution the supervisor verifies the frozen files once. The application
   launcher and owned Tor supervisor share the resulting configuration and
   catalog snapshot. A restart uses the same pins and original deadline.

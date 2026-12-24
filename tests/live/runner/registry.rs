@@ -418,7 +418,7 @@ impl Registry {
             |r| Ok((row_document(r, 0)?, r.get(1)?)),
         )?;
         ensure!(files::hash(&raw) == digest, "registry pin digest mismatch");
-        Ok((parse_json(raw.as_bytes())?, digest))
+        Ok((events::object(&raw)?, digest))
     }
     pub fn record_launch(&self, run: &str, binding: &Binding, funding: &Value, at: i64,
         (stop,deadline): (&tokio_util::sync::CancellationToken,tokio::time::Instant)) -> Result<()> {
