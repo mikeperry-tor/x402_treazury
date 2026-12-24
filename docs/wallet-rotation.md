@@ -481,7 +481,7 @@ remain available for observation.
 - **Quote refresh:** Requires proof of no accepted calculation and no outgoing
   bytes, archiving the old binding and allocating a fresh operation ID and
   refund receiver. Expired returned quote deadlines block new preparation and
-  first submission (with no extra 5-minute margin). Scheduling, submission
+  first submission (with no extra 5-minute margin). Scheduling, submission,
   and explicit rebroadcast use the deadline in the authenticated quote for
   the original operation, even if the plaintext deadline is missing or stale.
 - **Bound NEAR `SUCCESS`:** Validated `SUCCESS` for the exact saved quote and

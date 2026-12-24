@@ -310,7 +310,7 @@ Method retry boundaries are enforced strictly before any retry or relay:
 - **Unsigned payer handoff:** A validated price challenge can move an
   unrestricted request to another eligible payer before signing, for any
   method. Each payer obtains its own challenge. If a wallet cannot load its
-  signer before journal admission, only an unrestricted `GET`, `HEAD` or
+  signer before journal admission, only an unrestricted `GET`, `HEAD`, or
   payment-gated `POST` may switch wallets. Private headers stay with the
   original wallet even when its signer fails.
 - **Recognized insufficient-funds traversal (managed profiles only):** After
