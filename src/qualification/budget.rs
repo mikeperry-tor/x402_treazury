@@ -22,7 +22,7 @@ pub fn used(db: &Connection, run: Option<&str>) -> Result<u64> {
         super::document_column("detail")
     ))?;
     for raw in payments.query_map([run], |r| crate::qualification::row_document(r, 0))? {
-        let event: Value = crate::strict_json::from_str(&raw?)?;
+        let event: super::archive::Charge = super::events::object(&raw?)?;
         let amount = event_amount(&event)?;
         total = total
             .checked_add(amount)
@@ -31,12 +31,8 @@ pub fn used(db: &Connection, run: Option<&str>) -> Result<u64> {
     Ok(total)
 }
 
-fn event_amount(event: &Value) -> Result<u64> {
-    event["amount"]
-        .as_str()
-        .context("payment budget amount missing")?
-        .parse()
-        .map_err(Into::into)
+fn event_amount(event: &super::archive::Charge) -> Result<u64> {
+    Ok(event.amount.parse()?)
 }
 
 /// Derived only inside the admission owner's existing IMMEDIATE transaction.
@@ -60,15 +56,12 @@ pub(crate) fn admission_totals(db: &Connection, run: &str, case: &str) -> Result
         ))
     })? {
         let (current_run, raw) = row?;
-        let event: Value =
-            crate::strict_json::from_str(&raw).context("malformed qualification payment event")?;
-        if current_run == Some(true) && event["case"] == case {
+        let event: super::archive::Charge =
+            super::events::object(&raw).context("malformed qualification payment event")?;
+        if current_run == Some(true) && event.case.as_deref() == Some(case) {
             // Preserve the case parser's ORIGINAL text domain; u64 -> U256 would
             // wrongly accept historical +1 that this parser rejects.
-            let value: U256 = event["amount"]
-                .as_str()
-                .context("recorded attempt amount missing")?
-                .parse()?;
+            let value: U256 = event.amount.parse()?;
             totals.case = totals
                 .case
                 .checked_add(value)

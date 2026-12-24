@@ -54,6 +54,7 @@ pub(super) async fn wait(
             x402_treazury::rotation::store::qualification_state(&state,x402_treazury::rotation::store::ExpectedIdentity::MustMatch(&treasury))
         })
         .await??;
+        let snapshot=serde_json::to_value(snapshot)?;
         funding_reason = if snapshot["treasury_status"]["funding_jobs"].as_array().is_some_and(|jobs| jobs.iter().any(|job|
             job["last_error"].as_str().is_some_and(|error| error.starts_with("treasury_insufficient_spendable_funds")))) {
             "the treasury has insufficient spendable ZEC for funding or its funds could not yet be assessed"
@@ -282,13 +283,13 @@ mod tests {
             .unwrap()
             .wallet_id;
         let names = vec!["a".into()];
-        let snapshot = store.qualification_state().unwrap();
+        let snapshot = serde_json::json!(store.qualification_state().unwrap());
         assert_eq!(snapshot["treasury_status"]["schema_version"], 6);
         assert_eq!(snapshot["treasury_status"]["state_schema_version"], 23);
         assert_eq!(snapshot["lifecycle"]["schema_version"], 2);
         assert!(!ready(&snapshot, &names).unwrap());
         crate::rpc_evidence::credit(&mut store, &wallet, "1000000", 100).unwrap();
-        let snapshot = store.qualification_state().unwrap();
+        let snapshot = serde_json::json!(store.qualification_state().unwrap());
         assert!(
             snapshot["treasury_status"]["pools"][0]["addresses"]
                 .as_array()
@@ -298,7 +299,7 @@ mod tests {
         );
         assert!(ready(&snapshot, &names).unwrap());
         store.disable_pool("a").unwrap();
-        assert!(!ready(&store.qualification_state().unwrap(), &names).unwrap());
+        assert!(!ready(&serde_json::json!(store.qualification_state().unwrap()), &names).unwrap());
     }
     #[test]
     fn readiness_requires_each_enabled_groups_current_inventory_and_serving_identity() {

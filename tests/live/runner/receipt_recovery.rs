@@ -263,7 +263,7 @@ pub async fn reconcile(state: &Path, run: &str, evidence: &Path) -> Result<u8> {
     let catalogs = pins.catalogs.as_ref().context("catalog pins missing")?;
     let (archive, _) = catalogs.verify_archive(&manifest)?;
     registry.application_evidence(run)?;
-    let snapshot = store::qualification_state_owned(state, &owner, x402_treazury::rotation::store::ExpectedIdentity::MustMatch(&manifest.treasury_id))?;
+    let snapshot = json!(store::qualification_state_owned(state, &owner, x402_treazury::rotation::store::ExpectedIdentity::MustMatch(&manifest.treasury_id))?);
 
     let config: ObservationConfig = x402_treazury::config_io::decode_json(&archive["deployment"])?;
     let funding = config.funding.config()?;

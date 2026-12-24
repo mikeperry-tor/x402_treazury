@@ -4,7 +4,8 @@ use super::*;
 
 const RELEASE_TABLE: &str = "reserve_releases";
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReserveRelease {
     pub operation_id: String,
     pub job_id: String,

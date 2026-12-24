@@ -435,7 +435,7 @@ async fn unsupported_refund_binding_is_rejected_before_sync_or_preparation() {
                 );
                 s.require_preparation_available()?;
                 assert!(
-                    s.qualification_state()?["pending_source_operations"]
+                    serde_json::json!(s.qualification_state()?)["pending_source_operations"]
                         .as_array()
                         .unwrap()
                         .is_empty()

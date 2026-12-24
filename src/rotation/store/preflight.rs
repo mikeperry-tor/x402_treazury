@@ -200,7 +200,9 @@ mod tests {
                         path,
                         crate::rotation::store::ExpectedIdentity::Unbound
                     )
-                    .unwrap()["treasury_status"]["treasury_id"],
+                    .unwrap()
+                    .treasury_status
+                    .treasury_id,
                     id
                 );
                 assert!(store::status(path, store::ExpectedIdentity::MustMatch("wrong")).is_err());
@@ -293,7 +295,9 @@ mod tests {
         );
         assert_eq!(
             store::qualification_state(&state, crate::rotation::store::ExpectedIdentity::Unbound)
-                .unwrap()["treasury_status"]["treasury_id"],
+                .unwrap()
+                .treasury_status
+                .treasury_id,
             id
         );
         // Unsafe sidecars still fail read-only inspection.

@@ -55,6 +55,7 @@ pub(super) fn validate(guard: &RegistryPermits, current: &Value) -> Result<()> {
         &guard.binding.run,
         &manifest,
         &pools,
+        &jobs,
         existing_funds_only,
     )?;
     let bootstrap = bootstrap_claims(profiles, &pools)?;
@@ -189,8 +190,8 @@ fn validate_incomplete_jobs(
             continue;
         }
         let owned: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM funding_permits WHERE run=?1 AND job=?2)",
-            params![guard.binding.run, id],
+            "SELECT EXISTS(SELECT 1 FROM funding_permits WHERE run=?1 AND job=?2 AND pool=?3)",
+            params![guard.binding.run, id, name(job, "pool_name")?],
             |r| r.get(0),
         )?;
         let outside_scope = !array(&manifest["start"], "pools")?
@@ -221,12 +222,20 @@ fn validate_start_readiness(
     run: &str,
     manifest: &Value,
     pools: &BTreeMap<&str, &Value>,
+    jobs: &BTreeMap<&str, &Value>,
     existing_funds_only: bool,
 ) -> Result<()> {
-    let resumed: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM funding_permits WHERE run=?1) OR EXISTS(SELECT 1 FROM events WHERE run=?1 AND kind='application_claim')", [run], |r| r.get(0))?;
+    let treasury_only = manifest["start"]["mode"] == "treasury_only";
+    let resumed = treasury_only
+        && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM funding_permits WHERE run=?1)
+                 OR EXISTS(SELECT 1 FROM events WHERE run=?1 AND kind='application_claim')",
+            [run],
+            |r| r.get::<_, bool>(0),
+        )?;
     for selected in array(&manifest["start"], "pools")? {
         let pool = pools.values().find(|p| p["name"] == *selected);
-        if manifest["start"]["mode"] == "treasury_only" {
+        if treasury_only {
             ensure!(
                 resumed || pool.is_none(),
                 "treasury-only start already has selected allocations"
@@ -235,23 +244,61 @@ fn validate_start_readiness(
             let pool = pool.context("selected funded pool missing; bootstrap must be explicit")?;
             ensure!(
                 pool["serving_ready"] == true
-                    && (existing_funds_only || pool["inventory_ready"] == true),
+                    && (existing_funds_only
+                        || pool["inventory_ready"] == true
+                        || pending_refills(pool, jobs)?),
                 "selected pool lacks required funded capacity"
             );
-            if !resumed {
-                let wallets = array(pool, "addresses")?;
-                ensure!(
-                    wallets.iter().any(|w| matches!(
-                        w["role"].as_str(),
-                        Some("ACTIVE" | "RETAINED" | "READY")
-                    )),
-                    "funded start needs an eligible payer; repair must be explicit"
-                );
-            }
+            ensure!(
+                array(pool, "addresses")?
+                    .iter()
+                    .any(|w| matches!(w["role"].as_str(), Some("ACTIVE" | "RETAINED" | "READY"))),
+                "funded start needs an eligible payer; repair must be explicit"
+            );
         }
     }
     Ok(())
 }
+
+// For a selected pool with funding authority, validate_incomplete_jobs
+// already requires this run's permit for each incomplete job.
+fn pending_refills(pool: &Value, jobs: &BTreeMap<&str, &Value>) -> Result<bool> {
+    if pool["enabled"] != true || pool["inventory_ready"] != false {
+        return Ok(false);
+    }
+    let mut pending = false;
+    for claim in array(pool, "reserve_claims")? {
+        match (
+            claim["enabled"].as_bool(),
+            claim["destination_ready"].as_bool(),
+        ) {
+            (Some(false), _) | (Some(true), Some(true)) => continue,
+            (Some(true), Some(false)) => {}
+            _ => return Ok(false),
+        }
+        let wallet_id = name(claim, "wallet_id")?;
+        let Some(wallet) = array(pool, "addresses")?
+            .iter()
+            .find(|w| w["id"] == wallet_id && w["role"] == "ALLOCATED")
+        else {
+            return Ok(false);
+        };
+        let Some(job) = jobs.values().find(|j| {
+            j["pool_id"] == pool["id"]
+                && j["pool_name"] == pool["name"]
+                && j["wallet_id"] == wallet_id
+                && j["recipient"] == wallet["address"]
+        }) else {
+            return Ok(false);
+        };
+        if !qualification::lifecycle::parse_job(job)?.is_pending() {
+            return Ok(false);
+        }
+        pending = true;
+    }
+    Ok(pending)
+}
+
 fn bootstrap_claims<'a>(
     profiles: &'a serde_json::Map<String, Value>,
     pools: &BTreeMap<&str, &Value>,
@@ -376,6 +423,59 @@ fn validate_source(db: &Connection, old: &Value, current: &Value) -> Result<()> 
     Ok(())
 }
 
+fn payment_history(
+    db: &Connection,
+    run: &str,
+    needed: &BTreeMap<&str, &Value>,
+) -> Result<BTreeMap<String, (Option<String>, Value)>> {
+    let mut admissions = BTreeMap::new();
+    let mut rows = db.prepare(&format!(
+        "SELECT run,{} FROM events WHERE kind='application_payment' ORDER BY seq",
+        qualification::document_column("detail")
+    ))?;
+    let mut cursor = rows.query([])?;
+    while let Some(row) = cursor.next()? {
+        let owner: Option<String> = row.get(0)?;
+        let raw = qualification::row_document(row, 1)?;
+        let event: Value = qualification::events::object(&raw)?;
+        if let Some(id) = event["attempt_id"]
+            .as_str()
+            .filter(|id| needed.contains_key(id))
+        {
+            if owner.as_deref() == Some(run) {
+                let payment: qualification::events::ApplicationPayment =
+                    crate::config_io::decode_json(&event)?;
+                ensure!(
+                    payment.stage == "signed_admission_pending"
+                        && payment.admission_evidence_version == 2,
+                    "invalid current payment admission"
+                );
+                qualification::validate_admission_balance(&event)?;
+            }
+            let id = id.to_owned();
+            let mut event = event;
+            let fields = event.as_object_mut().context("expected a payment object")?;
+            fields.retain(|key, _| {
+                matches!(
+                    key.as_str(),
+                    "case"
+                        | "wallet"
+                        | "pool"
+                        | "generation"
+                        | "amount"
+                        | "address"
+                        | "requirements_hash"
+                )
+            });
+            ensure!(
+                admissions.insert(id, (owner, event)).is_none(),
+                "duplicate payment attempt correlation"
+            );
+        }
+    }
+    Ok(admissions)
+}
+
 fn validate_payments(db: &Connection, run: &str, old: &Value, current: &Value) -> Result<()> {
     let before = index(array(old, "payment_attempts")?, "id")?;
     let after = index(array(current, "payment_attempts")?, "id")?;
@@ -390,21 +490,60 @@ fn validate_payments(db: &Connection, run: &str, old: &Value, current: &Value) -
             );
         }
     }
-    for (id, attempt) in after {
-        if before.contains_key(id) && attempt["state"] == "RESOLVED" {
+    let mut after = after;
+    after.retain(|id, attempt| !before.contains_key(id) || attempt["state"] != "RESOLVED");
+    if after.is_empty() {
+        return Ok(());
+    }
+    let mut admissions = payment_history(db, run, &after)?;
+    let resolutions = if admissions
+        .values()
+        .any(|(owner, _)| owner.as_deref() != Some(run))
+    {
+        index(array(current, "payment_resolutions")?, "attempt_id")?
+    } else {
+        BTreeMap::new()
+    };
+    let mut observations = BTreeMap::new();
+    for (&id, &attempt) in &after {
+        let (owner,event)=admissions.remove(id).context("payment liability requires correlated application evidence or reconciliation before a fresh run")?;
+        let owner = owner.context("missing payment run")?;
+        if owner != run {
+            ensure!(
+                attempt["state"] == "RESOLVED",
+                "pending payment belongs to another run"
+            );
+            let settlements = observations
+                .entry(owner.clone())
+                .or_insert_with(BTreeMap::new);
+            if settlements.is_empty() {
+                qualification::events::visit(
+                    db,
+                    &owner,
+                    "payment_observed",
+                    |_, _, observation: qualification::archive::Settlement| {
+                        for row in observation
+                            .attempts
+                            .into_iter()
+                            .filter(|row| after.contains_key(row.attempt_id.as_str()))
+                        {
+                            ensure!(
+                                settlements
+                                    .insert(
+                                        row.attempt_id,
+                                        (observation.case.clone(), row.resolution)
+                                    )
+                                    .is_none(),
+                                "duplicate canonical attempt observation"
+                            );
+                        }
+                        Ok(())
+                    },
+                )?;
+            }
+            validate_prior_payment(db, &owner, id, attempt, &resolutions, &event, settlements)?;
             continue;
         }
-        let count: i64 = db.query_row("SELECT COUNT(*) FROM events WHERE run=?1 AND kind='application_payment' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.attempt_id')=?2", params![run,id], |r| r.get(0))?;
-        if count == 0 && attempt["state"] == "RESOLVED" {
-            validate_prior_payment(db, run, id, attempt, current)?;
-            continue;
-        }
-        ensure!(
-            count == 1,
-            "payment liability requires correlated application evidence or reconciliation before a fresh run"
-        );
-        let raw: String = db.query_row(&format!("SELECT {} FROM events WHERE run=?1 AND kind='application_payment' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.attempt_id')=?2", crate::qualification::document_column("detail")), params![run,id], |r| crate::qualification::row_document(r,0))?;
-        let event = qualification::bounded(raw)?;
         for field in ["pool", "wallet", "generation", "amount"] {
             ensure!(
                 event[field] == attempt[field],
@@ -422,12 +561,13 @@ fn validate_payments(db: &Connection, run: &str, old: &Value, current: &Value) -
 /// and the original charged case has observed that same outcome.
 fn validate_prior_payment(
     db: &Connection,
-    run: &str,
+    prior_run: &str,
     id: &str,
     attempt: &Value,
-    current: &Value,
+    resolutions: &BTreeMap<&str, &Value>,
+    event: &Value,
+    observations: &BTreeMap<String, (String, Value)>,
 ) -> Result<()> {
-    let resolutions = index(array(current, "payment_resolutions")?, "attempt_id")?;
     let resolution = resolutions
         .get(id)
         .context("earlier payment lacks canonical resolution")?;
@@ -439,14 +579,6 @@ fn validate_prior_payment(
         "earlier payment resolution is unclassified or malformed"
     );
     let _: alloy_primitives::B256 = name(resolution, "hash")?.parse()?;
-    let rows = db.prepare(&format!("SELECT run,{} FROM events WHERE kind='application_payment' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.attempt_id')=?1 LIMIT 2", crate::qualification::document_column("detail")))?
-        .query_map([id],|r| Ok((r.get::<_,String>(0)?,crate::qualification::row_document(r,1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    ensure!(
-        rows.len() == 1 && rows[0].0 != run,
-        "resolved earlier payment requires exactly one original run correlation"
-    );
-    let (prior_run, raw) = &rows[0];
-    let event = qualification::bounded(raw.clone())?;
     for field in [
         "pool",
         "wallet",
@@ -461,34 +593,19 @@ fn validate_prior_payment(
     }
     let payer: alloy_primitives::Address = name(attempt, "payer")?.parse()?;
     ensure!(
-        name(&event, "address")?.parse::<alloy_primitives::Address>()? == payer,
+        name(event, "address")?.parse::<alloy_primitives::Address>()? == payer,
         "earlier payment payer differs from journal"
     );
-    let case = name(&event, "case")?;
+    let case = name(event, "case")?;
     let reserved: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM cases WHERE run=?1 AND id=?2 AND execution NOT IN ('UNATTEMPTED','SKIPPED_TARGET_REACHED') AND reservation>0 AND settlement IN ('USED','EXPIRED_UNUSED'))", params![prior_run,case],|r| r.get(0))?;
     ensure!(
         reserved,
         "earlier payment needs its original charged case and matching observed settlement; reconcile that run first"
     );
-    let rows=db.prepare(&format!("SELECT {} FROM events WHERE run=?1 AND kind='payment_observed' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.case')=?2", crate::qualification::document_column("detail")))?.query_map(params![prior_run,case],|r|crate::qualification::row_document(r,0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut matched = 0;
-    for raw in rows {
-        let observed = qualification::bounded(raw)?;
-        for row in observed["attempts"]
-            .as_array()
-            .context("per-attempt settlement observation missing")?
-        {
-            if row["attempt_id"] == id {
-                ensure!(
-                    &row["resolution"] == *resolution,
-                    "earlier attempt canonical observation differs"
-                );
-                matched += 1;
-            }
-        }
-    }
     ensure!(
-        matched == 1,
+        observations
+            .get(id)
+            .is_some_and(|(owner, value)| owner == case && value == *resolution),
         "earlier attempt needs exactly one original canonical observation"
     );
 
@@ -914,6 +1031,88 @@ mod tests {
         }
     }
     #[test]
+    fn funded_restart_requires_this_runs_pending_reserve_and_an_eligible_payer() {
+        let (_dir, first, db, mut state) = fixture();
+        first.validate_state(&state).unwrap();
+        let pool = &mut state["treasury_status"]["pools"][0];
+        pool["enabled"] = json!(true);
+        pool["inventory_ready"] = json!(false);
+        pool["addresses"][0]["role"] = json!("RETAINED");
+        pool["addresses"][1]["role"] = json!("ACTIVE");
+        pool["reserve_claims"] = json!([{
+            "slot":"small","enabled":true,"generation":1,"wallet_id":null,"destination_ready":false
+        }]);
+        assert!(first.validate_state(&state).is_err());
+        let job = first
+            .reserve_allocations("treasury", "pool", &[2])
+            .unwrap()
+            .remove(0);
+        let mut binding = first.binding.clone();
+        binding.session = "second".into();
+        db.execute(
+            "INSERT INTO events(run,kind,detail,at) VALUES('run','application_session',?1,1)",
+            [serde_json::to_string(&binding).unwrap()],
+        )
+        .unwrap();
+        let second = RegistryPermits::new(binding);
+        let permits = permit_rows(&db);
+        assert!(
+            second.validate_state(&state).is_err(),
+            "a permit alone cannot fill a vacancy"
+        );
+
+        let pool = &mut state["treasury_status"]["pools"][0];
+        pool["addresses"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"c","address":"0xc","role":"ALLOCATED"}));
+        pool["reserve_claims"][0]["wallet_id"] = json!("c");
+        state["treasury_status"]["funding_jobs"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "id":job,"pool_id":"p","pool_name":"pool","wallet_id":"c","recipient":"0xc",
+                "complete":false,"quoted":true,"source_status":null,"credit_recorded":false,
+                "provider_outcome":null,"timed_out":false
+            }));
+        second.validate_state(&state).unwrap();
+        second.check_preparation("treasury", &job).unwrap();
+        for change in 0..7 {
+            let mut changed = state.clone();
+            let pool = &mut changed["treasury_status"]["pools"][0];
+            match change {
+                0 => pool["serving_ready"] = json!(false),
+                1 => {
+                    pool["addresses"][0]["role"] = json!("RETIRED");
+                    pool["addresses"][1]["role"] = json!("RETIRED");
+                }
+                2 => pool["reserve_claims"][0]["wallet_id"] = json!("a"),
+                3 => changed["treasury_status"]["funding_jobs"][2]["complete"] = json!(true),
+                4 => changed["treasury_status"]["funding_jobs"][2]["timed_out"] = json!(true),
+                5 => pool["reserve_claims"].as_array_mut().unwrap().push(json!({
+                    "slot":"large","enabled":true,"generation":0,"wallet_id":null,"destination_ready":false
+                })),
+                _ => {
+                    changed["payment_attempts"] =
+                        json!([{"id":"unowned","state":"POSSIBLY_SUBMITTED"}])
+                }
+            }
+            assert!(second.validate_state(&changed).is_err(), "change {change}");
+        }
+        assert_eq!(permit_rows(&db), permits);
+        db.execute(
+            "INSERT INTO runs SELECT 'previous',manifest,authorization FROM runs",
+            [],
+        )
+        .unwrap();
+        db.execute("UPDATE funding_permits SET run='previous'", [])
+            .unwrap();
+        let foreign = permit_rows(&db);
+        assert!(second.validate_state(&state).is_err());
+        assert_eq!(permit_rows(&db), foreign);
+    }
+
+    #[test]
     fn known_registry_allocation_can_resume_but_cannot_disable_an_existing_pool() {
         let (_dir, guard, db, mut state) = fixture();
         // Current-run reservations may account for a replacement not in baseline.
@@ -948,19 +1147,33 @@ mod tests {
         state["pending_source_operations"] = json!([]);
         assert!(guard.validate_state(&state).is_err());
     }
+    fn current_payment() -> Value {
+        json!({"attempt_id":"attempt","case":"case","pool":"p","wallet":"a","generation":0,"amount":"1",
+            "session":"session","stage":"signed_admission_pending","pool_name":"pool","address":"0x00",
+            "requirements_hash":"hash","admitted_micros":1,"admission_evidence_version":2,"ownership_evidence_version":1,
+            "payer_role":"ACTIVE","reserve_slot":null,"claim_generation":null,"balance_evidence":{"schema_version":3,"estimate_atomic":null},
+            "lifecycle":{"available":false,"reason":"status_observation_unavailable"}})
+    }
     #[test]
     fn payment_resume_requires_exact_correlation_with_a_dispatched_case() {
         let (_dir, guard, db, mut state) = fixture();
         let attempt = json!({"id":"attempt","pool":"p","wallet":"a","generation":0,"amount":"1","state":"POSSIBLY_SUBMITTED"});
         state["payment_attempts"] = json!([attempt]);
         assert!(guard.validate_state(&state).is_err());
-        let event = json!({"attempt_id":"attempt","case":"case","pool":"p","wallet":"a","generation":0,"amount":"1"});
+        let event = current_payment();
         db.execute(
             "INSERT INTO events(run,kind,detail,at) VALUES('run','application_payment',?1,0)",
             [event.to_string()],
         )
         .unwrap();
         guard.validate_state(&state).unwrap();
+        db.execute("UPDATE events SET detail=json_set(detail,'$.unknown',1) WHERE kind='application_payment'",[]).unwrap();
+        assert!(guard.validate_state(&state).is_err());
+        db.execute(
+            "UPDATE events SET detail=?1 WHERE kind='application_payment'",
+            [event.to_string()],
+        )
+        .unwrap();
         state["payment_attempts"][0]["amount"] = json!("2");
         assert!(guard.validate_state(&state).is_err());
         state["payment_attempts"][0]["amount"] = json!("1");
@@ -993,6 +1206,17 @@ mod tests {
             [observed.to_string()],
         )
         .unwrap();
+        guard.validate_state(&state).unwrap();
+        let mut misplaced = observed.clone();
+        misplaced["case"] = json!("other");
+        db.execute(
+            "INSERT INTO events(run,kind,detail,at) VALUES('previous','payment_observed',?1,0)",
+            [misplaced.to_string()],
+        )
+        .unwrap();
+        assert!(guard.validate_state(&state).is_err());
+        db.execute("DELETE FROM events WHERE rowid=last_insert_rowid()", [])
+            .unwrap();
         guard.validate_state(&state).unwrap();
         let mut changed = observed.clone();
         changed["attempts"][0]["resolution"]["hash"] = json!(format!("0x{:064x}", 2));
@@ -1161,7 +1385,7 @@ mod tests {
                 .contains("payment liability requires correlated application evidence")
         );
         assert_eq!(reservation(), 20000);
-        let event = json!({"attempt_id":"attempt","case":"case","pool":"p","wallet":"a","generation":0,"amount":"1"});
+        let event = current_payment();
         db.execute(
             "INSERT INTO events(run,kind,detail,at) VALUES('run','application_payment',?1,0)",
             [event.to_string()],

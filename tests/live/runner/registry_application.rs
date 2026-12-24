@@ -3,12 +3,14 @@ use super::*;
 use std::collections::BTreeMap;
 impl Registry {
     pub fn application_failure(&self, run: &str, case: &str) -> Result<Option<String>> {
-        let (count, category):(i64,Option<String>) = self.db.query_row("SELECT COUNT(*),MIN(json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.failure_category')) FROM events WHERE run=?1 AND kind='application_finished' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.case')=?2", params![run,case], |r| Ok((r.get(0)?,r.get(1)?)))?;
-        ensure!(
-            count == 1,
-            "expected exactly one application completion for case {case}"
-        );
-        Ok(category)
+        let completion = events::unique(
+            &self.db,
+            run,
+            "application_finished",
+            |e: &events::ApplicationFinished| e.case == case,
+        )?
+        .context("expected exactly one application completion")?;
+        Ok(completion.failure_category)
     }
     pub fn application_evidence(&self, run: &str) -> Result<Value> {
         let m = self.observed_manifest(run)?;
@@ -98,14 +100,15 @@ impl Registry {
             .keys()
             .filter(|id| !finished.contains_key(*id))
             .collect();
-        let payment_attempts = self.payment_evidence(run, &claims)?;
-        let receipts = self.receipt_evidence(run, payment_attempts)?;
+        let payments = self.payment_evidence(run, &claims)?;
+        let payment_attempts=payments.len();
+        let receipts = self.receipt_evidence(run, &payments)?;
         let debits = self.verified_debits(run)?;
         Ok(
             json!({"verified_debits":debits,"seller_receipts":receipts,"claims":claims.len(),"finished":finished.len(),"without_completion":pending,"payment_attempts_correlated":payment_attempts,"scope":"application acceptance/completion, versioned admission-intent correlation and canonical receipt debit proofs; intent alone does not prove financial commit, settlement or Tor isolation"}),
         )
     }
-    fn receipt_evidence(&self, run: &str, admissions: usize) -> Result<Value> {
+    fn receipt_evidence(&self, run: &str, payments:&BTreeMap<String,Value>) -> Result<Value> {
         let mut query = self.db.prepare("SELECT detail FROM events WHERE run=?1 AND kind='application_receipt' ORDER BY seq LIMIT 10001")?;
         let rows = query
             .query_map([run], |r| r.get::<_, String>(0))?
@@ -128,10 +131,7 @@ impl Registry {
                 ),
                 "duplicate receipt observation"
             );
-            let payment: String = self.db.query_row(
-                "SELECT detail FROM events WHERE run=?1 AND kind='application_payment' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.case')=?2 AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.attempt_id')=?3",
-                params![run,case,event["attempt_id"].as_str().context("receipt attempt missing")?], |r| r.get(0)).context("receipt lacks payment admission")?;
-            let payment: Value = parse_json(payment.as_bytes())?;
+            let payment=payments.get(event["attempt_id"].as_str().context("receipt attempt missing")?).filter(|p|p["case"]==case).context("receipt lacks payment admission")?;
             ensure!(
                 event["session"] == payment["session"]
                     && event["attempt_id"] == payment["attempt_id"],
@@ -179,11 +179,11 @@ impl Registry {
             *counts.entry(classification.into()).or_default() += 1;
         }
         Ok(
-            json!({"recorded":rows.len(),"without_observation":admissions.checked_sub(rows.len()).context("receipts exceed admissions")?,
+            json!({"recorded":rows.len(),"without_observation":payments.len().checked_sub(rows.len()).context("receipts exceed admissions")?,
             "classifications":counts,"meaning":"seller claims only; transaction receipt and USDC debit still require chain verification"}),
         )
     }
-    fn payment_evidence(&self, run: &str, claims: &BTreeMap<String, Value>) -> Result<usize> {
+    fn payment_evidence(&self, run: &str, claims: &BTreeMap<String, Value>) -> Result<BTreeMap<String,Value>> {
         let m = self.observed_manifest(run)?;
         let mut query = self.db.prepare("SELECT detail FROM events WHERE run=?1 AND kind='application_payment' ORDER BY seq LIMIT 10001")?;
         let rows = query
@@ -194,7 +194,7 @@ impl Registry {
             "payment evidence exceeds 10000-attempt run limit"
         );
         let mut totals = BTreeMap::<String, u64>::new();
-        let mut attempts = std::collections::BTreeSet::new();
+        let mut attempts = BTreeMap::new();
         for raw in &rows {
             let event: Value = parse_json(raw.as_bytes())?;
             let case = event["case"]
@@ -233,11 +233,11 @@ impl Registry {
                     event["attempt_id"]
                         .as_str()
                         .context("payment attempt missing")?
-                        .to_owned()
-                ),
+                        .to_owned(),json!({"case":case,"session":event["session"],"attempt_id":event["attempt_id"],"address":event["address"]})
+                ).is_none(),
                 "duplicate payment attempt evidence"
             );
         }
-        Ok(rows.len())
+        Ok(attempts)
     }
 }

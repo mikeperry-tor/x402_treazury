@@ -35,7 +35,7 @@ impl Registry {
             Some(owner) => x402_treazury::rotation::store::qualification_state_owned(state, owner, x402_treazury::rotation::store::ExpectedIdentity::MustMatch(&self.manifest(run)?.treasury_id))?,
             None => x402_treazury::rotation::store::qualification_state(state, x402_treazury::rotation::store::ExpectedIdentity::MustMatch(&self.manifest(run)?.treasury_id))?,
         };
-        self.apply_settlement(run, &snapshot, owner_closed)
+        self.apply_settlement(run, &serde_json::to_value(snapshot)?, owner_closed)
     }
     pub(crate) fn apply_settlement(
         &mut self,
@@ -56,6 +56,29 @@ impl Registry {
             .as_array()
             .context("payment resolutions missing")?;
         let tx = self.db.transaction()?;
+        let mut admitted = std::collections::BTreeMap::<_, Vec<Value>>::new();
+        events::visit(
+            &tx,
+            run,
+            "application_payment",
+            |_, _, p: events::ApplicationPayment| {
+                admitted
+                    .entry(p.case.clone())
+                    .or_default()
+                    .push(serde_json::to_value(p)?);
+                Ok(())
+            },
+        )?;
+        let mut completed = std::collections::BTreeSet::new();
+        events::visit(
+            &tx,
+            run,
+            "application_finished",
+            |_, _, e: events::ApplicationFinished| {
+                ensure!(completed.insert(e.case), "duplicate completion");
+                Ok(())
+            },
+        )?;
         for case in manifest.cases.iter().filter(|c| !c.unsigned) {
             let (execution, previous): (String, String) = tx.query_row(
                 "SELECT execution,settlement FROM cases WHERE run=?1 AND id=?2",
@@ -67,18 +90,12 @@ impl Registry {
             {
                 continue;
             }
-            let mut query=tx.prepare("SELECT detail FROM events WHERE run=?1 AND kind='application_payment' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.case')=?2 ORDER BY seq")?;
-            let payments=query.query_map(params![run,case.id],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            drop(query);
-            let completion: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM events WHERE run=?1 AND kind='application_finished' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.case')=?2)",
-                params![run,case.id], |r| r.get(0))?;
+            let completion = completed.contains(&case.id);
             let mut evidence = json!({"case":case.id,"owner_closed":owner_closed});
             let mut outcomes=Vec::new();
             let mut pending=false;
             let mut canonical=Vec::new();
-            for raw in &payments {
-                let payment: Value = parse_json(raw.as_bytes())?;
+            for payment in admitted.get(&case.id).into_iter().flatten() {
                 let outcome = {
                 let attempt = attempts.iter().find(|a| a["id"] == payment["attempt_id"]);
                 let resolution = resolutions

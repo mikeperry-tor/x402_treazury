@@ -194,9 +194,9 @@ fn report_composition_selected_rows_retain_global_charges_latest_authority_and_f
     )
     .unwrap();
     // Insertion order differs from timestamp order; irrelevant malformed prose is ignored.
-    r.event("test_run", "cover_observed", &json!({"marker":"first"}), 20)
+    r.seed_observation("test_run", "cover_observed", &json!({"marker":"first"}), 20)
         .unwrap();
-    r.event("another", "cover_observed", &json!({"marker":"second"}), 15)
+    r.seed_observation("another", "cover_observed", &json!({"marker":"second"}), 15)
         .unwrap();
     db.execute("INSERT INTO events(run,kind,detail,at) VALUES('another','not_a_runtime_kind','not JSON',14)",[]).unwrap();
     drop(r);
@@ -289,7 +289,7 @@ fn report_composition_strict_event_errors_precede_later_integrity_failures() {
 #[test]
 fn report_composition_application_wrapper_does_not_hide_later_fatal_help_evidence() {
     let (_f, r, _expected) = report_prepared_fixture(true);
-    r.event("test_run", "application_claim", &json!({}), 10)
+    r.seed_observation("test_run", "application_claim", &json!({}), 10)
         .unwrap();
     assert_eq!(
         r.report(Some("test_run"), 10).unwrap_err().to_string(),
@@ -305,7 +305,7 @@ fn report_composition_application_and_debit_failures_remain_nonfatal() {
         } else {
             json!({})
         };
-        r.event("test_run", kind, &detail, 10).unwrap();
+        r.seed_observation("test_run", kind, &detail, 10).unwrap();
         expected["runtime_events"] =
             json!([{"run":"test_run","kind":kind,"detail":detail,"at":10}]);
         expected["application_evidence"] = json!({"status":"invalid_or_incomplete","reason":if kind=="application_claim" {"application event session missing/invalid"}else{"debit proof case missing"}});
@@ -420,7 +420,7 @@ async fn historical_pricing_evidence_is_readable_without_live_manifest_authority
     )
     .unwrap();
     let event = json!({"session":"retained", "source":"api", "phase":"completed", "evidence":{"available_prices":1}});
-    r.event(&f.manifest.run_id, "application_pricing", &event, 3)
+    r.seed_observation(&f.manifest.run_id, "application_pricing", &event, 3)
         .unwrap();
     let before = r.report(Some(&f.manifest.run_id), 3).unwrap();
     assert!(before.get("pricing_stages").is_none());

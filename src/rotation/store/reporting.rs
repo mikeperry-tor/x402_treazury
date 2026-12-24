@@ -1,7 +1,8 @@
 //! Read-only reporting from existing durable facts and the current owner cache.
 use super::*;
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct RuntimeBalanceEvidence {
     pub confirmed: BalancePointStatus,
     pub latest: BalancePointStatus,
@@ -12,7 +13,8 @@ pub struct RuntimeBalanceEvidence {
     pub compatible: bool,
     pub unavailable_reason: Option<String>,
 }
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct BalancePointStatus {
     pub amount_atomic: String,
     pub height: u64,
@@ -30,7 +32,8 @@ impl From<&super::super::base::evidence::BalancePoint> for BalancePointStatus {
         }
     }
 }
-#[derive(Default, Serialize)]
+#[derive(Default, Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct RetirementAccounting {
     pub automatic_recorded_confirmed_atomic: Option<String>,
     pub automatic_count: Option<usize>,

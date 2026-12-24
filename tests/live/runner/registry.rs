@@ -1,6 +1,4 @@
 //! No network or signing. Reservations survive errors, cancellations and restarts.
-use x402_treazury::config_io::parse_json;
-use x402_treazury::private_fs::sqlite::{self, ParentPolicy::*};
 use super::{
     files,
     manifest::{Manifest, identifier, usdc as atomic_usdc},
@@ -14,6 +12,9 @@ use std::{
     fs::File,
     path::{Path, PathBuf},
 };
+use x402_treazury::config_io::parse_json;
+use x402_treazury::private_fs::sqlite::{self, ParentPolicy::*};
+use x402_treazury::qualification::{Binding,events};
 #[path = "registry_accounting.rs"]
 mod accounting;
 #[path = "registry_application.rs"]
@@ -295,7 +296,13 @@ impl Registry {
         }
         tx.execute(
             "INSERT INTO events(run,kind,detail,at) VALUES(?1,'prepared',?2,?3)",
-            params![m.run_id, pins.qualification, now],
+            params![
+                m.run_id,
+                bounded_json(&events::Prepared {
+                    qualification: pins.qualification.clone()
+                })?,
+                now
+            ],
         )?;
         tx.commit()?;
         Ok(())
@@ -399,10 +406,19 @@ impl Registry {
         Ok((parse_json(raw.as_bytes())?, digest))
     }
     pub fn event(&self, run: &str, kind: &str, detail: &Value, now: i64) -> Result<()> {
+        let raw=bounded_json(detail)?;
+        let event=events::QualificationEvent::decode(kind,&raw)?;
+        self.append(run,event.kind(),raw,now)
+    }
+    #[cfg(test)]
+    pub fn seed_observation(&self,run:&str,kind:&str,detail:&Value,now:i64)->Result<()>{
+        self.append(run,kind,bounded_json(detail)?,now)
+    }
+    fn append(&self,run:&str,kind:&str,raw:String,now:i64)->Result<()> {
         ensure!(now >= 0 && identifier(kind), "invalid registry event");
         self.db.execute(
             "INSERT INTO events(run,kind,detail,at) VALUES(?1,?2,?3,?4)",
-            params![run, kind, bounded_json(detail)?, now],
+            params![run, kind, raw, now],
         )?;
         Ok(())
     }
@@ -427,11 +443,7 @@ impl Registry {
         let raw: String =
             self.db
                 .query_row("SELECT manifest FROM runs WHERE id=?1", [run], |r| r.get(0))?;
-        let mut value: Value = parse_json(raw.as_bytes())?;
-        if let Some(fields) = value.as_object_mut() {
-            fields.remove("pricing_checks");
-        }
-        Ok(x402_treazury::config_io::decode_json(&value)?)
+        x402_treazury::qualification::archive::manifest(&raw)
     }
     pub fn report(&self, run: Option<&str>, now: i64) -> Result<Value> {
         self.check_report_bounds(run)?;
@@ -545,27 +557,15 @@ impl Registry {
 
     fn report_runtime_events(&self, run: Option<&str>) -> Result<Vec<Value>> {
         let mut events = self.db.prepare("SELECT run,kind,detail,at FROM events WHERE (?1 IS NULL OR run=?1) AND kind IN ('execution_started','execution_resumed','cover_observed','funding_execution','bootstrap_wait_started','bootstrap_wait_progress','bootstrap_ready','mcp_dispatch_intent','mcp_finished','mcp_failure','child_finished','application_pricing','application_network_scope','application_claim','application_help','application_challenge','application_payment','application_receipt','application_debit_check','application_debit_verified','application_finished','payment_observed','tor_outage_started','tor_outage_qualified','rotation_promotion','pool_observation_requested','application_pool_observation','rotation_started','rotation_refill_ready','application_session','restart_requested','restart_drained','restart_completed','restart_checkpoint_unobserved','outage_backup_completed') ORDER BY seq LIMIT 50001")?;
-        let runtime_events = events
-            .query_map([run], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, i64>(3)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        ensure!(
-            runtime_events.len() <= 50000,
-            "report exceeds 50000 runtime events; select a single run"
-        );
-        runtime_events
-            .into_iter()
-            .map(|(run, kind, detail, at)| {
-                let detail: Value = parse_json(detail.as_bytes()).context("invalid runtime event")?;
-                Ok(json!({"run":run,"kind":kind,"detail":detail,"at":at}))
-            })
-            .collect()
+        let mut rows=events.query([run])?;
+        let mut retained=Vec::new();
+        while let Some(row)=rows.next()? {
+            ensure!(retained.len()<50000,"report exceeds 50000 runtime events; select a single run");
+            retained.push((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,i64>(3)?));
+        }
+        retained.into_iter().map(|(run,kind,raw,at)| {
+            x402_treazury::qualification::archive::observation(run,kind,&raw,at)
+        }).collect()
     }
 
     fn append_run_report_sections(&self, run: &str, report: &mut Value) -> Result<()> {
