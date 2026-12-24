@@ -16,6 +16,28 @@ fn unsupported() -> anyhow::Error {
     .into()
 }
 
+/// Compare a retained descriptor or SQLite path without disturbing POSIX locks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FileIdentity(u64, u64);
+impl FileIdentity {
+    pub fn at(path: &Path) -> Result<Self> {
+        Self::from_metadata(&std::fs::symlink_metadata(path)?)
+    }
+    pub fn of(file: &File) -> Result<Self> {
+        Self::from_metadata(&file.metadata()?)
+    }
+    fn from_metadata(metadata: &std::fs::Metadata) -> Result<Self> {
+        ensure!(metadata.is_file(), "expected regular file");
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Ok(Self(metadata.dev(), metadata.ino()))
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        Err(unsupported())
+    }
+}
+
 pub fn create_file(path: &Path) -> Result<File> {
     #[cfg(target_os = "macos")]
     let file = macos::create_file(path)?;

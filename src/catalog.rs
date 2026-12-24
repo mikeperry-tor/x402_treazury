@@ -448,6 +448,29 @@ pub struct RoutedRequest {
 }
 
 impl ToolSpec {
+    fn absolute_target(path: &str, overridden: bool) -> bool {
+        overridden || path.starts_with("https://") || path.starts_with("http://")
+    }
+
+    /// URL supplying the destination origin for a prepared inventory entry.
+    /// Help takes precedence over the operation that would otherwise be routed.
+    pub fn target_origin<'a>(
+        base: Option<&'a str>,
+        path: Option<&'a str>,
+        request: Option<&'a str>,
+        help: Option<&'a str>,
+    ) -> Result<&'a str> {
+        if let Some(url) = help {
+            return Ok(url);
+        }
+        let path = request.or(path).context("tool path missing")?;
+        if Self::absolute_target(path, request.is_some()) {
+            Ok(path)
+        } else {
+            base.context("source base URL missing")
+        }
+    }
+
     pub(crate) fn matches_selector(&self, pattern: &Regex, exclusion: bool) -> bool {
         matches_name(
             pattern,
@@ -553,10 +576,7 @@ impl ToolSpec {
             "dot path segment rejected"
         );
         // httpx appends relative paths to base_url, including a gateway prefix.
-        let url = if self.request_url.is_some()
-            || path.starts_with("https://")
-            || path.starts_with("http://")
-        {
+        let url = if Self::absolute_target(&path, self.request_url.is_some()) {
             path
         } else {
             format!(
