@@ -291,6 +291,7 @@ async fn registered_child_rejects_changed_frozen_source_before_serving() -> anyh
             &std::collections::BTreeMap::from([("TOKEN".into(), "fixture".into())]),
             directory,
             files::DOCUMENT_BYTES,
+            (&tokio_util::sync::CancellationToken::new(), None),
         )?;
         let result = child
             .wait(
@@ -1456,9 +1457,7 @@ async fn runner_cancellation_retains_completed_peer_and_pending_claim_while_drai
         let mut lines = tokio::io::BufReader::new(stderr).lines();
         let mut text = String::new();
         while let Some(line) = lines.next_line().await.unwrap() {
-            if line.contains(
-                "qualification stopping: draining the supervised application deliberately",
-            ) {
+            if line.contains("X402_TEST_CANCEL_OBSERVED") {
                 notify.notify_one();
             }
             assert!(
@@ -1510,9 +1509,8 @@ async fn runner_cancellation_retains_completed_peer_and_pending_claim_while_drai
             .unwrap()
             .success()
     );
-    tokio::time::timeout(std::time::Duration::from_secs(10), stopping.notified())
-        .await
-        .unwrap();
+    let cancelled =
+        tokio::time::timeout(std::time::Duration::from_secs(10), stopping.notified()).await;
     release.notify_one();
     let status = tokio::time::timeout(std::time::Duration::from_secs(20), child.wait())
         .await
@@ -1523,10 +1521,7 @@ async fn runner_cancellation_retains_completed_peer_and_pending_claim_while_drai
         .unwrap()
         .unwrap();
     assert!(status.success(), "{diagnostics}");
-    assert!(
-        diagnostics.contains("qualification cancelled") || diagnostics.contains("case cancelled"),
-        "must observe explicit cancellation, not a coincident deadline: {diagnostics}"
-    );
+    assert!(cancelled.is_ok(), "{diagnostics}");
     assert_eq!(count.load(Ordering::SeqCst), 2);
     let registry = registry::Registry::open(&state, true).unwrap();
     let report = registry.report(Some(&m.run_id), 3).unwrap();

@@ -221,6 +221,7 @@ async fn inspect(
         directory,
         files::CATALOG_BYTES,
         profile,
+        (&stop, Some(deadline)),
     )?;
     let evidence = child
         .wait(

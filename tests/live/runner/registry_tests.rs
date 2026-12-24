@@ -673,6 +673,25 @@ fn exhausted_cumulative_budget_preserves_unstarted_paid_runs() {
 }
 
 #[test]
+fn cancellation_inside_admission_preserves_the_single_start(){
+    use tokio_util::sync::CancellationToken;
+    let f=Fixture::new();
+    let mut r=f.open();
+    f.prepare(&mut r);
+    let run=&f.manifest.run_id;
+    let stop=CancellationToken::new();
+    let before=reserved(&r);
+    assert!(r.admit_execution(run,&stop,||{stop.cancel();Ok(10)}).is_err());
+    r.require_unstarted(run).unwrap();
+    assert_eq!(reserved(&r),before);
+    let fresh=CancellationToken::new();
+    assert_eq!(r.admit_execution(run,&fresh,||Ok(11)).unwrap(),911);
+    fresh.cancel();
+    assert!(r.require_unstarted(run).is_err());
+    assert!(r.begin_execution(run,12).is_err());
+}
+
+#[test]
 fn execution_is_single_use_even_at_the_same_timestamp() {
     let f = Fixture::new();
     let mut r = f.open();

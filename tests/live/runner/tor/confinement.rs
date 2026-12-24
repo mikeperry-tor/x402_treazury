@@ -1,11 +1,7 @@
 //! macOS profile with positive and denied local egress controls.
 use crate::{files, process::Process};
 use anyhow::{Context, Result, ensure};
-use std::{
-    collections::BTreeMap,
-    path::Path,
-    time::Duration,
-};
+use std::{collections::BTreeMap, path::Path, time::Duration};
 use tokio_util::sync::CancellationToken;
 pub fn profile(socks: u16, mcp: &[u16]) -> Result<String> {
     x402_treazury::qualification::contract::confinement_ports(socks, mcp.iter().copied())?;
@@ -19,13 +15,14 @@ pub fn profile(socks: u16, mcp: &[u16]) -> Result<String> {
 }
 pub async fn qualify(runner: &Path, profile: &str, evidence: &Path) -> Result<serde_json::Value> {
     let signals = crate::process::StopSignals::install()?;
-    qualify_with_cancel(runner, profile, evidence, signals.stop.clone()).await
+    qualify_with_cancel(runner, profile, evidence, signals.stop.clone(), None).await
 }
 pub async fn qualify_with_cancel(
     runner: &Path,
     profile: &str,
     evidence: &Path,
     stop: CancellationToken,
+    deadline: Option<tokio::time::Instant>,
 ) -> Result<serde_json::Value> {
     ensure!(
         cfg!(target_os = "macos") && Path::new("/usr/bin/sandbox-exec").is_file(),
@@ -45,6 +42,7 @@ pub async fn qualify_with_cancel(
             evidence,
             65536,
             confinement,
+            (&stop, deadline),
         )?;
         let output = process
             .wait(
@@ -111,6 +109,23 @@ mod tests {
     use super::*;
     #[cfg(target_os = "macos")]
     #[tokio::test]
+    async fn expired_outage_cannot_run_even_the_positive_probe() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let result = qualify_with_cancel(
+            Path::new("/usr/bin/true"),
+            &profile(19050, &[18000])?,
+            dir.path(),
+            CancellationToken::new(),
+            Some(tokio::time::Instant::now()),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(std::fs::read_dir(dir.path())?.next().is_none());
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
     async fn confined_launch_uses_the_generated_profile_after_evidence_changes() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let text = profile(19050, &[18000])?;
@@ -127,8 +142,15 @@ mod tests {
                 &evidence,
                 files::DOCUMENT_BYTES,
                 Some(policy),
+                (&CancellationToken::new(), None),
             )?;
-            let result = child.wait(Duration::from_secs(15), Duration::from_secs(5), CancellationToken::new()).await?;
+            let result = child
+                .wait(
+                    Duration::from_secs(15),
+                    Duration::from_secs(5),
+                    CancellationToken::new(),
+                )
+                .await?;
             assert_eq!(result.reason, "exited");
             assert_eq!(result.success, success);
         }
