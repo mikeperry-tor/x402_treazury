@@ -258,7 +258,9 @@ Keep listener credential names separate from managed transport variables.
   remains. Final observation still covers pending payments. Cancellation,
   application failure, registry errors during readiness, and deadlines for
   the run, rotation rounds, or final observation stop execution. The runner
-  rechecks cancellation, child health, and the applicable deadline after
+  preserves fractional seconds when converting the registered run expiry
+  and UTC window end to monotonic deadlines. It rechecks cancellation,
+  child health, and the applicable deadline after
   reading readiness evidence. Late observations cannot establish readiness,
   qualify a Tor outage, or mark a post-batch wait complete.
   It records answered peers and retains uncertain reservations while it drains
