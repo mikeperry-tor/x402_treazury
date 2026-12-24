@@ -46,7 +46,10 @@ pub async fn qualify_with_cancel(
         )?;
         let output = process
             .wait(
-                Duration::from_secs(15),
+                deadline.map_or(Duration::from_secs(15), |end| {
+                    end.saturating_duration_since(tokio::time::Instant::now())
+                        .min(Duration::from_secs(15))
+                }),
                 Duration::from_secs(5),
                 stop.clone(),
             )
@@ -64,7 +67,12 @@ pub async fn qualify_with_cancel(
             &serde_json::to_vec_pretty(&output)?,
         )?;
         ensure!(
-            output.success && output.valid_output() && !output.forced_kill && !stop.is_cancelled(),
+            output.reason == "exited"
+                && deadline.is_none_or(|end| tokio::time::Instant::now() < end)
+                && output.success
+                && output.valid_output()
+                && !output.forced_kill
+                && !stop.is_cancelled(),
             "{label} egress probe failed or lost output evidence"
         );
         let values: serde_json::Value = x402_treazury::config_io::parse_json(&output.stdout.bytes)?;
@@ -90,10 +98,16 @@ pub async fn qualify_with_cancel(
         // handshake check, not a proxy-connect failure used as proof of confinement.
         let until = tokio::time::Instant::now() + Duration::from_secs(1);
         while probes.counts().contains(&0) && tokio::time::Instant::now() < until {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::select! {
+                _ = stop.cancelled() => anyhow::bail!("probe cancelled"),
+                _ = tokio::time::sleep_until(deadline.unwrap_or(until).min(until)) => break,
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
         }
         ensure!(
-            probes.counts() == [1, 1, 1, 1],
+            !stop.is_cancelled()
+                && deadline.is_none_or(|end| tokio::time::Instant::now() < end)
+                && probes.counts() == [1, 1, 1, 1],
             "forbidden traffic reached local control listeners or positive controls were incomplete"
         );
     }

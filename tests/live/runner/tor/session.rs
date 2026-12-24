@@ -38,8 +38,18 @@ impl Runtime {
         eprintln!(
             "Tor outage qualification: deliberately stopping only the owned Tor; the MCP application stays running"
         );
+        ensure!(
+            !self.stop.is_cancelled() && tokio::time::Instant::now() < deadline,
+            "outage window closed"
+        );
         self.stop().await?;
-        match x402_treazury::network::local_control(self.socks, Duration::from_secs(2)).await {
+        let closed = tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => anyhow::bail!("outage cancelled"),
+            _ = tokio::time::sleep_until(deadline) => anyhow::bail!("outage deadline exceeded"),
+            result = x402_treazury::network::local_control(self.socks, Duration::from_secs(2)) => result,
+        };
+        match closed {
             Ok(_) => anyhow::bail!("owned SOCKS listener still accepts connections after shutdown"),
             Err(error) => ensure!(
                 error
@@ -61,6 +71,29 @@ impl Runtime {
         Ok(())
     }
 }
+#[cfg(test)]
+pub(super) async fn cancel_during_shutdown(tor: Tor, evidence: &Path, socks: std::net::SocketAddr) {
+    let stop = tokio_util::sync::CancellationToken::new();
+    let mut runtime = Runtime {
+        tor: Some(tor),
+        events: None,
+        digests: Default::default(),
+        evidence: evidence.to_owned(),
+        profile: String::new(),
+        socks,
+        outage_completed: false,
+        stop: stop.clone(),
+    };
+    let (result, ()) = tokio::join!(biased;
+        runtime.outage(tokio::time::Instant::now() + Duration::from_secs(60)),
+        async { stop.cancel(); }
+    );
+    assert!(result.is_err());
+    runtime.stop().await.unwrap();
+    assert!(runtime.digests.contains_key("tor.process.json"));
+    assert!(!evidence.join("outage-egress").exists());
+}
+
 pub async fn prepare(state: &Path, m: &Manifest) -> Result<u8> {
     supervise(state, m, false, true).await
 }

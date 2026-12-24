@@ -416,6 +416,15 @@ impl Registry {
         ensure!(files::hash(&raw) == digest, "registry pin digest mismatch");
         Ok((parse_json(raw.as_bytes())?, digest))
     }
+    pub fn record_launch(&self, run: &str, binding: &Binding, funding: &Value, at: i64,
+        (stop,deadline): (&tokio_util::sync::CancellationToken,tokio::time::Instant)) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        self.event(run, "application_session", &serde_json::to_value(binding)?, at)?;
+        self.event(run, "funding_execution", funding, at)?;
+        ensure!(!stop.is_cancelled() && tokio::time::Instant::now() < deadline, "launch window closed before commit");
+        tx.commit()?;
+        Ok(())
+    }
     pub fn event(&self, run: &str, kind: &str, detail: &Value, now: i64) -> Result<()> {
         let raw=bounded_json(detail)?;
         let event=events::QualificationEvent::decode(kind,&raw)?;

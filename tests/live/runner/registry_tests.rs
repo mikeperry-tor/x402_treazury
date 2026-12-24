@@ -1915,3 +1915,23 @@ fn unsigned_dependency_requires_consistent_completion() {
         assert_eq!(reserved(&r),before);
     }
 }
+
+#[test]
+fn cancelled_launch_does_not_publish_a_partial_session() {
+    let f=Fixture::new();
+    let mut r=f.open();
+    f.prepare(&mut r);
+    r.begin_execution("test_run",3).unwrap();
+    let binding=x402_treazury::qualification::Binding {
+        version:1,run:"test_run".into(),session:"s".into(),registry:f.state.join("registry.sqlite"),
+        pin_digest:"pin".into(),config_sha256:"config".into(),expires_at:100,
+    };
+    let funding=json!({"session":"s","enabled":false,"new_job_limit":0,"total_test_budget_usdc":"0"});
+    let stop=tokio_util::sync::CancellationToken::new();
+    stop.cancel();
+    let deadline=tokio::time::Instant::now()+std::time::Duration::from_secs(60);
+    assert!(r.record_launch("test_run",&binding,&funding,4,(&stop,deadline)).is_err());
+    let count:i64=report_db(&f).query_row("SELECT COUNT(*) FROM events WHERE kind IN ('application_session','funding_execution')",[],|r|r.get(0)).unwrap();
+    assert_eq!(count,0);
+    assert!(r.require_unstarted("test_run").is_err());
+}

@@ -112,10 +112,8 @@ async fn run_inner(
         expires_at: end,
     };
     let mut application=session::Application::start(launcher,registry,&manifest,bundle,(&stop,deadline))?;
-    let outcome = tokio::select! {
-        result = execute(registry, &manifest, &clients, &mut application, deadline, &stop, &mut runtime) => result,
-        _ = stop.cancelled() => Err(anyhow::anyhow!("qualification cancelled; accepted calls remain reserved")),
-    };
+    // The execution owner drains dispatched calls and reaps owned processes.
+    let outcome = execute(registry, &manifest, &clients, &mut application, deadline, &stop, &mut runtime).await;
     #[cfg(test)]
     if stop.is_cancelled() {
         eprintln!("X402_TEST_CANCEL_OBSERVED");
@@ -132,6 +130,20 @@ async fn run_inner(
             },
         )
         .await?;
+    publish_completion(registry, run, managed, &application)?;
+    if let Err(error) = outcome.and_then(|_| check_stop(&stop)) {
+        eprintln!("qualification incomplete: {error:#}");
+        crate::print_run(registry,run,now()?)?;
+        return Ok(3);
+    }
+    summarize(registry, &manifest)
+}
+fn publish_completion(
+    registry: &mut Registry,
+    run: &str,
+    managed: bool,
+    application: &session::Application<'_>,
+) -> Result<()> {
     let sessions = application.summaries();
     let complete = !sessions.is_empty() && sessions.iter().all(|s| s["complete"] == true);
     let cover = cover_report::combine(&sessions);
@@ -151,13 +163,9 @@ async fn run_inner(
     );
     application_evidence?;
     cover_report::require_samples(&cover?)?;
-    if let Err(error) = outcome {
-        eprintln!("qualification incomplete: {error:#}");
-        crate::print_run(registry,run,now()?)?;
-        return Ok(3);
-    }
-    summarize(registry, &manifest)
+    Ok(())
 }
+
 fn listener_clients(manifest:&Manifest,config:&MetaConfig,environment:&mut BTreeMap<String,String>)->Result<BTreeMap<String,mcp::Client>>{
     let mut clients = BTreeMap::new();
     let local = NetworkContext::new(NetworkPolicy::default())?;
@@ -221,6 +229,20 @@ pub(crate) fn has_debit(id:&str,settlement:Option<&str>,semantic:Option<&str>,ma
     }
 }
 
+fn check_stop(stop: &CancellationToken) -> Result<()> {
+    ensure!(!stop.is_cancelled(), "qualification cancelled, accepted calls remain reserved");
+    Ok(())
+}
+
+async fn inventory(client: &mcp::Client, expected: &Value, limit: usize, deadline: Instant, stop: &CancellationToken) -> Result<()> {
+    tokio::select! {
+        biased;
+        _ = stop.cancelled() => anyhow::bail!("inventory cancelled"),
+        _ = tokio::time::sleep_until(deadline) => anyhow::bail!("inventory deadline exceeded"),
+        result = client.check_inventory(expected,limit) => result,
+    }
+}
+
 async fn ready(
     clients: &BTreeMap<String, mcp::Client>,
     snapshot: &Value,
@@ -257,9 +279,7 @@ async fn ready(
             .iter()
             .find(|i| i["server"] == *name)
             .context("missing prepared listener")?;
-        tokio::time::timeout_at(deadline, client.check_inventory(expected, limit))
-            .await
-            .context("inventory deadline exceeded")??;
+        inventory(client, expected, limit, deadline, stop).await?;
     }
     Ok(())
 }
@@ -329,6 +349,7 @@ async fn execute(
             clients,
             &snapshot,
             runtime,
+            stop,
         )
         .await?;
         let round_count = match &phase.scenario {
@@ -341,6 +362,8 @@ async fn execute(
                 .await?;
         }
         if matches!(&phase.scenario, Scenario::TorOutage { .. }) {
+            check_stop(stop)?;
+            ensure!(Instant::now() < phase_deadline, "outage deadline exceeded");
             let evidence = crate::tor::outage::results(registry, m, phase)?;
             registry.event(&m.run_id, "tor_outage_qualified", &evidence, now()?)?;
             runtime
@@ -480,6 +503,7 @@ impl ExecutionContext<'_> {
             self.stop,
         )?;
         drain_batch(registry, m, &mut tasks).await?;
+        check_stop(self.stop)?;
         if let Some(controller) = rotation.as_mut() {
             controller
                 .after_case(
@@ -546,10 +570,13 @@ fn dispatch_batch(
         tasks.spawn(async move {
             let mut began = None;
             let result = tokio::select! {
+                biased;
                 _ = stop.cancelled() => Err(anyhow::anyhow!("case cancelled")),
                 _ = fault.cancelled() => Err(anyhow::anyhow!("child output failure")),
                 result = tokio::time::timeout_at(end, async {
                     barrier.wait().await;
+                    check_stop(&stop)?;
+                    ensure!(!fault.is_cancelled() && Instant::now() < end, "case closed before dispatch");
                     began = Some(execution_origin.elapsed().as_millis());
                     client.call(&case.id, &case.tool, Value::Object(case.arguments), limit).await
                 }) => result.context("case deadline exceeded").and_then(|r|r),
@@ -572,6 +599,7 @@ async fn drain_batch(
 ) -> Result<()> {
     let mut progress = tokio::time::interval(Duration::from_secs(15));
     progress.tick().await;
+    let mut first_error = None;
     while !tasks.is_empty() {
         let result = tokio::select! {
             value = tasks.join_next() => value.context("missing MCP task result")?,
@@ -580,11 +608,12 @@ async fn drain_batch(
                 continue;
             }
         };
-        let completion =
-            result.context("MCP driver task failed; reserved cases remain uncertain")?;
-        record_completion(registry, m, completion)?;
+        if let Err(error) = result.context("MCP driver task failed, reserved cases remain uncertain")
+            .and_then(|completion| record_completion(registry, m, completion)) {
+            first_error.get_or_insert(error);
+        }
     }
-    Ok(())
+    first_error.map_or(Ok(()), Err)
 }
 
 fn record_completion(
@@ -741,6 +770,7 @@ async fn prepare_outage(
     clients: &BTreeMap<String, mcp::Client>,
     snapshot: &Value,
     runtime: &mut Option<&mut crate::tor::session::Runtime>,
+    stop: &CancellationToken,
 ) -> Result<()> {
     if let Scenario::TorOutage { warm_case, .. } = &phase.scenario {
         ensure!(
@@ -752,15 +782,7 @@ async fn prepare_outage(
             warm["result"]["isError"] != true,
             "warm help failed; refusing outage qualification"
         );
-        tokio::time::timeout_at(
-            phase_deadline,
-            runtime
-                .as_mut()
-                .context("Tor outage requires owned runtime")?
-                .outage(phase_deadline),
-        )
-        .await
-        .context("outage preparation deadline exceeded")??;
+        runtime.as_mut().context("Tor outage requires owned runtime")?.outage(phase_deadline).await?;
         for (name, client) in clients {
             let expected = snapshot["inventory"]
                 .as_array()
@@ -768,13 +790,10 @@ async fn prepare_outage(
                 .iter()
                 .find(|i| i["server"] == *name)
                 .context("listener missing")?;
-            tokio::time::timeout_at(
-                phase_deadline,
-                client.check_inventory(expected, m.limits.result_bytes),
-            )
-            .await
-            .context("outage tools/list deadline exceeded")??;
+            inventory(client, expected, m.limits.result_bytes, phase_deadline, stop).await?;
         }
+        check_stop(stop)?;
+        ensure!(Instant::now() < phase_deadline, "outage deadline exceeded");
         registry.event(
             &m.run_id,
             "tor_outage_started",
@@ -849,6 +868,14 @@ pub(crate) fn funding_enabled(
 #[cfg(test)]
 mod environment_tests {
     use super::*;
+    #[test]
+    fn cancelled_before_start_has_no_dispatch_interval() {
+        use x402_treazury::qualification::events::{McpFinished, object};
+        let detail = json!({"case":"pending","mcp_started_ms":null,"mcp_finished_ms":3,"scope":"MCP"});
+        let event: McpFinished = object(&detail.to_string()).unwrap();
+        assert!(event.mcp_started_ms.is_none());
+    }
+
     #[test]
     fn managed_child_receives_only_explicit_transport_environment() {
         let mut config: MetaConfig =

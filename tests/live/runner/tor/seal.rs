@@ -21,14 +21,20 @@ const ARTIFACTS: [&str; 8] = [
 const MANIFEST: &str = "interval-manifest.json";
 
 pub(super) fn complete(dir: &Path, events: &Observed, anchor: Option<&str>) -> Result<()> {
-    let mut marker = json!({"version":1,"complete":true,"event_count":events.lines.len(),"events_sha256":events.digest});
-    if let Some(anchor) = anchor {
-        marker["interval_sha256"] = json!(anchor);
-    }
+    let marker = completion_marker(&events.digest, events.lines.len(), anchor);
     files::publish(
         &dir.join("control-completion.json"),
         &serde_json::to_vec_pretty(&marker)?,
     )
+}
+
+pub(super) fn completion_marker(digest: &str, count: usize, anchor: Option<&str>) -> Value {
+    let mut marker =
+        json!({"version":1,"complete":true,"event_count":count,"events_sha256":digest});
+    if let Some(anchor) = anchor {
+        marker["interval_sha256"] = json!(anchor);
+    }
+    marker
 }
 
 fn manifest(
@@ -109,8 +115,7 @@ pub(super) fn verify(dir: &Path, run: &str) -> Result<Verified> {
     let ids: BTreeSet<String> = serde_json::from_value(scope["sessions"].clone())?;
     ensure!(
         scope
-            == json!({"version":2,"catalogs_fetched":false,"sessions":ids,"interval_sha256":anchor})
-            && marker["interval_sha256"] == anchor,
+            == json!({"version":2,"catalogs_fetched":false,"sessions":ids,"interval_sha256":anchor}),
         "Tor interval anchor mismatch"
     );
     let mut digests = BTreeMap::new();
@@ -139,7 +144,10 @@ pub(super) fn verify(dir: &Path, run: &str) -> Result<Verified> {
     );
     let log = &retained["tor-events.log"];
     let events = archive::parse_events(log)?;
-    archive::complete(Some(&marker), log, events.len())?;
+    ensure!(
+        marker == completion_marker(&files::hash(log), events.len(), Some(&anchor)),
+        "invalid scoped Tor completion marker"
+    );
     Ok(Verified {
         ids,
         events,

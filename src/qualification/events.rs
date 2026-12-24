@@ -142,7 +142,8 @@ pub struct McpDispatchIntent {
 #[serde(deny_unknown_fields)]
 pub struct McpFinished {
     pub case: String,
-    pub mcp_started_ms: u64,
+    #[serde(deserialize_with = "super::state::required_nullable")]
+    pub mcp_started_ms: Option<u64>,
     pub mcp_finished_ms: u64,
     pub scope: String,
 }
