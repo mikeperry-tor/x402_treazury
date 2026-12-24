@@ -12,6 +12,18 @@ pub struct Inputs {
     pub deployment: x402_treazury::deployment::MetaConfig,
 }
 
+pub async fn prepare_direct(input: &Manifest, state: &Path) -> Result<()> {
+    let signals = crate::process::StopSignals::install()?;
+    let mut registry = crate::registry::Registry::open(state, false)?;
+    let inputs = collect(input, state).await?;
+    let (plan, pins) =
+        collect_catalogs_confined(input, inputs, None, signals.stop.clone()).await?;
+    registry.prepare_with_stop(&plan, &pins, &signals.stop)?;
+    let report = registry.report(Some(&input.run_id), crate::execution::now()?)?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
 /// No executable is launched, no catalog/network/secret is read.
 pub async fn collect(manifest: &Manifest, state: &Path) -> Result<Inputs> {
     let loaded =

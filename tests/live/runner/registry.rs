@@ -240,14 +240,21 @@ impl Registry {
     }
     #[cfg(test)]
     pub fn prepare(&mut self, plan: &Plan, pins: &Pins, now: i64) -> Result<()> {
-        self.prepare_with_stop(plan, pins, now, &tokio_util::sync::CancellationToken::new())
+        self.prepare_at(plan, pins, &tokio_util::sync::CancellationToken::new(), || Ok(now))
     }
 
     pub fn prepare_with_stop(
-        &mut self, plan: &Plan, pins: &Pins, now: i64,
+        &mut self, plan: &Plan, pins: &Pins,
         stop: &tokio_util::sync::CancellationToken,
     ) -> Result<()> {
-        ensure!(now >= 0, "invalid registry timestamp");
+        self.prepare_at(plan, pins, stop, crate::execution::now)
+    }
+
+    pub(crate) fn prepare_at(
+        &mut self, plan: &Plan, pins: &Pins,
+        stop: &tokio_util::sync::CancellationToken,
+        clock: impl FnOnce() -> Result<i64>,
+    ) -> Result<()> {
         pins.validate()?;
         let m = &plan.manifest;
         m.validate()?;
@@ -281,6 +288,8 @@ impl Registry {
                 && m.limits.new_funding_jobs <= jobs,
             "run limits exceed cumulative authority"
         );
+        let now = clock()?;
+        ensure!(now >= 0, "invalid registry timestamp");
         ensure!(
             m.windows.iter().any(|w| w.not_after > now as u64),
             "all prepared execution windows have expired"

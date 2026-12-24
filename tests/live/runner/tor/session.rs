@@ -18,6 +18,39 @@ pub struct Runtime {
     pub stop: tokio_util::sync::CancellationToken,
 }
 impl Runtime {
+    async fn prepare(
+        mut self,
+        m: &Manifest,
+        inputs: preparation::Inputs,
+        registry: &mut Registry,
+    ) -> Result<()> {
+        let result = async {
+            self.tor.as_mut().context("owned Tor missing")?.healthy()?;
+            preparation::collect_catalogs_confined(
+                m,
+                inputs,
+                Some(&self.profile),
+                self.stop.clone(),
+            )
+            .await
+        }
+        .await;
+        self.stop().await?;
+        super::seal::complete(
+            &self.evidence,
+            self.events.as_ref().context("Tor events missing")?,
+            None,
+        )?;
+        let (plan, pins) = result?;
+        registry.prepare_with_stop(&plan, &pins, &self.stop)?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({"version":1,"run":m.run_id,
+            "status":"prepared","tor_isolation":"not_qualified","spending_authorized":false}))?
+        );
+        Ok(())
+    }
+
     async fn stop(&mut self) -> Result<()> {
         if let Some(tor) = self.tor.take() {
             let (events, process) = tor.stop_observed(&self.evidence).await?;
@@ -309,35 +342,7 @@ async fn supervise(state: &Path, m: &Manifest, allow: bool, prepare_only: bool) 
     let bundle = match task {
         Task::Run(bundle) => bundle,
         Task::Prepare(inputs) => {
-            let result = async {
-                runtime.tor.as_mut().context("owned Tor missing")?.healthy()?;
-                preparation::collect_catalogs_confined(
-                    m,
-                    *inputs,
-                    Some(&runtime.profile),
-                    runtime.stop.clone(),
-                )
-                .await
-            }
-            .await;
-            runtime.stop().await?;
-            super::seal::complete(
-                &evidence,
-                runtime.events.as_ref().context("Tor events missing")?,
-                None,
-            )?;
-            let (plan, pins) = result?;
-            registry.prepare_with_stop(
-                &plan,
-                &pins,
-                i64::try_from(x402_treazury::rotation::base::now()?)?,
-                &signals.stop,
-            )?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({"version":1,"run":m.run_id,
-                "status":"prepared","tor_isolation":"not_qualified","spending_authorized":false}))?
-            );
+            runtime.prepare(m, *inputs, &mut registry).await?;
             return Ok(0);
         }
     };

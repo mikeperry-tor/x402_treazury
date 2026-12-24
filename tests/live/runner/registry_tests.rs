@@ -1972,8 +1972,20 @@ fn cancelled_preparation_rolls_back_the_run_and_pins() {
     let plan = planner::build(&f.manifest, &f.pins.resolved_config).unwrap();
     let stop = tokio_util::sync::CancellationToken::new();
     stop.cancel();
-    assert!(registry.prepare_with_stop(&plan, &f.pins, 2, &stop).is_err());
+    assert!(registry.prepare_at(&plan, &f.pins, &stop, || Ok(2)).is_err());
     assert!(registry.pins(&f.manifest.run_id).is_err());
     assert!(registry.manifest(&f.manifest.run_id).is_err());
     f.prepare(&mut registry);
+}
+
+#[test]
+fn preparation_rechecks_windows_at_registration() {
+    let f = Fixture::new();
+    let mut registry = f.open();
+    let plan = planner::build(&f.manifest, &f.pins.resolved_config).unwrap();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let end = i64::try_from(f.manifest.windows[0].not_after).unwrap();
+    assert!(registry.prepare_at(&plan, &f.pins, &stop, || Ok(end)).is_err());
+    assert!(registry.manifest(&f.manifest.run_id).is_err());
+    registry.prepare_at(&plan, &f.pins, &stop, || Ok(end - 1)).unwrap();
 }
