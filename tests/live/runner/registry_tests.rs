@@ -1292,10 +1292,28 @@ fn rotation_boundary_durably_skips_only_unused_tail_without_refunding_attempts()
     r.reserve_batch(run, "service_batch", &["service".into()], 11)
         .unwrap();
     assert_eq!(reserved(&r), 40000);
+    let old = json!({"case":"call","attempt_id":"earlier","amount":"7"});
+    r.seed_observation(run, "application_payment", &old, 12).unwrap();
+    assert!(r.validated_skips(run).is_err());
+    for selected in [Some(run.as_str()), None] {
+        let report = r.report(selected,12).unwrap();
+        assert_eq!(report["test_budget_used_atomic"], 7);
+        assert!(report["runtime_events"].as_array().unwrap().iter().any(|e| e["detail"] == old));
+    }
     r.seed_observation(run, "application_claim", &json!({"case":"extra"}), 12)
         .unwrap();
     assert!(r.validated_skips(run).is_err());
     assert!(r.report(None, 12).is_err());
+    assert!(r.report(Some(run), 12).is_err());
+    db.execute("UPDATE events SET detail=?1 WHERE kind='application_claim'", [r#"{"case":"extra","case":"call"}"#]).unwrap();
+    assert!(r.report(None, 12).is_err());
+    db.execute("DELETE FROM events WHERE kind='application_claim'", []).unwrap();
+    assert!(r.report(None, 12).is_ok());
+    db.execute("DELETE FROM cases WHERE id='extra'", []).unwrap();
+    assert!(r.report(None, 12).is_err());
+    db.execute("DELETE FROM cases WHERE run=?1", [run]).unwrap();
+    assert!(r.report(None, 12).is_err());
+    assert!(r.report(Some(run), 12).is_err());
 }
 #[test]
 fn rotation_boundary_refuses_inflight_tail_and_premature_service_atomically() {

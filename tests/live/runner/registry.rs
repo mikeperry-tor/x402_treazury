@@ -502,9 +502,6 @@ impl Registry {
             "SELECT id,budget,jobs FROM authorizations ORDER BY seq DESC LIMIT 1",
             [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
         let revisions = self.report_pin_revisions(run)?;
-        if let Some(id) = run {
-            self.validated_skips(id)?;
-        }
         let runtime_events = self.report_runtime_events(run)?;
         let execution_available = match run {
             Some(id) => self.pins(id)?.catalogs.is_some(),
@@ -577,12 +574,16 @@ impl Registry {
             let state:String=r.get(5)?;let start:i64=r.get(3)?;let end:i64=r.get(4)?;
             Ok(json!({"run":r.get::<_,String>(0)?,"case":r.get::<_,String>(1)?,"reservation_atomic":r.get::<_,i64>(2)?,"charged_reservation_atomic":if matches!(state.as_str(),"UNATTEMPTED"|"SKIPPED_TARGET_REACHED"){0}else{r.get::<_,i64>(2)?},"execution":state,"semantic":r.get::<_,String>(6)?,"settlement":r.get::<_,String>(7)?,"result_hash":r.get::<_,Option<String>>(8)?,"eligibility":if state!="UNATTEMPTED"{"observe_only"}else if now<start{"waiting_window"}else if now>=end{"expired_window"}else{"requires_execution_qualification"}}))
         })?.collect::<rusqlite::Result<Vec<_>>>()?;
-        for id in rows
-            .iter()
-            .filter_map(|r| r["run"].as_str())
-            .collect::<std::collections::BTreeSet<_>>()
-        {
-            self.validated_skips(id)?;
+        // A promotion can survive loss of every case row in its run.
+        if let Some(id) = run {
+            self.check_report_skips(id)?;
+        } else {
+            let mut runs = self.db.prepare(
+                "SELECT run FROM cases UNION SELECT run FROM events WHERE kind='rotation_promotion'"
+            )?;
+            for id in runs.query_map([], |row| row.get::<_, String>(0))? {
+                self.check_report_skips(&id?)?;
+            }
         }
         Ok(rows)
     }
