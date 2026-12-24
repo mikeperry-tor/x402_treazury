@@ -1,6 +1,6 @@
 //! Accepted direct payouts reuse the treasury's input, byte and recovery journals.
 use super::*;
-use crate::rotation::transaction::{PrepareRequest, TransactionFacts};
+use crate::rotation::transaction::PrepareRequest;
 
 const REJECTED_DEBIT_LIMIT: &str = "rejected_debit_limit";
 
@@ -234,10 +234,25 @@ impl Store {
     }
 
     pub fn direct_send_binding(&self, id: &str) -> Result<Option<DirectSendBinding>> {
+        self.direct_source_binding(id, false)
+    }
+
+    pub(in crate::rotation::store) fn direct_source_binding(
+        &self,
+        id: &str,
+        first_submission: bool,
+    ) -> Result<Option<DirectSendBinding>> {
         self.optional_direct(id)?
-            .map(|record| self.binding_for_record(&record))
+            .map(|record| {
+                if first_submission {
+                    self.direct_disclosure_binding(&record)
+                } else {
+                    self.binding_for_record(&record)
+                }
+            })
             .transpose()
     }
+
     pub fn direct_operation_identity(
         &self,
         id: &str,
@@ -355,25 +370,6 @@ impl Store {
                 Ok(binding)
             })
             .transpose()
-    }
-
-    /// Network validity comes from the accepted quote. Canonical observation
-    /// reads signed bytes independently of the quote and its deadline.
-    pub(crate) fn bind_direct_source_deadline(
-        &self,
-        id: &str,
-        facts: &mut TransactionFacts,
-        first_submission: bool,
-    ) -> Result<()> {
-        if let Some(record) = self.optional_direct(id)? {
-            let binding = if first_submission {
-                self.direct_disclosure_binding(&record)?
-            } else {
-                self.binding_for_record(&record)?
-            };
-            facts.deadline = binding.deadline;
-        }
-        Ok(())
     }
 
     pub(in crate::rotation::store) fn close_unpublished_direct_sources(

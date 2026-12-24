@@ -1070,6 +1070,10 @@ async fn ready_reorg_uses_dual_zero_and_counts_only_post_release_credit() -> Res
             .find(|job| job.wallet_id == wallet)
             .unwrap();
         if unresolved {
+            fixture.store.save_fixture_quote(
+                &original,
+                &crate::test_funding_quote::bound(&original.target, &original.recipient, "reserve"),
+            )?;
             fixture
                 .store
                 .accept_preparation(&original.operation_id, Some(&group), 60, None)?;

@@ -724,10 +724,7 @@ mod tests {
         store
             .save_fixture_quote(
                 job,
-                &serde_json::to_vec(&serde_json::json!({
-                    "request":{"amount":job.target,"recipient":job.recipient}
-                }))
-                .unwrap(),
+                &crate::test_funding_quote::bound(&job.target, &job.recipient, "submission"),
             )
             .unwrap();
         store
@@ -851,10 +848,7 @@ mod tests {
             .zip([SwapStatus::Failed, SwapStatus::Refunded])
             .enumerate()
         {
-            let quote = serde_json::to_vec(&serde_json::json!({
-                "request":{"amount":job.target,"recipient":job.recipient}
-            }))
-            .unwrap();
+            let quote = crate::test_funding_quote::bound(&job.target, &job.recipient, "submission");
             let expiry = 100 + index as u32;
             let raw = crate::rotation::store::test_support::transaction_raw(expiry);
             store.save_fixture_quote(job, &quote).unwrap();

@@ -2018,6 +2018,12 @@ impl Store {
     }
 
     pub(crate) fn advisory_source_deadline(&self, id: &str) -> Result<Option<u64>> {
+        match self.managed_source_quote(id) {
+            Ok(Some(quote)) => return Ok(Some(quote.deadline)),
+            Err(error) if scheduling::is_local_funding_error(&error) => return Ok(None),
+            Err(error) => return Err(error),
+            Ok(None) => {}
+        }
         let saved: Option<String> = self
             .db
             .query_row(
@@ -2136,7 +2142,7 @@ impl Store {
             retry || !self.source_previously_closed(id)?,
             "explicit_rebroadcast_required"
         );
-        self.bind_direct_source_deadline(id, &mut operation.facts, operation.attempts == 0)?;
+        self.bind_source_deadline(id, &mut operation.facts, operation.attempts == 0)?;
         operation
             .facts
             .require_protocol_validity(|| Ok(now), height)?;

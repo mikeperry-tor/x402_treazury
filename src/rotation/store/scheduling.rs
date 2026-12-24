@@ -402,13 +402,13 @@ impl Store {
         instant: u64,
         diagnostic: &str,
     ) -> Result<bool> {
-        let source = self.operation(operation)?;
-        if source.attempts != 0
-            || source
-                .facts
-                .deadline
-                .is_none_or(|deadline| deadline > instant)
-        {
+        if self.operation(operation)?.attempts != 0 {
+            return Ok(false);
+        }
+        let quote = self
+            .managed_source_quote(operation)?
+            .context("prepared funding quote missing")?;
+        if quote.deadline > instant {
             return Ok(false);
         }
         let changed = self.db.execute("UPDATE funding_progress SET last_error=?3 WHERE job_id=?1 AND operation_id=?2 AND EXISTS(SELECT 1 FROM outgoing WHERE id=?2 AND state='PREPARED')",params![job,operation,diagnostic])?;
