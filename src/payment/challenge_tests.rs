@@ -83,6 +83,14 @@ async fn provider_x402_version_selects_one_static_signing_protocol() {
                         "seller wrapper",
                     ).into_response(),
                     "conflict" => header["accepts"][0]["maxAmountRequired"] = json!("20000"),
+                    "wide-body" | "wide-header" => {
+                        let plain = body.to_string();
+                        header["accepts"][0]["maxAmountRequired"] = json!("20000");
+                        let wide = header.to_string().replacen('{', r#"{"annotation":1e400,"#, 1);
+                        let (header, body) = if kind == "wide-header" { (wide, plain) } else { (plain, wide) };
+                        return (StatusCode::PAYMENT_REQUIRED,
+                            [("payment-required", STANDARD.encode(header))], body).into_response();
+                    }
                     "malformed-v2" => {
                         header["x402Version"] = json!(2);
                         header["resource"] = json!("not an object");
@@ -123,6 +131,10 @@ async fn provider_x402_version_selects_one_static_signing_protocol() {
         (Some(X402Version::V1), "v1-header", "0.01", true),
         (None, "conflict", "0.02", false),
         (Some(X402Version::V1), "conflict", "0.02", false),
+        (None, "wide-body", "0.02", false),
+        (None, "wide-header", "0.02", false),
+        (Some(X402Version::V1), "wide-body", "0.02", false),
+        (Some(X402Version::V1), "wide-header", "0.02", false),
         (Some(X402Version::V1), "duplicate", "0.01", false),
         (Some(X402Version::V1), "v2-only", "0.01", false),
         (None, "malformed-v2", "0.01", false),
@@ -152,7 +164,9 @@ async fn provider_x402_version_selects_one_static_signing_protocol() {
             "conflict" => PinError::ConflictingV1Offers,
             "duplicate" => PinError::DuplicateHeaders,
             "invalid-header" => PinError::InvalidHeader,
-            "amount-twice" | "payee-twice" | "ambiguous-amount" => PinError::AmbiguousJson,
+            "amount-twice" | "payee-twice" | "ambiguous-amount" | "wide-body" | "wide-header" => {
+                PinError::AmbiguousJson
+            }
             "v2-only" => PinError::Missing(X402Version::V1),
             "v1-header" if version == Some(X402Version::V2) => PinError::Missing(X402Version::V2),
             _ => continue,

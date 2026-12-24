@@ -180,6 +180,52 @@ async fn managed_payment_binds_the_original_offer_even_with_wide_metadata() {
 }
 
 #[tokio::test]
+async fn managed_payment_rejects_conflicting_wide_v1_before_admission() {
+    use crate::payment::{PaidClient, PinError, X402Version};
+    let f = fixture().await;
+    let signed = f.signed.clone();
+    let app = Router::new().route("/pay", get(move |headers: HeaderMap| {
+        let signed = signed.clone();
+        async move {
+            if headers.contains_key("x-payment") || headers.contains_key("payment-signature") {
+                signed.fetch_add(1, Ordering::SeqCst);
+                return "paid".into_response();
+            }
+            let header = serde_json::json!({"x402Version":1,"accepts":[{
+                "scheme":"exact","network":"base","asset":USDC,"maxAmountRequired":"7",
+                "resource":"https://localhost/pay","description":"legacy fixture","mimeType":"application/json",
+                "payTo":format!("0x{:040x}",3),"maxTimeoutSeconds":60,"extra":{"name":"USD Coin","version":"2"}
+            }]}).to_string();
+            let body = header.replacen('{', r#"{"annotation":1e400,"#, 1).replace(r#""7""#, r#""8""#);
+            (StatusCode::PAYMENT_REQUIRED,[("payment-required",STANDARD.encode(header))],body).into_response()
+        }
+    }));
+    let (address, server) = crate::test_tls::serve(app).await;
+    let client =
+        PaidClient::managed(Arc::new(f.pool.clone())).with_x402_version(Some(X402Version::V1));
+    let mut request = f.route();
+    request.url = format!("https://{address}/pay");
+    let error = client.execute(request).await.unwrap_err();
+    client.drain().await;
+    drop(client);
+    assert_eq!(
+        error.downcast_ref::<PinError>(),
+        Some(&PinError::AmbiguousJson),
+        "{error:#}"
+    );
+    assert_eq!(f.signed.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        f.db()
+            .query_row("SELECT count(*) FROM payment_attempts", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    server.abort();
+    f.close().await;
+}
+
+#[tokio::test]
 async fn managed_cleartext_request_cannot_create_payment_liability() {
     let f = fixture().await;
     let client = crate::payment::PaidClient::managed(Arc::new(f.pool.clone()));

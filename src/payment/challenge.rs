@@ -182,6 +182,9 @@ fn wide_offer_view(bytes: &[u8]) -> Result<Option<Value>> {
     let view = numeric_view(document)?;
     let parsed =
         serde_json::from_slice::<PaymentJson>(&view).map_err(|_| PinError::AmbiguousJson)?;
+    // A v1 copy must participate in offer comparison. The numeric view
+    // cannot prove equality, and ignoring that copy could allow a conflict.
+    ensure!(parsed.0["x402Version"] != 1, PinError::AmbiguousJson);
     Ok((parsed.0["x402Version"] == 2 && parsed.0["accepts"].is_array()).then_some(parsed.0))
 }
 

@@ -1273,7 +1273,9 @@ keys and the reserved JSON key `$serde_json::private::RawValue` before signing.
   can supply the offer only when the header is absent or also advertises
   version 1. A malformed version 2 header prevents fallback to a version 1 body.
 - **Version 1:** Uses a version 1 challenge from the response header or JSON
-  body. Two version 1 copies must carry identical offers. A header advertising
+  body. Two version 1 copies must carry identical offers. If a number in
+  either version 1 copy exceeds the JSON decoder's range, the client
+  rejects the challenge before signing. A header advertising
   version 2 can accompany a version 1 body, as in
   [Carredge](../providers/CAVEATS.md#carredgetoml--carredge).
 - **Version 2:** Requires a version 2 `PAYMENT-REQUIRED` header. The v1 body
