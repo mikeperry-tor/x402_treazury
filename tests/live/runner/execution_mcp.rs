@@ -53,7 +53,7 @@ impl Client {
             body.extend_from_slice(&chunk);
         }
         let body = x402_treazury::mcp_wire::response_json(&body, &content_type)?;
-        let response: Value = serde_json::from_slice(&body).context("MCP response is not JSON")?;
+        let response: Value = x402_treazury::config_io::parse_json(&body).context("invalid MCP response JSON")?;
         ensure!(
             response["jsonrpc"] == "2.0" && response["id"] == id && response.get("error").is_none(),
             "MCP response identity/protocol error; request may have executed"

@@ -1213,6 +1213,29 @@ fn pool_observation_requests_are_single_pending_and_responses_are_correlated() {
         r.pool_observation(run, &request).unwrap().unwrap(),
         response
     );
+    let db = report_db(&f);
+    for (kind, key) in [
+        ("application_session", "session"),
+        ("pool_observation_requested", "pool"),
+        ("application_pool_observation", "treasury_id"),
+    ] {
+        let original: String = db.query_row(
+            "SELECT detail FROM events WHERE kind=?1", [kind], |row| row.get(0)
+        ).unwrap();
+        let field = format!(r#""{key}":"#);
+        let duplicate = if kind == "application_session" {
+            r#"{"session":"session","session":"other"}"#.to_owned()
+        } else {
+            original.replacen(&field, &format!(r#"{field}"other",{field}"#), 1)
+        };
+        let update = |text: &str| db.execute(
+            "UPDATE events SET detail=?1 WHERE kind=?2", rusqlite::params![text, kind]
+        ).unwrap();
+        assert_eq!(update(&duplicate), 1);
+        let error = r.pool_observation(run, &request).unwrap_err();
+        assert!(error.is::<x402_treazury::config_io::ParseError>());
+        assert_eq!(update(&original), 1);
+    }
     let next = r.request_pool_observation(run, "p", "pool", 13).unwrap();
     assert_ne!(next, request);
     assert!(r.pool_observation(run, &next).unwrap().is_none());

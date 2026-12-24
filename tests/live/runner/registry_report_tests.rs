@@ -256,10 +256,15 @@ fn report_composition_strict_event_errors_precede_later_integrity_failures() {
     db.execute("UPDATE identity SET baseline_hash='changed'", [])
         .unwrap();
     // Runtime JSON decoding occurs before the selected-run accounting pass.
-    assert_eq!(
-        r.report(Some("test_run"), 10).unwrap_err().to_string(),
-        "expected ident at line 1 column 2"
-    );
+    let error = r.report(Some("test_run"), 10).unwrap_err();
+    assert!(error.is::<x402_treazury::config_io::ParseError>());
+    db.execute(
+        "UPDATE events SET detail=?1 WHERE kind='cover_observed'",
+        [r#"{"binding":{"session":"first","session":"last"}}"#],
+    )
+    .unwrap();
+    let error = r.report(Some("test_run"), 10).unwrap_err();
+    assert!(error.is::<x402_treazury::config_io::ParseError>());
     db.execute("DELETE FROM events WHERE kind='cover_observed'", [])
         .unwrap();
     assert_eq!(
@@ -270,7 +275,7 @@ fn report_composition_strict_event_errors_precede_later_integrity_failures() {
     db.execute("UPDATE runs SET manifest='not JSON'", [])
         .unwrap();
     db.execute(
-        "INSERT INTO events(run,kind,detail,at) VALUES('test_run','cover_observed','[',10)",
+        "INSERT INTO events(run,kind,detail,at) VALUES('test_run','cover_observed',char(10)||'[',10)",
         [],
     )
     .unwrap();

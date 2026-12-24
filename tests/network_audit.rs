@@ -129,7 +129,8 @@ fn private_storage_and_untrusted_decoders_are_centralized() {
         if matches!(
             relative.to_str(),
             Some(
-                "src/payment/challenge.rs"
+                "tests/live/runner/execution_mcp.rs"
+                    | "src/payment/challenge.rs"
                     | "src/payment/lifetime.rs"
                     | "src/payment/diagnostics.rs"
                     | "src/rotation/manager.rs"
@@ -144,7 +145,11 @@ fn private_storage_and_untrusted_decoders_are_centralized() {
                     | "src/qualification.rs"
                     | "src/qualification/budget.rs"
             )
-        ) {
+        ) || relative.starts_with("tests/live/runner")
+            && relative
+                .file_stem()
+                .is_some_and(|s| s.to_string_lossy().starts_with("registry"))
+        {
             for decoder in [
                 "serde_json::from_slice",
                 "serde_json::from_str",

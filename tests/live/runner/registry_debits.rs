@@ -34,12 +34,12 @@ impl Registry {
         let mut proofs = BTreeMap::new();
         let mut authorizations = std::collections::BTreeSet::new();
         for raw in rows {
-            let event: Value = serde_json::from_str(&raw)?;
+            let event: Value = parse_json(raw.as_bytes())?;
             let case = event["case"].as_str().context("debit proof case missing")?;
             let load = |kind: &str| -> Result<Value> {
                 let raw:String = self.db.query_row("SELECT detail FROM events WHERE run=?1 AND kind=?2 AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.case')=?3 AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.attempt_id')=?4",
                     params![run,kind,case,event["attempt_id"].as_str().context("debit attempt missing")?], |r|r.get(0))?;
-                Ok(serde_json::from_str(&raw)?)
+                Ok(parse_json(raw.as_bytes())?)
             };
             let payment = load("application_payment")?;
             let receipt = load("application_receipt")?;

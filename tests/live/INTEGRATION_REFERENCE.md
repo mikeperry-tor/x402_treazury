@@ -162,6 +162,11 @@ Current manifests reject the retired `pricing_checks` field (the observation
 reader still tolerates it in archived manifests alongside historical
 `application_pricing` events without rewriting saved evidence).
 
+The runner rejects duplicate keys and lossy numbers when decoding JSON
+event details and MCP response envelopes. It checks saved response hashes
+before decoding. Ambiguous evidence cannot establish a successful case or
+release a reservation.
+
 Reports and execution require registry schema 2. Opening an unsupported
 registry leaves the database and its journals unchanged. Current runs
 require `max_api_payment_usdc`, explicit job evidence, and preparation

@@ -286,7 +286,7 @@ impl Registry {
             files::hash(&bytes) == hash,
             "case response evidence changed"
         );
-        Ok(serde_json::from_slice(&bytes)?)
+        Ok(parse_json(&bytes)?)
     }
     pub fn uncertain_unsigned(&mut self, run: &str, id: &str) -> Result<()> {
         let manifest = self.manifest(run)?;

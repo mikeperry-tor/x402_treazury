@@ -49,7 +49,7 @@ impl Registry {
     }
     pub fn pool_observation(&self, run: &str, request: &str) -> Result<Option<Value>> {
         let raw: String = self.db.query_row("SELECT detail FROM events WHERE run=?1 AND kind='pool_observation_requested' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.request')=?2",params![run,request],|r|r.get(0))?;
-        let asked: Value = serde_json::from_str(&raw)?;
+        let asked: Value = parse_json(raw.as_bytes())?;
         let mut query = self.db.prepare("SELECT detail FROM events WHERE run=?1 AND kind='application_pool_observation' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.request')=?2 ORDER BY seq LIMIT 2")?;
         let rows = query
             .query_map(params![run, request], |r| r.get::<_, String>(0))?
@@ -58,7 +58,7 @@ impl Registry {
         let Some(raw) = rows.into_iter().next() else {
             return Ok(None);
         };
-        let observed: Value = serde_json::from_str(&raw)?;
+        let observed: Value = parse_json(raw.as_bytes())?;
         for field in ["request", "session", "pool", "pool_name"] {
             ensure!(
                 asked[field] == observed[field],
@@ -77,10 +77,9 @@ impl Registry {
             "pool observation timing invalid"
         );
         let registered: Option<String> = self.db.query_row("SELECT detail FROM events WHERE run=?1 AND kind='application_session' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.session')=?2",params![run,observed["session"].as_str()],|r|r.get(0)).optional()?;
-        ensure!(
-            registered.is_some(),
-            "pool observation lacks application session"
-        );
+        let session = registered.context("pool observation lacks application session")?;
+        let registered: Value = parse_json(session.as_bytes())?;
+        ensure!(registered["session"] == observed["session"], "pool observation session mismatch");
         Ok(Some(observed))
     }
 }

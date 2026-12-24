@@ -27,8 +27,8 @@ impl std::fmt::Display for ParseError {
                 }
                 Ok(())
             }
-            Self::Json(0) => f.write_str("invalid configuration JSON"),
-            Self::Json(line) => write!(f, "invalid configuration JSON at line {line}"),
+            Self::Json(0) => f.write_str("invalid JSON"),
+            Self::Json(line) => write!(f, "invalid JSON at line {line}"),
             Self::Uuid => f.write_str("invalid treasury UUID"),
         }
     }

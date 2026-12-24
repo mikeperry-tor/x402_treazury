@@ -26,7 +26,7 @@ impl Registry {
         let mut claims = BTreeMap::new();
         let mut finished = BTreeMap::new();
         for (kind, raw) in rows {
-            let event: Value = serde_json::from_str(&raw)?;
+            let event: Value = parse_json(raw.as_bytes())?;
             let id = event["case"]
                 .as_str()
                 .context("application event missing case ID")?
@@ -117,7 +117,7 @@ impl Registry {
         let mut seen = std::collections::BTreeSet::new();
         let mut counts = BTreeMap::<String, usize>::new();
         for raw in &rows {
-            let event: Value = serde_json::from_str(raw)?;
+            let event: Value = parse_json(raw.as_bytes())?;
             let case = event["case"].as_str().context("receipt case missing")?;
             ensure!(
                 seen.insert(
@@ -131,7 +131,7 @@ impl Registry {
             let payment: String = self.db.query_row(
                 "SELECT detail FROM events WHERE run=?1 AND kind='application_payment' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.case')=?2 AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.attempt_id')=?3",
                 params![run,case,event["attempt_id"].as_str().context("receipt attempt missing")?], |r| r.get(0)).context("receipt lacks payment admission")?;
-            let payment: Value = serde_json::from_str(&payment)?;
+            let payment: Value = parse_json(payment.as_bytes())?;
             ensure!(
                 event["session"] == payment["session"]
                     && event["attempt_id"] == payment["attempt_id"],
@@ -196,7 +196,7 @@ impl Registry {
         let mut totals = BTreeMap::<String, u64>::new();
         let mut attempts = std::collections::BTreeSet::new();
         for raw in &rows {
-            let event: Value = serde_json::from_str(raw)?;
+            let event: Value = parse_json(raw.as_bytes())?;
             let case = event["case"]
                 .as_str()
                 .context("payment evidence lacks case")?;
