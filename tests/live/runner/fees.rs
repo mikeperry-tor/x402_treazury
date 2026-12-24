@@ -3,6 +3,15 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(crate) const MEANING: &str = concat!(
+    "Challenge observations can include normalized v1 body offers. ",
+    "Offers grant no payment authority. ",
+    "Managed admissions record locally signed attempts before the wallet transaction commits. ",
+    "Only verified debits show spending. ",
+    "Missing evidence stays unknown. ",
+    "These samples establish no provider-wide price bound or minimum wallet size.",
+);
+
 pub fn report(report: &Value) -> Result<Value> {
     let cases = report["cases"]
         .as_array()
@@ -76,7 +85,7 @@ pub fn report(report: &Value) -> Result<Value> {
     Ok(json!({"asset":"Base USDC", "threshold_atomic":10000,
         "admissions_status":if valid {"validated"} else {"invalid_or_incomplete"},
         "challenges_status":if valid {"validated"} else {"invalid_or_incomplete"},
-        "meaning":"Observed challenge offers, managed admissions and canonical debits are separate evidence. Offers may be rejected or unselected and grant no payment authority. Admission precedes signing and is not a debit. Missing evidence is not zero; no provider-wide maximum or minimum wallet size is inferred. Headerless legacy body offers are not captured.","cases":rows}))
+        "meaning":MEANING,"cases":rows}))
 }
 
 #[cfg(test)]
