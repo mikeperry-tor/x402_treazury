@@ -541,6 +541,9 @@ Ironwood shortfall.
   recovery or extend broadcast eligibility. Canonical reconciliation can close
   an intact signed direct transaction even when its separate swap record is
   unreadable. The unreadable record gives no submission permission.
+  Ambiguous saved transaction facts cannot authorize broadcast. Advisory
+  reads omit an ambiguous deadline. Confirmation and signed expiry recovery
+  remain available from the original transaction.
 - **No unnecessary gates:** Stale projections, provider amount differences, fee
   deductions, and missing optional corroboration never block authorized work or
   reopen completed outcomes. Never add a financial check without naming the

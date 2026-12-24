@@ -1510,6 +1510,8 @@ catalog_cache_ttl_seconds = "indefinite" # Default; 0 disables disk caching; pos
   changed bytes, or source config edits discard cached price hints together.
 - **Revalidation and staging:** Expired entries with `ETag` or `Last-Modified`
   use one conditional GET (HTTP `304` reuses the body and starts a new TTL).
+  Ambiguous metadata, including duplicate validator fields, causes a cache
+  miss. The next origin request omits those validators.
   Downloaded or revalidated bytes are staged and committed only after
   generation and `send_tools` validation pass (failed refreshes keep the old
   snapshot on disk while returning the refresh error).

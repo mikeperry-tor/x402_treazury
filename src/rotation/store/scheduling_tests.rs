@@ -802,6 +802,44 @@ fn expiry_label_preserves_native_disclosure_evidence() {
 }
 
 #[test]
+fn ambiguous_deadline_cannot_admit_a_broadcast_or_block_confirmation() -> Result<()> {
+    let (_dir, mut store) = fixture(b"fixture");
+    let id = "ambiguous-deadline";
+    store.bind_operation_recipient(id, &format!("0x{:040x}", 1))?;
+    store.accept_preparation(id, None, 60, None)?;
+    let raw = crate::rotation::store::test_support::transaction_raw(100);
+    store.prepare_with_facts(
+        id,
+        store.snapshot()?.0,
+        b"calculated",
+        &raw,
+        Some(TransactionFacts {
+            txid: crate::rotation::store::test_support::transaction_txid(100),
+            expiry_height: 100,
+            amount_zatoshis: 50,
+            fee_zatoshis: 10,
+            deadline: Some(10_000),
+        }),
+    )?;
+    assert_eq!(store.advisory_source_deadline(id)?, Some(10_000));
+    let before = store.source_observation(id)?;
+    assert_eq!(before, Some(("PREPARED".into(), 0)));
+    store.db.execute(
+        r#"UPDATE treasury_operations SET facts='{"deadline":0,' || substr(facts,2) WHERE id=?1"#,
+        [id],
+    )?;
+    assert_eq!(store.advisory_source_deadline(id)?, None);
+    let error = store.request_broadcast(id, 1, 1, false).unwrap_err();
+    assert!(error.is::<FundingDecodeFailure>());
+    assert_eq!(store.source_observation(id)?, before);
+    assert_eq!(store.signed_expiry_height(id)?, 100);
+    assert_eq!(store.prepared_bytes(id)?.as_slice(), raw);
+    store.confirm_spend(id)?;
+    assert!(!store.operation_pending(id)?);
+    Ok(())
+}
+
+#[test]
 fn expired_signed_original_cannot_gain_first_disclosure_from_stale_projection() {
     for projected_expiry in [
         serde_json::json!(0),
