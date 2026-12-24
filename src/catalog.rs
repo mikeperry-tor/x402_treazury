@@ -199,7 +199,7 @@ pub struct Config {
     #[serde(skip)]
     pub discovery_source: Option<String>,
     #[serde(skip)]
-    pub cache_revision: Option<String>,
+    pub cache_revisions: std::collections::BTreeMap<String, String>,
     #[serde(skip)]
     pub relay_fallback: Option<std::sync::Arc<crate::discovery_relay::Relay>>,
     /// Only deferred serving discovery waits for its SOCKS prerequisite.
@@ -325,7 +325,7 @@ impl Default for Config {
             allow_empty_selection: false,
             selection_notices: Vec::new(),
             discovery_source: None,
-            cache_revision: None,
+            cache_revisions: Default::default(),
             relay_fallback: None,
             wait_for_startup_socks: false,
             http_cache_enabled: true,

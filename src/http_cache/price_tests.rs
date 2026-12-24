@@ -182,7 +182,7 @@ async fn unchanged_aliases_keep_prices_configuration_and_content_changes_retire_
     alias.include = vec!["/items".into()];
     let second = slot(&alias);
     assert_eq!(first.key, second.key);
-    second.record_configuration(&alias).await;
+    assert!(second.read().await.is_some());
     second.check_revision().await;
     let same = second.write(Some(entry(b"{}"))).await.unwrap();
     assert!(Arc::ptr_eq(&hints, &same));
@@ -496,7 +496,11 @@ async fn failed_revision_and_oversize_deletions_preserve_live_observations() {
         reject_commit(&original, "DELETE");
         if revision {
             cfg.base_url = Some("https://changed.example".into());
-            slot(&cfg).check_revision().await;
+            let changed = slot(&cfg);
+            changed.check_revision().await;
+            assert!(changed.read().await.is_none());
+            assert!(changed.write(Some(entry(b"old"))).await.is_none());
+            assert!(original.read().await.is_some());
         } else {
             open(&original.directory)
                 .unwrap()
@@ -521,4 +525,56 @@ async fn failed_revision_and_oversize_deletions_preserve_live_observations() {
             1
         );
     }
+}
+
+#[tokio::test]
+async fn catalog_revision_is_checked_after_preflight_and_before_identical_replacement() {
+    for warmed in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let mut cfg = config(root.path());
+        let reader = slot(&cfg);
+        let mut original = reader.clone();
+        cfg.base_url = Some("https://changed.example".into());
+        let mut writer = slot(&cfg);
+        if warmed {
+            original.key = original.direct_key.take().unwrap();
+            writer.key = writer.direct_key.take().unwrap();
+        }
+        reader.check_revision().await;
+        let replacement = writer.write(Some(entry(b"same"))).await.unwrap();
+        let price = replacement.operation("GET", "/items");
+        price.learn(U256::from(8), received().unwrap());
+        persist(&price).await;
+        assert!(reader.read().await.is_none());
+        assert_eq!(price.get(), Some(U256::from(8)));
+        let fresh = original.write(Some(entry(b"same"))).await.unwrap();
+        assert_ne!(fresh.generation, replacement.generation);
+        assert!(fresh.operation("GET", "/items").get().is_none());
+        assert!(price.get().is_none());
+        assert!(writer.read().await.is_none());
+        assert_eq!(reader.read().await.unwrap().metadata.direct_reuse, warmed);
+    }
+}
+
+#[tokio::test]
+async fn contended_revision_read_does_not_publish_or_retire_prices() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = config(root.path());
+    let original = slot(&cfg);
+    let hints = original.write(Some(entry(b"old"))).await.unwrap();
+    let price = hints.operation("GET", "/items");
+    price.learn(U256::from(7), received().unwrap());
+    persist(&price).await;
+    let writer = open(&original.directory).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    cfg.base_url = Some("https://changed.example".into());
+    let changed = slot(&cfg);
+    assert!(changed.read_primary().await.is_none());
+    writer.execute_batch("ROLLBACK").unwrap();
+    assert!(changed.read_primary().await.is_none());
+    assert_eq!(price.get(), Some(U256::from(7)));
+    assert!(Arc::ptr_eq(
+        original.read().await.unwrap().hints.as_ref().unwrap(),
+        &hints
+    ));
 }

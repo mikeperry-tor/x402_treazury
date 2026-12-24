@@ -93,7 +93,10 @@ sources=['api']
         crate::discovery_relay::slot(&cfg, &cfg.spec, "catalog", cfg.max_spec_bytes).unwrap();
     // A paid relay snapshot was fresh under the previous configuration.
     let mut previous = cfg.clone();
-    previous.cache_revision = Some(crate::http_cache::pre_migration_revision(&cfg));
+    crate::http_cache::set_test_revision(
+        &mut previous,
+        crate::http_cache::pre_migration_revision(&cfg),
+    );
     let prior =
         crate::discovery_relay::slot(&previous, &cfg.spec, "catalog", cfg.max_spec_bytes).unwrap();
     prior.write(Some(catalog.clone())).await.unwrap();

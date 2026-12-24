@@ -137,9 +137,6 @@ impl PendingSource {
         if !source.tools.is_empty() {
             acquired.commit().await;
         }
-        if let Some(hints) = &acquired.hints {
-            hints.slot.record_configuration(&source.config).await;
-        }
         for tool in &mut source.tools {
             tool.catalog_hints = acquired.hints.clone();
         }
@@ -222,6 +219,8 @@ impl CatalogPurpose {
 
 #[derive(Default)]
 struct SharedDownload {
+    // All sources finish configuration before any shared download starts.
+    revisions: Mutex<BTreeMap<String, String>>,
     phase: catalog::CatalogPhase,
     claimed: std::sync::atomic::AtomicBool,
     result: OnceCell<DownloadResult>,
@@ -264,7 +263,8 @@ impl Downloads {
             self.purpose.for_current_operation(),
             CatalogPurpose::Serving | CatalogPurpose::Warming
         );
-        cfg.cache_revision = Some(crate::http_cache::configuration_revision(&cfg));
+        let revision = crate::http_cache::configuration_revision(&cfg);
+        cfg.cache_revisions = BTreeMap::from([(id.to_owned(), revision.clone())]);
         if self.all_tools {
             cfg.use_recommended_tools = false;
         }
@@ -288,13 +288,12 @@ impl Downloads {
                 .is_none_or(|t| t >= Duration::from_millis(1)),
             "HTTP read inactivity timeout must be at least 1ms"
         );
-        if let Some(slot) =
-            crate::http_cache::Slot::new(&cfg, &cfg.spec, "catalog", cfg.max_spec_bytes)
-        {
-            slot.check_revision().await;
-        }
-        for slot in crate::discovery_relay::slots(&cfg, &cfg.spec, "catalog", cfg.max_spec_bytes) {
-            slot.check_revision().await;
+        if cfg.spec.starts_with("https://") || cfg.spec.starts_with("http://") {
+            self.shared_entry(Self::download_key(&cfg)?)
+                .revisions
+                .lock()
+                .expect("catalog revisions poisoned")
+                .insert(id.to_owned(), revision);
         }
         Ok(cfg)
     }
@@ -359,8 +358,15 @@ impl Downloads {
         entry
             .result
             .get_or_init(|| async {
+                let mut config = cfg.clone();
+                config.cache_revisions.extend(
+                    entry
+                        .revisions
+                        .lock()
+                        .expect("catalog revisions poisoned")
+                        .clone(),
+                );
                 if self.defer {
-                    let mut config = cfg.clone();
                     config.wait_for_startup_socks = true;
                     Ok(Download::Deferred(DeferredDocument(Arc::new(
                         DeferredLoad {
@@ -371,7 +377,7 @@ impl Downloads {
                     ))))
                 } else {
                     catalog::load_json_discovery_tracked(
-                        cfg,
+                        &config,
                         crate::network::global(),
                         self.gate.clone(),
                         Some(&entry.phase),
@@ -681,9 +687,6 @@ impl Source {
         ) || !source.tools.is_empty()
         {
             acquired.commit().await;
-        }
-        if let Some(hints) = &acquired.hints {
-            hints.slot.record_configuration(&source.config).await;
         }
         for tool in &mut source.tools {
             tool.catalog_hints = acquired.hints.clone();
@@ -1543,11 +1546,20 @@ mod price_alias_tests {
             };
             // Preflight both revisions before either alias starts its shared download.
             let a = downloads.configure("a", &first, &path, false).await;
+            // A writer prevents the changed alias from invalidating during
+            // configuration. The shared read must check both aliases itself.
+            let writer = (round == 1).then(|| {
+                let db =
+                    rusqlite::Connection::open(root.path().join("http-cache/discovery-v1.sqlite"))
+                        .unwrap();
+                db.execute_batch("BEGIN IMMEDIATE").unwrap();
+                db
+            });
             let b = downloads.configure("b", &second, &path, false).await;
-            let (a, b) = tokio::join!(
-                load_one("a", &first, a, &downloads),
-                load_one("b", &second, b, &downloads)
-            );
+            drop(writer);
+            // Force the unchanged alias to win the shared acquisition.
+            let a = load_one("a", &first, a, &downloads).await;
+            let b = load_one("b", &second, b, &downloads).await;
             let (SourceLoad::Ready(a, _), SourceLoad::Ready(b, _)) = (a.unwrap(), b.unwrap())
             else {
                 panic!("expected catalogs");
