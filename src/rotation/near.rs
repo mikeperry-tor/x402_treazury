@@ -434,15 +434,18 @@ impl NearClient {
             }
             bytes.extend_from_slice(&chunk);
         }
-        if status.as_u16() == 400 {
-            if let Ok(value) = serde_json::from_slice::<Value>(&bytes)
+        Self::decode_response(status.as_u16(), &bytes)
+    }
+    fn decode_response(status: u16, bytes: &[u8]) -> Result<Value> {
+        if status == 400 {
+            if let Ok(value) = crate::strict_json::from_slice::<Value>(bytes)
                 && let Some(minimum) = bridge_minimum(&value)
             {
                 return Err(BridgeMinimum(minimum).into());
             }
             return Err(HttpStatus(400).into());
         }
-        serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid NEAR JSON"))
+        crate::strict_json::from_slice(bytes).map_err(|_| anyhow::anyhow!("invalid NEAR JSON"))
     }
     pub async fn assets(&self, recipient: &str) -> Result<Assets> {
         validate_assets(
@@ -1927,6 +1930,22 @@ mod tests {
         );
         server.abort();
     }
+    #[test]
+    fn ambiguous_bridge_responses_cannot_set_quote_terms() {
+        for response in [
+            r#"{"quote":{"depositAddress":"a","depositAddress":"b"}}"#,
+            r#"{"quoteWaitingTimeMs":3000.00000000000000001}"#,
+        ] {
+            assert!(NearClient::decode_response(200, response.as_bytes()).is_err());
+        }
+        let failure = NearClient::decode_response(
+            400,
+            br#"{"message":"","message":"Amount is too low for bridge, try at least 2100000"}"#,
+        )
+        .unwrap_err();
+        assert!(failure.is::<HttpStatus>());
+    }
+
     #[test]
     fn bridge_minimum_parser_accepts_only_positive_atomic_decimal_messages() {
         for text in [

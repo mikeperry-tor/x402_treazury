@@ -40,14 +40,14 @@ impl<C: X402SchemeClient> X402SchemeClient for BoundedClient<C> {
         // Process offers independently: identical payment fields may carry distinct
         // opaque metadata, and each resulting signer must retain its own original.
         for original in offers {
-            let Ok(mut offer) =
-                serde_json::from_str::<BTreeMap<String, Box<RawValue>>>(original.0.get())
-            else {
+            let Ok(mut offer) = crate::strict_json::raw::<BTreeMap<String, Box<RawValue>>>(
+                original.0.get().as_bytes(),
+            ) else {
                 continue;
             };
             let Some(timeout) = offer
                 .get("maxTimeoutSeconds")
-                .and_then(|value| serde_json::from_str::<u64>(value.get()).ok())
+                .and_then(|value| crate::strict_json::from_str::<u64>(value.get()).ok())
                 .filter(|value| *value > 0)
             else {
                 continue;
@@ -96,17 +96,19 @@ impl<C: X402SchemeClient> X402SchemeClient for BoundedClient<C> {
 // can treat an unknown explicit method as implicit EIP-3009. Keep only the
 // fields each client reads, validating the selector before SDK admission.
 fn signing_extra(raw: &RawValue, scheme: &str, version: u8) -> Option<Box<RawValue>> {
-    let mut fields: BTreeMap<String, &RawValue> = serde_json::from_str(raw.get()).ok()?;
+    let mut fields: BTreeMap<String, &RawValue> =
+        crate::strict_json::raw(raw.get().as_bytes()).ok()?;
     if scheme == "exact" {
         // Only v2 defines a transfer selector. The v1 SDK otherwise signs
         // with an empty domain when the seller omits the token metadata.
         if version == 1 {
             fields.remove("assetTransferMethod");
         }
-        let string = |key: &str| serde_json::from_str::<String>(fields.get(key)?.get()).ok();
+        let string =
+            |key: &str| crate::strict_json::from_str::<String>(fields.get(key)?.get()).ok();
         let method = fields
             .get("assetTransferMethod")
-            .map(|raw| serde_json::from_str::<String>(raw.get()))
+            .map(|raw| crate::strict_json::from_str::<String>(raw.get()))
             .transpose()
             .ok()?;
         match method.as_deref() {
@@ -144,7 +146,7 @@ impl PaymentCandidateSigner for OriginalOfferSigner {
         let bytes = STANDARD
             .decode(signed)
             .map_err(|_| X402Error::SigningError("invalid SDK payment encoding".into()))?;
-        let mut payload: BTreeMap<String, Box<RawValue>> = serde_json::from_slice(&bytes)?;
+        let mut payload: BTreeMap<String, Box<RawValue>> = crate::strict_json::raw(&bytes)?;
         payload.insert("accepted".into(), original.0.clone());
         Ok(STANDARD.encode(serde_json::to_vec(&payload)?))
     }

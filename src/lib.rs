@@ -65,6 +65,7 @@ mod test_log_capture;
 pub(crate) mod test_ports;
 
 pub mod private_fs;
+mod strict_json;
 
 /// TOML diagnostics can quote a whole source line or a rejected value.
 /// Preserve the usual CLI cause chain only when it has no TOML parser error.

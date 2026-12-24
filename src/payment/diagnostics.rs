@@ -20,7 +20,7 @@ pub(crate) enum ProviderFailure {
 impl ProviderFailure {
     #[cfg(test)]
     pub(super) fn from_body(body: &[u8]) -> Option<Self> {
-        let body: serde_json::Value = serde_json::from_slice(body).ok()?;
+        let body: serde_json::Value = crate::strict_json::from_slice(body).ok()?;
         Self::from_json(&body)
     }
 
@@ -192,7 +192,7 @@ pub(crate) fn response(response: &reqwest::Response) {
 }
 
 pub(super) fn response_body(body: &[u8]) -> Option<ProviderFailure> {
-    let value = serde_json::from_slice::<serde_json::Value>(body).ok();
+    let value = crate::strict_json::from_slice::<serde_json::Value>(body).ok();
     let kind = http::body_kind(body, value.as_ref());
     let _ = OBSERVATION.try_with(|cell| {
         cell.set(Observation {

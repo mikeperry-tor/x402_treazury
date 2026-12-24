@@ -308,7 +308,7 @@ pub(super) fn build_visible(
 // Inspect reference expansion before deriving any catalog from untrusted JSON.
 fn parse_document(c: &Candidate, bytes: &[u8]) -> Result<Value> {
     let root: Value =
-        serde_json::from_slice(bytes).map_err(|_| rejected("invalid OpenAPI JSON"))?;
+        crate::strict_json::from_slice(bytes).map_err(|_| rejected("invalid OpenAPI JSON"))?;
     if let Err(error) = catalog::expansion::import(&root) {
         // Structural budget rejection already warns at the shared guard. This
         // terminal reference-policy rejection has no remaining fallback either.

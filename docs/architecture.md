@@ -21,6 +21,7 @@ across these modules:
 | `src/catalog_state.rs` | Owns live source snapshots, runtime publication, tool-name ambiguity suppression, and on-demand search cursors. |
 | `src/catalog_refresh.rs`, `src/discovery/refresh.rs` | Coalesces automatic catalog refreshes triggered by final unsigned HTTP `404`, `405`, or `410` responses for static and dynamic sources. |
 | `src/payment.rs` | Handles x402 challenges, payment caps, wallet selection, EIP-3009 and Permit2 signing, recognized insufficient-funds wallet traversal, and optional HTTP/2 cover traffic. |
+| `src/strict_json.rs` | Checks decoded object keys and numeric precision before routing, payment, registry, and qualification decisions. Raw offer fields retain their original bytes. |
 | `src/http_cache.rs` | Implements the private owner-only SQLite discovery cache (`http-cache/discovery-v1.sqlite`) for remote catalogs, external pricing, and observed offers. |
 | `src/discovery_relay.rs` | Executes ordered paid relay fallback for catalogs, help documents, directory searches, and opt-in API requests. |
 | `src/providers.rs` | Embeds bundled provider metadata, curated schemas, and offline search support. |

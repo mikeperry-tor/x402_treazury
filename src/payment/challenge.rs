@@ -163,50 +163,12 @@ pub(crate) fn payment_json(bytes: &[u8]) -> Result<Option<Value>> {
     if !bytes.trim_ascii_start().starts_with(b"{") {
         return Ok(None);
     }
-    match serde_json::from_slice::<PaymentJson>(bytes) {
-        Ok(value) => Ok(Some(value.0)),
+    match crate::strict_json::challenge(bytes) {
+        Ok(value) => Ok(Some(value)),
         Err(e) if e.is_data() => Err(PinError::AmbiguousJson.into()),
         // A provider may wrap a header challenge in a non-JSON response.
-        Err(_) => wide_offer_view(bytes),
+        Err(_) => Ok(None),
     }
-}
-
-// A valid v2 offer can contain numbers outside serde_json::Value's range.
-// Check the original syntax first. For policy reads only, represent those
-// numbers as floats (never strings or unsigned integers). The SDK and the
-// journal receive the original offer. Keep duplicate checks on the full tree.
-fn wide_offer_view(bytes: &[u8]) -> Result<Option<Value>> {
-    let Ok(document) = serde_json::from_slice::<&RawValue>(bytes) else {
-        return Ok(None);
-    };
-    let view = numeric_view(document)?;
-    let parsed =
-        serde_json::from_slice::<PaymentJson>(&view).map_err(|_| PinError::AmbiguousJson)?;
-    // A v1 copy must participate in offer comparison. The numeric view
-    // cannot prove equality, and ignoring that copy could allow a conflict.
-    ensure!(parsed.0["x402Version"] != 1, PinError::AmbiguousJson);
-    Ok((parsed.0["x402Version"] == 2 && parsed.0["accepts"].is_array()).then_some(parsed.0))
-}
-
-fn numeric_view(document: &RawValue) -> Result<Vec<u8>> {
-    let mut remaining = document.get();
-    let mut view = remaining.as_bytes().to_vec();
-    while let Some(start) = remaining.find(|c: char| matches!(c, '"' | '-') || c.is_ascii_digit()) {
-        // Let serde_json consume each whole token, including escaped strings.
-        let token = serde_json::Deserializer::from_str(&remaining[start..])
-            .into_iter::<&RawValue>()
-            .next()
-            .context(PinError::AmbiguousJson)??
-            .get();
-        if !token.starts_with('"') && serde_json::from_str::<serde_json::Number>(token).is_err() {
-            let offset = view.len() - remaining.len() + start;
-            let number = &mut view[offset..offset + token.len()];
-            number.fill(b' ');
-            number[..3].copy_from_slice(b"0.0");
-        }
-        remaining = &remaining[start + token.len()..];
-    }
-    Ok(view)
 }
 
 pub(crate) fn truncate_description(resource: &mut Value) {
@@ -227,13 +189,13 @@ pub(super) fn sanitize_challenge(response: &mut reqwest::Response) -> Result<()>
         return Ok(());
     };
     let bytes = STANDARD.decode(header.as_bytes())?;
-    let mut challenge: BTreeMap<String, Box<RawValue>> = serde_json::from_slice(&bytes)?;
+    let mut challenge: BTreeMap<String, Box<RawValue>> = crate::strict_json::raw(&bytes)?;
     if challenge.get("x402Version").is_some_and(|v| v.get() == "1") {
         let mut envelope = axum::http::Response::builder().status(response.status());
         *envelope.headers_mut().expect("valid status") = response.headers().clone();
         *response = envelope.body(bytes)?.into();
     } else if let Some(raw) = challenge.get_mut("resource") {
-        let mut resource: Value = serde_json::from_str(raw.get())?;
+        let mut resource: Value = crate::strict_json::from_str(raw.get())?;
         truncate_description(&mut resource);
         *raw = serde_json::value::to_raw_value(&resource)?;
         set_header(response.headers_mut(), &challenge)?;
@@ -243,64 +205,6 @@ pub(super) fn sanitize_challenge(response: &mut reqwest::Response) -> Result<()>
 
 pub(crate) fn decode_payment_header(raw: &[u8]) -> Option<Value> {
     payment_json(&STANDARD.decode(raw).ok()?).ok().flatten()
-}
-
-struct PaymentJson(Value);
-
-impl<'de> serde::Deserialize<'de> for PaymentJson {
-    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
-        de.deserialize_any(PaymentVisitor).map(Self)
-    }
-}
-
-struct PaymentVisitor;
-
-impl<'de> serde::de::Visitor<'de> for PaymentVisitor {
-    type Value = Value;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("JSON with unique object keys")
-    }
-
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
-        let mut object = serde_json::Map::new();
-        while let Some(key) = map.next_key::<String>()? {
-            // With raw_value enabled, serde_json::Value can reinterpret this
-            // map as embedded JSON when the signer reads the offer again.
-            if key == "$serde_json::private::RawValue" || object.contains_key(&key) {
-                return Err(serde::de::Error::custom("ambiguous payment field"));
-            }
-            object.insert(key, map.next_value::<PaymentJson>()?.0);
-        }
-        Ok(Value::Object(object))
-    }
-
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
-        let mut items = Vec::new();
-        while let Some(item) = seq.next_element::<PaymentJson>()? {
-            items.push(item.0);
-        }
-        Ok(Value::Array(items))
-    }
-
-    fn visit_unit<E>(self) -> Result<Value, E> {
-        Ok(Value::Null)
-    }
-    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
-        Ok(v.into())
-    }
-    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
-        Ok(v.into())
-    }
-    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
-        Ok(v.into())
-    }
-    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
-        Ok(v.into())
-    }
-    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
-        Ok(v.into())
-    }
 }
 
 fn set_header(headers: &mut HeaderMap, challenge: &impl serde::Serialize) -> Result<()> {

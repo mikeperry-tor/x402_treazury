@@ -548,7 +548,7 @@ fn select_original(challenge: &Value, policy: &SpendPolicy, bytes: &[u8]) -> Res
         #[serde(borrow)]
         accepts: Vec<&'a RawValue>,
     }
-    let original: Offers<'_> = serde_json::from_slice(bytes)
+    let original: Offers<'_> = crate::strict_json::raw(bytes)
         .map_err(|_| AdmissionError::UnsupportedPayment("missing offers"))?;
     let version = match challenge["x402Version"].as_u64() {
         Some(1) => 1u8,
@@ -665,7 +665,7 @@ fn atomic(value: &Value) -> Result<U256> {
     Ok(U256::from_str_radix(s, 10)?)
 }
 fn validate_signed(bytes: &[u8], offer: &Offer, payer: &str) -> Result<Authorization> {
-    let mut fields: std::collections::BTreeMap<String, &RawValue> = serde_json::from_slice(bytes)?;
+    let mut fields: std::collections::BTreeMap<String, &RawValue> = crate::strict_json::raw(bytes)?;
     if offer.version == 2 {
         ensure!(
             fields

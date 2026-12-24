@@ -88,40 +88,6 @@ fn open_or_create(path: &Path) -> Result<File> {
 }
 const MAX_REGISTRY_STATE_BYTES: usize = 256 * 1024 * 1024;
 
-// Both admission and inspection must see each saved identity exactly once.
-// Inspection borrows raw records so one incompatible entry can stay isolated.
-pub(super) fn unique_records<'de, D, V>(de: D) -> Result<BTreeMap<String, V>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    V: serde::Deserialize<'de>,
-{
-    struct Records<V>(std::marker::PhantomData<V>);
-
-    impl<'de, V: serde::Deserialize<'de>> serde::de::Visitor<'de> for Records<V> {
-        type Value = BTreeMap<String, V>;
-
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a map of unique source IDs")
-        }
-
-        fn visit_map<A: serde::de::MapAccess<'de>>(
-            self,
-            mut map: A,
-        ) -> Result<Self::Value, A::Error> {
-            let mut records = BTreeMap::new();
-            while let Some(id) = map.next_key::<String>()? {
-                let std::collections::btree_map::Entry::Vacant(entry) = records.entry(id) else {
-                    return Err(serde::de::Error::custom("duplicate source ID"));
-                };
-                entry.insert(map.next_value()?);
-            }
-            Ok(records)
-        }
-    }
-
-    de.deserialize_map(Records(std::marker::PhantomData))
-}
-
 impl Store {
     #[cfg(test)]
     pub fn open(path: &Path, protected: &[PathBuf]) -> Result<Self> {
@@ -183,7 +149,7 @@ impl Store {
     fn read(db: &Connection) -> Result<State> {
         let data = read_document(db, MAX_REGISTRY_STATE_BYTES)?;
         let state: State = data
-            .map(|s| serde_json::from_str(&s).context("corrupt source registry"))
+            .map(|s| crate::strict_json::from_str(&s).context("corrupt source registry"))
             .unwrap_or_else(|| Ok(State::default()))?;
         for (id, r) in &state.records {
             validate_saved_record(id, r)?;
@@ -270,18 +236,18 @@ fn inspect_connection(db: &Connection, max_bytes: usize) -> Result<serde_json::V
     #[serde(deny_unknown_fields)]
     struct Snapshot<'a> {
         generation: u64,
-        #[serde(borrow, deserialize_with = "unique_records")]
+        #[serde(borrow)]
         records: BTreeMap<String, &'a serde_json::value::RawValue>,
     }
     let state: Snapshot<'_> = data
         .as_deref()
-        .map(|s| serde_json::from_str(s).map_err(anyhow::Error::from))
+        .map(|s| crate::strict_json::from_str(s).map_err(anyhow::Error::from))
         .transpose()?
         .unwrap_or_default();
     let mut sources = Vec::new();
     for (id, raw) in state.records {
         // Keep unknown settings opaque and omit untrusted document and error text.
-        let source = match serde_json::from_str::<Record>(raw.get()) {
+        let source = match crate::strict_json::from_str::<Record>(raw.get()) {
             Ok(record) if validate_saved_record(&id, &record).is_ok() => inspect_source(&record),
             _ => serde_json::json!({
                 "id": uuid::Uuid::parse_str(&id).ok().map(|_| id),
@@ -483,6 +449,27 @@ mod tests {
                 assert!(read_document(&db, text.len() - 1).is_err());
             }
         }
+    }
+
+    #[test]
+    fn nested_duplicate_settings_block_registry_admission_and_inspection() {
+        let directory = crate::private_fs::tempdir().unwrap();
+        let path = directory.path().join("registry.sqlite");
+        let store = Store::open(&path, &[]).unwrap();
+        let saved = record(1, "saved", &json!({}));
+        let text = serde_json::to_string(&State {
+            generation: 1,
+            records: [(saved.id.clone(), saved)].into_iter().collect(),
+        })
+        .unwrap()
+        .replace(r#""candidate":{"#, r#""candidate":{"name":"other","#);
+        store
+            .db
+            .execute("INSERT INTO snapshot VALUES(1,?1)", [&text])
+            .unwrap();
+        drop(store);
+        assert!(inspect(&path).is_err());
+        assert!(Store::open(&path, &[]).is_err());
     }
 
     #[test]

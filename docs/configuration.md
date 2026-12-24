@@ -1276,11 +1276,9 @@ keys, and the reserved JSON key `$serde_json::private::RawValue` before signing.
 - **Version 1:** Uses a version 1 challenge from the response header or JSON
   body. If both carry version 1 challenges, the client compares their
   decoded `accepts` arrays and rejects a mismatch before signing.
-  Distinct large finite numbers in informational fields can round to
-  the same value. These fields do not set the amount, payee, or timeout.
-  The client rejects the challenge before signing if either version 1
-  copy contains a number outside the JSON decoder's range. A version 2
-  header can accompany a version 1 body, as in
+  The client rejects either version 1 copy if decoding could round a
+  numeric annotation or turn a wide integer into a floating-point value.
+  A version 2 header can accompany a version 1 body, as in
   [Carredge](../providers/CAVEATS.md#carredgetoml--carredge).
 - **Version 2:** Requires a version 2 `PAYMENT-REQUIRED` header. The v1 body
   cannot supply a payment when the v2 challenge fails.

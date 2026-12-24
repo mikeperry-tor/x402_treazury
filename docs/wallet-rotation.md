@@ -427,6 +427,9 @@ groups).
   after a recognized rejection.
   Other HTTP errors, transport errors, malformed replies, and
   successful responses never trigger another wallet attempt.
+- **Upstream JSON:** Base RPC and NEAR Intents responses with duplicate
+  object keys or numbers that lose precision on decoding cannot supply
+  balance evidence, quote terms, or bridge minimums.
 - **Canonical Base proofs (`rotation/base.rs`):** Verify chain ID, the
   provider's `finalized` anchor (no separate depth setting), block-pinned USDC
   balances, and EIP-3009 nonce usage. Used nonces or confirmed-chain-time
