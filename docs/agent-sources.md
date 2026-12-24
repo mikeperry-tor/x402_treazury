@@ -44,7 +44,8 @@ Authority boundaries:
   spending limits. Persistent listeners must each use a distinct
   `source_registry_file`. Deployment validation and `sources refresh`
   reject overlapping registry and sidecar paths before catalog requests,
-  even when listeners share a wallet.
+  even when listeners share a wallet. A registry or its sidecar cannot
+  serve as a directory for another registry.
 - **No wallet allocation or funding:** Listing, searching, probing, and
   registering APIs never create wallet pools or trigger funding. Registered
   APIs share the listener's explicit wallet and its `max_api_payment_usdc` cap.

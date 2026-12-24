@@ -250,10 +250,14 @@ fn registry_paths_cannot_alias_another_endpoints_sidecars() {
         .source_registry_file = Some(base.join("."));
     for suffix in [".owner.lock", "-wal", "-shm", "-journal", ""] {
         let mut other = config.servers["writer"].clone();
-        other.source_registry_file = Some(PathBuf::from(format!("{}{suffix}", base.display())));
-        config.servers.insert("reader".into(), other);
-        assert!(policy::validate_registry_path(&config, &path).is_err());
-        assert!(!base.exists());
+        let file = PathBuf::from(format!("{}{suffix}", base.display()));
+        for path_to_check in [file.clone(), file.join("child.sqlite")] {
+            other.source_registry_file = Some(path_to_check);
+            config.servers.insert("reader".into(), other.clone());
+            assert!(policy::validate_registry_path(&config, &path).is_err());
+            assert!(!file.exists());
+            assert!(!base.exists());
+        }
     }
 }
 

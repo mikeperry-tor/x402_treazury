@@ -681,6 +681,9 @@ async fn supported_paid_cli_refresh(state: &PaidImport) {
     drop(saved);
     let mut shared_registry = value.clone();
     shared_registry["servers"]["reader"] = value["servers"]["writer"].clone();
+    let mut nested = shared_registry.clone();
+    nested["servers"]["reader"]["source_registry_file"] =
+        json!(format!("{}.owner.lock/child.sqlite", registry.display()));
     let mut reserved_cfg = value.clone();
     reserved_cfg["sources"] =
         json!({"static_reserved":{"spec":schema,"base_url":"https://spec.example.com"}});
@@ -708,6 +711,7 @@ async fn supported_paid_cli_refresh(state: &PaidImport) {
             "invalid source name",
         ),
         (&shared_registry, |_: &mut Record| {}, "registry aliases"),
+        (&nested, |_: &mut Record| {}, "registry aliases"),
         (
             &reserved_cfg,
             |record: &mut Record| {

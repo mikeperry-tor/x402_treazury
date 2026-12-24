@@ -53,7 +53,7 @@ fn protect_one(path: &Path, protected: &[PathBuf]) -> Result<()> {
     for p in protected {
         let protected = normalized(p)?;
         ensure!(
-            !path.starts_with(&protected),
+            !path.starts_with(&protected) && !protected.starts_with(&path),
             "registry aliases a protected config/treasury path"
         );
         #[cfg(unix)]
