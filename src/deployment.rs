@@ -296,6 +296,11 @@ impl MetaConfig {
     pub(crate) fn validate(&self) -> Result<Resolution> {
         self.validate_capabilities(false)
     }
+    fn validate_version(&self) -> Result<()> {
+        ensure!(self.version == 1, "unsupported meta-config version");
+        Ok(())
+    }
+
     fn validate_capabilities(&self, shared_only: bool) -> Result<Resolution> {
         self.validate_identifiers()?;
         self.startup.validate()?;
@@ -304,7 +309,7 @@ impl MetaConfig {
         if let Some(relay) = &self.relay_fallback {
             relay.validate(self)?;
         }
-        ensure!(self.version == 1, "unsupported meta-config version");
+        self.validate_version()?;
         ensure!(!self.servers.is_empty(), "at least one server is required");
         self.validate_declarations()?;
         let bindings = EffectiveBindings::resolve(self)?;
@@ -623,6 +628,7 @@ impl Deployment {
         network_override: Option<&crate::network::NetworkConfig>,
     ) -> Result<MetaConfig> {
         let mut config = Self::read_config(path, network_override).await?;
+        config.validate_version()?;
         crate::discovery::policy::resolve(&mut config, path);
         if let Some(t) = &mut config.treasury {
             t.resolve(path);
@@ -3443,3 +3449,14 @@ mod store_only_tests;
 mod prebind_tests;
 
 mod deferred;
+
+#[tokio::test]
+async fn registry_rejects_future_config_before_opening_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "version = 1\n[servers]").unwrap();
+    Deployment::registry_config(&path, None).await.unwrap();
+    std::fs::write(&path, "version = 2\n[servers]").unwrap();
+    assert!(Deployment::registry_config(&path, None).await.is_err());
+    assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+}
