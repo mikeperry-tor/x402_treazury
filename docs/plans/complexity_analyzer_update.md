@@ -7,8 +7,9 @@ maintain than the two workarounds.
 
 **Status** - Planned on `deadcode_pruning` from
 `9a43a9a292a8dd8d769a3a60b6638a5b99b64cbb`. No candidate has been selected
-or tested under this plan. This work is independent of the pruning plan's
-completed R1 trial and its pending checkpoint F.
+or tested under this plan. The
+[complexity guide](../../tests/COMPLEXITY.md#interpretation-and-parser-qualification)
+describes how the pinned analyzer handles both syntax gaps.
 
 ## Agent handoff protocol
 
@@ -69,8 +70,9 @@ and merges.
 Compare eligible registry releases and, if needed, an exact upstream Git
 revision. Prefer a published version when it meets the same requirements.
 Inspect the manifests, grammar versions, submodules, compiler requirements
-and upstream changes to metric trees. Identify what changed since R1 before
-retrying that revision. Estimate the fetch, audit and CI cache impact from
+and upstream changes to metric trees. Before retrying the
+[earlier Git revision](#baseline-and-scope), identify what changed since
+the trial. Estimate the fetch, audit and CI cache impact from
 the dependency diff and [workflow inputs](../../.github/workflows/ci.yml).
 
 Record a candidate and rationale or a concrete reason to retain the pin.
