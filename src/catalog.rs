@@ -1491,9 +1491,14 @@ pub(crate) fn parse_remote_document(
     })
 }
 
+#[test]
+fn duplicate_routing_keys_fail_before_operation_selection() {
+    assert!(parse_document(br#"{"paths":{"/a":{},"/a":{}}}"#).is_err());
+}
+
 pub(crate) fn parse_document(bytes: &[u8]) -> Result<Value> {
     let started = std::time::Instant::now();
-    let document: Value = match serde_json::from_slice(bytes) {
+    let document: Value = match crate::strict_json::from_slice(bytes) {
         Ok(document) => document,
         Err(error) => {
             expansion::check_decode_depth(bytes)?;

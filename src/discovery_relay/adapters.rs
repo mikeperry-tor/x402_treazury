@@ -218,7 +218,8 @@ impl Format {
         setting: &'static str,
     ) -> Result<Decoded> {
         target.validate()?;
-        let envelope: Value = serde_json::from_slice(bytes).context("invalid relay JSON")?;
+        let envelope: Value =
+            crate::strict_json::from_slice(bytes).context("invalid relay JSON")?;
         let value = if *self == Self::Agproxy {
             let rows = envelope.as_array().context("invalid relay result array")?;
             ensure!(rows.len() == 1, "invalid relay result count");
@@ -493,6 +494,20 @@ mod tests {
             1024,
             "max_response_bytes",
         )
+    }
+
+    #[test]
+    fn duplicate_relay_status_is_rejected() {
+        let target = target();
+        let bytes =
+            envelope(Format::Curl, &target)
+                .to_string()
+                .replacen('{', r#"{"statusCode":500,"#, 1);
+        assert!(
+            Format::Curl
+                .decode(bytes.as_bytes(), &target, 1024, "max_response_bytes")
+                .is_err()
+        );
     }
 
     #[test]
