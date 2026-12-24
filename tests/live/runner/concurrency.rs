@@ -99,8 +99,7 @@ fn payment_intervals(
     );
     Ok(Some((paid, signed)))
 }
-fn batch(m: &Manifest, config: &Value, events: &[Value], ids: &[String]) -> Result<Assessment> {
-    let outcomes = crate::registry::outcomes(events)?;
+fn batch(m: &Manifest, config: &Value, events: &[Value], ids: &[String], outcomes: &BTreeMap<String, String>) -> Result<Assessment> {
     let mut mcp = Vec::new();
     let mut application = Vec::new();
     let mut payment_work = Vec::new();
@@ -254,22 +253,14 @@ pub(crate) fn assess(
     m: &Manifest,
     config: &Value,
     events: &[Value],
-    valid: bool,
+    outcomes: Option<&BTreeMap<String, String>>,
 ) -> Result<Section> {
-    if m.phases
-        .iter()
-        .any(|p| matches!(p.scenario, Scenario::Concurrency { .. }))
-    {
-        ensure!(
-            valid,
-            "application/payment evidence failed validation; concurrency cannot qualify"
-        );
-    }
     let mut results = Section::default();
     for phase in &m.phases {
         if let Scenario::Concurrency { batches } = &phase.scenario {
+            let outcomes = outcomes.context("application/payment evidence failed validation; concurrency cannot qualify")?;
             for ids in batches {
-                let mut result = batch(m, config, events, ids)?;
+                let mut result = batch(m, config, events, ids, outcomes)?;
                 result.detail["phase"] = json!(phase.id);
                 result.detail["cases"] = json!(ids);
                 results.record(&phase.id, result.status);
@@ -281,15 +272,10 @@ pub(crate) fn assess(
 }
 #[cfg(test)]
 fn report(m: &Manifest, config: &Value, r: &Value) -> Result<Value> {
+    let events = r["runtime_events"].as_array().context("runtime events missing")?;
+    let outcomes = crate::registry::outcomes(events)?;
     Ok(serde_json::to_value(
-        assess(
-            m,
-            config,
-            r["runtime_events"]
-                .as_array()
-                .context("runtime events missing")?,
-            r["application_evidence"]["status"] != "invalid_or_incomplete",
-        )?
+        assess(m, config, events, (r["application_evidence"]["status"] != "invalid_or_incomplete").then_some(&outcomes))?
         .rows,
     )?)
 }

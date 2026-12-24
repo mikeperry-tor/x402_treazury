@@ -8,8 +8,12 @@ use serde_json::Value;
 
 pub fn object<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T> {
     let value: Value = crate::config_io::parse_json(raw.as_bytes())?;
+    decode_object(&value)
+}
+
+pub fn decode_object<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T> {
     ensure!(value.is_object(), "expected a qualification event object");
-    Ok(super::records::decode(&value)?)
+    Ok(super::records::decode(value)?)
 }
 
 pub fn visit<T: serde::de::DeserializeOwned>(

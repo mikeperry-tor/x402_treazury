@@ -1,12 +1,13 @@
 //! Observe production evidence; never infer settlement from an MCP/seller result.
 use super::*;
 /// An attempt belongs to exactly one admission in the run.
+#[cfg(test)]
 pub(crate) fn outcomes(events: &[Value]) -> Result<std::collections::BTreeMap<String, String>> {
     let admissions = by_attempt(events, "application_payment")?;
     let observations = events
         .iter()
         .filter(|e| e["kind"] == "payment_observed")
-        .map(|e| events::object::<events::PaymentObserved>(&e["detail"].to_string()))
+        .map(|e| events::decode_object::<events::PaymentObserved>(&e["detail"]))
         .collect::<Result<Vec<_>>>()?;
     checked_outcomes(&observations, |attempt, case| {
         admissions.get(attempt).is_some_and(|p| p["case"] == case)

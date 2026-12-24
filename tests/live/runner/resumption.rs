@@ -40,7 +40,7 @@ pub(crate) fn eligibility(
         cases,
         now,
         Ok(&evaluation.timeline),
-        Ok(p.debits.keys().map(String::as_str).collect()),
+        Ok(p.payments.proofs.keys().map(String::as_str).collect()),
         evaluation.application,
     )
 }

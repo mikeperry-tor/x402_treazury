@@ -444,13 +444,13 @@ fn payment_history(
         {
             if owner.as_deref() == Some(run) {
                 let payment: qualification::events::ApplicationPayment =
-                    crate::config_io::decode_json(&event)?;
+                    qualification::events::decode_object(&event)?;
                 ensure!(
                     payment.stage == "signed_admission_pending"
                         && payment.admission_evidence_version == 2,
                     "invalid current payment admission"
                 );
-                qualification::validate_admission_balance(&event)?;
+                payment.validate_admission_balance()?;
             }
             let id = id.to_owned();
             let mut event = event;
