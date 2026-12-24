@@ -90,6 +90,17 @@ pub fn result_limit(bytes: usize) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn all_unsigned(manifest: &serde_json::Value) -> Result<bool> {
+    let cases = manifest["cases"].as_array().context("missing cases")?;
+    ensure!(!cases.is_empty(), "qualification requires cases");
+    Ok(cases.iter().all(|c| c["unsigned"] == true))
+}
+
+#[test]
+fn empty_cases_cannot_establish_unsigned_authority() {
+    assert!(all_unsigned(&serde_json::json!({"cases":[]})).is_err());
+}
+
 impl QualificationInputs {
     pub(super) fn from_binding(
         manifest: &serde_json::Value,
@@ -107,11 +118,7 @@ impl QualificationInputs {
             network: crate::config_io::decode_json(&manifest["network"])?,
             limits: crate::config_io::decode_json(&manifest["limits"])?,
             catalog: crate::config_io::decode_json(&manifest["catalog"])?,
-            unsigned: manifest["cases"]
-                .as_array()
-                .context("missing cases")?
-                .iter()
-                .all(|c| c["unsigned"] == true),
+            unsigned: all_unsigned(manifest)?,
             outage: manifest["phases"]
                 .as_array()
                 .context("missing phases")?
@@ -247,10 +254,21 @@ pub fn confinement_ports(socks: u16, listeners: impl IntoIterator<Item = u16>) -
     Ok(())
 }
 
+pub fn validate_endpoint_policy(servers: &BTreeMap<String, ListenerConfig>) -> Result<()> {
+    ensure!(
+        servers
+            .values()
+            .all(|server| !crate::discovery::policy::EndpointPolicy::from(server).any()),
+        "qualification refuses provider management and raw URL calls"
+    );
+    Ok(())
+}
+
 fn validate_listeners(
     servers: &BTreeMap<String, ListenerConfig>,
     socks: Option<SocketAddr>,
 ) -> Result<()> {
+    validate_endpoint_policy(servers)?;
     ensure!(!servers.is_empty(), "missing servers");
     if let Some(socks) = socks {
         confinement_ports(socks.port(), servers.values().map(|s| s.listen.port()))?;
@@ -263,10 +281,6 @@ fn validate_listeners(
         ensure!(
             server.swap_control.is_none(),
             "omit swap_control from qualification listeners"
-        );
-        ensure!(
-            !crate::discovery::policy::EndpointPolicy::from(server).any(),
-            "qualification refuses provider management and raw URL calls"
         );
         let listen = server.listen;
         ensure!(

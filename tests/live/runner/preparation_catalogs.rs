@@ -33,6 +33,10 @@ pub struct VerifiedBundle {
 }
 impl CatalogPins {
     pub fn verify(&self, m: &Manifest, pins: &Pins) -> Result<VerifiedBundle> {
+        self.verify_with_digest(m, pins, files::hash(serde_json::to_vec(pins)?))
+    }
+
+    pub fn verify_with_digest(&self, m: &Manifest, pins: &Pins, pins_digest: String) -> Result<VerifiedBundle> {
         execution_contract(
             m,
             &pins.resolved_config,
@@ -53,7 +57,7 @@ impl CatalogPins {
             config: config.into(),
             binary,
             config_digest: files::hash(&deployment),
-            pins_digest: files::hash(serde_json::to_vec(pins)?),
+            pins_digest,
         })
     }
     /// Validate immutable retained evidence without granting permission to run a
@@ -374,13 +378,7 @@ pub async fn collect_catalogs_confined(
     let snapshot: Value = x402_treazury::config_io::parse_json(&bytes)?;
     validate_cases(m, &snapshot, CaseUse::Execution)?;
     let mut config: MetaConfig = x402_treazury::config_io::decode_json(&snapshot["deployment"])?;
-    ensure!(
-        config
-            .servers
-            .values()
-            .all(|s| !x402_treazury::discovery::policy::EndpointPolicy::from(s).any()),
-        "qualification refuses provider management and raw URL calls"
-    );
+    x402_treazury::qualification::contract::validate_endpoint_policy(&config.servers)?;
     if let Some(profile) = profile {
         save("client.sb".into(), profile.as_bytes())?;
     }

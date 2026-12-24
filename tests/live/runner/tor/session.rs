@@ -216,12 +216,12 @@ impl Task {
                 preparation::collect(m, state).await?,
             )))
         } else {
-            let pins = registry.pins(&m.run_id)?;
+            let (pins, digest) = registry.pins_with_digest(&m.run_id)?;
             let bundle = pins
                 .catalogs
                 .as_ref()
                 .context("run requires prepare")?
-                .verify(m, &pins)?;
+                .verify_with_digest(m, &pins, digest)?;
             ensure!(
                 bundle
                     .config

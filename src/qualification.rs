@@ -39,6 +39,9 @@ static ACTIVE: OnceLock<Session> = OnceLock::new();
 
 pub mod archive;
 pub mod contract;
+
+pub const REGISTRY_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub mod events;
 mod records;
 pub mod state;
@@ -196,10 +199,10 @@ fn bounded(text: String) -> Result<Value> {
 }
 fn connection(binding: &Binding) -> Result<Connection> {
     let readonly = sqlite::open_readonly(&binding.registry, StrictPrivateDir)?;
-    readonly.busy_timeout(Duration::from_secs(5))?;
+    readonly.busy_timeout(REGISTRY_BUSY_TIMEOUT)?;
     check_registry_version(&readonly)?;
     drop(readonly);
-    let db = sqlite::open_shared(&binding.registry, Duration::from_secs(5), None)?;
+    let db = sqlite::open_shared(&binding.registry, REGISTRY_BUSY_TIMEOUT, None)?;
     check_registry_version(&db)?;
     db.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?;
     Ok(db)
@@ -287,15 +290,8 @@ fn session_authority(db: &Connection, binding: &Binding, at: i64) -> Result<(Val
     );
     Ok((manifest, pins))
 }
-fn require_unsigned(manifest: &Value) -> Result<()> {
-    ensure!(
-        manifest["cases"]
-            .as_array()
-            .context("qualification cases missing")?
-            .iter()
-            .all(|c| c["unsigned"] == true),
-        "qualification child requires all cases unsigned"
-    );
+fn require_unsigned(unsigned: bool) -> Result<()> {
+    ensure!(unsigned, "qualification child requires all cases unsigned");
     Ok(())
 }
 pub fn install(path: &Path, config: &Path) -> Result<()> {
@@ -340,7 +336,7 @@ fn install_mode(path: &Path, config: &Path, managed: bool) -> Result<()> {
         "qualification configuration binding differs"
     );
     if !managed {
-        require_unsigned(&manifest)?;
+        require_unsigned(session.inputs.unsigned)?;
     }
     // The parent creates this unique index under exclusive supervisor ownership.
     let index: i64 = db.query_row(
@@ -429,7 +425,7 @@ async fn claim_with(
         let at = now()?;
         let manifest = authority(&tx, &work.binding, at)?;
         if !work.managed {
-            require_unsigned(&manifest)?;
+            require_unsigned(contract::all_unsigned(&manifest)?)?;
         }
         let reviewed = manifest["cases"]
             .as_array()

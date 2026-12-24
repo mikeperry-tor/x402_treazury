@@ -63,7 +63,7 @@ async fn run_inner(
         "positive funding requires --allow-funding as well as reviewed registry authority"
     );
     let managed = !manifest.start.pools.is_empty();
-    let pins = registry.pins(run)?;
+    let (pins, digest) = registry.pins_with_digest(run)?;
     let catalogs = pins
         .catalogs
         .as_ref()
@@ -71,9 +71,9 @@ async fn run_inner(
     eprintln!("qualification verifying frozen catalog and executable provenance before serving");
     let bundle=match prepared{
         Some(bundle)=>bundle,
-        None=>catalogs.verify(&manifest,&pins)?,
+        None=>catalogs.verify_with_digest(&manifest,&pins,digest.clone())?,
     };
-    ensure!(bundle.pins_digest==files::hash(serde_json::to_vec(&pins)?),"execution pins changed");
+    ensure!(bundle.pins_digest==digest,"execution pins changed");
     let profile = runtime.as_ref().map(|r| r.profile.clone());
     if let Some(profile) = &profile {
         ensure!(
