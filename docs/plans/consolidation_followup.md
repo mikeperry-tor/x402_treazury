@@ -24,7 +24,9 @@ git ls-files docs/plans
 | Phase | Target | Commit or ref | Validation | Review | Status |
 | --- | --- | --- | --- | --- | --- |
 | Inputs | Strict decoding, payment failures, and registry versions | Pending | Focused suites below | Design | In progress |
+| Input review | Check acquisition, diagnostics, and strict JSON | Pending | Targeted checks | Pending | Pending |
 | Evidence | Application correlation, typed proofs, and rotation | Pending | Focused suites below | Design | Pending |
+| Evidence review | Verify unsigned dependencies and admission failures | Pending | Runner checks | Pending | Pending |
 | Supervision | Cancellation, launch, and Tor evidence | Pending | Focused suites below | Design | Pending |
 | Guides | Resolve contradictions, ownership, and style | Pending | Links, anchors, ASCII | Pending | Pending |
 | Integration | Review fixes together and check offline contracts | Pending | Ordered checks | Pending | Pending |
@@ -38,6 +40,15 @@ changes, or destructive state operations. Linux, consensus regtest, and
 release qualification are separate.
 
 ## Implementation and acceptance
+
+Review minor findings with their owners. Check CLI JSON and TLS diagnostics,
+Permit2 extensions, wallet settings, funding health, Tor metadata, and
+prose-dependent assertions. Keep consistent reads and avoid unnecessary
+ownership checks. Exercise unsigned dependencies, invalid admissions,
+cancellation before dispatch, and launch failures before publication.
+Use library filters `discovery:: payment:: deployment:: rotation::store::`
+and `qualification::`, plus the runner suite. At each intermediate review,
+inspect the accumulated fixes and complexity before continuing.
 
 Use the [review workflow](../workflows/review.md) for independent design,
 exact commits, fixups, and integration review. Separate unrelated defects
