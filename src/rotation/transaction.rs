@@ -126,7 +126,7 @@ impl PreparedTransaction {
         );
         let mut facts = store.operation_facts(operation_id)?;
         if let Some(facts) = &mut facts {
-            store.bind_direct_source_deadline(operation_id, facts, false)?;
+            store.bind_source_deadline(operation_id, facts, false)?;
         }
         let raw = store.prepared_bytes(operation_id)?;
         let identity = if store.supports_signed_network_source(operation_id, &raw) {

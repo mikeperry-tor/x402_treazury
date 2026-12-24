@@ -227,6 +227,10 @@ fn release_receipt_with_missing_job_binding_still_counts_against_limit() -> Resu
         timeout: 5,
         max_unresolved: 1,
     };
+    store.save_fixture_quote(
+        &original,
+        &crate::test_funding_quote::bound(&original.target, &original.recipient, "reserve"),
+    )?;
     prepare(&mut store, &original);
     store.request_broadcast(&original.operation_id, 1, 1, false)?;
     store.release_stalled_reserves("pool", pool, 6, policy)?;
@@ -237,6 +241,10 @@ fn release_receipt_with_missing_job_binding_still_counts_against_limit() -> Resu
         .allocate_capacity_kind(pool, AllocationKind::Small, true)?
         .unwrap();
     let replacement = store.funding_job(&created)?.unwrap();
+    store.save_fixture_quote(
+        &replacement,
+        &crate::test_funding_quote::bound(&replacement.target, &replacement.recipient, "reserve"),
+    )?;
     prepare_at(&mut store, &replacement, 101, 10_000);
     store.request_broadcast(&replacement.operation_id, 7, 2, false)?;
     let slot = binding(&store, &replacement);
@@ -674,6 +682,14 @@ fn never_credited_destination_closes_only_when_every_original_source_cannot_deli
                 .accept_preparation(&job.operation_id, Some(&job.pool_id), 60, None)
                 .unwrap();
         } else if source != "unprepared" {
+            if source == "unknown" {
+                store
+                    .save_fixture_quote(
+                        &job,
+                        &crate::test_funding_quote::bound(&job.target, &job.recipient, "reserve"),
+                    )
+                    .unwrap();
+            }
             prepare(&mut store, &job);
             match source {
                 "expired" => {
@@ -1240,6 +1256,10 @@ fn damaged_ready_signer_does_not_block_automatic_release_of_another_reserve() ->
         "UPDATE wallets SET key=x'00' WHERE id=?1",
         [&ready.wallet_id],
     )?;
+    store.save_fixture_quote(
+        &stalled,
+        &crate::test_funding_quote::bound(&stalled.target, &stalled.recipient, "reserve"),
+    )?;
     prepare(&mut store, &stalled);
     store.request_broadcast(&stalled.operation_id, 1, 1, false)?;
 
@@ -1278,6 +1298,10 @@ fn unreadable_ready_reserve_fields_do_not_block_a_sibling_release() -> Result<()
             .allocate_capacity_kind(pool, AllocationKind::Large, true)?
             .unwrap();
         let stalled = store.funding_job(&job)?.unwrap();
+        store.save_fixture_quote(
+            &stalled,
+            &crate::test_funding_quote::bound(&stalled.target, &stalled.recipient, "reserve"),
+        )?;
         prepare(&mut store, &stalled);
         store.request_broadcast(&stalled.operation_id, 1, 1, false)?;
         store.finish_balance(pool, &ready.wallet_id, Some(U256::ONE))?;

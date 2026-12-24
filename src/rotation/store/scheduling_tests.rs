@@ -802,6 +802,58 @@ fn expiry_label_preserves_native_disclosure_evidence() {
 }
 
 #[test]
+fn managed_disclosure_uses_the_accepted_deadline_after_projection_damage() -> Result<()> {
+    use crate::rotation::store::test_support::{transaction_raw, transaction_txid};
+    use crate::rotation::transaction::PreparedTransaction;
+    for projected in [None, Some(1_i64), Some(2_000_000_001)] {
+        let (_dir, mut store) = fixture(b"fixture");
+        allocate(&mut store, "deadline");
+        let job = store.funding_jobs()?.remove(0);
+        let id = &job.operation_id;
+        let quote = crate::test_funding_quote::bound(&job.target, &job.recipient, "deadline");
+        let deadline =
+            crate::strict_json::from_slice::<crate::rotation::near::Quote>(&quote)?.deadline;
+        store.save_fixture_quote(&job, &quote)?;
+        store.accept_preparation(id, Some(&job.pool_id), 60, None)?;
+        let raw = transaction_raw(100);
+        store.prepare_with_facts(
+            id,
+            store.snapshot()?.0,
+            b"calculated",
+            &raw,
+            Some(TransactionFacts {
+                txid: transaction_txid(100),
+                expiry_height: 100,
+                amount_zatoshis: 50,
+                fee_zatoshis: 10,
+                deadline: Some(deadline),
+            }),
+        )?;
+        store.db.execute(
+            "UPDATE treasury_operations SET facts=json_set(facts,'$.deadline',?2) WHERE id=?1",
+            params![id, projected],
+        )?;
+        assert_eq!(store.advisory_source_deadline(id)?, Some(deadline));
+        assert_eq!(
+            PreparedTransaction::load(&store, id)?
+                .facts()
+                .unwrap()
+                .deadline,
+            Some(deadline)
+        );
+        assert!(!store.mark_prepared_quote_window_exhausted(&job.id, id, deadline - 1, "test")?);
+        assert!(store.mark_prepared_quote_window_exhausted(&job.id, id, deadline, "test")?);
+        assert!(store.request_broadcast(id, deadline, 1, false).is_err());
+        assert_eq!(store.operation(id)?.attempts, 0);
+        assert_eq!(store.request_broadcast(id, deadline - 1, 1, false)?, 1);
+        assert!(store.request_broadcast(id, deadline, 1, true).is_err());
+        assert_eq!(store.operation(id)?.attempts, 1);
+        assert_eq!(store.prepared_bytes(id)?.as_slice(), raw);
+    }
+    Ok(())
+}
+
+#[test]
 fn ambiguous_deadline_cannot_admit_a_broadcast_or_block_confirmation() -> Result<()> {
     let (_dir, mut store) = fixture(b"fixture");
     let id = "ambiguous-deadline";
