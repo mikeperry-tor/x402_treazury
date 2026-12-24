@@ -10,22 +10,19 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
 use std::sync::Arc;
 use tracing::Instrument;
-use x402_chain_eip155::{V2Eip155ExactClient, V2Eip155UptoClient};
-use x402_reqwest::X402Client;
-use x402_types::scheme::client::{PaymentCandidate, PaymentSelector};
 #[cfg(test)]
 mod bootstrap_tests;
-mod challenge;
+pub(crate) mod challenge;
 pub use challenge::X402Version;
-use challenge::sanitize_challenge;
-pub(crate) use challenge::{PinError, bound_challenge, decode_payment_header};
-pub(crate) use challenge::{payment_json, truncate_description};
+use challenge::{ParsedChallenge, PayerCapabilities};
+pub(crate) use challenge::{PinError, bound_challenge, decode_receipt_header};
+
 #[cfg(test)]
 mod challenge_tests;
 mod document_identity;
 mod lifetime;
 pub(crate) mod signer;
-pub(crate) use lifetime::{BoundedClient, MAX_AUTHORITY_SECONDS};
+pub(crate) use lifetime::MAX_AUTHORITY_SECONDS;
 pub(crate) mod error;
 mod presentation;
 mod retry;
@@ -110,17 +107,9 @@ impl SpendPolicy {
         })
     }
 }
-impl PaymentSelector for SpendPolicy {
-    fn select<'a>(&self, candidates: &'a [PaymentCandidate]) -> Option<&'a PaymentCandidate> {
-        candidates.iter().find(|c| {
-            c.chain_id.to_string() == "eip155:8453"
-                && c.asset.eq_ignore_ascii_case(USDC)
-                && self.max_atomic.is_none_or(|max| c.amount <= max)
-        })
-    }
-}
 pub struct Payer {
-    client: X402Client<SpendPolicy>,
+    signer: Arc<EvmSigner>,
+    policy: SpendPolicy,
     pub address: String,
 }
 impl Payer {
@@ -130,12 +119,31 @@ impl Payer {
             .map_err(|_| anyhow::anyhow!("invalid EVM private key"))?;
         let address = signer.address().to_string();
         let signer = Arc::new(signer);
-        let client = X402Client::new()
-            .register(BoundedClient(V1ExactClient::new(signer.clone())))
-            .register(BoundedClient(V2Eip155ExactClient::new(signer.clone())))
-            .register(BoundedClient(V2Eip155UptoClient::new(signer)))
-            .with_selector(policy);
-        Ok(Self { client, address })
+        Ok(Self {
+            signer,
+            policy,
+            address,
+        })
+    }
+    async fn payment_headers(
+        &self,
+        response: ParsedChallenge,
+    ) -> Result<reqwest::header::HeaderMap> {
+        let (required, offer, _) = response.prepare(&self.policy, PayerCapabilities::Static)?;
+        diagnostics::stage("signing");
+        let (signature, _) = offer
+            .sign(self.signer.clone(), &self.address, &required)
+            .await?;
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            if offer.version == 1 {
+                "x-payment"
+            } else {
+                "payment-signature"
+            },
+            signature.parse()?,
+        );
+        Ok(headers)
     }
 }
 mod submission;
@@ -1566,7 +1574,7 @@ impl PaidClient {
         let detail = challenges
             .next()
             .filter(|_| challenges.next().is_none())
-            .and_then(|h| decode_payment_header(h.as_bytes()))
+            .and_then(|h| challenge::decode_header(h.as_bytes()).ok().map(|c| c.view))
             .and_then(|v| v.get("error").cloned());
         let facts = ResponseFacts {
             insufficient_funds: status == reqwest::StatusCode::PAYMENT_REQUIRED
@@ -1696,21 +1704,16 @@ async fn static_payment(
     selected: &Arc<crate::network::HttpTransport>,
     transport: &Arc<crate::network::HttpTransport>,
     retry: reqwest::Request,
-    mut response: reqwest::Response,
+    response: ParsedChallenge,
     cover: Option<&crate::cover::runtime::Call>,
     progress: &mut Attempt,
 ) -> Result<reqwest::Response> {
     diagnostics::stage("challenge_preparation");
-    let facts = ResponseFacts::provider(response.status());
-    sanitize_challenge(&mut response).context(facts)?;
-    // Selection (asset/network/cap) happens inside the SDK before signing.
-    diagnostics::stage("signing");
+    let facts = ResponseFacts::provider(reqwest::StatusCode::PAYMENT_REQUIRED);
     let headers = payer
         .expect("static payer")
-        .client
-        .make_payment_headers(response)
+        .payment_headers(response)
         .await
-        .context("x402 challenge rejected or signing failed")
         .context(facts)?;
     crate::network::global().promote_http(selected, transport);
     let mut retry = retry;
@@ -1812,7 +1815,7 @@ fn insufficient_funds(headers: &reqwest::header::HeaderMap) -> bool {
     {
         return false;
     }
-    let decoded = |name: &str| decode_payment_header(headers.get(name)?.as_bytes());
+    let decoded = |name: &str| decode_receipt_header(headers.get(name)?.as_bytes());
     // A receipt describes settlement of this signed attempt. A simultaneous
     // challenge cannot override success, another failure or an unreadable receipt.
     if let Some(name) = receipts
@@ -1831,11 +1834,15 @@ fn insufficient_funds(headers: &reqwest::header::HeaderMap) -> bool {
                 && v["transaction"].is_string()
         });
     }
-    decoded("payment-required").is_some_and(|v| {
-        (v["x402Version"] == 1 || v["x402Version"] == 2)
-            && v["error"] == "insufficient_funds"
-            && v["accepts"].is_array()
-    })
+    headers
+        .get("payment-required")
+        .and_then(|h| challenge::decode_header(h.as_bytes()).ok())
+        .is_some_and(|c| {
+            let v = c.view;
+            (v["x402Version"] == 1 || v["x402Version"] == 2)
+                && v["error"] == "insufficient_funds"
+                && v["accepts"].is_array()
+        })
 }
 
 #[cfg(test)]

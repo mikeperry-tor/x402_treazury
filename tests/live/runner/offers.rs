@@ -81,7 +81,7 @@ fn projection(observation: &Value) -> Result<Value> {
                 | "header_absent"
                 | "duplicate_headers"
                 | "header_limit_exceeded"
-                | "malformed_header"
+                | "malformed_header" | "ambiguous_json"
                 | "malformed_offers"
                 | "offer_limit_exceeded"
         ),
@@ -137,6 +137,11 @@ fn projection(observation: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ambiguous_challenges_retain_their_status_without_offer_evidence(){
+        let observation=json!({"status":"ambiguous_json","offers":[]});
+        assert_eq!(projection(&observation).unwrap(),observation);
+    }
     fn input() -> Value {
         json!({"runtime_events":[{"kind":"application_claim","detail":{"case":"a","session":"s","started_micros":1}},
             {"kind":"application_challenge","detail":{"case":"a","session":"s","ordinal":0,"observed_micros":2,

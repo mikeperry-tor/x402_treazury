@@ -134,6 +134,7 @@ async fn provider_x402_version_selects_one_static_signing_protocol() {
     for (version, kind, cap, accepted) in [
         (None, "ambiguous-amount", "0.01", false),
         (None, "invalid-header", "0.01", false),
+        (Some(X402Version::V1), "invalid-header", "0.01", false),
         (None, "duplicate", "0.01", false),
         (None, "amount-twice", "0.01", false),
         (None, "payee-twice", "0.01", false),
@@ -209,4 +210,47 @@ async fn provider_x402_version_selects_one_static_signing_protocol() {
         ]
     );
     task.abort();
+}
+
+#[test]
+fn receipt_replay_requires_valid_metadata_and_unambiguous_failure() {
+    let retry = |metadata: &str| {
+        let receipt = format!(
+            r#"{{"success":false,"errorReason":"insufficient_funds","transaction":"","network":"eip155:8453","metadata":{metadata}}}"#
+        );
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            "payment-response",
+            STANDARD.encode(receipt).parse().unwrap(),
+        );
+        super::insufficient_funds(&headers)
+    };
+    assert!(retry("1e400"));
+    assert!(!retry(r#""\ud800""#));
+    assert!(!retry(r#"{"x":0,"x":1}"#));
+}
+
+#[tokio::test]
+async fn missing_challenges_only_name_configured_pins() {
+    for pin in [None, Some(X402Version::V1), Some(X402Version::V2)] {
+        let response = axum::http::Response::builder()
+            .status(402)
+            .body("seller wrapper")
+            .unwrap()
+            .into();
+        let error = bound_challenge(response, 4096, pin).await.unwrap_err();
+        if let Some(version) = pin {
+            assert_eq!(
+                error.downcast_ref::<PinError>(),
+                Some(&PinError::Missing(version))
+            );
+        } else {
+            assert!(matches!(
+                error.downcast_ref::<crate::rotation::error::AdmissionError>(),
+                Some(crate::rotation::error::AdmissionError::UnsupportedPayment(
+                    _
+                ))
+            ));
+        }
+    }
 }

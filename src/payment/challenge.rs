@@ -93,10 +93,9 @@ pub(crate) async fn bound_challenge(
     response: reqwest::Response,
     limit: usize,
     version: Option<X402Version>,
-) -> Result<reqwest::Response> {
-    let mut envelope = axum::http::Response::builder().status(response.status());
-    *envelope.headers_mut().expect("valid status") = response.headers().clone();
-    let mut body = crate::limits::read(
+) -> Result<ParsedChallenge> {
+    let mut headers = response.headers().clone();
+    let body = crate::limits::read(
         response,
         limit,
         "payment challenge body",
@@ -104,71 +103,98 @@ pub(crate) async fn bound_challenge(
     )
     .await
     .context("payment challenge rejected before signing")?;
-    let headers = envelope.headers_mut().expect("valid status");
     ensure!(
         headers.get_all(HEADER).iter().count() <= 1,
-        PinError::DuplicateHeaders,
+        PinError::DuplicateHeaders
     );
     let header = headers
         .get(HEADER)
-        .and_then(|value| STANDARD.decode(value.as_bytes()).ok())
-        .map(|bytes| payment_json(&bytes))
-        .transpose()?
-        .flatten();
-    if version == Some(X402Version::V2) {
-        ensure!(
-            header.is_some_and(|value| value["x402Version"] == 2),
-            PinError::Missing(X402Version::V2),
-        );
-        body.clear();
-    } else if version.is_none()
-        && headers.contains_key(HEADER)
-        && header
-            .as_ref()
-            .is_none_or(|value| value["x402Version"] != 1)
-    {
-        // A non-v1 header governs unpinned negotiation; clear the body so the
-        // static SDK cannot fall back from a malformed v2 header to a v1 body.
-        ensure!(header.is_some(), PinError::InvalidHeader);
-        body.clear();
+        .map(|h| decode_header(h.as_bytes()))
+        .transpose()?;
+    let chosen = if version == Some(X402Version::V2) {
+        header
+            .filter(|h| h.version() == Some(2))
+            .context(PinError::Missing(X402Version::V2))?
+    } else if version.is_none() && header.as_ref().is_some_and(|h| h.version() != Some(1)) {
+        header.expect("present header")
     } else {
-        let legacy = payment_json(&body)?.filter(|value| value["x402Version"] == 1);
-        if legacy.is_none() {
-            body.clear();
-        }
-        let v1_header = header.as_ref().filter(|value| value["x402Version"] == 1);
-        if let (Some(header), Some(body)) = (v1_header, &legacy) {
+        let legacy = parse(&body)?.filter(|h| h.version() == Some(1));
+        let first = header.filter(|h| h.version() == Some(1));
+        if let (Some(first), Some(body)) = (&first, &legacy) {
             ensure!(
-                header["accepts"] == body["accepts"],
+                first.view["accepts"] == body.view["accepts"],
                 PinError::ConflictingV1Offers
             );
         }
-        if version == Some(X402Version::V1) {
-            let challenge = v1_header
-                .or(legacy.as_ref())
-                .context(PinError::Missing(X402Version::V1))?;
-            set_header(headers, challenge)?;
-        } else if !headers.contains_key(HEADER)
-            && let Some(challenge) = legacy
-        {
-            set_header(headers, &challenge)?;
+        let selected = first.or(legacy).ok_or_else(|| match version {
+            Some(pin) => anyhow::Error::new(PinError::Missing(pin)),
+            None => AdmissionError::UnsupportedPayment("payment challenge required").into(),
+        })?;
+        if version.is_some() || !headers.contains_key(HEADER) {
+            set_header(&mut headers, &selected.view)?;
         }
-    }
-    Ok(envelope.body(body)?.into())
+        selected
+    };
+    Ok(ParsedChallenge { headers, ..chosen })
 }
 
-// Preserve unrecognized seller metadata, but never let a map overwrite a
-// signing or retry decision, including fields nested in accepts and extra.
-pub(crate) fn payment_json(bytes: &[u8]) -> Result<Option<Value>> {
+#[derive(Debug)]
+pub(crate) struct ParsedChallenge {
+    headers: HeaderMap,
+    pub(crate) view: Value,
+    exact_extensions: bool,
+    originals: Vec<Box<RawValue>>,
+}
+impl ParsedChallenge {
+    pub(crate) fn headers(&self) -> &HeaderMap {
+        &self.headers
+    }
+    pub(crate) fn version(&self) -> Option<u64> {
+        self.view["x402Version"].as_u64()
+    }
+}
+pub(crate) fn decode_header(raw: &[u8]) -> Result<ParsedChallenge> {
+    parse(&STANDARD.decode(raw).map_err(|_| PinError::InvalidHeader)?)?
+        .context(PinError::InvalidHeader)
+}
+fn parse(bytes: &[u8]) -> Result<Option<ParsedChallenge>> {
     if !bytes.trim_ascii_start().starts_with(b"{") {
         return Ok(None);
     }
     match crate::strict_json::challenge(bytes) {
-        Ok(value) => Ok(Some(value)),
+        Ok(crate::strict_json::Challenge {
+            view,
+            offers: originals,
+            exact_extensions,
+        }) => Ok(Some(ParsedChallenge {
+            headers: HeaderMap::new(),
+            view,
+            originals,
+            exact_extensions,
+        })),
         Err(e) if e.is_data() => Err(PinError::AmbiguousJson.into()),
-        // A provider may wrap a header challenge in a non-JSON response.
         Err(_) => Ok(None),
     }
+}
+
+// Unrecognized receipt metadata is opaque, including numbers outside Value's range.
+pub(crate) fn decode_receipt_header(raw: &[u8]) -> Option<Value> {
+    let bytes = STANDARD.decode(raw).ok()?;
+    let fields: BTreeMap<String, &RawValue> = crate::strict_json::raw(&bytes).ok()?;
+    let mut result = serde_json::Map::new();
+    for key in [
+        "success",
+        "network",
+        "transaction",
+        "errorReason",
+        "errorMessage",
+        "payer",
+    ] {
+        if let Some(field) = fields.get(key) {
+            result.insert(key.into(), crate::strict_json::from_str(field.get()).ok()?);
+        }
+    }
+    Some(Value::Object(result))
 }
 
 pub(crate) fn truncate_description(resource: &mut Value) {
@@ -184,33 +210,440 @@ pub(crate) fn truncate_description(resource: &mut Value) {
     }
 }
 
-pub(super) fn sanitize_challenge(response: &mut reqwest::Response) -> Result<()> {
-    let Some(header) = response.headers().get(HEADER) else {
-        return Ok(());
-    };
-    let bytes = STANDARD.decode(header.as_bytes())?;
-    let mut challenge: BTreeMap<String, Box<RawValue>> = crate::strict_json::raw(&bytes)?;
-    if challenge.get("x402Version").is_some_and(|v| v.get() == "1") {
-        let mut envelope = axum::http::Response::builder().status(response.status());
-        *envelope.headers_mut().expect("valid status") = response.headers().clone();
-        *response = envelope.body(bytes)?.into();
-    } else if let Some(raw) = challenge.get_mut("resource") {
-        let mut resource: Value = crate::strict_json::from_str(raw.get())?;
-        truncate_description(&mut resource);
-        *raw = serde_json::value::to_raw_value(&resource)?;
-        set_header(response.headers_mut(), &challenge)?;
-    }
-    Ok(())
-}
-
-pub(crate) fn decode_payment_header(raw: &[u8]) -> Option<Value> {
-    payment_json(&STANDARD.decode(raw).ok()?).ok().flatten()
-}
-
 fn set_header(headers: &mut HeaderMap, challenge: &impl serde::Serialize) -> Result<()> {
     headers.insert(
         HEADER,
         STANDARD.encode(serde_json::to_vec(challenge)?).parse()?,
     );
     Ok(())
+}
+
+use super::{SpendPolicy, USDC, diagnostics};
+use crate::rotation::{base::now, error::AdmissionError, store::Authorization};
+use alloy_primitives::{Address, B256, U256};
+use x402_types::scheme::client::{PaymentCandidate, PaymentSelector};
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Transfer {
+    Exact,
+    Permit2,
+    Upto(Address),
+}
+impl Transfer {
+    fn scheme(self) -> &'static str {
+        if matches!(self, Self::Upto(_)) {
+            "upto"
+        } else {
+            "exact"
+        }
+    }
+}
+pub(crate) struct Offer {
+    index: usize,
+    transfer: Transfer,
+    managed: bool,
+    pub(crate) version: u8,
+    pub(crate) original: Box<RawValue>,
+    pub(crate) timeout: u64,
+    pub(crate) amount: U256,
+    pub(crate) payee: Address,
+}
+impl PaymentSelector for Offer {
+    fn select<'a>(&self, candidates: &'a [PaymentCandidate]) -> Option<&'a PaymentCandidate> {
+        candidates.iter().find(|c| {
+            c.x402_version == self.version
+                && c.scheme == self.transfer.scheme()
+                && c.chain_id.to_string() == "eip155:8453"
+                && c.asset.eq_ignore_ascii_case(USDC)
+                && c.amount == self.amount
+                && c.pay_to.parse::<Address>().ok() == Some(self.payee)
+        })
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PayerCapabilities {
+    Static,
+    Managed,
+}
+
+impl ParsedChallenge {
+    pub(crate) fn prepare(
+        self,
+        policy: &SpendPolicy,
+        capabilities: PayerCapabilities,
+    ) -> Result<(x402_types::proto::PaymentRequired, Offer, bool)> {
+        let managed = capabilities == PayerCapabilities::Managed;
+        let mut challenge = self.view;
+        let omitted = managed && strip_extensions(&mut challenge)?;
+        let offer = select_original(&challenge, policy, self.originals, managed)?;
+        if matches!(offer.transfer, Transfer::Upto(_)) {
+            // The registered Permit2 client has no gas sponsorship provider.
+            challenge
+                .as_object_mut()
+                .expect("challenge")
+                .remove("extensions");
+        } else if !managed {
+            ensure!(self.exact_extensions, PinError::AmbiguousJson);
+        }
+        let bounded = offer.signing_input(challenge["accepts"][offer.index].take())?;
+        challenge["accepts"] = serde_json::json!([]);
+        if offer.version == 2
+            && let Some(resource) = challenge.get_mut("resource")
+        {
+            ensure!(
+                resource.is_object() || resource.is_null(),
+                AdmissionError::UnsupportedPayment("invalid resource")
+            );
+            truncate_description(resource);
+        }
+        // Parse once; the SDK signs this exact selected envelope on each
+        // permitted unpublished attempt, without reconstructing HTTP responses.
+        let challenge = if offer.version == 1 {
+            let mut envelope: x402_types::proto::v1::PaymentRequired<
+                x402_types::proto::OriginalJson,
+            > = serde_json::from_value(challenge)
+                .map_err(|_| AdmissionError::UnsupportedPayment("malformed v1 envelope"))?;
+            envelope.accepts.push(bounded);
+            x402_types::proto::PaymentRequired::V1(envelope)
+        } else {
+            let mut envelope: x402_types::proto::v2::PaymentRequired<
+                x402_types::proto::OriginalJson,
+            > = serde_json::from_value(challenge)
+                .map_err(|_| AdmissionError::UnsupportedPayment("malformed v2 envelope"))?;
+            envelope.accepts.push(bounded);
+            x402_types::proto::PaymentRequired::V2(envelope)
+        };
+        Ok((challenge, offer, omitted))
+    }
+}
+fn strip_extensions(challenge: &mut Value) -> Result<bool> {
+    let Some(extensions) = challenge.get("extensions") else {
+        return Ok(false);
+    };
+    let extensions = extensions
+        .as_object()
+        .context(AdmissionError::UnsupportedPayment(
+            "malformed extensions: expected an object",
+        ))?;
+    let omitted = !extensions.is_empty();
+    if omitted {
+        diagnostics::omitted_extensions(extensions);
+        tracing::debug!(
+            stage = "challenge_preparation",
+            "Managed payment omitted advertised extensions; a provider may require them"
+        );
+    }
+    challenge
+        .as_object_mut()
+        .expect("challenge object")
+        .remove("extensions");
+    Ok(omitted)
+}
+fn select_original(
+    challenge: &Value,
+    policy: &SpendPolicy,
+    originals: Vec<Box<RawValue>>,
+    managed: bool,
+) -> Result<Offer> {
+    let version = match challenge["x402Version"].as_u64() {
+        Some(1) => 1u8,
+        Some(2) => 2u8,
+        _ => anyhow::bail!(AdmissionError::UnsupportedPayment(
+            "only v1/v2 Base USDC is supported"
+        )),
+    };
+    let mut price_rejected = false;
+    let mut selected: Option<Offer> = None;
+    for (index, (raw, original)) in challenge["accepts"]
+        .as_array()
+        .context(AdmissionError::UnsupportedPayment("missing offers"))?
+        .iter()
+        .zip(originals)
+        .enumerate()
+    {
+        let parsed = parse_offer(index, raw, original, version, managed);
+
+        if let Ok(offer) = parsed {
+            if policy.max_atomic.is_some_and(|cap| offer.amount > cap) {
+                price_rejected = true;
+                continue;
+            }
+            // Static SDK registration gives exact priority. Keep order on ties.
+            if selected.as_ref().is_none_or(|old| {
+                if managed {
+                    offer.amount < old.amount
+                } else {
+                    old.transfer.scheme() == "upto" && offer.transfer.scheme() == "exact"
+                }
+            }) {
+                selected = Some(offer);
+            }
+        }
+    }
+    if let Some(offer) = selected {
+        return Ok(offer);
+    }
+    if price_rejected {
+        anyhow::bail!(AdmissionError::PriceLimit(
+            "no offer fits configured API payment ceiling"
+        ));
+    }
+    anyhow::bail!(AdmissionError::UnsupportedPayment(
+        "no compatible Base USDC offer"
+    ))
+}
+fn parse_offer(
+    index: usize,
+    raw: &Value,
+    original: Box<RawValue>,
+    version: u8,
+    managed: bool,
+) -> Result<Offer> {
+    ensure!(raw.is_object(), "malformed offer");
+    // Preserve opaque annotations. Admission follows the fields consumed
+    // by the pinned SDK, not the names of unrelated metadata keys.
+    let amount_raw = if version == 1 {
+        ensure!(
+            raw["network"] == "base"
+                && raw["resource"].is_string()
+                && raw["description"].is_string()
+                && raw
+                    .get("mimeType")
+                    .is_none_or(|v| v.is_null() || v.is_string()),
+            "unsupported offer"
+        );
+        &raw["maxAmountRequired"]
+    } else {
+        ensure!(raw["network"] == "eip155:8453", "unsupported offer");
+        &raw["amount"]
+    };
+    ensure!(
+        raw["asset"]
+            .as_str()
+            .is_some_and(|v| v.eq_ignore_ascii_case(USDC)),
+        "unsupported offer"
+    );
+    let extra = raw["extra"].as_object().context("missing USDC domain")?;
+    let transfer = transfer(raw, version, managed, extra)?;
+    let amount = if managed {
+        atomic(amount_raw)?
+    } else {
+        offer_amount(amount_raw)?
+    };
+    ensure!(amount > U256::ZERO, "zero amount");
+    let payee: Address = raw["payTo"].as_str().context("missing payee")?.parse()?;
+    ensure!(payee != Address::ZERO, "zero payee");
+    let timeout = raw["maxTimeoutSeconds"]
+        .as_u64()
+        .context("invalid payment timeout")?;
+    ensure!(timeout > 0, "invalid payment timeout");
+    Ok(Offer {
+        index,
+        transfer,
+        managed,
+        version,
+        original,
+        timeout,
+        amount,
+        payee,
+    })
+}
+fn transfer(
+    raw: &Value,
+    version: u8,
+    managed: bool,
+    extra: &serde_json::Map<String, Value>,
+) -> Result<Transfer> {
+    let selector = extra.get("assetTransferMethod").filter(|_| version == 2);
+    if version == 2 && !managed && raw["scheme"] == "upto" {
+        ensure!(
+            selector.is_none_or(|v| v == "permit2"),
+            "unsupported transfer method"
+        );
+        let facilitator: Address = extra
+            .get("facilitatorAddress")
+            .and_then(Value::as_str)
+            .context("missing facilitator")?
+            .parse()?;
+        ensure!(facilitator != Address::ZERO, "zero facilitator");
+        return Ok(Transfer::Upto(facilitator));
+    }
+    ensure!(raw["scheme"] == "exact", "unsupported scheme");
+    if !managed && selector.is_some_and(|v| v == "permit2") {
+        ensure!(
+            extra.get("name").is_some_and(Value::is_string)
+                && extra.get("version").is_some_and(Value::is_string),
+            "invalid Permit2 metadata"
+        );
+        return Ok(Transfer::Permit2);
+    }
+    ensure!(
+        selector.is_none_or(|v| v == "eip3009")
+            && extra.get("name").is_some_and(|v| v == "USD Coin")
+            && extra.get("version").is_some_and(|v| v == "2"),
+        "invalid USDC domain or method"
+    );
+    Ok(Transfer::Exact)
+}
+// Static SDK clients also accept native unsigned integers. Managed signing
+// retains its decimal string requirement. Offer observations cover both.
+pub(crate) fn offer_amount(value: &Value) -> Result<U256> {
+    value
+        .as_u64()
+        .map(U256::from)
+        .map_or_else(|| atomic(value), Ok)
+}
+
+fn atomic(value: &Value) -> Result<U256> {
+    let s = value.as_str().context("invalid atomic amount")?;
+    ensure!(
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()),
+        "invalid atomic amount"
+    );
+    Ok(U256::from_str_radix(s, 10)?)
+}
+pub(crate) fn validate_signed(
+    bytes: &[u8],
+    offer: &Offer,
+    payer: &str,
+) -> Result<Option<Authorization>> {
+    let mut fields: std::collections::BTreeMap<String, &RawValue> = crate::strict_json::raw(bytes)?;
+    if offer.version == 2 {
+        ensure!(
+            fields
+                .remove("accepted")
+                .is_some_and(|v| v.get() == offer.original.get()),
+            "payment payload requirements mismatch"
+        );
+    }
+    let payload = serde_json::to_value(fields)?;
+    ensure!(
+        !offer.managed
+            || payload
+                .get("extensions")
+                .is_none_or(|v| v.as_object().is_some_and(|m| m.is_empty())),
+        "managed signer unexpectedly emitted extensions"
+    );
+    if offer.version == 1 {
+        ensure!(
+            payload["x402Version"] == 1
+                && payload["scheme"] == "exact"
+                && payload["network"] == "base",
+            "payment payload requirements mismatch"
+        );
+    } else {
+        ensure!(
+            payload["x402Version"] == 2,
+            "payment payload requirements mismatch"
+        );
+    }
+    if offer.transfer != Transfer::Exact {
+        permit(&payload["payload"], offer, payer)?;
+        return Ok(None);
+    }
+    let auth = &payload["payload"]["authorization"];
+    let address = |key: &str| -> Result<Address> {
+        Ok(auth[key]
+            .as_str()
+            .context("missing authorization address")?
+            .parse()?)
+    };
+    ensure!(
+        address("from")? == payer.parse::<Address>()?
+            && address("to")? == offer.payee
+            && atomic(&auth["value"])? == offer.amount,
+        "payment payload payer or amount mismatch"
+    );
+    let nonce: B256 = auth["nonce"].as_str().context("missing nonce")?.parse()?;
+    let after = u64::try_from(atomic(&auth["validAfter"])?)?;
+    let before = u64::try_from(atomic(&auth["validBefore"])?)?;
+    validity(after, before, offer)?;
+    ensure!(
+        payload["payload"].get("permit2Authorization").is_none(),
+        "unexpected Permit2 payload"
+    );
+    Ok(Some(Authorization {
+        payer: payer.into(),
+        payee: offer.payee.to_string(),
+        nonce: nonce.to_string(),
+        valid_after: after,
+        valid_before: before,
+    }))
+}
+
+fn validity(after: u64, before: u64, offer: &Offer) -> Result<()> {
+    let clock = now()?;
+    ensure!(
+        after <= clock
+            && before > clock
+            && before
+                <= clock
+                    .checked_add(offer.timeout.min(crate::payment::MAX_AUTHORITY_SECONDS))
+                    .context("timeout overflow")?
+            && after < before,
+        "invalid signed validity interval"
+    );
+    Ok(())
+}
+fn permit(payload: &Value, offer: &Offer, payer: &str) -> Result<()> {
+    use x402_chain_eip155::chain::permit2::{
+        EXACT_PERMIT2_PROXY_ADDRESS, UPTO_PERMIT2_PROXY_ADDRESS,
+    };
+    ensure!(
+        payload.get("authorization").is_none(),
+        "unexpected EIP-3009 authorization"
+    );
+    let auth = &payload["permit2Authorization"];
+    let witness = &auth["witness"];
+    let address = |value: &Value| -> Result<Address> {
+        Ok(value.as_str().context("missing Permit2 address")?.parse()?)
+    };
+    let spender = match offer.transfer {
+        Transfer::Upto(facilitator) => {
+            ensure!(
+                address(&witness["facilitator"])? == facilitator,
+                "wrong Permit2 facilitator"
+            );
+            UPTO_PERMIT2_PROXY_ADDRESS
+        }
+        Transfer::Permit2 => EXACT_PERMIT2_PROXY_ADDRESS,
+        Transfer::Exact => anyhow::bail!("unexpected Permit2 payload"),
+    };
+    ensure!(
+        address(&auth["from"])? == payer.parse::<Address>()?
+            && address(&auth["spender"])? == spender
+            && address(&auth["permitted"]["token"])? == USDC.parse::<Address>()?
+            && atomic(&auth["permitted"]["amount"])? == offer.amount
+            && address(&witness["to"])? == offer.payee,
+        "Permit2 authority mismatch"
+    );
+    atomic(&auth["nonce"])?;
+    validity(
+        u64::try_from(atomic(&witness["validAfter"])?)?,
+        u64::try_from(atomic(&auth["deadline"])?)?,
+        offer,
+    )
+}
+
+impl Offer {
+    // Only the SDK input has a shorter lifetime and a reduced transfer domain.
+    // The original offer supplies the journal hash and the v2 accepted field.
+    fn signing_input(&self, mut selected: Value) -> Result<x402_types::proto::OriginalJson> {
+        selected["maxTimeoutSeconds"] = self.timeout.min(super::MAX_AUTHORITY_SECONDS).into();
+        selected["extra"]
+            .as_object_mut()
+            .context("missing transfer metadata")?
+            .retain(|key, _| match self.transfer {
+                Transfer::Upto(_) => key == "facilitatorAddress",
+                _ => {
+                    matches!(key.as_str(), "name" | "version")
+                        || (self.version == 2 && key == "assetTransferMethod")
+                }
+            });
+        Ok(x402_types::proto::OriginalJson(
+            serde_json::value::to_raw_value(&selected)?,
+        ))
+    }
+    pub(crate) fn scheme(&self) -> &'static str {
+        self.transfer.scheme()
+    }
 }

@@ -349,14 +349,27 @@ canonical Base mainnet USDC (`0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`).
   `"permit2"`. Managed profiles support
   v1 and v2 `exact` EIP-3009 only, requiring v2 `extra.assetTransferMethod` to
   be absent or `"eip3009"` (rejecting Permit2 and unknown transfer selectors).
+- **Offer selection.** Both payers require a positive amount, a nonzero
+  recipient and a positive timeout. Managed payers require decimal strings
+  for atomic amounts. Static payers also accept JSON unsigned integers up
+  to the maximum `u64` value. Static payers select the first eligible
+  `exact` offer, then the first eligible `upto` offer if no exact offer
+  qualifies. Managed payers choose the lowest eligible amount and keep
+  challenge order on ties. Both check the signed fields against the selected
+  offer and payer before sending a payment.
 - **USDC domain.** Both payers skip EIP-3009 offers unless `extra.name` is
   `"USD Coin"` and `extra.version` is `"2"`. A later valid offer remains
-  eligible. Only v2 uses the transfer selector.
+  eligible. Only v2 uses the transfer selector. Permit2 uses its own signing
+  domain. Ordinary `upto` offers require a nonzero facilitator address and
+  can omit the token domain. The client has no gas sponsorship provider.
 - **Version selection:** An operator can pin the
   [provider payment version](configuration.md#provider-payment-version).
   The bounded unsigned challenge selects the envelope before either signer
   runs. Each eligible managed wallet uses the same pin on its own challenge.
-- **Top-level challenge extensions:** Managed payments strip top-level
+- **Top-level challenge extensions:** Static v2 `exact` payments reject
+  extensions with numbers that cannot be forwarded exactly. Static `upto`
+  uses only the facilitator address from `extra` and skips sponsorship.
+  Managed payments strip top-level
   challenge extensions before validation and signing so unrecognized or
   optional extensions cannot silently alter signing behavior. Stripping
   extensions provides neither wallet-ownership authentication (SIWX) nor seller
@@ -375,7 +388,7 @@ canonical Base mainnet USDC (`0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`).
   `max_api_payment_usdc` is checked in exact atomic micro-USDC before signing,
   and v2 challenge descriptions cap at 500 characters for facilitator
   compatibility.
-- **Offer metadata:** Validated v2 offers populate both the call's
+- **Offer metadata:** Validated managed offers populate both the call's
   `x402_pricing` MCP block and, for managed calls backed by a remote catalog
   cache entry, the shared runtime price-hint cache. Advertised spec prices and
   relay fees remain separate from observed target offers.
