@@ -339,10 +339,9 @@ so live `sources inspect` works before the first write.
    `exclude_tools` in `candidate.selection` for generic sources, using
    names under `dyn_<name>__`. For bundled sources, keep these fields in
    `candidate.provider.settings` with canonical provider names. Filtering
-   runs before the bundled tools receive the registration prefix. An active
-   bundled source with generic selectors or a separate specification URL
-   makes the registry unreadable for startup, refresh and removal. Inspection
-   reports `saved_record_invalid`. Repair the working copy before reuse.
+   runs before the bundled tools receive the registration prefix. Check the
+   [saved record rules](#persistence-and-operator-maintenance)
+   before reusing the working copy.
    Keep exclusions on original uncollapsed names.
    If you skip the repair, re-register each wanted source, including
    unrelated generic sources. Starting with an empty registry leaves all
@@ -358,7 +357,7 @@ bytes, and (for bundled imports) the accepted provider configuration.
 
 Registration results and inspection show a bundled schema reference only
 when the registration is enabled and the saved reference matches the public
-provider catalog. A changed reference stays private.
+provider catalog. Both outputs omit references that differ from the catalog.
 
 On startup, a listener restores its persisted registrations only when at least
 one of `provider_management_local` or `provider_management_remote` is enabled.
@@ -368,7 +367,10 @@ apply to the rebuilt inventory under the registration's `dyn_<name>__` prefix.
 Records belonging to a different listener name fail restoration
 without modifying the database. Duplicate JSON keys at any depth,
 including repeated source IDs, make the whole snapshot ambiguous. Startup,
-inspection, refresh, and removal reject it and preserve the registry and its recovery journals.
+inspection, refresh, and removal reject it and preserve the registry and
+its recovery journals. An active bundled source with generic selectors or
+a separate specification URL prevents startup, refresh, and removal.
+Inspection marks that source `saved_record_invalid`.
 
 Operator CLI commands (stop `serve` before running `refresh` or `remove`):
 

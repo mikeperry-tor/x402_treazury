@@ -25,21 +25,24 @@ x402_treazury wallet sync --config examples/deployments/managed.local.toml
   `wallet addresses`, `wallet notes`, and `wallet preview`.
 - **Exclusive commands (stop `serve` first):** `wallet init`, `wallet address`,
   `wallet sync`, `wallet backup`, `wallet rename`, `wallet bootstrap`,
-  `wallet recover`, `wallet reconcile`, and `wallet recover-expired`.
-- **Network override:** Combine `--config` or standalone options with
-  `--network-config FILE` to replace `[network]` for that command (any
-  `[relay_fallback]` table in that file applies to full deployment validation
-  for preview and bootstrap).
+  `wallet recover`, `wallet reconcile`, `wallet recover-expired`, and
+  `wallet recover-unprepared`.
+- **Network override:** See [configuration file roles](configuration.md#configuration-file-roles).
+  Preview, bootstrap, and sync parse the full deployment with any overrides.
+  Preview and bootstrap validate relay settings. Sync uses treasury and Base
+  settings without loading providers. Supervised sync rejects the override.
 
 For local state commands, `--config` needs valid TOML, deployment version 1,
 and a valid `[treasury]` table. These commands check the state and key paths
 and any expected treasury ID. They skip endpoint validation, serving settings,
-and `--network-config`. This applies to `init --birthday`, `status`, `notes`, `addresses`,
-`address`, `backup`, `rename`, `recover-unprepared`, and both offline
-[recovery options](#recovery-commands).
+and `--network-config`. This applies to `init --birthday`, `status`, `notes`,
+`addresses`, `address`, `backup`, `rename`, `recover-unprepared`, and both
+offline [recovery options](#recovery-commands).
 
-Online `wallet recover` reads treasury and network settings independently
-of listener addresses, authentication, catalogs and provider settings.
+Initialization without a birthday, `reconcile`, and `recover-expired` read
+treasury and network settings without interpreting wallet definitions or
+funding policy. Online `wallet recover` also reads retry settings independently
+of listener addresses, authentication, catalogs, and provider settings.
 A new attempt still requires enabled automatic funding and a managed
 profile in the current deployment. Generated profiles follow the effective
 source bindings and explicit wallet overrides. When recovery needs these
@@ -136,12 +139,13 @@ reads require no exclusive lock.
   `sapling` fields. Readers accept these fields and omit them from output.
 - Displayed balances reflect the latest committed sync rather than a live RPC
   check. Human-readable `wallet status` opens the wallet key to authenticate
-  the encrypted snapshot for current ZEC balances. A missing key file leaves
-  public metadata available with unknown balances. Invalid key permissions,
-  a wrong key or a corrupt snapshot fail human-readable status. `wallet status --json` reads SQLite
-  metadata only without opening `key_file` or decrypting the snapshot; use
-  human output or `wallet addresses` when you want to verify encrypted snapshot
-  readability.
+  the encrypted snapshot. If the key file is missing, a completed sync
+  still supplies the last confirmed and spendable shielded ZEC balances.
+  The pending balance is unknown and the primary receive address is
+  unavailable. Without a completed sync, balances are unknown.
+  Invalid permissions, a wrong key, or a corrupt snapshot cause the command
+  to fail. `wallet status --json` reads only SQLite metadata. Use human
+  output or `wallet addresses` to check whether the snapshot can be decrypted.
 
 ## Syncing the treasury
 
@@ -341,6 +345,11 @@ x402_treazury wallet recover-expired --config deployment.toml --operation-id UUI
   `already_quarantined`. The SDK may select the unknown inputs again if its
   current wallet snapshot does not track them. See
   [source ownership](wallet-rotation.md#source-ownership-settlement-and-closure).
+- **`wallet recover-unprepared --config FILE --job-id UUID`:** This hidden
+  recovery command closes an interrupted attempt only when the wallet can
+  establish that it accepted no preparation or signed bytes. It preserves
+  the saved bindings. A new attempt requires separate authorization under
+  the current funding policy.
 - **`wallet reconcile`:** Derives txid and signed expiry from authenticated
   original bytes (even if plaintext projections are stale). Confirms via SDK
   scan at configured depth; `--rebroadcast` resubmits only the identical saved

@@ -193,14 +193,16 @@ Use Git revision `46a550b5` for offline inspection of schema-1 registries,
 phase-only lifecycle reports, or older Tor exports. Keep the original
 evidence in place. Do not use historical reports as execution authority.
 
-The runner evaluates provider checks, help cache observations, concurrent
-batches, reliability samples and rotation rounds before rendering a report.
-A verified replacement generation can coexist with a failed API case.
-A dependent phase requires its own prerequisite samples to pass. Later
-samples in the same reliability group can still be pending. Incomplete
-evidence takes precedence over an observed failure in the final exit code.
-
 ## Report output
+
+The runner evaluates provider checks, help cache observations, concurrent
+batches, reliability samples, and rotation rounds before rendering a report.
+A provider failure can coexist with a verified replacement generation.
+A payment from the wrong wallet, pool, or generation prevents the next
+lifecycle round even if another payment proves service during refill.
+Dependent phases require passing prerequisite samples, though later samples
+in the same reliability group may still be pending. Incomplete evidence
+takes precedence over an observed failure in the final exit code.
 
 ```sh
 target/release/examples/live_integration report --state-dir /private/state \
@@ -225,12 +227,40 @@ target/release/examples/live_integration report --state-dir /private/state \
 
 `tests/live/live_integration.rs` plans offline, freezes complete catalogs
 (128 MiB capture cap), and supervises the pinned `x402_treazury` executable.
-Planning, preparation and bound startup require `result_bytes` between
+Planning, preparation, and bound startup require `result_bytes` between
 one byte and 16 MiB. Preparation also rejects a frozen `deployment.toml`
 above the 16 MiB evidence limit before registering the run. Omit
 `wallet_bootstrap` so each reviewed payment stays with its named pool.
 Keep listener credential names separate from managed transport variables.
 
+- **Listener addresses:** Bind each authenticated listener to a fixed
+  numeric loopback address and port. Owned Tor requires distinct port
+  numbers for SOCKS and every listener across IPv4 and IPv6. If you set
+  `allowed_hosts`, include the listener IP or its matching authority.
+  HTTP omits the default port 80.
+- **Paid cases:** Each reservation must cover the managed wallet's positive,
+  finite `max_api_payment_usdc`. A paid run needs a positive
+  `total_test_budget_usdc`, although reservations can sum to more than this
+  running budget. An exhausted cumulative API budget prevents the runner
+  from marking a paid run started or launching the application.
+- **Prerequisites:** Before reserving a batch atomically, the runner rechecks
+  scenario results, validated skips, and settlement in the transaction.
+  Each completed prerequisite needs a matching application claim and finish.
+  Paid cases also require `USED` settlement and verified debits covering
+  every consumed authorization. Unsigned cases need no debit. Validated
+  depletion skips remain exempt. A failed prerequisite prevents a dependent
+  rotation baseline, restart, or Tor outage. Independent phases can proceed
+  after provider failures.
+- **Waits and cancellation:** Settlement polls read case and payment records
+  without rebuilding the report. Failed assertions, invalid evidence, or
+  missing admission for a completed paid case end the dependency wait. A
+  phase or window deadline during this wait skips that phase if run time
+  remains. Final observation still covers pending payments. Cancellation,
+  application failure, registry errors during readiness, and deadlines for
+  the run, rotation rounds, or final observation stop execution. The runner
+  records answered peers and retains uncertain reservations while it drains
+  the batch. A call cancelled before dispatch has no start time and cannot
+  establish overlap.
 - **Settlement observation:** MCP results leave settlement `PENDING`. The
   runner observes canonical Base `USED` or `EXPIRED_UNUSED` outcomes after
   batches and shutdown; `NOT_SIGNED` requires completed application execution
@@ -302,21 +332,25 @@ make test CARGO_ARGS='--test integration_preparation'
 `plan` uses `Deployment::qualification_inputs` offline (no catalogs, keys, wallet state,
 or Tor). Concurrency assertions require overlapping MCP and application
 intervals in one session and reviewed wallet bindings. Before a retry,
-payment admission, challenge or help observation, the child requires one
+payment admission, challenge, or help observation, the child requires one
 unambiguous stored claim matching the case it accepted. For paid cases,
 the Store records ownership and advisory balance evidence in the admission
 transaction. Ownership version 1 identifies the payer role and reserve
 claim. Balance schema 3 records an optional `estimate_atomic`. Legacy schema
 2 records still require `remaining == balance - exposure`. The report checks
 distinct payers or nonces and canonical debit proofs after the calls.
-Current dispatch validates typed event details before checking dependencies.
+The runner checks typed application events before dependent dispatch and resumption,
+including unsigned cases. Each current registry document must fit the
+16 MiB evidence limit. The runner checks executable identity and digest
+before publishing the session binding and records both launch events in
+one transaction before spawning the application.
 Historical reports can display incomplete observations. Each observed
 authorization must match the case that admitted its attempt ID. Each paid
 attempt can contribute at most one proof marked `verified`.
 A verified proof cannot reuse a payer and nonce or contradict a recorded
 `EXPIRED_UNUSED` outcome. Conflicting proofs block dependent reservations.
-The runner
-reports admission-to-response and signed-request overlap separately.
+The runner reports admission-to-response and signed-request overlap
+separately.
 
 ## Rotation and lifecycle assertions
 
@@ -337,7 +371,7 @@ reports retain their recorded evidence.
 - **Natural `READY` consumption:** Stops depletion when a payment journal
   consumes the captured `READY` reserve slot (recording exact slot and
   generation), marking unused suffix cases `SKIPPED_TARGET_REACHED`.
-- **Two-round lifecycle and restart.** Round 1 depletes `test_pool` until a
+- **Two-round lifecycle and restart:** Round 1 depletes `test_pool` until a
   payment consumes a `READY` reserve. The runner dispatches service calls
   for the selected cases before checking for the restart checkpoint.
   At that checkpoint, it gracefully restarts `x402_treazury` while keeping
@@ -409,7 +443,8 @@ target/release/examples/live_integration authorize-registry \
   file identity and SHA-256 before version probes and launches. Keep the
   executables and parent directories under trusted control. macOS lacks
   portable descriptor-based `fexecve`. A path can still change between the
-  last check and process creation.
+  last check and process creation. A command that reaches its deadline
+  cannot supply evidence by exiting successfully during cleanup.
   The runner writes the planned settings, including inherited provider
   fields, to private `inspection.toml`. Configured relays use private copies
   of their resolved settings and validated local bootstrap catalogs.
@@ -420,7 +455,7 @@ target/release/examples/live_integration authorize-registry \
   session to the prepared deployment digest. Both the runner and supervised
   application check the private deployment and catalog bytes they parse
   against the saved digests, including after a restart. Registered sessions
-  keep their frozen tools after an unsigned 404, 405 or 410. These responses
+  keep their frozen tools after an unsigned 404, 405, or 410. These responses
   cannot start a new catalog or pricing request.
 
 ## Wallet setup and readiness
@@ -475,13 +510,13 @@ Configure owned Tor inside the manifest's `[network]` table with
 `tor_mode = "owned"`, `confinement = "macos_sandbox"`, and
 `require_isolation_evidence = true`:
 
-- Preparation and execution each launch a dedicated `tor` process with
-  dedicated persistent state (owner-only data directory, cookie-authenticated
-  loopback control port, `IsolateSOCKSAuth`), subscribing to stream and circuit
-  events before spawning `x402_treazury`.
-- On macOS, `x402_treazury` runs inside a temporary `sandbox-exec` profile
-  permitting only loopback MCP inbound listeners and outbound connections to
-  the dedicated Tor SOCKS port. Before starting Tor, the runner checks
+- **Process ownership:** Preparation and execution each launch a separate
+  `tor` process with an owner-only data directory, a cookie-authenticated
+  loopback control port, and `IsolateSOCKSAuth`. The runner subscribes to
+  stream and circuit events before spawning `x402_treazury`.
+- **Confinement:** On macOS, a temporary `sandbox-exec` profile allows
+  `x402_treazury` to accept only loopback MCP connections and connect
+  only to the dedicated Tor SOCKS port. Before starting Tor, the runner checks
   IPv4/IPv6 TCP and UDP DNS with an unconfined positive probe and a confined
   negative probe. The outage phase repeats these checks after stopping Tor.
   The confined probe and supervised clients use the same generated profile
@@ -495,12 +530,15 @@ Configure owned Tor inside the manifest's `[network]` table with
     --socks-port SOCKS_PORT --mcp-port MCP_PORT
   ```
 
-- Live and archived audits use the help URL for help tools. For other
-  tools, the audit uses the operation's `request_url`, then an absolute
-  HTTP or HTTPS path, then the source base URL. A payment requires a
+- **Destinations:** Live and archived audits use the help URL for help
+  tools. For other tools, audits use the operation's `request_url`, then an
+  absolute HTTP or HTTPS path, then the source base URL. Payments require a
   successful stream to that destination under the payer's identity.
   Discovery traffic to a catalog gateway cannot satisfy this requirement.
-- **API relays** remain subject to the wallet destination audit. Freezing
+- **Identity checks:** In unsigned and managed runs, repeated observations
+  may add destinations to an identity only when its credentials and kind
+  agree. Distinct identities cannot share a credential pair.
+- **API relays:** The wallet destination audit also covers relays. Freezing
   a relay configuration does not add its host to the allowed tool origins.
   A distinct relay destination can cause the audit to fail after dispatch.
 - **Keyless outage phase:** Configure a standalone keyless run
@@ -565,14 +603,15 @@ target/release/examples/live_integration audit-tor \
   needs its own attempt ID, the same session claim, and the exact wallet
   ID from the treasury.
 - Control logs must be private and end on a complete line. The runner
-  hashes each event as it writes, syncs the log and verifies the retained
+  hashes each event as it writes, syncs the log, and verifies the retained
   bytes on the same file descriptor before publishing completion evidence.
 - Keep each execution interval intact. `interval-manifest.json` records the
-  run, directory name, sessions and SHA-256 digests of the control log, process
-  record, Tor binary digest, confinement profile and probe result, initial and
-  final identity maps and HTTP scopes. Both `session-scope.json` version 2
-  and `control-completion.json` must name the same manifest digest. Offline
-  verification checks all eight files before using the evidence. These local
+  run, directory name, sessions, and SHA-256 digests of eight files.
+  These are `tor-events.log`, `tor.process.json`, `tor-binary.sha256`,
+  `confinement.json`, `client.sb`, `identities.json`,
+  `identities-final.json`, and `http-scopes.json`. Both `session-scope.json`
+  version 2 and `control-completion.json` must name the same manifest digest.
+  Offline verification checks all eight files before use. These local
   hashes detect mixed or damaged evidence. They cannot authenticate an archive
   against a writer able to replace all files.
 - Earlier scoped intervals lack these anchors and cannot qualify under this
