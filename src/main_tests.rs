@@ -77,6 +77,13 @@ fn terminal_diagnostics_use_command_scope_and_never_log_private_error_chains() {
     }
     for (error, level, category) in [
         (
+            x402_treazury::config_io::parse_json::<serde_json::Value>(b"{private token")
+                .unwrap_err()
+                .into(),
+            "WARN",
+            "invalid_json",
+        ),
+        (
             anyhow::anyhow!("private https://token@example.invalid/path")
                 .context(super::ServingFailure),
             "ERROR",

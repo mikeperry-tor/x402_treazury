@@ -275,14 +275,16 @@ impl ExchangeError {
         value
     }
 
-    fn from_source(outer: &anyhow::Error) -> Self {
-        if let Some(saved) = outer
+    pub(crate) fn find(error: &anyhow::Error) -> Option<Self> {
+        error
             .downcast_ref::<Self>()
-            .or_else(|| outer.chain().find_map(|cause| cause.downcast_ref::<Self>()))
-        {
-            return *saved;
-        }
-        if let Some(saved) = crate::discovery_relay::retained_exchange(outer) {
+            .or_else(|| error.chain().find_map(|cause| cause.downcast_ref::<Self>()))
+            .copied()
+            .or_else(|| crate::discovery_relay::retained_exchange(error))
+    }
+
+    fn from_source(outer: &anyhow::Error) -> Self {
+        if let Some(saved) = Self::find(outer) {
             return saved;
         }
         let acquisition = outer.downcast_ref::<Failure>();

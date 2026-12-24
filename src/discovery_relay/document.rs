@@ -139,8 +139,15 @@ use crate::payment::error::{Cause, ExchangeError};
 #[derive(Clone, Debug)]
 pub(crate) struct SharedFailure {
     reason: &'static str,
-    exchange: ExchangeError,
+    pub(super) exchange: ExchangeError,
 }
+impl std::fmt::Display for SharedFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.reason)
+    }
+}
+impl std::error::Error for SharedFailure {}
+
 impl SharedFailure {
     pub fn capture(error: &anyhow::Error, reason: &'static str) -> Self {
         Self {
@@ -163,7 +170,12 @@ impl SharedFailure {
     }
     pub fn error(&self) -> anyhow::Error {
         let saved = self.exchange;
-        let error = anyhow::Error::new(saved).context(self.reason);
+        let error = if saved.may_have_charged {
+            // Attach the warning once, outside any typed diagnostic below.
+            anyhow::Error::new(self.clone())
+        } else {
+            anyhow::Error::new(saved).context(self.reason)
+        };
         let error = match saved.cause {
             Cause::Limit(limit) => error.context(limit),
             Cause::Incomplete(partial) => error.context(partial),

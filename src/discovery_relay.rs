@@ -142,7 +142,7 @@ impl RelayFailure {
                         .map(|status| status.as_u16())
                 }),
             })
-            .or_else(|| match error.downcast_ref::<ExchangeError>()?.cause {
+            .or_else(|| match ExchangeError::find(error)?.cause {
                 Cause::Relay(relay) => Some(relay),
                 _ => None,
             })
@@ -235,7 +235,16 @@ struct TargetFailure {
 }
 
 pub(crate) fn retained_exchange(error: &anyhow::Error) -> Option<ExchangeError> {
-    error.downcast_ref::<TargetFailure>().map(|f| f.exchange)
+    error
+        .downcast_ref::<TargetFailure>()
+        .map(|f| f.exchange)
+        .or_else(|| {
+            error.chain().find_map(|cause| {
+                cause
+                    .downcast_ref::<document::SharedFailure>()
+                    .map(|f| f.exchange)
+            })
+        })
 }
 impl TargetFailure {
     fn new(reason: &'static str, status: Option<u16>, advance: bool) -> Self {
