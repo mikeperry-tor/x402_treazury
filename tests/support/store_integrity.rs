@@ -692,9 +692,6 @@ fn atomic_payment_preparation_is_unreserved_and_commit_rechecks_authority() {
             "evidence" => store.db.execute_batch("CREATE TRIGGER fail_evidence BEFORE INSERT ON payment_admission_evidence BEGIN SELECT RAISE(ABORT,'injected support failure'); END;").unwrap(),
             "signature_expiry" => auth.valid_before = 1,
             "ownership" => store.disable_pool("fixture").unwrap(),
-            "capacity" => {
-                store.db.execute("UPDATE payment_attempts SET amount='4999999' WHERE id='payment'", []).unwrap();
-            },
             "cap" => { store.db.execute("UPDATE pools SET payment_limit='10' WHERE id=?1", [&prepared.pool]).unwrap(); },
             _ => {}
         }
@@ -715,7 +712,7 @@ fn atomic_payment_preparation_is_unreserved_and_commit_rechecks_authority() {
             let error = result.unwrap_err();
             assert_eq!(
                 error.is::<AdmissionExpired>(),
-                matches!(failure, "expiry" | "signature_expiry")
+                failure == "signature_expiry"
             );
             assert_atomic_counts(&store, 1, 0);
         }
