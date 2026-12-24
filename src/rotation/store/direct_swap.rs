@@ -166,7 +166,7 @@ impl Store {
             .ok_or(DirectDecodeFailure)?;
         let decode = || -> Result<DirectOperation> {
             let record: DirectOperation =
-                serde_json::from_slice(&unseal(&self.key, &self.direct_aad(id), &bytes)?)?;
+                crate::strict_json::from_slice(&unseal(&self.key, &self.direct_aad(id), &bytes)?)?;
             ensure!(record.id == id, "direct operation identity mismatch");
             Ok(record)
         };

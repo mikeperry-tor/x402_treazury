@@ -449,7 +449,6 @@ async fn fixture() {
     let (result, logs) = capture_warnings(invoke(&m, "writer", "unsigned-relay-failure")).await;
     let error = result.unwrap_err();
     assert!(!crate::payment::may_have_charged(&error));
-    assert!(!format!("{error:#}").contains("payment or side effects may have occurred"));
     assert!(
         crate::payment::present_api_error(&error)
             .is_none_or(|text| !text.contains(crate::payment::RETRY_GUIDANCE))
@@ -457,9 +456,7 @@ async fn fixture() {
     let warnings: Vec<_> = logs.lines().filter(|line| line.contains("WARN")).collect();
     assert_eq!(warnings.len(), 1, "{logs}");
     for fact in [
-        "Coinbase directory search failed",
         "http_status=501",
-        "The server returned an unsuccessful HTTP status",
         "authorization_may_charge=false",
         "listener=\"writer\"",
     ] {

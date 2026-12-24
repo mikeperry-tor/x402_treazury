@@ -4,6 +4,11 @@ use serde::{Deserialize, de::Error as _};
 use serde_json::{Error, Number, Result, Value, value::RawValue};
 use std::{borrow::Cow, collections::BTreeSet};
 
+/// Framing alone gives no authority to project fields or numbers.
+pub(crate) fn frame(bytes: &[u8]) -> Result<&RawValue> {
+    serde_json::from_slice(bytes)
+}
+
 pub(crate) fn from_slice<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T> {
     let document = Document::parse(bytes, Numbers::Exact)?;
     document.decode()
@@ -97,7 +102,7 @@ impl<'a> Document<'a> {
     }
 
     fn parse(bytes: &'a [u8], numbers: Numbers) -> Result<Self> {
-        let original: &RawValue = serde_json::from_slice(bytes)?;
+        let original = frame(bytes)?;
         // Once framing succeeds, a malformed key or scalar is an ambiguous
         // document. Only a framing error can denote a non-JSON wrapper.
         Self::validate(original, numbers).map_err(|error| {

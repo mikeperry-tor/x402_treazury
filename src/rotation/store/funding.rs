@@ -910,7 +910,7 @@ impl Store {
     ) -> Result<bool> {
         let claim = self.current_funding_claim(job)?;
         let quote: serde_json::Value =
-            serde_json::from_slice(&self.funding_quote_for_operation(job, operation)?)?;
+            crate::strict_json::from_slice(&self.funding_quote_for_operation(job, operation)?)?;
         let (_, sizing) = quote_amounts(&quote)?;
         let sizing = amount(&sizing)?;
         Ok(sizing >= claim.target && sizing <= claim.maximum_output)
@@ -969,7 +969,7 @@ impl Store {
             "funding source pool binding mismatch"
         );
         let quote: crate::rotation::near::Quote =
-            serde_json::from_slice(&self.funding_quote_for_operation(&job, operation)?)?;
+            crate::strict_json::from_slice(&self.funding_quote_for_operation(&job, operation)?)?;
         ensure!(
             quote.deposit.as_deref() == Some(recipient)
                 && quote.input == input
@@ -2220,7 +2220,7 @@ impl Store {
     /// Seed an unfunded fixture, including historical mode-less requests.
     #[cfg(test)]
     pub(crate) fn save_fixture_quote(&mut self, job: &FundingJob, quote: &[u8]) -> Result<()> {
-        let (output, _) = quote_amounts(&serde_json::from_slice(quote)?)?;
+        let (output, _) = quote_amounts(&crate::strict_json::from_slice(quote)?)?;
         if !self
             .funding_job(&job.id)?
             .context("missing fixture job")?
@@ -2239,7 +2239,7 @@ impl Store {
         quote: &[u8],
         target: &str,
     ) -> Result<()> {
-        let parsed: crate::rotation::near::Quote = serde_json::from_slice(quote)?;
+        let parsed: crate::rotation::near::Quote = crate::strict_json::from_slice(quote)?;
         ensure!(
             parsed.output_atomic()?.to_string() == target,
             "quote target mismatch"
@@ -2280,7 +2280,7 @@ impl Store {
             self.funding_restriction
                 .require_new_funding("funding_quote_acceptance")?;
             let parsed: serde_json::Value =
-                serde_json::from_slice(quote).context("invalid accepted funding quote")?;
+                crate::strict_json::from_slice(quote).context("invalid accepted funding quote")?;
             let (output, sizing) = quote_amounts(&parsed)?;
             let recipient = parsed["request"]["recipient"]
                 .as_str()

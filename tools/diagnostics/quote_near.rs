@@ -84,7 +84,7 @@ async fn run() -> Result<()> {
             "{}",
             serde_json::json!({"dry":true,"http_status":status.as_u16(),
             "destination_usdc":args.amount_usdc,"diagnostic_only":true,
-            "response":serde_json::from_slice::<serde_json::Value>(&bytes)?})
+            "response":x402_treazury::config_io::parse_json::<serde_json::Value>(&bytes)?})
         );
         return Ok(());
     }

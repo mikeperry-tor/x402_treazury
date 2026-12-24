@@ -91,7 +91,7 @@ fn private_storage_and_untrusted_decoders_are_centralized() {
         if matches!(
             relative.to_str(),
             Some(
-                "src/private_fs/sqlite.rs"
+                "src/rotation/store/test_support.rs"
                     | "src/treasury/regtest.rs"
                     | "src/rotation/store/test_vfs.rs"
             )
@@ -126,40 +126,21 @@ fn private_storage_and_untrusted_decoders_are_centralized() {
                 );
             }
         }
-        if matches!(
-            relative.to_str(),
-            Some(
-                "tests/live/runner/execution_mcp.rs"
-                    | "tests/live/runner/semantics.rs"
-                    | "src/output.rs"
-                    | "src/http_cache.rs"
-                    | "src/rotation/store.rs"
-                    | "src/rotation/store/reporting.rs"
-                    | "src/rotation/store/treasury_reads.rs"
-                    | "src/payment/challenge.rs"
-                    | "src/payment/lifetime.rs"
-                    | "src/payment/diagnostics.rs"
-                    | "src/rotation/manager.rs"
-                    | "src/rotation/base/transport.rs"
-                    | "src/rotation/near.rs"
-                    | "src/discovery_relay/adapters.rs"
-                    | "src/discovery/store.rs"
-                    | "src/discovery/mod.rs"
-                    | "src/discovery/import.rs"
-                    | "src/discovery/source_details.rs"
-                    | "src/catalog.rs"
-                    | "src/qualification.rs"
-                    | "src/qualification/budget.rs"
-            )
-        ) || relative.starts_with("tests/live/runner")
-            && relative
-                .file_stem()
-                .is_some_and(|s| s.to_string_lossy().starts_with("registry"))
-        {
+        if relative != Path::new("src/strict_json.rs") {
+            // Exclusion recovery frames borrowed entries and validates each
+            // separately so a damaged entry cannot hide a known note.
+            if relative == Path::new("src/rotation/store/preparation.rs") {
+                production = production.replacen(
+                    "serde_json::from_slice::<InputManifest<'_>>(&plain)",
+                    "",
+                    1,
+                );
+            }
             for decoder in [
                 "serde_json::from_slice",
                 "serde_json::from_str",
                 "serde_json::from_reader",
+                "serde_json::Deserializer",
             ] {
                 assert!(
                     !production.contains(decoder),
@@ -169,7 +150,8 @@ fn private_storage_and_untrusted_decoders_are_centralized() {
             }
         }
         assert!(
-            !production.contains("Connection::open"),
+            relative == Path::new("src/private_fs/sqlite.rs")
+                || !production.contains("Connection::open"),
             "{} bypasses private SQLite",
             relative.display()
         );

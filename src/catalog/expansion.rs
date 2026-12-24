@@ -209,7 +209,7 @@ fn rejected(depth: usize, nodes: usize, bytes: usize) -> anyhow::Error {
 // RawValue validates framing iteratively. Only complete JSON can turn a
 // decoder error into a local depth rejection.
 pub(super) fn check_decode_depth(bytes: &[u8]) -> Result<()> {
-    let Ok(raw) = serde_json::from_slice::<&serde_json::value::RawValue>(bytes) else {
+    let Ok(raw) = crate::strict_json::frame(bytes) else {
         return Ok(());
     };
     let mut depth = 0;
