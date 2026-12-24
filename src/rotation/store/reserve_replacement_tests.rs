@@ -1716,3 +1716,23 @@ fn corrupt_allocated_funding_row_uses_bounded_stall_release_and_persists_age_acr
     assert!(!store.reserve_release_available(&job.pool_id, 1)?);
     Ok(())
 }
+
+#[test]
+fn broadcast_repairs_a_malformed_start_once() -> Result<()> {
+    let (_dir, mut store, job) = fixture();
+    let tx = store.db.transaction()?;
+    tx.execute(
+        "INSERT INTO funding_health(job_id,started_at) VALUES (?1,'bad')",
+        [&job.id],
+    )?;
+    for at in [123, 456] {
+        assert!(health::broadcast_started(&tx, &job.operation_id, at)?);
+        let start: i64 = tx.query_row(
+            "SELECT started_at FROM funding_health WHERE job_id=?1",
+            [&job.id],
+            |r| r.get(0),
+        )?;
+        assert_eq!(start, 123);
+    }
+    Ok(())
+}
