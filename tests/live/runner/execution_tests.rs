@@ -1068,3 +1068,12 @@ async fn cancellation_during_binary_check_publishes_no_session() {
     assert!(!report["runtime_events"].as_array().unwrap().iter().any(|e|
         matches!(e["kind"].as_str(), Some("application_session" | "funding_execution"))));
 }
+
+#[test]
+fn absolute_expiry_preserves_fractional_seconds_and_caps_distant_windows() {
+    let wall = Duration::from_millis(100_900);
+    assert_eq!(remaining_budget(wall, 101, 60), Duration::from_millis(100));
+    assert_eq!(remaining_budget(Duration::from_secs(101), 101, 60), Duration::ZERO);
+    assert_eq!(remaining_budget(wall, 100, 60), Duration::ZERO);
+    assert_eq!(remaining_budget(wall, u64::MAX, 60), Duration::from_secs(60));
+}

@@ -91,11 +91,8 @@ async fn run_inner(
     let frozen = catalogs.directory.join("deployment.toml");
     let config=bundle.config.clone();
     let end = registry.admit_execution(run,&stop,now)?;
-    let seconds = end
-        .checked_sub(now()?)
-        .filter(|s| *s > 0)
-        .context("run execution deadline expired; no new work allowed")?;
-    let deadline = Instant::now() + Duration::from_secs(seconds as u64);
+    let (_, deadline) = execution_deadline(u64::try_from(end)?, manifest.limits.run_seconds)?;
+    ensure!(Instant::now() < deadline, "run execution deadline expired; no new work allowed");
     let new_funding = funding_enabled(&manifest, &config, allow_funding)?;
     let mut environment = BTreeMap::new();
     let clients=listener_clients(&manifest,&config,&mut environment)?;
@@ -770,13 +767,26 @@ async fn prepare_execution(
     Ok(snapshot)
 }
 
+fn remaining_budget(wall: Duration, expires: u64, limit: u64) -> Duration {
+    Duration::from_secs(expires)
+        .saturating_sub(wall)
+        .min(Duration::from_secs(limit))
+}
+
+fn execution_deadline(expires: u64, limit: u64) -> Result<(u64, Instant)> {
+    // Sample the monotonic clock first so sampling cannot extend the window.
+    let start = Instant::now();
+    let wall = std::time::UNIX_EPOCH.elapsed()?;
+    Ok((wall.as_secs(), start + remaining_budget(wall, expires, limit)))
+}
+
 fn phase_deadline(m: &Manifest, phase: &Phase, deadline: Instant) -> Result<Option<Instant>> {
     let window = m
         .windows
         .iter()
         .find(|w| w.id == phase.window)
         .context("phase window missing")?;
-    let time = now()? as u64;
+    let (time, end) = execution_deadline(window.not_after, m.limits.phase_seconds)?;
     if time < window.not_before {
         eprintln!(
             "phase {} waiting_window; no daemon or automatic scheduling",
@@ -788,10 +798,7 @@ fn phase_deadline(m: &Manifest, phase: &Phase, deadline: Instant) -> Result<Opti
         eprintln!("phase {} expired_window; no calls dispatched", phase.id);
         return Ok(None);
     }
-    let end = deadline
-        .min(Instant::now() + Duration::from_secs(m.limits.phase_seconds))
-        .min(Instant::now() + Duration::from_secs(window.not_after - time));
-    Ok(Some(end))
+    Ok(Some(deadline.min(end)))
 }
 
 async fn prepare_outage(
