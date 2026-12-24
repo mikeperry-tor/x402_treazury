@@ -15,6 +15,8 @@ pub enum ParentPolicy {
     ExistingDirNoAcl,
 }
 
+pub(crate) const SIDECARS: [&str; 3] = ["-journal", "-wal", "-shm"];
+
 pub(crate) fn sibling(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);
@@ -33,7 +35,7 @@ pub(crate) fn validate_parent(path: &Path, policy: ParentPolicy) -> Result<PathB
     let path = parent
         .canonicalize()?
         .join(path.file_name().context("missing database name")?);
-    for suffix in ["-journal", "-wal", "-shm"] {
+    for suffix in SIDECARS {
         super::check_sqlite_sidecar(&sibling(&path, suffix))?;
     }
     Ok(path)

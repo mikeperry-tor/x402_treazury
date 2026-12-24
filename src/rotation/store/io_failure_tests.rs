@@ -272,3 +272,81 @@ fn sqlite_full_rolls_back_preparation_without_releasing_existing_funds() {
     assert!(!store.operation_pending("operation").unwrap());
     assert_eq!(&*store.snapshot().unwrap().1, b"initial");
 }
+
+#[test]
+fn external_key_parent_must_open_before_creation() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let keys = temp.path().join("keys");
+    crate::private_fs::create_dir(&keys).unwrap();
+    let dir = temp.path().join("state");
+    let key = keys.join("wallet.key");
+    fs::set_permissions(&keys, fs::Permissions::from_mode(0o300)).unwrap();
+    // Privileged users may still open the directory.
+    if File::open(&keys).is_err() {
+        assert!(Store::create(&dir, &key, 1, b"fixture").is_err());
+        assert!(!dir.exists() && !key.exists());
+    }
+    fs::set_permissions(&keys, fs::Permissions::from_mode(0o700)).unwrap();
+    Store::create(&dir, &key, 1, b"fixture").unwrap();
+}
+
+#[test]
+fn cache_journal_cannot_become_an_external_wallet_key() {
+    for existing in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("http-cache");
+        crate::private_fs::create_dir(&cache).unwrap();
+        let db = cache.join("discovery-v1.sqlite");
+        if existing {
+            crate::private_fs::create_file(&db).unwrap();
+            sqlite::open_shared(&db, std::time::Duration::ZERO, None)
+                .unwrap()
+                .execute_batch("CREATE TABLE entries(k TEXT)")
+                .unwrap();
+        }
+        let key = sqlite::sibling(&db, "-journal");
+        let dir = temp.path().join("state");
+        assert!(Store::create(&dir, &key, 1, b"fixture").is_err());
+        assert!(!dir.exists() && !key.exists());
+        assert_eq!(db.exists(), existing);
+    }
+}
+
+#[test]
+fn reserved_external_key_names_are_creation_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let keys = temp.path().join("keys");
+    crate::private_fs::create_dir(&keys).unwrap();
+    let dir = temp.path().join("state");
+    for name in [
+        "owner.lock",
+        "state.sqlite",
+        "state.sqlite-journal",
+        "state.sqlite-wal",
+        "state.sqlite-shm",
+        "registry.sqlite",
+        "registry.sqlite-journal",
+        "registry.sqlite-wal",
+        "registry.sqlite-shm",
+        "discovery-v1.sqlite",
+        "discovery-v1.sqlite-journal",
+        "discovery-v1.sqlite-wal",
+        "discovery-v1.sqlite-shm",
+        "backup.json",
+        "backup.json.tmp",
+    ] {
+        let key = keys.join(name);
+        assert!(Store::create(&dir, &key, 1, b"fixture").is_err());
+        assert!(!dir.exists() && !key.exists());
+        assert_eq!(keys.read_dir().unwrap().count(), 0);
+    }
+    let original = keys.join("custom");
+    let store = Store::create(&dir, &original, 1, b"fixture").unwrap();
+    let id = store.id().to_owned();
+    drop(store);
+    let legacy = keys.join("backup.json");
+    std::fs::rename(original, &legacy).unwrap();
+    let reopened = Store::open(&dir, &legacy, &id).unwrap();
+    assert_eq!(reopened.snapshot().unwrap().1.as_slice(), b"fixture");
+}

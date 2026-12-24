@@ -396,6 +396,79 @@ fn read_snapshot(
         )?,
     ))
 }
+// Probe names in an empty private directory on the destination filesystem.
+// Case folding and Unicode equivalence vary even between volumes on one host.
+fn check_new_key(dir: &Path, key: &Path) -> Result<(File, Option<File>)> {
+    let name = key.file_name().context("missing encryption key filename")?;
+    ensure!(
+        key.as_os_str()
+            .as_encoded_bytes()
+            .ends_with(name.as_encoded_bytes())
+            && !key.is_symlink(),
+        "key must be a new file"
+    );
+    let key = std::path::absolute(key)?;
+    let parent = key.parent().context("missing key parent")?;
+    let dir = std::path::absolute(dir)?;
+    let base = dir
+        .parent()
+        .context("missing state parent")?
+        .canonicalize()?;
+    let state_parent = crate::private_fs::sync_directory_handle(&base)?;
+    let state = dir.file_name().context("invalid state directory")?;
+    let probe = crate::private_fs::tempdir_in(&base)?;
+    private_file(&probe.path().join(state), true)?;
+    if parent.is_dir() {
+        let same_parent = parent.canonicalize()? == base;
+        ensure!(
+            !same_parent || !probe.path().join(name).try_exists()?,
+            "key cannot be the state directory"
+        );
+        let key_parent = crate::private_fs::sync_directory_handle(parent)?;
+        check_wallet_filename(parent, name)?;
+        Ok((state_parent, Some(key_parent)))
+    } else {
+        ensure!(
+            parent
+                .parent()
+                .context("missing external key directory")?
+                .canonicalize()?
+                == base
+                && probe
+                    .path()
+                    .join(parent.file_name().context("invalid key directory")?)
+                    .try_exists()?,
+            "create the external key directory before initialization"
+        );
+        check_wallet_filename(&base, name)?;
+        Ok((state_parent, None))
+    }
+}
+
+// Reserve these names even outside state. An empty external directory
+// may belong to a concurrent wallet or backup creator.
+fn check_wallet_filename(base: &Path, name: &std::ffi::OsStr) -> Result<()> {
+    let probe = crate::private_fs::tempdir_in(base)?;
+    private_file(&probe.path().join(name), true)?;
+    let databases = ["state.sqlite", "discovery-v1.sqlite", "registry.sqlite"];
+    let files = ["owner.lock", "backup.json", "backup.json.tmp"];
+    for reserved in files.into_iter().chain(databases) {
+        ensure!(
+            !probe.path().join(reserved).try_exists()?,
+            "choose a different encryption key name: reserved wallet or backup filename"
+        );
+    }
+    for db in databases {
+        for suffix in sqlite::SIDECARS {
+            ensure!(
+                !sqlite::sibling(&probe.path().join(db), suffix).try_exists()?,
+                "choose a different encryption key name: reserved SQLite sidecar"
+            );
+        }
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn create(dir: &Path, key_file: &Path, birthday: u32, snapshot: &[u8]) -> Result<Self> {
         Self::create_with_network(dir, key_file, birthday, snapshot, TreasuryNetwork::Mainnet)
@@ -410,7 +483,9 @@ impl Store {
         ensure!(!snapshot.is_empty(), "treasury snapshot cannot be empty");
         ensure!(!dir.exists(), "refusing to overwrite state directory");
         ensure!(!key_file.exists(), "refusing to overwrite encryption key");
+        let (state_parent, key_parent) = check_new_key(dir, key_file)?;
         crate::private_fs::create_dir(dir)?;
+        let state_directory = crate::private_fs::sync_directory_handle(dir)?;
         let owner = lock(dir)?;
         let mut key = Zeroizing::new([0u8; 32]);
         rand::fill(key.as_mut());
@@ -418,9 +493,7 @@ impl Store {
         use std::io::Write;
         file.write_all(key.as_ref())?;
         file.sync_all()?;
-        if let Some(parent) = key_file.parent().filter(|p| !p.as_os_str().is_empty()) {
-            File::open(parent)?.sync_all()?;
-        }
+        key_parent.as_ref().unwrap_or(&state_directory).sync_all()?;
         private_file(&dir.join("state.sqlite"), true)?.sync_all()?;
         let mut db = sqlite::open_exclusive(&dir.join("state.sqlite"), StrictPrivateDir, &owner)?;
         configure(&db)?;
@@ -442,10 +515,8 @@ impl Store {
         tx.execute("INSERT INTO snapshots VALUES (1,?1)", [encrypted])?;
         tx.commit()?;
         let store = Self::initialize(db, owner, key, id, network)?;
-        File::open(dir)?.sync_all()?;
-        if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
-            File::open(parent)?.sync_all()?;
-        }
+        state_directory.sync_all()?;
+        state_parent.sync_all()?;
         Ok(store)
     }
 

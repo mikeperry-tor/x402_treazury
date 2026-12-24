@@ -110,6 +110,18 @@ x402_treazury wallet init --state-dir /private/state/treasury \
   permissions (and suppressed inherited ACLs on macOS) are not a password or OS
   keychain; anyone who can read the state directory has both state and key. Set
   `treasury.key_file` to store the key outside `state_dir`.
+  Create an external key directory first. If it is missing, create it and
+  retry initialization with the same paths.
+- **New key filenames:** Even in an external directory, `wallet init`
+  reserves `owner.lock`, `backup.json`, `backup.json.tmp`, and the database
+  names `state.sqlite`, `discovery-v1.sqlite` and `registry.sqlite`. Each
+  database name also reserves its `-journal`, `-wal` and `-shm` files.
+  SQLite can replace or delete these files. Keep keys separate from
+  custom source registry paths and their sidecars. Both existing parent
+  directories must allow opening for sync before initialization.
+  Initialization checks filesystem aliases in temporary private directories
+  under the state and key parents. Existing keys still open under their
+  original names.
 - **Treasury ID:** Generated automatically and stored in state; pass
   `--treasury-id UUID` only to assert an expected existing treasury.
 - **Address format:** New addresses are Unified Addresses containing only the

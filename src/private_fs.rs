@@ -192,16 +192,28 @@ pub fn create_dir(path: &Path) -> Result<()> {
     }
 }
 
+pub(crate) fn sync_directory_handle(path: &Path) -> Result<File> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        Ok(std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY)
+            .open(path)?)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = path;
+        Err(unsupported())
+    }
+}
+
 /// Parent ACL validation for SQLite-created sidecars. Parent mode/namespace
 /// authority belongs to the caller; this does not claim to authenticate aliases.
 pub(crate) fn parent_acl(path: &Path) -> Result<()> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        let parent = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY)
-            .open(path)?;
+        let parent = sync_directory_handle(path)?;
         #[cfg(target_os = "macos")]
         macos::validate_parent_acl(&parent)?;
         // SQLite copies the validated 0600 database mode to its sidecars. On
