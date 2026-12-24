@@ -131,7 +131,10 @@ followed by ordered paid relay fallback (`[relay_fallback.relays]` `GET`,
     and `422`) are terminal and never pay a relay. A transport failure while
     reading an unsigned API challenge can use the remaining Tor attempts.
     If the final origin response is `402`, an interrupted body cannot trigger
-    paid fallback. Complete non-catalog content
+    paid fallback. A catalog that exceeds the
+    [structural limits](architecture.md#openapi-schema-projection-and-structural-safety)
+    stops acquisition at the origin or the current relay. Earlier signed
+    attempts may still incur charges. Complete non-catalog content
     (such as an HTML challenge returned with `200`, `302`, or `307`) still
     falls back for static catalogs. Built-in directory reads require
     [complete results](agent-sources.md#external-directory-matching).

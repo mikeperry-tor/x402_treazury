@@ -494,6 +494,29 @@ async fn malformed_paid_envelope_and_explicit_delivery_truncation_advance() {
 }
 
 #[tokio::test]
+async fn catalog_complexity_stops_after_the_first_paid_response() {
+    for depth in [65, 128] {
+        let deep = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+        let harness = Harness::new(vec![
+            (Format::Curl, curl(200, &deep)),
+            (Format::Agproxy, agproxy(200, "{}", false)),
+        ])
+        .await;
+        let error = harness
+            .acquire(&target(Method::GET), Contract::Catalog, 4096, None)
+            .await
+            .err()
+            .expect("a local catalog limit stops relay traversal");
+        assert_eq!(
+            error.downcast_ref::<TargetFailure>().unwrap().reason,
+            "catalog_complexity"
+        );
+        assert!(error.is::<document::PossiblePayment>());
+        harness.assert_order(&[(0, false), (0, true)]);
+    }
+}
+
+#[tokio::test]
 async fn unsolicited_catalog_not_modified_stays_terminal_despite_delivery_metadata() {
     for incomplete in [false, true] {
         let mut failed = curl(304, "");

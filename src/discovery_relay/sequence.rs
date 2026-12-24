@@ -143,16 +143,10 @@ impl Contract {
         }
         match self {
             Self::Catalog if !(200..300).contains(&status) => Decision::Next("http_status"),
-            Self::Catalog => match crate::catalog::parse_document(&response.body) {
+            Self::Catalog => match crate::catalog::parse_remote_document(&response.body) {
                 Ok(_) => Decision::Accept,
-                Err(error)
-                    if error
-                        .downcast_ref::<crate::catalog::expansion::ComplexityLimit>()
-                        .is_some() =>
-                {
-                    Decision::Next("catalog_complexity")
-                }
-                Err(_) => Decision::Next("catalog_parse"),
+                Err(failure) if failure.fallback => Decision::Next("catalog_parse"),
+                Err(_) => Decision::Terminal("catalog_complexity"),
             },
             Self::Document | Self::Api | Self::Directory if (200..300).contains(&status) => {
                 Decision::Accept
@@ -968,8 +962,18 @@ mod tests {
         response.body = serde_json::to_vec(&deep).unwrap();
         assert!(matches!(
             Contract::Catalog.decision(&response),
-            Decision::Next("catalog_complexity")
+            Decision::Terminal("catalog_complexity")
         ));
+        for invalid in [
+            "[".repeat(128),
+            format!(r#"["{}","escaped \"[",1e400]"#, "[".repeat(128)),
+        ] {
+            response.body = invalid.into_bytes();
+            assert!(matches!(
+                Contract::Catalog.decision(&response),
+                Decision::Next("catalog_parse")
+            ));
+        }
         response.body = b"incomplete JSON".to_vec();
         assert!(matches!(
             Contract::Catalog.decision(&response),
