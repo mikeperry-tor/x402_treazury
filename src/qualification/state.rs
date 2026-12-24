@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub struct QualificationState {
     pub wallet_observations: Vec<WalletObservation>,
+    #[serde(deserialize_with = "current_lifecycle")]
     pub lifecycle: LifecycleSnapshot,
     #[serde(deserialize_with = "current_status")]
     pub treasury_status: Status,
@@ -117,6 +118,13 @@ pub struct LifecycleJob {
     pub timed_out: bool,
 }
 
+fn current_lifecycle<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<LifecycleSnapshot, D::Error> {
+    let raw = serde_json::Value::deserialize(d)?;
+    super::records::decode(&raw).map_err(serde::de::Error::custom)
+}
+
 // Generic status supports older display records. A current qualification
 // snapshot also requires explicit health and completion observations.
 fn current_status<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Status, D::Error> {
@@ -130,7 +138,7 @@ fn current_status<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Status, D::E
         crate::qualification::lifecycle::parse_job(job)
             .map_err(|_| D::Error::custom("missing current job evidence"))?;
     }
-    Status::deserialize(raw).map_err(|_| D::Error::custom("invalid current status"))
+    super::records::decode(&raw).map_err(|_| D::Error::custom("invalid current status"))
 }
 
 #[cfg(test)]
@@ -152,6 +160,10 @@ mod tests {
         let decoded: QualificationState = crate::config_io::decode_json(&value).unwrap();
         assert_eq!(serde_json::to_value(decoded).unwrap(), value);
         assert!(value["lifecycle"].get("reserve_releases").is_none());
+        let mut positional = value.clone();
+        positional["lifecycle"] =
+            serde_json::json!([2, 23, state.lifecycle.treasury_id, [], [], [], []]);
+        assert!(crate::config_io::decode_json::<QualificationState>(&positional).is_err());
         value["lifecycle"]["unknown"] = true.into();
         assert!(crate::config_io::decode_json::<QualificationState>(&value).is_err());
         value["lifecycle"] = serde_json::to_value(state.lifecycle).unwrap();

@@ -40,6 +40,7 @@ static ACTIVE: OnceLock<Session> = OnceLock::new();
 pub mod archive;
 pub mod contract;
 pub mod events;
+mod records;
 pub mod state;
 pub(crate) fn inputs() -> Option<&'static contract::QualificationInputs> {
     ACTIVE.get().map(|session| &session.inputs)
