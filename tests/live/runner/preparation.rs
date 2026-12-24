@@ -14,14 +14,15 @@ pub struct Inputs {
 
 /// No executable is launched, no catalog/network/secret is read.
 pub async fn collect(manifest: &Manifest, state: &Path) -> Result<Inputs> {
-    let (deployment, config) =
+    let loaded =
         x402_treazury::deployment::Deployment::qualification_inputs(&manifest.deployment).await?;
-    let plan = planner::build(manifest, &config)?;
-    let configured = Path::new(
-        config["treasury"]["state_dir"]
-            .as_str()
-            .context("preparation requires an existing treasury state reference")?,
-    );
+    let plan = planner::compile(manifest, &loaded)?;
+    let (deployment, config) = loaded.into_parts();
+    let configured = &deployment
+        .treasury
+        .as_ref()
+        .context("preparation requires an existing treasury state reference")?
+        .state_dir;
     ensure!(
         configured.canonicalize()? == state.canonicalize()?,
         "registry state does not match deployment treasury path"

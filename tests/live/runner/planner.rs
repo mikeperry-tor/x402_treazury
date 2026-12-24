@@ -30,19 +30,33 @@ fn checked_sum(mut values: impl Iterator<Item = u64>) -> Result<u64> {
 }
 pub async fn plan(m: &Manifest) -> Result<Plan> {
     m.validate()?;
-    let config = Deployment::show_config(&m.deployment).await?;
-    build(m, &config)
+    let deployment = Deployment::qualification_inputs(&m.deployment).await?;
+    compile(m, &deployment)
 }
+
+pub fn compile(
+    m: &Manifest,
+    deployment: &x402_treazury::deployment::QualificationDeployment,
+) -> Result<Plan> {
+    m.validate()?;
+    x402_treazury::qualification::contract::QualificationContract::validate(
+        &deployment.config,
+        &deployment.resolution,
+        &m.inputs(m.network.tor_mode == TorMode::Owned),
+    )?;
+    expand(m, deployment.inspection())
+}
+
+// Reconstruct a plan from retained inspection evidence without reloading files.
 pub fn build(m: &Manifest, config: &Value) -> Result<Plan> {
     m.validate()?;
-    if let Some(servers) = config.get("servers").and_then(Value::as_object) {
-        ensure!(
-            servers
-                .values()
-                .all(|server| server.get("auth") != Some(&Value::Bool(false))),
-            "live qualification requires authenticated listeners"
-        );
-    }
+    x402_treazury::qualification::contract::QualificationContract::validate_pins(
+        config,
+        &m.inputs(m.network.tor_mode == TorMode::Owned),
+    )?;
+    expand(m, config)
+}
+fn expand(m: &Manifest, config: &Value) -> Result<Plan> {
     let wallets = config["resolved_wallets"]
         .as_object()
         .context("resolved wallets missing")?;
@@ -51,24 +65,6 @@ pub fn build(m: &Manifest, config: &Value) -> Result<Plan> {
         .filter(|(_, v)| v["mode"] == "zcash_rotation")
         .map(|(k, _)| k.clone())
         .collect();
-    for pool in &m.start.pools {
-        ensure!(declared.contains(pool), "unknown managed pool");
-    }
-    if !m.start.pools.is_empty() {
-        ensure!(
-            config["treasury"]["id"].as_str() == Some(&m.treasury_id),
-            "treasury UUID does not match deployment"
-        );
-        ensure!(
-            config["funding"]["confidentiality"] == "public",
-            "initial runner supports public swaps only"
-        );
-    }
-    let tor = config["network"]["mode"] == "tor";
-    ensure!(
-        tor == (m.network.tor_mode != TorMode::Direct),
-        "manifest/deployment network modes differ"
-    );
     let cases: BTreeMap<_, _> = m.cases.iter().map(|c| (c.id.as_str(), c)).collect();
     let bindings = case_bindings(m, config, wallets)?;
     let total = checked_sum(
@@ -77,7 +73,7 @@ pub fn build(m: &Manifest, config: &Value) -> Result<Plan> {
             .map(|c| usdc(&c.reserve_usdc).expect("validated")),
     )?;
     let ceiling = usdc(&m.limits.total_test_budget_usdc)?;
-    let expansion = expand_phases(m, config, &declared, &cases, &bindings)?;
+    let expansion = expand_phases(m, config, &cases, &bindings)?;
     let jobs = expansion.new_jobs;
     crate::reliability::validate(m)?;
     ensure!(
@@ -172,7 +168,6 @@ struct PhaseExpansion {
 fn expand_phases(
     m: &Manifest,
     config: &Value,
-    declared: &[String],
     cases: &BTreeMap<&str, &Case>,
     bindings: &BTreeMap<String, Value>,
 ) -> Result<PhaseExpansion> {
@@ -230,7 +225,7 @@ fn expand_phases(
                 );
             }
         }
-        validate_scenario(m, p, phase_unsigned, declared, config, &seen, bindings)?;
+        validate_scenario(m, p, phase_unsigned, config, &seen, bindings)?;
         jobs = jobs
             .checked_add(p.scenario.refill_slots())
             .context("funding slots overflow")?;
@@ -248,7 +243,6 @@ fn validate_scenario(
     m: &Manifest,
     p: &Phase,
     phase_unsigned: bool,
-    declared: &[String],
     config: &Value,
     seen: &BTreeSet<String>,
     bindings: &BTreeMap<String, Value>,
@@ -269,13 +263,7 @@ fn validate_scenario(
             uncached_case,
         } => {
             ensure!(
-                m.start.pools.is_empty()
-                    && declared.is_empty()
-                    && config["funding"]["auto_fund"] != true,
-                "Tor outage requires a separate keyless deployment with no managed wallets or automatic funding"
-            );
-            ensure!(
-                m.network.tor_mode == TorMode::Owned && phase_unsigned && p.pools.is_empty(),
+                phase_unsigned && p.pools.is_empty(),
                 "Tor outage requires owned Tor and unsigned cases"
             );
             ensure!(

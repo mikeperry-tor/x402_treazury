@@ -1,7 +1,6 @@
 //! Catalog preparation through the same pinned executable used for serving.
 use super::{Manifest, Pins, Plan, collect, files};
 use crate::{
-    manifest::{CatalogMode, Confinement, TorMode},
     process::Process,
     schema,
 };
@@ -19,7 +18,6 @@ use x402_treazury::{
     build_identity::{self, BuildIdentity},
     catalog::Config,
     deployment::MetaConfig,
-    discovery_relay::Policy,
 };
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -96,102 +94,11 @@ impl CatalogPins {
         x402_treazury::qualification::read_prepared(&self.directory.join(name), digest, limit)
     }
 }
-// Mirror rmcp's private host_is_allowed for the numeric HTTP URL used by
-// the runner. URL serialization omits port 80, even when explicitly set.
-fn validate_listener(listener: x402_treazury::deployment::ListenerConfig) -> Result<()> {
-    use axum::http::uri::Authority;
-    use rmcp::transport::streamable_http_server::StreamableHttpServerConfig;
-
-    let listen = listener.listen;
-    ensure!(
-        listen.ip().is_loopback() && listen.port() != 0,
-        "prepared listeners require fixed literal loopback addresses"
-    );
-    let hosts = listener
-        .allowed_hosts
-        .unwrap_or_else(|| StreamableHttpServerConfig::default().allowed_hosts);
-    let ip = listen.ip().to_string();
-    let port = (listen.port() != 80).then_some(listen.port());
-    ensure!(
-        listener.disable_host_check || hosts.is_empty() || hosts.iter().any(|entry| {
-            let Ok(authority) = entry.parse::<Authority>() else {
-                return entry == &ip;
-            };
-            authority.host().trim_matches(['[', ']']) == ip
-                && (authority.port_u16().is_none() || authority.port_u16() == port)
-        }),
-        "listener Host policy excludes the runner's numeric loopback address"
-    );
-    Ok(())
-}
-
 fn execution_contract(m: &Manifest, config: &Value, confined: bool) -> Result<()> {
-    ensure!(
-        m.limits.result_bytes <= files::DOCUMENT_BYTES,
-        "runner result_bytes exceeds supported {}-byte evidence limit",
-        files::DOCUMENT_BYTES
-    );
-    ensure!(
-        matches!(m.catalog.execution, CatalogMode::Frozen),
-        "catalog runner requires frozen execution"
-    );
-    ensure!(
-        (confined
-            && m.network.tor_mode == TorMode::Owned
-            && m.network.confinement == Confinement::MacosSandbox)
-            || (!confined
-                && m.network.tor_mode != TorMode::Owned
-                && m.network.confinement == Confinement::None
-                && !m.network.require_isolation_evidence),
-        "owned Tor qualification requires the supervised confined command; cannot downgrade to proxy-only"
-    );
-    let managed = !m.start.pools.is_empty();
-    ensure!(
-        config["resolved_wallets"]
-            .as_object()
-            .context("missing wallets")?
-            .values()
-            .all(|w| w["mode"] == if managed { "zcash_rotation" } else { "static" }),
-        "qualification cannot mix static and managed profiles"
-    );
-    ensure!(
-        managed || (m.cases.iter().all(|c| c.unsigned) && config["funding"]["auto_fund"] != true),
-        "unsigned preparation refuses payments/automatic funding"
-    );
-    let servers = config["servers"].as_object().context("missing servers")?;
-    for server in servers.values() {
-        ensure!(
-            server["swap_control"].is_null(),
-            "omit swap_control from qualification listeners"
-        );
-        ensure!(
-            server["provider_management_local"] != true
-                && server["provider_management_remote"] != true
-                && server["raw_url_calls"] != true,
-            "qualification refuses provider management and raw URL calls"
-        );
-        validate_listener(x402_treazury::config_io::decode_json(server)?)?;
-    }
-    if managed {
-        let relay = x402_treazury::config_io::decode_json::<Option<Policy>>(&config["relay_fallback"])?;
-        ensure!(
-            !relay.is_some_and(|p| p.provider_metadata && p.has_method("GET")),
-            "managed qualification with GET relays requires relay_fallback.provider_metadata=false"
-        );
-        ensure!(
-            m.limits.new_funding_jobs == 0 || config["funding"]["auto_fund"] == true,
-            "positive funding plan requires auto_fund=true"
-        );
-        ensure!(
-            config["treasury"]["id"] == m.treasury_id,
-            "managed qualification treasury differs"
-        );
-        ensure!(
-            config["funding"]["confidentiality"] == "public",
-            "managed qualification requires public swaps"
-        );
-    }
-    Ok(())
+    x402_treazury::qualification::contract::QualificationContract::validate_pins(
+        config,
+        &m.inputs(confined),
+    )
 }
 fn verify_build(build: &BuildIdentity, pins: &Pins) -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -555,11 +462,27 @@ mod execution_contract_tests {
         });
         let config = json!({
             "resolved_wallets":{"pool":{"mode":mode}},
-            "treasury":{"id":m.treasury_id},
-            "funding":{"confidentiality":"public"},
+            "treasury":{"id":m.treasury_id,"state_dir":"state"},
+            "network":{"mode":"direct"},
+            "funding":{"confidentiality":"public","auto_fund":false},
             "servers":{"main":disabled,"other":disabled}
         });
         (m, config)
+    }
+
+    #[test]
+    fn only_owned_tor_requires_distinct_ports_across_address_families() {
+        let (mut m, mut config) = inputs(true);
+        config["servers"]["other"]["listen"] = json!("[::1]:8765");
+        execution_contract(&m, &config, false).unwrap();
+        m.network.tor_mode = crate::manifest::TorMode::Owned;
+        m.network.confinement = crate::manifest::Confinement::MacosSandbox;
+        m.network.require_isolation_evidence = true;
+        m.network.tor_binary = Some("fixture".into());
+        config["network"] = json!({"mode":"tor","socks_endpoint":"127.0.0.1:9050"});
+        assert!(execution_contract(&m, &config, true).is_err());
+        config["servers"]["other"]["listen"] = json!("[::1]:8766");
+        execution_contract(&m, &config, true).unwrap();
     }
 
     #[test]
@@ -649,6 +572,6 @@ mod execution_contract_tests {
         }
         let mut missing = config;
         missing.as_object_mut().unwrap().remove("servers");
-        assert_eq!(execution_contract(&m, &missing, false).unwrap_err().to_string(), "missing servers");
+        assert!(execution_contract(&m, &missing, false).is_err());
     }
 }

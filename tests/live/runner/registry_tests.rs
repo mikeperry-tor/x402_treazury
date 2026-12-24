@@ -499,7 +499,7 @@ max_api_payment_usdc="0.02"
 [sources.api]
 spec="https://unreachable.invalid/openapi.json"
 [servers.main]
-listen="127.0.0.1:0"
+listen="127.0.0.1:18481"
 bearer_token_env="UNSET_TOKEN"
 wallet="pool"
 sources=["api"]
@@ -599,12 +599,12 @@ fn exhausted_cumulative_budget_preserves_unstarted_paid_runs() {
     }
     f.manifest.run_id = "unsigned".into();
     f.manifest.start.pools.clear();
+    f.pins.resolved_config = crate::tests::planner_scenario("unsigned").1;
     f.manifest.phases[0].pools.clear();
     f.manifest.phases[0].scenario = crate::manifest::Scenario::Unsigned {};
     f.manifest.cases[0].unsigned = true;
     f.manifest.cases[0].reserve_usdc = "0".into();
     f.manifest.limits.total_test_budget_usdc = "0".into();
-    f.pins.resolved_config["resolved_wallets"] = json!({"pool":{"mode":"static"}});
     f.prepare(&mut r);
 
     r.begin_execution("test_run", 3).unwrap();
@@ -1662,6 +1662,7 @@ fn assert_scenario_dependency(r: &mut Registry, allowed: bool) {
 fn unsigned_dependency() -> Fixture {
     let mut f = Fixture::new();
     f.manifest.start.pools.clear();
+    f.pins.resolved_config = crate::tests::planner_scenario("unsigned").1;
     f.manifest.cases[0].unsigned = true;
     f.manifest.cases[0].reserve_usdc = "0".into();
     f.manifest.phases[0].pools.clear();

@@ -42,6 +42,34 @@ impl HostPolicy {
         })
     }
 
+    // Match the Host authority sent for the runner's numeric HTTP URL.
+    // HTTP omits its default port, even if the listener specifies it.
+    pub fn allows_address(&self, address: std::net::SocketAddr) -> bool {
+        let defaults;
+        let entries = match &self.allowed {
+            Some(entries) => entries,
+            None => {
+                defaults = StreamableHttpServerConfig::default();
+                &defaults.allowed_hosts
+            }
+        };
+        let ip = address.ip().to_string();
+        let port = (address.port() != 80).then_some(address.port());
+        entries.is_empty()
+            || entries.iter().any(|entry| {
+                let Ok(authority) = entry.parse::<axum::http::uri::Authority>() else {
+                    return entry.eq_ignore_ascii_case(&ip);
+                };
+                authority
+                    .host()
+                    .trim_matches(['[', ']'])
+                    .eq_ignore_ascii_case(&ip)
+                    && authority
+                        .port_u16()
+                        .is_none_or(|expected| Some(expected) == port)
+            })
+    }
+
     pub fn validate_auth(&self, token: Option<&str>) -> Result<()> {
         ensure!(
             token.is_none_or(|value| !value.trim().is_empty()),

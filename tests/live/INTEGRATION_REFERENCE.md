@@ -209,8 +209,11 @@ target/release/examples/live_integration report --state-dir /private/state \
 
 `tests/live/live_integration.rs` plans offline, freezes complete catalogs
 (128 MiB capture cap), and supervises the pinned `x402_treazury` executable.
-Preparation rejects `result_bytes` or a frozen `deployment.toml` above
-the 16 MiB evidence limit before registering the run.
+Planning, preparation and bound startup require `result_bytes` between
+one byte and 16 MiB. Preparation also rejects a frozen `deployment.toml`
+above the 16 MiB evidence limit before registering the run. Omit
+`wallet_bootstrap` so each reviewed payment stays with its named pool.
+Keep listener credential names separate from managed transport variables.
 
 - **Settlement observation:** MCP results leave settlement `PENDING`. The
   runner observes canonical Base `USED` or `EXPIRED_UNUSED` outcomes after
@@ -273,7 +276,7 @@ make test CARGO_ARGS='--test integration_preparation'
 
 ## Planning and concurrency assertions
 
-`plan` uses `Deployment::show_config` offline (no catalogs, keys, wallet state,
+`plan` uses `Deployment::qualification_inputs` offline (no catalogs, keys, wallet state,
 or Tor). Concurrency assertions require overlapping MCP and application
 intervals in one session and reviewed wallet bindings. For paid cases,
 the Store records ownership and advisory balance evidence in the admission

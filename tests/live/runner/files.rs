@@ -6,7 +6,7 @@ use std::{
     io::{Read, Write},
     path::Path,
 };
-pub const DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
+pub const DOCUMENT_BYTES: usize = x402_treazury::qualification::LIMIT;
 pub const CATALOG_BYTES: usize = x402_treazury::deployment::QUALIFICATION_SNAPSHOT_BYTES;
 pub type Ownership = x402_treazury::private_fs::ExclusiveLock;
 #[cfg(test)]

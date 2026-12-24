@@ -41,6 +41,7 @@ fn offline_audit_rejects_retired_relay_fields_across_scopes() {
     manifest.evidence_dir = temporary.path().join("evidence");
     manifest.network.tor_mode = crate::manifest::TorMode::Owned;
     manifest.network.require_isolation_evidence = true;
+    manifest.network.confinement = crate::manifest::Confinement::MacosSandbox;
     manifest.network.tor_binary = Some("synthetic-tor-not-executed".into());
     let network = NetworkPolicy {
         mode: Mode::Tor,
@@ -53,7 +54,7 @@ fn offline_audit_rejects_retired_relay_fields_across_scopes() {
         "funding":{"base_rpc_fallback_url_envs":[]},
         "wallets":{"pool":{"mode":"zcash_rotation","reserves":{"small":{"funding_amount_usdc":"2"}},"max_api_payment_usdc":"0.02"}},
         "sources":{"api":{"spec":"local.json"}},
-        "servers":{"main":{"listen":"127.0.0.1:0","bearer_token_env":"TOKEN","wallet":"pool","sources":["api"]}}
+        "servers":{"main":{"listen":"127.0.0.1:18481","bearer_token_env":"TOKEN","wallet":"pool","sources":["api"]}}
     })).unwrap();
     let resolution = assignment::resolve(&config).unwrap();
     let mut snapshot = json!({"version":1,"deployment":config,
@@ -126,7 +127,8 @@ fn offline_audit_rejects_retired_relay_fields_across_scopes() {
             .unwrap();
         artifact_hashes.insert(name.to_owned(), files::hash(&bytes));
     }
-    let mut resolved = json!({"treasury":{"id":treasury_id},"funding":{"confidentiality":"public"},"network":{"mode":"tor"},
+    let mut resolved = json!({"treasury":config.treasury,"funding":{"confidentiality":"public"},"network":config.network,
+        "servers":config.servers,
         "resolved_wallets":{"pool":{"mode":"zcash_rotation","max_api_payment_usdc":"0.02"}},"wallet_bindings":{"main":{"api":{"wallet":"pool"}}}});
     resolved["sources"] = json!({"api":{}});
     let mut pins = Pins {

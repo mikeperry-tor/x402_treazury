@@ -24,65 +24,29 @@ pub struct Manifest {
     pub cases: Vec<Case>,
     pub phases: Vec<Phase>,
 }
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Start {
-    pub mode: StartMode,
-    pub pools: Vec<String>,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StartMode {
-    TreasuryOnly,
-    FundedPools,
-}
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Network {
-    pub tor_mode: TorMode,
-    pub tor_binary: Option<PathBuf>,
-    pub confinement: Confinement,
-    pub require_isolation_evidence: bool,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TorMode {
-    Owned,
-    External,
-    Direct,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Confinement {
-    MacosSandbox,
-    None,
-}
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Limits {
-    pub total_test_budget_usdc: String,
-    pub new_funding_jobs: u32,
-    pub max_in_flight: usize,
-    pub run_seconds: u64,
-    pub phase_seconds: u64,
-    pub call_seconds: u64,
-    pub cleanup_seconds: u64,
-    pub result_bytes: usize,
-    /// Explicit experiment settling interval after connected batches, including the last.
-    #[serde(default)]
-    pub post_batch_wait_ms: u64,
-}
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Catalog {
-    pub execution: CatalogMode,
-    pub record_live_discovery: bool,
-}
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CatalogMode {
-    Frozen,
-    Live,
+pub use x402_treazury::qualification::contract::{
+    Catalog, Confinement, Limits, Network, Start, StartMode, TorMode,
+};
+
+impl Manifest {
+    pub fn inputs(
+        &self,
+        confined: bool,
+    ) -> x402_treazury::qualification::contract::QualificationInputs {
+        x402_treazury::qualification::contract::QualificationInputs {
+            treasury_id: self.treasury_id.clone(),
+            start: self.start.clone(),
+            network: self.network.clone(),
+            limits: self.limits.clone(),
+            catalog: self.catalog.clone(),
+            confined,
+            unsigned: self.cases.iter().all(|c| c.unsigned),
+            outage: self
+                .phases
+                .iter()
+                .any(|p| matches!(p.scenario, Scenario::TorOutage { .. })),
+        }
+    }
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -316,10 +280,7 @@ impl Manifest {
             l.post_batch_wait_ms <= 60_000 && l.post_batch_wait_ms <= l.phase_seconds * 1000,
             "post_batch_wait_ms must be 0..60000 and fit within the phase budget"
         );
-        ensure!(
-            (1..=64 * 1024 * 1024).contains(&l.result_bytes),
-            "result_bytes must be 1..67108864"
-        );
+        x402_treazury::qualification::contract::result_limit(l.result_bytes)?;
         match self.network.tor_mode {
             TorMode::Owned => ensure!(
                 self.network.tor_binary.is_some(),
