@@ -446,6 +446,14 @@ Use production wallet commands (`wallet init`, `wallet addresses`,
   journals. The child holds a shared lock on the registry directory through
   exit. After supervisor loss, wait for the child to finish before reopening
   the registry for a report or another supervisor.
+- The registry checks cancellation inside the start transaction. Cancellation
+  observed before admission leaves the single start unused. Once admitted,
+  the start remains recorded even if a later executable check or launch fails.
+  Never reuse a Tor evidence directory created before cancellation.
+- The supervisor checks cancellation at each process launch. Application
+  restarts also respect the current phase deadline. Output and Tor control
+  failures signal cancellation before writing diagnostics. Accepted calls
+  keep their reservations through shutdown.
 - **Accounting boundaries:** Every API authorization charges
   `total_test_budget_usdc` and `cumulative_test_budget_usdc` before disclosure.
   Wallet funding is governed separately by reviewed job counts, reserve sizes,

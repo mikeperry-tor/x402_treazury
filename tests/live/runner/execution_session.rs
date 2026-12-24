@@ -213,6 +213,7 @@ impl Launcher<'_> {
             self.directory,
             files::DOCUMENT_BYTES,
             self.profile,
+            (window.0, Some(window.1)),
         )?;
         Ok(Session {
             child: ProcessSlot::new(process),

@@ -346,7 +346,11 @@ impl Registry {
         );
         Ok(())
     }
-    pub fn begin_execution(&mut self, run: &str, now: i64) -> Result<i64> {
+    #[cfg(test)]
+    pub fn begin_execution(&mut self,run:&str,now:i64)->Result<i64>{
+        self.admit_execution(run,&tokio_util::sync::CancellationToken::new(),||Ok(now))
+    }
+    pub fn admit_execution(&mut self,run:&str,stop:&tokio_util::sync::CancellationToken,clock:impl FnOnce()->Result<i64>)->Result<i64>{
         let m = self.manifest(run)?;
         self.db.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS application_claim_once ON events(run,json_extract(detail,'$.case')) WHERE kind='application_claim';
         DROP INDEX IF EXISTS application_payment_case_once;
@@ -368,6 +372,7 @@ impl Registry {
             [run],
             |r| r.get(0),
         )?;
+        let now=clock()?;
         ensure!(
             now >= latest,
             "wall clock moved backwards; execution refused"
@@ -391,6 +396,7 @@ impl Registry {
             .checked_add(i64::try_from(m.limits.run_seconds)?)
             .context("execution deadline overflow")?;
         ensure!(now < end, "run execution deadline expired");
+        ensure!(!stop.is_cancelled(),"execution cancelled before admission");
         tx.execute(
             "INSERT INTO events(run,kind,detail,at) VALUES(?1,?2,'{}',?3)",
             params![run, "execution_started", now],

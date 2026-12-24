@@ -242,7 +242,7 @@ fn validate_results(
 }
 
 pub async fn reconcile(state: &Path, run: &str, evidence: &Path) -> Result<u8> {
-    let mut signals = StopSignals::install()?;
+    let signals = StopSignals::install()?;
     let registry = Registry::open(state, false)?;
     let owner = files::lock(&state.join("owner.lock"))?;
     let manifest = registry.manifest(run)?;
@@ -303,7 +303,7 @@ pub async fn reconcile(state: &Path, run: &str, evidence: &Path) -> Result<u8> {
         &[],
     )?;
     files::publish(&evidence.join("client.sb"), profile.as_bytes())?;
-    tor::confinement::qualify_with_cancel(&runner, &profile, &evidence, signals.stop.clone())
+    tor::confinement::qualify_with_cancel(&runner, &profile, &evidence, signals.stop.clone(), None)
         .await?;
     let tor = tor::owned::Tor::start_with_cancel(
         manifest
@@ -317,7 +317,6 @@ pub async fn reconcile(state: &Path, run: &str, evidence: &Path) -> Result<u8> {
         signals.stop.clone(),
     )
     .await?;
-    signals.observe_faults(tor.faults());
     let outcome = async {
         let child = Process::launch_confined(
             &runner,
@@ -332,6 +331,7 @@ pub async fn reconcile(state: &Path, run: &str, evidence: &Path) -> Result<u8> {
             &evidence,
             files::DOCUMENT_BYTES,
             Some(&profile),
+            (&signals.stop,None),
         )?;
         let result = child
             .wait(

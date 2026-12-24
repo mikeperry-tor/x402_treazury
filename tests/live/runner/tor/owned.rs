@@ -52,13 +52,13 @@ impl Tor {
         }
         let ownership = files::lock(&lock)?;
         let checked = executable.checked()?;
-        ensure!(!stop.is_cancelled(), "Tor launch cancelled");
         let version = Process::launch(
             checked,
             &["--version".into()],
             &BTreeMap::new(),
             evidence,
             16384,
+            (&stop, None),
         )?
         .wait(
             Duration::from_secs(10),
@@ -136,19 +136,19 @@ impl Tor {
             "notice stdout".into(),
         ];
         let checked = executable.checked()?;
-        ensure!(!stop.is_cancelled(), "Tor launch cancelled");
         let mut process = Process::launch(
             checked,
             &args,
             &BTreeMap::new(),
             evidence,
             files::DOCUMENT_BYTES,
+            (&stop, None),
         )?;
         let result = tokio::select! {
             _ = stop.cancelled() => Err(anyhow::anyhow!("Tor bootstrap cancelled; incomplete qualification")),
             result = tokio::time::timeout(
             Duration::from_secs(300),
-            bootstrap(&mut process, &port, &cookie, evidence, socks),
+            bootstrap(&mut process, &port, &cookie, evidence, socks,&stop),
         ) => result
         .context("Tor bootstrap exceeded its single 300-second budget")
         .and_then(|r| r),
@@ -177,9 +177,6 @@ impl Tor {
             "owned Tor/control observer stopped or lost evidence"
         );
         Ok(())
-    }
-    pub fn faults(&self) -> [CancellationToken; 2] {
-        [self.process.fault.clone(), self.control.fault.clone()]
     }
     pub async fn stop(self, evidence: &Path) -> Result<Vec<String>> {
         let (events, _) = self.stop_observed(evidence).await?;
@@ -213,6 +210,7 @@ async fn bootstrap(
     cookie: &Path,
     evidence: &Path,
     socks: std::net::SocketAddr,
+    stop: &CancellationToken,
 ) -> Result<Control> {
     let deadline = Instant::now() + Duration::from_secs(300);
     loop {
@@ -239,6 +237,7 @@ async fn bootstrap(
         address,
         &files::read_private(cookie)?,
         &evidence.join("tor-events.log"),
+        stop.clone(),
     )
     .await?;
     let settings = control.command("GETCONF SocksPort").await?;

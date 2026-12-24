@@ -90,7 +90,7 @@ async fn run_inner(
     }
     let frozen = catalogs.directory.join("deployment.toml");
     let config=bundle.config.clone();
-    let end = registry.begin_execution(run, now()?)?;
+    let end = registry.admit_execution(run,&stop,now)?;
     let seconds = end
         .checked_sub(now()?)
         .filter(|s| *s > 0)
@@ -112,20 +112,14 @@ async fn run_inner(
         expires_at: end,
     };
     let mut application=session::Application::start(launcher,registry,&manifest,bundle,(&stop,deadline))?;
-    let faults = runtime
-        .as_ref()
-        .map(|r| r.faults())
-        .transpose()?
-        .unwrap_or_else(|| [CancellationToken::new(), CancellationToken::new()]);
     let outcome = tokio::select! {
         result = execute(registry, &manifest, &clients, &mut application, deadline, &stop, &mut runtime) => result,
         _ = stop.cancelled() => Err(anyhow::anyhow!("qualification cancelled; accepted calls remain reserved")),
-        _ = faults[0].cancelled() => Err(anyhow::anyhow!("owned Tor output evidence failed; stopping dispatch")),
-        _ = faults[1].cancelled() => Err(anyhow::anyhow!("owned Tor control observer failed; stopping dispatch")),
     };
-    eprintln!(
-        "qualification stopping: draining the supervised application deliberately; accepted work and durable reservations are preserved"
-    );
+    #[cfg(test)]
+    if stop.is_cancelled() {
+        eprintln!("X402_TEST_CANCEL_OBSERVED");
+    }
     application
         .close(
             registry,
@@ -763,7 +757,7 @@ async fn prepare_outage(
             runtime
                 .as_mut()
                 .context("Tor outage requires owned runtime")?
-                .outage(),
+                .outage(phase_deadline),
         )
         .await
         .context("outage preparation deadline exceeded")??;

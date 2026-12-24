@@ -18,13 +18,6 @@ pub struct Runtime {
     pub stop: tokio_util::sync::CancellationToken,
 }
 impl Runtime {
-    pub fn faults(&self) -> Result<[tokio_util::sync::CancellationToken; 2]> {
-        Ok(self
-            .tor
-            .as_ref()
-            .context("owned Tor is not running")?
-            .faults())
-    }
     async fn stop(&mut self) -> Result<()> {
         if let Some(tor) = self.tor.take() {
             let (events, process) = tor.stop_observed(&self.evidence).await?;
@@ -37,7 +30,7 @@ impl Runtime {
         );
         Ok(())
     }
-    pub async fn outage(&mut self) -> Result<()> {
+    pub async fn outage(&mut self, deadline: tokio::time::Instant) -> Result<()> {
         ensure!(
             self.tor.is_some(),
             "outage must stop this session's running owned Tor exactly once"
@@ -62,6 +55,7 @@ impl Runtime {
             &self.profile,
             &evidence,
             self.stop.clone(),
+            Some(deadline),
         )
         .await?;
         Ok(())
@@ -238,7 +232,7 @@ impl Runtime {
 async fn supervise(state: &Path, m: &Manifest, allow: bool, prepare_only: bool) -> Result<u8> {
     // Preparation never allocates or spends, regardless of declared future authority.
     let (managed, outage_required) = qualification_policy(m, allow || prepare_only)?;
-    let mut signals = crate::process::StopSignals::install()?;
+    let signals = crate::process::StopSignals::install()?;
     let mut registry = Registry::open(state, false)?;
     let task = Task::load(state, m, &registry, prepare_only).await?;
     let deployment = match &task {
@@ -266,7 +260,7 @@ async fn supervise(state: &Path, m: &Manifest, allow: bool, prepare_only: bool) 
     files::publish(&evidence.join("client.sb"), profile.as_bytes())?;
     let runner = std::env::current_exe()?.canonicalize()?;
     let confine =
-        confinement::qualify_with_cancel(&runner, &profile, &evidence, signals.stop.clone())
+        confinement::qualify_with_cancel(&runner, &profile, &evidence, signals.stop.clone(), None)
             .await?;
     let data = state.join("live-integration/tor-state");
     let tor = Tor::start_with_cancel(
@@ -280,7 +274,6 @@ async fn supervise(state: &Path, m: &Manifest, allow: bool, prepare_only: bool) 
         signals.stop.clone(),
     )
     .await?;
-    signals.observe_faults(tor.faults());
     let mut runtime = Runtime {
         digests: std::collections::BTreeMap::from([
             ("client.sb", files::hash(profile.as_bytes())),

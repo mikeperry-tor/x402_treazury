@@ -534,6 +534,7 @@ async fn fixture_child_acknowledges_eof_even_before_first_runtime_yield() {
                 &BTreeMap::new(),
                 dir.path(),
                 1024,
+                (&CancellationToken::new(), None),
             )
             .unwrap();
             let mut slot = crate::process::ProcessSlot::new(child);
