@@ -58,43 +58,75 @@ pub(crate) fn conservative_balance(evidence: &Value) -> Result<U256> {
 }
 
 pub fn validate_admission_balance(payment: &Value) -> Result<()> {
-    ensure!(
-        payment["ownership_evidence_version"] == 1,
-        "unknown admission ownership evidence version"
-    );
     let slot = payment
         .get("reserve_slot")
         .context("admission reserve slot missing")?;
     let generation = payment
         .get("claim_generation")
         .context("admission claim generation missing")?;
-    match payment["payer_role"].as_str() {
+    validate(
+        payment["ownership_evidence_version"].as_u64(),
+        payment["payer_role"].as_str(),
+        (!slot.is_null())
+            .then(|| slot.as_str().context("invalid reserve slot"))
+            .transpose()?,
+        (!generation.is_null())
+            .then(|| generation.as_u64().context("invalid claim generation"))
+            .transpose()?,
+        payment["amount"]
+            .as_str()
+            .context("admitted amount missing")?,
+        &payment["balance_evidence"],
+    )
+}
+
+impl super::events::ApplicationPayment {
+    pub fn validate_admission_balance(&self) -> Result<()> {
+        validate(
+            Some(self.ownership_evidence_version.into()),
+            Some(&self.payer_role),
+            self.reserve_slot.as_deref(),
+            self.claim_generation,
+            &self.amount,
+            &self.balance_evidence,
+        )
+    }
+}
+
+fn validate(
+    version: Option<u64>,
+    role: Option<&str>,
+    slot: Option<&str>,
+    generation: Option<u64>,
+    amount: &str,
+    evidence: &Value,
+) -> Result<()> {
+    ensure!(
+        version == Some(1),
+        "unknown admission ownership evidence version"
+    );
+    match role {
         Some("READY") => ensure!(
-            matches!(slot.as_str(), Some("small" | "large")) && generation.as_u64().is_some(),
+            matches!(slot, Some("small" | "large")) && generation.is_some(),
             "READY admission lacks exact reserve claim"
         ),
         Some("ACTIVE" | "RETAINED") => ensure!(
-            slot.is_null() && generation.is_null(),
+            slot.is_none() && generation.is_none(),
             "non-reserve admission carries a reserve claim"
         ),
         _ => anyhow::bail!("admission payer role is not payment eligible"),
     }
-    if payment["balance_evidence"]["schema_version"] == 3 {
-        let cost: U256 = payment["amount"]
-            .as_str()
-            .context("admitted amount missing")?
-            .parse()?;
+    let cost: U256 = amount.parse()?;
+    if evidence["schema_version"] == 3 {
         ensure!(cost > U256::ZERO, "zero payment amount");
         return Ok(());
     }
-    let evidence = &payment["balance_evidence"];
     let amount = |value: &Value| -> Result<U256> {
         Ok(value
             .as_str()
             .context("admission accounting amount missing")?
             .parse()?)
     };
-    let cost = amount(&payment["amount"])?;
     let balance = conservative_balance(evidence)?;
     let before = amount(&evidence["reserved_before_atomic"])?;
     let after = amount(&evidence["reserved_after_atomic"])?;

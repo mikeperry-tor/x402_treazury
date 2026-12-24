@@ -1,5 +1,5 @@
 //! Validate case-correlated canonical debit proofs independently of seller claims.
-use super::projection::{CurrentEvent, Scope};
+use super::projection::CurrentEvent;
 use super::*;
 use events::QualificationEvent as Event;
 use std::collections::BTreeMap;
@@ -37,9 +37,10 @@ impl Registry {
         tx.commit()?;
         Ok(())
     }
+    #[cfg(test)]
     pub fn verified_debits(&self, run: &str) -> Result<BTreeMap<String, Value>> {
-        let events = self.current_events(run, Scope::Payments)?;
-        verified(&events)
+        let events = self.current_events(run, super::projection::Scope::Payments)?;
+        Ok(verified(&events)?.proofs)
     }
     pub(super) fn payment_events(&self, run: &str) -> Result<Vec<Value>> {
         self.current_events(run, super::projection::Scope::Payments)?
@@ -48,7 +49,12 @@ impl Registry {
             .collect()
     }
 }
-pub(super) fn verified(rows: &[CurrentEvent]) -> Result<BTreeMap<String, Value>> {
+pub(crate) struct VerifiedPayments {
+    pub proofs: BTreeMap<String, Value>,
+    pub outcomes: BTreeMap<String, String>,
+}
+
+pub(super) fn verified(rows: &[CurrentEvent]) -> Result<VerifiedPayments> {
     let mut payments = BTreeMap::new();
     let mut receipts = BTreeMap::new();
     let mut observed = Vec::new();
@@ -120,7 +126,7 @@ pub(super) fn verified(rows: &[CurrentEvent]) -> Result<BTreeMap<String, Value>>
     for case in incomplete {
         proofs.remove(&case);
     }
-    Ok(proofs
+    let proofs = proofs
         .into_iter()
         .map(|(id, (total, attempts))| {
             (
@@ -128,7 +134,8 @@ pub(super) fn verified(rows: &[CurrentEvent]) -> Result<BTreeMap<String, Value>>
                 json!({"verified_total_atomic":total.to_string(),"attempts":attempts}),
             )
         })
-        .collect())
+        .collect();
+    Ok(VerifiedPayments { proofs, outcomes })
 }
 
 pub(crate) fn by_attempt<'a>(

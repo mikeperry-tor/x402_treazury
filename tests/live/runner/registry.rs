@@ -37,7 +37,9 @@ pub(crate) mod projection;
 mod settlement;
 #[cfg(test)]
 pub use cases::Outcome;
+#[cfg(test)]
 pub(crate) use settlement::outcomes;
+pub(crate) use debits::VerifiedPayments;
 pub(crate) use debits::by_attempt;
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -490,16 +492,6 @@ impl Registry {
             Some(id) => self.pins(id)?.catalogs.is_some(),
             None => false,
         };
-        use decisions::Application;
-        let (application_evidence,application) = if execution_available {
-            let run = run.context("run missing")?;
-            match self.verified_debits(run).and_then(|debits|self.application_observation(run, &debits)) {
-                Ok((value,count,_)) => (value,Application::Verified(count)),
-                Err(error) => (json!({"status":"invalid_or_incomplete","reason":error.to_string()}),Application::Invalid),
-            }
-        } else {
-            (Value::Null,Application::Unavailable)
-        };
         let managed = run
             .map(|id| {
                 self.observed_manifest(id)
@@ -526,9 +518,9 @@ impl Registry {
                 ),
             };
         let funding_jobs_reserved = funding_usage(&self.db)?;
-        let mut report = json!({"funding_jobs_reserved":funding_jobs_reserved,"version":2,"authorization":auth,"api_reserved_atomic":consumed,"total_test_budget_atomic":ceiling,"test_budget_used_atomic":used,"new_job_ceiling":job_ceiling,"test_budget_remaining_atomic":u64::try_from(ceiling)?.checked_sub(used).context("registry test-budget integrity failure")?,"cases":rows,"pin_revisions":revisions,"execution_available":execution_available,"runtime_events":runtime_events,"application_evidence":application_evidence,"qualification_scope":qualification_scope,"tor_isolation":"not_qualified","funding_permits_available":funding_permits_available,"baseline":"immutable private evidence; live reconciliation required","next_step":next_step});
+        let mut report = json!({"funding_jobs_reserved":funding_jobs_reserved,"version":2,"authorization":auth,"api_reserved_atomic":consumed,"total_test_budget_atomic":ceiling,"test_budget_used_atomic":used,"new_job_ceiling":job_ceiling,"test_budget_remaining_atomic":u64::try_from(ceiling)?.checked_sub(used).context("registry test-budget integrity failure")?,"cases":rows,"pin_revisions":revisions,"execution_available":execution_available,"runtime_events":runtime_events,"application_evidence":Value::Null,"qualification_scope":qualification_scope,"tor_isolation":"not_qualified","funding_permits_available":funding_permits_available,"baseline":"immutable private evidence; live reconciliation required","next_step":next_step});
         if let Some(run) = run {
-            self.append_run_report_sections(run, &mut report,application)?;
+            self.append_run_report_sections(run, &mut report, execution_available)?;
             report["summary"] = serde_json::to_value(crate::report_model::build(
                 &self.observed_manifest(run)?,
                 &self.pins(run)?.resolved_config,
@@ -596,33 +588,54 @@ impl Registry {
         }).collect()
     }
 
-    fn append_run_report_sections(&self, run: &str, report: &mut Value,application:decisions::Application) -> Result<()> {
+    fn append_run_report_sections(&self, run: &str, report: &mut Value, execution_available: bool) -> Result<()> {
         report["treasury_accounting"] = self.accounting_report(run)?;
         report["catalog_stages"] =
             crate::catalog_stages::report(&self.pins(run)?, &self.observed_manifest(run)?)?;
         let manifest=self.observed_manifest(run)?;
-        let debits=self.verified_debits(run);
+        use decisions::Application;
+        let mut records = Vec::new();
+        let verified = self.current_events(run, projection::Scope::Payments).and_then(|rows| {
+            records = rows;
+            debits::verified(&records)
+        });
+        let application = if execution_available {
+            let observation = verified.as_ref().map_err(|error| anyhow::anyhow!("{error}"))
+                .and_then(|payments| self.read_application(run, records, &payments.proofs));
+            match observation {
+                Ok((value, count, _)) => {
+                    report["application_evidence"] = value;
+                    Application::Verified(count)
+                }
+                Err(error) => {
+                    report["application_evidence"] = json!({"status":"invalid_or_incomplete","reason":error.to_string()});
+                    Application::Invalid
+                }
+            }
+        } else {
+            Application::Unavailable
+        };
         let cases:Vec<projection::CaseRow>=x402_treazury::config_io::decode_json(&report["cases"])?;
         let events=report["runtime_events"].as_array().context("missing runtime evidence")?;
-        let decisions=self.evaluate_scenarios(&manifest,&cases,events,application,debits.as_ref())?;
-        report["canonical_api_debits"]=match &debits {
-            Ok(proofs)=>json!({"status":"validated","cases":proofs.iter().map(|(id,p)|(id,p["verified_total_atomic"].clone())).collect::<std::collections::BTreeMap<_,_>>()}),
+        let decisions=self.evaluate_scenarios(&manifest,&cases,events,application,verified.as_ref())?;
+        report["canonical_api_debits"]=match &verified {
+            Ok(payments)=>json!({"status":"validated","cases":payments.proofs.iter().map(|(id,p)|(id,p["verified_total_atomic"].clone())).collect::<std::collections::BTreeMap<_,_>>()}),
             Err(_)=>json!({"status":"invalid_or_incomplete","cases":{}}),
         };
         decisions.render(report)?;
         report["fee_observations"]=crate::fees::report(report)?;
         Ok(())
     }
-    fn evaluate_scenarios(&self,m:&Manifest,cases:&[projection::CaseRow],events:&[Value],application:decisions::Application,debits:Result<&std::collections::BTreeMap<String,Value>,&anyhow::Error>)->Result<decisions::Scenarios>{
+    fn evaluate_scenarios(&self,m:&Manifest,cases:&[projection::CaseRow],events:&[Value],application:decisions::Application,payments:Result<&VerifiedPayments,&anyhow::Error>)->Result<decisions::Scenarios>{
         use decisions::{Section,Scenarios};
         let provider=crate::semantics::assess(self,m,cases)?;
         let claims=match application{decisions::Application::Verified(n)=>Some(n),_=>None};
         let help=crate::help::assess(m,events,claims)?;
-        let reliability=crate::reliability::assess(m,cases,events,&provider,debits.ok()).unwrap_or_else(Section::invalid);
-        let (rotation,generations)=debits.map_err(|e|anyhow::anyhow!("{e}"))
+        let reliability=crate::reliability::assess(m,cases,events,&provider,payments.ok().map(|p| &p.proofs)).unwrap_or_else(Section::invalid);
+        let (rotation,generations)=payments.map_err(|e|anyhow::anyhow!("{e}"))
             .and_then(|proofs|crate::rotation_report::assess(self,m,events,cases,proofs))
             .unwrap_or_else(|error|(Section::invalid(error),Default::default()));
-        let concurrency=crate::concurrency::assess(m,&self.pins(&m.run_id)?.resolved_config,events,!matches!(application,decisions::Application::Invalid)).unwrap_or_else(Section::invalid);
+        let concurrency=crate::concurrency::assess(m,&self.pins(&m.run_id)?.resolved_config,events,payments.ok().filter(|_| !matches!(application,decisions::Application::Invalid)).map(|p| &p.outcomes)).unwrap_or_else(Section::invalid);
         Ok(Scenarios{provider,help,reliability,rotation,generations,concurrency})
     }
 }
