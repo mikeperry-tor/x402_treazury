@@ -83,6 +83,11 @@ MCP and application intervals. For reliability, only samples in the
 prerequisite phase need to pass. Later samples can depend on earlier ones.
 Rotation and lifecycle phases require a passing report.
 
+The manifest records `phases[].required` and `catalog.record_live_discovery`
+as metadata. Setting `required = false` leaves the phase in the overall
+qualification result. Preparation still captures catalogs when
+`record_live_discovery = false`.
+
 ## Offers and fees
 
 Single-run reports emit `fee_observations` recording challenge offers, admitted
