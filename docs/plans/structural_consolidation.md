@@ -2,8 +2,9 @@
 
 **Status** - In progress on `structural_consolidation`, branched from
 `deadcode_pruning` at `508f97c8`. Slices A, B and C passed integration
-review. D1 and D2 passed implementation review. D3 and D4 are blocked
-on review decisions. The D commits below are provisional until ID.
+review. D1 and D2 passed implementation review. D3 and D4 continue in two
+user-approved consolidation slices.
+The D commits below are provisional until ID.
 
 The starting baseline for this plan is
 `5b6b64381bc6a501bb15076782f183b22d32c867` (following retirement of the dead
@@ -66,29 +67,20 @@ handoff.
 | [D1](#d1-shared-qualification-contract-and-host-predicate) | Shared `QualificationContract`, `HostPolicy::allows_address`, env list | `40d71301`, `34f9af95`, `83cc6dad`, `d2dac308` | Clippy, 304 library, 336 integration passes and 290 runner passes after port checks | Reviewed owned Tor ports and child mode | Done |
 | [D2a](#d2-typed-qualification-events-and-lifecycle-snapshots) | Typed registry queries, Store output and archive adapter | `cf84322d`, `937d02eb`, `a41cfa28`, `681d3321`, `a025b178`, `6a6ee92e` | Clippy, 106 library and 291 runner passes | Reviewed event shapes, claim ownership, verified attempts and nonce conflicts | Done |
 | [D2b](#d2-typed-qualification-events-and-lifecycle-snapshots) | Typed lifecycle consumers and continuity checks | `4bce0479`, `4e55ceea` | Clippy, 106 library and 292 runner passes | Reviewed missing health, changed bindings and restart continuity | Done |
-| [D3](#d3-deterministic-event-projection-and-controller-split) | Transactional dispatch and settlement checks | `5ef91a37`, `bee27b33`, `233293b5` | Clippy and 297 runner passes. Controller start scored 4 cognitive and 28 cyclomatic | Three rounds covered atomic reservations, restart order and polling. Decision pending on JSON consumers | Blocked |
-| [D4](#d4-content-bound-execution-and-unified-tor-auditing) | Child connection, frozen inputs, executable checks, Tor identities and interval seals | `f27ec520`, `59e3c99d`, `fec6cca4`, `f5559ca0`, `d151302a`, `20d19e33`, `50666616`, `3de0f245` | Clippy, 225 library, one failover, 299 runner and 45 focused Tor passes. See `target/structural-seal*-*.log` | Reviewed contention, aliases, launch windows, control log privacy, early EOF and diagnostics. Decisions pending on cancellation before admission and on observer failure | Blocked |
-| ID | Final integration boundary D (D1 through D4) | Pending | Ordered `make check` stages and complexity | Pre-squash and post-squash | Pending |
+| [D3](#d3-deterministic-event-projection-and-controller-split) | Transactional dispatch and settlement checks | `5ef91a37`, `bee27b33`, `233293b5` | Clippy and 297 runner passes. Controller start scored 4 cognitive and 28 cyclomatic | Three rounds covered atomic reservations, restart order and polling. Continue with D3a | In progress |
+| [D4](#d4-content-bound-execution-and-unified-tor-auditing) | Child connection, frozen inputs, executable checks, Tor identities and interval seals | `f27ec520`, `59e3c99d`, `fec6cca4`, `f5559ca0`, `d151302a`, `20d19e33`, `50666616`, `3de0f245` | Clippy, 225 library, one failover, 299 runner and 45 focused Tor passes. See `target/structural-seal*-*.log` | Reviewed contention, aliases, launch windows, control log privacy, early EOF and diagnostics. Continue with D4a | In progress |
+| [D3a](#d3a-typed-qualification-decisions) | Typed decisions and polling | Pending | Clippy, integration_preparation, complexity | Design reviewed | In progress |
+| [D4a](#d4a-cancellation-and-admission) | Start transaction, launches and fault notification | Pending | Clippy, integration_preparation, failover and complexity | Design reviewed | Pending |
+| ID | Final integration boundary D (D1 through D4a) | Pending | Ordered `make check` stages and complexity | Pre-squash and post-squash | Pending |
 | F | Whole-branch combined review (`c074f313..HEAD`) | Pending | Full `make check COMPLEXITY_BASE_REF=c074f313` | Whole-changeset review | Pending |
 | [S](#pre-merge-branch-squash-mapping) | Authorized pre-merge squash of superseded `fix(...)` commits | Pending | Tree parity (`git diff` empty) and invalidated checks | Post-squash review | Pending |
 | C | Remove completed plan and review final plan-free branch | Pending | Links, anchors, `git diff --check` | Cleanup review | Pending |
 
 #### Open findings and next action
 
-- **D3** - Three rounds reached the [review limit](../workflows/review.md#convergence-limits-and-combined-diff-exceptions).
-  The user decision concerns typed scenario, resumption and summary results.
-  Some decisions still read JSON. Exercise the production wait loop and
-  reservation recheck after a change in evidence.
-- **D4** - Three launch review rounds reached the same limit. Cancellation
-  during initial verification can consume the one execution start before
-  launch fails. Await a decision on checking cancellation inside the start
-  transaction and verifying that the run remains unstarted.
-- **D4 observer** - The third interval review found that blocked or failed
-  stderr writes can prevent cancellation after control evidence loss.
-  Await a decision on cancelling before best-effort diagnostics in the
-  observer and signal handlers, including a failed-write regression.
-- **Next action** - Resolve the review escalations before ID. Leave all fixups
-  separate for boundary review. Review standalone fixes since `5b6b6438`.
+- **Next action** - Complete D3a and D4a with fresh implementation reviews.
+  The user authorized both designs after three review rounds exposed split
+  decision and cancellation paths. Retain fixups until ID.
 - **B1** - Payment and relay decisions share typed exchange facts.
   Original diagnostics and acquisition errors retain internal `anyhow`
   values to preserve source details. This differs from the edge-only target.
@@ -854,6 +846,39 @@ consolidated and validation stays fast:
   mixed Tor interval artifacts in `tor/archive_category_tests.rs` (no Tor
   subprocess), Tor archive and routed-destination tests (including Lonestar
   rates), and `integration_preparation` full pass.
+
+#### D3a. Typed qualification decisions
+
+The original projection still read rendered status fields. Produce typed
+outcomes at each evaluator and share them across reservation, polling,
+resumption, execution summaries and report rendering. Preserve report formats
+and readable invalid archive sections. Use one ordered restart transcript.
+Distinguish verified rotation generation from case success and reliability
+samples from group outcomes. Retain incomplete evidence ahead of observed
+failure for the final exit code. Keep waiting for settlement independent of
+unrelated failed cases.
+
+Test the production polling path over successive observations. Change evidence
+after readiness and verify that reservation rechecks it without consuming
+budget or dispatching. Verify original deadlines, eligibility and report parity.
+
+#### D4a. Cancellation and admission
+
+Initial verification could consume the single start after cancellation.
+Diagnostics could also delay cancellation on evidence loss. Check the stop
+token inside the start transaction before inserting the start. Preserve every
+admitted start and all accepted work. Check the applicable deadline and
+cancellation after executable verification and immediately before spawning,
+including confinement and receipt observers. Notify the supervisor before
+best-effort diagnostics and release capture locks before writing.
+
+Test cancellation before admission and after hashing, a failed diagnostic
+writer, and preservation of accepted starts. An unstarted registry entry does
+not authorize reuse of an existing Tor evidence directory.
+
+Both slices retain their parent phase checks, complexity comparisons,
+financial and network invariants and owning integration guides. Run fresh
+implementation reviews before the combined boundary review.
 
 ## Pre-merge branch squash mapping
 
