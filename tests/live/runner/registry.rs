@@ -135,6 +135,7 @@ impl Registry {
         files::create_file(&root.join("registry.sqlite"))?.sync_all()?;
         let lock = files::lock(&root.join("owner.lock"))?;
         let mut db = sqlite::open_exclusive(&root.join("registry.sqlite"), StrictPrivateDir, &lock)?;
+        db.busy_timeout(x402_treazury::qualification::REGISTRY_BUSY_TIMEOUT)?;
         db.execute_batch(
             "PRAGMA synchronous=FULL; PRAGMA journal_mode=DELETE; PRAGMA foreign_keys=ON;",
         )?;
@@ -179,6 +180,7 @@ impl Registry {
         } else {
             drop(readonly);
             let db = sqlite::open_exclusive(&root.join("registry.sqlite"), StrictPrivateDir, &lock)?;
+            db.busy_timeout(x402_treazury::qualification::REGISTRY_BUSY_TIMEOUT)?;
             (db, None)
         };
         // Establish the drop order before any fallible checks, keeping the
@@ -407,7 +409,7 @@ impl Registry {
     pub fn pins(&self, run: &str) -> Result<Pins> {
         Ok(self.pins_with_digest(run)?.0)
     }
-    fn pins_with_digest(&self, run: &str) -> Result<(Pins, String)> {
+    pub(crate) fn pins_with_digest(&self, run: &str) -> Result<(Pins, String)> {
         let (raw, digest): (String, String) = self.db.query_row(
             &format!("SELECT {},digest FROM pins WHERE run=?1 ORDER BY revision DESC LIMIT 1", document_column("payload")),
             [run],
