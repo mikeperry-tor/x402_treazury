@@ -1511,10 +1511,10 @@ fn readonly_open_and_baseline_capture_recover_hot_rollback_journals_privately() 
         .collect::<anyhow::Result<_>>()?;
     let owner = files::lock(&wallet_copy.join("owner.lock"))?;
     let snapshot =
-        x402_treazury::rotation::store::qualification_state_owned(&wallet_copy, &owner)?;
+        x402_treazury::rotation::store::qualification_state_owned(&wallet_copy,&owner,x402_treazury::rotation::store::ExpectedIdentity::Unbound)?;
     assert_eq!(snapshot["treasury_status"]["treasury_id"], f.auth.treasury_id);
     assert_eq!(
-        x402_treazury::rotation::store::status_owned(&wallet_copy, &owner)?.treasury_id,
+        x402_treazury::rotation::store::status_owned(&wallet_copy,&owner,x402_treazury::rotation::store::ExpectedIdentity::Unbound)?.treasury_id,
         f.auth.treasury_id
     );
     drop(owner);

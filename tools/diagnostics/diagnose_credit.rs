@@ -45,7 +45,7 @@ async fn main() -> std::process::ExitCode {
 async fn run() -> Result<()> {
     let args = Args::parse();
     network::install(NetworkPolicy::load(&args.network_config)?)?;
-    let state = store::status(&args.state_dir)?;
+    let state = store::status(&args.state_dir, store::ExpectedIdentity::Unbound)?;
     anyhow::ensure!(!state.pools.is_empty(), "no pools");
     let urls = if let Some(primary) = args.rpc_url {
         std::iter::once(primary)

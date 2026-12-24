@@ -62,7 +62,7 @@ pub(super) async fn perform(
     let job = job_id.as_str();
     let mut progress = Instant::now() - Duration::from_secs(15);
     let observed = loop {
-        let snapshot = rotation::snapshot(state).await?;
+        let snapshot = rotation::snapshot(state,&m.treasury_id).await?;
         match evaluate_checkpoint(&snapshot, pool, job, checkpoint)? {
             CheckpointState::Observed => break snapshot,
             CheckpointState::Missed(funding) => {
@@ -103,7 +103,7 @@ pub(super) async fn perform(
         closed["complete"] == true,
         "restart stopped after incomplete application cleanup"
     );
-    let drained = rotation::snapshot(state).await?;
+    let drained = rotation::snapshot(state,&m.treasury_id).await?;
     restart::continuity(&observed, &drained, &drained, pool, job, checkpoint)?;
     registry.event(
         &m.run_id,
@@ -126,7 +126,7 @@ pub(super) async fn perform(
         wait.stop,
     )
     .await?;
-    let reopened = rotation::snapshot(state).await?;
+    let reopened = rotation::snapshot(state,&m.treasury_id).await?;
     let continuity = restart::continuity(&observed, &drained, &reopened, pool, job, checkpoint)?;
     registry.event(&m.run_id, "restart_completed", &json!({"phase":phase.id,"round":0,
         "previous_binding":previous,"binding":application.current.binding,"state":reopened,"continuity":continuity}), now()?)?;

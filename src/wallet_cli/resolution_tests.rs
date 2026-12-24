@@ -4,7 +4,7 @@ use std::{path::Path, process::Command as ProcessCommand};
 
 fn command_value(command: Command) -> Value {
     match command {
-        Command::Preview { meta_config } => json!({"kind":"preview","config":meta_config}),
+        Command::Preview { meta_config } => json!({"kind":"preview","config":meta_config.path}),
         Command::Rename {
             state_dir,
             key_file,
@@ -14,19 +14,21 @@ fn command_value(command: Command) -> Value {
         } => {
             json!({"kind":"rename","state":state_dir,"key":key_file,"id":treasury_id,"old":old,"new":new})
         }
-        Command::Bootstrap { meta_config } => json!({"kind":"bootstrap","config":meta_config}),
+        Command::Bootstrap { meta_config } => json!({"kind":"bootstrap","config":meta_config.path}),
         Command::Sync {
             meta_config,
             qualification_parent_stdin,
-        } => json!({"kind":"sync","config":meta_config,"parent_stdin":qualification_parent_stdin}),
+        } => {
+            json!({"kind":"sync","config":meta_config.path,"parent_stdin":qualification_parent_stdin})
+        }
         Command::Reconcile {
             meta_config,
             operation_id,
             rebroadcast,
         } => {
-            json!({"kind":"reconcile","config":meta_config,"operation":operation_id,"rebroadcast":rebroadcast})
+            json!({"kind":"reconcile","config":meta_config.path,"operation":operation_id,"rebroadcast":rebroadcast})
         }
-        Command::Recover { meta_config } => json!({"kind":"recover","config":meta_config}),
+        Command::Recover { meta_config } => json!({"kind":"recover","config":meta_config.path}),
         Command::OfflineRecovery {
             meta_config,
             operation_id,
@@ -39,7 +41,7 @@ fn command_value(command: Command) -> Value {
         Command::RecoverExpired {
             meta_config,
             operation_id,
-        } => json!({"kind":"recover-expired","config":meta_config,"operation":operation_id}),
+        } => json!({"kind":"recover-expired","config":meta_config.path,"operation":operation_id}),
         Command::Init {
             state_dir,
             key_file,
@@ -690,7 +692,7 @@ fn administrative_identity_resolution_preserves_saved_state_and_optional_asserti
 }
 
 #[test]
-fn external_policy_replaces_embedded_network_and_survives_wallet_reloads() {
+fn external_policy_replaces_embedded_network_for_wallet_commands() {
     let dir = tempfile::tempdir().unwrap();
     // The authored Tor policy cannot be used as written. The external default
     // policy replaces it wholly, rather than retaining its mode or timeout.
@@ -745,7 +747,7 @@ fn external_policy_replaces_embedded_network_and_survives_wallet_reloads() {
             false,
             true,
         );
-        // Each helper has reloaded and installed the replacement before trying
+        // Each online command installs the replacement before trying
         // to inspect the absent treasury; no network or financial work starts.
         assert_eq!(executed["error_category"], "io:NotFound", "{executed}");
         assert_eq!(executed["default_install"], "ok");
@@ -803,7 +805,9 @@ fn release_reserve_authenticates_state_without_loading_network_or_funding() {
     let executed = run();
     assert_eq!(executed["result"]["ok"]["executed"], true);
     assert_eq!(executed["default_install"], "ok");
-    let status = crate::rotation::store::status(&state).unwrap();
+    let status =
+        crate::rotation::store::status(&state, crate::rotation::store::ExpectedIdentity::Unbound)
+            .unwrap();
     assert_eq!(status.snapshot_revision, 1);
     assert_eq!(status.funding_jobs.len(), 1);
     assert!(status.treasury_operations.is_empty());
@@ -932,5 +936,81 @@ fn supervised_sync_refuses_external_policy_before_reading_files_or_installing() 
         "supervised wallet sync requires the network policy in its deployment configuration"
     );
     assert_eq!(result["default_install"], "ok");
+    assert!(!dir.path().join("absent").exists());
+}
+
+#[test]
+fn explicit_birthday_ignores_serving_and_network_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    config(dir.path(), "[servers_extra]\ninvalid=42");
+    let result = resolved(
+        dir.path(),
+        &[
+            "init",
+            "--birthday",
+            "1",
+            "--config",
+            "deployment.toml",
+            "--network-config",
+            "missing.toml",
+        ],
+    );
+    assert_eq!(result["ok"]["birthday"], 1, "{result}");
+    assert!(result["ok"]["indexer"].is_null());
+    assert!(!dir.path().join("absent").exists());
+}
+
+#[tokio::test]
+async fn only_missing_keys_allow_metadata_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let key = dir.path().join("key");
+    drop(crate::rotation::store::Store::create(&state, &key, 1, b"invalid SDK snapshot").unwrap());
+    show_status(state.clone(), dir.path().join("absent"), None, false)
+        .await
+        .unwrap();
+    assert!(
+        show_status(state.clone(), key.clone(), None, false)
+            .await
+            .is_err()
+    );
+    std::fs::write(&key, [42; 32]).unwrap();
+    assert!(
+        show_status(state.clone(), key.clone(), None, false)
+            .await
+            .is_err()
+    );
+    show_status(state, key, None, true).await.unwrap();
+}
+
+#[tokio::test]
+async fn recovery_uses_the_resolved_deployment_after_the_file_changes() {
+    if crate::test_log_capture::run_in_child(
+        "wallet_cli::resolution_tests::recovery_uses_the_resolved_deployment_after_the_file_changes",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("deployment.toml");
+    std::fs::write(&path,"version=1\n[treasury]\nstate_dir='absent'\n[servers.api]\nlisten='broken'\nsources=42\n[sources.api]\nsend_tools=42\n").unwrap();
+    let args =
+        WalletArgs::try_parse_from(["wallet", "recover", "--config", path.to_str().unwrap()])
+            .unwrap();
+    let Command::Recover { meta_config } = resolve_args(args).unwrap() else {
+        panic!("expected online recovery")
+    };
+    std::fs::write(&path, "invalid = [").unwrap();
+    let error = recover_funding(
+        meta_config.value,
+        crate::rotation::store::TreasuryNetwork::Mainnet,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        error
+            .downcast_ref::<std::io::Error>()
+            .map(std::io::Error::kind),
+        Some(std::io::ErrorKind::NotFound)
+    );
     assert!(!dir.path().join("absent").exists());
 }

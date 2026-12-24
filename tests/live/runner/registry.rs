@@ -117,11 +117,7 @@ impl Registry {
         if root.try_exists()? || root.is_symlink() {
             let mut registry = Self::open(state, false)?;
             let treasury_lock = files::lock(&state.join("owner.lock"))?;
-            ensure!(
-                x402_treazury::rotation::store::status_owned(state, &treasury_lock)?.treasury_id
-                    == auth.treasury_id,
-                "current treasury differs from registry authority"
-            );
+            x402_treazury::rotation::store::status_owned(state,&treasury_lock,x402_treazury::rotation::store::ExpectedIdentity::MustMatch(&auth.treasury_id))?;
             registry.add_authorization(auth, now)?;
             return Ok(registry);
         }

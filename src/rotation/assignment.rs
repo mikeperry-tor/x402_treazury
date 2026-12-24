@@ -109,7 +109,7 @@ pub struct Resolution {
     pub bootstrap: Option<BootstrapPolicy>,
 }
 impl Scope {
-    fn identity(self, server: &str, source: &str) -> String {
+    pub(crate) fn identity(self, server: &str, source: &str) -> String {
         // Binding names use a length prefix, so (a_b,c) and (a,b_c) cannot collide.
         // Never include template contents, template name, file path or ordering.
         match self {
@@ -154,6 +154,15 @@ pub(crate) fn managed_profiles(config: &MetaConfig) -> BTreeMap<String, &WalletC
     names
 }
 
+pub(crate) fn validate_explicit_names(wallets: &BTreeMap<String, WalletConfig>) -> Result<()> {
+    for name in wallets.keys() {
+        ensure!(
+            !name.starts_with(AUTO_PREFIX),
+            "wallet name prefix {AUTO_PREFIX} is reserved for automatic pools"
+        );
+    }
+    Ok(())
+}
 pub fn resolve(config: &MetaConfig) -> Result<Resolution> {
     config.validate_identifiers()?;
     resolve_with_bindings(
@@ -166,12 +175,7 @@ pub(crate) fn resolve_with_bindings(
     config: &MetaConfig,
     source_bindings: crate::deployment::routing::EffectiveBindings,
 ) -> Result<Resolution> {
-    for name in config.wallets.keys() {
-        ensure!(
-            !name.starts_with(AUTO_PREFIX),
-            "wallet name prefix {AUTO_PREFIX} is reserved for automatic pools"
-        );
-    }
+    validate_explicit_names(&config.wallets)?;
     for (name, template) in &config.wallet_templates {
         ensure!(
             template.managed(),

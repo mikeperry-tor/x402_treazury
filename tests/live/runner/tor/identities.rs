@@ -23,7 +23,7 @@ pub fn for_interval(
     for_interval_status(
         m,
         snapshot,
-        &store::status(state)?,
+        &store::status(state,x402_treazury::rotation::store::ExpectedIdentity::MustMatch(&m.treasury_id))?,
         lookup,
         payments,
         fetched,
@@ -137,7 +137,7 @@ fn discovery_catalogs(m: &Manifest, snapshot: &Value, fetched: bool) -> Result<I
 /// In a keyless session their presence is explanatory, never permission to use them.
 #[cfg(test)]
 pub fn unsigned_map(m: &Manifest, snapshot: &Value, state: &std::path::Path) -> Result<Identities> {
-    unsigned_map_catalogs(m, snapshot, &store::status(state)?, true)
+    unsigned_map_catalogs(m, snapshot, &store::status(state,x402_treazury::rotation::store::ExpectedIdentity::MustMatch(&m.treasury_id))?, true)
 }
 fn unsigned_map_catalogs(
     m: &Manifest,

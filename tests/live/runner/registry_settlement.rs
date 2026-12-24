@@ -32,8 +32,8 @@ impl Registry {
             .then(|| files::lock(&state.join("owner.lock")))
             .transpose()?;
         let snapshot = match owner.as_ref() {
-            Some(owner) => x402_treazury::rotation::store::qualification_state_owned(state, owner)?,
-            None => x402_treazury::rotation::store::qualification_state(state)?,
+            Some(owner) => x402_treazury::rotation::store::qualification_state_owned(state, owner, x402_treazury::rotation::store::ExpectedIdentity::MustMatch(&self.manifest(run)?.treasury_id))?,
+            None => x402_treazury::rotation::store::qualification_state(state, x402_treazury::rotation::store::ExpectedIdentity::MustMatch(&self.manifest(run)?.treasury_id))?,
         };
         self.apply_settlement(run, &snapshot, owner_closed)
     }

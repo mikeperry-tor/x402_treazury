@@ -103,9 +103,9 @@ fn unsupported_schema_boundaries_reject_without_mutating_accepted_work() {
             "owner rejection changed state directory entries: {:?}",
             after_owner.keys().collect::<Vec<_>>()
         );
-        assert!(status(&state).is_err());
+        assert!(status(&state, crate::rotation::store::ExpectedIdentity::Unbound).is_err());
         assert!(treasury_id(&state).is_err());
-        assert!(static_ownership(&state).is_err());
+        assert!(static_ownership(&state, ExpectedIdentity::Unbound).is_err());
         assert!(inspect_wallet_snapshot(&state, &dir.path().join("key"), Some(&id)).is_err());
         let after = contents();
         // Live read-only WAL readers may create SQLite coordination files.
@@ -165,6 +165,13 @@ fn invalid_or_ambiguous_runtime_identity_is_rejected_without_repair() {
         let dir = tempfile::tempdir().unwrap();
         let store = populated(dir.path());
         let id = store.id().to_owned();
+        if statement.starts_with("INSERT") {
+            assert!(store.db.execute_batch(statement).is_err());
+            store
+                .db
+                .execute_batch("DROP TRIGGER instance_singleton")
+                .unwrap();
+        }
         store.db.execute_batch(statement).unwrap();
         assert!(store.qualification_lifecycle().is_err());
         assert!(store.qualification_state().is_err());
@@ -173,11 +180,27 @@ fn invalid_or_ambiguous_runtime_identity_is_rejected_without_repair() {
         let state = dir.path().join("state");
         let before = fs::read(state.join("state.sqlite")).unwrap();
         assert!(treasury_id(&state).is_err());
-        assert!(static_ownership(&state).is_err());
-        assert!(status(&state).is_err());
-        assert!(preview_status(&state, None).is_err());
-        assert!(qualification_state(&state).is_err());
-        assert!(inspect_wallet_snapshot(&state, &dir.path().join("key"), None).is_err());
+        for expected in [ExpectedIdentity::Unbound, ExpectedIdentity::MustMatch(&id)] {
+            assert!(static_ownership(&state, expected).is_err());
+            assert!(status(&state, expected).is_err());
+            assert!(qualification_state(&state, expected).is_err());
+        }
+        for expected in [None, Some(id.as_str())] {
+            let key = dir.path().join("key");
+            assert!(inspect_wallet_snapshot(&state, &key, expected).is_err());
+            assert!(inspect_note_snapshot(&state, &key, expected).is_err());
+            assert!(direct_operation_owners(&state, expected).is_err());
+        }
+        let owner = crate::private_fs::ExclusiveLock::acquire(
+            private_file(&state.join("owner.lock"), false).unwrap(),
+            "treasury",
+        )
+        .unwrap();
+        for expected in [ExpectedIdentity::Unbound, ExpectedIdentity::MustMatch(&id)] {
+            assert!(status_owned(&state, &owner, expected).is_err());
+            assert!(qualification_state_owned(&state, &owner, expected).is_err());
+        }
+        drop(owner);
         assert!(Store::open(&state, &dir.path().join("key"), &id).is_err());
         assert_eq!(fs::read(state.join("state.sqlite")).unwrap(), before);
     }
@@ -879,4 +902,39 @@ fn obsolete_capacity_metadata_is_optional_and_never_rewritten() {
         Store::open(&dir.path().join("state"), &dir.path().join("key"), &id).unwrap();
     reopened.publish_scoped_evidence(&pool, view()).unwrap();
     assert_eq!(reopened.status().unwrap().state_schema_version, 23);
+}
+
+#[test]
+fn legacy_singleton_is_inspectable_and_protected_on_writable_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let key = dir.path().join("key");
+    let store = populated(dir.path());
+    let id = store.id().to_owned();
+    store
+        .db
+        .execute_batch("DROP TRIGGER instance_singleton")
+        .unwrap();
+    drop(store);
+    let before = fs::read(state.join("state.sqlite")).unwrap();
+    let wrong = ExpectedIdentity::MustMatch("different");
+    assert!(static_ownership(&state, wrong).is_err());
+    assert!(status(&state, wrong).is_err());
+    assert!(qualification_state(&state, wrong).is_err());
+    assert_eq!(
+        status(&state, ExpectedIdentity::MustMatch(&id))
+            .unwrap()
+            .treasury_id,
+        id
+    );
+    assert!(fs::read(state.join("state.sqlite")).unwrap() == before);
+    let store = Store::open(&state, &key, &id).unwrap();
+    assert!(store.db.execute_batch("INSERT INTO instance SELECT '00000000-0000-0000-0000-000000000001',version,birthday,network,account FROM instance").is_err());
+    store
+        .db
+        .execute("UPDATE instance SET id=?1", [Uuid::new_v4().to_string()])
+        .unwrap();
+    assert!(store.status().is_err());
+    assert!(store.qualification_state().is_err());
+    assert!(store.qualification_lifecycle().is_err());
 }

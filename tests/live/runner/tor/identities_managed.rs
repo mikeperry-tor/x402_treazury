@@ -85,7 +85,7 @@ pub fn managed_map(
     lookup: impl Fn(&str) -> Option<String>,
     payments: &[Value],
 ) -> Result<Identities> {
-    managed_map_inner(m, snapshot, &store::status(state)?, lookup, payments, true)
+    managed_map_inner(m, snapshot, &store::status(state,x402_treazury::rotation::store::ExpectedIdentity::MustMatch(&m.treasury_id))?, lookup, payments, true)
 }
 fn validate_assignments(
     m: &Manifest,
@@ -448,7 +448,7 @@ mod tests {
             managed_map_inner(
                 &self.manifest,
                 &self.snapshot,
-                &store::status(&self.state)?,
+                &store::status(&self.state,x402_treazury::rotation::store::ExpectedIdentity::Unbound)?,
                 Self::lookup,
                 payments,
                 fetched,
@@ -504,7 +504,7 @@ mod tests {
     fn managed_mapping_preserves_exact_destinations_and_historical_prohibition() {
         let f = Fixture::new();
         let before =
-            serde_json::to_value(x402_treazury::rotation::store::status(&f.state).unwrap())
+            serde_json::to_value(x402_treazury::rotation::store::status(&f.state,x402_treazury::rotation::store::ExpectedIdentity::Unbound).unwrap())
                 .unwrap();
         let context = NetworkContext::new(NetworkPolicy::default()).unwrap();
         for fetched in [false, true] {
@@ -556,7 +556,7 @@ mod tests {
             assert!(!entry.required && entry.required_targets.is_empty());
         }
         assert_eq!(
-            serde_json::to_value(x402_treazury::rotation::store::status(&f.state).unwrap())
+            serde_json::to_value(x402_treazury::rotation::store::status(&f.state,x402_treazury::rotation::store::ExpectedIdentity::Unbound).unwrap())
                 .unwrap(),
             before
         );
@@ -603,7 +603,7 @@ mod tests {
             let error = managed_map_inner(
                 m,
                 snapshot,
-                &store::status(&f.state).unwrap(),
+                &store::status(&f.state,x402_treazury::rotation::store::ExpectedIdentity::Unbound).unwrap(),
                 Fixture::lookup,
                 std::slice::from_ref(&f.payment),
                 false,
@@ -663,7 +663,7 @@ mod tests {
             &snapshot,
             "selected managed pool missing from resolved execution config",
         );
-        let status = x402_treazury::rotation::store::status(&f.state).unwrap();
+        let status = x402_treazury::rotation::store::status(&f.state,x402_treazury::rotation::store::ExpectedIdentity::Unbound).unwrap();
         let historical = status
             .pools
             .iter()

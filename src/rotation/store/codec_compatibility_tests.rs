@@ -118,7 +118,7 @@ fn independent_v1_snapshot_reopens_and_survives_backup_and_new_write() {
         db.execute("INSERT INTO snapshots VALUES (1,?1)", [RECORDS[0].2])
             .unwrap();
     }
-    let inspected = status(&dir).unwrap();
+    let inspected = status(&dir, crate::rotation::store::ExpectedIdentity::Unbound).unwrap();
     assert_eq!(inspected.treasury_id, ID);
     assert_eq!(inspected.snapshot_revision, 1);
     let installed = |db: &Connection| db.table_exists(None, "reserve_releases").unwrap();

@@ -409,7 +409,11 @@ fn keyed_admission_uses_existing_transaction_and_optional_lifecycle_never_hides_
         [&pool.id],
     )
     .unwrap();
-    let payment = payment_evidence(&tx, "new", store.network).unwrap();
+    let snapshot = || {
+        StoreSnapshot::verified(&tx, store.network, ExpectedIdentity::MustMatch(store.id()))
+            .unwrap()
+    };
+    let payment = payment_evidence(snapshot(), "new").unwrap();
     assert_eq!(payment["attempt_id"], "new");
     assert_eq!(
         payment["lifecycle"]["pools"][0]["reserve_claims"][0]["generation"],
@@ -421,7 +425,7 @@ fn keyed_admission_uses_existing_transaction_and_optional_lifecycle_never_hides_
     );
     tx.execute("UPDATE treasury_operations SET facts='not-json'", [])
         .unwrap();
-    let optional = payment_evidence(&tx, "new", store.network).unwrap();
+    let optional = payment_evidence(snapshot(), "new").unwrap();
     assert_eq!(
         optional["lifecycle"],
         json!({"available":false,"reason":"status_observation_unavailable"})
@@ -431,7 +435,7 @@ fn keyed_admission_uses_existing_transaction_and_optional_lifecycle_never_hides_
     tx.execute("UPDATE payment_attempts SET amount='0' WHERE id='new'", [])
         .unwrap();
     assert!(
-        payment_evidence(&tx, "new", store.network).is_err(),
+        payment_evidence(snapshot(), "new").is_err(),
         "invalid original admission is required even when lifecycle is unavailable"
     );
     drop(tx);
@@ -478,7 +482,12 @@ fn all_collections_use_the_passed_pinned_sql_snapshot_after_another_writer_commi
         change.commit().unwrap();
     }
     assert_eq!(
-        read_lifecycle(&tx, store.network, None).unwrap(),
+        read_lifecycle(
+            StoreSnapshot::verified(&tx, store.network, ExpectedIdentity::MustMatch(store.id()))
+                .unwrap(),
+            None
+        )
+        .unwrap(),
         before,
         "collection reads cannot mix old wallets with new jobs/operations"
     );

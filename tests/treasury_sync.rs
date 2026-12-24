@@ -740,7 +740,12 @@ async fn interrupted_sync_checkpoints_can_resume_and_stop_network_tasks() {
     });
     let observed = tokio::time::timeout(std::time::Duration::from_secs(40), async {
         loop {
-            let observation = status(&dir.path().join("state")).unwrap().sync;
+            let observation = status(
+                &dir.path().join("state"),
+                x402_treazury::rotation::store::ExpectedIdentity::Unbound,
+            )
+            .unwrap()
+            .sync;
             if let Some(observation) = observation
                 && observation.snapshot_revision >= 3
             {
@@ -1080,8 +1085,14 @@ async fn init_discovers_new_birthday_but_never_guesses_for_imports() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let value =
-        serde_json::to_value(x402_treazury::rotation::store::status(&state).unwrap()).unwrap();
+    let value = serde_json::to_value(
+        x402_treazury::rotation::store::status(
+            &state,
+            x402_treazury::rotation::store::ExpectedIdentity::Unbound,
+        )
+        .unwrap(),
+    )
+    .unwrap();
     assert_eq!(value["birthday"], TIP - 100);
     assert_eq!(calls.lock().unwrap().len(), 2);
     let rejected = run(vec![]).output().await.unwrap();
@@ -1141,7 +1152,11 @@ spec="nonexistent.json"
             String::from_utf8_lossy(&output.stderr)
         );
         let value = serde_json::to_value(
-            x402_treazury::rotation::store::status(&dir.path().join("wallet")).unwrap(),
+            x402_treazury::rotation::store::status(
+                &dir.path().join("wallet"),
+                x402_treazury::rotation::store::ExpectedIdentity::Unbound,
+            )
+            .unwrap(),
         )
         .unwrap();
         assert_eq!(value["birthday"], TIP - 100);
@@ -1556,10 +1571,13 @@ async fn sync_cli_reports_failed_stage_without_claiming_completion() {
     assert!(!logs.contains("height="), "{logs}");
     assert!(!logs.contains(SEED));
     assert!(!logs.contains(&endpoint));
-    let saved = x402_treazury::rotation::store::status(&dir.path().join("state"))
-        .unwrap()
-        .sync
-        .unwrap();
+    let saved = x402_treazury::rotation::store::status(
+        &dir.path().join("state"),
+        x402_treazury::rotation::store::ExpectedIdentity::Unbound,
+    )
+    .unwrap()
+    .sync
+    .unwrap();
     assert_eq!(saved.phase, SyncPhase::Offline);
     assert!(saved.height.is_none());
     assert_eq!(
@@ -1842,10 +1860,13 @@ async fn actor_startup_is_finite_and_source_commands_share_its_success_or_failur
         };
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
-                if store::status(&dir.path().join("state"))
-                    .unwrap()
-                    .sync
-                    .is_some_and(|sync| sync.phase == expected)
+                if store::status(
+                    &dir.path().join("state"),
+                    x402_treazury::rotation::store::ExpectedIdentity::Unbound,
+                )
+                .unwrap()
+                .sync
+                .is_some_and(|sync| sync.phase == expected)
                 {
                     break;
                 }
@@ -1854,7 +1875,11 @@ async fn actor_startup_is_finite_and_source_commands_share_its_success_or_failur
         })
         .await
         .unwrap();
-        let before = store::status(&dir.path().join("state")).unwrap();
+        let before = store::status(
+            &dir.path().join("state"),
+            x402_treazury::rotation::store::ExpectedIdentity::Unbound,
+        )
+        .unwrap();
         let count = calls.lock().unwrap().len();
         assert!(count > 0, "fresh startup must attempt discovery");
         for _ in 0..3 {
@@ -1881,7 +1906,11 @@ async fn actor_startup_is_finite_and_source_commands_share_its_success_or_failur
             count,
             "commands must share startup observation or its failure cooldown"
         );
-        let after = store::status(&dir.path().join("state")).unwrap();
+        let after = store::status(
+            &dir.path().join("state"),
+            x402_treazury::rotation::store::ExpectedIdentity::Unbound,
+        )
+        .unwrap();
         assert_eq!(before.snapshot_revision, after.snapshot_revision);
         assert_eq!(
             before.sync.unwrap().checked_at,

@@ -64,7 +64,12 @@ impl RetirementAccounting {
 }
 
 pub(super) fn runtime_status(store: &Store) -> Result<Status> {
-    let mut status = read_status(&store.db, store.network)?;
+    let mut status = StoreSnapshot::verified(
+        &store.db,
+        store.network,
+        ExpectedIdentity::MustMatch(store.id()),
+    )?
+    .status()?;
     enrich_runtime_pools(store, &mut status.pools)?;
     Ok(status)
 }

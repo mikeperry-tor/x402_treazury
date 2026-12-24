@@ -355,8 +355,10 @@ fn unseal(key: &[u8; 32], aad: &str, bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>>
     ))
 }
 fn read_key(path: &Path) -> Result<Zeroizing<[u8; 32]>> {
+    decode_key(crate::private_fs::open_file(path, false)?)
+}
+fn decode_key(mut file: File) -> Result<Zeroizing<[u8; 32]>> {
     use std::io::Read;
-    let mut file = crate::private_fs::open_file(path, false)?;
     let mut key = Zeroizing::new([0u8; 32]);
     file.read_exact(key.as_mut())?;
     let mut extra = [0u8; 1];
@@ -1091,31 +1093,73 @@ fn allocation_jobs(
     }
     Ok(jobs)
 }
-fn inspect_state<T>(dir: &Path, read: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-    directory(dir)?;
-    sqlite::inspect(
-        &dir.join("state.sqlite"),
-        StrictPrivateDir,
-        &dir.join("owner.lock"),
-        read,
-    )
+#[derive(Clone, Copy)]
+pub enum ExpectedIdentity<'a> {
+    MustMatch(&'a str),
+    Unbound,
+}
+impl<'a> From<Option<&'a str>> for ExpectedIdentity<'a> {
+    fn from(value: Option<&'a str>) -> Self {
+        value.map_or(Self::Unbound, Self::MustMatch)
+    }
 }
 
-pub(super) fn inspect_state_owned<T>(
-    dir: &Path,
-    read: impl FnOnce(&Connection) -> Result<T>,
-) -> Result<T> {
-    read(&preflight::snapshot(dir)?.db)
+/// Borrows one existing transaction. Identity verification precedes all financial reads.
+struct StoreSnapshot<'a> {
+    db: &'a Connection,
+    id: String,
+}
+impl<'a> StoreSnapshot<'a> {
+    fn verified(
+        db: &'a Connection,
+        network: TreasuryNetwork,
+        expected: ExpectedIdentity<'_>,
+    ) -> Result<Self> {
+        let id = read_identity(db, network)?;
+        if let ExpectedIdentity::MustMatch(expected) = expected {
+            ensure!(id == expected, "state identity mismatch");
+        }
+        Ok(Self { db, id })
+    }
+    fn open<T>(
+        dir: &Path,
+        expected: ExpectedIdentity<'_>,
+        read: impl FnOnce(StoreSnapshot<'_>) -> Result<T>,
+    ) -> Result<T> {
+        directory(dir)?;
+        sqlite::inspect(
+            &dir.join("state.sqlite"),
+            StrictPrivateDir,
+            &dir.join("owner.lock"),
+            |db| {
+                read(StoreSnapshot::verified(
+                    db,
+                    TreasuryNetwork::Mainnet,
+                    expected,
+                )?)
+            },
+        )
+    }
+    fn open_owned<T>(
+        dir: &Path,
+        _owner: &ExclusiveLock,
+        expected: ExpectedIdentity<'_>,
+        read: impl FnOnce(StoreSnapshot<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let snapshot = preflight::snapshot(dir)?;
+        read(StoreSnapshot::verified(
+            &snapshot.db,
+            TreasuryNetwork::Mainnet,
+            expected,
+        )?)
+    }
+    fn status(self) -> Result<Status> {
+        read_status_with_identity(self.db, self.id)
+    }
 }
 
-/// Runtime identity discovery reads no financial history and grants no spending
-/// authority. Opening the owner still authenticates the encrypted snapshot.
 pub fn treasury_id(dir: &Path) -> Result<String> {
-    inspect_state(dir, read_runtime_identity)
-}
-
-fn read_runtime_identity(db: &Connection) -> Result<String> {
-    read_identity(db, TreasuryNetwork::Mainnet)
+    StoreSnapshot::open(dir, ExpectedIdentity::Unbound, |snapshot| Ok(snapshot.id))
 }
 
 fn read_identity(db: &Connection, expected_network: TreasuryNetwork) -> Result<String> {
@@ -1142,52 +1186,47 @@ fn read_identity(db: &Connection, expected_network: TreasuryNetwork) -> Result<S
 
 /// Identity and managed profile bindings from one coherent read transaction.
 /// Pool names remain reserved even when their financial reports cannot decode.
-pub fn static_ownership(dir: &Path) -> Result<(String, Vec<String>)> {
-    inspect_state(dir, |db| {
-        let id = read_runtime_identity(db)?;
-        let names = db
+pub fn static_ownership(dir: &Path, expected: ExpectedIdentity<'_>) -> Result<Vec<String>> {
+    StoreSnapshot::open(dir, expected, |snapshot| {
+        Ok(snapshot
+            .db
             .prepare("SELECT name FROM pools ORDER BY name")?
             .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<Vec<String>>>()?;
-        Ok((id, names))
+            .collect::<rusqlite::Result<Vec<String>>>()?)
     })
 }
 
-/// Public saved metadata and identity assertion from one read-only snapshot.
-/// This does not authenticate the encrypted wallet.
-pub(crate) fn preview_status(dir: &Path, expected_id: Option<&str>) -> Result<Status> {
-    inspect_state(dir, |db| {
-        let id = read_runtime_identity(db)?;
-        ensure!(
-            expected_id.is_none_or(|expected| expected == id),
-            "state identity mismatch"
-        );
-        read_status_with_identity(db, id)
-    })
+pub fn status(dir: &Path, expected: ExpectedIdentity<'_>) -> Result<Status> {
+    StoreSnapshot::open(dir, expected, |s| s.status())
 }
-
-pub fn status(dir: &Path) -> Result<Status> {
-    inspect_state(dir, |db| read_status(db, TreasuryNetwork::Mainnet))
-}
-pub fn status_owned(dir: &Path, _owner: &crate::private_fs::ExclusiveLock) -> Result<Status> {
-    inspect_state_owned(dir, |db| read_status(db, TreasuryNetwork::Mainnet))
+pub fn status_owned(
+    dir: &Path,
+    owner: &ExclusiveLock,
+    expected: ExpectedIdentity<'_>,
+) -> Result<Status> {
+    StoreSnapshot::open_owned(dir, owner, expected, |s| s.status())
 }
 /// Authenticate one committed wallet snapshot without opening a writable Store.
 pub(crate) fn inspect_wallet_snapshot(
     dir: &Path,
     key_file: &Path,
     expected_id: Option<&str>,
-) -> Result<(Status, Zeroizing<Vec<u8>>)> {
-    let key = read_key(key_file)?;
-    inspect_state(dir, |db| {
-        let id = read_runtime_identity(db)?;
-        ensure!(
-            expected_id.is_none_or(|expected| expected == id),
-            "state identity mismatch"
-        );
+) -> Result<Option<(Status, Zeroizing<Vec<u8>>)>> {
+    let key = match crate::private_fs::open_file(key_file, false) {
+        Ok(file) => decode_key(file)?,
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    StoreSnapshot::open(dir, expected_id.into(), |StoreSnapshot { db, id }| {
         let status = read_status_with_identity(db, id.clone())?;
         let (_, bytes) = read_snapshot(db, &key, &id, TreasuryNetwork::Mainnet)?;
-        Ok((status, bytes))
+        Ok(Some((status, bytes)))
     })
 }
 /// A single authenticated committed SDK snapshot, without financial-history decoding.
@@ -1205,21 +1244,25 @@ pub(crate) fn inspect_note_snapshot(
     expected_id: Option<&str>,
 ) -> Result<InspectedWalletSnapshot> {
     let key = read_key(key_file)?;
-    inspect_state(dir, |db| {
-        let treasury_id = read_runtime_identity(db)?;
-        ensure!(
-            expected_id.is_none_or(|expected| expected == treasury_id),
-            "state identity mismatch"
-        );
-        let (revision, bytes) = read_snapshot(db, &key, &treasury_id, TreasuryNetwork::Mainnet)?;
-        Ok(InspectedWalletSnapshot {
-            treasury_id,
-            revision,
-            bytes,
-        })
-    })
+    StoreSnapshot::open(
+        dir,
+        expected_id.into(),
+        |StoreSnapshot {
+             db,
+             id: treasury_id,
+         }| {
+            let (revision, bytes) =
+                read_snapshot(db, &key, &treasury_id, TreasuryNetwork::Mainnet)?;
+            Ok(InspectedWalletSnapshot {
+                treasury_id,
+                revision,
+                bytes,
+            })
+        },
+    )
 }
 
+#[cfg(test)]
 fn read_status(db: &Connection, expected_network: TreasuryNetwork) -> Result<Status> {
     let id = read_identity(db, expected_network)?;
     read_status_with_identity(db, id)
@@ -1888,9 +1931,8 @@ impl Store {
             // financial commit can dispatch. A crash between databases keeps
             // the case charged, never grants permission to retry it.
             let qualification_deadline = context.record(&qualification::payment_evidence(
-                &tx,
+                StoreSnapshot::verified(&tx, self.network, ExpectedIdentity::MustMatch(&self.id))?,
                 &admission.id,
-                self.network,
             )?)?;
             let clock = super::base::now()?;
             ensure!(

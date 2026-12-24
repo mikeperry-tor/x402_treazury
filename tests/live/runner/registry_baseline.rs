@@ -2,11 +2,8 @@ use super::*;
 use std::collections::BTreeMap;
 pub(super) fn capture(state: &Path, treasury: &str) -> Result<(files::Ownership, Value)> {
     let owner = files::lock(&state.join("owner.lock"))?;
-    let mut snapshot = x402_treazury::rotation::store::qualification_state_owned(state, &owner)?;
-    ensure!(
-        snapshot["treasury_status"]["treasury_id"] == treasury,
-        "authorization treasury does not match existing state"
-    );
+    let mut snapshot = x402_treazury::rotation::store::qualification_state_owned(state, &owner, x402_treazury::rotation::store::ExpectedIdentity::MustMatch(treasury))?;
+
     let mut hashes = BTreeMap::new();
     let mut locks = vec![];
     legacy(state, state, 0, &mut hashes, &mut locks)?;

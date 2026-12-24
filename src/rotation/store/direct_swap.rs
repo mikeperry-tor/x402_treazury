@@ -13,12 +13,7 @@ pub(crate) fn direct_operation_owners(
     if !dir.join("state.sqlite").try_exists()? {
         return Ok(Default::default());
     }
-    inspect_state(dir, |db| {
-        let id = read_runtime_identity(db)?;
-        ensure!(
-            expected_id.is_none_or(|expected| expected == id),
-            "state identity mismatch"
-        );
+    StoreSnapshot::open(dir, expected_id.into(), |StoreSnapshot { db, .. }| {
         let exists: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='direct_operations')",
             [], |row| row.get(0),

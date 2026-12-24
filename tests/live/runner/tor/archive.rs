@@ -77,7 +77,7 @@ pub fn audit_run(state: &Path, run: &str, output: &Path) -> Result<u8> {
         .context("unsupported archived deployment")?;
     let directory = manifest.evidence_dir.join(format!("{run}-tor-run"));
     files::directory(&directory)?;
-    let status = x402_treazury::rotation::store::status_owned(state, &treasury)?;
+    let status = x402_treazury::rotation::store::status_owned(state, &treasury, x402_treazury::rotation::store::ExpectedIdentity::MustMatch(&manifest.treasury_id))?;
     let scope_path = directory.join("session-scope.json");
     if scope_path.try_exists()? || scope_path.is_symlink() {
         let report = registry.report(

@@ -19,6 +19,7 @@ mod selection_diagnostics;
 mod startup;
 pub use startup::StartupConfig;
 mod bootstrap;
+pub(crate) use bootstrap::bootstrap_loaded;
 pub use bootstrap::{BootstrapSummary, bootstrap_wallets, bootstrap_wallets_with_network};
 mod cache_warm;
 pub(crate) mod existing_read;
@@ -232,6 +233,19 @@ pub(crate) fn pattern(text: &str) -> Result<Regex> {
     expression.push('$');
     Ok(Regex::new(&expression)?)
 }
+pub(crate) fn validate_names<'a>(
+    section: &str,
+    names: impl Iterator<Item = &'a String>,
+) -> Result<()> {
+    let identifier = Regex::new("^[a-z][a-z0-9_]*$")?;
+    for name in names {
+        ensure!(
+            identifier.is_match(name),
+            "invalid identifier in {section}: use lowercase letters, digits and underscores"
+        );
+    }
+    Ok(())
+}
 impl MetaConfig {
     /// Apply invocation-local network and relay overrides before deployment validation.
     pub fn parse_with_network(
@@ -271,27 +285,10 @@ impl MetaConfig {
     // Only strict resolution requires all declarations. Offline maintenance
     // can still project selected bindings from an otherwise invalid file.
     pub(crate) fn validate_identifiers(&self) -> Result<()> {
-        let identifier = Regex::new("^[a-z][a-z0-9_]*$")?;
-        let check = |section: &str, name: &str| {
-            ensure!(
-                identifier.is_match(name),
-                "invalid identifier in {section}: use lowercase letters, digits and underscores"
-            );
-            Ok(())
-        };
-        for name in self.sources.keys() {
-            check("sources", name)?;
-        }
-        for name in self.wallets.keys() {
-            check("wallets", name)?;
-        }
-        for name in self.wallet_templates.keys() {
-            check("wallet_templates", name)?;
-        }
-        for name in self.servers.keys() {
-            check("servers", name)?;
-        }
-        Ok(())
+        validate_names("sources", self.sources.keys())?;
+        validate_names("wallets", self.wallets.keys())?;
+        validate_names("wallet_templates", self.wallet_templates.keys())?;
+        validate_names("servers", self.servers.keys())
     }
 
     fn validate_declarations(&self) -> Result<()> {
@@ -1016,13 +1013,11 @@ impl Deployment {
             && t.state_dir.exists()
         {
             let dir = t.state_dir.clone();
-            let (treasury_id, pool_names) =
-                tokio::task::spawn_blocking(move || crate::rotation::store::static_ownership(&dir))
-                    .await??;
-            ensure!(
-                t.id.is_empty() || treasury_id == t.id,
-                "state identity mismatch"
-            );
+            let expected = (!t.id.is_empty()).then(|| t.id.clone());
+            let pool_names = tokio::task::spawn_blocking(move || {
+                crate::rotation::store::static_ownership(&dir, expected.as_deref().into())
+            })
+            .await??;
             for name in pool_names {
                 ensure!(
                     !self.wallet_resolution.wallets.contains_key(&name),
