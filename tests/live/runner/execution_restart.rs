@@ -141,26 +141,26 @@ mod tests {
     fn malformed_snapshot_errors_instead_of_recording_missed_checkpoint() {
         let valid = json!({
             "schema_version": 2,
-            "treasury_id": "t",
+            "treasury_id": "t","state_schema_version":23,
             "pools": [{
                 "id": "p",
-                "name": "pool",
+                "name": "pool","enabled":true,"retirement_accounting":{"historical_unknown_count":0},"serving_ready":true,"inventory_ready":true,"retained_wallets":0,"retired_wallets":0,"funding_degraded":false,
                 "generation": 1,
                 "reserve_claims": [{
-                    "slot": "small",
+                    "slot": "small","target_atomic":"100","maximum_output_atomic":"2000000",
                     "generation": 1,
                     "wallet_id": "replacement",
                     "enabled": true,
                     "destination_ready": false
                 }],
                 "addresses": [
-                    {"id": "active", "address": "0x01", "role": "ACTIVE", "target": "2000000"},
-                    {"id": "replacement", "address": "0x02", "role": "ALLOCATED", "target": "2000000"}
+                    {"id": "active", "address": "0x01", "role": "ACTIVE", "target": "2000000","balance_estimate_atomic":"0","low_balance":false,"destination_recorded":false,"destination_disputed":null},
+                    {"id": "replacement", "address": "0x02", "role": "ALLOCATED", "target": "2000000","balance_estimate_atomic":"0","low_balance":false,"destination_recorded":false,"destination_disputed":null}
                 ]
             }],
             "funding_jobs": [{
                 "id": "j",
-                "pool_id": "p",
+                "pool_id": "p","pool_name":"pool",
                 "wallet_id": "replacement",
                 "recipient": "0x02",
                 "operation_id": "op",

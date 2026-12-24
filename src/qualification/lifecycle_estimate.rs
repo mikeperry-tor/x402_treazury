@@ -1,6 +1,32 @@
 //! Checked estimates only. Canonical observations and actual challenges remain authoritative.
+use crate::rotation::store::AddressStatus;
 use alloy_primitives::{B256, U256};
 use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+
+#[derive(Deserialize)]
+struct Observation {
+    pool: String,
+    pool_name: String,
+    state: super::state::LifecycleSnapshot,
+    balances: Balances,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Balances {
+    schema_version: u32,
+    block_height: u64,
+    block_hash: String,
+    wallets: BTreeMap<String, Value>,
+    unresolved: BTreeMap<String, String>,
+}
+#[derive(Deserialize)]
+struct Anchor {
+    block_height: u64,
+    block_hash: String,
+}
+
 use serde_json::{Value, json};
 
 /// Estimate calls through the first promotion-triggering payment at a reviewed fixed price.
@@ -13,71 +39,55 @@ pub fn depletion_estimate(
 ) -> Result<Value> {
     let price = number(expected_price_atomic)?;
     ensure!(price > U256::ZERO, "depletion price must be positive");
-    for field in ["pool", "pool_name"] {
-        ensure!(
-            observation[field].as_str().is_some_and(|s| !s.is_empty()),
-            "depletion observation pool binding missing"
-        );
-    }
-    let state = &observation["state"];
+    let observation: Observation = crate::config_io::decode_json(observation)?;
     ensure!(
-        state["schema_version"] == 2,
+        !observation.pool.is_empty() && !observation.pool_name.is_empty(),
+        "depletion observation pool binding missing"
+    );
+    let state = &observation.state;
+    ensure!(
+        state.schema_version == 2,
         "unsupported lifecycle evidence version"
     );
-    let pools = state["pools"]
-        .as_array()
-        .context("observation pools missing")?;
-    let mut matches = pools
-        .iter()
-        .filter(|p| p["id"] == observation["pool"] && p["name"] == observation["pool_name"]);
-    let pool = matches.next().context("observed rotation pool missing")?;
+    let mut matching = state.pools.iter().filter(|p| p.id == observation.pool);
+    let pool = matching.next().context("observed rotation pool missing")?;
     ensure!(
-        pool["generation"].as_u64().is_some(),
-        "observed generation missing"
+        pool.generation >= 0 && pool.name == observation.pool_name && matching.next().is_none(),
+        "observed pool identity mismatch"
     );
-    ensure!(matches.next().is_none(), "duplicate observed rotation pool");
-    let wallets = pool["addresses"]
-        .as_array()
-        .context("observed wallets missing")?;
-    let active = if !wallets.iter().any(|w| w["role"] == "ACTIVE") {
-        None
-    } else {
-        Some(wallet(wallets, "ACTIVE")?)
-    };
-    let claims = pool["reserve_claims"]
-        .as_array()
-        .context("depletion reserve claims missing")?;
+    let wallets = &pool.addresses;
+    let mut payers = wallets.iter().filter(|w| w.role == "ACTIVE");
+    let active = payers.next();
+    ensure!(
+        payers.next().is_none(),
+        "duplicate wallet role in observation"
+    );
+    let claims = &pool.reserve_claims;
+    let balances = &observation.balances;
     let mut candidates = wallets
         .iter()
         .filter(|wallet| {
-            wallet["role"] == "READY"
+            wallet.role == "READY"
                 && claims.iter().any(|claim| {
-                    claim["enabled"] == true
-                        && claim["destination_ready"] == true
-                        && claim["wallet_id"] == wallet["id"]
+                    claim.enabled
+                        && claim.destination_ready
+                        && claim.wallet_id.as_ref() == Some(&wallet.id)
                 })
         })
-        .map(|wallet| Ok((available_balance(&observation["balances"], wallet)?, wallet)))
+        .map(|wallet| Ok((available_balance(balances, wallet)?, wallet)))
         .collect::<Result<Vec<_>>>()?;
     candidates.retain(|(amount, _)| *amount >= price);
-    candidates.sort_by_key(|(amount, wallet)| (*amount, wallet["id"].as_str().unwrap_or_default()));
+    candidates.sort_by_key(|(amount, wallet)| (*amount, wallet.id.as_str()));
     let ready = candidates
         .first()
         .context("no current funded reserve covers reviewed price")?
         .1;
     ensure!(
-        active.is_none_or(|active| active["id"] != ready["id"]),
+        active.is_none_or(|active| active.id != ready.id),
         "active and standby identities coincide"
     );
-    let balances = &observation["balances"];
-    ensure!(
-        balances["block_height"].as_u64().is_some_and(|h| h > 0),
-        "fresh balance block missing"
-    );
-    balances["block_hash"]
-        .as_str()
-        .context("fresh balance hash missing")?
-        .parse::<B256>()?;
+    ensure!(balances.block_height > 0, "fresh balance block missing");
+    balances.block_hash.parse::<B256>()?;
     let available = active
         .map(|active| available_balance(balances, active))
         .transpose()?
@@ -89,10 +99,10 @@ pub fn depletion_estimate(
     );
     let retained_calls = wallets
         .iter()
-        .filter(|wallet| wallet["role"] == "RETAINED")
+        .filter(|wallet| wallet.role == "RETAINED")
         .try_fold(U256::ZERO, |sum, wallet| -> Result<U256> {
             ensure!(
-                wallet["destination_recorded"] == true,
+                wallet.destination_recorded,
                 "retained readiness support missing"
             );
             sum.checked_add(available_balance(balances, wallet)? / price)
@@ -113,8 +123,8 @@ pub fn depletion_estimate(
         .checked_mul(price)
         .context("depletion fee estimate overflow")?;
     Ok(
-        json!({"pool":observation["pool"],"pool_name":observation["pool_name"],
-        "active":active.map(|active| &active["id"]),"standby":ready["id"],"generation":pool["generation"],
+        json!({"pool":observation.pool,"pool_name":observation.pool_name,
+        "active":active.map(|active| &active.id),"standby":ready.id,"generation":pool.generation,
         "active_available_atomic":available.to_string(),"standby_available_atomic":standby.to_string(),
         "expected_price_atomic":price.to_string(),"estimated_calls":needed.to::<u64>(),
         "estimated_depletion_fees_atomic":fees.to_string(),"planned_calls":planned_calls,
@@ -124,38 +134,25 @@ pub fn depletion_estimate(
 fn number(s: &str) -> Result<U256> {
     Ok(s.parse()?)
 }
-fn wallet<'a>(wallets: &'a [Value], role: &str) -> Result<&'a Value> {
-    let mut matching = wallets.iter().filter(|w| w["role"] == role);
-    let found = matching
-        .next()
-        .context("rotation requires active and funded standby")?;
+fn available_balance(balances: &Balances, wallet: &AddressStatus) -> Result<U256> {
     ensure!(
-        matching.next().is_none(),
-        "duplicate wallet role in observation"
-    );
-    Ok(found)
-}
-fn available_balance(balances: &Value, wallet: &Value) -> Result<U256> {
-    let id = wallet["id"]
-        .as_str()
-        .context("observed wallet ID missing")?;
-    ensure!(
-        balances["schema_version"] == 2,
+        balances.schema_version == 2,
         "unknown pool balance evidence version"
     );
-    let evidence = &balances["wallets"][id];
+    let evidence = balances
+        .wallets
+        .get(&wallet.id)
+        .context("balance missing")?;
+    let anchor: Anchor = crate::config_io::decode_json(evidence)?;
     ensure!(
-        evidence["schema_version"] == 2
-            && evidence["block_height"] == balances["block_height"]
-            && evidence["block_hash"] == balances["block_hash"],
+        anchor.block_height == balances.block_height && anchor.block_hash == balances.block_hash,
         "wallet balance lacks the observed pool anchor"
     );
     let conservative = super::conservative_balance(evidence)?;
-    let unresolved = balances["unresolved"]
-        .as_object()
-        .context("unresolved exposure missing")?
-        .get(id)
-        .map(|v| number(v.as_str().context("invalid unresolved exposure")?))
+    let unresolved = balances
+        .unresolved
+        .get(&wallet.id)
+        .map(|v| number(v))
         .transpose()?
         .unwrap_or(U256::ZERO);
     let available = conservative
@@ -177,9 +174,9 @@ mod tests {
             "latest_block_height":24,"latest_block_hash":format!("0x{:064x}",2)})
     }
     fn observation() -> Value {
-        json!({"pool":"p","pool_name":"pool","state":{"schema_version":2,"pools":[{"id":"p","name":"pool","generation":3,
-            "addresses":[{"id":"a","role":"ACTIVE"},{"id":"b","role":"READY","destination_recorded":true}],
-            "reserve_claims":[{"slot":"small","generation":3,"enabled":true,"destination_ready":true,"wallet_id":"b"}]}]},
+        json!({"pool":"p","pool_name":"pool","state":{"schema_version":2,"state_schema_version":23,"treasury_id":"t","funding_jobs":[],"source_operations":[],"pools":[{"enabled":true,"retirement_accounting":{"historical_unknown_count":0},"serving_ready":true,"inventory_ready":true,"retained_wallets":0,"retired_wallets":0,"funding_degraded":false,"id":"p","name":"pool","generation":3,
+            "addresses":[{"id":"a","address":"addr","balance_estimate_atomic":"0","low_balance":false,"destination_disputed":null,"target":"1","role":"ACTIVE","destination_recorded":true},{"id":"b","address":"addr","balance_estimate_atomic":"0","low_balance":false,"destination_disputed":null,"target":"1","role":"READY","destination_recorded":true}],
+            "reserve_claims":[{"slot":"small","generation":3,"enabled":true,"target_atomic":"1","maximum_output_atomic":"2","destination_ready":true,"wallet_id":"b"}]}]},
             "balances":{"schema_version":2,"block_height":12,"block_hash":format!("0x{:064x}",1),
                 "wallets":{"a":balance(80,80),"b":balance(200,200)},"unresolved":{}}})
     }
@@ -190,8 +187,7 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .remove(0);
-        value["state"]["pools"][0]["reserve_claims"] =
-            json!([{"slot":"small","enabled":true,"destination_ready":true,"wallet_id":"b"}]);
+        value["state"]["pools"][0]["reserve_claims"] = json!([{"slot":"small","generation":1,"enabled":true,"target_atomic":"1","maximum_output_atomic":"2","destination_ready":true,"wallet_id":"b"}]);
         let estimate = depletion_estimate(&value, "20", 1).unwrap();
         assert!(estimate["active"].is_null());
         assert_eq!(estimate["active_available_atomic"], "0");
@@ -235,14 +231,14 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .extend([
-                json!({"id":"r","role":"RETAINED","destination_recorded":true}),
-                json!({"id":"large","role":"READY"}),
+                json!({"id":"r","address":"addr","balance_estimate_atomic":"0","low_balance":false,"destination_disputed":null,"target":"1","role":"RETAINED","destination_recorded":true}),
+                json!({"id":"large","address":"addr","balance_estimate_atomic":"0","low_balance":false,"destination_disputed":null,"target":"1","role":"READY","destination_recorded":true}),
             ]);
         value["balances"]["wallets"]["r"] = balance(40, 40);
         value["balances"]["wallets"]["large"] = balance(500, 500);
         value["state"]["pools"][0]["reserve_claims"] = json!([
-            {"slot":"small","enabled":true,"destination_ready":true,"wallet_id":"b"},
-            {"slot":"large","enabled":true,"destination_ready":true,"wallet_id":"large"}]);
+            {"slot":"small","generation":1,"enabled":true,"target_atomic":"1","maximum_output_atomic":"2","destination_ready":true,"wallet_id":"b"},
+            {"slot":"large","generation":1,"enabled":true,"target_atomic":"1","maximum_output_atomic":"2","destination_ready":true,"wallet_id":"large"}]);
         let estimate = depletion_estimate(&value, "20", 7).unwrap();
         assert_eq!(estimate["estimated_calls"], 7);
         assert_eq!(estimate["standby"], "b");

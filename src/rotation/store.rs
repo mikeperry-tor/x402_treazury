@@ -176,7 +176,7 @@ pub struct PoolStatus {
     pub funding_degraded: bool,
     pub addresses: Vec<AddressStatus>,
 }
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ReserveClaimStatus {
     pub slot: String,
@@ -224,6 +224,7 @@ pub struct AddressStatus {
     pub signed_exposure_atomic: Option<String>,
     pub financial_repair: Option<String>,
     pub destination_recorded: bool,
+    #[serde(deserialize_with = "crate::qualification::state::required_nullable")]
     pub destination_disputed: Option<String>,
     pub retirement: Option<RetirementStatus>,
     /// None means this reader has no current-process evidence, not zero capacity.
