@@ -7,7 +7,7 @@ and the four opportunities to simplify their shared code. Start on
 changes. R4-R16 also affect main. The descriptions below distinguish
 observed code paths from proposed remedies. They imply no live incident.
 
-**Status** Implementation awaits a request to proceed. The first group
+**Status** Group A is in progress. The first group
 covers the branch findings and the three high-priority inherited issues.
 R10 shares R4's initialization checks.
 
@@ -31,16 +31,25 @@ stands alone if the original local review report is unavailable.
 
 ### Execution checkpoints
 
+The user approved consolidating related fixes on
+`structural_consolidation_reviewable_squashed` after the original review.
+The table uses the consolidated commits. The review and test evidence
+below describes the original series on `structural_consolidation_reviewable`.
+A1a and A1b share a commit. B1b includes the inventory limit correction
+originally made after group B. C3a includes the later catalog label fixes
+and C3b includes the relay path fix. The original plan and review order
+remain below for context.
+
 | Phase or item | Target | Commit or ref | Validation | Review | Status |
 | --- | --- | --- | --- | --- | --- |
-| D | Challenge scope, dependencies, and proposed designs | 5af4eb58 | Source and pins | Design | Pending |
+| D | Challenge scope, dependencies, and proposed designs | 7ec05bcd | Source and pins | Independent design passed | Done |
 | A1a | R4 reserve wallet filenames | - | Storage and CLI | Exact SHA | Pending |
 | A1b | R10 validate external key parent | - | Retry and reopen | Exact SHA | Pending |
 | A2 | R5 private observer inputs | - | Recovery and confinement | Exact SHA | Pending |
 | A3 | R1 historical skip checks | - | Both report modes | Exact SHA | Pending |
 | A4 | R2 registry inspection | - | Mixed snapshots | Exact SHA | Pending |
 | A5 | R3 strict validation order | - | CLI and offline access | Exact SHA | Pending |
-| S | R6 settlement design decision | - | Crash and lock analysis | Independent design | Pending |
+| S | R6 settlement design decision | This commit | Crash and lock analysis | Independent design passed | Done |
 | A6 | R6 settlement recovery | - | Recovery and admission | Exact SHA | Pending |
 | I | Integrate A1-A6 | - | State, compatibility, and evidence | Boundary | Pending |
 | B1a | R7 fallible diagnostics | - | Cancellation and drain | Exact SHA | Pending |
@@ -59,9 +68,8 @@ stands alone if the original local review report is unavailable.
 
 #### Open findings and next action
 
-- All R1-R16 remain open. When implementation is requested, start D.
-- Resolve the recovery entry point and lock order at S before A6. An
-  offline report must remain read-only.
+- Finish group A and its boundary review before proceeding to group B.
+- Refresh provisional implementation refs after the boundary squash.
 
 ## Scope and design decisions
 
@@ -184,13 +192,15 @@ crash can leave `DISPATCHING` or `RESPONSE_SAVED`. The settlement loop
 skips both. A seller receipt naming another payer can also fail run-wide
 application validation and prevent observation of unrelated peers.
 
-At S have a fresh reviewer trace the Store and registry locks, snapshot
-identity, admission correlation, and crash points. Decide how an operator
-invokes offline reconciliation and how to exclude concurrent owners without
-holding locks across network work. Evaluate committing response metadata
-and semantic results together after durable file publication. Preserve
-callers requiring separate stages and recovery of old intermediate states.
-Record the decision and rejected alternatives before A6.
+**Decision at S.** Add an explicit offline `reconcile-settlement` command.
+Keep reports read-only and keep network receipt verification separate.
+After opening the registry, reacquire its exclusive directory lock to
+exclude an orphan child, then acquire the treasury owner lock. Snapshot the
+Store before starting the registry transaction. Reversing that order could
+block a payment worker writing its admission. Retain both locks through
+commit. Shutdown must try the same projection even when seller evidence
+fails. Commit the response hash and semantic result together after durable
+file publication. Retain recovery of older intermediate states.
 
 In `registry_settlement.rs` reuse one idempotent projection under exclusive
 ownership for shutdown and offline recovery. Preserve live batch observation
