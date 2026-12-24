@@ -93,7 +93,7 @@ pub fn audit_run(state: &Path, run: &str, output: &Path) -> Result<u8> {
         let result = json!({"version":1,"run":run,"qualification":"qualified","tor_intervals":count,
             "scope":"offline session-scoped Tor stream and confinement evidence only; no payment, cover or complete unlinkability claim"});
         files::publish(output, &serde_json::to_vec_pretty(&result)?)?;
-        println!("{}", serde_json::to_string_pretty(&result)?);
+        output!("{}", serde_json::to_string_pretty(&result)?);
         return Ok(0);
     }
 
@@ -142,11 +142,11 @@ pub fn audit_run(state: &Path, run: &str, output: &Path) -> Result<u8> {
         "scope":"Later read-only Tor stream audit; no execution, payment, scenario-completion or complete-unlinkability claim"});
     files::publish(output, &serde_json::to_vec_pretty(&result)?)?;
     if !complete {
-        eprintln!(
+        diagnostic!(
             "Tor re-audit: recorded streams pass, but the original run lacks a typed control-completion marker; whole-session isolation remains unqualified"
         );
     }
-    println!("{}", serde_json::to_string_pretty(&result)?);
+    output!("{}", serde_json::to_string_pretty(&result)?);
     Ok(if complete { 0 } else { 3 })
 }
 #[cfg(test)]

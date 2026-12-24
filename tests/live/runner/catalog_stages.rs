@@ -10,7 +10,7 @@ pub fn project(snapshot: &Value, sources: &BTreeSet<String>, phase: &str) -> Res
     };
     let rows: Vec<Observation> = serde_json::from_value(value.clone())?;
     if rows.len() > 10000 {
-        eprintln!("catalog evidence exceeds 10000 sources; no partial report emitted");
+        diagnostic!("catalog evidence exceeds 10000 sources; no partial report emitted");
         anyhow::bail!("catalog evidence exceeds 10000 sources; no partial report emitted");
     }
     let mut seen = BTreeSet::new();

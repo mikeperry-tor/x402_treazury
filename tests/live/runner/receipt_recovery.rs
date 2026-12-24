@@ -177,7 +177,7 @@ async fn observe_with_input(path: &Path, digest: &str, input: impl std::io::Read
     let rpc = BaseRpc::with_fallbacks(&urls)?;
     let mut results = Vec::new();
     for (index, expected) in expected.iter().enumerate() {
-        eprintln!(
+        diagnostic!(
             "Read-only receipt observation {}/{}; no signing or paid requests",
             index + 1,
             task.candidates.len()
@@ -191,7 +191,7 @@ async fn observe_with_input(path: &Path, digest: &str, input: impl std::io::Read
         };
         results.push(result);
     }
-    println!(
+    output!(
         "{}",
         json!({"version":1,"task_sha256":digest,"results":results,"http_scopes":*scopes.lock().expect("receipt scopes poisoned")})
     );
@@ -307,7 +307,7 @@ pub async fn reconcile(state: &Path, run: &str, evidence: &Path) -> Result<u8> {
     let funding = config.funding.config()?;
     let candidates = select(&registry.receipt_evidence_for_recovery(run)?, &snapshot)?;
     if candidates.is_empty() {
-        println!("No unverified successful seller receipts to observe; no requests sent");
+        output!("No unverified successful seller receipts to observe; no requests sent");
         return Ok(0);
     }
     let urls = funding.base_rpc_urls(|name| std::env::var(name).ok())?;
@@ -411,7 +411,7 @@ pub async fn reconcile(state: &Path, run: &str, evidence: &Path) -> Result<u8> {
         .iter()
         .filter(|e| e["status"] == "verified")
         .count();
-    println!(
+    output!(
         "Read-only Tor receipt recovery: {verified}/{} canonical debits verified; no payments replayed or reservations released",
         observations.len()
     );

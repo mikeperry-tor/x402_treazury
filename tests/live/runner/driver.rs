@@ -1,3 +1,17 @@
+// A disconnected reader must not unwind past child shutdown or registry updates.
+macro_rules! diagnostic {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
+    }};
+}
+macro_rules! output {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        writeln!(std::io::stdout().lock(), $($arg)*)?;
+    }};
+}
+
 #[path = "accounting_baseline.rs"]
 mod accounting_baseline;
 // Shared at crate root by the executable example and its real-executable integration tests.
@@ -196,7 +210,7 @@ async fn main() {
     let code = match run().await {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("live integration: {}", terminal_error(&error));
+            diagnostic!("live integration: {}", terminal_error(&error));
             4
         }
     };
@@ -211,7 +225,7 @@ async fn execute(command: Command) -> Result<u8> {
     let now = i64::try_from(x402_treazury::rotation::base::now()?)?;
     match command {
         Command::SelectCases(options) => {
-            println!(
+            output!(
                 "{}",
                 serde_json::to_string_pretty(&selection::write(options).await?)?
             );
@@ -219,7 +233,7 @@ async fn execute(command: Command) -> Result<u8> {
         Command::ReconcileSettlement { state_dir, run } => {
             let mut registry = registry::Registry::open(&state_dir, false)?;
             registry.observe_settlement(&run, true)?;
-            println!("Checked recorded Store outcomes. Inspect the run report for pending cases.");
+            output!("Checked recorded Store outcomes. Inspect the run report for pending cases.");
         }
         Command::ReconcileReceipts {
             state_dir,
@@ -232,7 +246,7 @@ async fn execute(command: Command) -> Result<u8> {
             return receipt_recovery::observe(&task, &digest).await;
         }
         Command::CoverFixture(options) => {
-            println!(
+            output!(
                 "{}",
                 serde_json::to_string_pretty(&cover_fixture::write(options)?)?
             );
@@ -252,7 +266,7 @@ async fn execute(command: Command) -> Result<u8> {
                 &evidence_dir,
             )
             .await?;
-            println!("{}", serde_json::to_string_pretty(&result)?);
+            output!("{}", serde_json::to_string_pretty(&result)?);
         }
         Command::AuditTor {
             state_dir,
@@ -279,7 +293,7 @@ async fn execute(command: Command) -> Result<u8> {
                     x402_treazury::network::qualification_probe(address, udp).await?,
                 );
             }
-            println!("{}", serde_json::to_string(&results)?);
+            output!("{}", serde_json::to_string(&results)?);
         }
         Command::AuthorizeRegistry {
             state_dir,
@@ -288,7 +302,7 @@ async fn execute(command: Command) -> Result<u8> {
             let auth: registry::Authorization =
                 x402_treazury::config_io::parse_toml(std::str::from_utf8(&files::read(&authorization)?)?)?;
             let registry = registry::Registry::authorize(&state_dir, &auth, now)?;
-            println!(
+            output!(
                 "{}",
                 serde_json::to_string_pretty(&registry.report(None, now)?)?
             );
@@ -328,7 +342,7 @@ async fn execute(command: Command) -> Result<u8> {
             if let Some(path) = output {
                 files::publish(&path, &bytes)?;
             }
-            println!("{}", String::from_utf8(bytes)?);
+            output!("{}", String::from_utf8(bytes)?);
         }
         Command::Run {
             state_dir,
@@ -348,14 +362,14 @@ async fn execute(command: Command) -> Result<u8> {
         Command::Plan { manifest } => {
             let input = manifest::Manifest::load(&manifest).await?;
             let plan = planner::plan(&input).await?;
-            println!("{}", serde_json::to_string_pretty(&plan)?);
+            output!("{}", serde_json::to_string_pretty(&plan)?);
         }
     }
     Ok(0)
 }
 
 fn print_run(registry:&registry::Registry,run:&str,now:i64)->anyhow::Result<()> {
-    println!("{}",serde_json::to_string_pretty(&registry.report(Some(run),now)?)?);
+    output!("{}",serde_json::to_string_pretty(&registry.report(Some(run),now)?)?);
     Ok(())
 }
 fn publish_result(registry:&registry::Registry,run:&str,now:i64,directory:&std::path::Path,cover:serde_json::Value,application:Option<&serde_json::Value>)->anyhow::Result<()> {

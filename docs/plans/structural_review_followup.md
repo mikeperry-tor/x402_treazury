@@ -7,9 +7,7 @@ and the four opportunities to simplify their shared code. Start on
 changes. R4-R16 also affect main. The descriptions below distinguish
 observed code paths from proposed remedies. They imply no live incident.
 
-**Status** Group A is in progress. The first group
-covers the branch findings and the three high-priority inherited issues.
-R10 shares R4's initialization checks.
+**Status** Group A passed integration review. Group B is next.
 
 ## Agent handoff protocol
 
@@ -43,15 +41,15 @@ remain below for context.
 | Phase or item | Target | Commit or ref | Validation | Review | Status |
 | --- | --- | --- | --- | --- | --- |
 | D | Challenge scope, dependencies, and proposed designs | 7ec05bcd | Source and pins | Independent design passed | Done |
-| A1a | R4 reserve wallet filenames | - | Storage and CLI | Exact SHA | Pending |
-| A1b | R10 validate external key parent | - | Retry and reopen | Exact SHA | Pending |
-| A2 | R5 private observer inputs | - | Recovery and confinement | Exact SHA | Pending |
-| A3 | R1 historical skip checks | - | Both report modes | Exact SHA | Pending |
-| A4 | R2 registry inspection | - | Mixed snapshots | Exact SHA | Pending |
-| A5 | R3 strict validation order | - | CLI and offline access | Exact SHA | Pending |
-| S | R6 settlement design decision | This commit | Crash and lock analysis | Independent design passed | Done |
-| A6 | R6 settlement recovery | - | Recovery and admission | Exact SHA | Pending |
-| I | Integrate A1-A6 | - | State, compatibility, and evidence | Boundary | Pending |
+| A1a | R4 reserve wallet filenames | 4e634e16 | Storage and CLI | Independent review passed | Done |
+| A1b | R10 validate external key parent | 4e634e16 | Retry and reopen | Independent review passed | Done |
+| A2 | R5 private observer inputs | b20e32ba | Recovery and confinement | Independent review passed | Done |
+| A3 | R1 historical skip checks | 651557fd | Both report modes | Independent review passed | Done |
+| A4 | R2 registry inspection | 20de2ff8 | Mixed snapshots | Independent review passed | Done |
+| A5 | R3 strict validation order | c4ee2d87 | CLI and offline access | Independent review passed | Done |
+| S | R6 settlement design decision | 2ccf696a | Crash and lock analysis | Independent design passed | Done |
+| A6 | R6 settlement recovery | 2d392116 | Recovery and admission | Independent review passed | Done |
+| I | Integrate A1-A6 | 2d392116 | State, compatibility, and evidence | Before and after squash passed | Done |
 | B1a | R7 fallible diagnostics | - | Cancellation and drain | Exact SHA | Pending |
 | B1b | R16 redact MCP errors | - | Malformed responses | Exact SHA | Pending |
 | B2 | R8 completion deadlines | - | Timing and dependencies | Exact SHA | Pending |
@@ -68,8 +66,37 @@ remain below for context.
 
 #### Open findings and next action
 
-- Finish group A and its boundary review before proceeding to group B.
-- Refresh provisional implementation refs after the boundary squash.
+- Start B1a. No open group A findings.
+
+#### Group A evidence
+
+The user approved reserving conflicting filenames everywhere for new
+keys after three rounds exposed races in directory classification.
+Fresh design and implementation review covered that replacement.
+Review also checked private observer input, historical skip evidence,
+and settlement after interruption. The final projection rejects
+unmatched admissions and tests a healthy peer beside a seller mismatch.
+
+Local logs under `target/structural-review/` cover default features in
+the test profile. Focused wallet, observer and history, inspection,
+validation, and settlement runs passed 12, 17, 10, 4, and 72 cases
+(`a1policy`, `a23final`, `a4`, `a5`, `a6c` logs). The final interrupted
+case passed in `a6d.log`. Static, Clippy and compatibility checks passed
+before the last settlement fix. See `igroup.log` for compatibility.
+The following passed on the final tree (`ia.log` and `icomplex.log`).
+
+```sh
+make test CARGO_ARGS='--test integration_preparation --test cli_contracts --test deployment --test catalog --test network_audit'
+python3 scripts/complexity.py --base 5af4eb58
+```
+
+Catalog, CLI, deployment, preparation and audit passed 49, 52, 28,
+323 and 5 cases, with ten ignored across those targets. Settlement
+projection scored 9 cognitive and 26 cyclomatic against 31 and 41
+for the former observer. Command dispatch rose from 47 to 50 cyclomatic
+with unchanged cognitive complexity of 14. Keep the thin command arm
+that delegates to the common observer. The squash preserved the tree.
+Full offline checks remain due at III. No live qualification ran.
 
 ## Scope and design decisions
 
@@ -122,7 +149,9 @@ wallet can still supply funding instructions in `src/wallet_cli.rs`.
 
 Check key placement before publishing state or creating a key.
 Reserve `owner.lock`, `state.sqlite`, and the SQLite sidecars with suffixes
-`-journal`, `-wal`, and `-shm`. Cover aliases
+`-journal`, `-wal`, and `-shm`. A1b extends the reservation to
+`backup.json` and `backup.json.tmp` and applies all seven names to every
+new key location. Preserve existing keys on reopen. Cover aliases
 under Linux and macOS filesystem semantics. Test refusal without an address,
 key, or stranded state. Verify default and valid custom keys after reopen.
 

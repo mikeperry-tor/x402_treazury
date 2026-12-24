@@ -274,7 +274,7 @@ async fn bootstrap(
             .parse::<u8>()?;
         ensure!(progress <= 100, "invalid Tor bootstrap percentage");
         if last != Some(progress) {
-            eprintln!(
+            diagnostic!(
                 "dedicated Tor bootstrap: {progress}% (one 300-second budget; persistent state retained)"
             );
             last = Some(progress);

@@ -1443,15 +1443,33 @@ async fn runner_cancellation_subprocess_helper() {
     let Some(state) = std::env::var_os("X402_TEST_CANCELLATION_STATE") else {
         return;
     };
-    assert_eq!(
-        execution::run(Path::new(&state), "prepared").await.unwrap(),
-        3
-    );
+    let result = execution::run(Path::new(&state), "prepared").await;
+    if std::env::var_os("X402_TEST_DISCONNECTED").is_some() {
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+        // The test harness would itself write to the closed stdout pipe.
+        std::process::exit(0);
+    }
+    assert_eq!(result.unwrap(), 3);
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn runner_cancellation_retains_completed_peer_and_pending_claim_while_draining_child() {
+    cancellation_with_output(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn runner_cancellation_drains_after_output_disconnects() {
+    cancellation_with_output(true).await;
+}
+
+#[cfg(unix)]
+async fn cancellation_with_output(disconnected: bool) {
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -1520,7 +1538,11 @@ async fn runner_cancellation_retains_completed_peer_and_pending_claim_while_drai
         batches: vec![vec!["read".into(), "pending".into()]],
     };
     drop(prepare_unsigned(&m, &state).await);
-    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+    let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+    if disconnected {
+        command.env("X402_TEST_DISCONNECTED", "1");
+    }
+    let mut child = command
         .args([
             "--exact",
             "runner_cancellation_subprocess_helper",
@@ -1528,7 +1550,11 @@ async fn runner_cancellation_retains_completed_peer_and_pending_claim_while_drai
             "--nocapture",
         ])
         .env("X402_TEST_CANCELLATION_STATE", &state)
-        .stdout(std::process::Stdio::null())
+        .stdout(if disconnected {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()
@@ -1584,6 +1610,13 @@ async fn runner_cancellation_retains_completed_peer_and_pending_claim_while_drai
     })
     .await
     .unwrap();
+    if disconnected {
+        drain.abort();
+        while !drain.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        drop(child.stdout.take());
+    }
     // Signal only the helper whose process handle we still own. Its production
     // signal handler cancels execution and drains the separately owned app.
     assert!(
@@ -1593,17 +1626,34 @@ async fn runner_cancellation_retains_completed_peer_and_pending_claim_while_drai
             .unwrap()
             .success()
     );
-    let cancelled =
-        tokio::time::timeout(std::time::Duration::from_secs(10), stopping.notified()).await;
+    let cancelled = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        if !disconnected {
+            return stopping.notified().await;
+        }
+        let db = rusqlite::Connection::open_with_flags(
+            state.join("live-integration/registry.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ).unwrap();
+        while !db.query_row::<bool,_,_>(
+            "SELECT execution='TRANSPORT_UNCERTAIN' FROM cases WHERE run='prepared' AND id='pending'",
+            [], |r| r.get(0),
+        ).unwrap() {
+            tokio::task::yield_now().await;
+        }
+    }).await;
     release.notify_one();
     let status = tokio::time::timeout(std::time::Duration::from_secs(20), child.wait())
         .await
         .unwrap()
         .unwrap();
-    let diagnostics = tokio::time::timeout(std::time::Duration::from_secs(10), drain)
-        .await
-        .unwrap()
-        .unwrap();
+    let diagnostics = if disconnected {
+        String::new()
+    } else {
+        tokio::time::timeout(std::time::Duration::from_secs(10), drain)
+            .await
+            .unwrap()
+            .unwrap()
+    };
     assert!(status.success(), "{diagnostics}");
     assert!(cancelled.is_ok(), "{diagnostics}");
     assert_eq!(count.load(Ordering::SeqCst), 2);

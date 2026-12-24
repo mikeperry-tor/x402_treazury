@@ -80,7 +80,7 @@ pub(super) async fn await_baseline(
             return Ok(observation);
         }
         if progress.elapsed() >= Duration::from_secs(15) {
-            eprintln!(
+            diagnostic!(
                 "qualification phase {} awaiting fresh pool balance and unresolved authorization evidence; no depletion calls dispatched",
                 phase.id
             );
@@ -108,7 +108,7 @@ fn estimate_baseline(
     );
     let price = crate::manifest::usdc(&round.expected_price_usdc)?.to_string();
     let estimate = depletion_estimate(observation, &price, round.depletion_cases.len())?;
-    eprintln!(
+    diagnostic!(
         "qualification phase {}: estimated {} depletion calls including promotion trigger, {} atomic USDC at reviewed price; {} explicit calls available",
         phase.id,
         estimate["estimated_calls"],
@@ -382,7 +382,7 @@ impl Controller {
                 return Ok(());
             }
             if progress.elapsed() >= Duration::from_secs(15) {
-                eprintln!(
+                diagnostic!(
                     "qualification phase {} awaiting confirmed replacement credit; post-promotion service calls have completed; funding insufficiency/failures remain in application warnings",
                     self.phase.id
                 );

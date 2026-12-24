@@ -43,7 +43,7 @@ impl Runtime {
         )?;
         let (plan, pins) = result?;
         registry.prepare_with_stop(&plan, &pins, &self.stop)?;
-        println!(
+        output!(
             "{}",
             serde_json::to_string_pretty(&json!({"version":1,"run":m.run_id,
             "status":"prepared","tor_isolation":"not_qualified","spending_authorized":false}))?
@@ -68,7 +68,7 @@ impl Runtime {
             self.tor.is_some(),
             "outage must stop this session's running owned Tor exactly once"
         );
-        eprintln!(
+        diagnostic!(
             "Tor outage qualification: deliberately stopping only the owned Tor; the MCP application stays running"
         );
         ensure!(
@@ -367,15 +367,15 @@ async fn supervise(state: &Path, m: &Manifest, allow: bool, prepare_only: bool) 
         &serde_json::to_vec_pretty(&result)?,
     )?;
     if let Err(error) = outcome {
-        eprintln!(
+        diagnostic!(
             "Tor qualification execution failed: {}",
             crate::terminal_error(&error)
         );
     }
     if let Err(error) = isolation {
-        eprintln!("Tor isolation evidence failed: {error:#}");
+        diagnostic!("Tor isolation evidence failed: {error:#}");
     }
-    println!("{}", serde_json::to_string_pretty(&result)?);
+    output!("{}", serde_json::to_string_pretty(&result)?);
     Ok(if passed { 0 } else { 3 })
 }
 

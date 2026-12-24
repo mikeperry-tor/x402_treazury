@@ -251,6 +251,9 @@ Keep listener credential names separate from managed transport variables.
   depletion skips remain exempt. A failed prerequisite prevents a dependent
   rotation baseline, restart, or Tor outage. Independent phases can proceed
   after provider failures.
+- **Output failures:** The supervisor treats stderr diagnostics as best
+  effort. A closed report pipe returns an output error. Child shutdown,
+  owned Tor cleanup, and saved results survive either failure.
 - **Waits and cancellation:** Settlement polls read case and payment records
   without rebuilding the report. Failed assertions, invalid evidence, or
   missing admission for a completed paid case end the dependency wait. A

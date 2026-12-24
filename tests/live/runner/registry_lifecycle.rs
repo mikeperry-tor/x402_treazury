@@ -117,7 +117,7 @@ impl Registry {
         )?;
         validate(&tx, &m, run, false)?;
         tx.commit()?;
-        eprintln!(
+        diagnostic!(
             "qualification phase {phase_id} round {index}: promotion recorded; {} unused depletion calls skipped, attempted reservations retained",
             skipped.len()
         );
