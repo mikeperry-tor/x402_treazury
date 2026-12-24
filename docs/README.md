@@ -56,7 +56,6 @@ requires explicit design decisions, including
 [OpenAPI authentication](plans/openapi_authentication.md),
 [portability assessments](plans/portability_fixes.md),
 [seed-based wallet recovery](plans/seed_based_wallet_recovery.md),
-[structural consolidation review follow-up](plans/structural_review_followup.md),
 [vendor retirement](plans/vendor_retirement.md), and
 [wallet merge sweeping](plans/wallet_merge_sweeping.md).
 
