@@ -43,7 +43,18 @@ pub(crate) struct AdmissionTotals {
     registry: u64,
 }
 
-pub(crate) fn admission_totals(db: &Connection, run: &str, case: &str) -> Result<AdmissionTotals> {
+pub(crate) fn admission_totals(
+    db: &Connection,
+    run: &str,
+    case: &str,
+    cases: &[Value],
+) -> Result<AdmissionTotals> {
+    let reviewed: std::collections::BTreeSet<_> = cases
+        .iter()
+        .filter(|row| row["unsigned"] == false)
+        .filter_map(|row| row["id"].as_str())
+        .filter(|id| super::identifier(id))
+        .collect();
     let mut totals = AdmissionTotals::default();
     let mut payments = db.prepare(&format!(
         "SELECT run=?1,{} FROM events WHERE kind='application_payment'",
@@ -58,6 +69,15 @@ pub(crate) fn admission_totals(db: &Connection, run: &str, case: &str) -> Result
         let (current_run, raw) = row?;
         let event: super::archive::Charge =
             super::events::object(&raw).context("malformed qualification payment event")?;
+        if current_run == Some(true) {
+            anyhow::ensure!(
+                event
+                    .case
+                    .as_deref()
+                    .is_some_and(|id| reviewed.contains(id)),
+                "current payment lacks a valid case"
+            );
+        }
         if current_run == Some(true) && event.case.as_deref() == Some(case) {
             // Preserve the case parser's ORIGINAL text domain; u64 -> U256 would
             // wrongly accept historical +1 that this parser rejects.
@@ -120,6 +140,15 @@ mod tests {
     use super::*;
     use rusqlite::params;
 
+    fn admission_totals(db: &Connection, run: &str, case: &str) -> Result<AdmissionTotals> {
+        super::admission_totals(
+            db,
+            run,
+            case,
+            &["case", "other"].map(|id| serde_json::json!({"id":id,"unsigned":false})),
+        )
+    }
+
     fn check_run(db: &Connection, run: &str) -> Result<()> {
         let raw: String = db.query_row("SELECT manifest FROM runs WHERE id=?1", [run], |row| {
             row.get(0)
@@ -150,7 +179,7 @@ mod tests {
         {
             let tx = db.transaction().unwrap();
             tx.execute(
-                "INSERT INTO events VALUES('new','application_payment','{\"amount\":\"5\"}')",
+                "INSERT INTO events VALUES('new','application_payment','{\"case\":\"case\",\"amount\":\"5\"}')",
                 [],
             )
             .unwrap();
@@ -163,7 +192,7 @@ mod tests {
         }
         assert_eq!(used(&db, None).unwrap(), 6);
         db.execute(
-            "INSERT INTO events VALUES('new','application_payment','{\"amount\":\"4\"}')",
+            "INSERT INTO events VALUES('new','application_payment','{\"case\":\"case\",\"amount\":\"4\"}')",
             [],
         )
         .unwrap();
@@ -171,7 +200,7 @@ mod tests {
         assert_eq!(used(&db, Some("new")).unwrap(), 4);
         assert_eq!(used(&db, None).unwrap(), 10);
         db.execute(
-            "INSERT INTO events VALUES('new','application_payment','{\"amount\":\"broken\"}')",
+            "INSERT INTO events VALUES('new','application_payment','{\"case\":\"case\",\"amount\":\"broken\"}')",
             [],
         )
         .unwrap();
@@ -304,7 +333,7 @@ mod tests {
             assert_eq!(total.case, U256::from(u64::MAX));
             assert_eq!(total.run, u64::MAX);
             assert_eq!(total.registry, u64::MAX);
-            payment(&db, second_run, r#"{"amount":"1"}"#);
+            payment(&db, second_run, r#"{"case":"case","amount":"1"}"#);
             assert!(
                 admission_totals(&db, "run", "case")
                     .unwrap_err()
