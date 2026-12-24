@@ -52,6 +52,14 @@ impl<C: X402SchemeClient> X402SchemeClient for BoundedClient<C> {
             else {
                 continue;
             };
+            if matches!(required, PaymentRequired::V2(_))
+                && let Some(extra) = offer.get_mut("extra")
+            {
+                let Some(filtered) = signing_extra(extra, self.scheme()) else {
+                    continue;
+                };
+                *extra = filtered;
+            }
             offer.insert(
                 "maxTimeoutSeconds".into(),
                 serde_json::value::to_raw_value(&timeout.min(MAX_AUTHORITY_SECONDS))
@@ -81,6 +89,32 @@ impl<C: X402SchemeClient> X402SchemeClient for BoundedClient<C> {
         }
         candidates
     }
+}
+
+// The pinned SDK decodes extra through an intermediate numeric value and
+// can treat an unknown explicit method as implicit EIP-3009. Keep only the
+// fields each client reads, validating the selector before SDK admission.
+fn signing_extra(raw: &RawValue, scheme: &str) -> Option<Box<RawValue>> {
+    let mut fields: BTreeMap<String, &RawValue> = serde_json::from_str(raw.get()).ok()?;
+    if scheme == "exact" {
+        if let Some(method) = fields.get("assetTransferMethod")
+            && !matches!(
+                serde_json::from_str::<String>(method.get()).ok()?.as_str(),
+                "eip3009" | "permit2"
+            )
+        {
+            return None;
+        }
+        fields.retain(|key, _| matches!(key.as_str(), "assetTransferMethod" | "name" | "version"));
+    } else {
+        fields.retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "facilitatorAddress" | "extensions" | "name" | "version"
+            )
+        });
+    }
+    serde_json::value::to_raw_value(&fields).ok()
 }
 
 struct OriginalOfferSigner {

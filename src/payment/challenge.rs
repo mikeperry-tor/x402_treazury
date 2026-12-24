@@ -2,7 +2,8 @@
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::header::HeaderMap;
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
+use std::collections::BTreeMap;
 
 const HEADER: &str = "payment-required";
 
@@ -158,7 +159,7 @@ pub(crate) async fn bound_challenge(
 
 // Preserve unrecognized seller metadata, but never let a map overwrite a
 // signing or retry decision, including fields nested in accepts and extra.
-fn payment_json(bytes: &[u8]) -> Result<Option<Value>> {
+pub(crate) fn payment_json(bytes: &[u8]) -> Result<Option<Value>> {
     if !bytes.trim_ascii_start().starts_with(b"{") {
         return Ok(None);
     }
@@ -166,8 +167,75 @@ fn payment_json(bytes: &[u8]) -> Result<Option<Value>> {
         Ok(value) => Ok(Some(value.0)),
         Err(e) if e.is_data() => Err(PinError::AmbiguousJson.into()),
         // A provider may wrap a header challenge in a non-JSON response.
-        Err(_) => Ok(None),
+        Err(_) => wide_offer_view(bytes),
     }
+}
+
+// A valid v2 offer can contain numbers outside serde_json::Value's range.
+// Check the original syntax first. For policy reads only, represent those
+// numbers as floats (never strings or unsigned integers). The SDK and the
+// journal receive the original offer. Keep duplicate checks on the full tree.
+fn wide_offer_view(bytes: &[u8]) -> Result<Option<Value>> {
+    let Ok(document) = serde_json::from_slice::<&RawValue>(bytes) else {
+        return Ok(None);
+    };
+    let view = numeric_view(document)?;
+    let parsed =
+        serde_json::from_slice::<PaymentJson>(&view).map_err(|_| PinError::AmbiguousJson)?;
+    Ok((parsed.0["x402Version"] == 2 && parsed.0["accepts"].is_array()).then_some(parsed.0))
+}
+
+fn numeric_view(document: &RawValue) -> Result<Vec<u8>> {
+    let mut remaining = document.get();
+    let mut view = remaining.as_bytes().to_vec();
+    while let Some(start) = remaining.find(|c: char| matches!(c, '"' | '-') || c.is_ascii_digit()) {
+        // Let serde_json consume each whole token, including escaped strings.
+        let token = serde_json::Deserializer::from_str(&remaining[start..])
+            .into_iter::<&RawValue>()
+            .next()
+            .context(PinError::AmbiguousJson)??
+            .get();
+        if !token.starts_with('"') && serde_json::from_str::<serde_json::Number>(token).is_err() {
+            let offset = view.len() - remaining.len() + start;
+            let number = &mut view[offset..offset + token.len()];
+            number.fill(b' ');
+            number[..3].copy_from_slice(b"0.0");
+        }
+        remaining = &remaining[start + token.len()..];
+    }
+    Ok(view)
+}
+
+pub(crate) fn truncate_description(resource: &mut Value) {
+    if let Some(desc) = resource.get_mut("description")
+        && let Some(text) = desc.as_str()
+        && text.chars().count() > 500
+    {
+        tracing::debug!(
+            limit_chars = 500,
+            "x402 challenge description truncated for facilitator protocol compatibility"
+        );
+        *desc = Value::String(text.chars().take(500).collect());
+    }
+}
+
+pub(super) fn sanitize_challenge(response: &mut reqwest::Response) -> Result<()> {
+    let Some(header) = response.headers().get(HEADER) else {
+        return Ok(());
+    };
+    let bytes = STANDARD.decode(header.as_bytes())?;
+    let mut challenge: BTreeMap<String, Box<RawValue>> = serde_json::from_slice(&bytes)?;
+    if challenge.get("x402Version").is_some_and(|v| v.get() == "1") {
+        let mut envelope = axum::http::Response::builder().status(response.status());
+        *envelope.headers_mut().expect("valid status") = response.headers().clone();
+        *response = envelope.body(bytes)?.into();
+    } else if let Some(raw) = challenge.get_mut("resource") {
+        let mut resource: Value = serde_json::from_str(raw.get())?;
+        truncate_description(&mut resource);
+        *raw = serde_json::value::to_raw_value(&resource)?;
+        set_header(response.headers_mut(), &challenge)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn decode_payment_header(raw: &[u8]) -> Option<Value> {
@@ -232,7 +300,7 @@ impl<'de> serde::de::Visitor<'de> for PaymentVisitor {
     }
 }
 
-fn set_header(headers: &mut HeaderMap, challenge: &Value) -> Result<()> {
+fn set_header(headers: &mut HeaderMap, challenge: &impl serde::Serialize) -> Result<()> {
     headers.insert(
         HEADER,
         STANDARD.encode(serde_json::to_vec(challenge)?).parse()?,

@@ -339,7 +339,9 @@ canonical Base mainnet USDC (`0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`).
 
 - **Supported schemes and mechanism selectors:** Static profiles support x402
   v1 and v2 `exact` and v2 `upto` (Permit2 `upto` requires an externally
-  provisioned allowance and never auto-approves one). Managed profiles support
+  provisioned allowance and never auto-approves one). Static v2 `exact`
+  requires `extra.assetTransferMethod` to be absent, `"eip3009"`, or
+  `"permit2"`. Managed profiles support
   v1 and v2 `exact` EIP-3009 only, requiring v2 `extra.assetTransferMethod` to
   be absent or `"eip3009"` (rejecting Permit2 and unknown transfer selectors).
 - **Version selection:** An operator can pin the
@@ -355,7 +357,10 @@ canonical Base mainnet USDC (`0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`).
   [payment extension boundaries](../providers/CAVEATS.md#payment-extension-and-offer-boundaries).
 - **Opaque offer metadata and amount fields:** `accepts[].outputSchema` and
   informational `extra` fields are treated as opaque metadata and echoed
-  unchanged without affecting payment authority. On v2 challenges, `amount`
+  unchanged without affecting payment authority. Both payers preserve the
+  original v2 offer in `accepted`, including numeric annotations outside
+  the range of machine integers and floating-point numbers. Managed payment
+  journals hash that same offer. On v2 challenges, `amount`
   alone governs the atomic payment amount (any legacy `maxAmountRequired` is
   opaque); v1 challenges use `maxAmountRequired`. Per-payment
   `max_api_payment_usdc` is checked in exact atomic micro-USDC before signing,

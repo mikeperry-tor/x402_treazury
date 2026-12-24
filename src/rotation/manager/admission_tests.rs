@@ -89,6 +89,97 @@ async fn fixture() -> Fixture {
 }
 
 #[tokio::test]
+async fn managed_payment_binds_the_original_offer_even_with_wide_metadata() {
+    let f = fixture().await;
+    let http = crate::network::NetworkContext::new(Default::default())
+        .unwrap()
+        .with_test_root(crate::test_tls::CA)
+        .http(
+            &crate::network::IsolationId::evm(&f.payer.address).unwrap(),
+            &f.url,
+            None,
+        )
+        .unwrap();
+    let original = format!(
+        r#"{{"scheme":"exact","network":"eip155:8453","asset":"{USDC}","amount":"7","payTo":"0x0000000000000000000000000000000000000003","maxTimeoutSeconds":60,"extra":{{"name":"USD Coin","version":"2","opaque":1e400}},"outputSchema":{{"example":18446744073709551617}}}}"#
+    );
+    let app = Router::new().route(
+        "/wide",
+        get({
+            let original = original.clone();
+            let payer = f.payer.address.clone();
+            move |headers: HeaderMap| {
+                let original = original.clone();
+                let payer = payer.clone();
+                async move {
+                    let bytes = STANDARD
+                        .decode(headers["payment-signature"].as_bytes())
+                        .unwrap();
+                    let mut fields: std::collections::BTreeMap<String, &RawValue> =
+                        serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(fields.remove("accepted").unwrap().get(), original);
+                    let payload = serde_json::to_value(fields).unwrap();
+                    assert_eq!(
+                        crate::test_signatures::recover_exact(&payload).to_string(),
+                        payer
+                    );
+                    assert_eq!(payload["payload"]["authorization"]["value"], "7");
+                    "paid"
+                }
+            }
+        }),
+    );
+    let (address, server) = crate::test_tls::serve(app).await;
+    let url = format!("https://{address}/wide");
+    for (offer, allowed) in [
+        (original.replace(r#""7""#, r#""101""#), false),
+        (
+            original.replace(r#""outputSchema":"#, r#""amount":"7","outputSchema":"#),
+            false,
+        ),
+        (original.clone(), true),
+    ] {
+        let body =
+            format!(r#"{{"x402Version":2,"resource":{{"url":"{url}"}},"accepts":[null,{offer}]}}"#);
+        let response = axum::http::Response::builder()
+            .status(402)
+            .header("payment-required", STANDARD.encode(body))
+            .body(Vec::<u8>::new())
+            .unwrap()
+            .into();
+        let result = match crate::payment::bound_challenge(response, 4096, None).await {
+            Ok(challenge) => {
+                f.pool
+                    .admit_fixture(
+                        &http,
+                        f.payer.clone(),
+                        http.get(&url).build().unwrap(),
+                        challenge,
+                    )
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        assert_eq!(result.is_ok(), allowed, "{result:?}");
+        let hashes: Vec<String> = f
+            .db()
+            .prepare("SELECT requirements_hash FROM payment_attempts")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        if allowed {
+            assert_eq!(hashes, [keccak256(original.as_bytes()).to_string()]);
+        } else {
+            assert!(hashes.is_empty());
+        }
+    }
+    server.abort();
+    f.close().await;
+}
+
+#[tokio::test]
 async fn managed_cleartext_request_cannot_create_payment_liability() {
     let f = fixture().await;
     let client = crate::payment::PaidClient::managed(Arc::new(f.pool.clone()));

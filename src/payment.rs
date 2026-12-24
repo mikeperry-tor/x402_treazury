@@ -5,6 +5,7 @@ use crate::payment::signer::EvmSigner;
 use crate::rotation::error::WalletSignerFailure;
 use alloy_primitives::U256;
 use anyhow::{Context, Result, ensure};
+#[cfg(test)]
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
 use std::sync::Arc;
@@ -16,7 +17,9 @@ use x402_types::scheme::client::{PaymentCandidate, PaymentSelector};
 mod bootstrap_tests;
 mod challenge;
 pub use challenge::X402Version;
+use challenge::sanitize_challenge;
 pub(crate) use challenge::{PinError, bound_challenge, decode_payment_header};
+pub(crate) use challenge::{payment_json, truncate_description};
 #[cfg(test)]
 mod challenge_tests;
 mod document_identity;
@@ -1731,33 +1734,6 @@ fn reserve_runtime_headers(request: &mut reqwest::Request, padding: Option<&str>
         .headers_mut()
         .try_reserve(missing)
         .map_err(crate::catalog::headers::capacity_error)
-}
-
-fn sanitize_challenge(response: &mut reqwest::Response) -> Result<()> {
-    if let Some(header) = response.headers().get("payment-required") {
-        let mut challenge: Value = serde_json::from_slice(&STANDARD.decode(header.as_bytes())?)?;
-        if let Some(desc) = challenge.pointer_mut("/resource/description")
-            && let Some(text) = desc.as_str()
-        {
-            if text.chars().count() > 500 {
-                tracing::debug!(
-                    limit_chars = 500,
-                    "x402 challenge description truncated for facilitator protocol compatibility"
-                );
-            }
-            *desc = Value::String(text.chars().take(500).collect());
-        }
-        let encoded = serde_json::to_vec(&challenge)?;
-        response
-            .headers_mut()
-            .insert("payment-required", STANDARD.encode(&encoded).parse()?);
-        if challenge["x402Version"] == 1 {
-            let mut envelope = axum::http::Response::builder().status(response.status());
-            *envelope.headers_mut().expect("valid status") = response.headers().clone();
-            *response = envelope.body(encoded)?.into();
-        }
-    }
-    Ok(())
 }
 
 /// Structured forms emitted by the pinned x402 HTTP resource server. Call only
