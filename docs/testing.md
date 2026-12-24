@@ -82,6 +82,13 @@ together).
   localized fixes. Never add automatic skip caches to Make stages.
 - **Consolidate setup, isolate state:** Share immutable synthetic inputs and
   helpers while keeping fresh mutable Stores, keys, and authorities per test.
+- **Parameterize scale limits and keep fixtures minimal:** Exercise storage,
+  byte, page, row, and journal limits through small parameterized bounds (for
+  example, KiB-scale caps rather than allocating >100 MiB files or journals on
+  disk) and lightweight offline synthetic fixtures rather than spawning
+  external daemons when testing parsing or verification logic. During
+  refactors, preserve existing regression tests rather than writing duplicate
+  suites.
 - **Assert functionality and forbidden side effects:** Check results, exact
   requests, persisted transitions, counts, and absent side effects (no
   signature on refusal, no publication on denial, no send before persistence,
