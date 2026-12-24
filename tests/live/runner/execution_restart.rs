@@ -63,6 +63,7 @@ pub(super) async fn perform(
     let mut progress = Instant::now() - Duration::from_secs(15);
     let observed = loop {
         let snapshot = rotation::snapshot(state,&m.treasury_id).await?;
+        check_stop(wait.stop)?;
         match evaluate_checkpoint(&snapshot, pool, job, checkpoint)? {
             CheckpointState::Observed => break snapshot,
             CheckpointState::Missed(funding) => {

@@ -832,6 +832,13 @@ async fn rotation_early_guards_preserve_attempted_state_and_reject_second_baseli
                     now().unwrap(),
                 )
                 .unwrap();
+            // A ready observation cannot override a simultaneous stop.
+            let stop = CancellationToken::new();
+            stop.cancel();
+            assert!(rotation::await_baseline(
+                &f.registry, &f.manifest, &f.manifest.phases[0], &request,
+                application.running().unwrap(), Instant::now() + Duration::from_secs(5), &stop
+            ).await.is_err());
             f.registry.event(&f.manifest.run_id,"rotation_started",&json!({"phase":f.manifest.phases[0].id,"round":0,"request":request,"estimate":estimate}),now().unwrap()).unwrap();
         }
         let before = f

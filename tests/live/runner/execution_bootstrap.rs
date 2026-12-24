@@ -44,6 +44,7 @@ pub(super) async fn wait(
             "application failed during bootstrap"
         );
         tokio::select! {
+            biased;
             _ = stop.cancelled() => anyhow::bail!("bootstrap cancelled; accepted funding work remains durable"),
             _ = tokio::time::sleep_until(deadline) => anyhow::bail!("bootstrap deadline reached: {funding_reason}; inspect funding warnings/status; no API calls dispatched"),
             _ = ticks.tick() => {},

@@ -276,10 +276,11 @@ impl Process {
         stop: CancellationToken,
     ) -> Result<Evidence> {
         let reason = tokio::select! {
-            result = self.child.wait() => { result?; "exited" },
+            biased;
             _ = self.fault.cancelled() => "output_failure",
             _ = stop.cancelled() => "cancelled",
             _ = tokio::time::sleep(timeout) => "deadline",
+            result = self.child.wait() => { result?; "exited" },
         };
         self.shutdown(reason, cleanup).await
     }
@@ -529,8 +530,10 @@ mod tests {
         .await;
         assert_eq!(e.stdout.bytes, b"unset");
         assert!(e.completed_in_time());
-        let mut late = e;
-        late.reason = "deadline".into();
+        // The child can exit successfully only after cleanup closes stdin.
+        let late = shell("read line || exit 0", 128, Duration::ZERO).await;
+        assert_eq!(late.reason, "deadline");
+        assert!(late.success);
         assert!(!late.completed_in_time());
         let e = shell("printf '123456789'", 4, Duration::from_secs(2)).await;
         assert_eq!(e.stdout.bytes, b"1234");

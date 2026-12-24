@@ -249,7 +249,7 @@ async fn inspect(
         &serde_json::to_vec_pretty(&record)?,
     )?;
     ensure!(
-        evidence.completed_in_time(),
+        evidence.completed_in_time() && !stop.is_cancelled(),
         "{label} inspection failed; private process evidence retained"
     );
     Ok(evidence.stdout.bytes)
