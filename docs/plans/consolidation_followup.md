@@ -23,21 +23,34 @@ git ls-files docs/plans
 
 | Phase | Target | Commit or ref | Validation | Review | Status |
 | --- | --- | --- | --- | --- | --- |
-| Inputs | Strict decoding, payment failures, and registry versions | Pending | Focused suites below | Design | In progress |
-| Input review | Check acquisition, diagnostics, and strict JSON | Pending | Targeted checks | Pending | Pending |
-| Evidence | Application correlation, typed proofs, and rotation | Pending | Focused suites below | Design | Pending |
-| Evidence review | Verify unsigned dependencies and admission failures | Pending | Runner checks | Pending | Pending |
-| Supervision | Cancellation, launch, and Tor evidence | Pending | Focused suites below | Design | Pending |
-| Guides | Resolve contradictions, ownership, and style | Pending | Links, anchors, ASCII | Pending | Pending |
-| Integration | Review fixes together and check offline contracts | Pending | Ordered checks | Pending | Pending |
+| Inputs | Strict decoding, payment failures, and registry versions | 92820719 through 7694a622 | 1020 library and 372 integration passes | Reviewed | Complete |
+| Input review | Check acquisition, diagnostics, and strict JSON | 7694a622 | TLS, stall repair, and wallet isolation tests | Reviewed | Complete |
+| Evidence | Application correlation, typed proofs, and rotation | b937f8f8 through 0a1817b3 | 116 library and 309 runner passes | Reviewed | Complete |
+| Evidence review | Verify unsigned dependencies and admission failures | 0a1817b3 | Nested facts and conflicting proof tests | Reviewed | Complete |
+| Supervision | Cancellation, launch, and Tor evidence | b027b203 and 489ff057 | 112 library and 312 runner passes | Reviewed | Complete |
+| Guides | Resolve contradictions, ownership, and style | d1d7edb3 | ASCII and 214 links | Reviewed | Complete |
+| Integration | Review fixes together and check offline contracts | 489ff057 | Ordered offline checks and complexity | Reviewed | Complete |
 | Cleanup | Remove the plan and review the final diff | Pending | Links and diff | Pending | Pending |
 
 #### Open findings and next action
 
-Start with input boundaries. Keep the existing history unless the user
-authorizes further changes. No publication, live funds, live Tor, dependency
-changes, or destructive state operations. Linux, consensus regtest, and
-release qualification are separate.
+The full offline check passed on the same source tree before folding the
+local fixups. It recorded 2747 Rust test passes, 47 ignored cases, 120
+Python tests, and no cognitive or cyclomatic complexity warnings against
+`bf780d0e`. The review found no remaining implementation blocker. Remove
+this plan after combined review, then review the plan-free diff.
+
+Keep the existing commits through `bf780d0e`. The inherited fixups and
+cross-topic history predate this task. No remote refs, live funds, private
+state, or dependencies changed. Linux, live Tor, consensus regtest, and
+release qualification remain separate.
+
+The exclusion reader still frames individual inputs to recover valid note
+identities from damaged records. The receipt observer still reads one
+transactional snapshot. Offline recovery resolves its own local state in
+the blocking worker. These paths preserve recovery and consistent reads.
+The funding health tests check behavior without freezing SQL ownership
+in a source-text assertion.
 
 ## Implementation and acceptance
 
