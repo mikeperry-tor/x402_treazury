@@ -453,3 +453,70 @@ fn init_json_preserves_state_and_address_schema() {
         success(wallet(&config, &["status", "--json"]))["treasury_id"]
     );
 }
+
+#[test]
+fn reserved_wallet_key_names_fail_before_initialization() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("deployment.toml");
+    std::fs::write(temp.path().join("upper"), b"").unwrap();
+    if temp.path().join("UPPER").exists() {
+        std::fs::write(
+            &config,
+            "version=1\nservers={}\n[treasury]\nstate_dir='wallet'\nkey_file='WALLET'\n",
+        )
+        .unwrap();
+        let out = wallet(&config, &["init", "--birthday", "1"]);
+        assert!(!out.status.success() && out.stdout.is_empty());
+        assert!(!temp.path().join("wallet").exists());
+    }
+    if temp.path().join("UPPER").exists() {
+        std::fs::write(
+            &config,
+            "version=1\nservers={}\n[treasury]\nstate_dir='nested'\nkey_file='NESTED/custom'\n",
+        )
+        .unwrap();
+        assert!(
+            wallet(&config, &["init", "--birthday", "1"])
+                .status
+                .success()
+        );
+        assert!(wallet(&config, &["addresses"]).status.success());
+    }
+    for parent in ["./wallet/.", "."] {
+        for name in [
+            "owner.lock",
+            "state.sqlite",
+            "state.sqlite-journal",
+            "state.sqlite-wal",
+            "state.sqlite-shm",
+            "backup.json",
+            "backup.json.tmp",
+        ] {
+            std::fs::write(&config, format!("version=1\nservers={{}}\n[treasury]\nstate_dir='wallet'\nkey_file='{parent}/{name}'\n")).unwrap();
+            let out = wallet(&config, &["init", "--birthday", "1"]);
+            assert!(!out.status.success() && out.stdout.is_empty());
+            assert!(!temp.path().join("wallet").exists());
+            assert!(!temp.path().join(name).exists());
+        }
+    }
+}
+
+#[test]
+fn missing_external_key_parent_permits_retry_without_state_cleanup() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("deployment.toml");
+    std::fs::write(
+        &config,
+        "version=1\nservers={}\n[treasury]\nstate_dir='wallet'\nkey_file='keys/custom'\n",
+    )
+    .unwrap();
+    let init = || wallet(&config, &["init", "--birthday", "1"]);
+    let first = init();
+    assert!(!first.status.success() && first.stdout.is_empty());
+    assert!(!temp.path().join("wallet").exists());
+    std::fs::create_dir(temp.path().join("keys")).unwrap();
+    assert!(init().status.success());
+    assert!(temp.path().join("keys/custom").is_file());
+    assert!(!init().status.success());
+    assert!(wallet(&config, &["addresses"]).status.success());
+}

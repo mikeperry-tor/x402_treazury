@@ -272,3 +272,33 @@ fn sqlite_full_rolls_back_preparation_without_releasing_existing_funds() {
     assert!(!store.operation_pending("operation").unwrap());
     assert_eq!(&*store.snapshot().unwrap().1, b"initial");
 }
+
+#[test]
+fn reserved_external_key_names_are_creation_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let keys = temp.path().join("keys");
+    crate::private_fs::create_dir(&keys).unwrap();
+    let dir = temp.path().join("state");
+    for name in [
+        "owner.lock",
+        "state.sqlite",
+        "state.sqlite-journal",
+        "state.sqlite-wal",
+        "state.sqlite-shm",
+        "backup.json",
+        "backup.json.tmp",
+    ] {
+        let key = keys.join(name);
+        assert!(Store::create(&dir, &key, 1, b"fixture").is_err());
+        assert!(!dir.exists() && !key.exists());
+        assert_eq!(keys.read_dir().unwrap().count(), 0);
+    }
+    let original = keys.join("custom");
+    let store = Store::create(&dir, &original, 1, b"fixture").unwrap();
+    let id = store.id().to_owned();
+    drop(store);
+    let legacy = keys.join("backup.json");
+    std::fs::rename(original, &legacy).unwrap();
+    let reopened = Store::open(&dir, &legacy, &id).unwrap();
+    assert_eq!(reopened.snapshot().unwrap().1.as_slice(), b"fixture");
+}

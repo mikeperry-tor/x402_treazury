@@ -396,6 +396,73 @@ fn read_snapshot(
         )?,
     ))
 }
+// Probe names in an empty private directory on the destination filesystem.
+// Case folding and Unicode equivalence vary even between volumes on one host.
+fn check_new_key(dir: &Path, key: &Path) -> Result<()> {
+    let name = key.file_name().context("missing encryption key filename")?;
+    ensure!(
+        key.as_os_str()
+            .as_encoded_bytes()
+            .ends_with(name.as_encoded_bytes())
+            && !key.is_symlink(),
+        "key must be a new file"
+    );
+    let key = std::path::absolute(key)?;
+    let parent = key.parent().context("missing key parent")?;
+    let dir = std::path::absolute(dir)?;
+    let base = dir
+        .parent()
+        .context("missing state parent")?
+        .canonicalize()?;
+    let state = dir.file_name().context("invalid state directory")?;
+    let probe = crate::private_fs::tempdir_in(&base)?;
+    private_file(&probe.path().join(state), true)?;
+    if parent.is_dir() {
+        let same_parent = parent.canonicalize()? == base;
+        ensure!(
+            !same_parent || !probe.path().join(name).try_exists()?,
+            "key cannot be the state directory"
+        );
+        check_wallet_filename(parent, name)
+    } else {
+        ensure!(
+            parent
+                .parent()
+                .context("missing external key directory")?
+                .canonicalize()?
+                == base
+                && probe
+                    .path()
+                    .join(parent.file_name().context("invalid key directory")?)
+                    .try_exists()?,
+            "create the external key directory before initialization"
+        );
+        check_wallet_filename(&base, name)
+    }
+}
+
+// Reserve these names even outside state. An empty external directory
+// may belong to a concurrent wallet or backup creator.
+fn check_wallet_filename(base: &Path, name: &std::ffi::OsStr) -> Result<()> {
+    let probe = crate::private_fs::tempdir_in(base)?;
+    private_file(&probe.path().join(name), true)?;
+    for reserved in [
+        "owner.lock",
+        "state.sqlite",
+        "state.sqlite-journal",
+        "state.sqlite-wal",
+        "state.sqlite-shm",
+        "backup.json",
+        "backup.json.tmp",
+    ] {
+        ensure!(
+            !probe.path().join(reserved).try_exists()?,
+            "choose a different encryption key name: reserved wallet or backup filename"
+        );
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn create(dir: &Path, key_file: &Path, birthday: u32, snapshot: &[u8]) -> Result<Self> {
         Self::create_with_network(dir, key_file, birthday, snapshot, TreasuryNetwork::Mainnet)
@@ -410,6 +477,7 @@ impl Store {
         ensure!(!snapshot.is_empty(), "treasury snapshot cannot be empty");
         ensure!(!dir.exists(), "refusing to overwrite state directory");
         ensure!(!key_file.exists(), "refusing to overwrite encryption key");
+        check_new_key(dir, key_file)?;
         crate::private_fs::create_dir(dir)?;
         let owner = lock(dir)?;
         let mut key = Zeroizing::new([0u8; 32]);
