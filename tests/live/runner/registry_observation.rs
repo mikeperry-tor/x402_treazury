@@ -13,8 +13,8 @@ impl Registry {
             m.start.pools.iter().any(|p| p == pool_name),
             "observation pool is not selected"
         );
-        let session: String = self.db.query_row("SELECT detail FROM events WHERE run=?1 AND kind='application_session' ORDER BY seq DESC LIMIT 1",[run],|r|r.get(0))?;
-        let binding: x402_treazury::qualification::Binding = x402_treazury::config_io::parse_json(session.as_bytes())?;
+        let session: String = self.db.query_row(&format!("SELECT {} FROM events WHERE run=?1 AND kind='application_session' ORDER BY seq DESC LIMIT 1", document_column("detail")),[run],|r|row_document(r, 0))?;
+        let binding: x402_treazury::qualification::Binding = events::object(&session)?;
         ensure!(
             binding.run == run && identifier(&binding.session) && identifier(pool),
             "invalid pool observation session or pool binding"

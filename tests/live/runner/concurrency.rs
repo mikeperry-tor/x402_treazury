@@ -183,7 +183,7 @@ fn batch(m: &Manifest, config: &Value, events: &[Value], ids: &[String]) -> Resu
             )?;
             let unused = outcomes
                 .get(payment["attempt_id"].as_str().context("attempt missing")?)
-                .copied()
+                .map(String::as_str)
                 == Some("EXPIRED_UNUSED");
             if unused {
                 ensure!(debit.is_none(), "unused authorization has a debit proof");
@@ -445,7 +445,7 @@ mod tests {
             report(&m, &config, &evidence).unwrap()[0]["status"],
             "incomplete"
         );
-        evidence["runtime_events"].as_array_mut().unwrap().push(json!({"kind":"payment_observed","detail":{"case":"a","attempts":[{"attempt_id":"a","resolution":{"attempt_id":"a","outcome":"EXPIRED_UNUSED","height":10,"hash":"canonical","block_time":100}}]}}));
+        evidence["runtime_events"].as_array_mut().unwrap().push(json!({"kind":"payment_observed","detail":{"case":"a","outcome":"EXPIRED_UNUSED","owner_closed":true,"attempts":[{"attempt_id":"a","resolution":{"attempt_id":"a","outcome":"EXPIRED_UNUSED","height":10,"hash":"canonical","block_time":100}}]}}));
         let result = report(&m, &config, &evidence).unwrap();
         assert_eq!(result[0]["status"], "passed");
         assert_eq!(result[0]["paid_calls"], 2);

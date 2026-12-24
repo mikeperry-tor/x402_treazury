@@ -1,5 +1,7 @@
 //! Validate case-correlated canonical debit proofs independently of seller claims.
+use super::projection::{CurrentEvent, Scope};
 use super::*;
+use events::QualificationEvent as Event;
 use std::collections::BTreeMap;
 impl Registry {
     pub fn record_receipt_observations(&self, run: &str, events: &[Value], now: i64) -> Result<()> {
@@ -36,7 +38,7 @@ impl Registry {
         Ok(())
     }
     pub fn verified_debits(&self, run: &str) -> Result<BTreeMap<String, Value>> {
-        let events = self.payment_events(run)?;
+        let events = self.current_events(run, Scope::Payments)?;
         verified(&events)
     }
     pub(super) fn payment_events(&self, run: &str) -> Result<Vec<Value>> {
@@ -46,83 +48,67 @@ impl Registry {
             .collect()
     }
 }
-pub(super) fn verified(events: &[Value]) -> Result<BTreeMap<String, Value>> {
-    let payments = by_attempt(events, "application_payment")?;
-    let receipts = by_attempt(events, "application_receipt")?;
-    let outcomes = super::settlement::indexed_outcomes(events, &payments)?;
-    let mut proofs = BTreeMap::new();
+pub(super) fn verified(rows: &[CurrentEvent]) -> Result<BTreeMap<String, Value>> {
+    let mut payments = BTreeMap::new();
+    let mut receipts = BTreeMap::new();
+    let mut observed = Vec::new();
+    let mut checks = Vec::new();
+    for row in rows {
+        match &row.detail {
+            Event::ApplicationPayment(p) => ensure!(
+                payments.insert(p.attempt_id.as_str(), p.as_ref()).is_none(),
+                "duplicate payment"
+            ),
+            Event::ApplicationReceipt(r) => ensure!(
+                receipts.insert(r.attempt_id.as_str(), r.as_ref()).is_none(),
+                "duplicate receipt"
+            ),
+            Event::PaymentObserved(o) => observed.push(o.as_ref()),
+            Event::ApplicationDebitVerified(d) => checks.push(d.as_ref()),
+            _ => {}
+        }
+    }
+    ensure!(
+        checks.len() <= 10000,
+        "debit proof report exceeds 10000-event limit"
+    );
+    let outcomes = super::settlement::checked_outcomes(observed, |attempt, case| {
+        payments.get(attempt).is_some_and(|p| p.case == case)
+    })?;
+    let mut proofs = BTreeMap::<String, (alloy_primitives::U256, Vec<Value>)>::new();
     let mut authorizations = std::collections::BTreeSet::new();
     let mut verified_attempts = std::collections::BTreeSet::new();
-    for row in events
-        .iter()
-        .filter(|row| row["kind"] == "application_debit_verified")
-    {
+    for event in checks {
+        let attempt = event.attempt_id.as_str();
         ensure!(
-            verified_attempts.len() < 10000,
-            "debit proof report exceeds 10000-event limit"
-        );
-        let event = &row["detail"];
-        let case = event["case"].as_str().context("debit proof case missing")?;
-        let attempt = event["attempt_id"]
-            .as_str()
-            .context("debit attempt missing")?;
-        ensure!(
-            event["status"] == "verified" && verified_attempts.insert(attempt.to_owned()),
+            event.status == "verified" && verified_attempts.insert(attempt),
             "expected one verified debit per payment attempt"
         );
-        let payment = payments
-            .get(attempt)
-            .filter(|p| p["case"] == case)
-            .context("missing debit payment")?;
-        let receipt = receipts
-            .get(attempt)
-            .filter(|r| r["case"] == case)
-            .context("missing debit receipt")?;
-        let proof = &event["proof"];
+        let payment = payments.get(attempt).context("missing debit payment")?;
+        let receipt = receipts.get(attempt).context("missing debit receipt")?;
         let payer = validate_proof(event, payment, receipt)?;
+        let proof = event.proof.as_ref().context("missing debit proof")?;
         ensure!(
-            authorizations.insert((
-                payer,
-                proof["nonce"]
-                    .as_str()
-                    .context("debit nonce missing")?
-                    .parse::<alloy_primitives::B256>()?,
-            )),
+            authorizations.insert((payer, proof.nonce.parse::<alloy_primitives::B256>()?)),
             "canonical payment attributed to more than one case"
         );
-        let summary = proofs
-            .entry(case.to_owned())
-            .or_insert_with(|| json!({"verified_total_atomic":"0","attempts":[]}));
-        let total: alloy_primitives::U256 = summary["verified_total_atomic"]
-            .as_str()
-            .context("debit total missing")?
-            .parse()?;
-        let amount: alloy_primitives::U256 = proof["amount_atomic"]
-            .as_str()
-            .context("debit amount missing")?
-            .parse()?;
-        summary["verified_total_atomic"] = json!(
-            total
-                .checked_add(amount)
-                .context("case debit total overflow")?
-                .to_string()
-        );
-        summary["attempts"]
-            .as_array_mut()
-            .context("debit attempts missing")?
-            .push(json!({"attempt_id":event["attempt_id"],"proof":proof}));
+        let (total, attempts) = proofs.entry(event.case.clone()).or_default();
+        *total = total
+            .checked_add(proof.amount_atomic.parse()?)
+            .context("case debit total overflow")?;
+        attempts.push(json!({"attempt_id":attempt,"proof":proof}));
     }
     // A later debit cannot turn an earlier unknown charge into zero. Keep
     // partial proofs in their original events; publish a case total only
     // when every attempted authorization has a debit or proven non-use.
     let mut incomplete = std::collections::BTreeSet::new();
     for (attempt, payment) in payments {
-        let case = payment["case"].as_str().context("payment case missing")?;
+        let case = payment.case.as_str();
         if !proofs.contains_key(case) {
             continue;
         }
         let verified = verified_attempts.contains(attempt);
-        let unused = outcomes.get(attempt).copied() == Some("EXPIRED_UNUSED");
+        let unused = outcomes.get(attempt).map(String::as_str) == Some("EXPIRED_UNUSED");
         ensure!(
             !(unused && verified),
             "unused authorization has a debit proof"
@@ -134,10 +120,21 @@ pub(super) fn verified(events: &[Value]) -> Result<BTreeMap<String, Value>> {
     for case in incomplete {
         proofs.remove(&case);
     }
-    Ok(proofs)
+    Ok(proofs
+        .into_iter()
+        .map(|(id, (total, attempts))| {
+            (
+                id,
+                json!({"verified_total_atomic":total.to_string(),"attempts":attempts}),
+            )
+        })
+        .collect())
 }
 
-pub(crate) fn by_attempt<'a>(events: &'a [Value], kind: &str) -> Result<BTreeMap<&'a str, &'a Value>> {
+pub(crate) fn by_attempt<'a>(
+    events: &'a [Value],
+    kind: &str,
+) -> Result<BTreeMap<&'a str, &'a Value>> {
     let mut result = BTreeMap::new();
     for e in events.iter().filter(|e| e["kind"] == kind) {
         let detail = &e["detail"];
@@ -151,41 +148,28 @@ pub(crate) fn by_attempt<'a>(events: &'a [Value], kind: &str) -> Result<BTreeMap
 }
 
 fn validate_proof(
-    event: &Value,
-    payment: &Value,
-    receipt: &Value,
+    event: &events::ApplicationDebitCheck,
+    payment: &events::ApplicationPayment,
+    receipt: &events::ApplicationReceipt,
 ) -> Result<alloy_primitives::Address> {
-    super::application::validate_success(&receipt["receipt"], payment)?;
-    for original in [payment, receipt] {
-        ensure!(
-            event["attempt_id"] == original["attempt_id"]
-                && event["session"] == original["session"],
-            "canonical debit proof correlation differs"
-        );
-    }
-    let proof = &event["proof"];
-    let payer: alloy_primitives::Address = proof["payer"]
-        .as_str()
-        .context("debit payer missing")?
-        .parse()?;
-    let admitted: alloy_primitives::Address = payment["address"]
-        .as_str()
-        .context("admitted payer missing")?
-        .parse()?;
-    let _: alloy_primitives::Address = proof["payee"]
-        .as_str()
-        .context("debit payee missing")?
-        .parse()?;
-    let _: alloy_primitives::B256 = proof["block_hash"]
-        .as_str()
-        .context("debit block hash missing")?
-        .parse()?;
+    super::application::validate_success(&receipt.receipt, &payment.address)?;
+    ensure!(
+        event.case == payment.case
+            && event.case == receipt.case
+            && event.session == payment.session
+            && event.session == receipt.session,
+        "canonical debit proof correlation differs"
+    );
+    let proof = event.proof.as_ref().context("missing debit proof")?;
+    let payer: alloy_primitives::Address = proof.payer.parse()?;
+    let admitted: alloy_primitives::Address = payment.address.parse()?;
+    let _: alloy_primitives::Address = proof.payee.parse()?;
+    let _: alloy_primitives::B256 = proof.block_hash.parse()?;
     ensure!(
         payer == admitted
-            && proof["amount_atomic"] == payment["amount"]
-            && proof["transaction"] == receipt["receipt"]["transaction"]
-            && proof["block_height"].as_u64().is_some()
-            && receipt["receipt"]["classification"] == "seller_success",
+            && proof.amount_atomic == payment.amount
+            && receipt.receipt["transaction"] == proof.transaction
+            && receipt.receipt["classification"] == "seller_success",
         "canonical debit proof differs from admitted payment or seller receipt"
     );
     Ok(payer)

@@ -1,45 +1,45 @@
 //! Observe production evidence; never infer settlement from an MCP/seller result.
 use super::*;
 /// An attempt belongs to exactly one admission in the run.
-pub(crate) fn outcomes(events: &[Value]) -> Result<std::collections::BTreeMap<&str, &str>> {
-    indexed_outcomes(events, &by_attempt(events, "application_payment")?)
+pub(crate) fn outcomes(events: &[Value]) -> Result<std::collections::BTreeMap<String, String>> {
+    let admissions = by_attempt(events, "application_payment")?;
+    let observations = events
+        .iter()
+        .filter(|e| e["kind"] == "payment_observed")
+        .map(|e| events::object::<events::PaymentObserved>(&e["detail"].to_string()))
+        .collect::<Result<Vec<_>>>()?;
+    checked_outcomes(&observations, |attempt, case| {
+        admissions.get(attempt).is_some_and(|p| p["case"] == case)
+    })
 }
 
-pub(super) fn indexed_outcomes<'a>(
-    events: &'a [Value],
-    admissions: &std::collections::BTreeMap<&str, &Value>,
-) -> Result<std::collections::BTreeMap<&'a str, &'a str>> {
+pub(super) fn checked_outcomes<'a>(
+    observations: impl IntoIterator<Item = &'a events::PaymentObserved>,
+    admitted: impl Fn(&str, &str) -> bool,
+) -> Result<std::collections::BTreeMap<String, String>> {
     let mut result = std::collections::BTreeMap::new();
-    for event in events.iter().filter(|e| e["kind"] == "payment_observed") {
-        let detail = &event["detail"];
-        let case = detail["case"]
-            .as_str()
-            .context("observed payment case missing")?;
-        for row in detail["attempts"].as_array().into_iter().flatten() {
-            let attempt = row["attempt_id"]
-                .as_str()
-                .context("observed attempt missing")?;
+    for event in observations {
+        for row in &event.attempts {
             ensure!(
-                admissions.get(attempt).is_some_and(|payment| payment["case"] == case),
+                admitted(&row.attempt_id, &event.case),
                 "canonical observation differs from payment admission"
             );
-            let resolution = &row["resolution"];
+            let resolution = &row.resolution;
             ensure!(
-                resolution["attempt_id"] == attempt
-                    && resolution["height"].as_u64().is_some()
-                    && resolution["block_time"].as_u64().is_some()
-                    && resolution["hash"].as_str().is_some_and(|s| !s.is_empty()),
+                resolution.attempt_id == row.attempt_id
+                    && resolution.height >= 0
+                    && resolution.block_time >= 0
+                    && !resolution.hash.is_empty(),
                 "canonical attempt observation incomplete"
             );
-            let outcome = resolution["outcome"]
-                .as_str()
-                .context("canonical outcome missing")?;
             ensure!(
-                matches!(outcome, "USED" | "EXPIRED_UNUSED"),
+                matches!(resolution.outcome.as_str(), "USED" | "EXPIRED_UNUSED"),
                 "unknown canonical authorization outcome"
             );
             ensure!(
-                result.insert(attempt, outcome).is_none(),
+                result
+                    .insert(row.attempt_id.clone(), resolution.outcome.clone())
+                    .is_none(),
                 "duplicate canonical authorization outcome"
             );
         }

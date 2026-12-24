@@ -1873,6 +1873,9 @@ fn dispatch_first(f: &Fixture) -> Registry {
     r.reserve_batch("test_run", "one", &["call".into()], 10)
         .unwrap();
     r.dispatching("test_run", "call").unwrap();
+    let case = &f.manifest.cases[0];
+    r.event("test_run","application_claim",&json!({"case":case.id,"session":"s","server":case.server,"source":case.source,"tool":case.tool,"mode":"unsigned","started_micros":0}),10).unwrap();
+    r.event("test_run","application_finished",&json!({"case":case.id,"session":"s","is_error":false,"elapsed_ms":0,"finished_micros":1}),10).unwrap();
     r
 }
 
@@ -1892,5 +1895,23 @@ fn current_flat_events_share_uniqueness_with_existing_registry_rows() {
         let event=QualificationEvent::decode(kind,&current.to_string()).unwrap();
         let error=db.execute("INSERT INTO events(run,kind,detail,at) VALUES('test_run',?1,?2,5)",rusqlite::params![event.kind(),serde_json::to_string(&event).unwrap()]).unwrap_err();
         assert_eq!(error.sqlite_error_code(),Some(rusqlite::ErrorCode::ConstraintViolation));
+    }
+}
+
+#[test]
+fn unsigned_dependency_requires_consistent_completion() {
+    for sql in [
+        "DELETE FROM events WHERE kind='application_finished'",
+        "UPDATE events SET detail=json_set(detail,'$.is_error',json('true')) WHERE kind='application_finished'",
+        "UPDATE events SET detail=json_set(detail,'$.unknown',1) WHERE kind='application_claim'",
+    ] {
+        let f=unsigned_dependency();
+        let mut r=dispatch_first(&f);
+        r.finish_unsigned("test_run","call",br#"{"result":{"isError":false,"content":[]}}"#,true).unwrap();
+        let before=reserved(&r);
+        report_db(&f).execute_batch(sql).unwrap();
+        assert!(r.projection(&f.manifest,true).is_err());
+        assert!(r.reserve_batch("test_run","second",&["next".into()],12).is_err());
+        assert_eq!(reserved(&r),before);
     }
 }
