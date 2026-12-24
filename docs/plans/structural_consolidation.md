@@ -1,8 +1,8 @@
 # Pre-merge structural consolidation
 
 **Status** - In progress on `structural_consolidation`, branched from
-`deadcode_pruning` at `508f97c8`. Slices A through D passed implementation and
-integration review, including the additional qualification slices.
+`deadcode_pruning` at `508f97c8`. Slices A through D and the complete
+offline branch review passed. Continue on the separate pruning branch.
 
 The starting baseline for this plan is
 `5b6b64381bc6a501bb15076782f183b22d32c867` (following retirement of the dead
@@ -71,21 +71,21 @@ handoff.
 | [D4a](#d4a-cancellation-and-admission) | Start transaction, launches and fault notification | `7417c08c` | Clippy, 225 library, 306 runner, and one failover pass | Reviewed outage deadlines and forced cleanup with broken diagnostics | Done |
 | [D2c](#d2c-named-lifecycle-records) | Shared current lifecycle decoder | `d00480ec` | Clippy, 158 library, 307 runner, and one failover pass | Reviewed named lifecycle records, restart continuity, and service reservation rollback | Done |
 | ID | Integration boundary D | `d00480ec` | Static checks and complexity against both bases | Reviewed attempt ownership, typed projections, and lifecycle records. Combined and standalone reviews passed. Tree matched `e161c085` after autosquash from published `d2dac308` | Done |
-| F | Whole-branch combined review (`c074f313..HEAD`) | Pending | Full `make check COMPLEXITY_BASE_REF=c074f313` | Whole-changeset review | Pending |
+| F | Whole-branch combined review (`c074f313..HEAD`) | `da947944` | Static, Clippy, 32 compatibility, 2581 default, 19 proving, 92 lifecycle, and one codec pass | Reviewed job and operation agreement within each restart snapshot. Combined review passed | Done |
 | [S](#pre-merge-branch-squash-mapping) | Authorized pre-merge squash of superseded `fix(...)` commits | Pending | Tree parity (`git diff` empty) and invalidated checks | Post-squash review | Pending |
 | C | Remove completed plan and review final plan-free branch | Pending | Links, anchors, `git diff --check` | Cleanup review | Pending |
 
 #### Open findings and next action
 
-- **Next action** - Run the ordered offline checks and whole-branch review.
+- **Next action** - Create `structural_consolidation_pruned` from the
+  implementation branch. Fold eligible Tier 1 fixes only on the new branch,
+  verify tree parity and retained commits, and review before cleanup.
 - **B1** - Payment and relay decisions share typed exchange facts.
   Original diagnostics and acquisition errors retain internal `anyhow`
   values to preserve source details. This differs from the edge-only target.
-- **Validation** - See `target/structural-life*-*.log` and
-  `target/structural-id-life-*.log`. Both comparisons showed no new
-  complexity warnings. Linux, Docker consensus, and live qualification
-  remain unverified. The published D1 fixups through `d2dac308` remain
-  intact on the implementation branch.
+- **Validation** - The ordered checks passed in
+  `target/structural-f-restart.log`. Linux, Docker consensus, and live
+  qualification remain unverified.
 - **History** - Preserve the retired pruning plan and all checkpoint commits.
   Fold only eligible standalone fixes on `structural_consolidation_pruned`.
   Keep the implementation branch and every other existing ref unchanged
@@ -150,10 +150,9 @@ This plan builds only on existing workspace dependencies verified in
   within `5b6b64381bc6a501bb15076782f183b22d32c867..HEAD`.
 - This plan does **not** authorize pushing, merging, dependency vendoring,
   live-funded qualification, or destructive changes to private wallet state.
-- **Phase S** rewrites unpublished `deadcode_pruning` commits strictly after
-  `c074f3133ea985b45494596a82353536c8a7e301` (`origin/main`) and must wait for
-  explicit user authorization before running. Never rewrite `c074f313` or any
-  commit reachable from `origin/main`.
+- **Phase S** has user approval only for the new local branch. Preserve
+  all existing refs, including the published history through `d2dac308`.
+  Preserve `c074f313` and its ancestors on both branches.
 - Offline checks on macOS do not qualify Linux CI behavior, Docker consensus
   regtest suites, live Tor routing, or live-funded settlement (tracked under
   [deferred live integration acceptance](deferred/live_integration_acceptance.md)).
@@ -927,6 +926,13 @@ through D, and are not depended on by kept refactors or Tier 3 commits:
 | **D2** (1 fix) | `86a77f6e` | - |
 | **D3** (8 fixes) | `58a3e7d9`, `32d11866`, `9b8f220b`, `c4a00701`, `e067adf5`, `50faa7ce`, `43eb7ca3`, `e32db4f4` | - |
 | **D4** (3 fixes) | `19747061`, `8d626adb`, `db72defa` | - |
+
+Where a later slice depends on an earlier fix, fold the fix into its
+first consumer. In particular, A2 needs the related signing and retry
+changes together. A3 needs the configuration and host checks.
+`79c36050` needs the boolean dependency result and its polling support.
+C1 needs both Tor wallet changes, and D2 needs the earlier replacement
+allocation evidence. Keep every companion and checkpoint separate.
 
 ### Tier 2: Fixes interleaved with kept refactors or Tier 3 commits (13 commits)
 
