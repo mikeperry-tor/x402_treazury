@@ -100,6 +100,8 @@ x402-reqwest = "=2.0.2"
 x402-types = "=2.0.2"
 
 [dev-dependencies]
+quote = "1"
+syn = { version = "3", features = ["full", "parsing"] }
 incrementalmerkletree = "0.9"
 orchard = { version = "0.16.0", default-features = false }
 tempfile = "3"
