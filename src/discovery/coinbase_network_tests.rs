@@ -436,9 +436,10 @@ async fn fixture() {
     assert!(result.is_err());
     assert!(
         logs.lines().any(|line| line.contains("WARN")
-            && line.contains("Coinbase directory search failed; no valid result was obtained")
-            && line.contains("http_status=403")
-            && line.contains("unsuccessful HTTP status")),
+            && line.contains("stage=\"coinbase_search\"")
+            && line.contains("failure_kind=\"http_status\"")
+            && line.contains("authorization_may_charge=false")
+            && line.contains("http_status=403")),
         "{logs}"
     );
     assert_eq!(
@@ -676,17 +677,17 @@ async fn fixture() {
         if status == 206 {
             assert!(
                 logs.lines()
-                    .any(|line| line.contains("Coinbase directory search failed")
-                        && line.contains("http_status=206")
-                        && line.contains("server did not deliver a complete response")),
+                    .any(|line| line.contains("stage=\"coinbase_search\"")
+                        && line.contains("failure_kind=\"partial_response\"")
+                        && line.contains("http_status=206")),
                 "{logs}"
             );
         } else {
             assert!(
                 logs.lines()
-                    .any(|line| line.contains("Coinbase directory search failed")
+                    .any(|line| line.contains("stage=\"coinbase_search\"")
+                        && line.contains("failure_kind=\"http_status\"")
                         && line.contains(&format!("http_status={status}"))
-                        && line.contains("unsuccessful HTTP status")
                         && line.contains("authorization_may_charge=false")),
                 "{logs}"
             );
@@ -724,13 +725,15 @@ async fn fixture() {
     );
 
     let (result, logs) = capture_warnings(invoke(&m, "reader", "uncertain")).await;
-    let error = result.unwrap_err().to_string();
+    let failure = result.unwrap_err();
+    let error = failure.to_string();
+    assert_eq!(format!("{failure:#}").matches(&error).count(), 1);
     assert!(
         logs.lines()
-            .any(|line| line.contains("Coinbase directory search failed")
+            .any(|line| line.contains("stage=\"coinbase_search\"")
+                && line.contains("failure_kind=")
                 && line.contains("authorization_may_charge=true")
-                && line.contains("http_status=502")
-                && line.contains("do not automatically repeat")),
+                && line.contains("http_status=502")),
         "{logs}"
     );
     assert!(!logs.contains("PRIVATE_RELAY_FAILURE"), "{logs}");

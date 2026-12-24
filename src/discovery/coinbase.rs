@@ -148,7 +148,13 @@ impl Manager {
                         "Coinbase directory search failed; no valid result was obtained"
                     }
                 );
-            }).map_err(|error| crate::payment::error::ExchangeError::api(error,false,false))
+            }).map_err(|error| {
+                use crate::payment::error::ExchangeError;
+                if error.downcast_ref::<ExchangeError>().is_some_and(|e| e.may_have_charged && e.non_read == Some(false)) {
+                    return error;
+                }
+                ExchangeError::api(error, false, false)
+            })
         }).await?
     }
 }

@@ -373,6 +373,7 @@ impl SearchRelay {
                 client,
                 target,
                 contract,
+                TargetFailure::error,
                 limit,
                 setting,
                 outer_limit,
@@ -409,7 +410,14 @@ impl Prepared {
         for (entry, _) in &self.entries {
             match cache.admit(entry).await {
                 Admission::Cached(Ok(response)) => {
-                    return Some(checked_cached(response, entry, limit, setting, any_payment));
+                    return Some(checked_cached(
+                        response,
+                        TargetFailure::error,
+                        entry,
+                        limit,
+                        setting,
+                        any_payment,
+                    ));
                 }
                 Admission::Cached(Err(failure)) => {
                     any_payment |= failure.exchange.may_have_charged;
@@ -430,6 +438,7 @@ impl Prepared {
         client: PaidClient,
         target: &TargetRequest,
         contract: Contract,
+        failure_error: fn(TargetFailure, bool) -> anyhow::Error,
         limit: usize,
         setting: &'static str,
         outer_limit: Option<usize>,
@@ -543,12 +552,19 @@ impl Prepared {
             };
             match outcome {
                 Ok(response) => {
-                    return checked_cached(response, entry, limit, setting, any_payment);
+                    return checked_cached(
+                        response,
+                        failure_error,
+                        entry,
+                        limit,
+                        setting,
+                        any_payment,
+                    );
                 }
                 Err(failure) => {
                     any_payment |= failure.exchange.may_have_charged;
                     if !failure.exchange.advance {
-                        return Err(failure.error(any_payment));
+                        return Err(failure_error(failure, any_payment));
                     }
                     if cache.is_some() && index + 1 < self.entries.len() {
                         tracing::info!(
@@ -571,7 +587,7 @@ impl Prepared {
                 }
             }
         }
-        Err(last.error(any_payment))
+        Err(failure_error(last, any_payment))
     }
 }
 
@@ -594,6 +610,7 @@ fn later_delay(
 
 fn checked_cached(
     mut response: Arc<Response>,
+    failure_error: fn(TargetFailure, bool) -> anyhow::Error,
     entry: &Entry,
     limit: usize,
     setting: &'static str,
@@ -616,7 +633,10 @@ fn checked_cached(
             unsigned_target: true,
             ..Default::default()
         });
-        return Err(failure.error(possible || response.payment_may_have_occurred));
+        return Err(failure_error(
+            failure,
+            possible || response.payment_may_have_occurred,
+        ));
     }
     if possible && !response.payment_may_have_occurred {
         Arc::make_mut(&mut response).payment_may_have_occurred = true;

@@ -39,12 +39,7 @@ impl ResponseFacts {
         let mut facts = error
             .downcast_ref::<Self>()
             .copied()
-            .or_else(|| {
-                error
-                    .downcast_ref::<ExchangeError>()
-                    .and_then(|e| e.response)
-            })
-            .or_else(|| crate::discovery_relay::retained_exchange(error)?.response)
+            .or_else(|| ExchangeError::find(error)?.response)
             .or_else(|| {
                 error
                     .downcast_ref::<HttpFailure>()
@@ -335,6 +330,16 @@ mod tests {
         let shared =
             crate::discovery_relay::document::SharedFailure::capture(&error, "help_failed");
         assert_eq!(shared.status(), Some(201));
+        let cached = shared.error();
+        let warning = ExchangeError::find(&cached).unwrap().to_string();
+        assert_eq!(cached.to_string(), warning);
+        assert_eq!(format!("{cached:#}").matches(&warning).count(), 1);
+        let wrapped = anyhow::Error::new(crate::network::acquisition::Failure::validation(cached));
+        assert!(crate::payment::may_have_charged(&wrapped));
+        assert_eq!(
+            ResponseFacts::from_error(&wrapped).unwrap().provider,
+            Some(StatusCode::CREATED)
+        );
         let presented = present(&shared.error()).unwrap();
         assert!(presented.starts_with("Provider API HTTP 201 Created:"));
         assert!(!presented.contains("PRIVATE"));
