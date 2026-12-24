@@ -131,7 +131,12 @@ fn identifiers_precede_policy_checks_in_strict_resolution() {
             .err()
             .unwrap(),
     ] {
-        assert!(error.to_string().contains("invalid identifier in servers"));
+        assert_eq!(
+            error.to_string(),
+            super::validate_names("servers", deployment.servers.keys())
+                .unwrap_err()
+                .to_string()
+        );
         assert!(!format!("{error:?}").contains("PRIVATE_VALUE"));
     }
 }

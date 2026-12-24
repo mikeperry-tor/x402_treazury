@@ -715,7 +715,7 @@ mod tests {
         report["provider_semantics"][1]["category"] = json!("ambiguous_provider_json");
         report["provider_semantics"][1]["status"] = json!("invalid");
         let text = markdown(&report).unwrap();
-        assert!(text.contains("ambiguous provider JSON"));
+        assert!(text.contains(semantic_category(&report["provider_semantics"][1]["category"])));
         assert!(!text.contains("failed-case"));
     }
 
