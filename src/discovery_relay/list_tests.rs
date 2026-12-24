@@ -1608,6 +1608,7 @@ async fn paid_relay_service_failures_advance_without_replaying_the_authorization
                 harness.client.clone(),
                 &target,
                 Contract::Catalog,
+                TargetFailure::error,
                 4096,
                 "max_response_bytes",
                 None,

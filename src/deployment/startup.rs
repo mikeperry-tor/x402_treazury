@@ -167,13 +167,9 @@ impl SharedFailure {
 impl std::fmt::Display for SharedFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.exchange.cause {
-            crate::payment::error::Cause::Limit(limit) => write!(f, "{limit}")?,
-            _ => f.write_str(self.diagnostic.reason)?,
+            crate::payment::error::Cause::Limit(limit) => write!(f, "{limit}"),
+            _ => f.write_str(self.diagnostic.reason),
         }
-        if self.exchange.may_have_charged {
-            write!(f, ". {}", self.exchange)?;
-        }
-        Ok(())
     }
 }
 impl std::error::Error for SharedFailure {
@@ -1423,6 +1419,8 @@ mod deferred_tests {
         let original = crate::payment::with_submission(anyhow::anyhow!("private detail"));
         let shared = anyhow::Error::new(SharedFailure::capture(original)).context("shared load");
         assert!(crate::payment::may_have_charged(&shared));
+        let warning = crate::payment::error::ExchangeError::capture(&shared).to_string();
+        assert_eq!(format!("{shared:#}").matches(&warning).count(), 1);
         assert!(!format!("{shared:#}").contains("private detail"));
     }
 

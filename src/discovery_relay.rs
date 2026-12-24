@@ -142,7 +142,7 @@ impl RelayFailure {
                         .map(|status| status.as_u16())
                 }),
             })
-            .or_else(|| match error.downcast_ref::<ExchangeError>()?.cause {
+            .or_else(|| match ExchangeError::find(error)?.cause {
                 Cause::Relay(relay) => Some(relay),
                 _ => None,
             })
@@ -235,7 +235,16 @@ struct TargetFailure {
 }
 
 pub(crate) fn retained_exchange(error: &anyhow::Error) -> Option<ExchangeError> {
-    error.downcast_ref::<TargetFailure>().map(|f| f.exchange)
+    error
+        .downcast_ref::<TargetFailure>()
+        .map(|f| f.exchange)
+        .or_else(|| {
+            error.chain().find_map(|cause| {
+                cause
+                    .downcast_ref::<document::SharedFailure>()
+                    .map(|f| f.exchange)
+            })
+        })
 }
 impl TargetFailure {
     fn new(reason: &'static str, status: Option<u16>, advance: bool) -> Self {
@@ -273,12 +282,15 @@ impl TargetFailure {
         self.location = location;
         self
     }
-    fn error(self, possible: bool) -> anyhow::Error {
-        let error = match self.exchange.cause {
+    fn diagnostic(mut self, possible: bool) -> anyhow::Error {
+        self.exchange.may_have_charged |= possible;
+        match self.exchange.cause {
             Cause::Limit(limit) => anyhow::Error::new(limit).context(self),
             _ => self.into(),
-        };
-        ExchangeError::api(error, false, possible || self.exchange.may_have_charged)
+        }
+    }
+    fn error(self, possible: bool) -> anyhow::Error {
+        ExchangeError::api(self.diagnostic(possible), false, false)
     }
 }
 impl std::fmt::Display for TargetFailure {
@@ -729,6 +741,7 @@ impl Relay {
                 client,
                 &request.target,
                 sequence::Contract::Catalog,
+                TargetFailure::error,
                 request.limit,
                 request.setting,
                 None,
