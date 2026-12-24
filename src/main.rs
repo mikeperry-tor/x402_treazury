@@ -76,24 +76,7 @@ fn finish(result: Result<()>) -> std::process::ExitCode {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             report_terminal_failure(&error);
-            // TOML diagnostics can quote a whole source line or a rejected value.
-            if let Some(parse) = error.downcast_ref::<toml::de::Error>() {
-                let kind = match parse.message() {
-                    message if message.starts_with("unknown field") => "unknown field",
-                    message if message.ends_with("expected a boolean") => "expected a boolean",
-                    message if message.starts_with("SOCKS endpoint must be") => {
-                        "SOCKS endpoint must be an IP literal or network name with a nonzero port, or unix:/absolute/path"
-                    }
-                    _ => "invalid syntax or value",
-                };
-                if let Some(span) = parse.span() {
-                    eprintln!("error: TOML {kind} at byte offset {}", span.start);
-                } else {
-                    eprintln!("error: TOML {kind}");
-                }
-            } else {
-                eprintln!("error: {error:#}");
-            }
+            eprintln!("error: {}", x402_treazury::terminal_error(&error));
             if error.is::<x402_treazury::server::ForcedShutdown>() {
                 // The operator explicitly chose force. Returning from tokio::main
                 // would still join blocking store/scan/proving work indefinitely.

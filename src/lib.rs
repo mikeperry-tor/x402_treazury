@@ -66,6 +66,27 @@ pub(crate) mod test_ports;
 
 pub mod private_fs;
 
+/// TOML diagnostics can quote a whole source line or a rejected value.
+/// Preserve the usual CLI cause chain only when it has no TOML parser error.
+pub fn terminal_error(error: &anyhow::Error) -> String {
+    let Some(parse) = error
+        .chain()
+        .find_map(|e| e.downcast_ref::<toml::de::Error>())
+    else {
+        return format!("{error:#}");
+    };
+    let kind = match parse.message() {
+        message if message.starts_with("unknown field") => "unknown field",
+        message if message.ends_with("expected a boolean") => "expected a boolean",
+        network::INVALID_SOCKS_ENDPOINT => network::INVALID_SOCKS_ENDPOINT,
+        _ => "invalid syntax or value",
+    };
+    match parse.span() {
+        Some(span) => format!("TOML {kind} at byte offset {}", span.start),
+        None => format!("TOML {kind}"),
+    }
+}
+
 #[cfg(test)]
 #[path = "../tests/support/exact.rs"]
 mod exact;

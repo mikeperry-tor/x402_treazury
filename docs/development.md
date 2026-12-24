@@ -255,8 +255,9 @@ Core severity rules:
   exceed every funded wallet's balance.
 - **CLI exit diagnostics:** Failed `serve` emits `ERROR`; other failed CLI
   commands emit `WARN`, alongside the human-readable `error:` cause chain on
-  stderr. TOML errors show a fixed category and the byte offset when
-  available. Source lines and rejected values can contain credentials.
+  stderr. Both the application and the live integration runner show a
+  fixed TOML error category and the byte offset when available. Source
+  lines and rejected values can contain credentials.
   Forced second-signal shutdown emits `WARN` with unknown-outcome
   guidance.
 - **Structural-budget exception:** Catalog structural-budget rejection always
