@@ -93,18 +93,19 @@ fn round_index(detail: &Value) -> Result<usize> {
             .context("rotation round index missing")?,
     )?)
 }
-fn round_event<'a>(
+pub(crate) fn round_event<'a>(
     events: &'a [Value],
     kind: &str,
     phase: &str,
     index: usize,
     count: usize,
-) -> Result<Option<&'a Value>> {
+) -> Result<Option<(usize, &'a Value)>> {
     ensure!(index < count, "requested rotation round is not declared");
     let mut found = None;
-    for event in events
+    for (at, event) in events
         .iter()
-        .filter(|e| e["kind"] == kind && e["detail"]["phase"] == phase)
+        .enumerate()
+        .filter(|(_, e)| e["kind"] == kind && e["detail"]["phase"] == phase)
     {
         let detail = &event["detail"];
         let recorded = round_index(detail)?;
@@ -114,7 +115,7 @@ fn round_event<'a>(
         );
         if recorded == index {
             ensure!(
-                found.replace(detail).is_none(),
+                found.replace((at, detail)).is_none(),
                 "duplicate rotation evidence for round {index}: {kind}"
             );
         }
@@ -143,7 +144,7 @@ pub(crate) fn report(registry: &Registry, m: &Manifest, report: &Value) -> Resul
         for index in 0..rounds.len() {
             let mut result =
                 match round_event(events, "rotation_started", &phase.id, index, rounds.len())? {
-                    Some(start) => {
+                    Some((_, start)) => {
                         let observation = registry
                             .pool_observation(
                                 &m.run_id,
@@ -201,7 +202,8 @@ fn phase_result(
         start["estimate"] == estimate,
         "recorded depletion estimate changed"
     );
-    let Some(boundary) = round_event(events, "rotation_promotion", &phase.id, index, rounds.len())?
+    let Some((_, boundary)) =
+        round_event(events, "rotation_promotion", &phase.id, index, rounds.len())?
     else {
         return Ok(json!({"status":"incomplete","reason":"promotion not observed"}));
     };
@@ -247,7 +249,7 @@ fn phase_result(
         proofs,
         &promotion,
     )?;
-    let Some(ready) = round_event(
+    let Some((_, ready)) = round_event(
         events,
         "rotation_refill_ready",
         &phase.id,

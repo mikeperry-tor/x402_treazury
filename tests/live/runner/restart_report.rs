@@ -108,18 +108,11 @@ pub(crate) fn report(events: &[Value], manifest: &Manifest, phase: &Phase) -> Re
         .iter()
         .find(|p| p["id"] == pool)
         .context("restart selected pool missing")?;
-    let mut promotions = events.iter().filter(|e| {
-        e["kind"] == "rotation_promotion"
-            && e["detail"]["phase"] == phase.id
-            && e["detail"]["round"] == 0
-    });
-    let promotion = &promotions
-        .next()
-        .context("restart first promotion missing")?["detail"];
-    ensure!(
-        promotions.next().is_none(),
-        "duplicate restart first promotion"
-    );
+    let event = |kind, index| {
+        crate::rotation_report::round_event(events, kind, &phase.id, index, rounds.len())
+    };
+    let (promoted_at, promotion) =
+        event("rotation_promotion", 0)?.context("restart first promotion missing")?;
     ensure!(
         rounds.len() == 2
             && selected["name"] == rounds[0].pool
@@ -155,28 +148,27 @@ pub(crate) fn report(events: &[Value], manifest: &Manifest, phase: &Phase) -> Re
     );
     // The rotation report owns the readiness proof. Check its position
     // against the restart transcript whenever the event is present.
-    let ready_at = events.iter().position(|e| {
-        e["kind"] == "rotation_refill_ready"
-            && e["detail"]["phase"] == phase.id
-            && e["detail"]["round"] == 0
-    });
+    let ready_at = event("rotation_refill_ready", 0)?.map(|(at, _)| at);
     ensure!(
         ready_at.is_none_or(|at| completed_at < at),
         "first refill readiness preceded restart completion"
     );
-    for (index, expected_session) in [(0, &previous.session), (1, &next.session)] {
-        let mut starts = events.iter().enumerate().filter(|(_, e)| {
-            e["kind"] == "rotation_started"
-                && e["detail"]["phase"] == phase.id
-                && e["detail"]["round"] == index
-        });
-        let Some((at, start)) = starts.next() else {
+    let second_promotion = event("rotation_promotion", 1)?.map_or(events.len(), |(at, _)| at);
+    for (index, expected_session, after, before) in [
+        (0, &previous.session, old_at, promoted_at),
+        (
+            1,
+            &next.session,
+            ready_at.unwrap_or(completed_at),
+            second_promotion,
+        ),
+    ] {
+        let Some((at, start)) = event("rotation_started", index)? else {
             return Ok(
                 json!({"status":"incomplete","reason":"rotation round lacks a session baseline"}),
             );
         };
-        ensure!(starts.next().is_none(), "duplicate restart round baseline");
-        let request = start["detail"]["request"]
+        let request = start["request"]
             .as_str()
             .context("round observation request missing")?;
         let (observed_at, observation) =
@@ -187,11 +179,7 @@ pub(crate) fn report(events: &[Value], manifest: &Manifest, phase: &Phase) -> Re
             "rotation used another restart session"
         );
         ensure!(
-            if index == 0 {
-                at < requested_at
-            } else {
-                ready_at.unwrap_or(completed_at) < observed_at && observed_at < at
-            },
+            after < observed_at && observed_at < at && at < before,
             "rotation baseline lies outside its restart interval"
         );
     }
@@ -294,6 +282,21 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn each_session_observes_the_pool_before_starting_and_promoting() {
+        let (m, phase, mut ordered) = fixture();
+        ordered.push(json!({"kind":"rotation_promotion","detail":{"phase":"lifecycle","round":1}}));
+        assert_eq!(report(&ordered, &m, &phase).unwrap()["status"], "passed");
+        for at in [0, 1, 2, 9, 10] {
+            let mut swapped = ordered.clone();
+            swapped.swap(at, at + 1);
+            assert!(
+                report(&swapped, &m, &phase).is_err(),
+                "accepted swap at {at}"
+            );
+        }
+    }
+
     #[test]
     fn first_refill_readiness_follows_reopening_and_precedes_round_two() {
         let (m, phase, events) = fixture();
