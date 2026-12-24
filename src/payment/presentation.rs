@@ -16,6 +16,12 @@ pub(crate) struct ResponseFacts {
 }
 impl ResponseFacts {
     pub(crate) fn attach(self, error: anyhow::Error) -> anyhow::Error {
+        if let Some(limit) = error
+            .downcast_ref::<crate::limits::DownloadLimit>()
+            .copied()
+        {
+            return error.context(self).context(limit);
+        }
         let correction = error
             .downcast_ref::<crate::catalog::diagnostics::Problem>()
             .map(|problem| problem.0);

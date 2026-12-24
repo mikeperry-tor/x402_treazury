@@ -8,6 +8,21 @@ pub enum HelpCache {
     Shared,
 }
 
+fn failed_observation(error: &anyhow::Error) -> serde_json::Value {
+    use crate::qualification::FailureCategory;
+    let failure = crate::discovery_relay::document::SharedFailure::capture(
+        error,
+        "help document unavailable",
+    );
+    let category = match failure.transport() {
+        Some("connection_timeout" | "read_inactivity") => FailureCategory::HttpTimeout,
+        Some("connection") => FailureCategory::HttpConnect,
+        _ if failure.rejection_status().is_some() => FailureCategory::HttpStatus,
+        _ => super::super::failure_category(error),
+    };
+    json!({"status":"failed","failure_category":category,"http_status":failure.status()})
+}
+
 pub async fn record(
     started: bool,
     cache: Option<HelpCache>,
@@ -18,19 +33,7 @@ pub async fn record(
     };
     let detail = match result {
         Some(Ok(text)) => json!({"status":"succeeded","bytes":text.len()}),
-        Some(Err(error)) => {
-            let status = crate::discovery_relay::document::SharedFailure::capture(
-                error,
-                "help document unavailable",
-            )
-            .status();
-            let category = if status.is_some() {
-                crate::qualification::FailureCategory::HttpStatus
-            } else {
-                super::super::failure_category(error)
-            };
-            json!({"status":"failed","failure_category":category,"http_status":status})
-        }
+        Some(Err(error)) => failed_observation(error),
         None => json!({"status":"started"}),
     };
     ensure!(
@@ -98,6 +101,21 @@ mod tests {
             .map(|r| serde_json::from_str(&r.unwrap()).unwrap())
             .collect()
     }
+    #[test]
+    fn help_body_failures_keep_response_status_separate_from_category() {
+        use crate::payment::error::{Cause, ExchangeError};
+        let mut facts =
+            ExchangeError::capture(&crate::limits::exceeded("help", "max_help_bytes", 10));
+        facts.status = Some(200);
+        let limit = failed_observation(&anyhow::Error::new(facts));
+        assert_eq!(limit["http_status"], 200);
+        assert_eq!(limit["failure_category"], "other");
+        facts.cause = Cause::Transport("read_inactivity");
+        let timeout = failed_observation(&anyhow::Error::new(facts));
+        assert_eq!(timeout["http_status"], 200);
+        assert_eq!(timeout["failure_category"], "http_timeout");
+    }
+
     #[tokio::test]
     async fn real_help_failure_is_not_cached_and_success_is_reused() {
         let requests = Arc::new(AtomicUsize::new(0));

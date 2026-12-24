@@ -168,6 +168,16 @@ impl SharedFailure {
             .map(|status| status.as_u16())
             .or(self.exchange.status)
     }
+    /// A response can carry a status even when transport or validation failed.
+    pub fn rejection_status(&self) -> Option<StatusCode> {
+        if !matches!(
+            self.exchange.cause.code(),
+            "http_status" | "target_payment_required"
+        ) {
+            return None;
+        }
+        StatusCode::from_u16(self.status()?).ok()
+    }
     pub fn error(&self) -> anyhow::Error {
         let saved = self.exchange;
         let error = if saved.may_have_charged {
@@ -244,7 +254,9 @@ pub(crate) async fn origin(options: &Options) -> Result<Document, Failure> {
                     options.setting,
                 )
                 .await
-                .map_err(Failure::body)?;
+                .map_err(|error| {
+                    Failure::body(crate::payment::ResponseFacts::provider(status).attach(error))
+                })?;
                 Ok((status, headers, body))
             }
         },
@@ -268,6 +280,7 @@ fn failure_reason(error: &anyhow::Error, http_status: Option<u16>) -> &'static s
         "partial response rejected; a complete document is required"
     } else {
         match http_status {
+            Some(200..=299) => "document response body could not be read completely",
             Some(401) => "service requires authentication",
             Some(403) => "service denied access",
             Some(404 | 410) => "document does not exist at this location",
