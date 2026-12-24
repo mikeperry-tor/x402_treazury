@@ -112,19 +112,31 @@ pub async fn bootstrap_wallets_with_network(
     path: &Path,
     network_override: Option<&crate::network::NetworkConfig>,
 ) -> Result<BootstrapSummary> {
-    ensure!(
-        !crate::qualification::active() && !catalog_evidence::collecting(),
-        "wallet bootstrap is unavailable during qualification"
-    );
-    let mut config = MetaConfig::parse_with_network(
+    let config = MetaConfig::parse_with_network(
         &tokio::fs::read_to_string(path).await.with_context(|| {
             format!("failed to read deployment config file '{}'", path.display())
         })?,
         network_override,
     )?;
+    bootstrap_config(path, config, false).await
+}
+pub(crate) async fn bootstrap_loaded(path: &Path, config: MetaConfig) -> Result<BootstrapSummary> {
+    bootstrap_config(path, config, true).await
+}
+async fn bootstrap_config(
+    path: &Path,
+    mut config: MetaConfig,
+    network_installed: bool,
+) -> Result<BootstrapSummary> {
+    ensure!(
+        !crate::qualification::active() && !catalog_evidence::collecting(),
+        "wallet bootstrap is unavailable during qualification"
+    );
     crate::discovery::policy::resolve(&mut config, path);
     let wallet_resolution = config.validate()?;
-    crate::network::install(config.network.clone())?;
+    if !network_installed {
+        crate::network::install(config.network.clone())?;
+    }
     if let Some(treasury) = &mut config.treasury {
         treasury.resolve(path);
     }

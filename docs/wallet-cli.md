@@ -28,14 +28,23 @@ x402_treazury wallet sync --config examples/deployments/managed.local.toml
   `wallet recover`, `wallet reconcile`, and `wallet recover-expired`.
 - **Network override:** Combine `--config` or standalone options with
   `--network-config FILE` to replace `[network]` for that command (any
-  `[relay_fallback]` table in that file is ignored by wallet commands).
+  `[relay_fallback]` table in that file applies to full deployment validation
+  for preview and bootstrap).
 
 For local state commands, `--config` needs valid TOML, deployment version 1,
 and a valid `[treasury]` table. These commands check the state and key paths
 and any expected treasury ID. They skip endpoint validation, serving settings,
-and `--network-config`. This applies to `status`, `notes`, `addresses`,
+and `--network-config`. This applies to `init --birthday`, `status`, `notes`, `addresses`,
 `address`, `backup`, `rename`, `recover-unprepared`, and both offline
 [recovery options](#recovery-commands).
+
+Online `wallet recover` reads treasury and network settings independently
+of listener addresses, authentication, catalogs and provider settings.
+A new attempt still requires enabled automatic funding and a managed
+profile in the current deployment. Generated profiles follow the effective
+source bindings and explicit wallet overrides. When recovery needs these
+bindings, it rejects unknown listener or source fields so a misspelled
+override cannot authorize another pool.
 
 ## Preview configuration against saved groups
 
@@ -115,7 +124,9 @@ x402_treazury wallet init --state-dir /private/state/treasury \
 ### `wallet status`
 
 `wallet status` prints a human-readable summary by default (`--json` emits
-versioned JSON) without network calls or an exclusive lock:
+versioned JSON) without network calls. Both formats verify any expected
+treasury ID in the same transaction that reads the report. Normal status
+reads require no exclusive lock.
 
 - Shows the primary shielded receive address, confirmed, pending, and spendable
   Ironwood ZEC balances (from the last synced snapshot), managed wallet groups
@@ -125,8 +136,9 @@ versioned JSON) without network calls or an exclusive lock:
   `sapling` fields. Readers accept these fields and omit them from output.
 - Displayed balances reflect the latest committed sync rather than a live RPC
   check. Human-readable `wallet status` opens the wallet key to authenticate
-  the encrypted snapshot for current ZEC balances (reporting explicitly if
-  unreadable rather than printing zeros). `wallet status --json` reads SQLite
+  the encrypted snapshot for current ZEC balances. A missing key file leaves
+  public metadata available with unknown balances. Invalid key permissions,
+  a wrong key or a corrupt snapshot fail human-readable status. `wallet status --json` reads SQLite
   metadata only without opening `key_file` or decrypting the snapshot; use
   human output or `wallet addresses` when you want to verify encrypted snapshot
   readability.

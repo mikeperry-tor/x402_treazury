@@ -1519,10 +1519,13 @@ sources=["api"]
     };
     assert!(error.to_string().contains("TOKEN"));
     assert!(
-        x402_treazury::rotation::store::status(&dir.path().join("state"))
-            .unwrap()
-            .pools
-            .is_empty(),
+        x402_treazury::rotation::store::status(
+            &dir.path().join("state"),
+            x402_treazury::rotation::store::ExpectedIdentity::Unbound
+        )
+        .unwrap()
+        .pools
+        .is_empty(),
         "authentication must be checked before allocating managed pools"
     );
 
@@ -1566,7 +1569,11 @@ sources=["api"]
         .bind(&env)
         .await
         .unwrap();
-    let state = x402_treazury::rotation::store::status(&dir.path().join("state")).unwrap();
+    let state = x402_treazury::rotation::store::status(
+        &dir.path().join("state"),
+        x402_treazury::rotation::store::ExpectedIdentity::Unbound,
+    )
+    .unwrap();
     for (before, after) in allocated.iter().zip(&state.pools) {
         assert_eq!(
             serde_json::to_value(&before.addresses).unwrap(),
@@ -1641,7 +1648,11 @@ sources=["api"]
         .unwrap()
         .unwrap();
     let before_static_attempts = serde_json::to_value(
-        x402_treazury::rotation::store::status(&dir.path().join("state")).unwrap(),
+        x402_treazury::rotation::store::status(
+            &dir.path().join("state"),
+            x402_treazury::rotation::store::ExpectedIdentity::Unbound,
+        )
+        .unwrap(),
     )
     .unwrap();
     let mut static_config: toml::Value = toml::from_str(&config).unwrap();
@@ -1662,7 +1673,11 @@ sources=["api"]
         assert!(error.contains("cannot become static"), "{error}");
         assert_eq!(
             serde_json::to_value(
-                x402_treazury::rotation::store::status(&dir.path().join("state")).unwrap()
+                x402_treazury::rotation::store::status(
+                    &dir.path().join("state"),
+                    x402_treazury::rotation::store::ExpectedIdentity::Unbound
+                )
+                .unwrap()
             )
             .unwrap(),
             before_static_attempts

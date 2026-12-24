@@ -71,23 +71,16 @@ impl Observations {
 }
 
 pub(super) async fn run(
-    path: PathBuf,
+    Loaded {
+        path,
+        value: config,
+    }: Loaded<Box<MetaConfig>>,
     network: crate::rotation::store::TreasuryNetwork,
     supervised: bool,
     json: bool,
-    policy: Option<&crate::network::NetworkConfig>,
 ) -> Result<()> {
     let mut parent = crate::supervision::Parent::from_stdin(supervised)?;
-    let config = MetaConfig::parse_with_network(
-        &tokio::fs::read_to_string(&path).await.with_context(|| {
-            format!("failed to read deployment config file '{}'", path.display())
-        })?,
-        policy,
-    )?;
-    anyhow::ensure!(config.version == 1, "unsupported deployment version");
-    crate::network::install(config.network.clone())?;
     let mut settings = config.treasury.clone().context("missing [treasury]")?;
-    settings.validate_shared()?;
     settings.resolve(&path);
     tracing::info!("wallet sync: loading configuration and opening encrypted wallet");
     // Open once, before either asset resolves its transport. No funding owner or

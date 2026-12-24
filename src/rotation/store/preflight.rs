@@ -184,7 +184,9 @@ mod tests {
                         .is_empty()
                 );
                 assert_eq!(
-                    store::preview_status(path, Some(&id)).unwrap().birthday,
+                    store::status(path, store::ExpectedIdentity::MustMatch(&id))
+                        .unwrap()
+                        .birthday,
                     if wal { 2 } else { 1 }
                 );
                 assert_eq!(
@@ -194,10 +196,14 @@ mod tests {
                     id
                 );
                 assert_eq!(
-                    store::qualification_state(path).unwrap()["treasury_status"]["treasury_id"],
+                    store::qualification_state(
+                        path,
+                        crate::rotation::store::ExpectedIdentity::Unbound
+                    )
+                    .unwrap()["treasury_status"]["treasury_id"],
                     id
                 );
-                assert!(store::preview_status(path, Some("wrong")).is_err());
+                assert!(store::status(path, store::ExpectedIdentity::MustMatch("wrong")).is_err());
                 fs::set_permissions(path.join("owner.lock"), fs::Permissions::from_mode(0o600))
                     .unwrap();
                 assert!(before == contents(path));
@@ -280,11 +286,14 @@ mod tests {
         fs::set_permissions(&db_path, fs::Permissions::from_mode(0o400)).unwrap();
         assert_eq!(store::treasury_id(&state).unwrap(), id);
         assert_eq!(
-            store::preview_status(&state, Some(&id)).unwrap().birthday,
+            store::status(&state, store::ExpectedIdentity::MustMatch(&id))
+                .unwrap()
+                .birthday,
             1
         );
         assert_eq!(
-            store::qualification_state(&state).unwrap()["treasury_status"]["treasury_id"],
+            store::qualification_state(&state, crate::rotation::store::ExpectedIdentity::Unbound)
+                .unwrap()["treasury_status"]["treasury_id"],
             id
         );
         // Unsafe sidecars still fail read-only inspection.

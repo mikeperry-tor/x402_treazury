@@ -840,9 +840,12 @@ async fn bootstrap_is_catalog_free_requires_policy_and_resumes_completed_pairs()
         String::from_utf8_lossy(&output.stderr)
     );
     let state = dir.join("state");
-    let id = x402_treazury::rotation::store::status(&state)
-        .unwrap()
-        .treasury_id;
+    let id = x402_treazury::rotation::store::status(
+        &state,
+        x402_treazury::rotation::store::ExpectedIdentity::Unbound,
+    )
+    .unwrap()
+    .treasury_id;
     let mut store = Store::open(&state, &state.join("wallet.key"), &id).unwrap();
     crate::capacity_fixture::declare_and_allocate!(
         store,
@@ -2463,7 +2466,11 @@ async fn recovery_cli_does_not_require_unrelated_disclosure_status_to_be_rendera
     )
     .unwrap();
     assert!(
-        x402_treazury::rotation::store::status(&state).is_err(),
+        x402_treazury::rotation::store::status(
+            &state,
+            x402_treazury::rotation::store::ExpectedIdentity::Unbound
+        )
+        .is_err(),
         "strict reporting stays strict"
     );
     let report = good(

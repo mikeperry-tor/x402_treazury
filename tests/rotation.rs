@@ -54,7 +54,16 @@ fn state_is_encrypted_exclusive_and_recovers_identity_and_revisions() {
         0
     )
     .unwrap();
-    assert_eq!(status(&dir.path().join("state")).unwrap().pools.len(), 1);
+    assert_eq!(
+        status(
+            &dir.path().join("state"),
+            x402_treazury::rotation::store::ExpectedIdentity::Unbound
+        )
+        .unwrap()
+        .pools
+        .len(),
+        1
+    );
     assert_eq!(store.save_snapshot(1, b"next-secret-snapshot").unwrap(), 2);
     assert!(store.save_snapshot(1, b"stale").is_err());
     for path in std::fs::read_dir(dir.path().join("state")).unwrap() {
@@ -491,7 +500,11 @@ fn committed_state_recovers_after_process_exit_without_destructors() {
         .output()
         .unwrap();
     assert_eq!(result.status.code(), Some(17));
-    let persisted = status(&dir.path().join("state")).unwrap();
+    let persisted = status(
+        &dir.path().join("state"),
+        x402_treazury::rotation::store::ExpectedIdentity::Unbound,
+    )
+    .unwrap();
     let mut s = Store::open(
         &dir.path().join("state"),
         &dir.path().join("key"),
@@ -1248,7 +1261,14 @@ async fn canonical_depletion_is_debug_without_an_sdk_balance_admission_gate() {
     assert!(capture.0.lock().unwrap().is_empty());
     assert_inventory(&store, "READY", ["1", "1000000"], true);
     // An incomplete view must roll back without reporting depletion.
-    let before = serde_json::to_value(status(&dir.path().join("state")).unwrap()).unwrap();
+    let before = serde_json::to_value(
+        status(
+            &dir.path().join("state"),
+            x402_treazury::rotation::store::ExpectedIdentity::Unbound,
+        )
+        .unwrap(),
+    )
+    .unwrap();
     let mut incomplete = rpc_evidence::acquire(
         store.chain_query(&pool).unwrap(),
         amounts(0, 1_000_000),
@@ -1258,7 +1278,14 @@ async fn canonical_depletion_is_debug_without_an_sdk_balance_admission_gate() {
     incomplete.balances.remove(&wallets[1].id);
     assert!(store.publish_scoped_evidence(&pool, incomplete).is_err());
     assert_eq!(
-        serde_json::to_value(status(&dir.path().join("state")).unwrap()).unwrap(),
+        serde_json::to_value(
+            status(
+                &dir.path().join("state"),
+                x402_treazury::rotation::store::ExpectedIdentity::Unbound
+            )
+            .unwrap()
+        )
+        .unwrap(),
         before
     );
     assert_inventory(&store, "READY", ["1", "1000000"], true);

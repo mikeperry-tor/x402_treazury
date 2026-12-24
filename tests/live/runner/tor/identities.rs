@@ -20,7 +20,14 @@ pub fn for_interval(
     payments: &[Value],
     fetched: bool,
 ) -> Result<Identities> {
-    for_interval_status(m, snapshot, &store::status(state)?, lookup, payments, fetched)
+    for_interval_status(
+        m,
+        snapshot,
+        &store::status(state,x402_treazury::rotation::store::ExpectedIdentity::MustMatch(&m.treasury_id))?,
+        lookup,
+        payments,
+        fetched,
+    )
 }
 pub(super) fn for_interval_status(
     m: &Manifest,
@@ -31,11 +38,33 @@ pub(super) fn for_interval_status(
     fetched: bool,
 ) -> Result<Identities> {
     if m.start.pools.is_empty() {
+        ensure!(
+            payments.is_empty(),
+            "unsigned Tor interval cannot include payment attempts"
+        );
         unsigned_map_catalogs(m, snapshot, status, fetched)
     } else {
         managed::managed_map_inner(m, snapshot, status, lookup, payments, fetched)
     }
 }
+// Match help dispatch and ToolSpec::route. Only the origin is needed here,
+// so a relative operation path uses the source's resolved base URL.
+fn tool_url<'a>(snapshot: &'a Value, tool: &'a Value) -> Result<&'a str> {
+    for field in ["help_url", "request_url"] {
+        if !tool[field].is_null() {
+            return tool[field].as_str().context("invalid tool URL");
+        }
+    }
+    let path = tool["path"].as_str().context("tool path missing")?;
+    if path.starts_with("https://") || path.starts_with("http://") {
+        return Ok(path);
+    }
+    let source = tool["source"].as_str().context("tool source missing")?;
+    snapshot["sources"][source]["base_url"]
+        .as_str()
+        .context("source base URL missing")
+}
+
 fn discovery_catalogs(m: &Manifest, snapshot: &Value, fetched: bool) -> Result<Identities> {
     let policy: NetworkPolicy = x402_treazury::config_io::decode_json(&snapshot["deployment"]["network"])?;
     let context = NetworkContext::new(policy)?;
@@ -95,21 +124,8 @@ fn discovery_catalogs(m: &Manifest, snapshot: &Value, fetched: bool) -> Result<I
             .iter()
             .find(|t| t["source"] == case.source && t["name"] == case.tool)
             .context("tool missing")?;
-        let url = if let Some(url) = tool["help_url"].as_str() {
-            url.to_owned()
-        } else {
-            let path = tool["path"].as_str().context("tool path missing")?;
-            if path.starts_with("https://") || path.starts_with("http://") {
-                path.to_owned()
-            } else {
-                snapshot["sources"][&case.source]["base_url"]
-                    .as_str()
-                    .context("source base URL missing")?
-                    .to_owned()
-            }
-        };
         add(
-            &url,
+            tool_url(snapshot, tool)?,
             (case.unsigned || tool["help_url"].is_string())
                 && !super::outage::uncached(m, &case.id),
         )?;
@@ -121,15 +137,7 @@ fn discovery_catalogs(m: &Manifest, snapshot: &Value, fetched: bool) -> Result<I
 /// In a keyless session their presence is explanatory, never permission to use them.
 #[cfg(test)]
 pub fn unsigned_map(m: &Manifest, snapshot: &Value, state: &std::path::Path) -> Result<Identities> {
-    unsigned_map_catalogs(m, snapshot, &store::status(state)?, true)
-}
-#[cfg(test)]
-pub fn unsigned_map_frozen(
-    m: &Manifest,
-    snapshot: &Value,
-    state: &std::path::Path,
-) -> Result<Identities> {
-    unsigned_map_catalogs(m, snapshot, &store::status(state)?, false)
+    unsigned_map_catalogs(m, snapshot, &store::status(state,x402_treazury::rotation::store::ExpectedIdentity::MustMatch(&m.treasury_id))?, true)
 }
 fn unsigned_map_catalogs(
     m: &Manifest,
@@ -221,6 +229,30 @@ fn unsigned_map_catalogs(
 }
 
 #[cfg(test)]
+pub(super) fn use_lonestar_rates(m: &mut Manifest, snapshot: &mut Value) {
+    use serde_json::json;
+    use x402_treazury::catalog;
+    let settings: catalog::Config =
+        toml::from_str(include_str!("../../../../providers/lonestar.toml")).unwrap();
+    let document = serde_json::from_str(include_str!(
+        "../../../fixtures/lonestar_unified_openapi.json"
+    ))
+    .unwrap();
+    let rates = catalog::build_tools(&settings, &document, "lonestar")
+        .unwrap()
+        .into_iter()
+        .find(|t| t.name == "lonestar_rates")
+        .unwrap();
+    m.cases[0].tool = rates.name.clone();
+    snapshot["sources"]["api"] = json!({"settings":settings,"base_url":settings.base_url});
+    snapshot["inventory"][0]["tools"][0] = json!(x402_treazury::deployment::InventoryTool {
+        source: "api".into(),
+        recommended: false,
+        tool: rates,
+    });
+}
+
+#[cfg(test)]
 mod scope_tests {
     use super::*;
     use serde_json::json;
@@ -229,8 +261,9 @@ mod scope_tests {
         let mut m = crate::tests::manifest();
         let snapshot = json!({"deployment":{"network":{"mode":"tor","socks_endpoint":"127.0.0.1:19050","isolation_namespace":"test","socks_auth":"tor_extended"}},
             "sources":{"api":{"settings":{"spec":"https://spec.test/openapi.json","help_url":"https://help.test/llms.txt"}}},
-            "inventory":[{"server":"main","tools":[{"source":"api","name":"api_read","help_url":"https://help.test/llms.txt"}]}]});
+            "inventory":[{"server":"main","tools":[{"source":"api","name":"api_read","help_url":"https://help.test/llms.txt","request_url":"https://unused.test/"}]}]});
         let fresh = discovery_catalogs(&m, &snapshot, true).unwrap();
+        assert_eq!(fresh.len(), 2);
         let frozen = discovery_catalogs(&m, &snapshot, false).unwrap();
         for (name, before) in &fresh {
             let after = &frozen[name];

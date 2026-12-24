@@ -598,14 +598,24 @@ fn qualification_snapshot_accepts_parent_alias_but_refuses_database_symlink() {
     let aliases = tempfile::tempdir().unwrap();
     std::os::unix::fs::symlink(dir.path(), aliases.path().join("parent")).unwrap();
     assert_eq!(
-        qualification_state(&aliases.path().join("parent/state")).unwrap(),
+        qualification_state(
+            &aliases.path().join("parent/state"),
+            crate::rotation::store::ExpectedIdentity::Unbound
+        )
+        .unwrap(),
         expected
     );
     let database = dir.path().join("state/state.sqlite");
     let saved = dir.path().join("state/saved.sqlite");
     std::fs::rename(&database, &saved).unwrap();
     std::os::unix::fs::symlink(&saved, &database).unwrap();
-    assert!(qualification_state(&dir.path().join("state")).is_err());
+    assert!(
+        qualification_state(
+            &dir.path().join("state"),
+            crate::rotation::store::ExpectedIdentity::Unbound
+        )
+        .is_err()
+    );
 }
 
 #[test]

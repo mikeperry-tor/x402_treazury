@@ -290,7 +290,9 @@ async fn occupied_treasury_sync_does_not_block_proven_funding_completion() {
     let reopened = crate::rotation::store::Store::open(
         &state,
         &key,
-        &crate::rotation::store::status(&state).unwrap().treasury_id,
+        &crate::rotation::store::status(&state, crate::rotation::store::ExpectedIdentity::Unbound)
+            .unwrap()
+            .treasury_id,
     )
     .unwrap();
     assert!(!reopened.operation_pending(&first.operation_id).unwrap());
@@ -455,7 +457,9 @@ async fn pending_bootstrap_completes_captured_credit_while_source_stays_owned() 
     let reopened = crate::rotation::store::Store::open(
         &state,
         &key,
-        &crate::rotation::store::status(&state).unwrap().treasury_id,
+        &crate::rotation::store::status(&state, crate::rotation::store::ExpectedIdentity::Unbound)
+            .unwrap()
+            .treasury_id,
     )
     .unwrap();
     assert!(reopened.operation_pending(&first.operation_id).unwrap());

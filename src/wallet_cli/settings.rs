@@ -1,0 +1,350 @@
+//! Load only the configuration that can affect the selected command.
+use super::Action;
+use crate::{
+    deployment::{
+        MetaConfig,
+        routing::{BindingInputs, SendToolsRule},
+        validate_names,
+    },
+    network::{NetworkConfig, NetworkPolicy},
+    rotation::{
+        assignment::{self, Assignment},
+        config::{FundingConfig, TreasuryConfig, WalletConfig},
+    },
+};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, de::IgnoredAny};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
+
+#[derive(PartialEq, Eq)]
+pub(super) enum ConfigTier {
+    OfflineTreasury,
+    OnlineTreasury,
+    FullServing,
+}
+
+impl Action {
+    pub(super) fn tier(&self) -> ConfigTier {
+        match self {
+            Self::Bootstrap { .. } | Self::Preview { .. } => ConfigTier::FullServing,
+            Self::Init { birthday: None, .. }
+            | Self::Sync { .. }
+            | Self::RecoverExpired { .. }
+            | Self::Reconcile { .. } => ConfigTier::OnlineTreasury,
+            Self::Recover { .. } if !self.offline_recovery() => ConfigTier::OnlineTreasury,
+            _ => ConfigTier::OfflineTreasury,
+        }
+    }
+}
+
+pub(super) struct Loaded<T> {
+    pub path: PathBuf,
+    pub value: T,
+}
+pub(super) struct Recovery {
+    pub settings: TreasuryConfig,
+    pub retry_pools: BTreeSet<String>,
+}
+
+// Ask the serving decoders for their accepted keys. A misspelled wallet or
+// routing field must not turn an explicit binding into a generated pool.
+// Reading only the field names leaves serving values and files untouched.
+#[derive(Default)]
+struct FieldNames(&'static [&'static str]);
+
+impl<'de> serde::Deserializer<'de> for &mut FieldNames {
+    type Error = serde::de::value::Error;
+    fn deserialize_struct<V: serde::de::Visitor<'de>>(
+        self,
+        _: &'static str,
+        names: &'static [&'static str],
+        _: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.0 = names;
+        Err(serde::de::Error::custom("field names only"))
+    }
+    fn deserialize_any<V: serde::de::Visitor<'de>>(self, _: V) -> Result<V::Value, Self::Error> {
+        Err(serde::de::Error::custom("expected a struct"))
+    }
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes
+        byte_buf option unit unit_struct newtype_struct seq tuple tuple_struct map enum
+        identifier ignored_any
+    }
+}
+
+fn check_binding_fields<T: serde::de::DeserializeOwned>(
+    entries: &toml::Table,
+    additional: &[&str],
+) -> Result<()> {
+    let mut fields = FieldNames::default();
+    let _ = T::deserialize(&mut fields);
+    ensure!(!fields.0.is_empty(), "missing binding field definitions");
+    for entry in entries.values() {
+        let table = entry.as_table().context("invalid binding table")?;
+        ensure!(
+            table
+                .keys()
+                .all(|key| fields.0.contains(&key.as_str()) || additional.contains(&key.as_str())),
+            "unknown field in wallet binding"
+        );
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct Listener {
+    #[serde(default)]
+    sources: Vec<String>,
+    wallet: Option<String>,
+}
+#[derive(Deserialize)]
+struct Source {
+    send_tools: Option<Vec<SendToolsRule>>,
+    wallet: Option<String>,
+}
+
+// The deployment root stays strict. Only routing fields that establish
+// generated pool membership are relevant within sources and listeners.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Online {
+    version: u32,
+    #[serde(default)]
+    network: NetworkPolicy,
+    treasury: Option<TreasuryConfig>,
+    funding: Option<FundingConfig>,
+    #[serde(default)]
+    wallets: BTreeMap<String, WalletConfig>,
+    #[serde(default)]
+    wallet_templates: BTreeMap<String, WalletConfig>,
+    wallet_assignment: Option<Assignment>,
+    #[serde(default)]
+    servers: toml::Table,
+    #[serde(default)]
+    sources: toml::Table,
+    #[serde(rename = "startup")]
+    _startup: Option<IgnoredAny>,
+    #[serde(rename = "wallet_bootstrap")]
+    _bootstrap: Option<IgnoredAny>,
+    #[serde(rename = "relay_fallback")]
+    _relay: Option<IgnoredAny>,
+}
+
+impl Online {
+    fn retry_pools(self) -> Result<BTreeSet<String>> {
+        let Some(funding) = self.funding.as_ref().filter(|f| f.auto_fund) else {
+            return Ok(BTreeSet::new());
+        };
+        funding.validate()?;
+        validate_names("wallets", self.wallets.keys())?;
+        validate_names("wallet_templates", self.wallet_templates.keys())?;
+        assignment::validate_explicit_names(&self.wallets)?;
+        let mut names = BTreeSet::new();
+        for (name, wallet) in &self.wallets {
+            if wallet.managed() {
+                wallet.validate()?;
+                names.insert(name.clone());
+            }
+        }
+        let Some(binding) = &self.wallet_assignment else {
+            return Ok(names);
+        };
+        let template = self
+            .wallet_templates
+            .get(&binding.template)
+            .context("unknown wallet template")?;
+        ensure!(template.managed(), "wallet template must be managed");
+        template.validate()?;
+        check_binding_fields::<crate::deployment::ListenerConfig>(&self.servers, &[])?;
+        check_binding_fields::<crate::catalog::Config>(
+            &self.sources,
+            &[
+                "send_tools",
+                "wallet",
+                "allow_catalog_failure",
+                "extends",
+                "overrides_patch",
+                "response_mappings_patch",
+            ],
+        )?;
+        let servers: BTreeMap<String, Listener> =
+            crate::config_io::decode_toml(toml::Value::Table(self.servers))?;
+        let sources: BTreeMap<String, Source> =
+            crate::config_io::decode_toml(toml::Value::Table(self.sources))?;
+        validate_names("servers", servers.keys())?;
+        validate_names("sources", sources.keys())?;
+        let edges = BindingInputs {
+            servers: servers
+                .iter()
+                .map(|(name, server)| (name, &server.sources))
+                .collect(),
+            sources: sources
+                .iter()
+                .map(|(name, source)| (name, source.send_tools.as_ref()))
+                .collect(),
+        }
+        .resolve()?;
+        for (server, attached) in edges.0 {
+            if servers[&server].wallet.is_some() {
+                continue;
+            }
+            for source in attached.keys() {
+                if sources[source].wallet.is_none() {
+                    names.insert(binding.scope.identity(&server, source));
+                }
+            }
+        }
+        Ok(names)
+    }
+}
+
+fn read(path: &Path) -> Result<String> {
+    std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read deployment config file '{}'", path.display()))
+}
+fn install(version: u32, network: NetworkPolicy) -> Result<()> {
+    ensure!(version == 1, "unsupported deployment version");
+    crate::network::install(network)?;
+    Ok(())
+}
+pub(super) fn online(
+    path: PathBuf,
+    policy: Option<&NetworkConfig>,
+    recover: bool,
+) -> Result<Loaded<Recovery>> {
+    let mut input: Online =
+        crate::config_io::parse_toml(&read(&path)?).context("invalid meta-config")?;
+    install(
+        input.version,
+        policy.map_or_else(|| input.network.clone(), |p| p.network.clone()),
+    )?;
+    let mut settings = input.treasury.take().context("missing [treasury]")?;
+    settings.validate()?;
+    settings.resolve(&path);
+    let retry_pools = if recover {
+        input.retry_pools()?
+    } else {
+        BTreeSet::new()
+    };
+    Ok(Loaded {
+        path,
+        value: Recovery {
+            settings,
+            retry_pools,
+        },
+    })
+}
+
+pub(super) fn deployment(
+    path: PathBuf,
+    policy: Option<&NetworkConfig>,
+    action: &Action,
+) -> Result<Loaded<Box<MetaConfig>>> {
+    let config = MetaConfig::parse_with_network(&read(&path)?, policy)?;
+    if !matches!(action, Action::Preview { .. }) {
+        install(config.version, config.network.clone())?;
+        let settings = config.treasury.as_ref().context("missing [treasury]")?;
+        if matches!(action, Action::Sync { .. }) {
+            settings.validate_shared()?;
+        } else {
+            settings.validate()?;
+        }
+    }
+    Ok(Loaded {
+        path,
+        value: Box::new(config),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn recovery_uses_current_bindings_and_explicit_funding_authority() {
+        let raw = r#"
+version=1
+[funding]
+auto_fund=true
+[wallets.explicit]
+mode="zcash_rotation"
+max_api_payment_usdc="1"
+[wallet_templates.default]
+mode="zcash_rotation"
+max_api_payment_usdc="1"
+[wallet_assignment]
+scope="binding"
+template="default"
+[servers.agent]
+listen="invalid"
+bearer_token_env=12
+sources=["api"]
+[sources.api]
+spec=42
+[sources.routed]
+send_tools=[{to="agent"}]
+"#;
+        let pools = |input: &str| crate::config_io::parse_toml::<Online>(input)?.retry_pools();
+        let explicit = BTreeSet::from(["explicit".to_owned()]);
+        assert_eq!(
+            pools(raw).unwrap(),
+            BTreeSet::from([
+                "explicit".into(),
+                "auto_v1_binding_5_agent_api".into(),
+                "auto_v1_binding_5_agent_routed".into()
+            ])
+        );
+        assert_eq!(
+            pools(&raw.replace("listen=", "wallet='explicit'\nlisten=")).unwrap(),
+            explicit
+        );
+        assert_eq!(
+            pools(
+                &raw.replace("agent", "removed")
+                    .replace("sources=[\"api\"]", "sources=[]")
+                    .replace("to=\"removed\"", "to=\"exclude\"")
+            )
+            .unwrap(),
+            explicit
+        );
+        assert!(pools(&raw.replace("true", "false")).unwrap().is_empty());
+        assert!(
+            pools(&raw.replace("[funding]\nauto_fund=true", ""))
+                .unwrap()
+                .is_empty()
+        );
+        for input in [
+            raw.replace("listen=", "walet='explicit'\nlisten="),
+            raw.replace("spec=", "walet='explicit'\nspec="),
+            raw.replace("send_tools=", "send_tols="),
+        ] {
+            assert!(pools(&input).is_err());
+            assert!(pools(&input.replace("true", "false")).unwrap().is_empty());
+        }
+        let broken = raw
+            .replace("sources=[\"api\"]", "sources=42")
+            .replace("send_tools=[{to=\"agent\"}]", "send_tools=42");
+        assert!(pools(&broken).is_err());
+        assert!(pools(&broken.replace("true", "false")).unwrap().is_empty());
+        assert_eq!(
+            pools(&broken.replace(
+                "[wallet_assignment]\nscope=\"binding\"\ntemplate=\"default\"",
+                ""
+            ))
+            .unwrap(),
+            explicit
+        );
+        assert!(
+            pools(
+                &raw.replace("agent", "exclude")
+                    .replace("to=\"exclude\"", "to=[\"exclude\"]")
+            )
+            .is_err()
+        );
+        assert!(pools(&raw.replace("explicit", "auto_v1_invalid")).is_err());
+        assert!(pools(&raw.replace("[funding]", "[netwrok]\nmode='tor'\n[funding]")).is_err());
+    }
+}

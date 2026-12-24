@@ -27,7 +27,10 @@ impl Store {
     }
     pub fn qualification_payment(&self, attempt: &str) -> Result<Value> {
         let tx = self.db.unchecked_transaction()?;
-        let value = payment_evidence(&tx, attempt, self.network)?;
+        let value = payment_evidence(
+            StoreSnapshot::verified(&tx, self.network, ExpectedIdentity::MustMatch(self.id()))?,
+            attempt,
+        )?;
         tx.commit()?;
         Ok(value)
     }
@@ -35,23 +38,26 @@ impl Store {
     /// seeds, signatures, quote bodies, upstream error prose or wallet bytes.
     pub fn qualification_lifecycle(&self) -> Result<Value> {
         let tx = self.db.unchecked_transaction()?;
-        let value = read_lifecycle(&tx, self.network, Some(self))?;
+        let value = read_lifecycle(
+            StoreSnapshot::verified(&tx, self.network, ExpectedIdentity::MustMatch(self.id()))?,
+            Some(self),
+        )?;
         tx.commit()?;
         Ok(value)
     }
     pub fn qualification_state(&self) -> Result<Value> {
         let tx = self.db.unchecked_transaction()?;
-        let value = read(&tx, self.network)?;
+        let value = read(StoreSnapshot::verified(
+            &tx,
+            self.network,
+            ExpectedIdentity::MustMatch(self.id()),
+        )?)?;
         tx.commit()?;
         Ok(value)
     }
 }
-pub(super) fn payment_evidence(
-    db: &Connection,
-    attempt: &str,
-    expected_network: TreasuryNetwork,
-) -> Result<Value> {
-    let mut payment: Value = db.query_row("SELECT a.id,a.pool_id,p.name,a.wallet_id,a.generation,a.amount,a.requirements_hash,w.address,e.balance,e.block_height,e.block_hash,e.reserved_before,e.valid_until,e.support,e.payer_role,e.reserve_slot,e.claim_generation FROM payment_attempts a JOIN pools p ON p.id=a.pool_id JOIN wallets w ON w.id=a.wallet_id JOIN payment_admission_evidence e ON e.attempt_id=a.id WHERE a.id=?1 AND a.state='POSSIBLY_SUBMITTED'", [attempt], |r| Ok(json!({"attempt_id":r.get::<_,String>(0)?,"pool":r.get::<_,String>(1)?,"pool_name":r.get::<_,String>(2)?,"wallet":r.get::<_,String>(3)?,"generation":r.get::<_,i64>(4)?,"amount":r.get::<_,String>(5)?,"requirements_hash":r.get::<_,String>(6)?,"address":r.get::<_,String>(7)?,"balance_evidence":{"confirmed_balance_atomic":r.get::<_,Option<String>>(8)?,"block_height":r.get::<_,Option<i64>>(9)?,"block_hash":r.get::<_,Option<String>>(10)?,"reserved_before_atomic":r.get::<_,Option<String>>(11)?,"valid_until":r.get::<_,Option<String>>(12)?,"support":r.get::<_,Option<String>>(13)?},"payer_role":r.get::<_,String>(14)?,"reserve_slot":r.get::<_,Option<String>>(15)?,"claim_generation":r.get::<_,Option<i64>>(16)?})))?;
+pub(super) fn payment_evidence(snapshot: StoreSnapshot<'_>, attempt: &str) -> Result<Value> {
+    let mut payment: Value = snapshot.db.query_row("SELECT a.id,a.pool_id,p.name,a.wallet_id,a.generation,a.amount,a.requirements_hash,w.address,e.balance,e.block_height,e.block_hash,e.reserved_before,e.valid_until,e.support,e.payer_role,e.reserve_slot,e.claim_generation FROM payment_attempts a JOIN pools p ON p.id=a.pool_id JOIN wallets w ON w.id=a.wallet_id JOIN payment_admission_evidence e ON e.attempt_id=a.id WHERE a.id=?1 AND a.state='POSSIBLY_SUBMITTED'", [attempt], |r| Ok(json!({"attempt_id":r.get::<_,String>(0)?,"pool":r.get::<_,String>(1)?,"pool_name":r.get::<_,String>(2)?,"wallet":r.get::<_,String>(3)?,"generation":r.get::<_,i64>(4)?,"amount":r.get::<_,String>(5)?,"requirements_hash":r.get::<_,String>(6)?,"address":r.get::<_,String>(7)?,"balance_evidence":{"confirmed_balance_atomic":r.get::<_,Option<String>>(8)?,"block_height":r.get::<_,Option<i64>>(9)?,"block_hash":r.get::<_,Option<String>>(10)?,"reserved_before_atomic":r.get::<_,Option<String>>(11)?,"valid_until":r.get::<_,Option<String>>(12)?,"support":r.get::<_,Option<String>>(13)?},"payer_role":r.get::<_,String>(14)?,"reserve_slot":r.get::<_,Option<String>>(15)?,"claim_generation":r.get::<_,Option<i64>>(16)?})))?;
     if payment["balance_evidence"]["valid_until"].is_null() {
         // New admissions record only an advisory estimate, never a solvency proof.
         let estimate = payment["balance_evidence"]["confirmed_balance_atomic"]
@@ -64,7 +70,7 @@ pub(super) fn payment_evidence(
     }
     payment["ownership_evidence_version"] = json!(1);
     crate::qualification::validate_admission_balance(&payment)?;
-    payment["lifecycle"] = read_lifecycle(db, expected_network, None)
+    payment["lifecycle"] = read_lifecycle(snapshot, None)
         .unwrap_or_else(|_| json!({"available":false,"reason":"status_observation_unavailable"}));
     Ok(payment)
 }
@@ -209,11 +215,9 @@ fn lifecycle_jobs(db: &Connection) -> Result<Vec<LifecycleJob>> {
 // Callers supply the SAME connection's existing transaction. Runtime enrichment
 // uses only this owner's immutable-in-command cache and this physical connection.
 fn read_lifecycle(
-    db: &Connection,
-    expected_network: TreasuryNetwork,
+    StoreSnapshot { db, id }: StoreSnapshot<'_>,
     runtime: Option<&Store>,
 ) -> Result<Value> {
-    let id = read_identity(db, expected_network)?;
     let version = 23;
     let mut pools = reporting::read_pools(db)?;
     let jobs = lifecycle_jobs(db)?;
@@ -302,19 +306,18 @@ fn lifecycle_parts(
     Ok(snapshot)
 }
 
-pub fn qualification_state(dir: &Path) -> Result<Value> {
-    super::inspect_state(dir, |db| read(db, TreasuryNetwork::Mainnet))
+pub fn qualification_state(dir: &Path, expected: ExpectedIdentity<'_>) -> Result<Value> {
+    StoreSnapshot::open(dir, expected, read)
 }
-
 pub fn qualification_state_owned(
     dir: &Path,
-    _owner: &crate::private_fs::ExclusiveLock,
+    owner: &ExclusiveLock,
+    expected: ExpectedIdentity<'_>,
 ) -> Result<Value> {
-    super::inspect_state_owned(dir, |db| read(db, TreasuryNetwork::Mainnet))
+    StoreSnapshot::open_owned(dir, owner, expected, read)
 }
-fn read(db: &Connection, expected_network: TreasuryNetwork) -> Result<Value> {
+fn read(StoreSnapshot { db, id }: StoreSnapshot<'_>) -> Result<Value> {
     use sha2::{Digest, Sha256};
-    let id = read_identity(db, expected_network)?;
     for (table, label) in [
         ("payment_attempts", "payment attempts"),
         ("outgoing", "source operations"),
@@ -445,10 +448,16 @@ mod tests {
             .finish();
         let (schema_error, error) = tracing::subscriber::with_default(subscriber, || {
             // Schema and instance identity are verified before scanning state tables.
-            let schema_error = read(&db, TreasuryNetwork::Mainnet).unwrap_err();
+            let schema_error =
+                StoreSnapshot::verified(&db, TreasuryNetwork::Mainnet, ExpectedIdentity::Unbound)
+                    .and_then(read)
+                    .unwrap_err();
             assert!(writer.0.lock().unwrap().is_empty());
             db.execute_batch("PRAGMA user_version=23; CREATE TABLE instance(id TEXT PRIMARY KEY,version INTEGER NOT NULL,birthday INTEGER NOT NULL,network TEXT NOT NULL,account INTEGER NOT NULL); INSERT INTO instance VALUES('11111111-1111-4111-8111-111111111111',1,1,'mainnet',0);").unwrap();
-            let error = read(&db, TreasuryNetwork::Mainnet).unwrap_err();
+            let error =
+                StoreSnapshot::verified(&db, TreasuryNetwork::Mainnet, ExpectedIdentity::Unbound)
+                    .and_then(read)
+                    .unwrap_err();
             (schema_error, error)
         });
         assert!(
@@ -718,6 +727,11 @@ mod tests {
             advisory["balance_evidence"],
             json!({"schema_version":3,"estimate_atomic":null})
         );
+        store
+            .db
+            .execute("UPDATE instance SET id=?1", [Uuid::new_v4().to_string()])
+            .unwrap();
+        assert!(store.qualification_payment("new").is_err());
     }
     #[test]
     fn lifecycle_retains_prepared_record_identity_without_exporting_bytes() {
@@ -826,7 +840,8 @@ mod tests {
             expected
         );
         assert_eq!(
-            qualification_state(&state).unwrap()["payment_resolutions"],
+            qualification_state(&state, crate::rotation::store::ExpectedIdentity::Unbound).unwrap()
+                ["payment_resolutions"],
             expected
         );
     }
