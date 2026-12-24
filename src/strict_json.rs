@@ -51,7 +51,8 @@ impl Numbers {
             return Err(Error::custom("JSON number cannot be represented exactly"));
         }
         // A non-integer placeholder cannot satisfy a version or timeout
-        // check. The SDK receives only the original offer bytes.
+        // check. The SDK signs bounded terms. The final v2 payload restores
+        // the original selected offer.
         let view = projection.get_or_insert_with(|| text.as_bytes().to_vec());
         view[pos..pos + token.len()].fill(b' ');
         view[pos..pos + 3].copy_from_slice(b"0.0");
