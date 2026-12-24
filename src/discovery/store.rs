@@ -3,6 +3,7 @@ use super::{Record, State};
 use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
 use std::{
+    collections::BTreeMap,
     fs::File,
     path::{Path, PathBuf},
 };
@@ -78,6 +79,40 @@ fn open_or_create(path: &Path) -> Result<File> {
     }
 }
 const MAX_REGISTRY_STATE_BYTES: usize = 256 * 1024 * 1024;
+
+// Both admission and inspection must see each saved identity exactly once.
+// Inspection borrows raw records so one incompatible entry can stay isolated.
+pub(super) fn unique_records<'de, D, V>(de: D) -> Result<BTreeMap<String, V>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    V: serde::Deserialize<'de>,
+{
+    struct Records<V>(std::marker::PhantomData<V>);
+
+    impl<'de, V: serde::Deserialize<'de>> serde::de::Visitor<'de> for Records<V> {
+        type Value = BTreeMap<String, V>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map of unique source IDs")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut records = BTreeMap::new();
+            while let Some(id) = map.next_key::<String>()? {
+                let std::collections::btree_map::Entry::Vacant(entry) = records.entry(id) else {
+                    return Err(serde::de::Error::custom("duplicate source ID"));
+                };
+                entry.insert(map.next_value()?);
+            }
+            Ok(records)
+        }
+    }
+
+    de.deserialize_map(Records(std::marker::PhantomData))
+}
 
 impl Store {
     #[cfg(test)]
@@ -271,8 +306,8 @@ fn inspect_connection(db: &Connection, max_bytes: usize) -> Result<serde_json::V
     #[serde(deny_unknown_fields)]
     struct Snapshot<'a> {
         generation: u64,
-        #[serde(borrow)]
-        records: std::collections::BTreeMap<String, &'a serde_json::value::RawValue>,
+        #[serde(borrow, deserialize_with = "unique_records")]
+        records: BTreeMap<String, &'a serde_json::value::RawValue>,
     }
     let state: Snapshot<'_> = data
         .as_deref()

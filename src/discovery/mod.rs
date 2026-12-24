@@ -185,6 +185,7 @@ fn published_registration<'a>(
 #[serde(deny_unknown_fields)]
 struct State {
     generation: u64,
+    #[serde(deserialize_with = "store::unique_records")]
     records: BTreeMap<String, Record>,
 }
 struct Inner {

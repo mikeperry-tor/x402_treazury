@@ -354,7 +354,9 @@ Restored sources rebuild from their saved bytes and settings without network
 fetches. Listener [tool filters](configuration.md#source-selection-and-tool-filters)
 apply to the rebuilt inventory under the registration's `dyn_<name>__` prefix.
 Records belonging to a different listener name fail restoration
-without modifying the database.
+without modifying the database. A repeated source ID makes the whole
+snapshot ambiguous. Startup, inspection, refresh, and removal reject it
+and preserve the registry and its recovery journals.
 
 Operator CLI commands (stop `serve` before running `refresh` or `remove`):
 
