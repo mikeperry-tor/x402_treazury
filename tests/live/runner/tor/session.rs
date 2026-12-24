@@ -208,10 +208,7 @@ async fn supervise(state: &Path, m: &Manifest, allow: bool, prepare_only: bool) 
             execution::run_owned_with_funding(state, &m.run_id, &mut runtime, allow)
                 .await;
         let registry = Registry::open(state, true)?;
-        let report = registry.report(
-            Some(&m.run_id),
-            i64::try_from(x402_treazury::rotation::base::now()?)?,
-        )?;
+        let report = registry.projection(m,true)?.evidence;
         let projection = interval_scope.project(m, &report)?;
         let map = identities::for_interval(
             &projection.manifest,

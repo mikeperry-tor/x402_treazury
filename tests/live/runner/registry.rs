@@ -29,11 +29,14 @@ mod debits;
 mod lifecycle;
 #[path = "registry_observation.rs"]
 mod observation;
+#[path = "registry_projection.rs"]
+pub(crate) mod projection;
 #[path = "registry_settlement.rs"]
 mod settlement;
 #[cfg(test)]
 pub use cases::Outcome;
-pub(crate) use settlement::attempt_outcome;
+pub(crate) use settlement::outcomes;
+pub(crate) use debits::by_attempt;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -422,6 +425,10 @@ impl Registry {
         )?;
         Ok(())
     }
+    #[cfg(test)]
+    pub(crate) fn when_busy(&mut self, handler: fn(i32) -> bool) {
+        self.db.busy_handler(Some(handler)).unwrap();
+    }
     pub fn execution_state(&self, run: &str, id: &str) -> Result<String> {
         Ok(self.db.query_row(
             "SELECT execution FROM cases WHERE run=?1 AND id=?2",
@@ -572,35 +579,42 @@ impl Registry {
         report["treasury_accounting"] = self.accounting_report(run)?;
         report["catalog_stages"] =
             crate::catalog_stages::report(&self.pins(run)?, &self.observed_manifest(run)?)?;
+        let manifest=self.observed_manifest(run)?;
+        let debits=self.verified_debits(run);
+        self.evaluate_scenarios(&manifest,report,debits.as_ref())?;
+        report["fee_observations"]=crate::fees::report(report)?;
+        Ok(())
+    }
+    fn evaluate_scenarios(&self,m:&Manifest,report:&mut Value,debits:Result<&std::collections::BTreeMap<String,Value>,&anyhow::Error>)->Result<crate::rotation_report::PassedRounds>{
+        let run=&m.run_id;
         report["provider_semantics"] =
-            crate::semantics::report(self, &self.observed_manifest(run)?, report)?;
-        report["canonical_api_debits"] = match self.verified_debits(run) {
+            crate::semantics::report(self, m, report)?;
+        report["canonical_api_debits"] = match debits {
             Ok(proofs) => {
-                json!({"status":"validated", "cases":proofs.into_iter().map(|(case, proof)| (case, proof["verified_total_atomic"].clone())).collect::<std::collections::BTreeMap<_,_>>() })
+                json!({"status":"validated", "cases":proofs.iter().map(|(case, proof)| (case, proof["verified_total_atomic"].clone())).collect::<std::collections::BTreeMap<_,_>>() })
             }
             Err(_) => json!({"status":"invalid_or_incomplete","cases":{}}),
         };
-        report["help_stages"] = crate::help::report(&self.observed_manifest(run)?, report)?;
-        report["fee_observations"] = crate::fees::report(report)?;
+        report["help_stages"] = crate::help::report(m, report)?;
         report["reliability"] =
-            match crate::reliability::report(&self.observed_manifest(run)?, report) {
+            match crate::reliability::report(m, report) {
                 Ok(value) => value,
                 Err(error) => json!([{"status":"invalid","reason":error.to_string()}]),
             };
-        report["rotation"] =
-            match crate::rotation_report::report(self, &self.observed_manifest(run)?, report) {
+        let (rotation,passed)=match debits.map_err(|e|anyhow::anyhow!("{e}")).and_then(|proofs|crate::rotation_report::report(self,m,report,proofs)) {
                 Ok(value) => value,
-                Err(error) => json!([{"status":"invalid","reason":error.to_string()}]),
+                Err(error) => (json!([{"status":"invalid","reason":error.to_string()}]),Default::default()),
             };
+        report["rotation"]=rotation;
         report["concurrency"] = match crate::concurrency::report(
-            &self.observed_manifest(run)?,
+            m,
             &self.pins(run)?.resolved_config,
             report,
         ) {
             Ok(value) => value,
             Err(error) => json!([{"status":"invalid","reason":error.to_string()}]),
         };
-        Ok(())
+        Ok(passed)
     }
 }
 fn bounded_json(value: &impl Serialize) -> Result<String> {

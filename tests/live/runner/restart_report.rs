@@ -18,20 +18,32 @@ pub(crate) fn report(events: &[Value], manifest: &Manifest, phase: &Phase) -> Re
     else {
         anyhow::bail!("restart report requires lifecycle")
     };
-    let Some((requested_at, requested)) = unique(events, "restart_requested", "phase", &phase.id)?
-    else {
+    let mut state = crate::registry::projection::RestartState::default();
+    for (at, event) in events.iter().enumerate() {
+        if event["detail"]["phase"] != phase.id {
+            continue;
+        }
+        if let Some(kind @ ("restart_requested" | "restart_drained" | "restart_completed")) =
+            event["kind"].as_str()
+        {
+            ensure!(
+                event["detail"]["round"] == 0,
+                "restart belongs to another round"
+            );
+            state.record(kind, at)?;
+        }
+    }
+    let Some(requested_at) = state.requested else {
         return Ok(json!({"status":"incomplete","reason":"restart checkpoint not observed"}));
     };
-    let Some((drained_at, drained)) = unique(events, "restart_drained", "phase", &phase.id)? else {
+    let Some(drained_at) = state.drained else {
         return Ok(json!({"status":"incomplete","reason":"graceful drain not verified"}));
     };
-    let Some((completed_at, completed)) = unique(events, "restart_completed", "phase", &phase.id)?
-    else {
+    let Some(completed_at) = state.completed else {
         return Ok(json!({"status":"incomplete","reason":"application reopening not verified"}));
     };
-    for detail in [requested, drained, completed] {
-        ensure!(detail["round"] == 0, "restart belongs to another round");
-    }
+    let [requested, drained, completed] =
+        [requested_at, drained_at, completed_at].map(|at| &events[at]["detail"]);
     ensure!(
         requested["checkpoint"] == serde_json::to_value(restart)?,
         "restart checkpoint differs from manifest"
@@ -89,11 +101,12 @@ pub(crate) fn report(events: &[Value], manifest: &Manifest, phase: &Phase) -> Re
     );
     let pool = requested["pool"].as_str().context("restart pool missing")?;
     let job = requested["job"].as_str().context("restart job missing")?;
-    let selected = requested["state"]["pools"]
-        .as_array()
-        .context("restart pools missing")?
+    let snapshot: x402_treazury::qualification::state::LifecycleSnapshot =
+        x402_treazury::config_io::decode_json(&requested["state"])?;
+    let selected = snapshot
+        .pools
         .iter()
-        .find(|p| p["id"] == pool)
+        .find(|p| p.id == pool)
         .context("restart selected pool missing")?;
     let event = |kind, index| {
         crate::rotation_report::round_event(events, kind, &phase.id, index, rounds.len())
@@ -102,8 +115,8 @@ pub(crate) fn report(events: &[Value], manifest: &Manifest, phase: &Phase) -> Re
         event("rotation_promotion", 0)?.context("restart first promotion missing")?;
     ensure!(
         rounds.len() == 2
-            && selected["name"] == rounds[0].pool
-            && requested["state"]["treasury_id"] == manifest.treasury_id,
+            && selected.name == rounds[0].pool
+            && snapshot.treasury_id == manifest.treasury_id,
         "restart does not belong to the first rotation pool"
     );
     let Some(original) =

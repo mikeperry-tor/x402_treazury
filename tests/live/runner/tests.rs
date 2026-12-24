@@ -366,8 +366,8 @@ fn payment_wait_observes_successful_peers_without_waiting_for_undispatched_work(
     use super::execution::bootstrap::WaitScope::{All, Dependencies, Round};
     let m = manifest();
     let mut report = json!({"cases":[
-        {"case":"call","execution":"COMPLETED","semantic":"PASSED","settlement":"PENDING"},
-        {"case":"other","execution":"COMPLETED","semantic":"FAILED","settlement":"PENDING"}],
+        {"case":"call","phase":"smoke","execution":"COMPLETED","semantic":"PASSED","settlement":"PENDING"},
+        {"case":"other","phase":"second","execution":"COMPLETED","semantic":"FAILED","settlement":"PENDING"}],
         "runtime_events":[{"kind":"application_payment","detail":{"case":"call"}}]});
     let empty = std::collections::BTreeMap::new();
     let waiting = |r: &Value, phase, proofs| {

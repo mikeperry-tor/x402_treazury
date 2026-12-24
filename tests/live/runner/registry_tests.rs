@@ -71,6 +71,47 @@ fn reserved(r: &Registry) -> Value {
     r.report(None, 10).unwrap()["api_reserved_atomic"].clone()
 }
 #[test]
+fn reservation_samples_the_clock_after_entering_the_transaction(){
+    let f=Fixture::new();
+    let mut r=f.open();
+    f.prepare(&mut r);
+    let observer=report_db(&f);
+    observer.busy_timeout(std::time::Duration::ZERO).unwrap();
+    let result=r.reserve_at("test_run","late",&["call".into()],||{
+        assert!(observer.execute_batch("BEGIN IMMEDIATE").is_err());
+        Ok(i64::MAX)
+    });
+    assert!(result.is_err());
+    assert_eq!(reserved(&r),0);
+    assert_eq!(r.execution_state("test_run","call").unwrap(),"UNATTEMPTED");
+}
+
+#[test]
+fn waiting_reservation_rechecks_provider_evidence_after_writer_commit() {
+    thread_local! {
+        static WRITER: std::cell::RefCell<Option<rusqlite::Connection>> = const {std::cell::RefCell::new(None)};
+    }
+    let mut f=unsigned_dependency();
+    f.manifest.cases[0].checks=vec![crate::semantics::Check::JsonEquals{pointer:"/degraded".into(),value:json!(false)}];
+    let mut r=dispatch_first(&f);
+    let response=json!({"result":{"isError":false,"content":[{"type":"text","text":json!({"degraded":false}).to_string()}]}});
+    r.finish_unsigned("test_run","call",&serde_json::to_vec(&response).unwrap(),true).unwrap();
+    assert!(r.dependencies_ready("test_run","dependent").unwrap());
+    let before=reserved(&r);
+    let writer=report_db(&f);
+    writer.execute_batch("BEGIN IMMEDIATE; UPDATE cases SET result_hash='changed' WHERE id='call'").unwrap();
+    WRITER.with(|slot|slot.replace(Some(writer)));
+    // Release the competing write precisely when this reservation asks for its write lock.
+    r.when_busy(|count|count==0 && WRITER.with(|slot|slot.borrow().as_ref().is_some_and(|db|db.execute_batch("COMMIT").is_ok())));
+    let attempt=r.reserve_batch("test_run","second",&["next".into()],12);
+    assert!(WRITER.with(|slot|slot.take().unwrap().is_autocommit()));
+    assert!(attempt.is_err());
+    assert!(!r.dependencies_ready("test_run","dependent").unwrap());
+    assert_eq!(reserved(&r),before);
+    assert_eq!(r.execution_state("test_run","next").unwrap(),"UNATTEMPTED");
+}
+
+#[test]
 fn provider_assertions_gate_dependencies_without_rewriting_mcp_or_payment_evidence() {
     for degraded in [true, false] {
         let mut f = unsigned_dependency();
@@ -889,6 +930,38 @@ fn later_success_never_hides_an_earlier_pending_authorization() {
             .unwrap();
         if earlier == Some("EXPIRED_UNUSED") {
             let db = report_db(&f);
+            for (kind,field,bad,original) in [
+                ("application_payment","stage","invalid","signed_admission_pending"),
+                ("application_claim","session","different","s"),
+            ]{
+                let update=|value:&str|db.execute("UPDATE events SET detail=json_set(detail,?1,?2) WHERE kind=?3",rusqlite::params![format!("$.{field}"),value,kind]).unwrap();
+                update(bad);
+                assert!(r.application_evidence("test_run").is_err());
+                assert!(r.reserve_batch("test_run","invalid_admission",&["next".into()],12).is_err());
+                assert_eq!(r.execution_state("test_run","next").unwrap(),"UNATTEMPTED");
+                assert_eq!(reserved(&r),20000);
+                update(original);
+            }
+            for (field,value) in [
+                ("payer",format!("0x{:040x}",3)),
+                ("network","eip155:1".into()),
+            ] {
+                db.execute("UPDATE events SET detail=json_set(detail,?1,?2) WHERE kind='application_receipt'",rusqlite::params![format!("$.receipt.{field}"),value]).unwrap();
+                assert!(r.application_evidence("test_run").is_err());
+                assert!(r.verified_debits("test_run").is_err());
+                assert!(r.reserve_batch("test_run","invalid_receipt",&["next".into()],12).is_err());
+                assert_eq!(r.execution_state("test_run","next").unwrap(),"UNATTEMPTED");
+                assert_eq!(reserved(&r),20000);
+                db.execute("UPDATE events SET detail=?1 WHERE kind='application_receipt'",[receipt.to_string()]).unwrap();
+            }
+            let misplaced = json!({"case":"next","outcome":"EXPIRED_UNUSED","owner_closed":true,
+                "attempts":[{"attempt_id":"b","resolution":{"attempt_id":"b","outcome":"EXPIRED_UNUSED","height":12,"hash":"block","block_time":100}}]});
+            db.execute("INSERT INTO events(run,kind,detail,at) VALUES('test_run','payment_observed',?1,12)",[misplaced.to_string()]).unwrap();
+            assert!(r.verified_debits("test_run").is_err());
+            assert!(r.reserve_batch("test_run", "misplaced", &["next".into()], 12).is_err());
+            assert_eq!(r.execution_state("test_run", "next").unwrap(), "UNATTEMPTED");
+            assert_eq!(reserved(&r), 20000);
+            db.execute("DELETE FROM events WHERE seq=last_insert_rowid()", []).unwrap();
             for status in ["pending", "duplicate"] {
                 if status == "pending" {
                     db.execute("UPDATE events SET detail=json_set(detail,'$.status','pending') WHERE kind='application_debit_verified'", []).unwrap();
@@ -1000,6 +1073,7 @@ fn seller_receipts_are_correlated_but_never_promoted_to_chain_evidence() {
     db.execute("UPDATE events SET detail=json_set(detail,'$.receipt.payer',?1) WHERE kind='application_receipt'",
         [format!("0x{:040x}",3)]).unwrap();
     assert!(r.application_evidence("test_run").is_err());
+    assert!(r.verified_debits("test_run").is_err());
     db.execute(
         "UPDATE events SET detail=?1 WHERE kind='application_receipt'",
         [receipt.to_string()],
