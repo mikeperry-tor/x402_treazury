@@ -7,7 +7,7 @@ and the four opportunities to simplify their shared code. Start on
 changes. R4-R16 also affect main. The descriptions below distinguish
 observed code paths from proposed remedies. They imply no live incident.
 
-**Status** Groups A and B passed integration review. Group C is next.
+**Status** All three groups passed integration review. Whole-branch review is next.
 
 ## Agent handoff protocol
 
@@ -55,18 +55,83 @@ remain below for context.
 | B2 | R8 completion deadlines | 20142329 | Timing and dependencies | Independent review passed | Done |
 | B3 | R12 saved direct debit cap | 8ad6ff9c | Legacy and recovery | Independent review passed | Done |
 | II | Integrate B1-B3 with A | 8ad6ff9c | Drain and financial continuity | Before and after squash passed | Done |
-| C1 | R9 relay header capacity | - | Paid fallback | Exact SHA | Pending |
-| C2 | R14 cache revisions | - | Contention and reuse | Exact SHA | Pending |
-| C3a | R11 selector display | - | Logs and CLI | Exact SHA | Pending |
-| C3b | R13 inherited paths | - | Error chains | Exact SHA | Pending |
-| C4 | R15 interrupted responses | - | HTTP facts and reasons | Exact SHA | Pending |
-| III | Integrate C1-C4 with A and B | - | Full offline checks | Final boundary | Pending |
+| C0 | Inventory diagnostic | 6e891761 | Response limits | Independent review passed | Done |
+| C1 | R9 relay header capacity | 111bb8e2 | Paid fallback | Independent review passed | Done |
+| C2 | R14 cache revisions | 849b853f | Contention and reuse | Independent review passed | Done |
+| C3a | R11 selector display | 27a1481c | Logs and CLI | Independent review passed | Done |
+| C3b | R13 inherited paths | dff9094e | Error chains | Independent review passed | Done |
+| C4 | R15 interrupted responses | 88ea7328 | HTTP facts and reasons | Independent review passed | Done |
+| C5 | Catalog log labels | 27a1481c | Warnings and errors | Independent review passed | Done |
+| C6 | Shared diagnostic labels | 27a1481c | Consumers and source audit | Independent review passed | Done |
+| C7 | Relay provider paths | dff9094e | Startup and preparation | Independent review passed | Done |
+| III | Integrate group C with A and B | dff9094e | Full offline checks | Before and after squash passed | Done |
 | F | All findings and simplifications | - | Combined diff and guides | Whole changeset | Pending |
 | X | Retire plan and index entry | - | Links and clean diff | Plan-free review | Pending |
 
 #### Open findings and next action
 
-- Start C1. No unresolved material findings in A or B.
+- Review the complete diff from 5af4eb58 at F. No unresolved material
+  findings remain from integration review. Retire the plan at X after F.
+
+#### Group C and final offline evidence
+
+The cache checks revisions and reuses generations in one transaction.
+Sources sharing a download key register together. A rejected relay
+header stops fallback. Interrupted reads retain status without treating
+a successful status as a complete document. The shared display rules
+preserve ordinary identifiers and omit unsafe labels in catalog logs.
+
+Independent review also covered four inherited fixes. C0 corrects
+the response limit diagnostic before reservation. C5 filters labels
+in override and credit diagnostics. C6 consolidates those filters
+with listener, pricing, cover, strict inspection and payment diagnostics.
+C7 keeps configured relay paths out of startup and preparation errors
+while preserving explicit CLI filenames. The source audit checks direct
+bypasses. It cannot prove that all future aliases use the filter.
+
+Logs are under `target/structural-review/`. Earlier checks exposed a
+missing explicit filename, mismatched pricing test slots, hidden HTTP
+402 and download limit errors, and a missing valid prefix. Focused
+reruns passed, including 44 consumer cases in `consumer2.log` and two
+prefix cases in `prefixboth.log`. At 8d29a088 the following passed
+in `complete3.log`.
+
+```sh
+make check COMPLEXITY_BASE_REF=5af4eb58
+```
+
+Static checks passed 120 Python and 10 analyzer tests. Clippy used
+`zcash-regtest`. Compatibility passed 32 tests. Remaining default
+targets passed 2,628 with 47 ignored. Counts exclude the nested child
+test in the preparation suite. With `zcash-testutils` and
+test optimization level 2, proving passed 19, lifecycle passed 92
+with one ignored, and codec passed one.
+
+The later catalog diagnostic changes passed six focused cases in
+`diagfix.log` and 36 contract, CLI and audit cases in `diagaudit.log`.
+At 55e25c15 the following passed in `integrated.log`.
+
+```sh
+make check-static check-clippy check-compat COMPLEXITY_BASE_REF=5af4eb58
+make test CARGO_ARGS='--lib --test catalog --test cli_contracts --test deployment --test config --test provider_catalogs --test network_audit' TEST_ARGS='--test-threads=8'
+```
+
+Static, Clippy and compatibility results matched the full run. The
+default test profile passed 2,035 with 27 ignored. Unaffected suites,
+including optimized treasury tests, retain the earlier evidence.
+No live, Docker or ignored cases ran. Source comparisons covered 542
+files per tree. Relay exchange scored 15 cognitive and 30 cyclomatic.
+Cache writing scored 21 and 37. The dispatcher warning described
+below remains the only one. The squash preserved tree 7385f6df.
+
+Post-squash review found C7, which also affected the baseline. Four
+focused cases passed in `relaypaths.log`. At 33118f4d the static, Clippy
+and compatibility command above passed again. The following passed
+2,364 default tests with 36 ignored in `last.log`.
+
+```sh
+make test CARGO_ARGS='--lib --test catalog --test cli_contracts --test deployment --test config --test provider_catalogs --test network_audit --test integration_preparation' TEST_ARGS='--test-threads=8'
+```
 
 #### Group B evidence
 
@@ -84,7 +149,7 @@ Two inventory tests exposed changed fixed messages. Restoring the safe
 messages passed the full preparation target (327 passed, 9 ignored,
 `iiretry.log`). The squash preserved the tree. Completion recording
 fell from 13 cognitive and 20 cyclomatic to 2 and 13. Group A's dispatch
-warning remains the only complexity warning. Full checks remain due at III.
+warning remains the only complexity warning.
 
 #### Group A evidence
 
@@ -114,7 +179,7 @@ projection scored 9 cognitive and 26 cyclomatic against 31 and 41
 for the former observer. Command dispatch rose from 47 to 50 cyclomatic
 with unchanged cognitive complexity of 14. Keep the thin command arm
 that delegates to the common observer. The squash preserved the tree.
-Full offline checks remain due at III. No live qualification ran.
+No live qualification ran.
 
 ## Scope and design decisions
 
