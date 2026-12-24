@@ -7,18 +7,22 @@ pub(super) fn reset_job(tx: &rusqlite::Transaction<'_>, job: &str) -> Result<()>
     Ok(())
 }
 
+const STALL_CONFLICT: &str = "ON CONFLICT(job_id) DO UPDATE SET started_at=CASE
+             WHEN typeof(funding_health.started_at)='integer' AND funding_health.started_at>=0
+             THEN funding_health.started_at
+             ELSE excluded.started_at
+         END";
+
 pub(super) fn persist_stall_start(
     tx: &rusqlite::Transaction<'_>,
     job: &str,
     started: u64,
 ) -> Result<()> {
     tx.execute(
-        "INSERT INTO funding_health(job_id,started_at) VALUES (?1,?2)
-         ON CONFLICT(job_id) DO UPDATE SET started_at=CASE
-             WHEN typeof(funding_health.started_at)='integer' AND funding_health.started_at>=0
-             THEN funding_health.started_at
-             ELSE excluded.started_at
-         END",
+        &format!(
+            "INSERT INTO funding_health(job_id,started_at) VALUES (?1,?2)
+         {STALL_CONFLICT}"
+        ),
         params![job, i64::try_from(started)?],
     )?;
     Ok(())
@@ -29,7 +33,14 @@ pub(super) fn broadcast_started(
     id: &str,
     now: u64,
 ) -> Result<bool> {
-    Ok(tx.execute("INSERT INTO funding_health(job_id,started_at) SELECT job_id,?2 FROM funding_progress WHERE operation_id=?1 ON CONFLICT(job_id) DO UPDATE SET started_at=COALESCE(started_at,excluded.started_at)",params![id,i64::try_from(now)?])? != 0)
+    Ok(tx.execute(
+        &format!(
+            "INSERT INTO funding_health(job_id,started_at)
+                  SELECT job_id,?2 FROM funding_progress WHERE operation_id=?1
+                  {STALL_CONFLICT}"
+        ),
+        params![id, i64::try_from(now)?],
+    )? != 0)
 }
 
 impl Store {
