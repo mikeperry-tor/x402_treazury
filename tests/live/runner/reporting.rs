@@ -48,6 +48,7 @@ fn status(value: &Value) -> &'static str {
         Some("RESERVED") => "reserved",
         Some("DISPATCHING") => "dispatching",
         Some("COMPLETED") => "completed",
+        Some("RESPONSE_SAVED") => "response saved",
         Some("TRANSPORT_UNCERTAIN") => "transport uncertain",
         Some("SKIPPED_TARGET_REACHED") => "skipped: target reached",
         Some("NOT_EXECUTED" | "not_executed") => "not executed",

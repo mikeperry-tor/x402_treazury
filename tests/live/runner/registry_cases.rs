@@ -145,7 +145,7 @@ impl Registry {
         self.record_result(run, id, body, None, false)
     }
 
-    fn record_result(
+    pub(crate) fn record_result(
         &mut self,
         run: &str,
         id: &str,
@@ -201,9 +201,7 @@ impl Registry {
         );
         Ok(parse_json(&bytes)?)
     }
-    pub fn uncertain_unsigned(&mut self, run: &str, id: &str) -> Result<()> {
-        self.record_result(run, id, None, None, true)
-    }
+    #[cfg(test)]
     pub fn finish_unsigned(
         &mut self,
         run: &str,
@@ -213,6 +211,7 @@ impl Registry {
     ) -> Result<()> {
         self.record_result(run, id, Some(body), Some(passed), true)
     }
+    #[cfg(test)]
     pub fn finish_managed(
         &mut self,
         run: &str,

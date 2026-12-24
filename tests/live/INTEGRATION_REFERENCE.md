@@ -266,6 +266,11 @@ Keep listener credential names separate from managed transport variables.
   child health, and the applicable deadline after
   reading readiness evidence. Late observations cannot establish readiness,
   qualify a Tor outage, or mark a post-batch wait complete.
+  The runner checks call completion immediately after decoding, before
+  queuing the result. A response completed at or after the call deadline
+  keeps its bytes and hash as `RESPONSE_SAVED` with no semantic verdict.
+  It cannot qualify a case or satisfy a dependency. Settlement proceeds
+  independently. An on-time response remains valid if collected later.
   It records answered peers and retains uncertain reservations while it drains
   the batch. A call cancelled before dispatch has no start time and cannot
   establish overlap.
@@ -278,8 +283,8 @@ Keep listener credential names separate from managed transport variables.
 - **No run reuse:** A started or reserved run can never launch again (`report
   --run RUN_ID --eligibility` inspects windows without launching). To execute
   untouched cases after a stopped run:
-  1. Inspect the report and canonical accounting; never copy reserved,
-     dispatching, uncertain, or completed cases.
+  1. Inspect the report and canonical accounting. Copy only cases marked
+     `UNATTEMPTED`.
   2. Author a fresh manifest with new run and case IDs on the same treasury,
      registry, and configured pools (`start.mode = "funded_pools"`, zero new
      funding jobs unless separately reviewed).

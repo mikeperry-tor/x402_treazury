@@ -1001,6 +1001,10 @@ fn interrupted_cases_reconcile_exactly_once_without_replay() {
         db.execute("INSERT INTO events(run,kind,detail,at) SELECT 'other',kind,detail,at FROM events WHERE kind='application_payment'", []).unwrap();
         assert!(r.apply_settlement(run,&snapshot,true).is_err());
         db.execute("DELETE FROM events WHERE run='other'", []).unwrap();
+        r.apply_settlement(run,&snapshot,false).unwrap();
+        if execution == "RESPONSE_SAVED" {
+            assert_eq!(r.report(None,12).unwrap()["cases"][0]["settlement"], "EXPIRED_UNUSED");
+        }
         r.apply_settlement(run,&snapshot,true).unwrap();
         r.apply_settlement(run,&snapshot,true).unwrap();
         snapshot["payment_resolutions"][0]["height"] = json!(13);
@@ -2112,4 +2116,27 @@ async fn offline_settlement_excludes_draining_children_and_never_starts_a_run() 
     let registry = Registry::open(&f.state,true).unwrap();
     registry.require_unstarted(&run).unwrap();
     assert_eq!(reserved(&registry), 0);
+}
+
+#[test]
+fn late_responses_retain_bytes_without_qualifying_or_unlocking_dependencies() {
+    for unsigned in [true, false] {
+        let mut f = if unsigned { unsigned_dependency() } else { with_dependent_phase(Fixture::new()) };
+        f.manifest.limits.post_batch_wait_ms = 0;
+        let mut r = f.open();
+        f.prepare(&mut r);
+        let run = "test_run";
+        r.reserve_batch(run, "batch", &["call".into()], 10).unwrap();
+        r.dispatching(run, "call").unwrap();
+        crate::execution::record_expired_response(&mut r, &f.manifest, EMPTY_MCP_SUCCESS).unwrap();
+        let report = r.report(None, 12).unwrap();
+        let case = &report["cases"][0];
+        assert_eq!(case["execution"], "RESPONSE_SAVED");
+        assert_eq!(case["semantic"], "UNOBSERVED");
+        assert_eq!(case["result_hash"], files::hash(EMPTY_MCP_SUCCESS));
+        assert_eq!(case["settlement"], if unsigned { "NOT_SIGNED" } else { "PENDING" });
+        assert!(report["runtime_events"].to_string().contains("case_deadline"));
+        assert!(!r.dependencies_ready(run, "dependent").unwrap());
+        assert!(r.reserve_batch(run, "two", &["next".into()], 12).is_err());
+    }
 }

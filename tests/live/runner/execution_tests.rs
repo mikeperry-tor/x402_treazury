@@ -1110,7 +1110,7 @@ async fn malformed_mcp_boolean_stays_out_of_diagnostics_and_reports() {
     record_completion(
         &mut f.registry,
         &f.manifest,
-        ("d0".into(), result, Some(0), 1),
+        McpCompletion::capture("d0".into(), result, Some(0), Instant::now(), Instant::now() + Duration::from_secs(1)),
     )
     .unwrap();
     let report = f.registry.report(Some(run), now().unwrap()).unwrap();
@@ -1119,4 +1119,29 @@ async fn malformed_mcp_boolean_stays_out_of_diagnostics_and_reports() {
         e["kind"] == "mcp_failure" && e["detail"]["category"] == "mcp_request_failure"
     ));
     server.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn completion_time_precedes_collection_and_includes_the_final_poll() {
+    let origin = Instant::now();
+    let end = origin + Duration::from_secs(1);
+    let mut f = Fixture::new(Failure::None);
+    let run = &f.manifest.run_id;
+    f.registry.reserve_batch(run, "batch", &["d0".into()], now().unwrap()).unwrap();
+    f.registry.dispatching(run, "d0").unwrap();
+    let result = || Ok((br#"{"result":{"content":[]}}"#.to_vec(), true));
+    let peer = McpCompletion::capture("d0".into(), result(), Some(0), origin, end);
+    let call = tokio::time::timeout_at(end, async {
+        assert!(Instant::now() < end);
+        // Poll the clock advance once without yielding, like a synchronous decode.
+        let mut advance = std::pin::pin!(tokio::time::advance(Duration::from_secs(2)));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let _ = advance.as_mut().poll(&mut cx);
+        assert!(Instant::now() > end);
+        result()
+    });
+    let late = McpCompletion::capture("late".into(), call.await.unwrap(), Some(0), origin, end);
+    assert!(late.late);
+    record_completion(&mut f.registry, &f.manifest, peer).unwrap();
+    assert!(f.registry.response(run, "d0").is_ok());
 }
