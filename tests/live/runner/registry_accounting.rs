@@ -63,9 +63,9 @@ impl Registry {
     pub(super) fn accounting_report(&self, run: &str) -> Result<Value> {
         let manifest = self.observed_manifest(run)?;
         let (raw_baseline, expected_hash): (String, String) = self.db.query_row(
-            "SELECT baseline,baseline_hash FROM identity WHERE singleton=1",
+            &format!("SELECT {},baseline_hash FROM identity WHERE singleton=1", document_column("baseline")),
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((row_document(r, 0)?, r.get(1)?)),
         )?;
         ensure!(
             files::hash(raw_baseline.as_bytes()) == expected_hash,
@@ -73,10 +73,10 @@ impl Registry {
         );
         let baseline: Value = parse_json(raw_baseline.as_bytes())?;
         let mut q = self.db.prepare(
-            "SELECT detail,at FROM events WHERE run=?1 AND kind='accounting_observed' ORDER BY seq LIMIT 10001",
+            &format!("SELECT {},at FROM events WHERE run=?1 AND kind='accounting_observed' ORDER BY seq LIMIT 10001", document_column("detail")),
         )?;
         let observations = q
-            .query_map([run], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+            .query_map([run], |r| Ok((row_document(r, 0)?, r.get::<_, i64>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         if observations.len() > 10000 {
             eprintln!("accounting report exceeds 10000 snapshots; export/review support required");

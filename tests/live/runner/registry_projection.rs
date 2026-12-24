@@ -43,7 +43,7 @@ impl RestartState {
 use super::decisions::{Outcome, Readiness, Status};
 pub(crate) struct Evaluation {
     pub timeline: Vec<(bool, Option<u64>)>,
-    pub application: Result<bool>,
+    pub application: bool,
     pub outage: bool,
     pub outcome: Outcome,
 }
@@ -145,7 +145,7 @@ pub(super) enum Scope {
 }
 
 pub(super) struct CurrentEvent {
-    detail: QualificationEvent,
+    pub(super) detail: QualificationEvent,
     at: i64,
 }
 
@@ -159,7 +159,7 @@ impl CurrentEvent {
 impl Registry {
     pub(super) fn current_events(&self, run: &str, scope: Scope) -> Result<Vec<CurrentEvent>> {
         let mut statement = self.db.prepare(
-            "SELECT kind,detail,at FROM events WHERE run=?1 AND (
+            &format!("SELECT kind,{},at FROM events WHERE run=?1 AND (
                 kind='application_payment' OR (?4 AND kind IN ('application_receipt','application_debit_verified','payment_observed'))
                 OR (?2 AND kind IN ('rotation_started','restart_requested','restart_drained','restart_completed'))
                 OR (?3 AND kind IN ('execution_started','execution_resumed','cover_observed','funding_execution',
@@ -168,7 +168,7 @@ impl Registry {
                     'application_help','application_challenge','application_debit_check','application_finished',
                     'tor_outage_started','tor_outage_qualified','rotation_promotion','pool_observation_requested',
                     'application_pool_observation','rotation_refill_ready','application_session','restart_checkpoint_unobserved'))
-             ) ORDER BY seq LIMIT 50001",
+             ) ORDER BY seq LIMIT 50001", document_column("detail")),
         )?;
         let mut rows = statement.query(params![
             run,
@@ -185,7 +185,7 @@ impl Registry {
             records.push(CurrentEvent {
                 detail: QualificationEvent::decode(
                     &row.get::<_, String>(0)?,
-                    &row.get::<_, String>(1)?,
+                    &row_document(row, 1)?,
                 )?,
                 at: row.get(2)?,
             });
@@ -234,22 +234,19 @@ impl Registry {
         let records = self.current_events(run, scope)?;
         // Without scenario evaluation, keep the separate payment and dispatch
         // row budgets. Neither projection can crowd the other out.
-        let events = if scenarios {
-            records
-                .iter()
-                .map(|e| e.observation(run))
-                .collect::<Result<Vec<_>>>()?
+        let debits = if scenarios {
+            super::debits::verified(&records)?
         } else {
-            self.payment_events(run)?
+            self.verified_debits(run)?
         };
-        let debits = super::debits::verified(&events)?;
         let mut result = QualificationProjection::from_run(m, rows, &records, skipped, debits)?;
         if scenarios {
-            let (claims, completion) = match self.application_observation(run) {
-                Ok((_, count, complete)) => (decisions::Application::Verified(count), Ok(complete)),
-                Err(error) if !result.debits.is_empty() => return Err(error),
-                Err(error) => (decisions::Application::Invalid, Err(error)),
-            };
+            let events = records
+                .iter()
+                .map(|e| e.observation(run))
+                .collect::<Result<Vec<_>>>()?;
+            let (_, count, completion) = self.application_observation(run, &result.debits)?;
+            let claims = decisions::Application::Verified(count);
             let timeline = events
                 .iter()
                 .map(|e| (e["kind"] == "execution_started", e["at"].as_u64()))
@@ -287,7 +284,7 @@ impl Registry {
     /// Archived interval checks use only the retained session and network facts.
     /// They must not depend on current dispatch eligibility or current pins.
     pub(crate) fn network_evidence(&self, run: &str) -> Result<Value> {
-        let mut stmt=self.db.prepare("SELECT kind,detail,at FROM events WHERE run=?1 AND kind IN ('application_session','child_finished','application_claim','application_payment','application_network_scope') ORDER BY seq LIMIT 50001")?;
+        let mut stmt=self.db.prepare(&format!("SELECT kind,{},at FROM events WHERE run=?1 AND kind IN ('application_session','child_finished','application_claim','application_payment','application_network_scope') ORDER BY seq LIMIT 50001", document_column("detail")))?;
         let mut rows = stmt.query([run])?;
         let mut events = Vec::new();
         while let Some(row) = rows.next()? {
@@ -298,7 +295,7 @@ impl Registry {
             events.push(x402_treazury::qualification::archive::observation(
                 run.to_owned(),
                 row.get(0)?,
-                &row.get::<_, String>(1)?,
+                &row_document(row, 1)?,
                 row.get(2)?,
             )?);
         }
@@ -331,10 +328,6 @@ impl QualificationProjection {
             .evaluation
             .as_ref()
             .context("missing scenario evidence")?;
-        evaluation
-            .application
-            .as_ref()
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
         let mut outcome = evaluation.outcome;
         for c in &self.cases {
             if self.skipped.contains(&c.case) {
