@@ -238,7 +238,15 @@ impl Registry {
         tx.commit()?;
         Ok(())
     }
+    #[cfg(test)]
     pub fn prepare(&mut self, plan: &Plan, pins: &Pins, now: i64) -> Result<()> {
+        self.prepare_with_stop(plan, pins, now, &tokio_util::sync::CancellationToken::new())
+    }
+
+    pub fn prepare_with_stop(
+        &mut self, plan: &Plan, pins: &Pins, now: i64,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> Result<()> {
         ensure!(now >= 0, "invalid registry timestamp");
         pins.validate()?;
         let m = &plan.manifest;
@@ -313,6 +321,7 @@ impl Registry {
                 now
             ],
         )?;
+        ensure!(!stop.is_cancelled(), "catalog preparation cancelled before commit");
         tx.commit()?;
         Ok(())
     }

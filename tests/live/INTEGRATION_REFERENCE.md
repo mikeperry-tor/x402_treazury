@@ -486,6 +486,11 @@ Use production wallet commands (`wallet init`, `wallet addresses`,
   directly. Every supervised `x402_treazury` process receives an explicit
   qualification hook enforcing per-case, per-run, and cumulative registry
   budgets atomically before payment admission commits.
+- **Preparation cancellation:** Catalog inspectors share one absolute
+  deadline. On `SIGINT` or `SIGTERM`, the supervisor drains the inspector
+  and records process evidence. With owned Tor, shutdown and evidence
+  sealing precede registration. Cancellation observed before the preparation
+  transaction commits leaves the run and pins unregistered.
 - **Child supervision and teardown:** First `SIGINT` or `SIGTERM` cancels
   runner waits while letting the supervised `x402_treazury` process drain
   accepted work before closing. Forced exit preserves reservations and

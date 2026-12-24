@@ -1,5 +1,5 @@
 //! Catalog preparation through the same pinned executable used for serving.
-use super::{Manifest, Pins, Plan, collect, files};
+use super::{Manifest, Pins, Plan, files};
 use crate::{process::Process, schema};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -217,7 +217,7 @@ async fn inspect(
         "catalog preparation cancelled before {label}"
     );
     eprintln!("qualification inspecting {label} through the pinned executable");
-    let (binary, remaining) = binary.checked_for((&stop, deadline))?;
+    let binary = binary.checked_for((&stop, deadline))?;
     let child = Process::launch_confined(
         binary,
         &args,
@@ -228,8 +228,8 @@ async fn inspect(
         (&stop, Some(deadline)),
     )?;
     let evidence = child
-        .wait(
-            remaining,
+        .wait_until(
+            deadline,
             Duration::from_secs(m.limits.cleanup_seconds),
             stop.clone(),
         )
@@ -290,8 +290,9 @@ async fn freeze_relays(
     Ok(())
 }
 
+#[cfg(test)]
 pub async fn collect_catalogs(m: &Manifest, state: &Path) -> Result<(Plan, Pins)> {
-    collect_catalogs_confined(m, collect(m, state).await?, None, CancellationToken::new()).await
+    collect_catalogs_confined(m, super::collect(m, state).await?, None, CancellationToken::new()).await
 }
 fn publish_artifact(directory: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     let path = directory.join(name);

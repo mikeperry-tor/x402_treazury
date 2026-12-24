@@ -289,9 +289,13 @@ async fn execute(command: Command) -> Result<u8> {
             if input.network.tor_mode == manifest::TorMode::Owned {
                 return tor::session::prepare(&state_dir, &input).await;
             }
+            let signals = process::StopSignals::install()?;
             let mut registry = registry::Registry::open(&state_dir, false)?;
-            let (plan, pins) = preparation::collect_catalogs(&input, &state_dir).await?;
-            registry.prepare(&plan, &pins, now)?;
+            let inputs = preparation::collect(&input, &state_dir).await?;
+            let (plan, pins) = preparation::collect_catalogs_confined(
+                &input, inputs, None, signals.stop.clone(),
+            ).await?;
+            registry.prepare_with_stop(&plan, &pins, now, &signals.stop)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&registry.report(Some(&input.run_id), now)?)?

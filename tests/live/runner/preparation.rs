@@ -70,4 +70,6 @@ fn git(repo: &Path, args: &[&str]) -> Result<Vec<u8>> {
 
 #[path = "preparation_catalogs.rs"]
 mod catalogs;
-pub use catalogs::{VerifiedBundle,CatalogPins, collect_catalogs, collect_catalogs_confined};
+pub use catalogs::{VerifiedBundle, CatalogPins, collect_catalogs_confined};
+#[cfg(test)]
+pub use catalogs::collect_catalogs;

@@ -127,8 +127,8 @@ enum Task {
     Run(preparation::VerifiedBundle),
 }
 impl Task {
-    async fn execute(
-        self,
+    async fn execute_run(
+        bundle: preparation::VerifiedBundle,
         runtime: &mut Runtime,
         registry: &mut Registry,
         m: &Manifest,
@@ -141,24 +141,6 @@ impl Task {
             .as_mut()
             .context("owned Tor missing")?
             .healthy()?;
-        let bundle = match self {
-            Task::Run(bundle) => bundle,
-            Task::Prepare(inputs) => {
-                let (plan, pins) = preparation::collect_catalogs_confined(
-                    m,
-                    *inputs,
-                    Some(&runtime.profile),
-                    runtime.stop.clone(),
-                )
-                .await?;
-                registry.prepare(
-                    &plan,
-                    &pins,
-                    i64::try_from(x402_treazury::rotation::base::now()?)?,
-                )?;
-                return Ok(0);
-            }
-        };
         let snapshot = bundle.snapshot.clone();
         let interval_scope = super::scope::Sessions::default();
         let map = identities::for_interval(
@@ -324,30 +306,47 @@ async fn supervise(state: &Path, m: &Manifest, allow: bool, prepare_only: bool) 
         outage_completed: false,
         stop: signals.stop.clone(),
     };
+    let bundle = match task {
+        Task::Run(bundle) => bundle,
+        Task::Prepare(inputs) => {
+            let result = async {
+                runtime.tor.as_mut().context("owned Tor missing")?.healthy()?;
+                preparation::collect_catalogs_confined(
+                    m,
+                    *inputs,
+                    Some(&runtime.profile),
+                    runtime.stop.clone(),
+                )
+                .await
+            }
+            .await;
+            runtime.stop().await?;
+            super::seal::complete(
+                &evidence,
+                runtime.events.as_ref().context("Tor events missing")?,
+                None,
+            )?;
+            let (plan, pins) = result?;
+            registry.prepare_with_stop(
+                &plan,
+                &pins,
+                i64::try_from(x402_treazury::rotation::base::now()?)?,
+                &signals.stop,
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({"version":1,"run":m.run_id,
+                "status":"prepared","tor_isolation":"not_qualified","spending_authorized":false}))?
+            );
+            return Ok(0);
+        }
+    };
     let mut expected = None;
-    let outcome = task
-        .execute(&mut runtime, &mut registry, m, state, allow, &mut expected)
-        .await;
+    let outcome = Task::execute_run(
+        bundle, &mut runtime, &mut registry, m, state, allow, &mut expected,
+    )
+    .await;
     let stopped = runtime.stop().await;
-    if prepare_only {
-        stopped?;
-        super::seal::complete(
-            &evidence,
-            runtime.events.as_ref().context("Tor events missing")?,
-            None,
-        )?;
-        let code = outcome?;
-        ensure!(
-            !signals.stop.is_cancelled(),
-            "catalog preparation cancelled"
-        );
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({"version":1,"run":m.run_id,
-            "status":"prepared","tor_isolation":"not_qualified","spending_authorized":false}))?
-        );
-        return Ok(code);
-    }
     let isolation = stopped.and_then(|_| runtime.verify(m, expected));
     let passed = outcome.as_ref().is_ok_and(|code| *code == 0)
         && isolation.is_ok()

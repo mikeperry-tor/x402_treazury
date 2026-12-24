@@ -1354,6 +1354,90 @@ async fn runner_skips_closed_windows_and_failed_dependencies_but_runs_independen
 
 #[cfg(unix)]
 #[tokio::test]
+#[ignore = "isolated preparation supervisor invoked by parent"]
+async fn preparation_signal_helper() {
+    let Some(root) = std::env::var_os("X402_TEST_PREPARE_ROOT") else {
+        return;
+    };
+    let root = Path::new(&root);
+    assert!(
+        execute(Command::Prepare {
+            state_dir: root.join("state"),
+            manifest: root.join("manifest.toml"),
+        })
+        .await
+        .is_err()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn direct_preparation_signal_drains_inspector_without_admitting_run() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let (mut m, state) = fixture(root);
+    m.binary = root.join("inspector");
+    std::fs::write(&m.binary, "#!/bin/sh\n: > started\nread line || exit 0\n")?;
+    std::fs::set_permissions(&m.binary, std::fs::Permissions::from_mode(0o700))?;
+    std::fs::write(root.join("manifest.toml"), toml::to_string(&m)?)?;
+    let auth = registry::Authorization {
+        version: 1,
+        id: m.registry_authorization.clone(),
+        treasury_id: m.treasury_id.clone(),
+        cumulative_test_budget_usdc: "0".into(),
+        cumulative_new_jobs: 0,
+    };
+    drop(registry::Registry::authorize(&state, &auth, 2)?);
+    let mut supervisor = tokio::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "preparation_signal_helper",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env_clear()
+        .envs(std::env::var("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
+        .env("X402_TEST_PREPARE_ROOT", root)
+        .kill_on_drop(true)
+        .spawn()?;
+    let dir = m.evidence_dir.join(&m.run_id);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(m.limits.run_seconds),
+        async {
+            while !dir.join("started").exists() {
+                assert!(supervisor.try_wait().unwrap().is_none());
+                tokio::task::yield_now().await;
+            }
+        },
+    )
+    .await?;
+    // Only signal the supervisor. The inspector exits on EOF during cleanup.
+    assert!(
+        std::process::Command::new("kill")
+            .args(["-TERM", &supervisor.id().unwrap().to_string()])
+            .status()?
+            .success()
+    );
+    let status = tokio::time::timeout(
+        std::time::Duration::from_secs(m.limits.run_seconds),
+        supervisor.wait(),
+    )
+    .await??;
+    assert!(status.success());
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("build.process.json"))?)?;
+    assert_eq!(record["reason"], "cancelled");
+    assert_eq!(record["success"], true);
+    assert_eq!(record["forced_kill"], false);
+    let registry = registry::Registry::open(&state, false)?;
+    assert!(registry.manifest(&m.run_id).is_err());
+    assert!(registry.pins(&m.run_id).is_err());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 #[ignore = "owned subprocess helper for runner cancellation characterization"]
 async fn runner_cancellation_subprocess_helper() {
     let Some(state) = std::env::var_os("X402_TEST_CANCELLATION_STATE") else {
