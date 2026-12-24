@@ -502,7 +502,7 @@ impl Treasury {
         ensure!(self.healthy, "treasury requires reopen");
         let client = self.client.as_ref().context("treasury unavailable")?;
         let addresses: serde_json::Value =
-            serde_json::from_str(&client.unified_addresses_json().await.to_string())?;
+            crate::strict_json::from_str(&client.unified_addresses_json().await.to_string())?;
         for entry in addresses
             .as_array()
             .context("invalid treasury address list")?
@@ -1001,7 +1001,7 @@ impl SyncSession {
 
 async fn address_info(client: &LightClient) -> Result<serde_json::Value> {
     let mut addresses: serde_json::Value =
-        serde_json::from_str(&client.unified_addresses_json().await.to_string())?;
+        crate::strict_json::from_str(&client.unified_addresses_json().await.to_string())?;
     let chain = client.wallet().read().await.chain_type();
     let rows = addresses.as_array_mut().context("invalid address list")?;
     rows.retain(|address| {

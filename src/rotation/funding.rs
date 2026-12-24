@@ -516,7 +516,7 @@ impl<B: FundingBackend> FundingWorker<B> {
         let operation = job.operation_id.clone();
         self.store
             .call_retrying(move |s| {
-                Ok(serde_json::from_slice(
+                Ok(crate::strict_json::from_slice(
                     &s.funding_quote_for_operation(&id, &operation)?,
                 )?)
             })
@@ -680,8 +680,9 @@ impl FundingBackend for Backend {
         let claim = self
             .store
             .call(move |s| {
-                let stored: serde_json::Value =
-                    serde_json::from_slice(&s.funding_quote_for_operation(&id, &operation)?)?;
+                let stored: serde_json::Value = crate::strict_json::from_slice(
+                    &s.funding_quote_for_operation(&id, &operation)?,
+                )?;
                 ensure!(stored == supplied, "persisted funding quote mismatch");
                 ensure!(
                     s.accepted_quote_suits_current_claim(&id, &operation)?,
@@ -737,7 +738,7 @@ impl FundingBackend for Backend {
         let quote: Quote = self
             .store
             .call(move |s| {
-                Ok(serde_json::from_slice(
+                Ok(crate::strict_json::from_slice(
                     &s.funding_quote_for_operation(&job_id, &operation)?,
                 )?)
             })

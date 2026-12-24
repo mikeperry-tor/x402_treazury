@@ -276,7 +276,7 @@ impl Store {
         operation: &str,
     ) -> Result<Option<String>> {
         let (quote, _) = self.funding_status_request(job, operation)?;
-        let quote: super::super::near::Quote = serde_json::from_slice(&quote)?;
+        let quote: super::super::near::Quote = crate::strict_json::from_slice(&quote)?;
         let address = quote.request["refundTo"]
             .as_str()
             .context("saved refund receiver missing")?;

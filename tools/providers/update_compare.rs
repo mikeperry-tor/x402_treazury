@@ -26,7 +26,7 @@ fn diff(before: &Value, after: &Value) -> Vec<Value> {
     result
 }
 fn document(raw: &[u8]) -> Value {
-    serde_json::from_slice(raw)
+    x402_treazury::config_io::parse_json(raw)
         .unwrap_or_else(|_| json!({"text": String::from_utf8_lossy(raw), "sha256": hash(raw)}))
 }
 fn tool_view(
@@ -164,7 +164,7 @@ fn projection(cfg: &Config, root: &Value) -> Result<Value> {
     }))
 }
 fn projected(cfg: &Config, raw: &[u8]) -> Value {
-    match serde_json::from_slice(raw)
+    match x402_treazury::config_io::parse_json(raw)
         .map_err(anyhow::Error::from)
         .and_then(|root| projection(cfg, &root))
     {
@@ -291,7 +291,7 @@ fn pricing_signals(run: &Path, provider: &Provider) -> Vec<Value> {
         let Ok(raw) = bytes(run, read) else {
             continue;
         };
-        let Ok(root) = serde_json::from_slice::<Value>(&raw) else {
+        let Ok(root) = x402_treazury::config_io::parse_json::<Value>(&raw) else {
             continue;
         };
         let (pointers, truncated) = signal_pointers(&root);
@@ -327,10 +327,12 @@ fn pricing_sources(
             (None, _) => (read.outcome.as_str(), false),
         };
         let shape = raw.as_ref().and_then(|raw| {
-            serde_json::from_slice::<Value>(raw).ok().map(|root| {
-                root.as_object()
-                    .map(|root| root.keys().cloned().collect::<Vec<_>>())
-            })
+            x402_treazury::config_io::parse_json::<Value>(raw)
+                .ok()
+                .map(|root| {
+                    root.as_object()
+                        .map(|root| root.keys().cloned().collect::<Vec<_>>())
+                })
         });
         let mut compared = false;
         let comparison = prior

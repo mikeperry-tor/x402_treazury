@@ -482,7 +482,8 @@ async fn capture_completions(
     Ok(())
 }
 fn replay(run: &Path) -> Result<Run> {
-    let report: Run = serde_json::from_slice(&std::fs::read(run.join("capture.json"))?)?;
+    let report: Run =
+        x402_treazury::config_io::parse_json(&std::fs::read(run.join("capture.json"))?)?;
     ensure!(report.format == 1, "unsupported capture version");
     bytes(run, &report.metadata)?;
     Ok(report)
