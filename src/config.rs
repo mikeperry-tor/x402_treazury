@@ -40,9 +40,9 @@ pub async fn read_table(path: &Path) -> Result<toml::Table> {
     crate::config_io::parse_toml(
         &tokio::fs::read_to_string(path)
             .await
-            .with_context(|| format!("reading {}", path.display()))?,
+            .context("reading provider configuration")?,
     )
-    .with_context(|| format!("{}: expected TOML configuration", path.display()))
+    .context("expected TOML provider configuration")
 }
 pub fn validate(settings: &Config) -> Result<()> {
     ensure!(!settings.spec.trim().is_empty(), "spec is required");
@@ -133,11 +133,12 @@ pub async fn resolve(mut local: toml::Table, declaring: &Path) -> Result<Resolve
             .as_str()
             .context("extends must be a file path string")?;
         let provider = declaring.parent().unwrap().join(relative);
-        inherited = read_table(&provider).await?;
+        inherited = read_table(&provider)
+            .await
+            .context("loading inherited provider")?;
         ensure!(
             !inherited.contains_key("extends"),
-            "provider {}: nested extends is not allowed",
-            provider.display()
+            "nested extends is not allowed"
         );
         // Validate inherited fields even if a local override would hide an error.
         let inherited_settings: Config =
@@ -176,6 +177,27 @@ pub async fn load(path: &Path) -> Result<ResolvedProvider> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn inherited_path_is_absent_from_error_chains() {
+        let dir = tempfile::tempdir().unwrap();
+        for content in [
+            None,
+            Some("[broken"),
+            Some("extends='more.toml'"),
+            Some("spec=3"),
+        ] {
+            if let Some(text) = content {
+                std::fs::write(dir.path().join("PRIVATE_PATH"), text).unwrap();
+            }
+            let local = toml::from_str("extends='PRIVATE_PATH'").unwrap();
+            let error = resolve(local, &dir.path().join("provider.toml"))
+                .await
+                .err()
+                .unwrap();
+            assert!(!format!("{error:?}").contains("PRIVATE_PATH"));
+        }
+    }
 
     #[test]
     fn provider_x402_version_accepts_only_explicit_protocol_numbers() {

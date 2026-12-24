@@ -242,7 +242,9 @@ impl SearchRelay {
                 } else {
                     path.parent().unwrap_or(Path::new(".")).join(provider)
                 };
-                let (cfg, format, _) = load_provider(&provider).await?;
+                let (cfg, format, _) = load_provider(&provider).await.with_context(|| {
+                    format!("loading relay_fallback.relays.{method}[{position}]")
+                })?;
                 configured.push(Entry::new(method, position, &provider, cfg, format)?);
             }
             entries.insert(method.clone(), configured);
@@ -954,6 +956,27 @@ fn local_references(value: &serde_json::Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn configured_relay_paths_stay_out_of_startup_and_qualification_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let filename = "PRIVATE_RELAY.toml";
+        let provider = dir.path().join(filename);
+        let policy: Policy = toml::from_str("relays.GET=['PRIVATE_RELAY.toml']").unwrap();
+        for contents in [None, Some("[broken")] {
+            if let Some(text) = contents {
+                std::fs::write(&provider, text).unwrap();
+            }
+            let startup = SearchRelay::load(&policy, &dir.path().join("deployment.toml"))
+                .await
+                .err()
+                .unwrap();
+            let preparation = qualification_bootstrap(&provider).await.err().unwrap();
+            for error in [startup, preparation] {
+                assert!(!format!("{error:?}").contains(filename));
+            }
+        }
+    }
 
     #[test]
     fn catalog_acceptance_requires_complete_json_and_refuses_target_challenges() {
