@@ -259,8 +259,7 @@ fn session_authority(db: &Connection, binding: &Binding, at: i64) -> Result<(Val
         "qualification pin binding changed"
     );
     let pins = bounded(raw)?;
-    let build: crate::build_identity::BuildIdentity =
-        crate::config_io::decode_json(&pins["catalogs"]["build"])?;
+    let build: crate::build_identity::BuildIdentity = records::decode(&pins["catalogs"]["build"])?;
     ensure!(
         build == crate::build_identity::current(),
         "qualification executable build binding differs"
