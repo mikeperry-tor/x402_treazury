@@ -320,7 +320,7 @@ pub(super) fn archive_funding_progress(
 
 fn reset_funding_progress(tx: &rusqlite::Transaction<'_>, job: &str) -> Result<()> {
     tx.execute("DELETE FROM funding_refunds WHERE job_id=?1", [job])?;
-    tx.execute("DELETE FROM funding_health WHERE job_id=?1", [job])?;
+    health::reset_job(tx, job)?;
     tx.execute(
         "UPDATE funding_progress SET operation_id=?2,phase='deprecated',quote=NULL,provider_success=0,provider_failed=0,provider_refunded=0,provider_incomplete=0,provider_observed_at=NULL,quote_target=NULL,quote_ceiling=NULL,accepted_output=NULL,accepted_recipient=NULL,attempts=0,next_poll=0,last_error=NULL WHERE job_id=?1",
         params![job, Uuid::new_v4().to_string()],
@@ -353,12 +353,13 @@ pub(super) fn source_attempt_closed(db: &Connection, job: &str, operation: &str)
 
 pub(super) fn verified_funding_source_expiry(db: &Connection, operation: &str) -> Result<bool> {
     Ok(db.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM expired_operations e JOIN outgoing x ON x.id=e.id
+        &format!(
+            "SELECT EXISTS(
+            SELECT 1 FROM {EFFECTIVE_EXPIRY} e JOIN outgoing x ON x.id=e.id
             WHERE e.id=?1 AND x.state='RESOLVED'
               AND e.revision=(SELECT MAX(revision) FROM snapshots)
-              AND NOT EXISTS(SELECT 1 FROM treasury_operations t WHERE t.id=e.id AND t.submission='CONFIRMED')
-        )",
+        )"
+        ),
         [operation],
         |row| row.get(0),
     )?)
@@ -543,15 +544,15 @@ impl Store {
     ) -> Result<FundingFacts> {
         let (initial_credit_recorded, enabled, source_pending, preparation_accepted, (submission, attempts)) =
             self.db.query_row(
-                "SELECT f.readiness_requirement IS NOT NULL,p.enabled,
+                &format!("SELECT f.readiness_requirement IS NOT NULL,p.enabled,
                         x.state IS 'PREPARED' OR (o.id IS NOT NULL AND x.id IS NULL),
                         EXISTS(SELECT 1 FROM operation_network n WHERE n.operation_id=?2 AND n.preparation IS NOT NULL),
                         o.submission,COALESCE(o.attempts,0),o.id IS NOT NULL OR x.id IS NOT NULL,
-                        EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=?2)
+                        EXISTS(SELECT 1 FROM {EFFECTIVE_EXPIRY} e WHERE e.id=?2)
                  FROM funding_jobs f JOIN wallets w ON w.id=f.wallet_id AND w.pool_id=f.pool_id
                  JOIN pools p ON p.id=f.pool_id
                  LEFT JOIN outgoing x ON x.id=?2 LEFT JOIN treasury_operations o ON o.id=?2
-                 WHERE f.id=?1",
+                 WHERE f.id=?1"),
                 params![job,operation],
                 |row| Ok((|| -> rusqlite::Result<_> {
                     Ok((row.get(0)?,row.get::<_,bool>(1)?,row.get::<_,bool>(2)?,row.get(3)?,
@@ -765,7 +766,7 @@ impl Store {
     }
 
     pub(super) fn reserve_source_work_pending(&self, job: &str) -> Result<bool> {
-        let mut query = self.db.prepare(
+        let mut query = self.db.prepare(&format!(
             "WITH attempts AS (
                 SELECT operation_id FROM funding_progress WHERE job_id=?1
                 UNION SELECT operation_id FROM funding_recovery WHERE job_id=?1
@@ -777,11 +778,9 @@ impl Store {
             FROM attempts a
             LEFT JOIN operation_network n ON n.operation_id=a.operation_id
             LEFT JOIN outgoing x ON x.id=a.operation_id
-            LEFT JOIN expired_operations e ON e.id=a.operation_id
-                AND NOT EXISTS(SELECT 1 FROM treasury_operations t
-                               WHERE t.id=a.operation_id AND t.submission='CONFIRMED')
-            WHERE n.preparation IS NOT NULL OR x.id IS NOT NULL OR e.id IS NOT NULL",
-        )?;
+            LEFT JOIN {EFFECTIVE_EXPIRY} e ON e.id=a.operation_id
+            WHERE n.preparation IS NOT NULL OR x.id IS NOT NULL OR e.id IS NOT NULL"
+        ))?;
         for candidate in query.query_map([job], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -858,12 +857,12 @@ impl Store {
         ensure!(attempt.current, FundingAttemptEvidenceError::Missing);
         let (success, _, refunded, incomplete) = attempt.flags;
         let (attempts, confirmed, no_journal, expired, released) = self.db.query_row(
-            "SELECT COALESCE(o.attempts,0),COALESCE(o.submission='CONFIRMED',0),
+            &format!("SELECT COALESCE(o.attempts,0),COALESCE(o.submission='CONFIRMED',0),
                 NOT EXISTS(SELECT 1 FROM outgoing WHERE id=j.operation_id) AND o.id IS NULL,
-                o.submission,o.id IS NOT NULL,EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=j.operation_id),
+                o.submission,o.id IS NOT NULL,EXISTS(SELECT 1 FROM {EFFECTIVE_EXPIRY} e WHERE e.id=j.operation_id),
                 EXISTS(SELECT 1 FROM reserve_releases m WHERE m.job_id=j.job_id)
              FROM funding_progress j LEFT JOIN treasury_operations o ON o.id=j.operation_id
-             WHERE j.job_id=?1 AND j.operation_id=?2",
+             WHERE j.job_id=?1 AND j.operation_id=?2"),
             params![job,operation],
             |r| Ok((observation_disclosure(r,3,0,r.get(4)?,r.get(5)?)?.1,
                 r.get::<_,bool>(1)?,r.get::<_,bool>(2)?,r.get::<_,bool>(5)?,r.get::<_,bool>(6)?)),
@@ -876,7 +875,7 @@ impl Store {
         {
             return Ok(false);
         }
-        if expired && !confirmed {
+        if expired {
             return Ok(self.funding_expiry_scan_current()?
                 && verified_funding_source_expiry(&self.db, operation)?);
         }
@@ -1733,12 +1732,12 @@ fn finish_if_proven(
 ) -> Result<FundingCompletion> {
     let (ready, correlated, uncorrelated, flags, attempts, confirmed):
             (bool, bool, bool, rusqlite::Result<ProviderFlags>, rusqlite::Result<i64>, bool) = tx.query_row(
-            "SELECT f.readiness_requirement IS NOT NULL,f.readiness_operation IS ?2,f.readiness_operation IS NULL,
+            &format!("SELECT f.readiness_requirement IS NOT NULL,f.readiness_operation IS ?2,f.readiness_operation IS NULL,
                     j.provider_success,j.provider_failed,j.provider_refunded,j.provider_incomplete,COALESCE(o.attempts,0),
                     EXISTS(SELECT 1 FROM treasury_operations o WHERE o.id=j.operation_id AND o.submission='CONFIRMED'),
-                    o.submission,o.id IS NOT NULL,EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=j.operation_id)
+                    o.submission,o.id IS NOT NULL,EXISTS(SELECT 1 FROM {EFFECTIVE_EXPIRY} e WHERE e.id=j.operation_id)
              FROM funding_jobs f JOIN funding_progress j ON j.job_id=f.id LEFT JOIN treasury_operations o ON o.id=j.operation_id
-             WHERE f.id=?1 AND j.operation_id=?2", params![job,operation], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,provider_flags(r,3),observation_disclosure(r,9,7,r.get(10)?,r.get(11)?).map(|(_,attempts)|attempts),r.get(8)?)))?;
+             WHERE f.id=?1 AND j.operation_id=?2"), params![job,operation], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,provider_flags(r,3),observation_disclosure(r,9,7,r.get(10)?,r.get(11)?).map(|(_,attempts)|attempts),r.get(8)?)))?;
     let (_success, failed, refunded, incomplete) =
         flags.context(super::scheduling::FundingDecodeFailure)?;
     let wallet: String = tx.query_row(
@@ -1905,7 +1904,7 @@ fn destination_obligation_pending_with_evidence(
     {
         return Ok(true);
     }
-    let mut query = db.prepare("WITH operations AS (
+    let mut query = db.prepare(&format!("WITH operations AS (
         SELECT j.job_id,j.operation_id,j.provider_success,j.provider_failed,j.provider_refunded,j.provider_incomplete,j.quote FROM funding_jobs f JOIN funding_progress j ON j.job_id=f.id WHERE f.wallet_id=?1
         UNION ALL SELECT r.job_id,r.operation_id,r.provider_success,r.provider_failed,r.provider_refunded,r.provider_incomplete,r.quote FROM funding_jobs f JOIN funding_recovery r ON r.job_id=f.id WHERE f.wallet_id=?1)
         SELECT o.provider_success,o.provider_failed,o.provider_refunded,o.provider_incomplete,o.quote IS NOT NULL,
@@ -1913,10 +1912,10 @@ fn destination_obligation_pending_with_evidence(
         EXISTS(SELECT 1 FROM outgoing x WHERE x.id=o.operation_id AND x.state='PREPARED'),
         COALESCE(t.attempts,0),COALESCE(t.submission='CONFIRMED',0),
         t.id IS NULL AND (EXISTS(SELECT 1 FROM outgoing x WHERE x.id=o.operation_id)
-             OR EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=o.operation_id)
+             OR EXISTS(SELECT 1 FROM {EFFECTIVE_EXPIRY} e WHERE e.id=o.operation_id)
              OR EXISTS(SELECT 1 FROM source_disposition_history h WHERE h.id=o.operation_id)),
-        o.job_id,o.operation_id,t.submission,t.id IS NOT NULL,EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=o.operation_id)
-        FROM operations o LEFT JOIN treasury_operations t ON t.id=o.operation_id")?;
+        o.job_id,o.operation_id,t.submission,t.id IS NOT NULL,EXISTS(SELECT 1 FROM {EFFECTIVE_EXPIRY} e WHERE e.id=o.operation_id)
+        FROM operations o LEFT JOIN treasury_operations t ON t.id=o.operation_id"))?;
     let mut original = false;
     for obligation in query.query_map([wallet], |r| {
         Ok(ObligationRow {
@@ -1942,13 +1941,15 @@ fn destination_obligation_pending_with_evidence(
 
 fn archived_source_reconfirmed(db: &Connection, operation: &str) -> Result<bool> {
     Ok(db.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM source_disposition_history h
-            JOIN treasury_operations t ON t.id=h.id
-            JOIN funding_recovery r ON r.operation_id=h.id
-            WHERE h.id=?1 AND h.submission='EXPIRED' AND t.submission='CONFIRMED'
-              AND NOT EXISTS(SELECT 1 FROM funding_progress j WHERE j.operation_id=h.id)
-        )",
+        &format!(
+            "SELECT EXISTS(
+            SELECT 1 FROM treasury_operations t
+            JOIN funding_recovery r ON r.operation_id=t.id
+            WHERE t.id=?1 AND t.submission='CONFIRMED'
+              AND EXISTS(SELECT 1 FROM {EXPIRY_EVIDENCE} e WHERE e.id=t.id)
+              AND NOT EXISTS(SELECT 1 FROM funding_progress j WHERE j.operation_id=t.id)
+        )"
+        ),
         [operation],
         |row| row.get(0),
     )?)
@@ -2371,10 +2372,6 @@ impl Store {
             retained,
         ))
     }
-    pub fn mark_funding_operation_timeout(&mut self, id: &str, operation: &str) -> Result<()> {
-        self.db.execute("INSERT INTO funding_health(job_id,timed_out) SELECT ?1,1 WHERE EXISTS(SELECT 1 FROM funding_progress j JOIN funding_jobs f ON f.id=j.job_id WHERE j.job_id=?1 AND j.operation_id=?2 AND f.completion_outcome IS NULL) ON CONFLICT(job_id) DO UPDATE SET timed_out=1",params![id,operation])?;
-        Ok(())
-    }
 }
 pub(super) fn job_degraded(
     complete: bool,
@@ -2395,7 +2392,9 @@ pub(super) fn read_jobs(db: &Connection) -> Result<Vec<FundingJob>> {
     read_jobs_matching(db, None, true)
 }
 fn read_jobs_matching(db: &Connection, job: Option<&str>, strict: bool) -> Result<Vec<FundingJob>> {
-    let query = "SELECT f.id,w.pool_id,p.name,w.id,w.address,f.target,j.quote IS NOT NULL,j.operation_id,j.attempts,j.next_poll,j.last_error,j.provider_observed_at,j.quote_target,j.accepted_output,j.provider_success,j.provider_failed,j.provider_refunded,j.provider_incomplete,f.readiness_requirement IS NOT NULL,f.completion_outcome IS NOT NULL,CASE WHEN EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=j.operation_id) AND COALESCE((SELECT t.submission FROM treasury_operations t WHERE t.id=j.operation_id),'')!='CONFIRMED' THEN 'EXPIRED' WHEN EXISTS(SELECT 1 FROM treasury_operations t WHERE t.id=j.operation_id) THEN (SELECT t.submission FROM treasury_operations t WHERE t.id=j.operation_id) WHEN EXISTS(SELECT 1 FROM operation_network n WHERE n.operation_id=j.operation_id AND n.preparation IS NOT NULL) THEN 'PREPARING' ELSE NULL END FROM funding_jobs f LEFT JOIN funding_progress j ON j.job_id=f.id JOIN wallets w ON w.id=f.wallet_id AND w.pool_id=f.pool_id JOIN pools p ON p.id=w.pool_id";
+    let query = format!(
+        "SELECT f.id,w.pool_id,p.name,w.id,w.address,f.target,j.quote IS NOT NULL,j.operation_id,j.attempts,j.next_poll,j.last_error,j.provider_observed_at,j.quote_target,j.accepted_output,j.provider_success,j.provider_failed,j.provider_refunded,j.provider_incomplete,f.readiness_requirement IS NOT NULL,f.completion_outcome IS NOT NULL,CASE WHEN EXISTS(SELECT 1 FROM {EFFECTIVE_EXPIRY} e WHERE e.id=j.operation_id) THEN 'EXPIRED' WHEN EXISTS(SELECT 1 FROM treasury_operations t WHERE t.id=j.operation_id) THEN (SELECT t.submission FROM treasury_operations t WHERE t.id=j.operation_id) WHEN EXISTS(SELECT 1 FROM operation_network n WHERE n.operation_id=j.operation_id AND n.preparation IS NOT NULL) THEN 'PREPARING' ELSE NULL END FROM funding_jobs f LEFT JOIN funding_progress j ON j.job_id=f.id JOIN wallets w ON w.id=f.wallet_id AND w.pool_id=f.pool_id JOIN pools p ON p.id=w.pool_id"
+    );
     let query = if job.is_some() {
         format!("{query} WHERE f.id=?1")
     } else {
@@ -4250,6 +4249,16 @@ mod completion_tests {
         assert_eq!(current.next_poll, 0);
         assert!(current.last_error.is_none());
 
+        let before = store.db.total_changes();
+        store
+            .mark_funding_operation_timeout(&job.id, &job.operation_id)
+            .unwrap();
+        let tx = store.db.transaction().unwrap();
+        assert!(!health::broadcast_started(&tx, &job.operation_id, 100).unwrap());
+        tx.commit().unwrap();
+        assert_eq!(store.db.total_changes(), before);
+        assert!(!store.funding_job(&job.id).unwrap().unwrap().timed_out);
+
         // Completion can precede the current owner's final health publication.
         store
             .mark_funding_operation_timeout(&job.id, &current.operation_id)
@@ -5698,6 +5707,11 @@ mod completion_tests {
 
     #[test]
     fn reconfirmed_failed_archive_resumes_status_and_credit_observation() -> Result<()> {
+        check_reconfirmed_failed_archive(false)?;
+        check_reconfirmed_failed_archive(true)
+    }
+
+    fn check_reconfirmed_failed_archive(stale_expiry: bool) -> Result<()> {
         use crate::rotation::near::SwapStatus;
 
         let (_dir, mut store, original) = fixture();
@@ -5728,9 +5742,16 @@ mod completion_tests {
         };
         assert!(store.retirement_eligible(&original.pool_id, &original.wallet_id)?);
         assert!(!observe_credit(&mut store)?);
-        store.confirm_spend(&original.operation_id)?;
-        assert!(observe_credit(&mut store)?);
+        if stale_expiry {
+            store.db.execute(
+                "UPDATE treasury_operations SET submission='CONFIRMED' WHERE id=?1",
+                [&original.operation_id],
+            )?;
+        } else {
+            store.confirm_spend(&original.operation_id)?;
+        }
         assert!(!store.retirement_eligible(&original.pool_id, &original.wallet_id)?);
+        assert!(observe_credit(&mut store)?);
         store.db.execute(
             "UPDATE pools SET name=X'FF' WHERE id=?1",
             [&original.pool_id],

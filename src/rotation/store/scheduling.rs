@@ -292,20 +292,21 @@ impl Store {
         self.inventory_read_fault(super::inventory::Read::FundingPage)?;
         let after_job = funding_cursor_bytes(&after.0)?;
         // The cursor preserves raw text bytes even when a request cannot decode.
-        let mut query=self.db.prepare("WITH requests AS (
+        let mut query=self.db.prepare(&format!("WITH requests AS (
             SELECT j.job_id,j.operation_id FROM funding_progress j
             WHERE (j.quote IS NOT NULL AND NOT(typeof(j.provider_success)='integer' AND j.provider_success!=0))
                OR EXISTS(SELECT 1 FROM funding_recovery r WHERE r.job_id=j.job_id AND r.operation_id=j.operation_id AND r.quote IS NOT NULL)
             UNION ALL SELECT r.job_id,r.operation_id FROM funding_recovery r WHERE r.quote IS NOT NULL AND (EXISTS(SELECT 1 FROM outgoing x WHERE x.id=r.operation_id) OR EXISTS(SELECT 1 FROM treasury_operations t WHERE t.id=r.operation_id)) AND NOT(typeof(r.provider_success)='integer' AND r.provider_success!=0) AND (NOT(typeof(r.provider_failed)='integer' AND r.provider_failed!=0) OR EXISTS(
-             SELECT 1 FROM source_disposition_history h JOIN treasury_operations t ON t.id=h.id
-             WHERE h.id=r.operation_id AND h.submission='EXPIRED' AND t.submission='CONFIRMED'))
+             SELECT 1 FROM treasury_operations t
+             WHERE t.id=r.operation_id AND t.submission='CONFIRMED'
+               AND EXISTS(SELECT 1 FROM {EXPIRY_EVIDENCE} e WHERE e.id=t.id)))
              AND NOT(typeof(r.provider_refunded)='integer' AND r.provider_refunded!=0)
              AND NOT EXISTS(SELECT 1 FROM funding_progress j WHERE j.job_id=r.job_id AND j.operation_id=r.operation_id))
             SELECT CAST(x.job_id AS BLOB),hex(x.operation_id),x.operation_id,f.rowid
             FROM requests x JOIN funding_jobs f ON f.id=x.job_id
             WHERE typeof(x.job_id)='text' AND typeof(x.operation_id)='text' AND f.rowid<=?3
               AND (x.job_id>CAST(?1 AS TEXT) OR (x.job_id=CAST(?1 AS TEXT) AND x.operation_id COLLATE BINARY>CAST(unhex(?2) AS TEXT)))
-            ORDER BY x.job_id COLLATE BINARY,x.operation_id COLLATE BINARY LIMIT ?4")?;
+            ORDER BY x.job_id COLLATE BINARY,x.operation_id COLLATE BINARY LIMIT ?4"))?;
         let ids = query
             .query_map(
                 params![after_job.as_ref(), after.1, through, PAGE_SIZE as i64],
@@ -429,38 +430,6 @@ impl Store {
             "UPDATE funding_progress SET last_error=?3 WHERE job_id=?1 AND operation_id=?2 AND NOT EXISTS(SELECT 1 FROM funding_jobs f WHERE f.id=job_id AND f.completion_outcome IS NOT NULL)",
             params![job, operation, diagnostic],
         )?;
-        Ok(())
-    }
-
-    /// Report the owner's combined outcomes without granting phase/financial
-    /// authority. Exact operation binding discards late archived callbacks.
-    pub fn record_funding_observation_health(
-        &mut self,
-        job: &str,
-        operation: &str,
-        next: u64,
-        streak: u32,
-        error: Option<&str>,
-    ) -> Result<()> {
-        let tx = self.db.transaction()?;
-        let completed: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM funding_jobs WHERE id=?1 AND completion_outcome IS NOT NULL AND readiness_requirement IS NOT NULL)",
-            [job], |row| row.get(0),
-        )?;
-        let next = if completed { 0 } else { next };
-        let error = if completed { None } else { error };
-        let changed = tx.execute("UPDATE funding_progress SET next_poll=?3,last_error=?4 WHERE job_id=?1 AND operation_id=?2",params![job,operation,i64::try_from(next)?,error])?;
-        if changed == 1 {
-            let streak = if completed { 0 } else { streak };
-            tx.execute("INSERT INTO funding_health(job_id,error_streak) VALUES(?1,?2) ON CONFLICT(job_id) DO UPDATE SET error_streak=excluded.error_streak",params![job,streak])?;
-            if completed {
-                tx.execute(
-                    "UPDATE funding_health SET timed_out=0 WHERE job_id=?1",
-                    [job],
-                )?;
-            }
-        }
-        tx.commit()?;
         Ok(())
     }
 }

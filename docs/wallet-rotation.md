@@ -497,12 +497,19 @@ remain available for observation.
   finite inclusive consensus expiry (40 blocks pre-NU7, 120 post-NU7), and one
   completed canonical tip scan beyond expiry plus configured depth; the SDK
   releases expired pending spend links automatically.
+  A saved confirmation takes precedence over an older expiry record. If a
+  reorg removes confirmation for an unresolved source, the Store archives
+  the old expiry evidence and reopens the original transaction unless the new
+  scan proves expiry.
 - **Archived swap observation:** After a replacement attempt opens a fresh
   operation ID, archived accepted NEAR requests retain independent exact-ID
   status polling (`DEBUG` while unresolved). A late `SUCCESS` on an archived
   attempt fulfills the initial claim and prevents undisclosed replacement
   broadcasts without closing an already-disclosed replacement's source
   liability.
+  If Zcash confirms a superseded source after the swap reported `FAILED`,
+  status and credit checks resume even before the Store archives the old
+  expiry record. Pending delivery prevents wallet retirement.
 - **No per-job recovery cutoff:** Replacement requires safe original source
   closure, an unconsumed claim, and enabled funding authority. Malformed
   advisory counters, unknown status labels, or unreadable polling timestamps
@@ -608,6 +615,8 @@ Ironwood shortfall.
 ## Wallet observation policy
 
 Observation scope, cadence, and stop rules belong to the work requesting them.
+The Store checks that each certified balance belongs to the wallet being
+updated before caching the observation or recording credit.
 If the managed funding worker is absent or exits on its own, the treasury
 continues direct operations and uses completed Zcash scans to close accepted
 managed source transactions on confirmation or verified signed expiry.

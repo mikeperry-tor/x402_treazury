@@ -981,15 +981,11 @@ impl Store {
             view.resolutions.remove(&attempt);
             view.released.retain(|id| id != &attempt);
         }
+        // Validate all balance cross-map bindings before any balance comparison
+        // or cache insert mutates Store state.
+        view.validate_balance_bindings()?;
         for (wallet, incoming) in &mut view.balance_certificates {
-            let observation = view
-                .observations
-                .get(wallet)
-                .context("missing exact balance observation")?;
-            ensure!(
-                incoming.observation() == observation,
-                "balance_certificate_binding_mismatch"
-            );
+            let observation = incoming.observation();
             check_balance_integrity(&self.db, self.evidence_namespace, incoming)?;
             if claim_retirement && !incoming.take_retirement_attempt() {
                 incompatible.insert(wallet.clone());
@@ -1038,8 +1034,6 @@ impl Store {
                         incompatible.insert(wallet.clone());
                     }
                     *incoming = saved;
-                    view.observations
-                        .insert(wallet.clone(), incoming.observation().clone());
                     view.balances
                         .insert(wallet.clone(), incoming.observation().available());
                 }
@@ -1184,14 +1178,6 @@ impl Store {
         wallet: &str,
         view: crate::rotation::base::ChainView,
     ) -> Result<BalanceSupport> {
-        self.record_verified_funding_credit(wallet, None, view)
-    }
-    pub(crate) fn record_verified_funding_credit(
-        &mut self,
-        wallet: &str,
-        operation: Option<(&str, &str)>,
-        view: crate::rotation::base::ChainView,
-    ) -> Result<BalanceSupport> {
         let view = self.prepare_evidence_view(view)?;
         let certificate = view
             .balance_certificates
@@ -1201,10 +1187,6 @@ impl Store {
             &self.db,
             rusqlite::TransactionBehavior::Immediate,
         )?;
-        if let Some((job, operation)) = operation {
-            let bound: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM funding_jobs f JOIN funding_progress j ON j.job_id=f.id WHERE f.id=?1 AND f.wallet_id=?2 AND j.operation_id=?3)",params![job,wallet,operation],|r|r.get(0))?;
-            ensure!(bound, "funding operation binding changed");
-        }
         let support = check_balance(&tx, self.evidence_namespace, certificate)?;
         let (pool, role, previous, address): (String, String, Option<U256>, Option<String>) = tx
             .query_row(

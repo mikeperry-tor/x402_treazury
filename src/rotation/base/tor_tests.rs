@@ -538,9 +538,12 @@ async fn fallback_and_validation(f: &Fixture) {
     let view_rpc = BaseRpc::with_fallbacks(&[url("/view-a"), url("/view-b")]).unwrap();
     let mut chain_query = query();
     chain_query.wallets.push(("wallet".into(), address(2500)));
+    chain_query
+        .captures
+        .insert("wallet".into(), super::view_tests::capture("wallet", None));
     let view = view_rpc.view(chain_query).await.unwrap();
     assert_eq!(view.anchor.height, 88);
-    let observation = &view.observations["wallet"];
+    let observation = view.balance_certificates["wallet"].observation();
     assert_eq!(observation.endpoint, view_b.endpoint_id());
     assert_eq!(observation.confirmed.amount, U256::from(7));
     assert_eq!(observation.latest.amount, U256::from(7));

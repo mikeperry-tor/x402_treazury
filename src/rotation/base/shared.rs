@@ -259,7 +259,13 @@ mod tests {
         let joined = joined.await.unwrap();
         let independent = independent.await.unwrap().unwrap();
 
-        assert_eq!(joined.observations, independent.observations);
+        assert_eq!(joined.balances, independent.balances);
+        for (wallet, certificate) in &joined.balance_certificates {
+            assert_eq!(
+                certificate.observation(),
+                independent.balance_certificates[wallet].observation()
+            );
+        }
         drop(store);
         owner.await.unwrap();
         assert_eq!(

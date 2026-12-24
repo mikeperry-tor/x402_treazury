@@ -883,18 +883,11 @@ fn obsolete_capacity_metadata_is_optional_and_never_rewritten() {
         )
         .unwrap();
     assert!(!has_turn);
-    let view = || super::super::base::ChainView {
-        anchor: super::super::base::Anchor {
+    let view = || {
+        super::super::base::ChainView::empty(super::super::base::Anchor {
             height: 200,
             hash: "new-observation".into(),
-        },
-
-        balances: Default::default(),
-        observations: Default::default(),
-        balance_certificates: Default::default(),
-        resolution_certificates: Default::default(),
-        released: vec![],
-        resolutions: Default::default(),
+        })
     };
     store.publish_scoped_evidence(&pool, view()).unwrap();
     drop(store);

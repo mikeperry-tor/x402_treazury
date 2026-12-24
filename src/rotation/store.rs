@@ -43,6 +43,7 @@ mod group_health;
 pub(crate) use group_health::{FundingService, HealthTrigger};
 mod expiry;
 pub mod funding;
+mod health;
 pub(crate) mod history;
 pub(crate) mod inventory;
 mod reporting;
@@ -1964,6 +1965,16 @@ fn sql_u64(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {
     })
 }
 
+// Preserve raw journals for reconciliation. Only current disposition queries
+// mask an expiry after confirmation, including on read-only schema 23.
+const EFFECTIVE_EXPIRY: &str = "(SELECT e.id,e.revision FROM expired_operations e
+    WHERE NOT EXISTS (SELECT 1 FROM treasury_operations t
+                      WHERE t.id=e.id AND t.submission='CONFIRMED'))";
+// Superseded attempts still need polling after a later confirmation, even
+// before reconciliation moves the original expiry into history.
+const EXPIRY_EVIDENCE: &str = "(SELECT id FROM expired_operations
+    UNION ALL SELECT id FROM source_disposition_history WHERE submission='EXPIRED')";
+
 /// Conservative read-only disclosure projection. Invalid local sequencing data
 /// can withhold first-send authority, but cannot veto canonical observation.
 fn observation_disclosure(
@@ -2051,7 +2062,7 @@ impl Store {
 
     pub(crate) fn source_observation(&self, id: &str) -> Result<Option<(String, i64)>> {
         Ok(self.db.query_row(
-            "SELECT submission,attempts,EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=o.id) FROM treasury_operations o WHERE id=?1",
+            &format!("SELECT submission,attempts,EXISTS(SELECT 1 FROM {EFFECTIVE_EXPIRY} e WHERE e.id=o.id) FROM treasury_operations o WHERE id=?1"),
             [id],
             |row| observation_disclosure(row, 0, 1, true, row.get(2)?),
         ).optional()?.map(|(submission, attempts)| {
@@ -2091,7 +2102,7 @@ impl Store {
     #[cfg(test)]
     pub(crate) fn observation_operation(&self, id: &str) -> Result<OperationStatus> {
         let (facts, (submission, attempts)) = self.db.query_row(
-            "SELECT facts,submission,attempts,EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=o.id) FROM treasury_operations o WHERE id=?1",
+            &format!("SELECT facts,submission,attempts,EXISTS(SELECT 1 FROM {EFFECTIVE_EXPIRY} e WHERE e.id=o.id) FROM treasury_operations o WHERE id=?1"),
             [id], |row| Ok((row.get::<_,String>(0)?, observation_disclosure(row,1,2,true,row.get(3)?)?)),
         ).optional()?.context("operation metadata missing")?;
         Ok(OperationStatus {
@@ -2103,10 +2114,15 @@ impl Store {
     }
 
     pub fn operation(&self, id: &str) -> Result<OperationStatus> {
-        let (facts, submission, attempts): (String, String, i64) = self.db.query_row(
-            "SELECT facts,CASE WHEN EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=o.id) THEN 'EXPIRED' ELSE submission END,attempts FROM treasury_operations o WHERE id=?1",
-            [id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
-        ).optional()?.context("operation metadata missing")?;
+        let (facts, submission, attempts, expired): (String, String, i64, bool) = self
+            .db
+            .query_row(
+                &format!("SELECT facts,submission,attempts,EXISTS(SELECT 1 FROM {EFFECTIVE_EXPIRY} e WHERE e.id=o.id) FROM treasury_operations o WHERE id=?1"),
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?
+            .context("operation metadata missing")?;
         ensure!(attempts >= 0, "invalid source disclosure count");
         ensure!(
             matches!(
@@ -2120,6 +2136,11 @@ impl Store {
             ),
             "invalid source disclosure status"
         );
+        let submission = if expired {
+            "EXPIRED".into()
+        } else {
+            submission
+        };
         Ok(OperationStatus {
             operation_id: id.to_owned(),
             facts: self.decoded_operation_facts(id, &facts)?,
@@ -2237,7 +2258,7 @@ impl Store {
             .context("attempt overflow")?;
         let tx = self.db.transaction()?;
         tx.execute("UPDATE treasury_operations SET submission='BROADCAST_REQUESTED',attempts=?1 WHERE id=?2", params![attempt,id])?;
-        let managed = tx.execute("INSERT INTO funding_health(job_id,started_at) SELECT job_id,?2 FROM funding_progress WHERE operation_id=?1 ON CONFLICT(job_id) DO UPDATE SET started_at=COALESCE(started_at,excluded.started_at)",params![id,i64::try_from(now)?])? != 0;
+        let managed = health::broadcast_started(&tx, id, now)?;
         tx.commit()?;
         if managed && attempt == 1 {
             self.funding_changes.notify_one();
@@ -2316,21 +2337,12 @@ fn validate_chain_balances(
     namespace: Uuid,
 ) -> Result<()> {
     ensure!(
-        view.observations.len() == view.balances.len()
-            && view.balance_certificates.len() == view.balances.len()
-            && view.resolution_certificates.len() == view.resolutions.len(),
+        view.resolution_certificates.len() == view.resolutions.len(),
         "missing verified evidence certificates"
     );
-    for (wallet, observation) in &view.observations {
-        observation.validate()?;
-        let certificate = view
-            .balance_certificates
-            .get(wallet)
-            .context("missing verified balance certificate")?;
-        ensure!(
-            certificate.observation() == observation,
-            "balance_certificate_binding_mismatch"
-        );
+    view.validate_balance_bindings()?;
+    for (wallet, certificate) in &view.balance_certificates {
+        let observation = certificate.observation();
         evidence::check_balance(tx, namespace, certificate)?;
         let address: String = tx.query_row(
             "SELECT address FROM wallets WHERE id=?1 AND pool_id=?2",
@@ -2338,10 +2350,8 @@ fn validate_chain_balances(
             |row| row.get(0),
         )?;
         ensure!(
-            observation.wallet == *wallet
-                && observation.address.parse::<alloy_primitives::Address>()?
-                    == address.parse::<alloy_primitives::Address>()?
-                && view.balances.get(wallet) == Some(&observation.available()),
+            observation.address.parse::<alloy_primitives::Address>()?
+                == address.parse::<alloy_primitives::Address>()?,
             super::base::evidence::EvidenceFailure::ScopeMismatch
         );
     }
@@ -2416,7 +2426,7 @@ fn publish_chain_balances(
     let mut depleted = ChainPublication::default();
     let track_restoration = store.has_group_health_incident(pool);
     for (id, balance) in &view.balances {
-        let observation = &view.observations[id];
+        let observation = view.balance_certificates[id].observation();
         let advisory = match balance_mode {
             ScopedBalance::Available => *balance,
             ScopedBalance::Latest => observation.latest.amount,
