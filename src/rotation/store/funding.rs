@@ -695,19 +695,38 @@ impl Store {
         damaged.map_or(Ok(None), Err)
     }
 
-    fn released_credit_state(&self, job: &str) -> Result<bool> {
-        Ok(self.db.query_row(
+    pub(super) fn released_credit_pending(&self, job: &str) -> Result<bool> {
+        let first_credit_after_release = self.db.query_row(
             "SELECT (m.prior_credit=0 AND f.readiness_requirement IS NOT NULL)
              FROM reserve_releases m JOIN funding_jobs f ON f.id=m.job_id WHERE f.id=?1",
             [job],
             |row| row.get(0),
-        )?)
+        )?;
+        self.released_attempt_pending(job, first_credit_after_release)
+    }
+
+    /// A positive estimate can pause balance checks for a bound success.
+    /// It cannot attribute a second credit to the swap or permit retirement.
+    pub(super) fn released_balance_needed(&self, job: &str) -> Result<bool> {
+        let credit_visible = self.db.query_row(
+            "SELECT f.readiness_requirement IS NOT NULL,m.prior_credit=0,w.balance
+             FROM reserve_releases m JOIN funding_jobs f ON f.id=m.job_id
+             JOIN wallets w ON w.id=f.wallet_id AND w.pool_id=f.pool_id WHERE f.id=?1",
+            [job],
+            |row| {
+                Ok(row.get::<_, bool>(0)?
+                    && (row.get::<_, bool>(1)?
+                        || balances::advisory_balance(row, 2)?
+                            .is_some_and(|value| value > U256::ZERO)))
+            },
+        )?;
+        self.released_attempt_pending(job, credit_visible)
     }
 
     /// An unsettled or unreadable attempt remains observable after its job
     /// changes current operation or is marked complete.
-    pub(super) fn released_credit_pending(&self, job: &str) -> Result<bool> {
-        match self.stalled_reserve_attempt(job, self.released_credit_state(job)?) {
+    fn released_attempt_pending(&self, job: &str, credit_present: bool) -> Result<bool> {
+        match self.stalled_reserve_attempt(job, credit_present) {
             Ok(attempt) => Ok(attempt.is_some()),
             Err(error)
                 if error.is::<super::scheduling::FundingDecodeFailure>()

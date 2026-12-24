@@ -111,6 +111,18 @@ fn binding(store: &Store, job: &FundingJob) -> (Option<String>, i64) {
         .unwrap()
 }
 
+fn assert_balance_demand(store: &mut Store, job: &FundingJob, expected: bool) -> Result<()> {
+    for observe_credit in [false, true] {
+        let row = store
+            .observation_page(&job.pool_id, -1, observe_credit)?
+            .into_iter()
+            .find(|row| row.wallet.as_ref() == Some(&job.wallet_id))
+            .unwrap();
+        assert_eq!(row.work.is_some_and(|work| work.scalar_requested), expected);
+    }
+    Ok(())
+}
+
 #[test]
 fn balance_maintenance_settles_a_credited_reserve_after_its_source_refund() {
     let (_dir, mut store, job) = fixture();
@@ -1310,6 +1322,10 @@ fn unreadable_ready_reserve_fields_do_not_block_a_sibling_release() -> Result<()
 #[test]
 fn damaged_funded_reserve_uses_the_stall_bound_until_closed_or_acknowledged() -> Result<()> {
     let (_dir, mut store, job) = fixture();
+    store.save_fixture_quote(
+        &job,
+        &crate::test_funding_quote::bound(&job.target, &job.recipient, "damaged signer"),
+    )?;
     prepare(&mut store, &job);
     store.request_broadcast(&job.operation_id, 1, 1, false)?;
     store.finish_balance(&job.pool_id, &job.wallet_id, Some(U256::from(100)))?;
@@ -1324,6 +1340,15 @@ fn damaged_funded_reserve_uses_the_stall_bound_until_closed_or_acknowledged() ->
     store.reconcile_refill_with_recovery("pool", 6, policy)?;
     assert_eq!(store.status()?.reserve_releases[0].job_id, job.id);
     assert!(store.released_credit_pending(&job.id)?);
+    assert_balance_demand(&mut store, &job, true)?;
+    store.record_provider_outcome(
+        &job.id,
+        &job.operation_id,
+        &crate::rotation::near::SwapStatus::Success,
+        7,
+    )?;
+    assert_balance_demand(&mut store, &job, false)?;
+    assert!(store.wallet_retirement_delivery_pending(&job.wallet_id)?);
     assert!(!store.reserve_release_available(&job.pool_id, 1)?);
     assert_eq!(store.release_reserve(&job.operation_id)?.2, "acknowledged");
     assert!(store.reserve_release_available(&job.pool_id, 1)?);
@@ -1447,7 +1472,7 @@ fn manual_ready_release_keeps_late_credit_observable_when_success_precedes_vanis
 -> Result<()> {
     use crate::rotation::near::SwapStatus;
 
-    let (_dir, mut store, job) = fixture();
+    let (dir, mut store, job) = fixture();
     let quote = serde_json::to_vec(&serde_json::json!({
         "request": {"amount":job.target,"recipient":job.recipient},
         "response": {}, "input": 50, "deadline": 1000,
@@ -1468,6 +1493,56 @@ fn manual_ready_release_keeps_late_credit_observable_when_success_precedes_vanis
             .is_none()
     );
     assert_eq!(store.status()?.reserve_releases[0].kind, "manual");
+    assert_balance_demand(&mut store, &job, true)?;
+    store.finish_balance(&job.pool_id, &job.wallet_id, Some(U256::from(7)))?;
+    assert_balance_demand(&mut store, &job, false)?;
+
+    let id = store.id().to_owned();
+    drop(store);
+    let mut store = Store::open(&dir.path().join("state"), &dir.path().join("key"), &id)?;
+    assert_balance_demand(&mut store, &job, false)?;
+    store.apply_retirement_tolerance(&job.pool_name, 1_000)?;
+    assert!(!store.retirement_eligible(&job.pool_id, &job.wallet_id)?);
+    assert!(store.current_funding_claim(&job.id).is_err());
+    assert_eq!(binding(&store, &job), (None, 1));
+    store.low_balance(&job.pool_id, &job.wallet_id)?;
+    assert_balance_demand(&mut store, &job, true)?;
+    store.begin_balance(&job.pool_id, &job.wallet_id)?;
+    store.finish_balance(&job.pool_id, &job.wallet_id, Some(U256::from(7)))?;
+    assert_balance_demand(&mut store, &job, false)?;
+    store.finish_balance(&job.pool_id, &job.wallet_id, Some(U256::ZERO))?;
+    assert_balance_demand(&mut store, &job, true)?;
+    assert!(funding::initial_credit_recorded(&store.db, &job.wallet_id)?);
+    assert!(!store.retirement_eligible(&job.pool_id, &job.wallet_id)?);
+    Ok(())
+}
+
+#[test]
+fn released_ready_balance_checks_continue_for_a_reconfirmed_archived_source() -> Result<()> {
+    use crate::rotation::near::SwapStatus;
+
+    let (_dir, mut store, old) = fixture();
+    let quote = crate::test_funding_quote::bound(&old.target, &old.recipient, "original");
+    store.save_fixture_quote(&old, &quote)?;
+    prepare(&mut store, &old);
+    store.request_broadcast(&old.operation_id, 1, 1, false)?;
+    save_expiry(&mut store, &old);
+    store.reauthorize_closed_funding_for_operation(&old.id, &old.operation_id)?;
+    let current = store.funding_job(&old.id)?.unwrap();
+    let quote =
+        crate::test_funding_quote::bound(&current.target, &current.recipient, "replacement");
+    store.save_fixture_quote(&current, &quote)?;
+    prepare_at(&mut store, &current, 200, 10000);
+    store.request_broadcast_checked(&current.operation_id, 2, 102, false)?;
+    store.confirm_spend(&old.operation_id)?;
+    store.confirm_spend(&current.operation_id)?;
+    store.record_provider_outcome(&current.id, &current.operation_id, &SwapStatus::Success, 3)?;
+    store.finish_balance(&old.pool_id, &old.wallet_id, Some(U256::ONE))?;
+    store.release_reserve(&current.operation_id)?;
+    assert_balance_demand(&mut store, &old, true)?;
+    store.record_provider_outcome(&old.id, &old.operation_id, &SwapStatus::Success, 4)?;
+    assert_balance_demand(&mut store, &old, false)?;
+    assert!(store.wallet_retirement_delivery_pending(&old.wallet_id)?);
     Ok(())
 }
 
