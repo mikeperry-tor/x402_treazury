@@ -99,6 +99,7 @@ impl Failure {
         let http_status =
             crate::discovery_relay::document::SharedFailure::capture(error, "catalog_unavailable")
                 .status();
+        let mut transport_code = None;
         let reason = if let Some(problem) = error.downcast_ref::<Problem>() {
             problem.0
         } else if let Some(configuration) = error.downcast_ref::<super::ToolConfigurationError>() {
@@ -114,14 +115,17 @@ impl Failure {
         } else if http_status.is_some() {
             "The catalog server returned an unsuccessful HTTP status"
         } else if let Some(http) = http {
-            if http.is_timeout() && http.is_connect() {
-                "The connection to the catalog server timed out"
-            } else if http.is_timeout() {
-                "The catalog server stopped sending data before the response was complete"
-            } else if http.is_connect() {
-                "Could not connect to the catalog server or configured proxy"
-            } else {
-                "The catalog HTTP request failed before a complete response was received"
+            match crate::payment::diagnostics::transport_reason(http) {
+                "tls_failure" => {
+                    transport_code = Some("tls_failure");
+                    "Could not establish a secure connection to the catalog server"
+                }
+                "connection_timeout" => "The connection to the catalog server timed out",
+                "read_inactivity" => {
+                    "The catalog server stopped sending data before the response was complete"
+                }
+                "connection" => "Could not connect to the catalog server or configured proxy",
+                _ => "The catalog HTTP request failed before a complete response was received",
             }
         } else {
             match stage {
@@ -149,10 +153,12 @@ impl Failure {
             stage,
             reason,
             http_status,
-            retained_code: relay.map(|relay| relay.kind()).or_else(|| {
-                error
-                    .is::<crate::payment::IncompleteResponse>()
-                    .then_some("incomplete_document")
+            retained_code: transport_code.or_else(|| {
+                relay.map(|relay| relay.kind()).or_else(|| {
+                    error
+                        .is::<crate::payment::IncompleteResponse>()
+                        .then_some("incomplete_document")
+                })
             }),
         }
     }

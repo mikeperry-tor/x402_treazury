@@ -176,7 +176,11 @@ impl std::fmt::Display for SharedFailure {
         Ok(())
     }
 }
-impl std::error::Error for SharedFailure {}
+impl std::error::Error for SharedFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.exchange)
+    }
+}
 
 pub(super) fn catalog_failure(
     error: &anyhow::Error,
@@ -1412,6 +1416,14 @@ mod deferred_tests {
             catalog_failure(&error, "fetch_parse").reason,
             "The catalog document is not valid JSON"
         );
+    }
+
+    #[test]
+    fn shared_failure_preserves_submission() {
+        let original = crate::payment::with_submission(anyhow::anyhow!("private detail"));
+        let shared = anyhow::Error::new(SharedFailure::capture(original)).context("shared load");
+        assert!(crate::payment::may_have_charged(&shared));
+        assert!(!format!("{shared:#}").contains("private detail"));
     }
 
     #[tokio::test]

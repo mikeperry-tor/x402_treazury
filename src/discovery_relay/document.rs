@@ -407,7 +407,7 @@ pub(crate) async fn fallback(
     let Some(relay) = client.document_relay() else {
         return Err(failure.error);
     };
-    let Some(prepared) = prepare_fallback(&relay, options)? else {
+    let Ok(Some(prepared)) = prepare_fallback(&relay, options) else {
         return Err(failure.error);
     };
     prepared.acquire(client, failure).await

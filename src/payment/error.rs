@@ -276,7 +276,10 @@ impl ExchangeError {
     }
 
     fn from_source(outer: &anyhow::Error) -> Self {
-        if let Some(saved) = outer.downcast_ref::<Self>() {
+        if let Some(saved) = outer
+            .downcast_ref::<Self>()
+            .or_else(|| outer.chain().find_map(|cause| cause.downcast_ref::<Self>()))
+        {
             return *saved;
         }
         if let Some(saved) = crate::discovery_relay::retained_exchange(outer) {
