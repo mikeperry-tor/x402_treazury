@@ -233,11 +233,11 @@ struct Fixture {
 }
 impl Fixture {
     fn bundle(&self) -> crate::preparation::VerifiedBundle {
-        let pins = self.registry.pins(&self.manifest.run_id).unwrap();
+        let (pins, digest) = self.registry.pins_with_digest(&self.manifest.run_id).unwrap();
         pins.catalogs
             .as_ref()
             .unwrap()
-            .verify(&self.manifest, &pins)
+            .verify_with_digest(&self.manifest, &pins, digest)
             .unwrap()
     }
     fn new(failure: Failure) -> Self {
@@ -955,6 +955,15 @@ fn verified_bundle_retains_its_configuration_and_rejects_new_tampered_inputs() {
     let bundle = f.bundle();
     let pins = f.registry.pins(&f.manifest.run_id).unwrap();
     let catalogs = pins.catalogs.as_ref().unwrap();
+    // Equivalent JSON can have a different registry digest.
+    let raw = serde_json::to_string_pretty(&pins).unwrap();
+    let digest = files::hash(&raw);
+    assert_ne!(bundle.pins_digest, digest);
+    let db = rusqlite::Connection::open(f.state.join("live-integration/registry.sqlite")).unwrap();
+    assert_eq!(db.execute("UPDATE pins SET payload=?1,digest=?2 WHERE run=?3",
+        rusqlite::params![raw, digest, f.manifest.run_id]).unwrap(), 1);
+    drop(db);
+    assert_eq!(f.bundle().pins_digest, digest);
     let original = files::read_private(&f.frozen).unwrap();
     std::fs::write(&f.frozen, b"changed").unwrap();
     assert_eq!(bundle.config_digest, files::hash(original));
