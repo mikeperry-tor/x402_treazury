@@ -263,9 +263,15 @@ fn inspect_connection(
         #[serde(borrow)]
         records: BTreeMap<String, &'a serde_json::value::RawValue>,
     }
+    // Validate framing and duplicate keys throughout. Check numeric precision
+    // when decoding each opaque record so one bad revision stays local.
     let state: Snapshot<'_> = data
         .as_deref()
-        .map(|s| crate::config_io::parse_json(s.as_bytes()).context("corrupt source registry"))
+        .map(|s| {
+            crate::strict_json::raw(s.as_bytes())
+                .map_err(|error| crate::config_io::ParseError::Json(error.line()))
+                .context("corrupt source registry")
+        })
         .transpose()?
         .unwrap_or_default();
     let mut sources = Vec::new();
@@ -529,6 +535,26 @@ mod tests {
         let document = json!({"openapi":"3.0.3","servers":[{"url":"https://api.example.com"}],"paths":{"/read":{"get":{}}}});
         let good = record(1, "good", &document);
         let bad = record(2, "incompatible", &document);
+        let mut oversized = serde_json::to_value(&bad).unwrap();
+        oversized["revision"] = json!("OVERSIZED");
+        let raw =
+            json!({"generation":2,"records":{(good.id.clone()):good,(bad.id.clone()):oversized}})
+                .to_string()
+                .replace(r#""OVERSIZED""#, "18446744073709551616");
+        store
+            .db
+            .execute("INSERT INTO snapshot(id,json) VALUES(1,?1)", [raw])
+            .unwrap();
+        let files = || {
+            ["", "-journal", "-wal", "-shm"]
+                .map(|suffix| std::fs::read(sqlite::sibling(&path, suffix)).ok())
+        };
+        let before = files();
+        assert!(store.load().is_err());
+        let shown = inspect(&path).unwrap();
+        assert_eq!(shown["sources"][0]["tools"][0]["path"], "/read");
+        assert_eq!(shown["sources"][1]["tools_error"], "saved_record_invalid");
+        assert_eq!(files(), before);
         for patch in [
             json!({"lifetime":null}),
             json!({"lifetime":"process"}),
