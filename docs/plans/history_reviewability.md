@@ -4,7 +4,7 @@ Rebuild the local series on `structural_consolidation_reviewable` from
 `5f223e50352e75281a3613d9c1dad89f2685f18b`. Preserve the pruning prefix,
 including its retired plan. The source and final tree reference is
 `25de37c073c6d1b432cfd529edd4835811e7ec19` on the preserved
-`structural_consolidation_pruned_squashed` branch. Design review is pending.
+`structural_consolidation_pruned_squashed` branch. Replay is in progress.
 
 ## Agent handoff protocol
 
@@ -18,10 +18,10 @@ describe the preserved history. Keep each plan checkpoint and retirement.
 
 | Phase or item | Target | Commit or ref | Validation | Review | Status |
 | --- | --- | --- | --- | --- | --- |
-| D | Design | 5f223e50 | Local links | Pending | In progress |
-| A | Split mixed commits through a44819c5 | Pending | Snapshot comparison and compiler | Pending | Pending |
-| IA | Review split boundaries | Pending | Compare with a44819c5 | Pending | Pending |
-| B | Structural series through 0c9a25e0 | Pending | Patch and compiler checks | Pending | Pending |
+| D | Design | 066cdc8e | Links and source dependencies | Three design reviews passed | Done |
+| A | Split mixed commits through a44819c5 | 89cea2d4..35fbd1e2 | All 15 splits compiled. Provider test passed | Exact commits reviewed | Done |
+| IA | Review split boundaries | 35fbd1e2 | Parity, Clippy, 285 runner, 3 audit and 46 library tests | Combined review passed | Done |
+| B | Structural series through 0c9a25e0 | a44819c5..0c9a25e0 | Pending | Pending | In progress |
 | C | Follow-ups through 25de37c0 | Pending | Tree and compiler checks | Pending | Pending |
 | F | Integration | Pending | Full offline checks | Pending | Pending |
 | W | Whole changeset | Pending | History and parity | Pending | Pending |
@@ -29,7 +29,18 @@ describe the preserved history. Keep each plan checkpoint and retirement.
 
 #### Open findings and next action
 
-- Review the design, then resolve split dependencies against the source.
+- Resume with proof and record consolidation in B.
+
+## Split map
+
+The source 70965a8c became ba57d6ae, 10a09d15, 8627b7e3, 4f040fe4,
+40baf3ff, 4b0c5bd3 and 268aeaba. The decoder module overview describes
+the group. The source 98f66618 became ac011a33, 43e6d595, 39c78731 and
+fb783710. The source 8212f678 became dbe9222c, 25e34e6b, 37013222 and
+0227cc7e. The provider test expects an error until 0227cc7e changes the
+dependency API to a Boolean. Run `make cargo-check CARGO_ARGS=--all-targets`
+at new boundaries. Local logs and the replay map are in
+`target/review-history/`.
 
 ## Design and acceptance
 
