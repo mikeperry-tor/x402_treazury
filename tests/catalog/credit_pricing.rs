@@ -185,6 +185,32 @@ fn unsupported_metadata_keeps_published_tariff_and_warns() {
     let logs = String::from_utf8(writer.0.lock().unwrap().clone()).unwrap();
     assert_eq!(logs.matches(" WARN ").count(), 2, "{logs}");
     assert_eq!(logs.matches("affected_operations=5").count(), 2, "{logs}");
+
+    writer.0.lock().unwrap().clear();
+    let key = "https://example.invalid/PRIVATE_KEY";
+    cfg.credit_pricing.as_mut().unwrap().credit_cost_key = key.into();
+    cfg.max_description_chars = Some(64);
+    cfg.overrides = json!({
+        "https://example.invalid/PRIVATE_TOOL":{"https://example.invalid/PRIVATE_TARGET":false},
+        "valid_tool":{"params":{"valid_target":false}}
+    });
+    let document = json!({"operations":[{
+        "method":"https://example.invalid/PRIVATE_METHOD","path":"/read",
+        (key):null,"description":"a".repeat(200)
+    }]});
+    let built =
+        catalog::build_catalog(&cfg, &document, "https://example.invalid/PRIVATE_PREFIX").unwrap();
+    let error = format!("{:#}", built.check_overrides().unwrap_err());
+    let logs = String::from_utf8(writer.0.lock().unwrap().clone()).unwrap();
+    for output in [&logs, &error] {
+        assert!(output.contains("valid_tool") && output.contains("valid_target"));
+        assert!(!output.contains("PRIVATE_"), "{output}");
+    }
+    assert!(
+        logs.contains("credit_pricing_operation_unrecognized"),
+        "{logs}"
+    );
+    assert!(logs.contains("tool_description_truncated"), "{logs}");
 }
 #[tokio::test]
 async fn socialfetch_subsets_inherit_conversion_despite_endpoint_instruction_overrides() {

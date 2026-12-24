@@ -279,8 +279,20 @@ impl<'a> CompiledRules<'a> {
             wins[self.tool_decision(tool).rule_index] += 1;
         }
         for (index, rule) in self.rules.iter().enumerate() {
-            for (selector, regex) in rule.tools.iter().flatten().zip(&self.patterns[index]) {
+            for (position, (selector, regex)) in rule
+                .tools
+                .iter()
+                .flatten()
+                .zip(&self.patterns[index])
+                .enumerate()
+            {
                 if !suffixes.iter().any(|suffix| regex.is_match(suffix)) {
+                    let wildcard = selector.contains(['*', '?']);
+                    let selector = super::selector_label(
+                        selector,
+                        &format!("send_tools[{index}].tools"),
+                        position,
+                    );
                     if rule.to.excluded() {
                         tracing::info!(
                             source = id,
@@ -291,11 +303,11 @@ impl<'a> CompiledRules<'a> {
                     } else if tolerate_missing {
                         notices.push(catalog::SelectionNotice {
                             setting: "send_tools",
-                            selector: selector.clone(),
+                            selector,
                         });
                     } else {
                         ensure!(
-                            selector.contains(['*', '?']),
+                            wildcard,
                             "source {id}: send_tools[{index}] unknown tool selector {selector}"
                         );
                         tracing::debug!(

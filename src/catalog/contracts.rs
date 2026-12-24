@@ -94,7 +94,13 @@ impl std::fmt::Display for IncompleteCatalog {
             self.0.len()
         )?;
         for issue in &self.0 {
-            write!(f, "; {} {}: {}", issue.method, issue.path, issue.reason)?;
+            write!(
+                f,
+                "; {} {}: {}",
+                super::diagnostics::method_label(&issue.method),
+                super::diagnostics::path_label(&issue.path),
+                issue.reason
+            )?;
         }
         Ok(())
     }

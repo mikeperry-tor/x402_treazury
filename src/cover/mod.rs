@@ -276,7 +276,7 @@ impl crate::catalog::Config {
                 self.cover_traffic = Some(profile);
             } else {
                 tracing::info!(
-                    code = "cover_no_same_origin_resource", source = ?self.prefix,
+                    code = "cover_no_same_origin_resource", source = self.diagnostic_source(),
                     api_origin = %origin.origin().ascii_serialization(),
                     catalog_origin = ?catalog_url.as_ref().map(|u| u.origin().ascii_serialization()),
                     catalog_reason,

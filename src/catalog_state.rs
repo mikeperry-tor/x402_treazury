@@ -224,7 +224,7 @@ impl BoundTool {
     ) -> Result<String> {
         self.invoke_output(args).await?.into_text()
     }
-    #[tracing::instrument(level = "warn", name = "tool_call", skip_all, fields(tool = %self.tool.name, source = self.source.as_ref().map(|(id, _)| id.as_str())))]
+    #[tracing::instrument(level = "warn", name = "tool_call", skip_all, fields(tool = crate::catalog::diagnostics::tool_pattern_label(&self.tool.name), source = self.source.as_ref().map(|(id, _)| id.as_str())))]
     pub async fn invoke_output(
         &self,
         args: &serde_json::Map<String, serde_json::Value>,

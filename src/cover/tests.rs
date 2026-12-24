@@ -335,6 +335,7 @@ fn unavailable_cover_warning_explains_origins_without_private_url_parts() {
     cfg.resolve_cover("https://api.example.com/v1", true)
         .unwrap();
     assert!(cfg.cover_traffic.is_none());
+    cfg.prefix = Some("https://example.invalid/private-prefix".into());
     cfg.spec = "private-local-file.json".into();
     cfg.help_url = None;
     cfg.resolve_cover("https://api.example.com/v1", true)

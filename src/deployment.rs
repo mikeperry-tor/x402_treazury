@@ -219,6 +219,13 @@ pub struct Deployment {
     wallet_resolution: Resolution,
     config_path: std::path::PathBuf,
 }
+
+pub(crate) fn selector_label(value: &str, setting: &str, index: usize) -> String {
+    catalog::diagnostics::tool_pattern_label(value)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{setting}[{index}]"))
+}
+
 pub(crate) fn pattern(text: &str) -> Result<Regex> {
     ensure!(!text.is_empty(), "empty tool selector");
     // Only '*' and '?' are special; brackets and regex metacharacters are literal.
@@ -231,7 +238,7 @@ pub(crate) fn pattern(text: &str) -> Result<Regex> {
         }
     }
     expression.push('$');
-    Ok(Regex::new(&expression)?)
+    Regex::new(&expression).map_err(|_| anyhow::anyhow!("invalid tool selector pattern"))
 }
 pub(crate) fn validate_names<'a>(
     section: &str,
@@ -2017,7 +2024,7 @@ impl Deployment {
                 .get(name)
                 .filter(|names| !names.is_empty())
             {
-                instructions.push_str(&format!("\n\nUNAVAILABLE ambiguous tool names: {}. Multiple configured sources define these names; all conflicting bindings are omitted. Configure distinct prefixes or source selections and restart.", conflicts.join(", ")));
+                instructions.push_str(&format!("\n\nUNAVAILABLE ambiguous tool names: {}. Multiple configured sources define these names; all conflicting bindings are omitted. Configure distinct prefixes or source selections and restart.", catalog::diagnostics::conflict_labels(conflicts).join(", ")));
             }
             let mut server =
                 Server::from_bindings(bindings, (!instructions.is_empty()).then_some(instructions));
@@ -2428,7 +2435,11 @@ enum AvailableTool<'a> {
 }
 impl AvailableTool<'_> {
     fn conflict(&mut self, server: &str, name: &str, source: &str, omit: bool) -> Result<()> {
-        ensure!(omit, "server {server}: duplicate tool {name}");
+        ensure!(
+            omit,
+            "server {server}: duplicate tool {}",
+            catalog::diagnostics::tool_label(name)
+        );
         match self {
             Self::Conflict(owners) => {
                 owners.insert(source.to_owned());
@@ -2502,24 +2513,26 @@ fn listener_tool_inventory(
     let mut compile = |selectors: &[String], setting| -> Result<Vec<Regex>> {
         selectors
             .iter()
-            .map(|text| {
+            .enumerate()
+            .map(|(index, text)| {
                 let re = pattern(text)?;
                 if !available
                     .iter()
                     .any(|(name, binding)| binding.matches(name, &re, setting == "exclude_tools"))
                 {
+                    let label = selector_label(text, setting, index);
                     if setting == "include_tools"
                         && !omit_conflicts
                         && !incomplete
                         && !text.contains(['*', '?'])
                     {
                         return Err(selection_diagnostics::unknown_selector(
-                            name, server, sources, text, &re,
+                            name, server, sources, &label, &re,
                         ));
                     }
                     unmatched.push(selection_diagnostics::UnmatchedSelector {
                         setting,
-                        selector: text.clone(),
+                        selector: label,
                         pattern: re.clone(),
                     });
                 }

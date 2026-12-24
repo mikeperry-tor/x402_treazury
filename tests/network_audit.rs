@@ -170,6 +170,25 @@ fn private_storage_and_untrusted_decoders_are_centralized() {
         }
         let text = std::fs::read_to_string(&path).unwrap();
         let mut production = production_source(&text);
+        // Guard direct field access patterns that previously bypassed catalog
+        // labels. Behavioral tests cover aliases and formatting via helpers.
+        for raw in [
+            "source=?self.prefix",
+            ".or(cfg.prefix.as_deref())",
+            ".or_else(||cfg.prefix.clone())",
+            "tool=%self.tool.name",
+            "tool=%tool.name",
+            "method=%tool.method",
+            "conflicts.join(",
+            ",issue.method,",
+            ",issue.path,",
+        ] {
+            assert!(
+                !production.contains(raw),
+                "{} bypasses catalog diagnostic labels with {raw}",
+                relative.display()
+            );
+        }
         if relative != Path::new("src/config_io.rs") {
             for call in ["toml::from_str", "dotenvy::", "std::env::vars()"] {
                 assert!(

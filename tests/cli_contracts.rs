@@ -1128,6 +1128,25 @@ async fn source_maintenance_has_explicit_operator_commands() {
 }
 
 #[tokio::test]
+async fn rejected_selector_cli_hides_arbitrary_values() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("spec.json"),
+        r#"{"paths":{"/read":{"get":{}}}}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("provider.toml"), "spec='spec.json'\nprefix='api'\nbase_url='https://offline.invalid'\ninclude_tools=['https://offline.invalid/PRIVATE_SELECTOR']\n").unwrap();
+    let error = bad(run(
+        dir.path(),
+        &["catalog", "tools", "--provider", "provider.toml"],
+        &[],
+    )
+    .await);
+    assert!(!error.contains("PRIVATE_SELECTOR"));
+    assert!(error.contains("include_tools[0]"), "{error}");
+}
+
+#[tokio::test]
 async fn provider_only_catalogs_reject_builtin_tool_names() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
