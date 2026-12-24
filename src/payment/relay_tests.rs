@@ -181,6 +181,16 @@ async fn origin(
             .into_response();
     }
     match kind {
+        "policy405" => (
+            StatusCode::METHOD_NOT_ALLOWED,
+            axum::Json(json!({"tag":"INVALID_REQUEST_BODY","error":"Invalid body"})),
+        )
+            .into_response(),
+        "invalid-body" => (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"tag":"INVALID_REQUEST_BODY","error":"Invalid body"})),
+        )
+            .into_response(),
         "healthy" => ([("content-type", "text/plain")], "origin healthy").into_response(),
         "empty" => StatusCode::NO_CONTENT.into_response(),
         "range" => (
@@ -702,6 +712,45 @@ async fn unsigned_method_rejection(fixture: &Fixture) {
         ..Default::default()
     });
     let client = attached(Arc::new(relay));
+    let error = client
+        .execute_response(route("POST", "invalid-body"))
+        .await
+        .unwrap_err();
+    let facts = ResponseFacts::from_error(&error).unwrap();
+    assert_eq!(facts.provider, Some(StatusCode::BAD_REQUEST));
+    assert_eq!(
+        facts.failure,
+        Some(diagnostics::ProviderFailure::InvalidRequestBody)
+    );
+    assert!(
+        fixture
+            .events("POST-invalid-body")
+            .iter()
+            .all(|e| e.provider.is_none() && e.signer.is_none())
+    );
+    // The origin accepts fragments locally, but forwarding them is forbidden.
+    let mut rejected = route("GET", "policy405");
+    rejected.url.push_str("#local");
+    let starts = Arc::new(AtomicUsize::new(0));
+    let seen = starts.clone();
+    let binding = crate::catalog_refresh::Binding::new(move |_| {
+        seen.fetch_add(1, Ordering::SeqCst);
+    });
+    let error = client
+        .execute_rendered_refresh(rejected, None, None, &Default::default(), Some(binding))
+        .await
+        .unwrap_err();
+    let facts = ResponseFacts::from_error(&error).unwrap();
+    assert_eq!(facts.provider, Some(StatusCode::METHOD_NOT_ALLOWED));
+    assert!(facts.destination_rejected && facts.unsigned_target);
+    assert_eq!(
+        facts.failure,
+        Some(diagnostics::ProviderFailure::InvalidRequestBody)
+    );
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+    assert!(!crate::payment::may_have_charged(&error));
+    assert_eq!(fixture.events("GET-policy405").len(), 1);
+
     // No relay can encode POST. Only the target rejection should refresh the catalog.
     for (method, kind) in [("POST", "status405"), ("GET", "relay-405")] {
         let progress = SubmissionProgress::default();

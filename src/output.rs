@@ -465,11 +465,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.to_string(), original.to_string());
         assert!(error.downcast_ref::<std::string::FromUtf8Error>().is_some());
-        assert!(
-            error
-                .downcast_ref::<crate::payment::PossiblePayment>()
-                .is_some()
-        );
+        assert!(crate::payment::may_have_charged(&error));
         assert_eq!(ObservedPrice::from_error(&error), Some(price));
 
         let malformed_mapping: ResponseMapping =
@@ -511,7 +507,7 @@ mod tests {
                 .render(Some(&mapping), &Default::default())
                 .unwrap_err();
             assert!(error.is::<serde_json::Error>());
-            assert!(error.is::<crate::payment::PossiblePayment>());
+            assert!(crate::payment::may_have_charged(&error));
             assert_eq!(
                 output().render(None, &Default::default()).unwrap().text,
                 text
@@ -536,11 +532,7 @@ mod tests {
         };
         let error = output.into_text().unwrap_err();
         assert_eq!(ObservedPrice::from_error(&error), Some(price));
-        assert!(
-            error
-                .downcast_ref::<crate::payment::PossiblePayment>()
-                .is_some()
-        );
+        assert!(crate::payment::may_have_charged(&error));
         assert!(!error.to_string().contains("0.005"));
     }
 

@@ -250,7 +250,7 @@ async fn signer_flow(role: &str, fault: Fault, call: Call, sole: bool, outcome: 
         }
         Outcome::SignedThenDamaged => {
             let error = result.unwrap_err();
-            assert!(error.is::<PossiblePayment>());
+            assert!(crate::payment::may_have_charged(&error));
             assert_eq!(
                 error.downcast_ref::<WalletSignerFailure>(),
                 Some(&WalletSignerFailure::Unseal)
@@ -296,13 +296,17 @@ async fn signer_flow(role: &str, fault: Fault, call: Call, sole: bool, outcome: 
             match fault {
                 Fault::Damaged(reason) => {
                     assert_eq!(error.downcast_ref::<WalletSignerFailure>(), Some(&reason));
-                    assert!(!error.is::<PossiblePayment>());
+                    assert_eq!(
+                        crate::payment::error::ExchangeError::capture(&error).private_handoff,
+                        matches!(call, Call::Manual)
+                    );
+                    assert!(!crate::payment::may_have_charged(&error));
                 }
                 Fault::KeyQuery | Fault::JournalWrite => {
                     assert!(error.is::<rusqlite::Error>());
                     assert!(!error.is::<WalletSignerFailure>());
                     assert_eq!(
-                        error.is::<PossiblePayment>(),
+                        crate::payment::may_have_charged(&error),
                         matches!(fault, Fault::JournalWrite)
                     );
                 }

@@ -307,7 +307,10 @@ Method retry boundaries are enforced strictly before any retry or relay:
   never signed.
 - **Unsigned payer handoff:** A validated price challenge can move an
   unrestricted request to another eligible payer before signing, for any
-  method. Each payer obtains its own challenge.
+  method. Each payer obtains its own challenge. If a wallet cannot load its
+  signer before journal admission, only an unrestricted `GET`, `HEAD` or
+  payment-gated `POST` may switch wallets. Private headers stay with the
+  original wallet even when its signer fails.
 - **Recognized insufficient-funds traversal (managed profiles only):** After
   signing, only unrestricted `GET`, `HEAD`, and eligible x402 `POST` requests
   can retry. On a structured insufficient-funds `402` response, selection

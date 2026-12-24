@@ -206,14 +206,17 @@ async fn agents_trust_search_validates_its_query_and_uses_the_listener_payment_p
 
 #[test]
 fn grouped_errors_preserve_status_attribution_and_payment_flag() {
-    let error = anyhow::anyhow!("PRIVATE contract trace")
-        .context(crate::payment::ResponseFacts {
-            provider: Some(reqwest::StatusCode::OK),
-            destination: Some(reqwest::StatusCode::NOT_FOUND),
-            ..Default::default()
-        })
-        .context(crate::payment::PossiblePayment)
-        .context(crate::payment::ApiExecution { non_read: false });
+    let error = crate::payment::error::ExchangeError::api(
+        crate::payment::with_submission(anyhow::anyhow!("PRIVATE contract trace").context(
+            crate::payment::ResponseFacts {
+                provider: Some(reqwest::StatusCode::OK),
+                destination: Some(reqwest::StatusCode::NOT_FOUND),
+                ..Default::default()
+            },
+        )),
+        false,
+        false,
+    );
     let output = super::super::remote::aggregate(vec![
         (
             RemoteDirectory::Coinbase,
@@ -262,7 +265,9 @@ fn grouped_errors_preserve_local_payment_reasons_and_argument_corrections() {
             ),
             (
                 RemoteDirectory::X402List,
-                Err(error.context(crate::payment::ApiExecution { non_read: false })),
+                Err(crate::payment::error::ExchangeError::api(
+                    error, false, false,
+                )),
             ),
         ]);
         let parsed: Value = serde_json::from_str(&output.text).unwrap();
@@ -287,11 +292,13 @@ fn grouped_errors_preserve_redacted_relay_admission_reasons() {
     let safe = crate::discovery_relay::RelayFailure::from_error(&anyhow::Error::new(
         crate::rotation::error::AdmissionError::PriceLimit("PRIVATE relay cap"),
     ));
-    let error = anyhow::Error::new(safe)
-        .context(crate::payment::ResponseFacts::provider(
+    let error = crate::payment::error::ExchangeError::api(
+        anyhow::Error::new(safe).context(crate::payment::ResponseFacts::provider(
             reqwest::StatusCode::PAYMENT_REQUIRED,
-        ))
-        .context(crate::payment::ApiExecution { non_read: false });
+        )),
+        false,
+        false,
+    );
     let shared =
         crate::discovery_relay::document::SharedFailure::capture(&error, "relay unavailable");
     let output =
@@ -586,19 +593,18 @@ fn cached_document_failure_omits_acquisition_price_but_preserves_liability_and_s
     let price = crate::output::ObservedPrice {
         amount: alloy_primitives::U256::from(123),
     };
-    let error = price.attach(
-        anyhow::anyhow!("PRIVATE upstream prose")
-            .context(crate::payment::ResponseFacts::provider(
-                reqwest::StatusCode::BAD_GATEWAY,
-            ))
-            .context(crate::payment::PossiblePayment)
-            .context(crate::payment::ApiExecution { non_read: false }),
-    );
+    let error = price.attach(crate::payment::error::ExchangeError::api(
+        crate::payment::with_submission(anyhow::anyhow!("PRIVATE upstream prose").context(
+            crate::payment::ResponseFacts::provider(reqwest::StatusCode::BAD_GATEWAY),
+        )),
+        false,
+        false,
+    ));
     let error =
         crate::discovery_relay::document::SharedFailure::capture(&error, "document unavailable")
             .error();
     assert!(crate::output::ObservedPrice::from_error(&error).is_none());
-    assert!(error.is::<crate::payment::PossiblePayment>());
+    assert!(crate::payment::may_have_charged(&error));
     assert_eq!(
         crate::payment::ResponseFacts::from_error(&error)
             .unwrap()

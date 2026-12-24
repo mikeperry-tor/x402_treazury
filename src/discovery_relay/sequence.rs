@@ -1,6 +1,5 @@
 //! One ordered relay traversal, with adapter translation separate from consumer validation.
 use super::*;
-use crate::network::acquisition::Failure;
 use adapters::{Decoded, Format, PolicyViolation, TargetDeliveryFailure, TargetRequest};
 use reqwest::{Method, StatusCode};
 use std::time::Duration;
@@ -413,8 +412,8 @@ impl Prepared {
                     return Some(checked_cached(response, entry, limit, setting, any_payment));
                 }
                 Admission::Cached(Err(failure)) => {
-                    any_payment |= failure.possible;
-                    if !failure.advance {
+                    any_payment |= failure.exchange.may_have_charged;
+                    if !failure.exchange.advance {
                         return Some(Err(failure.error(any_payment)));
                     }
                     last = failure;
@@ -547,8 +546,8 @@ impl Prepared {
                     return checked_cached(response, entry, limit, setting, any_payment);
                 }
                 Err(failure) => {
-                    any_payment |= failure.possible;
-                    if !failure.advance {
+                    any_payment |= failure.exchange.may_have_charged;
+                    if !failure.exchange.advance {
                         return Err(failure.error(any_payment));
                     }
                     if cache.is_some() && index + 1 < self.entries.len() {
@@ -556,18 +555,18 @@ impl Prepared {
                             relay_format = label(entry.format),
                             relay_position = entry.position + 1,
                             failure_location = failure.location,
-                            reason = failure.reason,
+                            reason = failure.exchange.cause.code(),
                             cause = RelayFailure {
-                                reason: failure.reason,
-                                status: failure.status
+                                reason: failure.exchange.cause.code(),
+                                status: failure.exchange.status
                             }
                             .explanation(),
-                            http_status = failure.status,
+                            http_status = failure.exchange.status,
                             possible_submission = any_payment,
                             "Configured paid relay could not provide a usable catalog; continuing through the remaining configured relays"
                         );
                     }
-                    pending_delay = later_delay(pending_delay, failure.retry_after);
+                    pending_delay = later_delay(pending_delay, failure.exchange.retry_after);
                     last = failure;
                 }
             }
@@ -609,8 +608,9 @@ fn checked_cached(
             limit,
         };
         rejected.warn();
-        failure.limit = Some(rejected);
-        failure.response = Some(crate::payment::ResponseFacts {
+        failure.exchange.cause = Cause::Limit(rejected);
+        failure.exchange.attribution = Attribution::RelayTarget;
+        failure.exchange.response = Some(crate::payment::ResponseFacts {
             provider: response.provider_status,
             destination: StatusCode::from_u16(response.status).ok(),
             unsigned_target: true,
@@ -648,7 +648,7 @@ impl Entry {
             "Requesting the target response from a configured paid relay"
         );
         let result = scoped
-            .execute_response_scoped_status(
+            .execute_relay(
                 RoutedRequest {
                     json_media_type: None,
                     headers: Default::default(),
@@ -658,38 +658,23 @@ impl Entry {
                     body: Some(body),
                 },
                 &progress,
-                None,
             )
             .await;
         let possible = progress.possible();
-        let (output, provider_status) = result.map_err(|error| {
-            let typed = error.downcast_ref::<Failure>();
-            let cause = typed.map(|f| &f.error).unwrap_or(&error);
-            let http = cause.downcast_ref::<crate::payment::HttpFailure>();
-            let safe = RelayFailure::from_error(cause);
-            let mut failure = TargetFailure::new(safe.reason, safe.status, false)
-                .at_relay(self, "relay service request");
-            if let Some(limit) = cause.downcast_ref::<crate::limits::DownloadLimit>() {
+        let (output, provider_status, phase) = result.map_err(|exchange| {
+            let mut failure =
+                TargetFailure::from_exchange(exchange).at_relay(self, "relay service request");
+            if let Cause::Limit(_) = exchange.cause {
                 failure.location = "local response policy";
-                failure.limit = Some(*limit);
             }
-            failure.possible = possible;
-            failure.response = crate::payment::ResponseFacts::from_error(cause);
-            failure.advance = typed.is_some_and(|f| f.fallback)
-                || cause
-                    .downcast_ref::<reqwest::Error>()
-                    .is_some_and(crate::network::eligible_retry_transport)
-                || http.is_some()
-                || cause.is::<crate::payment::IncompleteResponse>();
-            failure.retry_after = typed.and_then(|f| f.retry_after);
             tracing::debug!(
                 relay_format = label(self.format),
                 relay_position = self.position + 1,
                 failure_location = failure.location,
-                reason = safe.reason,
-                http_status = safe.status,
+                reason = failure.exchange.cause.code(),
+                http_status = failure.exchange.status,
                 possible_submission = possible,
-                advance_permitted = failure.advance,
+                advance_permitted = failure.exchange.advance,
                 elapsed_seconds = started.elapsed().as_secs_f64(),
                 max_response_bytes = outer_limit.unwrap_or(self.cfg.max_response_bytes),
                 read_timeout_seconds = crate::network::global()
@@ -697,7 +682,6 @@ impl Entry {
                     .as_secs_f64(),
                 "Configured relay request failed"
             );
-            failure.definitive = !possible;
             failure
         })?;
         let response = self
@@ -714,22 +698,26 @@ impl Entry {
                 } else {
                     ("invalid_relay_envelope", "relay response validation")
                 };
-                let mut failure = TargetFailure::new(reason, None, !local).at_relay(self, location);
-                failure.possible = possible;
-                failure.response = provider_status.map(crate::payment::ResponseFacts::provider);
-                failure.limit = error
-                    .downcast_ref::<crate::limits::DownloadLimit>()
-                    .copied();
+                let mut failure = TargetFailure::new(reason, None, !local)
+                    .at_relay(self, location)
+                    .submitted(phase, possible, attributable || local || !possible);
+                if attributable {
+                    failure.exchange.attribution = Attribution::RelayTarget;
+                }
+                failure.exchange.response =
+                    provider_status.map(crate::payment::ResponseFacts::provider);
+                if let Some(limit) = error.downcast_ref::<crate::limits::DownloadLimit>() {
+                    failure.exchange.cause = Cause::Limit(*limit);
+                }
                 tracing::debug!(
                     relay_format = label(self.format),
                     relay_position = self.position + 1,
                     failure_location = failure.location,
-                    reason = failure.reason,
+                    reason = failure.exchange.cause.code(),
                     possible_submission = possible,
-                    advance_permitted = failure.advance,
+                    advance_permitted = failure.exchange.advance,
                     "Configured paid relay response could not be used"
                 );
-                failure.definitive = attributable || local || !possible;
                 failure
             })?;
         // Refine only accepted complete responses: incomplete delivery must
@@ -771,15 +759,16 @@ impl Entry {
                     Decision::Accept => unreachable!(),
                 };
                 let mut failure = TargetFailure::new(reason, Some(response.status), advance)
-                    .at_relay(self, "target response reported by relay");
-                failure.possible = possible;
-                failure.response = Some(crate::payment::ResponseFacts {
+                    .at_relay(self, "target response reported by relay")
+                    .submitted(phase, possible, true);
+                failure.exchange.attribution = Attribution::RelayTarget;
+                failure.exchange.response = Some(crate::payment::ResponseFacts {
                     provider: provider_status,
                     destination: StatusCode::from_u16(response.status).ok(),
                     unsigned_target: true,
                     ..Default::default()
                 });
-                failure.retry_after = crate::network::parse_retry_after(
+                failure.exchange.retry_after = crate::network::parse_retry_after(
                     StatusCode::from_u16(response.status).expect("adapter validated HTTP status"),
                     &response.headers,
                 )
@@ -875,7 +864,7 @@ impl<'a> StaticRequest<'a> {
                     // An uncertain accepted failure retains its existing no-repeat authority.
                     match outcome {
                         Ok(response) => self.after.is_none_or(|at| response.received >= at),
-                        Err(failure) => self.after.is_none() || !failure.definitive,
+                        Err(failure) => self.after.is_none() || !failure.exchange.definitive,
                     }
                 })
                 .cloned()

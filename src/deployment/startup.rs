@@ -61,7 +61,7 @@ impl DeferredDocument {
                     }
                     catalog::CatalogLoad::RelayPending(pending) => PreparedDocument::Relay(pending),
                 })
-                .map_err(|error| SharedFailure(Arc::new(error)))
+                .map_err(SharedFailure::capture)
             })
             .await;
         match prepared {
@@ -148,29 +148,44 @@ impl PendingSource {
     }
 }
 
-// Preserve the original typed failure across aliases without a second request.
+// Alias waiters share only the safe diagnostic and the original warm-up decision.
 #[derive(Clone, Debug)]
-struct SharedFailure(Arc<anyhow::Error>);
+struct SharedFailure {
+    diagnostic: catalog::diagnostics::Failure,
+    exchange: crate::payment::error::ExchangeError,
+    remote: bool,
+}
+impl SharedFailure {
+    fn capture(error: anyhow::Error) -> Self {
+        Self {
+            remote: warm_remote_failure(&error),
+            exchange: crate::payment::error::ExchangeError::capture(&error),
+            diagnostic: catalog::diagnostics::Failure::from_error(&error, "acquisition"),
+        }
+    }
+}
 impl std::fmt::Display for SharedFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.0, f)
+        match self.exchange.cause {
+            crate::payment::error::Cause::Limit(limit) => write!(f, "{limit}")?,
+            _ => f.write_str(self.diagnostic.reason)?,
+        }
+        if self.exchange.may_have_charged {
+            write!(f, ". {}", self.exchange)?;
+        }
+        Ok(())
     }
 }
-impl std::error::Error for SharedFailure {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.0.as_ref().as_ref())
-    }
-}
+impl std::error::Error for SharedFailure {}
 
-// Shared downloads preserve the typed cause behind Arc; never display its prose.
 pub(super) fn catalog_failure(
-    mut error: &anyhow::Error,
+    error: &anyhow::Error,
     stage: &'static str,
 ) -> catalog::diagnostics::Failure {
-    while let Some(shared) = error.downcast_ref::<SharedFailure>() {
-        error = shared.0.as_ref();
+    match error.downcast_ref::<SharedFailure>() {
+        Some(shared) => shared.diagnostic,
+        None => catalog::diagnostics::Failure::from_error(error, stage),
     }
-    catalog::diagnostics::Failure::from_error(error, stage)
 }
 #[derive(Clone, Debug)]
 enum Download {
@@ -363,7 +378,7 @@ impl Downloads {
                     )
                     .await
                     .map(|document| Download::Ready(Arc::new(document)))
-                    .map_err(|error| SharedFailure(Arc::new(error)))
+                    .map_err(SharedFailure::capture)
                 }
             })
             .await
@@ -1132,9 +1147,9 @@ fn report_warming_progress(
     );
 }
 
-fn warm_remote_failure(mut error: &anyhow::Error) -> bool {
-    while let Some(shared) = error.downcast_ref::<SharedFailure>() {
-        error = shared.0.as_ref();
+fn warm_remote_failure(error: &anyhow::Error) -> bool {
+    if let Some(shared) = error.downcast_ref::<SharedFailure>() {
+        return shared.remote;
     }
     let local_configuration = error
         .downcast_ref::<catalog::LoadStage>()
@@ -1377,10 +1392,11 @@ mod deferred_tests {
                 .unwrap(),
         );
         let error = response.error_for_status().unwrap_err();
-        let shared = SharedFailure(Arc::new(
-            anyhow::Error::new(error).context(catalog::LoadStage::Headers),
-        ));
+        let shared =
+            SharedFailure::capture(anyhow::Error::new(error).context(catalog::LoadStage::Headers));
+        assert!(!format!("{shared:?}").contains("private upstream prose"));
         let error = anyhow::Error::new(shared).context("private source context");
+        assert!(warm_remote_failure(&error));
         let failure = catalog_failure(&error, "fetch_parse");
         assert_eq!(failure.stage, "headers");
         assert_eq!(failure.http_status, Some(503));
@@ -1389,9 +1405,9 @@ mod deferred_tests {
             "The catalog server returned an unsuccessful HTTP status"
         );
 
-        let error = anyhow::Error::new(SharedFailure(Arc::new(
+        let error = anyhow::Error::new(SharedFailure::capture(
             anyhow::anyhow!("private malformed body").context(catalog::LoadStage::Parse),
-        )));
+        ));
         assert_eq!(
             catalog_failure(&error, "fetch_parse").reason,
             "The catalog document is not valid JSON"
