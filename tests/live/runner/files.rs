@@ -105,14 +105,11 @@ impl Executable {
     pub fn checked_for(
         &self,
         (stop, deadline): (&tokio_util::sync::CancellationToken, tokio::time::Instant),
-    ) -> Result<(&Path, std::time::Duration)> {
+    ) -> Result<&Path> {
         let path = self.checked()?;
         ensure!(!stop.is_cancelled(), "child launch cancelled");
-        let remaining = deadline
-            .checked_duration_since(tokio::time::Instant::now())
-            .filter(|d| !d.is_zero())
-            .context("child launch deadline exceeded")?;
-        Ok((path, remaining))
+        ensure!(tokio::time::Instant::now() < deadline, "child launch deadline exceeded");
+        Ok(path)
     }
 }
 

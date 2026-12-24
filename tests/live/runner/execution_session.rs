@@ -184,7 +184,7 @@ impl Launcher<'_> {
         if let Some(previous) = previous {
             unchanged_authority(previous, &binding)?;
         }
-        let (binary, _) = bundle.binary.checked_for(window)?;
+        let binary = bundle.binary.checked_for(window)?;
         ensure!(
             now()? < self.expires_at,
             "application authority expired before publication"
