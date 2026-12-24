@@ -310,17 +310,7 @@ async fn execute(command: Command) -> Result<u8> {
                 let id = run
                     .as_deref()
                     .ok_or_else(|| anyhow::anyhow!("eligibility requires one --run"))?;
-                let unstarted = registry.require_unstarted(id).is_ok();
-                report["eligibility"] = match registry.manifest(id).and_then(|manifest| {
-                    resumption::inspect(&manifest, &report, u64::try_from(now)?)
-                }) {
-                    Ok(windows) => {
-                        serde_json::json!({"status":"observed","run_unstarted":unstarted,"execution_authorized":false,"windows":windows})
-                    }
-                    Err(error) => {
-                        serde_json::json!({"status":"refused","run_unstarted":unstarted,"execution_authorized":false,"reason":error.to_string()})
-                    }
-                };
+                report["eligibility"]=eligibility_status(&registry,id,now);
             }
             let bytes = match format {
                 reporting::Format::Json => serde_json::to_vec_pretty(&report)?,
@@ -356,4 +346,30 @@ async fn execute(command: Command) -> Result<u8> {
         }
     }
     Ok(0)
+}
+
+fn print_run(registry:&registry::Registry,run:&str,now:i64)->anyhow::Result<()> {
+    println!("{}",serde_json::to_string_pretty(&registry.report(Some(run),now)?)?);
+    Ok(())
+}
+fn publish_result(registry:&registry::Registry,run:&str,now:i64,directory:&std::path::Path,cover:serde_json::Value,application:Option<&serde_json::Value>)->anyhow::Result<()> {
+    let mut report=registry.report(Some(run),now)?;
+    report["cover_evidence"]=cover;
+    report["application_evidence"]=application.cloned().unwrap_or_else(||serde_json::json!({"status":"invalid_or_incomplete"}));
+    files::publish(&directory.join("results.json"),&serde_json::to_vec_pretty(&report)?)?;
+    Ok(())
+}
+
+fn eligibility_status(registry:&registry::Registry,id:&str,now:i64)->serde_json::Value{
+                let unstarted = registry.require_unstarted(id).is_ok();
+                match registry.manifest(id).and_then(|manifest| {
+                    resumption::inspect(&manifest, &registry.projection(&manifest,true)?.evidence, u64::try_from(now)?)
+                }) {
+                    Ok(windows) => {
+                        serde_json::json!({"status":"observed","run_unstarted":unstarted,"execution_authorized":false,"windows":windows})
+                    }
+                    Err(error) => {
+                        serde_json::json!({"status":"refused","run_unstarted":unstarted,"execution_authorized":false,"reason":error.to_string()})
+                    }
+                }
 }

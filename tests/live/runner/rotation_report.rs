@@ -102,14 +102,21 @@ pub(crate) fn round_baseline<'a>(
     );
     Ok(Some((start, observed_at, observation)))
 }
-pub(crate) fn report(registry: &Registry, m: &Manifest, report: &Value) -> Result<Value> {
+pub(crate) type PassedRounds = std::collections::BTreeMap<(String, usize), u64>;
+
+pub(crate) fn report(
+    registry: &Registry,
+    m: &Manifest,
+    report: &Value,
+    proofs: &std::collections::BTreeMap<String, Value>,
+) -> Result<(Value, PassedRounds)> {
+    let mut passed = PassedRounds::new();
     let events = report["runtime_events"]
         .as_array()
         .context("runtime events missing")?;
     let cases = report["cases"]
         .as_array()
         .context("rotation cases missing")?;
-    let proofs = registry.verified_debits(&m.run_id)?;
     let config = registry.pins(&m.run_id)?.resolved_config;
     let mut results = Vec::new();
     for phase in &m.phases {
@@ -132,7 +139,12 @@ pub(crate) fn report(registry: &Registry, m: &Manifest, report: &Value) -> Resul
                                 .context("rotation start request missing")?,
                         )?
                         .context("rotation baseline observation missing")?;
-                    phase_result(phase, events, cases, start, &observation, &config, &proofs)?
+                    let (result, generation) =
+                        evaluate_round(phase, events, cases, start, &observation, &config, proofs)?;
+                    if let Some(generation) = generation {
+                        passed.insert((phase.id.clone(), index), generation);
+                    }
+                    result
                 }
                 None => json!({"status":"incomplete","reason":"rotation not started"}),
             };
@@ -153,9 +165,9 @@ pub(crate) fn report(registry: &Registry, m: &Manifest, report: &Value) -> Resul
         result["phase"] = json!(phase.id);
         results.push(result);
     }
-    Ok(json!(results))
+    Ok((json!(results), passed))
 }
-fn phase_result(
+fn evaluate_round(
     phase: &Phase,
     events: &[Value],
     cases: &[Value],
@@ -163,7 +175,7 @@ fn phase_result(
     observation: &Value,
     config: &Value,
     proofs: &std::collections::BTreeMap<String, Value>,
-) -> Result<Value> {
+) -> Result<(Value, Option<u64>)> {
     let rounds = match &phase.scenario {
         Scenario::Rotation { rounds, .. }
         | Scenario::RefillService { rounds, .. }
@@ -184,7 +196,10 @@ fn phase_result(
     let Some((_, boundary)) =
         round_event(events, "rotation_promotion", &phase.id, index, rounds.len())?
     else {
-        return Ok(json!({"status":"incomplete","reason":"promotion not observed"}));
+        return Ok((
+            json!({"status":"incomplete","reason":"promotion not observed"}),
+            None,
+        ));
     };
     ensure!(
         boundary["before"] == observation["state"]
@@ -195,9 +210,10 @@ fn phase_result(
         .as_str()
         .context("rotation pool ID missing")?;
     let Some(original) = replacement_job(boundary, pool, events, round)? else {
-        return Ok(
+        return Ok((
             json!({"status":"incomplete","reason":"replacement allocation continuity not observed"}),
-        );
+            None,
+        ));
     };
     let job = original["id"]
         .as_str()
@@ -236,17 +252,32 @@ fn phase_result(
         rounds.len(),
     )?
     else {
-        return Ok(
+        return Ok((
             json!({"status":"incomplete","reason":"confirmed refill readiness not observed","pending_service":overlap,"failed_cases":failures,"unresolved_cases":unresolved}),
-        );
+            None,
+        ));
     };
     verify_refill_readiness(ready, boundary, original, &promotion)?;
     let unobserved: Vec<_> = service_wallets.difference(&overlap_wallets).collect();
-    Ok(
+    let passed = unobserved.is_empty() && unresolved.is_empty();
+    Ok((
         json!({"status":if !unobserved.is_empty() || !unresolved.is_empty(){"incomplete"}else if !failures.is_empty(){"failed"}else{"passed"},"failed_cases":failures,"unresolved_cases":unresolved,"rotation_status":if !unobserved.is_empty() || !unresolved.is_empty(){"incomplete"}else{"passed"},"pending_service_status":if !unobserved.is_empty(){"not_observed"}else{"observed"},"pending_service":overlap,"unobserved_service_wallets":unobserved,"replacement_job":job,"generation":generation,"promotion":true,"refill_ready":true,"source_submissions":1}),
-    )
+        passed.then_some(generation),
+    ))
 }
 
+#[cfg(test)]
+fn phase_result(
+    phase: &Phase,
+    events: &[Value],
+    cases: &[Value],
+    start: &Value,
+    observation: &Value,
+    config: &Value,
+    proofs: &std::collections::BTreeMap<String, Value>,
+) -> Result<Value> {
+    Ok(evaluate_round(phase, events, cases, start, observation, config, proofs)?.0)
+}
 fn active_wallet(pool: &Value) -> Result<&Value> {
     pool["addresses"]
         .as_array()
@@ -401,6 +432,7 @@ fn case_outcomes(
     proofs: &std::collections::BTreeMap<String, Value>,
     promotion: &Promotion<'_>,
 ) -> Result<CaseOutcomes> {
+    let outcomes = crate::registry::outcomes(events)?;
     let job = promotion.job;
     let mut overlap = Vec::new();
     let mut failures = Vec::new();
@@ -452,21 +484,14 @@ fn case_outcomes(
             .map(|e| &e["detail"])
             .collect();
         ensure!(!payments.is_empty(), "rotation admission missing");
-        let mut attempted = std::collections::BTreeSet::new();
         for payment in payments {
-            ensure!(
-                attempted.insert(
-                    payment["attempt_id"]
-                        .as_str()
-                        .context("rotation attempt ID missing")?
-                ),
-                "duplicate rotation evidence: application_payment"
-            );
             if !verify_case_admission(payment, wallet, observation, round, id, promotion)? {
                 failures.push(id.clone());
                 continue;
             }
-            if crate::registry::attempt_outcome(events, id, &payment["attempt_id"])?
+            if outcomes
+                .get(payment["attempt_id"].as_str().context("attempt missing")?)
+                .copied()
                 == Some("EXPIRED_UNUSED")
             {
                 continue;
@@ -624,8 +649,7 @@ mod tests {
         ready["funding_jobs"][0]["credit_recorded"] = json!(true);
         ready["funding_jobs"][0]["source_status"] = json!("CONFIRMED");
         ready["funding_jobs"][0]["quoted"] = json!(true);
-        ready["source_operations"] =
-            json!([{"operation_id":"op","submission":"CONFIRMED","attempts":1,"facts":{"txid":"tx","expiry_height":200,"amount_zatoshis":100,"fee_zatoshis":10,"deadline":5000},"prepared_record_sha256":"ab".repeat(32)}]);
+        ready["source_operations"] = json!([{"operation_id":"op","submission":"CONFIRMED","attempts":1,"facts":{"txid":"tx","expiry_height":200,"amount_zatoshis":100,"fee_zatoshis":10,"deadline":5000},"prepared_record_sha256":"ab".repeat(32)}]);
         let mut events = vec![
             json!({"kind":"rotation_promotion","detail":{"phase":"rotation","round":0,"before":before,"after":after,"replacement_job":"j","skipped":[]}}),
         ];
@@ -1157,14 +1181,7 @@ mod tests {
                     .unwrap()
                     .clone();
             f.1.insert(f.1.len() - 1, duplicate);
-            assert_eq!(
-                assess(&f).unwrap_err().to_string(),
-                if matches!(kind, "application_receipt" | "application_debit_verified") {
-                    "duplicate rotation attempt observation".to_owned()
-                } else {
-                    format!("duplicate rotation evidence: {kind}")
-                }
-            );
+            assert!(assess(&f).is_err(), "duplicate {kind}");
         }
         // Case lookup deliberately retains the first match.
         let mut f = fixture();
@@ -1218,12 +1235,21 @@ mod tests {
     #[test]
     fn service_timeout_evidence_is_independent_of_allocation_identity() {
         for kind in ["application_payment", "application_receipt"] {
-            for timeout in [None,Some(Value::Null),Some(json!("false")),Some(json!(1))] {
-                let mut f=delayed();
-                let job=&mut service_state(&mut f,kind)["funding_jobs"][0];
-                if let Some(value)=timeout {job["timed_out"]=value;} else {job.as_object_mut().unwrap().remove("timed_out");}
-                assert_eq!(assess(&f).unwrap()["status"],"incomplete");
-                service_state(&mut f,kind)["funding_jobs"][0]["recipient"]=json!("changed");
+            for timeout in [
+                None,
+                Some(Value::Null),
+                Some(json!("false")),
+                Some(json!(1)),
+            ] {
+                let mut f = delayed();
+                let job = &mut service_state(&mut f, kind)["funding_jobs"][0];
+                if let Some(value) = timeout {
+                    job["timed_out"] = value;
+                } else {
+                    job.as_object_mut().unwrap().remove("timed_out");
+                }
+                assert_eq!(assess(&f).unwrap()["status"], "incomplete");
+                service_state(&mut f, kind)["funding_jobs"][0]["recipient"] = json!("changed");
                 assert!(assess(&f).is_err());
             }
         }

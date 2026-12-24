@@ -101,14 +101,14 @@ impl Registry {
             .filter(|id| !finished.contains_key(*id))
             .collect();
         let payments = self.payment_evidence(run, &claims)?;
-        let payment_attempts=payments.len();
+        let payment_attempts = payments.len();
         let receipts = self.receipt_evidence(run, &payments)?;
         let debits = self.verified_debits(run)?;
         Ok(
             json!({"verified_debits":debits,"seller_receipts":receipts,"claims":claims.len(),"finished":finished.len(),"without_completion":pending,"payment_attempts_correlated":payment_attempts,"scope":"application acceptance/completion, versioned admission-intent correlation and canonical receipt debit proofs; intent alone does not prove financial commit, settlement or Tor isolation"}),
         )
     }
-    fn receipt_evidence(&self, run: &str, payments:&BTreeMap<String,Value>) -> Result<Value> {
+    fn receipt_evidence(&self, run: &str, payments: &BTreeMap<String, Value>) -> Result<Value> {
         let mut query = self.db.prepare("SELECT detail FROM events WHERE run=?1 AND kind='application_receipt' ORDER BY seq LIMIT 10001")?;
         let rows = query
             .query_map([run], |r| r.get::<_, String>(0))?
@@ -131,7 +131,14 @@ impl Registry {
                 ),
                 "duplicate receipt observation"
             );
-            let payment=payments.get(event["attempt_id"].as_str().context("receipt attempt missing")?).filter(|p|p["case"]==case).context("receipt lacks payment admission")?;
+            let payment = payments
+                .get(
+                    event["attempt_id"]
+                        .as_str()
+                        .context("receipt attempt missing")?,
+                )
+                .filter(|p| p["case"] == case)
+                .context("receipt lacks payment admission")?;
             ensure!(
                 event["session"] == payment["session"]
                     && event["attempt_id"] == payment["attempt_id"],
@@ -155,26 +162,7 @@ impl Registry {
                 "unknown receipt classification"
             );
             if classification == "seller_success" {
-                ensure!(
-                    receipt["network"] == "eip155:8453"
-                        && receipt["transaction"]
-                            .as_str()
-                            .and_then(|s| s.parse::<alloy_primitives::B256>().ok())
-                            .is_some_and(|v| !v.is_zero()),
-                    "invalid successful seller receipt"
-                );
-                if let Some(payer) = receipt.get("payer") {
-                    let payer: alloy_primitives::Address =
-                        payer.as_str().context("receipt payer malformed")?.parse()?;
-                    let admitted: alloy_primitives::Address = payment["address"]
-                        .as_str()
-                        .context("admitted payer missing")?
-                        .parse()?;
-                    ensure!(
-                        payer == admitted,
-                        "seller receipt payer differs from admitted wallet"
-                    );
-                }
+                validate_success(receipt, payment)?;
             }
             *counts.entry(classification.into()).or_default() += 1;
         }
@@ -183,7 +171,11 @@ impl Registry {
             "classifications":counts,"meaning":"seller claims only; transaction receipt and USDC debit still require chain verification"}),
         )
     }
-    fn payment_evidence(&self, run: &str, claims: &BTreeMap<String, Value>) -> Result<BTreeMap<String,Value>> {
+    fn payment_evidence(
+        &self,
+        run: &str,
+        claims: &BTreeMap<String, Value>,
+    ) -> Result<BTreeMap<String, Value>> {
         let m = self.observed_manifest(run)?;
         let mut query = self.db.prepare("SELECT detail FROM events WHERE run=?1 AND kind='application_payment' ORDER BY seq LIMIT 10001")?;
         let rows = query
@@ -240,4 +232,28 @@ impl Registry {
         }
         Ok(attempts)
     }
+}
+
+pub(super) fn validate_success(receipt: &Value, payment: &Value) -> Result<()> {
+    ensure!(
+        receipt["network"] == "eip155:8453"
+            && receipt["transaction"]
+                .as_str()
+                .and_then(|s| s.parse::<alloy_primitives::B256>().ok())
+                .is_some_and(|v| !v.is_zero()),
+        "invalid successful seller receipt"
+    );
+    if let Some(payer) = receipt.get("payer") {
+        let payer: alloy_primitives::Address =
+            payer.as_str().context("receipt payer malformed")?.parse()?;
+        let admitted: alloy_primitives::Address = payment["address"]
+            .as_str()
+            .context("admitted payer missing")?
+            .parse()?;
+        ensure!(
+            payer == admitted,
+            "seller receipt payer differs from admitted wallet"
+        );
+    }
+    Ok(())
 }

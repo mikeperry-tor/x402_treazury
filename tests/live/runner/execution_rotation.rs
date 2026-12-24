@@ -14,13 +14,16 @@ pub(super) struct Controller {
     job: Option<String>,
     consumed: bool,
     state: PathBuf,
-    treasury_id:String,
+    treasury_id: String,
 }
-pub(super) async fn snapshot(state: &Path,treasury:&str) -> Result<Value> {
+pub(super) async fn snapshot(state: &Path, treasury: &str) -> Result<Value> {
     let state = state.to_owned();
-    let treasury=treasury.to_owned();
+    let treasury = treasury.to_owned();
     let snapshot = tokio::task::spawn_blocking(move || {
-        x402_treazury::rotation::store::qualification_state(&state,x402_treazury::rotation::store::ExpectedIdentity::MustMatch(&treasury))
+        x402_treazury::rotation::store::qualification_state(
+            &state,
+            x402_treazury::rotation::store::ExpectedIdentity::MustMatch(&treasury),
+        )
     })
     .await??;
     Ok(serde_json::to_value(snapshot.lifecycle)?)
@@ -53,6 +56,79 @@ pub(super) async fn tick(
         _ = tokio::time::sleep(Duration::from_millis(500)) => Ok(()),
     }
 }
+fn untouched(registry: &Registry, m: &Manifest, round: &RotationRound) -> Result<bool> {
+    let mut pending = 0;
+    for id in round.depletion_cases.iter().chain(&round.service_cases) {
+        if registry.execution_state(&m.run_id, id)? == "UNATTEMPTED" {
+            pending += 1;
+        }
+    }
+    ensure!(
+        pending == 0 || pending == round.depletion_cases.len() + round.service_cases.len(),
+        "partially dispatched rotation is observation-only; no automatic paid resumption"
+    );
+    Ok(pending != 0)
+}
+
+async fn await_baseline(
+    registry: &Registry,
+    m: &Manifest,
+    phase: &Phase,
+    request: &str,
+    child: &mut Process,
+    deadline: Instant,
+    stop: &CancellationToken,
+) -> Result<Value> {
+    let mut progress = Instant::now() - Duration::from_secs(15);
+    loop {
+        if let Some(observation) = registry.pool_observation(&m.run_id, request)? {
+            return Ok(observation);
+        }
+        if progress.elapsed() >= Duration::from_secs(15) {
+            eprintln!(
+                "qualification phase {} awaiting fresh pool balance and unresolved authorization evidence; no depletion calls dispatched",
+                phase.id
+            );
+            progress = Instant::now();
+        }
+        tick(child, deadline, stop).await?;
+    }
+}
+fn estimate_baseline(
+    observation: &Value,
+    pool: &str,
+    phase: &Phase,
+    round: &RotationRound,
+    prior: Option<u64>,
+) -> Result<(Value, u64)> {
+    let selected = observation["state"]["pools"]
+        .as_array()
+        .context("observed pools missing")?
+        .iter()
+        .find(|p| p["id"] == pool)
+        .context("observed pool missing")?;
+    ensure!(
+        selected["enabled"] == true && selected["inventory_ready"] == true,
+        "rotation requires enabled ready reserve inventory"
+    );
+    let price = crate::manifest::usdc(&round.expected_price_usdc)?.to_string();
+    let estimate = depletion_estimate(observation, &price, round.depletion_cases.len())?;
+    eprintln!(
+        "qualification phase {}: estimated {} depletion calls including promotion trigger, {} atomic USDC at reviewed price; {} explicit calls available",
+        phase.id,
+        estimate["estimated_calls"],
+        estimate["estimated_depletion_fees_atomic"],
+        round.depletion_cases.len()
+    );
+    let generation = estimate["generation"]
+        .as_u64()
+        .context("rotation generation missing")?;
+    ensure!(
+        prior.is_none_or(|expected| expected == generation),
+        "pool generation changed between rotation rounds"
+    );
+    Ok((estimate, generation))
+}
 impl Controller {
     pub(super) async fn start(
         registry: &mut Registry,
@@ -72,24 +148,9 @@ impl Controller {
             .get(round_index)
             .context("rotation round missing")?
             .clone();
-        let round_cases: Vec<_> = round
-            .depletion_cases
-            .iter()
-            .chain(&round.service_cases)
-            .collect();
-        if round_cases.iter().all(|id| {
-            registry
-                .execution_state(&m.run_id, id)
-                .is_ok_and(|s| s != "UNATTEMPTED")
-        }) {
-            return Ok(None); // observation/reporting only; never replay a completed phase
+        if !untouched(registry, m, &round)? {
+            return Ok(None);
         }
-        ensure!(
-            round_cases.iter().all(|id| registry
-                .execution_state(&m.run_id, id)
-                .is_ok_and(|s| s == "UNATTEMPTED")),
-            "partially dispatched rotation is observation-only; no automatic paid resumption"
-        );
         // Service can settle during restart or refill. Refresh the previous
         // round before its report decides whether another round may start.
         if round_index > 0 {
@@ -103,26 +164,24 @@ impl Controller {
             )
             .await?;
         }
-        let report = registry.report(Some(&m.run_id), now()?)?;
+        let projection = registry.projection(m, round_index > 0)?;
+        let readiness = projection
+            .phases
+            .get(&phase.id)
+            .context("rotation phase missing")?;
         ensure!(
-            !report["runtime_events"]
-                .as_array()
-                .context("runtime events missing")?
-                .iter()
-                .any(|e| e["kind"] == "rotation_started"
-                    && e["detail"]["phase"] == phase.id
-                    && e["detail"]
-                        .get("round")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0)
-                        == round_index as u64),
+            !readiness
+                .rounds
+                .get(&round_index)
+                .is_some_and(|r| r.started),
             "rotation already started; retain observations rather than create another baseline"
         );
         #[cfg(test)]
         if super::orchestration_tests::active() {
             super::orchestration_tests::start_round(round_index, deadline, child, stop)?;
             return Ok(Some(Self {
-                phase: phase.clone(),treasury_id:m.treasury_id.clone(),
+                phase: phase.clone(),
+                treasury_id: m.treasury_id.clone(),
                 round,
                 round_index,
                 before: json!({}),
@@ -133,30 +192,13 @@ impl Controller {
                 state: PathBuf::new(),
             }));
         }
-        let prior = if round_index > 0 {
-            let phase_report = report["rotation"]
-                .as_array()
-                .context("rotation reports missing")?
-                .iter()
-                .find(|r| r["phase"] == phase.id)
-                .context("prior rotation report missing")?;
-            let previous = phase_report["rounds"]
-                .get(round_index - 1)
-                .context("prior rotation round report missing")?;
-            ensure!(
-                previous["rotation_status"] == "passed",
-                "preceding rotation must have verified service and ready refill before next round"
-            );
-            Some(
-                previous["generation"]
-                    .as_u64()
-                    .context("previous promoted generation missing")?,
-            )
-        } else {
-            None
-        };
+        let prior=round_index.checked_sub(1).map(|index|{
+            let previous=readiness.rounds.get(&index).context("prior rotation missing")?;
+            previous.generation.context("preceding rotation must have verified service and ready refill before next round")
+        }).transpose()?;
+        drop(projection);
         let state = config_state(&registry.pins(&m.run_id)?.resolved_config)?;
-        let initial = snapshot(&state,&m.treasury_id).await?;
+        let initial = snapshot(&state, &m.treasury_id).await?;
         let pool = initial["pools"]
             .as_array()
             .context("rotation pools missing")?
@@ -167,54 +209,18 @@ impl Controller {
             .context("rotation pool ID missing")?
             .to_owned();
         let request = registry.request_pool_observation(&m.run_id, &pool, &round.pool, now()?)?;
-        let mut progress = Instant::now() - Duration::from_secs(15);
-        let observation = loop {
-            if let Some(observation) = registry.pool_observation(&m.run_id, &request)? {
-                break observation;
-            }
-            if progress.elapsed() >= Duration::from_secs(15) {
-                eprintln!(
-                    "qualification phase {} awaiting fresh pool balance and unresolved authorization evidence; no depletion calls dispatched",
-                    phase.id
-                );
-                progress = Instant::now();
-            }
-            tick(child, deadline, stop).await?;
-        };
-        let selected = observation["state"]["pools"]
-            .as_array()
-            .context("observed pools missing")?
-            .iter()
-            .find(|p| p["id"] == pool)
-            .context("observed pool missing")?;
-        ensure!(
-            selected["enabled"] == true && selected["inventory_ready"] == true,
-            "rotation requires enabled ready reserve inventory"
-        );
-        let price = crate::manifest::usdc(&round.expected_price_usdc)?.to_string();
-        let estimate = depletion_estimate(&observation, &price, round.depletion_cases.len())?;
-        eprintln!(
-            "qualification phase {}: estimated {} depletion calls including promotion trigger, {} atomic USDC at reviewed price; {} explicit calls available",
-            phase.id,
-            estimate["estimated_calls"],
-            estimate["estimated_depletion_fees_atomic"],
-            round.depletion_cases.len()
-        );
+        let observation =
+            await_baseline(registry, m, phase, &request, child, deadline, stop).await?;
+        let (estimate, generation) = estimate_baseline(&observation, &pool, phase, &round, prior)?;
         registry.event(
             &m.run_id,
             "rotation_started",
             &json!({"phase":phase.id,"round":round_index,"request":request,"estimate":estimate}),
             now()?,
         )?;
-        let generation = estimate["generation"]
-            .as_u64()
-            .context("rotation generation missing")?;
-        ensure!(
-            prior.is_none_or(|expected| expected == generation),
-            "pool generation changed between rotation rounds"
-        );
         Ok(Some(Self {
-            phase: phase.clone(),treasury_id:m.treasury_id.clone(),
+            phase: phase.clone(),
+            treasury_id: m.treasury_id.clone(),
             round,
             round_index,
             before: observation["state"].clone(),
@@ -236,7 +242,7 @@ impl Controller {
             "restart requires observed reserve consumption"
         );
         loop {
-            let state = snapshot(&self.state,&self.treasury_id).await?;
+            let state = snapshot(&self.state, &self.treasury_id).await?;
             if let Some(job) = x402_treazury::qualification::lifecycle::consumed_reserve(
                 &self.before,
                 &state,
@@ -291,7 +297,7 @@ impl Controller {
             self.consumed = true;
             return Ok(());
         }
-        let after = snapshot(&self.state,&self.treasury_id).await?;
+        let after = snapshot(&self.state, &self.treasury_id).await?;
         let changed = self.payer_changed(&after)?;
         if self.consumed {
             let observed = x402_treazury::qualification::lifecycle::consumed_reserve(
@@ -356,7 +362,7 @@ impl Controller {
         }
         let mut progress = Instant::now() - Duration::from_secs(15);
         loop {
-            let state = snapshot(&self.state,&self.treasury_id).await?;
+            let state = snapshot(&self.state, &self.treasury_id).await?;
             let Some(job) = x402_treazury::qualification::lifecycle::consumed_reserve(
                 &self.before,
                 &state,
@@ -396,7 +402,8 @@ mod tests {
     fn dispatch_switches_from_depletion_to_separate_service_without_extra_calls() {
         let phase = crate::tests::manifest().phases.remove(0);
         let mut controller = Controller {
-            treasury_id:crate::tests::manifest().treasury_id,phase,
+            treasury_id: crate::tests::manifest().treasury_id,
+            phase,
             round: RotationRound {
                 pool: "pool".into(),
                 expected_price_usdc: "0.01".into(),
