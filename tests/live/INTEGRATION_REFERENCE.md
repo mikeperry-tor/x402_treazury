@@ -657,6 +657,13 @@ target/release/examples/live_integration reconcile-receipts \
   --evidence-dir /private/new-receipt-dir
 ```
 
+The supervisor sends the ordered RPC URLs and a random nonce through
+the observer's private stdin pipe. The observer checks their digest against
+the version 2 task before network access. The task stores only the digest
+for these inputs. The audit records destination hosts and ports. Keep
+older version 1 task files private because they can contain RPC credentials
+in URL paths and queries. Rotate credentials if those files were shared.
+
 ## Shielded-refund evidence and qualification
 
 Before authorizing any live Zcash scan or controlled refund experiment:
