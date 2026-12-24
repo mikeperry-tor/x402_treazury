@@ -190,7 +190,7 @@ local USD conversion-overhead gate:
   and `funding_assessment` severity levels and fields live in
   [diagnostic context](development.md#diagnostic-context).
 - **Structured sync errors:** Interruption reports include `category`, fixed
-  `reason`, numeric `grpc_code` and `grpc_status` (for example, code `4`
+  `reason`, numeric `grpc_code`, and `grpc_status` (for example, code `4`
   `DeadlineExceeded` vs. code `14` `Unavailable`), and on shard-tree errors the
   exact variant (`shard_root_conflict`, `shard_checkpoint_pruned`,
   `shard_checkpoint_out_of_order`, `shard_tree_incomplete`), `pool` (`sapling`,
@@ -423,10 +423,10 @@ groups).
   Settlement receipts (`PAYMENT-RESPONSE` and `X-PAYMENT-RESPONSE`) take
   precedence over simultaneous challenges. The client does not retry if a
   protocol header repeats or the record used for the decision contains
-  duplicate JSON keys. Other methods still request balance reconciliation
-  after a recognized rejection.
-  Other HTTP errors, transport errors, malformed replies, and
-  successful responses never trigger another wallet attempt.
+  duplicate JSON keys. For methods outside the retry policy, a recognized
+  rejection still requests balance reconciliation. No wallet retry follows
+  a different HTTP error, a transport error, a malformed reply, or a
+  successful response.
 - **Upstream JSON:** Base RPC and NEAR Intents responses with duplicate
   object keys or numbers that lose precision on decoding cannot supply
   balance evidence, quote terms, or bridge minimums.

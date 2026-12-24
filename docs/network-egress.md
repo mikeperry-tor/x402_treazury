@@ -12,15 +12,9 @@ bounds.
 
 ## Network policy and client pooling
 
-- **Policy resolution:** Commands use the deployment's `[network]` table unless
-  `--network-config FILE` replaces it whole (omitted fields take network
-  defaults). If `--network-config` also contains `[relay_fallback]`, it
-  replaces the deployment's relay table; otherwise the deployment's relay table
-  is preserved. Standalone provider, wallet, and diagnostic commands accept
-  `--network-config` without loading relay providers.
-  [Local wallet commands](wallet-cli.md#one-configuration-for-wallet-commands)
-  ignore the override. Supervised qualification
-  rejects `--network-config` and requires policy inside its pinned deployment.
+- **Policy resolution:** See [configuration file roles](configuration.md#configuration-file-roles)
+  for network and relay overrides and [wallet commands](wallet-cli.md#one-configuration-for-wallet-commands)
+  for local and online behavior.
 - **Base RPC privacy in direct mode:** Direct Base RPC reads expose your public
   IP alongside queried wallet addresses, so direct serving logs a warning. Tor
   mode suppresses that warning (RPC providers still see queried wallet
@@ -148,7 +142,9 @@ followed by ordered paid relay fallback (`[relay_fallback.relays]` `GET`,
   its status and recognized error category. A destination policy rejection
   prevents a catalog refresh even if the origin returned a removal status.
   A relay service HTTP error (including a final `402`), an eligible transport
-  failure before headers or a malformed envelope advances to the next entry.
+  failure, or a malformed envelope advances to the next entry. Eligible
+  transport failures include interrupted relay response bodies after headers
+  arrive. Advancing to another relay does not authorize a target retry.
   A local payment refusal stops traversal, including when no eligible
   managed wallet remains. Receiving a challenge alone cannot override that
   refusal.
