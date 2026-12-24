@@ -445,6 +445,7 @@ async fn claim_with(
             params![work.binding.run, serde_json::to_string(&detail)?, at],
         )
         .context("qualification case already claimed or journal unavailable")?;
+        detail.verify(&tx, &work.binding.run)?;
         tx.commit()?;
         Ok((unsigned, Arc::new(detail)))
     })

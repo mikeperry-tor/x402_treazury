@@ -148,18 +148,24 @@ pub struct ApplicationClaim {
     pub started_micros: u64,
 }
 
-impl PaymentContext {
-    fn require_claim(&self, db: &Connection) -> Result<()> {
+impl ApplicationClaim {
+    pub(super) fn verify(&self, db: &Connection, run: &str) -> Result<()> {
         let mut claims = db.prepare(&format!(
             "SELECT {} FROM events WHERE run=?1 AND kind='application_claim' ORDER BY seq",
             document_column("detail")
         ))?;
         let mut matched = false;
-        for raw in claims.query_map([&self.guard.binding.run], |row| row_document(row, 0))? {
-            let claim: ApplicationClaim = crate::config_io::parse_json(raw?.as_bytes())?;
-            if claim.case == self.claim.case {
+        for raw in claims.query_map([run], |row| row_document(row, 0))? {
+            let raw = raw?;
+            // Serde also accepts positional arrays, which have no SQLite $.case key.
+            ensure!(
+                raw.trim_ascii_start().starts_with('{'),
+                "expected an application claim object"
+            );
+            let claim: ApplicationClaim = crate::config_io::parse_json(raw.as_bytes())?;
+            if claim.case == self.case {
                 ensure!(
-                    !matched && &claim == self.claim.as_ref(),
+                    !matched && &claim == self,
                     "ambiguous or mismatched application claim"
                 );
                 matched = true;
@@ -167,6 +173,12 @@ impl PaymentContext {
         }
         ensure!(matched, "missing application claim");
         Ok(())
+    }
+}
+
+impl PaymentContext {
+    fn require_claim(&self, db: &Connection) -> Result<()> {
+        self.claim.verify(db, &self.guard.binding.run)
     }
 
     /// A new unsigned attempt may itself reach a free handler. Reuse the run's
@@ -421,24 +433,49 @@ mod tests {
     }
     #[tokio::test]
     async fn ambiguous_claim_cannot_admit_payment_retry_or_observations() {
-        let (_dir, guard, db) = fixture(true);
-        let claim = claim(guard).await;
-        db.execute("UPDATE events SET detail=substr(detail,1,length(detail)-1)||',\"session\":\"different\"}' WHERE kind='application_claim'", []).unwrap();
-        claim
-            .invoke(async {
-                let context = payment_context().unwrap().unwrap();
-                assert!(context.check_retry_start().await.is_err());
-                assert!(context.record(&attempt("10000")).is_err());
-                assert!(
-                    record_challenge(&reqwest::header::HeaderMap::new())
-                        .await
-                        .is_err()
-                );
-                assert!(record_help(true, None, None).await.is_err());
-            })
-            .await;
-        let writes:i64=db.query_row("SELECT COUNT(*) FROM events WHERE kind IN ('application_payment','application_challenge','application_help')",[],|r|r.get(0)).unwrap();
-        assert_eq!(writes, 0);
+        for rewrite in [
+            r#"UPDATE events SET detail=substr(detail,1,length(detail)-1)||',"session":"different"}' WHERE kind='application_claim'"#,
+            "UPDATE events SET detail=json_array(detail->>'case',detail->>'session',detail->>'server',detail->>'source',detail->>'tool',detail->>'mode',detail->>'started_micros') WHERE kind='application_claim'",
+        ] {
+            let (_dir, guard, db) = fixture(true);
+            let claim = claim(guard.clone()).await;
+            assert_eq!(db.execute(rewrite, []).unwrap(), 1);
+            assert!(
+                super::super::claim_with(
+                    guard,
+                    "listener",
+                    "read",
+                    &super::super::tests::args(),
+                    &super::super::tests::id()
+                )
+                .await
+                .is_err()
+            );
+            claim
+                .invoke(async {
+                    let context = payment_context().unwrap().unwrap();
+                    assert!(context.check_retry_start().await.is_err());
+                    assert!(context.record(&attempt("10000")).is_err());
+                    assert!(
+                        record_challenge(&reqwest::header::HeaderMap::new())
+                            .await
+                            .is_err()
+                    );
+                    assert!(record_help(true, None, None).await.is_err());
+                })
+                .await;
+            let writes:i64=db.query_row("SELECT COUNT(*) FROM events WHERE kind IN ('application_payment','application_challenge','application_help')",[],|r|r.get(0)).unwrap();
+            assert_eq!(writes, 0);
+            assert_eq!(
+                db.query_row(
+                    "SELECT COUNT(*) FROM events WHERE kind='application_claim'",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+                1
+            );
+        }
     }
 
     #[tokio::test]
