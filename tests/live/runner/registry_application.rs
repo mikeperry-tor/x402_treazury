@@ -3,6 +3,12 @@ use super::*;
 use super::projection::{CaseRow, CurrentEvent, Scope};
 use events::QualificationEvent as Event;
 use std::collections::BTreeMap;
+pub(super) struct Admissions<'a> {
+    claims: BTreeMap<&'a str, &'a events::ApplicationClaim>,
+    pub finished: BTreeMap<&'a str, &'a events::ApplicationFinished>,
+    pub payments: BTreeMap<&'a str, &'a events::ApplicationPayment>,
+}
+
 impl Registry {
     pub fn application_failure(&self, run: &str, case: &str) -> Result<Option<String>> {
         let completion = events::unique(
@@ -31,6 +37,29 @@ impl Registry {
         records: &[CurrentEvent],
         debits: &BTreeMap<String, Value>,
     ) -> Result<(Value, usize, bool)> {
+        let Admissions { claims, finished, payments } = Self::admissions(m, rows, records)?;
+        for state in rows {
+            let id = state.case.as_str();
+            if state.execution == "COMPLETED" {
+                let event = finished
+                    .get(id)
+                    .context("completed MCP case lacks application completion evidence")?;
+                ensure!(
+                    (state.semantic == "PASSED") != event.is_error,
+                    "MCP/application result disagreement"
+                );
+            }
+        }
+        let pending: Vec<_> = claims.keys().filter(|id| !finished.contains_key(*id)).collect();
+        let payment_attempts = payments.len();
+        let receipts = Self::receipt_evidence(records, &payments)?;
+        Ok((
+            json!({"verified_debits":debits,"seller_receipts":receipts,"claims":claims.len(),"finished":finished.len(),"without_completion":pending,"payment_attempts_correlated":payment_attempts,"scope":"application acceptance/completion, versioned admission-intent correlation and canonical receipt debit proofs; intent alone does not prove financial commit, settlement or Tor isolation"}),
+            claims.len(),
+            pending.is_empty(),
+        ))
+    }
+    pub(super) fn admissions<'a>(m: &Manifest, rows: &[CaseRow], records: &'a [CurrentEvent]) -> Result<Admissions<'a>> {
         let states: BTreeMap<_, _> = rows.iter().map(|r| (r.case.as_str(), r)).collect();
         let cases: BTreeMap<_, _> = m.cases.iter().map(|c| (c.id.as_str(), c)).collect();
         let mut claims = BTreeMap::new();
@@ -74,30 +103,9 @@ impl Registry {
             }
         }
         ensure!(claims.len() + finished.len() <= 20000, "application evidence exceeds 20000-event run limit");
-        for id in cases.keys() {
-            let state = states.get(id).context("missing case")?;
-            if state.execution == "COMPLETED" {
-                let event = finished
-                    .get(*id)
-                    .context("completed MCP case lacks application completion evidence")?;
-                ensure!(
-                    (state.semantic == "PASSED") != event.is_error,
-                    "MCP/application result disagreement"
-                );
-            }
-        }
-        let pending: Vec<_> = claims
-            .keys()
-            .filter(|id| !finished.contains_key(*id))
-            .collect();
+        ensure!(states.len() == cases.len() && cases.keys().all(|id| states.contains_key(id)), "missing or unexpected case");
         let payments = Self::payment_evidence(&cases, records, &claims)?;
-        let payment_attempts = payments.len();
-        let receipts = Self::receipt_evidence(records, &payments)?;
-        Ok((
-            json!({"verified_debits":debits,"seller_receipts":receipts,"claims":claims.len(),"finished":finished.len(),"without_completion":pending,"payment_attempts_correlated":payment_attempts,"scope":"application acceptance/completion, versioned admission-intent correlation and canonical receipt debit proofs; intent alone does not prove financial commit, settlement or Tor isolation"}),
-            claims.len(),
-            pending.is_empty(),
-        ))
+        Ok(Admissions { claims, finished, payments })
     }
     fn receipt_evidence(
         records: &[CurrentEvent],

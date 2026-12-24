@@ -423,10 +423,30 @@ fn validate_source(db: &Connection, old: &Value, current: &Value) -> Result<()> 
     Ok(())
 }
 
+/// A stopped supervisor may only project uniquely attributed attempts.
+pub fn verify_attempt_ownership(
+    db: &Connection,
+    run: &str,
+    ids: &std::collections::BTreeSet<&str>,
+) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let rows = payment_history(db, run, |id| ids.contains(id))?;
+    ensure!(
+        rows.len() == ids.len()
+            && rows
+                .values()
+                .all(|(owner, _)| owner.as_deref() == Some(run)),
+        "payment attempt belongs to another run"
+    );
+    Ok(())
+}
+
 fn payment_history(
     db: &Connection,
     run: &str,
-    needed: &BTreeMap<&str, &Value>,
+    needed: impl Fn(&str) -> bool,
 ) -> Result<BTreeMap<String, (Option<String>, Value)>> {
     let mut admissions = BTreeMap::new();
     let mut rows = db.prepare(&format!(
@@ -438,10 +458,7 @@ fn payment_history(
         let owner: Option<String> = row.get(0)?;
         let raw = qualification::row_document(row, 1)?;
         let event: Value = qualification::events::object(&raw)?;
-        if let Some(id) = event["attempt_id"]
-            .as_str()
-            .filter(|id| needed.contains_key(id))
-        {
+        if let Some(id) = event["attempt_id"].as_str().filter(|id| needed(id)) {
             if owner.as_deref() == Some(run) {
                 let payment: qualification::events::ApplicationPayment =
                     qualification::events::decode_object(&event)?;
@@ -495,7 +512,7 @@ fn validate_payments(db: &Connection, run: &str, old: &Value, current: &Value) -
     if after.is_empty() {
         return Ok(());
     }
-    let mut admissions = payment_history(db, run, &after)?;
+    let mut admissions = payment_history(db, run, |id| after.contains_key(id))?;
     let resolutions = if admissions
         .values()
         .any(|(owner, _)| owner.as_deref() != Some(run))

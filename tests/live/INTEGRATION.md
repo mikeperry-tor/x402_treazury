@@ -156,6 +156,10 @@ variable is unset.
 - [Shielded-refund evidence](INTEGRATION_REFERENCE.md#shielded-refund-evidence-and-qualification):
   inspect retained evidence and `wallet notes` before authorizing any scan or
   controlled refund experiment.
+- [Offline settlement recovery](INTEGRATION_REFERENCE.md#offline-settlement-recovery):
+  after interrupted execution, stop the application and reconcile the
+  original run with the Store before preparing new work. Check the report
+  again for pending payments.
 - [Offline Tor re-audit and receipt recovery](INTEGRATION_REFERENCE.md#offline-tor-re-audit):
   re-verify Tor logs or recover missing Base debit proofs without paid calls.
 - [Keyless outage](INTEGRATION_REFERENCE.md#owned-tor-qualification) and

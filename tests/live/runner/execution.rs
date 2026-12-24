@@ -148,9 +148,11 @@ fn publish_completion(
         .as_ref()
         .cloned()
         .unwrap_or_else(|_| json!({"status":"invalid_or_incomplete","sessions":sessions}));
+    if managed {
+        registry.observe_settlement(run, true)?;
+    }
     let application_evidence = registry.application_evidence(run);
     if managed && complete && application_evidence.is_ok() {
-        registry.observe_settlement(run, true)?;
         registry.capture_accounting(run, &application.current.binding.session, now()?)?;
     }
     crate::publish_result(registry,run,now()?,&application.current.directory,cover_value,application_evidence.as_ref().ok())?;

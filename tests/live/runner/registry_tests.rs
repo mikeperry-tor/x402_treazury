@@ -898,15 +898,15 @@ fn settlement_observation_requires_canonical_reason_or_drained_unsigned_evidence
             10,
         )
         .unwrap();
-        r.seed_observation("test_run", "application_payment", &json!({"case":"call","session":"session","admitted_micros":0,"pool_name":"pool","requirements_hash":"hash","lifecycle":{"available":false,"reason":"status_observation_unavailable"},"address":"fixture","stage":"signed_admission_pending","admission_evidence_version":2,"ownership_evidence_version":1,"payer_role":"ACTIVE","reserve_slot":null,"claim_generation":null,"balance_evidence":{"schema_version":3,"estimate_atomic":null},"amount":"1","attempt_id":"attempt","pool":"p","wallet":"w","generation":0}), 10).unwrap();
+        r.seed_observation("test_run", "application_payment", &json!({"case":"call","session":"session","admitted_micros":0,"pool_name":"pool","requirements_hash":"hash","lifecycle":{"available":false,"reason":"status_observation_unavailable"},"address":format!("0x{:040x}",1),"stage":"signed_admission_pending","admission_evidence_version":2,"ownership_evidence_version":1,"payer_role":"ACTIVE","reserve_slot":null,"claim_generation":null,"balance_evidence":{"schema_version":3,"estimate_atomic":null},"amount":"1","attempt_id":"attempt","pool":"p","wallet":"w","generation":0}), 10).unwrap();
         r.finish_managed("test_run", "call", Some(EMPTY_MCP_SUCCESS), true)
             .unwrap();
         let mut snapshot = json!({"treasury_status":{"treasury_id":f.manifest.treasury_id},"payment_attempts":[],"payment_resolutions":[]});
         if state != "MISSING" {
-            snapshot["payment_attempts"] = json!([{"id":"attempt","pool":"p","wallet":"w","generation":0,"amount":"1","state":state}]);
+            snapshot["payment_attempts"] = json!([{"id":"attempt","pool":"p","wallet":"w","generation":0,"payer":format!("0x{:040x}",1),"requirements_hash":"hash","amount":"1","state":state}]);
         }
         if let Some(reason) = reason {
-            snapshot["payment_resolutions"] = json!([{"attempt_id":"attempt","outcome":reason,"height":12,"hash":"block","block_time":100}]);
+            snapshot["payment_resolutions"] = json!([{"attempt_id":"attempt","outcome":reason,"height":12,"hash":format!("0x{:064x}",2),"block_time":100}]);
             let mut wrong = snapshot.clone();
             wrong["payment_attempts"][0]["wallet"] = json!("different");
             assert!(r.apply_settlement("test_run", &wrong, closed).is_err());
@@ -931,6 +931,94 @@ fn settlement_observation_requires_canonical_reason_or_drained_unsigned_evidence
 }
 
 #[test]
+fn interrupted_cases_reconcile_exactly_once_without_replay() {
+    for execution in ["DISPATCHING", "RESPONSE_SAVED", "TRANSPORT_UNCERTAIN"] {
+        let mut f = Fixture::new();
+        let mut peer = f.manifest.cases[0].clone();
+        peer.id = "peer".into();
+        f.manifest.cases.push(peer);
+        let ids = vec!["call".into(), "peer".into()];
+        f.manifest.phases[0].cases = ids.clone();
+        f.manifest.phases[0].scenario = crate::manifest::Scenario::Concurrency {
+            batches: vec![ids.clone()],
+        };
+        let mut r = f.open();
+        f.prepare(&mut r);
+        r.reserve_batch("test_run", "batch", &ids, 10)
+            .unwrap();
+        for (id, attempt) in [("call", "attempt"), ("peer", "healthy")] {
+            r.dispatching("test_run", id).unwrap();
+            r.seed_observation("test_run", "application_claim", &json!({"case":id,"session":"session","server":"main","source":"api","tool":"api_read","mode":"managed","started_micros":0}), 10).unwrap();
+            r.seed_observation(
+                "test_run",
+                "application_finished",
+                &json!({"case":id,"session":"session","is_error":false,"elapsed_ms":0,"finished_micros":1}),
+                10,
+            )
+            .unwrap();
+            r.seed_observation("test_run", "application_payment", &json!({"case":id,"session":"session","admitted_micros":0,"pool_name":"pool","requirements_hash":"hash","lifecycle":{"available":false,"reason":"status_observation_unavailable"},"address":format!("0x{:040x}",1),"stage":"signed_admission_pending","admission_evidence_version":2,"ownership_evidence_version":1,"payer_role":"ACTIVE","reserve_slot":null,"claim_generation":null,"balance_evidence":{"schema_version":3,"estimate_atomic":null},"amount":"1","attempt_id":attempt,"pool":"p","wallet":"w","generation":0}), 10).unwrap();
+        }
+        r.finish_managed("test_run", "peer", Some(EMPTY_MCP_SUCCESS), true).unwrap();
+        if execution == "RESPONSE_SAVED" {
+            r.finish("test_run","call", Outcome::ResponseSaved,Some(EMPTY_MCP_SUCCESS)).unwrap();
+        } else if execution == "TRANSPORT_UNCERTAIN" {
+            r.finish_managed("test_run","call",None,false).unwrap();
+        }
+        let run = "test_run";
+        let owner = files::lock(&f.state.join("owner.lock")).unwrap();
+        assert!(r.observe_settlement(run,true).is_err());
+        drop(owner);
+        r.seed_observation(run,"application_receipt",&json!({"case":"call","session":"session","attempt_id":"attempt","receipt":{
+            "classification":"seller_success","network":"eip155:8453","transaction":format!("0x{:064x}",2),"payer":format!("0x{:040x}",3)}}),11).unwrap();
+        assert!(r.application_evidence(run).is_err());
+        let mut snapshot = json!({"treasury_status":{"treasury_id":f.manifest.treasury_id},
+            "payment_attempts":[{"id":"attempt","pool":"p","wallet":"w","generation":0,
+                "payer":format!("0x{:040x}",1),"requirements_hash":"hash","amount":"1","state":"POSSIBLY_SUBMITTED"}],
+            "payment_resolutions":[]});
+        let mut peer = snapshot["payment_attempts"][0].clone();
+        peer["id"] = json!("healthy");
+        snapshot["payment_attempts"].as_array_mut().unwrap().push(peer);
+        let db = report_db(&f);
+        db.execute("UPDATE cases SET execution='RESERVED' WHERE id='call'", []).unwrap();
+        assert!(r.apply_settlement(run,&snapshot,true).is_err());
+        db.execute("UPDATE cases SET execution=?1 WHERE id='call'", [execution]).unwrap();
+        r.apply_settlement(run,&snapshot,true).unwrap();
+        drop(r);
+        let mut r = Registry::open(&f.state,false).unwrap();
+        snapshot["payment_attempts"][0]["state"] = json!("RESOLVED");
+        snapshot["payment_resolutions"] = json!([{"attempt_id":"attempt","outcome":"EXPIRED_UNUSED",
+            "height":12,"hash":format!("0x{:064x}",2),"block_time":100}]);
+        snapshot["payment_attempts"][1]["state"] = json!("RESOLVED");
+        snapshot["payment_resolutions"].as_array_mut().unwrap().push(json!({
+            "attempt_id":"healthy","outcome":"USED","height":13,
+            "hash":format!("0x{:064x}",3),"block_time":101
+        }));
+        for field in ["payer","requirements_hash"] {
+            let mut wrong = snapshot.clone();
+            wrong["payment_attempts"][0][field] = json!(format!("0x{:040x}",8));
+            assert!(r.apply_settlement(run,&wrong,true).is_err());
+        }
+        db.execute("INSERT INTO events(run,kind,detail,at) SELECT 'other',kind,detail,at FROM events WHERE kind='application_payment'", []).unwrap();
+        assert!(r.apply_settlement(run,&snapshot,true).is_err());
+        db.execute("DELETE FROM events WHERE run='other'", []).unwrap();
+        r.apply_settlement(run,&snapshot,true).unwrap();
+        r.apply_settlement(run,&snapshot,true).unwrap();
+        snapshot["payment_resolutions"][0]["height"] = json!(13);
+        assert!(r.apply_settlement(run,&snapshot,true).is_err());
+        let report = r.report(None,12).unwrap();
+        assert_eq!(report["cases"][0]["execution"],execution);
+        assert_eq!(report["cases"][0]["semantic"],"UNOBSERVED");
+        assert_eq!(report["cases"][0]["settlement"],"EXPIRED_UNUSED");
+        assert_eq!(report["cases"][1]["settlement"],"USED");
+        assert_eq!(report["test_budget_used_atomic"],2);
+        assert_eq!(report["api_reserved_atomic"],40000);
+        assert_eq!(report["runtime_events"].as_array().unwrap().iter().filter(|e| e["kind"]=="payment_observed").count(),2);
+        assert!(r.reserve_batch(run,"replay",&["call".into()],12).is_err());
+        assert!(r.application_evidence(run).is_err());
+    }
+}
+
+#[test]
 fn later_success_never_hides_an_earlier_pending_authorization() {
     for earlier in [None, Some("EXPIRED_UNUSED"), Some("USED")] {
         let f = with_dependent_phase(Fixture::new());
@@ -951,9 +1039,9 @@ fn later_success_never_hides_an_earlier_pending_authorization() {
         let mut resolutions = Vec::new();
         for (id, outcome) in [("a", earlier), ("b", Some("USED"))] {
             r.seed_observation("test_run","application_payment",&json!({"case":"call","session":"s","admitted_micros":0,"pool_name":"pool","requirements_hash":"hash","lifecycle":{"available":false,"reason":"status_observation_unavailable"},"stage":"signed_admission_pending","admission_evidence_version":2,"ownership_evidence_version":1,"payer_role":"ACTIVE","reserve_slot":null,"claim_generation":null,"balance_evidence":{"schema_version":3,"estimate_atomic":null},"amount":"1","address":format!("0x{:040x}",1),"attempt_id":id,"pool":"p","wallet":id,"generation":0}),10).unwrap();
-            attempts.push(json!({"id":id,"pool":"p","wallet":id,"generation":0,"amount":"1","state":if outcome.is_some(){"RESOLVED"}else{"POSSIBLY_SUBMITTED"}}));
+            attempts.push(json!({"id":id,"pool":"p","wallet":id,"generation":0,"payer":format!("0x{:040x}",1),"requirements_hash":"hash","amount":"1","state":if outcome.is_some(){"RESOLVED"}else{"POSSIBLY_SUBMITTED"}}));
             if let Some(outcome) = outcome {
-                resolutions.push(json!({"attempt_id":id,"outcome":outcome,"height":12,"hash":"block","block_time":100}));
+                resolutions.push(json!({"attempt_id":id,"outcome":outcome,"height":12,"hash":format!("0x{:064x}",2),"block_time":100}));
             }
         }
         r.finish_managed("test_run", "call", Some(EMPTY_MCP_SUCCESS), true)
@@ -2006,4 +2094,22 @@ fn preparation_rechecks_windows_at_registration() {
     assert!(registry.prepare_at(&plan, &f.pins, &stop, || Ok(end)).is_err());
     assert!(registry.manifest(&f.manifest.run_id).is_err());
     registry.prepare_at(&plan, &f.pins, &stop, || Ok(end - 1)).unwrap();
+}
+
+#[tokio::test]
+async fn offline_settlement_excludes_draining_children_and_never_starts_a_run() {
+    let f = Fixture::new();
+    let mut registry = f.open();
+    f.prepare(&mut registry);
+    let run = f.manifest.run_id.clone();
+    let dir = x402_treazury::private_fs::directory(&f.state.join("live-integration")).unwrap();
+    dir.try_lock_shared().unwrap();
+    assert!(registry.observe_settlement(&run, true).is_err());
+    drop(dir);
+    drop(registry);
+    let cmd = crate::Command::ReconcileSettlement { state_dir: f.state.clone(), run: run.clone() };
+    assert_eq!(crate::execute(cmd).await.unwrap(), 0);
+    let registry = Registry::open(&f.state,true).unwrap();
+    registry.require_unstarted(&run).unwrap();
+    assert_eq!(reserved(&registry), 0);
 }
