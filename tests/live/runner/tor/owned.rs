@@ -13,6 +13,7 @@ pub struct Tor {
     process: Process,
     pub control: Control,
     _ownership: files::Ownership,
+    pub binary: String,
 }
 impl Tor {
     #[cfg(test)]
@@ -157,6 +158,7 @@ impl Tor {
                 process,
                 control,
                 _ownership: ownership,
+                binary: executable.digest,
             }),
             Err(error) => {
                 let output = process
@@ -179,7 +181,15 @@ impl Tor {
     pub fn faults(&self) -> [CancellationToken; 2] {
         [self.process.fault.clone(), self.control.fault.clone()]
     }
-    pub async fn stop(mut self, evidence: &Path) -> Result<Vec<String>> {
+    pub async fn stop(self, evidence: &Path) -> Result<Vec<String>> {
+        let (events, _) = self.stop_observed(evidence).await?;
+        super::seal::complete(evidence, &events, None)?;
+        Ok(events.lines)
+    }
+    pub async fn stop_observed(
+        mut self,
+        evidence: &Path,
+    ) -> Result<(super::control::Observed, String)> {
         let previously_healthy = self.healthy().is_ok();
         self.control.expect_shutdown();
         // Tor may close immediately instead of sending a final 250 reply.
@@ -188,28 +198,13 @@ impl Tor {
             .process
             .shutdown("owned_tor_shutdown", Duration::from_secs(10))
             .await?;
-        save(evidence, "tor", &output)?;
+        let process = save(evidence, "tor", &output)?;
         let events = self.control.finish().await;
         ensure!(
             previously_healthy && output.success && output.valid_output() && !output.forced_kill,
             "owned Tor did not stop with complete qualification evidence"
         );
-        let events = events?;
-        let bytes = files::read_private(&evidence.join("tor-events.log"))?;
-        let observed = events
-            .iter()
-            .flat_map(|line| line.as_bytes().iter().chain(b"\n"));
-        ensure!(
-            bytes.iter().eq(observed),
-            "retained Tor log differs from observed control events"
-        );
-        let marker = serde_json::json!({"version":1,"complete":true,
-            "event_count":events.len(),"events_sha256":files::hash(&bytes)});
-        files::publish(
-            &evidence.join("control-completion.json"),
-            &serde_json::to_vec_pretty(&marker)?,
-        )?;
-        Ok(events)
+        Ok((events?, process))
     }
 }
 async fn bootstrap(
@@ -295,7 +290,7 @@ async fn bootstrap(
     control.command("SETEVENTS STREAM CIRC").await?;
     Ok(control)
 }
-fn save(directory: &Path, label: &str, output: &Evidence) -> Result<()> {
+fn save(directory: &Path, label: &str, output: &Evidence) -> Result<String> {
     files::publish(
         &directory.join(format!("{label}.stdout")),
         &output.stdout.bytes,
@@ -307,10 +302,9 @@ fn save(directory: &Path, label: &str, output: &Evidence) -> Result<()> {
     let record = serde_json::json!({"success":output.success,"exit_code":output.exit_code,"forced_kill":output.forced_kill,"reason":output.reason,"valid_output":output.valid_output(),
         "stdout_limit_exceeded":output.stdout.limit_exceeded,"stderr_limit_exceeded":output.stderr.limit_exceeded,
         "stdout_read_error":output.stdout.read_error,"stderr_read_error":output.stderr.read_error,"stdout_pipe_incomplete":output.stdout.pipe_incomplete,"stderr_pipe_incomplete":output.stderr.pipe_incomplete});
-    files::publish(
-        &directory.join(format!("{label}.process.json")),
-        &serde_json::to_vec_pretty(&record)?,
-    )
+    let bytes = serde_json::to_vec_pretty(&record)?;
+    files::publish(&directory.join(format!("{label}.process.json")), &bytes)?;
+    Ok(files::hash(bytes))
 }
 
 #[cfg(all(test, unix))]
@@ -416,7 +410,7 @@ exec {} --exact tor::owned::tests::fake_tor --ignored --nocapture
             ..Default::default()
         };
         let data = root.join("persistent");
-        for n in 1..=3 {
+        for n in 1..=4 {
             let evidence = root.join(format!("session-{n}"));
             files::create_dir(&evidence).unwrap();
             let mut tor = Tor::start(&script, &data, &evidence, &policy)
@@ -428,7 +422,12 @@ exec {} --exact tor::owned::tests::fake_tor --ignored --nocapture
                 n.to_string()
             );
             let marker = evidence.join("control-completion.json");
-            if n == 3 {
+            if n == 4 {
+                std::fs::hard_link(evidence.join("tor-events.log"), evidence.join("alias"))
+                    .unwrap();
+                assert!(tor.stop(&evidence).await.is_err());
+                assert!(!marker.exists());
+            } else if n == 3 {
                 std::fs::write(evidence.join("tor-events.log"), b"unobserved\n").unwrap();
                 assert!(tor.stop(&evidence).await.is_err());
                 assert!(!marker.exists());

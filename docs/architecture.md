@@ -276,6 +276,12 @@ and EVM address. `src/network.rs` keys both HTTP/2 connection pools and Tor
 SOCKS isolation on that identity, so rotating wallets always rotates circuits
 and TLS connections.
 
+The [owned Tor audit](../tests/live/INTEGRATION_REFERENCE.md#owned-tor-qualification)
+uses the catalog's routed origin for each tool. Repeated observations of the
+same identity can add destinations only when the credentials and identity
+kind agree. Distinct identities cannot share a credential pair. These rules
+apply to unsigned discovery and managed payment runs.
+
 ### Unsigned x402 requests and POST retries
 
 Protected x402 `POST` endpoints gate execution on payment acceptance rather

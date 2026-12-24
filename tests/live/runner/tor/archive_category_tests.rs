@@ -187,7 +187,10 @@ fn offline_audit_rejects_retired_relay_fields_across_scopes() {
     let db = rusqlite::Connection::open(&database_path).unwrap();
     db.execute(
         "INSERT INTO events(run,kind,detail,at) VALUES(?1,'application_claim',?2,1)",
-        rusqlite::params![manifest.run_id, json!({"case":"call","session":"unknown"}).to_string()],
+        rusqlite::params![
+            manifest.run_id,
+            json!({"case":"call","session":"unknown"}).to_string()
+        ],
     )
     .unwrap();
     let seq = db.last_insert_rowid();
@@ -299,5 +302,64 @@ fn offline_audit_rejects_retired_relay_fields_across_scopes() {
             event_count
         );
         assert_eq!(database.query_row("SELECT COUNT(*) FROM events WHERE kind IN ('execution_started','application_claim','application_payment','funding_execution')", [], |row| row.get::<_,i64>(0)).unwrap(), 0);
+    }
+}
+
+#[test]
+fn interval_requires_both_anchors_and_each_original_artifact() {
+    use crate::tor::{control::Observed, seal};
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("fixture-tor-run");
+    files::create_dir(&dir).unwrap();
+    let events = Observed {
+        lines: Vec::new(),
+        digest: files::hash(b""),
+    };
+    let artifacts = [
+        ("identities.json", "{}"),
+        ("identities-final.json", "{}"),
+        ("http-scopes.json", "[]"),
+        (
+            "tor.process.json",
+            r#"{"success":true,"valid_output":true,"forced_kill":false}"#,
+        ),
+        ("confinement.json", r#"{"status":"qualified"}"#),
+        ("client.sb", "profile"),
+        ("tor-events.log", ""),
+        ("tor-binary.sha256", "fixture"),
+    ];
+    for (name, bytes) in artifacts {
+        files::publish(&dir.join(name), bytes.as_bytes()).unwrap();
+    }
+    let mut expected = BTreeMap::new();
+    expected.insert("client.sb", files::hash("other"));
+    assert!(seal::publish(&dir, "fixture", &Default::default(), &events, &expected).is_err());
+    expected.clear();
+    seal::publish(&dir, "fixture", &Default::default(), &events, &expected).unwrap();
+    assert!(seal::verify(&dir, "another").is_err());
+    for name in artifacts.into_iter().map(|(name, _)| name).chain([
+        "control-completion.json",
+        "session-scope.json",
+        "interval-manifest.json",
+    ]) {
+        let path = dir.join(name);
+        let saved = root.path().join("saved");
+        std::fs::rename(&path, &saved).unwrap();
+        assert!(seal::scoped(&dir).unwrap());
+        assert!(seal::verify(&dir, "fixture").is_err(), "{name}");
+        std::fs::rename(&saved, &path).unwrap();
+        let original = files::read_private(&path).unwrap();
+        let mut mixed = original.clone();
+        if matches!(name, "control-completion.json" | "session-scope.json") {
+            let mut value = document(&path).unwrap();
+            value["interval_sha256"] = json!(files::hash("other"));
+            mixed = serde_json::to_vec(&value).unwrap();
+        } else {
+            mixed.push(b' ');
+        }
+        std::fs::write(&path, mixed).unwrap();
+        assert!(seal::verify(&dir, "fixture").is_err(), "{name}");
+        std::fs::write(&path, original).unwrap();
+        seal::verify(&dir, "fixture").unwrap();
     }
 }
