@@ -373,6 +373,55 @@ Registry schema 2, refill checkpoint evidence, and Tor archive rejection
 are covered by offline fixtures. See [retained observations](../tests/live/INTEGRATION_REFERENCE.md#pricing-and-retained-observations)
 for historical readers. These checks do not qualify a funded run.
 
+### Registered sessions without a confirmed launch
+
+On initial launch and restart, the
+[supervisor](../tests/live/runner/execution_session.rs) commits
+`application_session` and `funding_execution` together before spawning the
+application. The [child](../src/qualification.rs) checks its
+binding against that registration at startup. Cancellation, expiry, or an
+executable replacement can still prevent launch after the commit.
+
+For example, the first child can shut down cleanly and the supervisor can
+cancel a registered restart before calling `spawn`. The second session then
+has no `child_finished` event. The
+[scoped Tor audit](../tests/live/runner/tor/scope.rs) requires clean
+shutdown evidence for every registered session, so
+`audit-tor` can reject the entire interval. Preserve the registry and
+[interval files](../tests/live/INTEGRATION_REFERENCE.md#offline-tor-re-audit).
+The [single start](../tests/live/INTEGRATION_REFERENCE.md#ownership-and-authority)
+remains consumed. Missing evidence never permits replay.
+
+**Design tradeoffs.** Keep the current refusal unless this gap repeatedly
+blocks live audits or causes a significant loss of qualification evidence.
+The frequency of these refusals in live runs is unknown.
+
+- Registering after spawn lets the child check its binding too early.
+- Deleting the registration on error can hide a running child. The
+  [launcher](../tests/live/runner/process.rs) can fail while collecting
+  pipes after spawning a process.
+- A startup handshake or a full launch state machine adds coordination
+  and recovery paths. A crash before acknowledgment still leaves uncertainty.
+
+**Preferred approach if needed.** Keep registration as authorization and
+distinguish it from evidence of execution. A claim or an HTTP scope shows
+child activity, but a child can exit before producing either. A PID alone
+can identify the macOS sandbox wrapper. If startup itself matters, have the
+child acknowledge its binding after validation and before serving or funding.
+
+For a known refusal before calling `spawn`, the supervisor could record
+the refusal and revoke the binding in one registry transaction keyed by
+run and session. Only that explicit outcome could excuse missing shutdown
+evidence. Keep the registration in the sealed interval and reject conflicting
+activity, duplicate outcomes, and uncertain launches. A missing record,
+including in an older archive, provides no exemption.
+
+Offline tests should distinguish a cancelled restart from a supervisor
+crash on either side of `spawn` and a child exit before acknowledgment.
+Verify that the first session still needs clean shutdown evidence and that
+a failed launch cannot qualify the run, release reservations, reverse
+charges, or authorize new funding.
+
 ## Live runner regression map
 
 Shared runner unit tests run once in `tests/integration_preparation.rs`
