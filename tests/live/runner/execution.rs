@@ -68,7 +68,7 @@ async fn run_inner(
         .catalogs
         .as_ref()
         .context("run requires complete prepare artifacts")?;
-    eprintln!("qualification verifying frozen catalog and executable provenance before serving");
+    diagnostic!("qualification verifying frozen catalog and executable provenance before serving");
     let bundle=match prepared{
         Some(bundle)=>bundle,
         None=>catalogs.verify_with_digest(&manifest,&pins,digest.clone())?,
@@ -83,7 +83,7 @@ async fn run_inner(
     }
     let inspection=crate::resumption::eligibility(&manifest,&registry.projection(&manifest,true)?,u64::try_from(now()?)?)?;
     if inspection.eligible.is_empty(){
-        eprintln!(
+        diagnostic!(
             "no untouched cases in an open execution window; no child started; prior work remains observation-only"
         );
         return summarize(registry, &manifest);
@@ -113,7 +113,7 @@ async fn run_inner(
     let outcome = execute(registry, &manifest, &clients, &mut application, deadline, &stop, &mut runtime).await;
     #[cfg(test)]
     if stop.is_cancelled() {
-        eprintln!("X402_TEST_CANCEL_OBSERVED");
+        diagnostic!("X402_TEST_CANCEL_OBSERVED");
     }
     application
         .close(
@@ -129,7 +129,7 @@ async fn run_inner(
         .await?;
     publish_completion(registry, run, managed, &application)?;
     if let Err(error) = outcome.and_then(|_| check_stop(&stop)) {
-        eprintln!("qualification incomplete: {error:#}");
+        diagnostic!("qualification incomplete: {error:#}");
         crate::print_run(registry,run,now()?)?;
         return Ok(3);
     }
@@ -416,14 +416,14 @@ impl ExecutionContext<'_> {
             && registry.dependencies_ready(&m.run_id, &phase.id)?;
         check_observation(child, run_deadline, self.stop)?;
         if Instant::now() >= phase_deadline {
-            eprintln!(
+            diagnostic!(
                 "phase {} skipped because its deadline passed while checking prerequisites",
                 phase.id
             );
             return Ok(false);
         }
         if !ready {
-            eprintln!("phase {} skipped because prerequisites have not passed", phase.id);
+            diagnostic!("phase {} skipped because prerequisites have not passed", phase.id);
         }
         Ok(ready)
     }
@@ -521,7 +521,7 @@ impl ExecutionContext<'_> {
         // Refusal stops this round's batches, but the controller still finalizes.
         if let Err(error) = registry.reserve_at(&m.run_id, &batch, ids, ||{ ensure!(Instant::now()<phase_deadline&&!self.stop.is_cancelled(),"phase closed before reservation"); now() }) {
             check_stop(self.stop)?;
-            eprintln!("phase {} cannot dispatch: {error:#}", phase.id);
+            diagnostic!("phase {} cannot dispatch: {error:#}", phase.id);
             return Ok(BatchOutcome::StopRound);
         }
         let mut tasks = dispatch_batch(
@@ -635,7 +635,7 @@ async fn drain_batch(
         let result = tokio::select! {
             value = tasks.join_next() => value.context("missing MCP task result")?,
             _ = progress.tick() => {
-                eprintln!("qualification awaiting {} in-flight MCP calls within their deadlines; reservations remain held", tasks.len());
+                diagnostic!("qualification awaiting {} in-flight MCP calls within their deadlines; reservations remain held", tasks.len());
                 continue;
             }
         };
@@ -661,7 +661,7 @@ fn record_completion(
             }
         }
         Err(error) => {
-            eprintln!("case {id} incomplete: {error:#}");
+            diagnostic!("case {id} incomplete: {error:#}");
             if m.cases.iter().any(|c| c.id == id && c.unsigned) {
                 registry.uncertain_unsigned(&m.run_id, &id)?;
             } else {
@@ -707,7 +707,7 @@ async fn settle_batch(
             Instant::now() + wait <= phase_deadline,
             "post-batch wait cannot fit within remaining phase/run/window deadline"
         );
-        eprintln!(
+        diagnostic!(
             "qualification settling for {} ms after batch; no new API calls are dispatched",
             m.limits.post_batch_wait_ms
         );
@@ -790,14 +790,14 @@ fn phase_deadline(m: &Manifest, phase: &Phase, deadline: Instant) -> Result<Opti
         .context("phase window missing")?;
     let (time, end) = execution_deadline(window.not_after, m.limits.phase_seconds)?;
     if time < window.not_before {
-        eprintln!(
+        diagnostic!(
             "phase {} waiting_window; no daemon or automatic scheduling",
             phase.id
         );
         return Ok(None);
     }
     if time >= window.not_after {
-        eprintln!("phase {} expired_window; no calls dispatched", phase.id);
+        diagnostic!("phase {} expired_window; no calls dispatched", phase.id);
         return Ok(None);
     }
     Ok(Some(deadline.min(end)))

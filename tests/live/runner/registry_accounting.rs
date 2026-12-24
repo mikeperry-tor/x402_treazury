@@ -31,7 +31,7 @@ impl Registry {
         let mut statement=self.db.prepare("SELECT s.operation,s.input_zatoshis,s.released FROM funding_source_attempts s JOIN funding_permits p ON p.job=s.job WHERE p.run=?1 ORDER BY s.operation LIMIT 10001")?;
         let rows=statement.query_map([run],|r| Ok(json!({"operation":r.get::<_,String>(0)?,"input_zatoshis":r.get::<_,i64>(1)?,"released":r.get::<_,bool>(2)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
         if rows.len() > 10000 {
-            eprintln!(
+            diagnostic!(
                 "source attribution exceeds 10000 operations; export/review support required"
             );
             anyhow::bail!(
@@ -79,7 +79,7 @@ impl Registry {
             .query_map([run], |r| Ok((row_document(r, 0)?, r.get::<_, i64>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         if observations.len() > 10000 {
-            eprintln!("accounting report exceeds 10000 snapshots; export/review support required");
+            diagnostic!("accounting report exceeds 10000 snapshots; export/review support required");
             anyhow::bail!(
                 "accounting report exceeds 10000 snapshots; export/review support required"
             );

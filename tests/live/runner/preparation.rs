@@ -20,7 +20,7 @@ pub async fn prepare_direct(input: &Manifest, state: &Path) -> Result<()> {
         collect_catalogs_confined(input, inputs, None, signals.stop.clone()).await?;
     registry.prepare_with_stop(&plan, &pins, &signals.stop)?;
     let report = registry.report(Some(&input.run_id), crate::execution::now()?)?;
-    println!("{}", serde_json::to_string_pretty(&report)?);
+    output!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }
 

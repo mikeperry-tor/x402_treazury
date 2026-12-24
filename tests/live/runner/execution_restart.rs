@@ -76,7 +76,7 @@ pub(super) async fn perform(
             CheckpointState::Pending => {}
         }
         if progress.elapsed() >= Duration::from_secs(15) {
-            eprintln!(
+            diagnostic!(
                 "qualification phase {} awaiting {:?} restart checkpoint; no extra paid calls or funding delays",
                 phase.id, restart
             );
@@ -92,7 +92,7 @@ pub(super) async fn perform(
         "pool":pool,"job":job,"checkpoint":restart,"binding":previous,"state":observed}),
         application.running()?, wait.deadline, wait.stop,
     )?;
-    eprintln!(
+    diagnostic!(
         "qualification phase {} restarting application deliberately: draining for transaction safety; the owned Tor instance remains running",
         phase.id
     );

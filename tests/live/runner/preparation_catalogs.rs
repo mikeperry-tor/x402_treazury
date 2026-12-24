@@ -216,7 +216,7 @@ async fn inspect(
         !stop.is_cancelled(),
         "catalog preparation cancelled before {label}"
     );
-    eprintln!("qualification inspecting {label} through the pinned executable");
+    diagnostic!("qualification inspecting {label} through the pinned executable");
     let binary = binary.checked_for((&stop, deadline))?;
     let child = Process::launch_confined(
         binary,
@@ -309,7 +309,7 @@ pub async fn collect_catalogs_confined(
     profile: Option<&str>,
     stop: CancellationToken,
 ) -> Result<(Plan, Pins)> {
-    eprintln!("qualification preparing binary/configuration provenance and frozen catalogs");
+    diagnostic!("qualification preparing binary/configuration provenance and frozen catalogs");
     let super::Inputs {
         plan,
         mut pins,

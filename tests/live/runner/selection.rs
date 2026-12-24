@@ -47,7 +47,7 @@ pub async fn write(options: Options) -> Result<Value> {
     let plan = planner::compile(&selected, &deployment)?;
     let bytes = toml::to_string_pretty(&selected)?;
     if bytes.len() > 4 * 1024 * 1024 {
-        eprintln!("selected manifest exceeds 4194304 byte limit; no output published");
+        diagnostic!("selected manifest exceeds 4194304 byte limit; no output published");
         anyhow::bail!("selected manifest exceeds 4194304 byte limit; split the reviewed input");
     }
     files::publish(&options.output, bytes.as_bytes())?;

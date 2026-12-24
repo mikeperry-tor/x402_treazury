@@ -166,7 +166,7 @@ impl ProcessSlot {
             .await;
         self.draining.take();
         if let Err(error) = &result {
-            eprintln!(
+            diagnostic!(
                 "child cleanup owner failed: cancelled={} panicked={}; accepted work must remain uncertain",
                 error.is_cancelled(),
                 error.is_panic()

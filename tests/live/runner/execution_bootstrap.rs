@@ -26,7 +26,7 @@ pub(super) async fn wait(
     deadline: Instant,
     stop: &CancellationToken,
 ) -> Result<()> {
-    eprintln!(
+    diagnostic!(
         "qualification waiting for verified serving and configured reserve inventory; no API calls dispatched yet"
     );
     registry.event(
@@ -80,7 +80,7 @@ pub(super) async fn wait(
                 "snapshot":snapshot["treasury_status"]}),
                 child, deadline, stop,
             )?;
-            eprintln!(
+            diagnostic!(
                 "qualification managed pools bootstrapped; proceeding with reviewed API cases"
             );
             return Ok(());
@@ -93,7 +93,7 @@ pub(super) async fn wait(
                 .iter()
                 .filter_map(|j| j["last_error"].as_str())
                 .collect();
-            eprintln!(
+            diagnostic!(
                 "qualification still waiting for managed bootstrap; funding_jobs={}, recorded_funding_errors={}; source insufficiency and refill failures remain in application stderr/status",
                 jobs.len(),
                 failures.len()
@@ -162,7 +162,7 @@ pub(super) async fn wait_evidence(
                 && !complete(case, manifest, &projection.payments.proofs)
                 && terminal_reported.insert(case.case.clone())
             {
-                eprintln!(
+                diagnostic!(
                     "qualification case {} has terminal {} authorization without paid success. Ending its debit wait without retrying",
                     case.case, case.settlement
                 );
@@ -195,7 +195,7 @@ pub(super) async fn wait_evidence(
             return Ok(WaitOutcome::Finished);
         }
         if progress.elapsed() >= Duration::from_secs(15) {
-            eprintln!(
+            diagnostic!(
                 "qualification awaiting canonical payment evidence for {waiting} cases; no paid calls are retried"
             );
             progress = Instant::now();
