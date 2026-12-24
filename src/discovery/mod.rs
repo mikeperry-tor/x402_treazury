@@ -1573,8 +1573,8 @@ async fn acquire_cli_refresh_document(
                         let relay = Arc::new(
                             crate::discovery_relay::SearchRelay::load(relay_policy, path).await?,
                         );
-                        let Some(prepared) =
-                            crate::discovery_relay::document::prepare_fallback(&relay, &options)?
+                        let Ok(Some(prepared)) =
+                            crate::discovery_relay::document::prepare_fallback(&relay, &options)
                         else {
                             return Err(failure.error);
                         };
