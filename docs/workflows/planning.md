@@ -67,10 +67,14 @@ A complete plan must:
 
 Run an independent design review before substantive implementation per
 [review.md](review.md#scope-isolation-and-briefs). Resolve material findings
-before building on those decisions; when findings cause substantive plan
-changes, commit the revised plan and run a fresh design review on the revision
-before starting implementation (subject to the
+before building on those decisions; re-run pre-implementation design review
+only when revisions change slice architecture, trust-boundary ownership, or
+financial, network, or security invariants (subject to the
 [3-review-round escalation limit](review.md#convergence-limits-and-combined-diff-exceptions)).
+Localized factual or compatibility corrections to an already-reviewed plan
+(such as pinned SDK fields, existing index or tombstone preservation, concrete
+test filters, or tighter test bounds) do not require another pre-implementation
+design-review cycle; verify them during phase implementation review.
 
 ## Agent handoff and progress updates
 
@@ -238,11 +242,16 @@ applies:
 
 1. Have a fresh independent reviewer inspect the **net combined diff from the
    starting baseline (`git diff <base>..HEAD`) as one unit**, along with the
-   summary of prior findings across phases, verifying the plan's acceptance
-   criteria, unchanged boundaries, prior findings for pattern sweeping across
-   the branch, complexity discipline for substantive Rust changes, and
-   maintained guides for factual accuracy, consistency with dependent plans,
-   and [writing style](../writing-style.md) compliance.
+   summary of prior findings across phases and an **independent bugfix
+   consolidation pass** over all standalone `fix` commits in
+   `git log <base>..HEAD` (per
+   [review.md](review.md#integration-boundaries-and-simplification) and
+   [review.md](review.md#review-method-and-findings)), verifying the plan's
+   acceptance criteria, unchanged boundaries, recurring structural causes
+   across both fixups and independent bugfixes, complexity discipline for
+   substantive Rust changes, and maintained guides for factual accuracy,
+   consistency with dependent plans, and
+   [writing style](../writing-style.md) compliance.
 2. Evaluate findings and documentation issues against authorized scope and
    preserved financial, network, and state-compatibility invariants.
 3. Resolve material defects (and at most one optional late-stage

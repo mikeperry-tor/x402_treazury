@@ -255,12 +255,13 @@ Core severity rules:
   exceed every funded wallet's balance.
 - **CLI exit diagnostics:** Failed `serve` emits `ERROR`; other failed CLI
   commands emit `WARN`, alongside the human-readable `error:` cause chain on
-  stderr. Both the application and the live integration runner show a
-  fixed TOML error category and the byte offset when available. Source
-  lines and rejected values can contain credentials. A malformed
-  `--env-file` entry reports the parse position without its contents.
-  Forced second-signal shutdown emits `WARN` with unknown-outcome
-  guidance.
+  stderr. Redact rejected configuration and environment values at the parse
+  boundary rather than relying solely on exit-time error downcasting, because
+  source lines and rejected values can contain credentials. Both the
+  application and the live integration runner show a fixed TOML error category
+  and the byte offset when available, and a malformed `--env-file` entry
+  reports only the parse position without its contents. Forced second-signal
+  shutdown emits `WARN` with unknown-outcome guidance.
 - **Structural-budget exception:** Catalog structural-budget rejection always
   emits `WARN` with fixed reason and numeric bounds (never catalog text, names,
   or URLs).
