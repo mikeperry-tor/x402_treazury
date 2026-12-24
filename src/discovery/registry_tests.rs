@@ -243,7 +243,12 @@ fn registry_paths_cannot_alias_another_endpoints_sidecars() {
     let mut config: crate::deployment::MetaConfig =
         toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     let base = dir.path().join("one.sqlite");
-    for suffix in [".owner.lock", "-wal", "-shm", "-journal"] {
+    config
+        .servers
+        .get_mut("writer")
+        .unwrap()
+        .source_registry_file = Some(base.join("."));
+    for suffix in [".owner.lock", "-wal", "-shm", "-journal", ""] {
         let mut other = config.servers["writer"].clone();
         other.source_registry_file = Some(PathBuf::from(format!("{}{suffix}", base.display())));
         config.servers.insert("reader".into(), other);

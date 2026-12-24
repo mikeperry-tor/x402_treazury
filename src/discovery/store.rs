@@ -36,6 +36,10 @@ fn normalized(path: &Path) -> Result<PathBuf> {
     Ok(normalized(parent)?.join(path.file_name().unwrap()))
 }
 pub fn protect(path: &Path, protected: &[PathBuf]) -> Result<()> {
+    let path = parent_normalized(path)?;
+    protect_registry(&path, protected)
+}
+fn protect_registry(path: &Path, protected: &[PathBuf]) -> Result<()> {
     for suffix in ["", ".owner.lock", "-journal", "-wal", "-shm"] {
         protect_one(
             &PathBuf::from(format!("{}{suffix}", path.display())),
@@ -121,9 +125,8 @@ impl Store {
     }
 
     pub fn open_and_load(path: &Path, protected: &[PathBuf]) -> Result<(Self, State)> {
-        protect(path, protected)?;
         let path = parent_normalized(path)?;
-        protect(&path, protected)?;
+        protect_registry(&path, protected)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
