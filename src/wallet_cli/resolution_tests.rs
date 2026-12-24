@@ -174,6 +174,24 @@ fn config(dir: &Path, extra: &str) {
 }
 
 #[test]
+fn submission_conflict_blocks_online_recovery_but_not_local_addresses() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let args = ["recover", "--config", "deployment.toml"];
+    let endpoint = "submission_url='https://submission.example.invalid'";
+    config(dir, endpoint);
+    assert_eq!(resolved(dir, &args)["ok"]["kind"], "recover");
+    config(
+        dir,
+        &format!("{endpoint}\nsubmission_url_env='OTHER_ENDPOINT'"),
+    );
+    assert!(resolved(dir, &args)["error"].is_string());
+    let local = resolved(dir, &["addresses", "--config", "deployment.toml"]);
+    assert!(local["ok"].is_object());
+    assert!(!dir.join("absent").exists());
+}
+
+#[test]
 fn configured_actions_return_exact_arguments_before_general_state_access() {
     let dir = tempfile::tempdir().unwrap();
     config(dir.path(), "");
