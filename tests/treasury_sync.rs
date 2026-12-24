@@ -2139,19 +2139,32 @@ async fn sync_cli_reports_independent_assets_without_provider_or_near_credential
         let reported: serde_json::Value = serde_json::from_slice(&output.stdout)
             .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&output.stderr)));
         if indexer_mode == "unrelated" {
-            let other_command = tokio::process::Command::new(env!("CARGO_BIN_EXE_x402_treazury"))
-                .env_clear()
-                .envs(std::env::var("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
-                .args(["wallet", "addresses", "--config"])
-                .arg(&config)
-                .output()
-                .await
-                .unwrap();
-            assert!(
-                !other_command.status.success(),
-                "other commands retain full validation"
-            );
-            assert!(other_command.stdout.is_empty());
+            let before = indexer_calls.lock().unwrap().clone();
+            for action in ["addresses", "recover"] {
+                let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_x402_treazury"))
+                    .env_clear()
+                    .envs(std::env::var("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
+                    .args(["wallet", action, "--config"])
+                    .arg(&config)
+                    .output()
+                    .await
+                    .unwrap();
+                if action == "addresses" {
+                    assert!(output.status.success());
+                    let local: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                    assert!(
+                        local["receive_addresses"]
+                            .as_array()
+                            .is_some_and(|a| !a.is_empty())
+                    );
+                    assert_eq!(local["receive_addresses"], reported["receive_addresses"]);
+                } else {
+                    assert!(!output.status.success());
+                    assert!(output.stdout.is_empty());
+                    assert!(!output.stderr.is_empty());
+                }
+                assert_eq!(*indexer_calls.lock().unwrap(), before);
+            }
         }
         let zec = &reported["observations"]["zec"];
         let usdc = &reported["observations"]["usdc"];

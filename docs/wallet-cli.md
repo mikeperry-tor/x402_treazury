@@ -30,6 +30,13 @@ x402_treazury wallet sync --config examples/deployments/managed.local.toml
   `--network-config FILE` to replace `[network]` for that command (any
   `[relay_fallback]` table in that file is ignored by wallet commands).
 
+For local state commands, `--config` needs valid TOML, deployment version 1,
+and a valid `[treasury]` table. These commands check the state and key paths
+and any expected treasury ID. They skip endpoint validation, serving settings,
+and `--network-config`. This applies to `status`, `notes`, `addresses`,
+`address`, `backup`, `rename`, `recover-unprepared`, and both offline
+[recovery options](#recovery-commands).
+
 ## Preview configuration against saved groups
 
 ```sh
@@ -246,9 +253,10 @@ x402_treazury wallet backup --config deployment.toml --destination secrets/backu
 
 ### Database schema and upgrade compatibility
 
-The application accepts **database schema 23** and **Zingolib v8 wallet format
-45** exclusively for both owner opens and read-only inspection. Older and
-newer versions fail before mutating state without converting files.
+The Store requires **database schema 23**. Operations that decode the SDK
+wallet require **Zingolib v8 wallet format 45**. Neither format is converted
+automatically. Metadata inspection with `wallet status --json` and Store
+recovery that needs no SDK wallet can proceed without decoding that snapshot.
 
 - **Stopped-state preflight:** Clean stopped databases are read in place.
   Stopped databases with nonempty SQLite journals are verified in a temporary

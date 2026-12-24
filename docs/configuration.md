@@ -56,7 +56,8 @@ provider flags or wallet `--state-dir`, `--key-file`, and `--treasury-id`.
   replaces the deployment's relay table; if omitted, the deployment's relay
   table stays intact. Relative paths inside the file resolve from that file.
   Standalone provider and wallet commands accept `--network-config` without
-  loading relay providers.
+  loading relay providers. [Local wallet commands](wallet-cli.md#one-configuration-for-wallet-commands)
+  ignore the override.
 
 Example deployments live in `examples/deployments/`, network policies in
 `examples/network/`, and reusable providers in `providers/`. Relative paths
