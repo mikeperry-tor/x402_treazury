@@ -71,6 +71,35 @@ fn reserved(r: &Registry) -> Value {
     r.report(None, 10).unwrap()["api_reserved_atomic"].clone()
 }
 #[test]
+fn positional_pins_are_refused_before_execution() {
+    let f = Fixture::new();
+    let mut registry = f.open();
+    f.prepare(&mut registry);
+    let db = report_db(&f);
+    let build = x402_treazury::build_identity::current();
+    let mut named = serde_json::to_value(&f.pins).unwrap();
+    named["catalogs"] = json!({"build":build,"directory":"fixture","files":{}});
+    let mut positional = named.clone();
+    positional["catalogs"] = json!([build, "fixture", {}]);
+    let mut positional_build = named.clone();
+    positional_build["catalogs"]["build"] = json!([
+        build.version, build.package, build.source_sha256, build.cargo_lock_sha256,
+        build.source_revision, build.source_dirty, build.target, build.profile,
+        build.compiler, build.features, build.qualification_protocol
+    ]);
+    for invalid in [json!([f.pins.binary_sha256, f.pins.cargo_lock_sha256,
+        f.pins.source_revision, f.pins.source_dirty, f.pins.resolved_config,
+        f.pins.qualification, null]), positional, positional_build] {
+        let raw = invalid.to_string();
+        let digest = files::hash(&raw);
+        assert_eq!(db.execute("UPDATE pins SET payload=?1,digest=?2 WHERE run=?3",
+            rusqlite::params![raw, digest, f.manifest.run_id]).unwrap(), 1);
+        assert!(registry.pins_with_digest(&f.manifest.run_id).is_err());
+        registry.require_unstarted(&f.manifest.run_id).unwrap();
+    }
+}
+
+#[test]
 fn reservation_samples_the_clock_after_entering_the_transaction(){
     let f=Fixture::new();
     let mut r=f.open();

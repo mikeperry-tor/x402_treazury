@@ -259,8 +259,7 @@ fn session_authority(db: &Connection, binding: &Binding, at: i64) -> Result<(Val
         "qualification pin binding changed"
     );
     let pins = bounded(raw)?;
-    let build: crate::build_identity::BuildIdentity =
-        crate::config_io::decode_json(&pins["catalogs"]["build"])?;
+    let build: crate::build_identity::BuildIdentity = records::decode(&pins["catalogs"]["build"])?;
     ensure!(
         build == crate::build_identity::current(),
         "qualification executable build binding differs"
@@ -307,9 +306,13 @@ pub fn managed_permits() -> Option<Arc<dyn crate::rotation::restriction::Funding
     })
 }
 
+fn decode_binding(bytes: &[u8]) -> Result<Binding> {
+    events::decode_object(&crate::config_io::parse_json(bytes)?)
+}
+
 fn install_mode(path: &Path, config: &Path, managed: bool) -> Result<()> {
     let file = crate::private_fs::open_file(path, false)?;
-    let binding: Binding = crate::config_io::parse_json(&read_document(file, path, LIMIT)?)?;
+    let binding = decode_binding(&read_document(file, path, LIMIT)?)?;
     ensure!(
         binding.version == 1 && identifier(&binding.run) && identifier(&binding.session),
         "invalid qualification binding"
@@ -1008,6 +1011,17 @@ mod tests {
             config_sha256: String::new(),
             expires_at: 0,
         };
+        assert!(decode_binding(&serde_json::to_vec(&binding).unwrap()).unwrap() == binding);
+        let positional = serde_json::json!([
+            binding.version,
+            binding.run,
+            binding.session,
+            binding.registry,
+            binding.pin_digest,
+            binding.config_sha256,
+            binding.expires_at
+        ]);
+        assert!(decode_binding(&serde_json::to_vec(&positional).unwrap()).is_err());
         assert!(connection(&binding).is_err());
         assert_eq!(contents(), before);
     }

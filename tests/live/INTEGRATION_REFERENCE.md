@@ -344,7 +344,8 @@ distinct payers or nonces and canonical debit proofs after the calls.
 The runner checks typed application events for dispatch dependencies and
 execution eligibility, including unsigned cases. Each current registry
 document must fit the 16 MiB evidence limit. The runner checks executable
-identity and digest before publishing the session binding.
+identity and digest before publishing the session binding. The child
+requires a named JSON object in both the binding file and registry.
 Historical reports can display incomplete observations. Each observed
 authorization must match the case that admitted its attempt ID. Each paid
 attempt can contribute at most one proof marked `verified`.
@@ -437,6 +438,8 @@ target/release/examples/live_integration authorize-registry \
 - `prepare` pins binary build identity and SHA-256, fetches and hashes full
   catalogs (up to 128 MiB), validates tools and arguments, reloads the frozen
   catalogs to verify exact parity, and writes an immutable `prepared` record.
+  The registry digest covers the exact stored pin bytes. The supervisor
+  reads pins, catalog metadata, and build identity as named JSON objects.
   At execution the supervisor verifies the frozen files once. The application
   launcher and owned Tor supervisor share the resulting configuration and
   catalog snapshot. A restart uses the same pins and original deadline.
