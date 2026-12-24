@@ -23,11 +23,11 @@ pub(crate) async fn pool_observation(pool: &str) -> Option<PoolObservation> {
 }
 fn pending(guard: Arc<Guard>, pool: &str) -> Result<Option<PoolObservation>> {
     let db = connection(&guard.binding)?;
-    let mut query = db.prepare("SELECT r.detail FROM events r WHERE r.run=?1 AND r.kind='pool_observation_requested' AND json_extract(CASE WHEN json_valid(r.detail) THEN r.detail END,'$.pool')=?2 AND json_extract(CASE WHEN json_valid(r.detail) THEN r.detail END,'$.session')=?3 AND NOT EXISTS(SELECT 1 FROM events e WHERE e.run=r.run AND e.kind='application_pool_observation' AND json_extract(CASE WHEN json_valid(e.detail) THEN e.detail END,'$.request')=json_extract(CASE WHEN json_valid(r.detail) THEN r.detail END,'$.request')) ORDER BY r.seq LIMIT 2")?;
+    let mut query = db.prepare(&format!("SELECT {} FROM events r WHERE r.run=?1 AND r.kind='pool_observation_requested' AND json_extract(CASE WHEN json_valid(r.detail) THEN r.detail END,'$.pool')=?2 AND json_extract(CASE WHEN json_valid(r.detail) THEN r.detail END,'$.session')=?3 AND NOT EXISTS(SELECT 1 FROM events e WHERE e.run=r.run AND e.kind='application_pool_observation' AND json_extract(CASE WHEN json_valid(e.detail) THEN e.detail END,'$.request')=json_extract(CASE WHEN json_valid(r.detail) THEN r.detail END,'$.request')) ORDER BY r.seq LIMIT 2", crate::qualification::document_column("r.detail")))?;
     let requests = query
         .query_map(
             params![guard.binding.run, pool, guard.binding.session],
-            |r| r.get::<_, String>(0),
+            |r| crate::qualification::row_document(r, 0),
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     ensure!(
@@ -63,7 +63,7 @@ impl PoolObservation {
         let mut db = connection(&self.guard.binding)?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // Completion may outlive dispatch authority; it grants no further work.
-        let raw: String = tx.query_row("SELECT detail FROM events WHERE run=?1 AND kind='pool_observation_requested' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.request')=?2",params![self.guard.binding.run,self.request["request"].as_str()],|r|r.get(0))?;
+        let raw: String = tx.query_row(&format!("SELECT {} FROM events WHERE run=?1 AND kind='pool_observation_requested' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.request')=?2", crate::qualification::document_column("detail")),params![self.guard.binding.run,self.request["request"].as_str()],|r|crate::qualification::row_document(r,0))?;
         ensure!(
             bounded(raw)? == self.request,
             "pool observation request changed"
@@ -71,9 +71,12 @@ impl PoolObservation {
         let existing: Option<i64> = tx.query_row("SELECT seq FROM events WHERE run=?1 AND kind='application_pool_observation' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.request')=?2",params![self.guard.binding.run,self.request["request"].as_str()],|r|r.get(0)).optional()?;
         ensure!(existing.is_none(), "pool observation already completed");
         let manifest: String = tx.query_row(
-            "SELECT manifest FROM runs WHERE id=?1",
+            &format!(
+                "SELECT {} FROM runs WHERE id=?1",
+                crate::qualification::document_column("manifest")
+            ),
             [&self.guard.binding.run],
-            |r| r.get(0),
+            |r| crate::qualification::row_document(r, 0),
         )?;
         ensure!(
             state["treasury_id"] == bounded(manifest)?["treasury_id"],

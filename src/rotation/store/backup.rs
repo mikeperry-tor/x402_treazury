@@ -32,6 +32,9 @@ impl Store {
         // Pre-create owner-only: SQLite VACUUM INTO accepts an empty file.
         let database_file = private_file(&database, true)?;
         boundary(Boundary::DatabaseWrite)?;
+        // VACUUM inherits NOFOLLOW from the owning connection. Resolve
+        // system aliases in the parent while protecting the destination leaf.
+        let database = sqlite::checked(&database, StrictPrivateDir)?;
         self.db.execute(
             "VACUUM INTO ?1",
             [database.to_str().context("backup path must be UTF-8")?],

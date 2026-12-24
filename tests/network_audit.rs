@@ -82,3 +82,45 @@ fn runtime_egress_constructors_are_centralized() {
         }
     }
 }
+
+#[test]
+fn private_sqlite_constructors_are_centralized() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for path in operational_sources(root) {
+        let relative = path.strip_prefix(root).unwrap();
+        if matches!(
+            relative.to_str(),
+            Some(
+                "src/private_fs/sqlite.rs"
+                    | "src/treasury/regtest.rs"
+                    | "src/rotation/store/test_vfs.rs"
+            )
+        ) || relative.iter().skip(1).any(|part| {
+            let name = part.to_string_lossy();
+            let stem = name.trim_end_matches(".rs");
+            stem == "tests" || stem.ends_with("_tests")
+        }) {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        // Skip individual top-level test items, including inline fixture modules.
+        let mut fixture = false;
+        let mut production = String::new();
+        for line in text.lines() {
+            fixture |=
+                line == "#[cfg(test)]" || line.starts_with("#[cfg(all(test,") || line == "#[test]";
+            if fixture {
+                if line == "}" || (!line.starts_with(' ') && line.ends_with(';')) {
+                    fixture = false;
+                }
+            } else {
+                production.extend(line.split_whitespace());
+            }
+        }
+        assert!(
+            !production.contains("Connection::open"),
+            "{} bypasses private SQLite",
+            relative.display()
+        );
+    }
+}

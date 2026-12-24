@@ -55,6 +55,7 @@ pub(crate) mod scheduling;
 pub(crate) mod selection;
 use super::error::AdmissionError;
 use super::transaction::{OperationStatus, TransactionFacts};
+use crate::private_fs::sqlite::{self, ParentPolicy::*};
 use crate::{payment::signer::EvmSigner, private_fs::ExclusiveLock};
 use alloy_primitives::U256;
 use anyhow::{Context, Result, ensure};
@@ -62,7 +63,7 @@ use chacha20poly1305::{
     ChaCha20Poly1305, KeyInit, Nonce,
     aead::{Aead, Generate, Payload},
 };
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
@@ -284,17 +285,6 @@ pub struct Store {
     key: Zeroizing<[u8; 32]>,
     id: String,
 }
-fn database_paths(dir: &Path) -> Result<()> {
-    crate::private_fs::check_sqlite_database(&dir.join("state.sqlite"))?;
-    for name in [
-        "state.sqlite-wal",
-        "state.sqlite-shm",
-        "state.sqlite-journal",
-    ] {
-        crate::private_fs::check_sqlite_sidecar(&dir.join(name))?;
-    }
-    Ok(())
-}
 fn private_file(path: &Path, create: bool) -> Result<File> {
     if create {
         crate::private_fs::create_file(path)
@@ -422,7 +412,7 @@ impl Store {
             File::open(parent)?.sync_all()?;
         }
         private_file(&dir.join("state.sqlite"), true)?.sync_all()?;
-        let mut db = Connection::open(dir.join("state.sqlite"))?;
+        let mut db = sqlite::open_exclusive(&dir.join("state.sqlite"), StrictPrivateDir, &owner)?;
         configure(&db)?;
         let id = Uuid::new_v4().to_string();
         let encrypted = seal(
@@ -506,8 +496,6 @@ impl Store {
         let owner =
             ExclusiveLock::acquire(private_file(&dir.join("owner.lock"), false)?, "treasury")
                 .context("state_in_use")?;
-        database_paths(dir)?;
-        private_file(&dir.join("state.sqlite"), false)?;
         let (id, key) = {
             let preflight = preflight::snapshot(dir)?;
             let id = read_identity(&preflight.db, expected_network)?;
@@ -519,10 +507,7 @@ impl Store {
             read_snapshot(&preflight.db, &key, &id, expected_network)?;
             (id, key)
         };
-        let db = Connection::open_with_flags(
-            dir.join("state.sqlite"),
-            OpenFlags::SQLITE_OPEN_READ_WRITE,
-        )?;
+        let db = sqlite::open_exclusive(&dir.join("state.sqlite"), StrictPrivateDir, &owner)?;
         configure(&db)?;
         db.execute_batch(include_str!("store/extensions.sql"))?;
         let mut store = Self::initialize(db, owner, key, id, expected_network)?;
@@ -1115,58 +1100,21 @@ fn allocation_jobs(
     }
     Ok(jobs)
 }
-fn inspect_live<T>(dir: &Path, read: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+fn inspect_state<T>(dir: &Path, read: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
     directory(dir)?;
-    database_paths(dir)?;
-    // SQLite NOFOLLOW also rejects symlinked parents (e.g. macOS /var).
-    // Parent aliases are supported; the validated database leaf remains protected.
-    let dir = dir.canonicalize()?;
-    let db = Connection::open_with_flags(
-        dir.join("state.sqlite"),
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    let tx = db.unchecked_transaction()?;
-    let result = read(&tx)?;
-    tx.commit()?;
-    Ok(result)
-}
-
-fn is_readonly_rollback(error: &anyhow::Error) -> bool {
-    matches!(
-        error.downcast_ref::<rusqlite::Error>(),
-        Some(rusqlite::Error::SqliteFailure(code, _))
-            if code.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK
+    sqlite::inspect(
+        &dir.join("state.sqlite"),
+        StrictPrivateDir,
+        &dir.join("owner.lock"),
+        read,
     )
-}
-
-fn inspect_state<T>(dir: &Path, read: impl Fn(&Connection) -> Result<T>) -> Result<T> {
-    match inspect_live(dir, &read) {
-        Err(error) if is_readonly_rollback(&error) => {
-            // A stopped writer left a hot journal. Recover only a copy before
-            // the writable owner has authenticated the wallet and key.
-            let _reader = ExclusiveLock::try_reader(
-                crate::private_fs::open_file(&dir.join("owner.lock"), false)?,
-                "treasury",
-            )
-            .context("state_in_use")?;
-            let snapshot = preflight::snapshot(dir)?;
-            read(&snapshot.db)
-        }
-        result => result,
-    }
 }
 
 pub(super) fn inspect_state_owned<T>(
     dir: &Path,
-    read: impl Fn(&Connection) -> Result<T>,
+    read: impl FnOnce(&Connection) -> Result<T>,
 ) -> Result<T> {
-    match inspect_live(dir, &read) {
-        Err(error) if is_readonly_rollback(&error) => {
-            let snapshot = preflight::snapshot(dir)?;
-            read(&snapshot.db)
-        }
-        result => result,
-    }
+    read(&preflight::snapshot(dir)?.db)
 }
 
 /// Runtime identity discovery reads no financial history and grants no spending

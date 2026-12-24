@@ -1503,8 +1503,9 @@ catalog_cache_ttl_seconds = "indefinite" # Default; 0 disables disk caching; pos
   separate URL, network and isolation policy, transport flags, timeouts,
   limits, TTL, and resource kind. Caps: 4,096 entries, 128 MiB payload and
   metadata, 144 MiB SQLite file (oldest entries evict with a log). Cache I/O
-  errors warn and fall back to origin fetches. Treat `http-cache/` as private
-  cache state; stop the app before deleting it.
+  errors warn and fall back to origin fetches. Concurrent cache opens preserve
+  SQLite's writer locks during [file validation](development.md#portability).
+  Treat `http-cache/` as private cache state and stop the app before deleting it.
 - **Bypass and logging:** Live qualification always bypasses disk caching.
   `DEBUG` logs report `miss`, `disk_hit`, `revalidate`, `revalidated`,
   `shared_load`, and `stored` along with response policy labels without raw

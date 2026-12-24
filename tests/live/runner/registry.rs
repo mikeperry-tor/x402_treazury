@@ -1,11 +1,12 @@
 //! No network or signing. Reservations survive errors, cancellations and restarts.
+use x402_treazury::private_fs::sqlite::{self, ParentPolicy::*};
 use super::{
     files,
     manifest::{Manifest, identifier, usdc as atomic_usdc},
     planner::Plan,
 };
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -130,10 +131,7 @@ impl Registry {
         files::create_file(&root.join("owner.lock"))?.sync_all()?;
         files::create_file(&root.join("registry.sqlite"))?.sync_all()?;
         let lock = files::lock(&root.join("owner.lock"))?;
-        let mut db = Connection::open_with_flags(
-            root.join("registry.sqlite"),
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
+        let mut db = sqlite::open_exclusive(&root.join("registry.sqlite"), StrictPrivateDir, &lock)?;
         db.execute_batch(
             "PRAGMA synchronous=FULL; PRAGMA journal_mode=DELETE; PRAGMA foreign_keys=ON;",
         )?;
@@ -172,19 +170,12 @@ impl Registry {
             "qualification",
         )
         .context("a supervised application still has the registry open")?;
-        files::regular(&root.join("registry.sqlite"))?;
-        for suffix in ["-journal", "-wal", "-shm"] {
-            files::sqlite_sidecar(&root.join(format!("registry.sqlite{suffix}")))?;
-        }
         let readonly = x402_treazury::qualification::open_readonly_registry(&root)?;
         let (db, snapshot) = if read_only {
             readonly
         } else {
             drop(readonly);
-            let db = Connection::open_with_flags(
-                root.join("registry.sqlite"),
-                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-            )?;
+            let db = sqlite::open_exclusive(&root.join("registry.sqlite"), StrictPrivateDir, &lock)?;
             (db, None)
         };
         // Establish the drop order before any fallible checks, keeping the

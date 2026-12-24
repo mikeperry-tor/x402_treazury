@@ -1,6 +1,7 @@
 //! Owner-private storage. Creation permissions are established atomically, before
 //! a second principal could retain a descriptor to a subsequently populated file.
 mod ownership;
+pub mod sqlite;
 pub use ownership::ExclusiveLock;
 
 use anyhow::{Result, ensure};

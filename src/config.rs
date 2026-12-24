@@ -21,18 +21,19 @@ fn absolute(path: &Path) -> Result<PathBuf> {
         std::env::current_dir()?.join(path)
     })
 }
+pub(crate) fn local_spec(table: &toml::Table, declaring: &Path) -> Option<PathBuf> {
+    let spec = table.get("spec")?.as_str()?;
+    if spec.is_empty() || spec.starts_with("https://") || spec.starts_with("http://") {
+        return None;
+    }
+    Some(declaring.parent().unwrap_or(Path::new(".")).join(spec))
+}
 fn resolve_spec(table: &mut toml::Table, declaring: &Path) {
-    if let Some(toml::Value::String(spec)) = table.get_mut("spec")
-        && !spec.starts_with("https://")
-        && !spec.starts_with("http://")
-        && !spec.is_empty()
-    {
-        *spec = declaring
-            .parent()
-            .unwrap_or(Path::new("."))
-            .join(&*spec)
-            .to_string_lossy()
-            .into_owned();
+    if let Some(path) = local_spec(table, declaring) {
+        table.insert(
+            "spec".into(),
+            toml::Value::String(path.to_string_lossy().into_owned()),
+        );
     }
 }
 pub async fn read_table(path: &Path) -> Result<toml::Table> {

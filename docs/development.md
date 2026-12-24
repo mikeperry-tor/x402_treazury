@@ -24,6 +24,12 @@ abstraction with equivalent correctness and security contracts.
     parents reject file-inheriting grants (non-inheriting parent grants remain
     valid). Linux owner-only modes constrain POSIX ACL masks (default ACLs can
     remain), and SQLite copies the private database mode to its sidecars.
+  - `private_fs::sqlite` opens existing files with `SQLITE_OPEN_NOFOLLOW`
+    after validating the parent and all three sidecars. Wallet, cache, and
+    qualification directories must be owner-only. Discovery registries may
+    use existing directories subject to the parent ACL rule above.
+    Stopped snapshots copy at most the length of each opened source file
+    and fail on a short read. SQLite reconstructs shared memory privately.
   - Live SQLite validation checks file metadata and macOS ACLs without
     opening the database or shared memory file. Closing another descriptor
     can release the process's SQLite locks. Only optional sidecars can be

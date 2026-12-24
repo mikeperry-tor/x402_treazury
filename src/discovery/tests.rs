@@ -1362,7 +1362,7 @@ provider_management_remote=true
 raw_url_calls=true
 remote_provider_directories=["x402-list"]
 wallet="agent_shared"
-source_registry_file="registry.sqlite"
+source_registry_file="research.sqlite"
 [servers.analysis]
 listen='127.0.0.1:0'
 bearer_token_env='UNSET_ANALYSIS_TOKEN'
@@ -1386,6 +1386,7 @@ source_registry_file="registry.sqlite"
             );
             assert_eq!(shown["servers"][endpoint]["wallet"], "agent_shared");
         }
+        assert!(!dir.path().join("research.sqlite").exists());
         assert!(!dir.path().join("registry.sqlite").exists());
         assert!(!dir.path().join("state").exists());
     }
