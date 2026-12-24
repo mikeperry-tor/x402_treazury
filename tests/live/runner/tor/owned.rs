@@ -421,7 +421,10 @@ exec {} --exact tor::owned::tests::fake_tor --ignored --nocapture
                 n.to_string()
             );
             let marker = evidence.join("control-completion.json");
-            if n == 4 {
+            if n == 2 {
+                crate::tor::session::cancel_during_shutdown(tor, &evidence, socks).await;
+                assert!(!marker.exists());
+            } else if n == 4 {
                 std::fs::hard_link(evidence.join("tor-events.log"), evidence.join("alias"))
                     .unwrap();
                 assert!(tor.stop(&evidence).await.is_err());

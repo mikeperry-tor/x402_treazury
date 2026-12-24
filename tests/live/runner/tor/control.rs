@@ -110,7 +110,14 @@ impl Control {
     }
     pub async fn finish(mut self) -> Result<Observed> {
         self.closing.cancel();
-        self.writer.shutdown().await?;
+        if let Err(error) = self.writer.shutdown().await
+            && !matches!(
+                error.kind(),
+                std::io::ErrorKind::NotConnected | std::io::ErrorKind::BrokenPipe
+            )
+        {
+            return Err(error.into());
+        }
         let (file, events) = tokio::time::timeout(Duration::from_secs(5), &mut self.reader)
             .await
             .context("Tor control reader exceeded 5-second cleanup deadline")???;

@@ -60,10 +60,16 @@ pub struct Executable {
 }
 impl Executable {
     pub fn load(path: &Path) -> Result<Self> {
+        Self::load_canonical(path.canonicalize()?)
+    }
+    fn load_canonical(path: std::path::PathBuf) -> Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
         use x402_treazury::private_fs::FileIdentity;
-        let identity = FileIdentity::at(path)?;
-        let path = path.canonicalize()?;
-        let file = File::open(&path)?;
+        let identity = FileIdentity::at(&path)?;
+        let file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)?;
         ensure!(
             identity == FileIdentity::of(&file)?,
             "executable changed during open"
@@ -77,8 +83,15 @@ impl Executable {
             cancel_after_hash: None,
         })
     }
+    pub fn verify_identity(&self) -> Result<()> {
+        ensure!(
+            x402_treazury::private_fs::FileIdentity::at(&self.path)? == self.identity,
+            "executable replaced before spawn"
+        );
+        Ok(())
+    }
     pub fn checked(&self) -> Result<&Path> {
-        let current = Self::load(&self.path)?;
+        let current = Self::load_canonical(self.path.clone())?;
         ensure!(
             current.identity == self.identity && current.digest == self.digest,
             "executable changed before launch"
@@ -188,6 +201,12 @@ fn launch_rejects_content_change_replacement_and_symlink() {
     {
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&path, &link).unwrap();
-        assert!(Executable::load(&link).is_err());
+        let linked = Executable::load(&link).unwrap();
+        assert_eq!(linked.checked().unwrap(), path.canonicalize().unwrap());
+        let moved = dir.path().join("moved");
+        std::fs::rename(&path, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &path).unwrap();
+        assert!(linked.verify_identity().is_err());
+        assert!(linked.checked().is_err());
     }
 }

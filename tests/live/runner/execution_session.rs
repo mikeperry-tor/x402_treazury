@@ -167,7 +167,6 @@ impl Launcher<'_> {
         let directory = self
             .directory
             .join(format!("session-{}", uuid::Uuid::new_v4()));
-        files::create_dir(&directory)?;
         let binding = registry.application_binding(
             &manifest.run_id,
             directory
@@ -185,23 +184,29 @@ impl Launcher<'_> {
         if let Some(previous) = previous {
             unchanged_authority(previous, &binding)?;
         }
+        let (binary, _) = bundle.binary.checked_for(window)?;
+        ensure!(
+            now()? < self.expires_at,
+            "application authority expired before publication"
+        );
+        files::create_dir(&directory)?;
         let binding_file = directory.join("binding.json");
         files::publish(&binding_file, &serde_json::to_vec(&binding)?)?;
-        registry.event(
+        let at = now()?;
+        ensure!(
+            at < self.expires_at && !window.0.is_cancelled() && Instant::now() < window.1,
+            "application launch window closed"
+        );
+        registry.record_launch(
             &manifest.run_id,
-            "application_session",
-            &serde_json::to_value(&binding)?,
-            now()?,
-        )?;
-        registry.event(
-            &manifest.run_id,
-            "funding_execution",
+            &binding,
             &json!({"session":binding.session,
             "enabled":self.new_funding,"new_job_limit":manifest.limits.new_funding_jobs,
             "total_test_budget_usdc":manifest.limits.total_test_budget_usdc}),
-            now()?,
+            at,
+            window,
         )?;
-        let (binary, _) = bundle.binary.checked_for(window)?;
+        bundle.binary.verify_identity()?;
         ensure!(
             now()? < self.expires_at,
             "application authority expired before launch"

@@ -1531,10 +1531,18 @@ async fn runner_cancellation_retains_completed_peer_and_pending_claim_while_drai
         "COMPLETED"
     );
     let pending = cases.iter().find(|c| c["case"] == "pending").unwrap();
-    assert!(matches!(
-        pending["execution"].as_str(),
-        Some("DISPATCHING" | "TRANSPORT_UNCERTAIN")
-    ));
+    assert_eq!(pending["execution"], "TRANSPORT_UNCERTAIN");
+    for kind in ["mcp_failure", "mcp_finished"] {
+        assert_eq!(
+            report["runtime_events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e["kind"] == kind && e["detail"]["case"] == "pending")
+                .count(),
+            1
+        );
+    }
     assert_eq!(pending["reservation_atomic"], 0);
     assert!(
         pending["result_hash"].is_null(),

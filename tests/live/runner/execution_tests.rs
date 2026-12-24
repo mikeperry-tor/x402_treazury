@@ -917,6 +917,7 @@ async fn outage_preparation_refuses_managed_application_before_any_dispatch() {
         &BTreeMap::new(),
         &json!({}),
         &mut None,
+        &CancellationToken::new(),
     )
     .await
     .unwrap_err();
@@ -951,4 +952,31 @@ fn verified_bundle_retains_its_configuration_and_rejects_new_tampered_inputs() {
     std::fs::write(&f.frozen, b"changed").unwrap();
     assert_eq!(bundle.config_digest, files::hash(original));
     assert!(catalogs.verify(&f.manifest, &pins).is_err());
+}
+
+#[tokio::test]
+async fn cancellation_during_binary_check_publishes_no_session() {
+    let f = Fixture::new(Failure::None);
+    let environment = BTreeMap::new();
+    let launcher = session::Launcher {
+        directory: &f.directory,
+        frozen: &f.frozen,
+        environment: &environment,
+        profile: None,
+        managed: true,
+        new_funding: false,
+        expires_at: now().unwrap() + 30,
+    };
+    let mut bundle = f.bundle();
+    let stop = CancellationToken::new();
+    bundle.binary.cancel_after_hash = Some(stop.clone());
+    let count = || std::fs::read_dir(&f.directory).unwrap().count();
+    let before = count();
+    assert!(session::Application::start(launcher, &f.registry, &f.manifest, bundle,
+        (&stop, Instant::now() + Duration::from_secs(30))).is_err());
+    assert!(stop.is_cancelled());
+    assert_eq!(count(), before);
+    let report = f.registry.report(Some(&f.manifest.run_id), now().unwrap()).unwrap();
+    assert!(!report["runtime_events"].as_array().unwrap().iter().any(|e|
+        matches!(e["kind"].as_str(), Some("application_session" | "funding_execution"))));
 }
