@@ -21,7 +21,7 @@ mod tests {
             ("standard", 4, 800_000, 0, 2),
             ("rotation", 14, 2_800_000, 1, 2),
             ("extended", 28, 5_600_000, 2, 2),
-            ("treasury-only", 28, 5_600_000, 4, 2),
+            ("treasury-only", 26, 5_200_000, 4, 2),
             ("catalog", 3, 0, 0, 0),
             ("reliability", 2, 400_000, 0, 1),
         ] {
@@ -108,6 +108,19 @@ mod tests {
                 assert_eq!(rounds.len(), 2);
                 for round in rounds {
                     assert_eq!(round.depletion_cases.len(), 12);
+                    if name == "treasury-only" {
+                        assert_eq!(plan.funding_job_headroom, 0);
+                        assert_eq!(plan.total_test_budget_atomic, reserve);
+                        assert_eq!(round.service_cases.len(), 1);
+                        assert!(
+                            round
+                                .service_cases
+                                .iter()
+                                .all(|id| { plan.case_bindings[id]["wallet"] == round.pool }),
+                            "first use of another READY pool would require an extra refill"
+                        );
+                        continue;
+                    }
                     assert_eq!(round.service_cases.len(), 2);
                     assert_ne!(
                         plan.case_bindings[&round.service_cases[0]]["wallet"],
