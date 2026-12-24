@@ -65,6 +65,7 @@ mod test_log_capture;
 pub(crate) mod test_ports;
 
 pub mod private_fs;
+mod strict_json;
 
 #[cfg(test)]
 #[path = "../tests/support/exact.rs"]

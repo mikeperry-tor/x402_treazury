@@ -9,7 +9,7 @@ use crate::payment::{SpendPolicy, USDC, diagnostics};
 use alloy_primitives::{Address, B256, U256, keccak256};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use x402_chain_eip155::V2Eip155ExactClient;
@@ -78,7 +78,8 @@ pub struct ManagedPool {
 }
 struct Offer {
     version: u8,
-    raw: Value,
+    original: Box<RawValue>,
+    timeout: u64,
     amount: U256,
     payee: Address,
 }
@@ -321,8 +322,7 @@ impl ManagedPool {
         if let Some((key, receipt)) = hint {
             key.learn(offer.amount, receipt);
         }
-        let requirements_hash =
-            keccak256(serde_json::to_vec(&offer.raw).context(facts)?).to_string();
+        let requirements_hash = keccak256(offer.original.get().as_bytes()).to_string();
         let qualification = crate::qualification::payment_context().context(facts)?;
         diagnostics::stage("wallet_admission");
         {
@@ -453,32 +453,35 @@ fn prepare_challenge(
             .context(AdmissionError::UnsupportedPayment(
                 "payment challenge required",
             ))?;
-    let mut challenge: Value = serde_json::from_slice(&STANDARD.decode(header.as_bytes())?)?;
+    let bytes = STANDARD.decode(header.as_bytes())?;
+    let mut challenge = crate::payment::payment_json(&bytes)?.context(
+        AdmissionError::UnsupportedPayment("malformed payment challenge"),
+    )?;
     let omitted = strip_extensions(&mut challenge)?;
-    let offer = select_offer(&challenge, policy)?;
-    challenge["accepts"] = serde_json::json!([offer.raw.clone()]);
-    if let Some(desc) = challenge.pointer_mut("/resource/description")
-        && let Some(text) = desc.as_str()
-    {
-        if text.chars().count() > 500 {
-            tracing::debug!(
-                limit_chars = 500,
-                "x402 challenge description truncated for facilitator protocol compatibility"
-            );
-        }
-        *desc = Value::String(text.chars().take(500).collect());
+    let offer = select_original(&challenge, policy, &bytes)?;
+    // Keep extensions out of managed signing and restore only the selected
+    // raw offer after parsing the envelope.
+    challenge["accepts"] = serde_json::json!([]);
+    if let Some(resource) = challenge.get_mut("resource") {
+        crate::payment::truncate_description(resource);
     }
     // Parse once; the SDK signs this exact selected envelope on each
     // permitted unpublished attempt, without reconstructing HTTP responses.
     let challenge = if offer.version == 1 {
-        let envelope: x402_types::proto::v1::PaymentRequired<x402_types::proto::OriginalJson> =
+        let mut envelope: x402_types::proto::v1::PaymentRequired<x402_types::proto::OriginalJson> =
             serde_json::from_value(challenge)
                 .map_err(|_| AdmissionError::UnsupportedPayment("malformed v1 envelope"))?;
+        envelope
+            .accepts
+            .push(x402_types::proto::OriginalJson(offer.original.clone()));
         x402_types::proto::PaymentRequired::V1(envelope)
     } else {
-        let envelope: x402_types::proto::v2::PaymentRequired<x402_types::proto::OriginalJson> =
+        let mut envelope: x402_types::proto::v2::PaymentRequired<x402_types::proto::OriginalJson> =
             serde_json::from_value(challenge)
                 .map_err(|_| AdmissionError::UnsupportedPayment("malformed v2 envelope"))?;
+        envelope
+            .accepts
+            .push(x402_types::proto::OriginalJson(offer.original.clone()));
         x402_types::proto::PaymentRequired::V2(envelope)
     };
     Ok((challenge, offer, omitted))
@@ -508,14 +511,7 @@ async fn sign_authorization(
         .select(&candidates)
         .context("managed SDK rejected selected requirements")?;
     let signature = candidate.sign().await.context("managed signing failed")?;
-    let payload: Value = serde_json::from_slice(&STANDARD.decode(&signature)?)?;
-    ensure!(
-        payload
-            .get("extensions")
-            .is_none_or(|v| v.as_object().is_some_and(|m| m.is_empty())),
-        "managed signer unexpectedly emitted extensions"
-    );
-    let auth = validate_payload(&payload, offer, &prepared.address)?;
+    let auth = validate_signed(&STANDARD.decode(&signature)?, offer, &prepared.address)?;
     Ok((signature, auth))
 }
 
@@ -542,7 +538,14 @@ fn strip_extensions(challenge: &mut Value) -> Result<bool> {
         .remove("extensions");
     Ok(omitted)
 }
-fn select_offer(challenge: &Value, policy: &SpendPolicy) -> Result<Offer> {
+fn select_original(challenge: &Value, policy: &SpendPolicy, bytes: &[u8]) -> Result<Offer> {
+    #[derive(serde::Deserialize)]
+    struct Offers<'a> {
+        #[serde(borrow)]
+        accepts: Vec<&'a RawValue>,
+    }
+    let original: Offers<'_> = crate::strict_json::raw(bytes)
+        .map_err(|_| AdmissionError::UnsupportedPayment("missing offers"))?;
     let version = match challenge["x402Version"].as_u64() {
         Some(1) => 1u8,
         Some(2) => 2u8,
@@ -558,9 +561,11 @@ fn select_offer(challenge: &Value, policy: &SpendPolicy) -> Result<Offer> {
     );
     let mut price_rejected = false;
     let mut selected: Option<Offer> = None;
-    for raw in challenge["accepts"]
+    for (raw, original) in challenge["accepts"]
         .as_array()
         .context(AdmissionError::UnsupportedPayment("missing offers"))?
+        .iter()
+        .zip(original.accepts)
     {
         let parsed = (|| -> Result<Offer> {
             ensure!(raw.is_object(), "malformed offer");
@@ -615,7 +620,8 @@ fn select_offer(challenge: &Value, policy: &SpendPolicy) -> Result<Offer> {
             ensure!(timeout > 0, "invalid payment timeout");
             Ok(Offer {
                 version,
-                raw: raw.clone(),
+                original: original.to_owned(),
+                timeout,
                 amount,
                 payee,
             })
@@ -654,7 +660,23 @@ fn atomic(value: &Value) -> Result<U256> {
     );
     Ok(U256::from_str_radix(s, 10)?)
 }
-fn validate_payload(payload: &Value, offer: &Offer, payer: &str) -> Result<Authorization> {
+fn validate_signed(bytes: &[u8], offer: &Offer, payer: &str) -> Result<Authorization> {
+    let mut fields: std::collections::BTreeMap<String, &RawValue> = crate::strict_json::raw(bytes)?;
+    if offer.version == 2 {
+        ensure!(
+            fields
+                .remove("accepted")
+                .is_some_and(|v| v.get() == offer.original.get()),
+            "payment payload requirements mismatch"
+        );
+    }
+    let payload = serde_json::to_value(fields)?;
+    ensure!(
+        payload
+            .get("extensions")
+            .is_none_or(|v| v.as_object().is_some_and(|m| m.is_empty())),
+        "managed signer unexpectedly emitted extensions"
+    );
     if offer.version == 1 {
         ensure!(
             payload["x402Version"] == 1
@@ -664,7 +686,7 @@ fn validate_payload(payload: &Value, offer: &Offer, payer: &str) -> Result<Autho
         );
     } else {
         ensure!(
-            payload["x402Version"] == 2 && payload["accepted"] == offer.raw,
+            payload["x402Version"] == 2,
             "payment payload requirements mismatch"
         );
     }
@@ -690,12 +712,7 @@ fn validate_payload(payload: &Value, offer: &Offer, payer: &str) -> Result<Autho
             && before > clock
             && before
                 <= clock
-                    .checked_add(
-                        offer.raw["maxTimeoutSeconds"]
-                            .as_u64()
-                            .unwrap()
-                            .min(crate::payment::MAX_AUTHORITY_SECONDS)
-                    )
+                    .checked_add(offer.timeout.min(crate::payment::MAX_AUTHORITY_SECONDS))
                     .context("timeout overflow")?
             && after < before,
         "invalid signed validity interval"
@@ -716,6 +733,12 @@ fn validate_payload(payload: &Value, offer: &Offer, payer: &str) -> Result<Autho
 #[cfg(test)]
 mod offer_tests {
     use super::*;
+    fn select_offer(challenge: &Value, policy: &SpendPolicy) -> Result<Offer> {
+        select_original(challenge, policy, &serde_json::to_vec(challenge)?)
+    }
+    fn validate_payload(payload: &Value, offer: &Offer, payer: &str) -> Result<Authorization> {
+        validate_signed(&serde_json::to_vec(payload)?, offer, payer)
+    }
     fn offer(amount: &str, payee: u8) -> Value {
         serde_json::json!({"scheme":"exact","network":"eip155:8453","asset":USDC,
             "amount":amount,"payTo":format!("0x{payee:040x}"),"maxTimeoutSeconds":60,
@@ -747,7 +770,10 @@ mod offer_tests {
                 );
                 let (challenge, selected, _) =
                     prepare_challenge(&response, &SpendPolicy { max_atomic: None }).unwrap();
-                assert_eq!(selected.raw, raw);
+                assert_eq!(
+                    serde_json::from_str::<Value>(selected.original.get()).unwrap(),
+                    raw
+                );
                 let candidates = if version == 1 {
                     crate::payment::BoundedClient(crate::payment::V1ExactClient::new(
                         signer.clone(),
@@ -910,7 +936,10 @@ mod offer_tests {
                 .count(),
             500
         );
-        assert_eq!(selected.raw, original_offer);
+        assert_eq!(
+            serde_json::from_str::<Value>(selected.original.get()).unwrap(),
+            original_offer
+        );
         let logs = std::fs::read_to_string(log.path()).unwrap();
         assert!(
             logs.contains("DEBUG") && logs.contains("description truncated"),
@@ -961,7 +990,10 @@ mod offer_tests {
         .unwrap();
         assert_eq!(selected.version, 1);
         assert_eq!(selected.amount, U256::from(1));
-        assert_eq!(selected.raw, v1["accepts"][0]);
+        assert_eq!(
+            serde_json::from_str::<Value>(selected.original.get()).unwrap(),
+            v1["accepts"][0]
+        );
     }
     #[test]
     fn sole_offer_ceiling_is_inclusive_and_unlimited_keeps_asset_validation() {
@@ -1021,7 +1053,10 @@ mod offer_tests {
         )
         .unwrap();
         assert_eq!(selected.amount, U256::from(20));
-        assert_eq!(selected.raw, challenge["accepts"][1]);
+        assert_eq!(
+            serde_json::from_str::<Value>(selected.original.get()).unwrap(),
+            challenge["accepts"][1]
+        );
         assert_eq!(
             selected.payee,
             format!("0x{:040x}", 2).parse::<Address>().unwrap()
@@ -1055,8 +1090,9 @@ mod offer_tests {
                 },
             )
             .unwrap()
-            .raw,
-            challenge["accepts"][2]
+            .original
+            .get(),
+            challenge["accepts"][2].to_string()
         );
     }
     #[test]
@@ -1068,7 +1104,10 @@ mod offer_tests {
         let expected = offer("20", 3);
         let challenge = serde_json::json!({"x402Version":2,"accepts":[cheap,equal,expected]});
         let selected = select_offer(&challenge, &SpendPolicy { max_atomic: None }).unwrap();
-        assert_eq!(selected.raw, challenge["accepts"][2]);
+        assert_eq!(
+            serde_json::from_str::<Value>(selected.original.get()).unwrap(),
+            challenge["accepts"][2]
+        );
     }
     #[test]
     fn v2_legacy_amount_metadata_never_selects_or_limits_the_authorized_amount() {
@@ -1091,7 +1130,10 @@ mod offer_tests {
             )
             .unwrap();
             assert_eq!(selected.amount, U256::from(1));
-            assert_eq!(selected.raw, challenge["accepts"][0]);
+            assert_eq!(
+                serde_json::from_str::<Value>(selected.original.get()).unwrap(),
+                challenge["accepts"][0]
+            );
         }
         for amount in [
             serde_json::json!(null),
@@ -1147,7 +1189,10 @@ mod offer_tests {
         .unwrap();
         assert_eq!(selected.version, 1);
         assert_eq!(selected.amount, U256::from(50000));
-        assert_eq!(selected.raw, challenge["accepts"][1]);
+        assert_eq!(
+            serde_json::from_str::<Value>(selected.original.get()).unwrap(),
+            challenge["accepts"][1]
+        );
     }
 
     #[tokio::test]
@@ -1191,7 +1236,10 @@ mod offer_tests {
                 },
             )
             .unwrap();
-            assert_eq!(selected.raw, raw);
+            assert_eq!(
+                serde_json::from_str::<Value>(selected.original.get()).unwrap(),
+                raw
+            );
             let candidates = if version == 1 {
                 crate::payment::BoundedClient(crate::payment::V1ExactClient::new(signer.clone()))
                     .accept(&challenge)
