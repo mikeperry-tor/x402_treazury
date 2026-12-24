@@ -404,6 +404,11 @@ async fn storage_failures_do_not_trigger_damaged_signer_fallback() {
 
 #[tokio::test]
 async fn damaged_final_signer_preserves_the_first_signed_authorization() {
+    if crate::test_log_capture::run_in_child(
+        "payment::best_effort_tests::signer_tests::damaged_final_signer_preserves_the_first_signed_authorization",
+    ) {
+        return;
+    }
     signer_flow(
         "READY",
         Fault::Damaged(WalletSignerFailure::Unseal),

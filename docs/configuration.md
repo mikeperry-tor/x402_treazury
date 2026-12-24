@@ -1283,7 +1283,8 @@ keys, and the reserved JSON key `$serde_json::private::RawValue` before signing.
   can supply the offer only when the header is absent or also advertises
   version 1. A malformed version 2 header prevents fallback to a version 1 body.
 - **Version 1:** Uses a version 1 challenge from the response header or JSON
-  body. If both carry version 1 challenges, the client compares their
+  body. Invalid base64 in the header prevents signing even when the body
+  contains a valid offer. If both carry version 1 challenges, the client compares their
   decoded `accepts` arrays and rejects a mismatch before signing.
   The client rejects either version 1 copy if decoding could round a
   numeric annotation or turn a wide integer into a floating-point value.

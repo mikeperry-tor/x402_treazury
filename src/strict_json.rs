@@ -59,6 +59,21 @@ impl Numbers {
     }
 }
 
+fn validate_string<'a>(
+    keys: Option<&mut BTreeSet<Cow<'a, str>>>,
+    token: &'a str,
+    rest: &str,
+) -> Result<()> {
+    if rest.trim_ascii_start().starts_with(':') {
+        return insert_key(keys, token);
+    }
+    // RawValue skips Unicode validation in escaped string values.
+    if token.contains('\\') {
+        serde_json::from_str::<String>(token)?;
+    }
+    Ok(())
+}
+
 fn insert_key<'a>(keys: Option<&mut BTreeSet<Cow<'a, str>>>, token: &'a str) -> Result<()> {
     let key = match serde_json::from_str::<&str>(token) {
         Ok(s) => Cow::Borrowed(s),
@@ -128,9 +143,7 @@ impl<'a> Document<'a> {
                         .get();
                     let end = pos + token.len();
                     if token.starts_with('"') {
-                        if text[end..].trim_ascii_start().starts_with(':') {
-                            insert_key(objects.last_mut(), token)?;
-                        }
+                        validate_string(objects.last_mut(), token, &text[end..])?;
                     } else {
                         numbers.check(token, text, pos, &mut projection)?;
                     }
@@ -150,19 +163,44 @@ impl<'a> Document<'a> {
 
 /// Only v2 supports opaque annotations beyond the numeric range of Value.
 /// The projection never supplies signed bytes or the journaled offer.
-pub(crate) fn challenge(bytes: &[u8]) -> Result<Value> {
+pub(crate) struct Challenge {
+    pub view: Value,
+    pub offers: Vec<Box<RawValue>>,
+    pub exact_extensions: bool,
+}
+pub(crate) fn challenge(bytes: &[u8]) -> Result<Challenge> {
     let document = Document::parse(bytes, Numbers::Challenge)?;
-    let Some(view) = document.projection else {
-        return document
-            .decode()
-            .map_err(|_| Error::custom("invalid challenge document"));
-    };
-    let value: Value =
-        serde_json::from_slice(&view).map_err(|_| Error::custom("invalid challenge document"))?;
-    if value["x402Version"] != 2 || !value["accepts"].is_array() {
+    let value: Value = match &document.projection {
+        None => document.decode(),
+        Some(view) => serde_json::from_slice(view),
+    }
+    .map_err(|_| Error::custom("invalid challenge document"))?;
+    if document.projection.is_some() && (value["x402Version"] != 2 || !value["accepts"].is_array())
+    {
         return Err(Error::custom("ambiguous challenge number"));
     }
-    Ok(value)
+    #[derive(Deserialize)]
+    struct Original {
+        accepts: Vec<Box<RawValue>>,
+        extensions: Option<Box<RawValue>>,
+    }
+    let mut exact_extensions = true;
+    let offers = if value["accepts"].is_array() {
+        let original = document.decode::<Original>()?;
+        if document.projection.is_some()
+            && let Some(raw) = original.extensions
+        {
+            exact_extensions = from_str::<Value>(raw.get()).is_ok();
+        }
+        original.accepts
+    } else {
+        Vec::new()
+    };
+    Ok(Challenge {
+        view: value,
+        offers,
+        exact_extensions,
+    })
 }
 
 fn exact_number(token: &str) -> bool {
