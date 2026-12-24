@@ -383,3 +383,30 @@ async fn fallback_diagnostics_fixture() {
     }
     server.abort();
 }
+
+#[tokio::test]
+async fn private_target_keeps_origin_status() {
+    let relay = super::super::SearchRelay::fixture_methods(std::collections::BTreeMap::from([(
+        "GET".into(),
+        vec![(
+            "curl".into(),
+            "https://api.example.com/relay".into(),
+            crate::catalog::Config::default(),
+        )],
+    )]))
+    .unwrap();
+    let client = PaidClient::unsigned().with_document_relay(Some(Arc::new(relay)));
+    let options = Options::new(
+        "https://127.0.0.1/private",
+        IsolationId::bootstrap(),
+        4096,
+        "max_help_bytes",
+    );
+    let failure = Failure::status(
+        anyhow::Error::new(DocumentStatus(403)),
+        StatusCode::FORBIDDEN,
+        &HeaderMap::new(),
+    );
+    let error = fallback(&client, &options, failure).await.err().unwrap();
+    assert_eq!(error.downcast_ref::<DocumentStatus>().unwrap().0, 403);
+}

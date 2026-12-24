@@ -840,16 +840,12 @@ impl RelayContinuation {
         let cfg = &self.config;
         let error = &self.origin_error;
         let http_error = error.downcast_ref::<reqwest::Error>();
-        let reason = if http_error.is_some_and(|e| e.is_timeout() && e.is_connect()) {
-            "connection_timeout"
-        } else if http_error.is_some_and(reqwest::Error::is_timeout) {
-            "read_inactivity"
-        } else if http_error.is_some_and(reqwest::Error::is_connect) {
-            "connection"
-        } else if http_error.and_then(reqwest::Error::status).is_some() {
-            "http_status"
-        } else if http_error.is_some() {
-            "transport"
+        let reason = if let Some(http) = http_error {
+            if http.status().is_some() {
+                "http_status"
+            } else {
+                crate::payment::diagnostics::transport_reason(http)
+            }
         } else {
             error
                 .downcast_ref::<LoadStage>()
