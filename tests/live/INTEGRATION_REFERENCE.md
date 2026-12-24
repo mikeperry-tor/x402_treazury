@@ -278,7 +278,9 @@ bytes, quotes, or upstream prose).
   runner checks its `prepared_record_sha256` across the checkpoint, drain,
   and reopening. It then verifies independent Base credit and Zcash
   confirmation. Round 2 repeats without a restart.
-- A promotion can leave the consumed slot vacant. The report keeps the
+- Promotion advances the consumed slot's generation by one even if the
+  slot remains vacant. Both generations must be nonnegative integers in
+  the Store's signed 64-bit range. The report keeps the
   promotion snapshot and uses the first allocation it observes at promotion,
   during service, or at the restart checkpoint. It checks the promoted payer,
   slot, reserve generation, replacement wallet, funding job, recipient, and
