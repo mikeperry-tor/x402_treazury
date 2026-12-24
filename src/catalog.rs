@@ -1414,7 +1414,9 @@ async fn read_catalog_body(
         return Err(crate::payment::IncompleteResponse::Catalog(status.as_u16()).into());
     }
     let body_started = std::time::Instant::now();
-    let bytes = crate::limits::read(response, limit, "static URL spec", "max_spec_bytes").await?;
+    let bytes = crate::limits::read(response, limit, "static URL spec", "max_spec_bytes")
+        .await
+        .map_err(|error| crate::payment::ResponseFacts::provider(status).attach(error))?;
     tracing::debug!(target: "x402_treazury::startup",
         body_ms = body_started.elapsed().as_millis() as u64, bytes = bytes.len(),
         "Catalog response body complete");

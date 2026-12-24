@@ -56,9 +56,6 @@ impl Failure {
         {
             return self.reason;
         }
-        if self.http_status.is_some() {
-            return "http_status";
-        }
         match self.reason {
             "The catalog exceeds the configured download size limit; no partial catalog was accepted" => {
                 "download_limit"
@@ -77,6 +74,7 @@ impl Failure {
             "The catalog HTTP request failed before a complete response was received" => {
                 "request_failed"
             }
+            _ if self.http_status.is_some() => "http_status",
             _ => match self.stage {
                 "local_read" => "local_read_failed",
                 "parse" => "invalid_json",
@@ -94,11 +92,10 @@ impl Failure {
             .downcast_ref::<LoadStage>()
             .map(|stage| stage.label())
             .unwrap_or(fallback_stage);
-        let http = error.downcast_ref::<reqwest::Error>();
         let relay = crate::discovery_relay::RelayFailure::retained(error);
-        let http_status =
-            crate::discovery_relay::document::SharedFailure::capture(error, "catalog_unavailable")
-                .status();
+        let captured =
+            crate::discovery_relay::document::SharedFailure::capture(error, "catalog_unavailable");
+        let http_status = captured.status();
         let mut transport_code = None;
         let reason = if let Some(problem) = error.downcast_ref::<Problem>() {
             problem.0
@@ -112,10 +109,10 @@ impl Failure {
             "The server returned only part of the catalog; a complete document is required"
         } else if let Some(relay) = relay {
             relay.explanation()
-        } else if http_status.is_some() {
+        } else if captured.rejection_status().is_some() {
             "The catalog server returned an unsuccessful HTTP status"
-        } else if let Some(http) = http {
-            match crate::payment::diagnostics::transport_reason(http) {
+        } else if let Some(transport) = captured.transport() {
+            match transport {
                 "tls_failure" => {
                     transport_code = Some("tls_failure");
                     "Could not establish a secure connection to the catalog server"

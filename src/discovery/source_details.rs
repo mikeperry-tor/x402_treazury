@@ -304,10 +304,7 @@ fn usage_failure(documentation: &mut Value, error: &anyhow::Error) {
             json!("documentation max_help_bytes exceeded; complete content rejected");
         documentation["limit_setting"] = json!(limit.setting);
         documentation["limit_bytes"] = json!(limit.limit);
-    } else if let Some(status) = captured
-        .status()
-        .and_then(|status| StatusCode::from_u16(status).ok())
-    {
+    } else if let Some(status) = captured.rejection_status() {
         documentation["status"] = json!(response_status(status));
     } else {
         documentation["status"] = json!("unreachable");
@@ -381,10 +378,7 @@ fn failure(error: &anyhow::Error) -> Value {
         json!({"status":"invalid_document","reason":"partial_response"})
     } else if let Some(status) = error.downcast_ref::<RejectedDocument>() {
         json!({"status":status.0})
-    } else if let Some(status) = captured
-        .status()
-        .and_then(|status| StatusCode::from_u16(status).ok())
-    {
+    } else if let Some(status) = captured.rejection_status() {
         json!({"status":response_status(status)})
     } else {
         let category = match captured.transport() {
@@ -483,6 +477,24 @@ fn classify(kind: &str, mime: Option<&str>, bytes: &[u8]) -> &'static str {
 #[cfg(test)]
 mod root_tests {
     use super::*;
+    #[test]
+    fn interrupted_success_keeps_status_and_cause_for_usage_and_probes() {
+        use crate::payment::error::{Cause, ExchangeError};
+        let mut facts = ExchangeError::capture(&anyhow::anyhow!("fixture"));
+        facts.status = Some(200);
+        facts.cause = Cause::Transport("read_inactivity");
+        let error = anyhow::Error::new(facts);
+        let mut usage = json!({});
+        usage_failure(&mut usage, &error);
+        assert_eq!(usage["http_status"], 200);
+        assert_eq!(usage["status"], "unreachable");
+        assert_eq!(usage["reason"], "documentation read_inactivity");
+        let probe = failure(&error);
+        assert_eq!(probe["get_status"], 200);
+        assert_eq!(probe["status"], "unreachable");
+        assert_eq!(probe["reason"], "timeout");
+    }
+
     #[test]
     fn ambiguous_paths_never_verify_a_candidate() {
         let bytes =
