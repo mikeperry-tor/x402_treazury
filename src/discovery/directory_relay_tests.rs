@@ -409,7 +409,7 @@ async fn directory_relay_fixture() {
         )
         .await
         .unwrap_err();
-    assert!(error.is::<crate::discovery_relay::document::PossiblePayment>());
+    assert!(crate::payment::may_have_charged(&error));
     let failure = crate::discovery_relay::RelayFailure::retained(&error).unwrap();
     assert_eq!(failure.kind(), "partial_response");
     assert_eq!(failure.status(), Some(200));

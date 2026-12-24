@@ -1289,7 +1289,10 @@ async fn fetch_catalog_origin(
                         .contains_key(reqwest::header::CONTENT_RANGE)
                     {
                         return Err(Failure::validation(
-                            anyhow::Error::new(IncompleteRelayCatalog).context(LoadStage::Body),
+                            anyhow::Error::new(crate::payment::IncompleteResponse::Catalog(
+                                status.as_u16(),
+                            ))
+                            .context(LoadStage::Body),
                         ));
                     }
                     let headers = response.headers().clone();
@@ -1318,7 +1321,7 @@ async fn fetch_catalog_origin(
                 let (status, headers, bytes) = read_catalog_body(response, cfg.max_spec_bytes)
                     .await
                     .map_err(|error| {
-                        let mut failure = if error.is::<IncompleteRelayCatalog>() {
+                        let mut failure = if error.is::<crate::payment::IncompleteResponse>() {
                             Failure::validation(error)
                         } else {
                             Failure::body(error)
@@ -1383,15 +1386,6 @@ fn catalog_request(
     }
 }
 
-#[derive(Debug)]
-struct IncompleteRelayCatalog;
-impl std::fmt::Display for IncompleteRelayCatalog {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("catalog partial_response")
-    }
-}
-impl std::error::Error for IncompleteRelayCatalog {}
-
 async fn read_catalog_body(
     response: reqwest::Response,
     limit: usize,
@@ -1401,7 +1395,7 @@ async fn read_catalog_body(
     if status == reqwest::StatusCode::PARTIAL_CONTENT
         || headers.contains_key(reqwest::header::CONTENT_RANGE)
     {
-        return Err(IncompleteRelayCatalog.into());
+        return Err(crate::payment::IncompleteResponse::Catalog(status.as_u16()).into());
     }
     let body_started = std::time::Instant::now();
     let bytes = crate::limits::read(response, limit, "static URL spec", "max_spec_bytes").await?;

@@ -305,9 +305,16 @@ Method retry boundaries are enforced strictly before any retry or relay:
   method's relay list, before any target signing. Any prior signed target
   attempt suppresses relay fallback. Relayed `402` responses are terminal and
   never signed.
-- **Recognized insufficient-funds traversal (managed profiles only):** After a
-  signed attempt receives a recognized structured insufficient-funds `402`
-  response, selection may visit each remaining eligible wallet in the pool's
+- **Unsigned payer handoff:** A validated price challenge can move an
+  unrestricted request to another eligible payer before signing, for any
+  method. Each payer obtains its own challenge. If a wallet cannot load its
+  signer before journal admission, only an unrestricted `GET`, `HEAD` or
+  payment-gated `POST` may switch wallets. Private headers stay with the
+  original wallet even when its signer fails.
+- **Recognized insufficient-funds traversal (managed profiles only):** After
+  signing, only unrestricted `GET`, `HEAD`, and eligible x402 `POST` requests
+  can retry. On a structured insufficient-funds `402` response, selection
+  may visit each remaining eligible wallet in the pool's
   current inventory once, fetching a fresh unsigned challenge through each
   wallet's own transport. A failed attempt to queue the asynchronous balance
   read leaves traversal available. Each signed authorization remains

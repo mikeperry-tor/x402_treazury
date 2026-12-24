@@ -117,7 +117,11 @@ impl Manager {
                     };
                     tracing::info!("Configured paid relay selected as fallback for the Coinbase directory search");
                     let response = relay.fetch(owned_client.with_relay_purpose(crate::discovery_relay::Purpose::SourceDiscovery), url.as_str(), validate_response, failure.retry_after).await
-                        .context("coinbase_search fallback failed; do not automatically repeat: payment or side effects may have occurred")?;
+                        .map_err(|error| if crate::payment::may_have_charged(&error) {
+                        error
+                    } else {
+                        error.context("coinbase_search fallback failed")
+                    })?;
                     let paid = response.payment_may_have_occurred;
                     let value = crate::payment::with_payment_context(paid, parse_response(&response.body))?;
                     output(value, &response.via, paid)
@@ -127,7 +131,7 @@ impl Manager {
             result.inspect_err(|error| {
                 let failure = crate::discovery_relay::RelayFailure::from_error(error);
                 let limit = error.downcast_ref::<crate::limits::DownloadLimit>();
-                let authorization_may_charge = error.is::<crate::payment::PossiblePayment>();
+                let authorization_may_charge = crate::payment::may_have_charged(error);
                 tracing::warn!(
                     listener,
                     stage = "coinbase_search",
@@ -144,7 +148,7 @@ impl Manager {
                         "Coinbase directory search failed; no valid result was obtained"
                     }
                 );
-            }).map_err(|error| crate::payment::ApiExecution { non_read: false }.attach(error))
+            }).map_err(|error| crate::payment::error::ExchangeError::api(error,false,false))
         }).await?
     }
 }
@@ -183,9 +187,9 @@ async fn origin(
                     .contains_key(reqwest::header::CONTENT_RANGE)
             {
                 return Err(Failure::validation(
-                    anyhow::Error::new(crate::discovery_relay::document::IncompleteDocument {
-                        status: status.as_u16(),
-                    })
+                    anyhow::Error::new(crate::payment::IncompleteResponse::Document(
+                        status.as_u16(),
+                    ))
                     .context(facts),
                 ));
             }

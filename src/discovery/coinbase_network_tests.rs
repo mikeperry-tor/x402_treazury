@@ -447,7 +447,13 @@ async fn fixture() {
         "ordinary deployments have no implied paid fallback authority"
     );
     let (result, logs) = capture_warnings(invoke(&m, "writer", "unsigned-relay-failure")).await;
-    assert!(result.is_err());
+    let error = result.unwrap_err();
+    assert!(!crate::payment::may_have_charged(&error));
+    assert!(!format!("{error:#}").contains("payment or side effects may have occurred"));
+    assert!(
+        crate::payment::present_api_error(&error)
+            .is_none_or(|text| !text.contains(crate::payment::RETRY_GUIDANCE))
+    );
     let warnings: Vec<_> = logs.lines().filter(|line| line.contains("WARN")).collect();
     assert_eq!(warnings.len(), 1, "{logs}");
     for fact in [

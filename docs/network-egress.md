@@ -143,9 +143,17 @@ followed by ordered paid relay fallback (`[relay_fallback.relays]` `GET`,
 - **Traversal and liability:** Each listed relay runs at most once using its
   own `relay_format` (`curl`, `agproxy`, `horizonpulse`, `readfetch`) and
   unsigned Tor retry count, with recursive fallback disabled. Adapters skip
-  requests whose headers or body they cannot preserve before paying. A relay
-  service error, relay `402`, or malformed envelope advances to the next
-  provider while preserving possible charges; a decoded **target** `402` is
+  requests whose headers or body they cannot preserve before paying. If no
+  adapter can represent the request, the final origin response still supplies
+  its status and recognized error category. A destination policy rejection
+  prevents a catalog refresh even if the origin returned a removal status.
+  A relay service HTTP error (including a final `402`), an eligible transport
+  failure before headers or a malformed envelope advances to the next entry.
+  A local payment refusal stops traversal, including when no eligible
+  managed wallet remains. Receiving a challenge alone cannot override that
+  refusal.
+  Each entry gets its own challenge and any prior authorization remains
+  potentially chargeable. A decoded **target** `402` is
   terminal and never signed. Any prior signed target attempt suppresses API
   relay fallback.
 - **Locking and concurrency:** Static relay requests serialize per relay
@@ -157,7 +165,9 @@ followed by ordered paid relay fallback (`[relay_fallback.relays]` `GET`,
   possible-payment context; `WARN` reports the final exhausted or stopped relay
   using `failure_location` (distinguishing relay service, reported target
   response, target delivery, validation, and local policy) without URLs or
-  upstream prose.
+  upstream prose. A payment warning means a signed authorization may still
+  charge. A write can have side effects even without a payment. Shared
+  failures retain the provider and reported target statuses separately.
 - **Trust boundary:** All relay connections use `src/network.rs` (Tor never
   falls back to direct). Relays see target URLs, forwarded headers, and
   plaintext responses and may follow redirects remotely. Final URLs and Curl

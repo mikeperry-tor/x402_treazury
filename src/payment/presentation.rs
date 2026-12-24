@@ -1,42 +1,14 @@
 //! Agent presentation uses typed facts; diagnostic chains remain internal.
-use super::{HttpFailure, PossiblePayment, diagnostics::ProviderFailure};
+use super::error::{Cause, ExchangeError};
+use super::{HttpFailure, diagnostics::ProviderFailure};
 use reqwest::StatusCode;
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct ApiExecution {
-    pub non_read: bool,
-}
-impl ApiExecution {
-    /// Keep safe local corrections and possible-payment warnings visible to Rust callers.
-    pub(crate) fn attach(self, error: anyhow::Error) -> anyhow::Error {
-        let possible = error.is::<PossiblePayment>();
-        let correction = error
-            .downcast_ref::<crate::catalog::diagnostics::Problem>()
-            .map(|problem| problem.0);
-        let error = error.context(self);
-        let error = match correction {
-            Some(message) => error.context(crate::catalog::diagnostics::Problem(message)),
-            None => error,
-        };
-        if possible {
-            error.context(PossiblePayment)
-        } else {
-            error
-        }
-    }
-}
-impl std::fmt::Display for ApiExecution {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("API execution failed")
-    }
-}
-impl std::error::Error for ApiExecution {}
 
 /// Facts from one exchange, including explicitly attributed relay destinations.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ResponseFacts {
     /// Positively attributed to an unsigned target exchange, independent of relay fees.
     pub unsigned_target: bool,
+    pub destination_rejected: bool,
     pub provider: Option<StatusCode>,
     pub destination: Option<StatusCode>,
     pub insufficient_funds: bool,
@@ -56,6 +28,7 @@ impl ResponseFacts {
     pub fn provider(status: StatusCode) -> Self {
         Self {
             unsigned_target: false,
+            destination_rejected: false,
             provider: Some(status),
             destination: None,
             insufficient_funds: false,
@@ -63,11 +36,20 @@ impl ResponseFacts {
         }
     }
     pub fn from_error(error: &anyhow::Error) -> Option<Self> {
-        let mut facts = error.downcast_ref::<Self>().copied().or_else(|| {
-            error
-                .downcast_ref::<HttpFailure>()
-                .map(|http| Self::provider(http.status))
-        })?;
+        let mut facts = error
+            .downcast_ref::<Self>()
+            .copied()
+            .or_else(|| {
+                error
+                    .downcast_ref::<ExchangeError>()
+                    .and_then(|e| e.response)
+            })
+            .or_else(|| crate::discovery_relay::retained_exchange(error)?.response)
+            .or_else(|| {
+                error
+                    .downcast_ref::<HttpFailure>()
+                    .map(|http| Self::provider(http.status))
+            })?;
         if let Some(http) = error.downcast_ref::<HttpFailure>() {
             facts.failure = http.provider_failure;
         }
@@ -86,12 +68,12 @@ pub(crate) const RETRY_GUIDANCE: &str =
 
 /// Only API failures use this path; local argument/management errors keep their corrections.
 pub(crate) fn present(error: &anyhow::Error) -> Option<String> {
-    let mut text = summary(error)?;
-    if error.is::<PossiblePayment>()
-        || error
-            .downcast_ref::<ApiExecution>()
-            .is_some_and(|execution| execution.non_read)
-    {
+    let exchange = ExchangeError::capture(error);
+    let mut text = describe(error, exchange)?;
+    if exchange.may_have_charged {
+        text.push_str(" A payment authorization may still charge or execute.");
+    }
+    if exchange.may_have_charged || exchange.non_read == Some(true) {
         text.push(' ');
         text.push_str(RETRY_GUIDANCE);
     }
@@ -100,9 +82,12 @@ pub(crate) fn present(error: &anyhow::Error) -> Option<String> {
 
 /// Aggregate envelopes own their single retry instruction across all children.
 pub(crate) fn summary(error: &anyhow::Error) -> Option<String> {
-    let execution = error.downcast_ref::<ApiExecution>();
-    let facts = ResponseFacts::from_error(error);
-    if execution.is_none() && facts.is_none() {
+    describe(error, ExchangeError::capture(error))
+}
+
+fn describe(error: &anyhow::Error, exchange: ExchangeError) -> Option<String> {
+    let facts = exchange.response;
+    if exchange.non_read.is_none() && facts.is_none() {
         return None;
     }
     let mut text = match facts {
@@ -128,7 +113,7 @@ pub(crate) fn summary(error: &anyhow::Error) -> Option<String> {
             }
         }
         _ => {
-            let kind = kind(error, facts);
+            let kind = kind(error, exchange);
             match facts.and_then(|facts| facts.provider) {
                 Some(status) => format!("Provider API HTTP {status}: {kind}."),
                 None => {
@@ -150,21 +135,30 @@ pub(crate) fn summary(error: &anyhow::Error) -> Option<String> {
     Some(text)
 }
 
-fn kind(error: &anyhow::Error, facts: Option<ResponseFacts>) -> &'static str {
-    if matches!(
-        error.downcast_ref::<super::IncompleteResponse>(),
-        Some(super::IncompleteResponse::Directory)
-    ) {
-        return "the directory returned an incomplete response";
+fn kind(error: &anyhow::Error, exchange: ExchangeError) -> &'static str {
+    use super::IncompleteResponse;
+    let facts = exchange.response;
+    if exchange.private_handoff {
+        return if matches!(exchange.cause, Cause::Signer(_)) {
+            "the wallet signer is unavailable and private headers prevent switching wallets"
+        } else {
+            "private headers prevent switching wallets"
+        };
     }
-    if let Some(pin) = error.downcast_ref::<super::PinError>() {
-        return pin.reason();
+    match exchange.cause {
+        Cause::Incomplete(IncompleteResponse::Directory) => {
+            return "the directory returned an incomplete response";
+        }
+        Cause::Incomplete(IncompleteResponse::Relay) => {
+            return "the relay returned an incomplete response";
+        }
+        Cause::Incomplete(_) => return "the server returned an incomplete document",
+        Cause::Pin(pin) => return pin.reason(),
+        Cause::Signer(signer) => return signer.reason(),
+        _ => {}
     }
     if let Some(problem) = error.downcast_ref::<crate::catalog::diagnostics::Problem>() {
         return problem.0;
-    }
-    if let Some(signer) = error.downcast_ref::<super::WalletSignerFailure>() {
-        return signer.reason();
     }
     if facts.is_some_and(|facts| facts.insufficient_funds) {
         return "insufficient funds";
@@ -181,7 +175,7 @@ fn kind(error: &anyhow::Error, facts: Option<ResponseFacts>) -> &'static str {
             None => {}
         }
     }
-    if let Some(admission) = error.downcast_ref::<crate::rotation::error::AdmissionError>() {
+    if let Cause::Admission(admission, _) = exchange.cause {
         use crate::rotation::error::AdmissionError::*;
         return match admission {
             UnsupportedPayment(_) => "unsupported payment format",
@@ -194,7 +188,7 @@ fn kind(error: &anyhow::Error, facts: Option<ResponseFacts>) -> &'static str {
             ChainRecoveryRequired(_) => "wallet syncing",
         };
     }
-    if let Some(relay) = crate::discovery_relay::RelayFailure::retained(error)
+    if let Cause::Relay(relay) = exchange.cause
         && relay.kind() != "http_status"
     {
         return relay.explanation();
@@ -202,7 +196,7 @@ fn kind(error: &anyhow::Error, facts: Option<ResponseFacts>) -> &'static str {
     if let Some(status) = facts.and_then(|facts| facts.provider) {
         return match status.as_u16() {
             // Reading a challenge can fail before any authorization.
-            402 if error.is::<reqwest::Error>() || error.is::<crate::limits::DownloadLimit>() => {
+            402 if matches!(exchange.cause, Cause::Transport(_) | Cause::Limit(_)) => {
                 "response unavailable"
             }
             402 => "payment rejected",
@@ -213,10 +207,10 @@ fn kind(error: &anyhow::Error, facts: Option<ResponseFacts>) -> &'static str {
             _ => "response unavailable",
         };
     }
-    if error
-        .downcast_ref::<reqwest::Error>()
-        .is_some_and(|http| http.is_connect())
-    {
+    if matches!(
+        exchange.cause,
+        Cause::Transport("connection" | "connection_timeout" | "tls_failure")
+    ) {
         "provider unavailable"
     } else {
         "response unavailable"
@@ -228,11 +222,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn api_marker_keeps_rust_payment_warning_visible() {
-        let error = ApiExecution { non_read: false }
-            .attach(anyhow::anyhow!("PRIVATE").context(PossiblePayment));
+    fn payment_risk_is_distinct_from_an_unsigned_write() {
+        let error = ExchangeError::api(anyhow::anyhow!("PRIVATE"), false, true);
         assert!(error.to_string().contains("do not automatically repeat"));
         let presented = present(&error).unwrap();
+        let write = ExchangeError::api(anyhow::anyhow!("PRIVATE"), true, false);
+        let unsigned = present(&write).unwrap();
+        assert_ne!(presented, unsigned);
+        assert!(unsigned.contains(RETRY_GUIDANCE));
         assert!(!presented.contains("PRIVATE"));
         assert!(presented.contains(RETRY_GUIDANCE));
     }
@@ -273,14 +270,19 @@ mod tests {
     }
 
     fn rejected(status: StatusCode) -> anyhow::Error {
-        anyhow::Error::new(HttpFailure {
-            status,
-            detail: "insufficient_funds: PRIVATE contract execution reverted {} null".into(),
-            provider_failure: None,
-        })
-        .context(crate::rotation::manager::OMITTED_EXTENSIONS)
-        .context(PossiblePayment)
-        .context(ApiExecution { non_read: false })
+        crate::payment::error::ExchangeError::api(
+            crate::payment::with_submission(
+                anyhow::Error::new(HttpFailure {
+                    status,
+                    detail: "insufficient_funds: PRIVATE contract execution reverted {} null"
+                        .into(),
+                    provider_failure: None,
+                })
+                .context(crate::rotation::manager::OMITTED_EXTENSIONS),
+            ),
+            false,
+            false,
+        )
     }
 
     #[test]
@@ -300,7 +302,7 @@ mod tests {
         );
         assert!(presented.contains(RETRY_GUIDANCE));
         assert!(error.is::<HttpFailure>());
-        assert!(error.is::<PossiblePayment>());
+        assert!(crate::payment::may_have_charged(&error));
         assert!(format!("{error:#}").contains("PRIVATE contract"));
     }
 
@@ -335,10 +337,14 @@ mod tests {
 
     #[test]
     fn body_conversion_and_sanitization_keep_actual_exchange_facts() {
-        let error = anyhow::anyhow!("PRIVATE decode context")
-            .context(ResponseFacts::provider(StatusCode::CREATED))
-            .context(PossiblePayment)
-            .context(ApiExecution { non_read: false });
+        let error = crate::payment::error::ExchangeError::api(
+            crate::payment::with_submission(
+                anyhow::anyhow!("PRIVATE decode context")
+                    .context(ResponseFacts::provider(StatusCode::CREATED)),
+            ),
+            false,
+            false,
+        );
         let shared =
             crate::discovery_relay::document::SharedFailure::capture(&error, "help_failed");
         assert_eq!(shared.status(), Some(201));
@@ -346,8 +352,11 @@ mod tests {
         assert!(presented.starts_with("Provider API HTTP 201 Created:"));
         assert!(!presented.contains("PRIVATE"));
         assert!(presented.contains(RETRY_GUIDANCE));
-        let unknown =
-            anyhow::anyhow!("PRIVATE transport trace").context(ApiExecution { non_read: true });
+        let unknown = crate::payment::error::ExchangeError::api(
+            anyhow::anyhow!("PRIVATE transport trace"),
+            true,
+            false,
+        );
         let presented = present(&unknown).unwrap();
         assert!(!presented.contains("PRIVATE"));
         assert!(presented.contains(RETRY_GUIDANCE));
@@ -365,9 +374,10 @@ mod tests {
 
     #[test]
     fn rejection_limits_stay_visible_without_upstream_prose() {
-        let error = crate::limits::exceeded("API response", "max_response_bytes", 123)
-            .context(ResponseFacts::provider(StatusCode::OK))
-            .context(PossiblePayment);
+        let error = crate::payment::with_submission(
+            crate::limits::exceeded("API response", "max_response_bytes", 123)
+                .context(ResponseFacts::provider(StatusCode::OK)),
+        );
         let text = present(&error).unwrap();
         assert!(text.contains("max_response_bytes=123"));
         assert!(text.contains("no partial content returned"));
@@ -379,36 +389,41 @@ mod tests {
         assert!(text.starts_with("Provider API HTTP 402 Payment Required: response unavailable."));
         assert!(text.contains("max_response_bytes=8"));
         assert!(!text.contains(RETRY_GUIDANCE));
-        let prior_payment = present(&challenge.context(PossiblePayment)).unwrap();
+        let prior_payment = present(&crate::payment::with_submission(challenge)).unwrap();
         assert_eq!(prior_payment.matches(RETRY_GUIDANCE).count(), 1);
     }
 
     #[test]
     fn admission_retains_challenge_status_and_signed_transport_does_not_inherit_it() {
         use crate::rotation::error::AdmissionError;
-        let error = anyhow::Error::new(AdmissionError::PriceLimit("PRIVATE configuration"))
-            .context(ResponseFacts::provider(StatusCode::PAYMENT_REQUIRED))
-            .context(ApiExecution { non_read: false });
+        let error = crate::payment::error::ExchangeError::api(
+            anyhow::Error::new(AdmissionError::PriceLimit("PRIVATE configuration"))
+                .context(ResponseFacts::provider(StatusCode::PAYMENT_REQUIRED)),
+            false,
+            false,
+        );
         let presented = present(&error).unwrap();
         assert!(presented.starts_with("Provider API HTTP 402 Payment Required:"));
         assert!(!presented.contains("PRIVATE"));
         assert!(!presented.contains(RETRY_GUIDANCE));
-        let transport = anyhow::Error::new(AdmissionError::OutcomeUnknown(
-            "signed request transport failed",
-        ))
-        .context(PossiblePayment)
-        .context(ApiExecution { non_read: false });
+        let transport = crate::payment::error::ExchangeError::api(
+            crate::payment::with_submission(anyhow::Error::new(AdmissionError::OutcomeUnknown(
+                "signed request transport failed",
+            ))),
+            false,
+            false,
+        );
         let presented = present(&transport).unwrap();
         assert!(!presented.contains("402"));
         assert!(presented.contains(RETRY_GUIDANCE));
         assert!(transport.is::<AdmissionError>());
-        let conversion = anyhow::anyhow!("PRIVATE invalid image")
-            .context(ResponseFacts {
+        let conversion = crate::payment::with_submission(
+            anyhow::anyhow!("PRIVATE invalid image").context(ResponseFacts {
                 provider: Some(StatusCode::CREATED),
                 destination: Some(StatusCode::OK),
                 ..Default::default()
-            })
-            .context(PossiblePayment);
+            }),
+        );
         let presented = present(&conversion).unwrap();
         assert!(presented.starts_with("Provider API HTTP 201 Created; destination HTTP 200 OK:"));
         assert!(!presented.contains("PRIVATE"));

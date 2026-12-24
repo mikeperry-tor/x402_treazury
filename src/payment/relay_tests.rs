@@ -181,6 +181,16 @@ async fn origin(
             .into_response();
     }
     match kind {
+        "policy405" => (
+            StatusCode::METHOD_NOT_ALLOWED,
+            axum::Json(json!({"tag":"INVALID_REQUEST_BODY","error":"Invalid body"})),
+        )
+            .into_response(),
+        "invalid-body" => (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"tag":"INVALID_REQUEST_BODY","error":"Invalid body"})),
+        )
+            .into_response(),
         "healthy" => ([("content-type", "text/plain")], "origin healthy").into_response(),
         "empty" => StatusCode::NO_CONTENT.into_response(),
         "range" => (
@@ -248,6 +258,9 @@ async fn relay(
         signer: signed.clone(),
     });
     if signed.is_none() {
+        if kind == "relay-405" {
+            return StatusCode::METHOD_NOT_ALLOWED.into_response();
+        }
         if kind == "relay-reset" {
             return interrupted(StatusCode::OK);
         }
@@ -272,6 +285,9 @@ async fn relay(
     if kind == "held" {
         fixture.signed_held.cancel();
         fixture.signed_release.cancelled().await;
+    }
+    if kind == "relay-header-stall" && provider == 0 {
+        return std::future::pending().await;
     }
     if kind == "uncertain" {
         return (StatusCode::BAD_GATEWAY, "PRIVATE_RELAY_ERROR").into_response();
@@ -555,6 +571,29 @@ async fn managed_handoff(fixture: &Fixture, relay: Arc<SearchRelay>) {
         }
         relay_signatures += signed;
     }
+    let output = client
+        .clone()
+        .with_timeout(Duration::from_millis(500))
+        .execute_response(route("GET", "relay-header-stall"))
+        .await
+        .unwrap();
+    assert!(output.relay_payment_may_have_occurred);
+    assert_eq!(output.bytes, b"relay result");
+    let events = fixture.events("GET-relay-header-stall");
+    assert_eq!(
+        events
+            .iter()
+            .map(|e| (e.provider, e.signer.is_some()))
+            .collect::<Vec<_>>(),
+        [
+            (None, false),
+            (Some(0), false),
+            (Some(0), true),
+            (Some(1), false),
+            (Some(1), true)
+        ]
+    );
+    relay_signatures += 2;
     assert_eq!(fixture.rpc_calls.load(Ordering::SeqCst), 0);
     client.drain().await;
     let unchanged_pool = pool.clone();
@@ -596,7 +635,15 @@ async fn managed_handoff(fixture: &Fixture, relay: Arc<SearchRelay>) {
         .unwrap()
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
-    assert_eq!(payers, vec![wallets[0].1.clone(), wallets[1].1.clone()]);
+    assert_eq!(
+        payers,
+        vec![
+            wallets[0].1.clone(),
+            wallets[1].1.clone(),
+            wallets[1].1.clone(),
+            wallets[1].1.clone()
+        ]
+    );
     drop(db);
     drop(client);
     drop(store);
@@ -648,6 +695,88 @@ async fn interrupted_unsigned_bodies(fixture: &Fixture, client: &PaidClient, att
             Some(status.as_u16())
         );
     }
+}
+
+async fn unsigned_method_rejection(fixture: &Fixture) {
+    let relay = SearchRelay::fixture_methods(BTreeMap::from([(
+        "GET".into(),
+        vec![(
+            "curl".into(),
+            "https://spec.example.com/relay/0".into(),
+            Default::default(),
+        )],
+    )]))
+    .unwrap()
+    .with_policy(crate::discovery_relay::Policy {
+        api_requests: true,
+        ..Default::default()
+    });
+    let client = attached(Arc::new(relay));
+    let error = client
+        .execute_response(route("POST", "invalid-body"))
+        .await
+        .unwrap_err();
+    let facts = ResponseFacts::from_error(&error).unwrap();
+    assert_eq!(facts.provider, Some(StatusCode::BAD_REQUEST));
+    assert_eq!(
+        facts.failure,
+        Some(diagnostics::ProviderFailure::InvalidRequestBody)
+    );
+    assert!(
+        fixture
+            .events("POST-invalid-body")
+            .iter()
+            .all(|e| e.provider.is_none() && e.signer.is_none())
+    );
+    // The origin accepts fragments locally, but forwarding them is forbidden.
+    let mut rejected = route("GET", "policy405");
+    rejected.url.push_str("#local");
+    let starts = Arc::new(AtomicUsize::new(0));
+    let seen = starts.clone();
+    let binding = crate::catalog_refresh::Binding::new(move |_| {
+        seen.fetch_add(1, Ordering::SeqCst);
+    });
+    let error = client
+        .execute_rendered_refresh(rejected, None, None, &Default::default(), Some(binding))
+        .await
+        .unwrap_err();
+    let facts = ResponseFacts::from_error(&error).unwrap();
+    assert_eq!(facts.provider, Some(StatusCode::METHOD_NOT_ALLOWED));
+    assert!(facts.destination_rejected && facts.unsigned_target);
+    assert_eq!(
+        facts.failure,
+        Some(diagnostics::ProviderFailure::InvalidRequestBody)
+    );
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+    assert!(!crate::payment::may_have_charged(&error));
+    assert_eq!(fixture.events("GET-policy405").len(), 1);
+
+    // No relay can encode POST. Only the target rejection should refresh the catalog.
+    for (method, kind) in [("POST", "status405"), ("GET", "relay-405")] {
+        let progress = SubmissionProgress::default();
+        let error = client
+            .execute_response_observed(route(method, kind), &progress)
+            .await
+            .unwrap_err();
+        assert!(!progress.possible());
+        let events = fixture.events(&format!("{method}-{kind}"));
+        assert!(events.iter().all(|event| event.signer.is_none()));
+        let facts = ResponseFacts::from_error(&error);
+        if method == "POST" {
+            assert_eq!(events.len(), 1);
+            let facts = facts.unwrap();
+            assert_eq!(facts.provider, Some(StatusCode::METHOD_NOT_ALLOWED));
+            assert!(facts.unsigned_target);
+        } else {
+            assert_eq!(events.last().unwrap().provider, Some(0));
+            assert_eq!(
+                crate::discovery_relay::RelayFailure::from_error(&error).status(),
+                Some(405)
+            );
+            assert!(facts.is_none_or(|facts| !facts.unsigned_target));
+        }
+    }
+    client.drain().await;
 }
 
 async fn fixture(mode: &str) {
@@ -740,6 +869,7 @@ async fn fixture(mode: &str) {
 
     if matches!(mode, "direct" | "tor1") {
         interrupted_unsigned_bodies(&fixture, &client, attempts).await;
+        unsigned_method_rejection(&fixture).await;
     }
 
     // Empty manual input is the same origin/paid-relay policy as omitted input.

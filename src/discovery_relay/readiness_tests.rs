@@ -25,6 +25,11 @@ impl Relay {
 
 #[tokio::test]
 async fn explicit_deferred_relay_waits_for_capacity_and_retains_its_selected_payer() {
+    if crate::test_log_capture::run_in_child(
+        "discovery_relay::readiness_tests::explicit_deferred_relay_waits_for_capacity_and_retains_its_selected_payer",
+    ) {
+        return;
+    }
     use crate::payment::SpendPolicy;
     use tracing::instrument::WithSubscriber;
 
@@ -101,7 +106,10 @@ async fn explicit_deferred_relay_waits_for_capacity_and_retains_its_selected_pay
     assert!(
         std::fs::read_to_string(log.path())
             .unwrap()
-            .contains("cannot be created while managed funding is unavailable")
+            .lines()
+            .any(|line| line.contains("WARN")
+                && line.contains("relay_wallet_unavailable")
+                && line.contains("destination"))
     );
     assert_eq!(calls.calls.load(Ordering::SeqCst), 0);
     let pool = destination.clone();
@@ -297,12 +305,9 @@ async fn empty_relay_payer_waits_without_attempts_and_same_owner_resumes_after_e
     let key = relay.sequence.cache_keys(&scope)[0].clone();
     relay.state.lock().await.outcomes.insert(
         (key, TARGET.into()),
-        Err(TargetFailure {
-            definitive: false,
-            possible: true,
-            ..TargetFailure::new("invalid_relay_envelope", None, true)
-                .at_relay(&first, "relay response validation")
-        }),
+        Err(TargetFailure::new("invalid_relay_envelope", None, true)
+            .at_relay(&first, "relay response validation")
+            .submitted(crate::payment::error::Phase::Signed, true, false)),
     );
     for terminal in [false, true] {
         if terminal {
@@ -313,7 +318,7 @@ async fn empty_relay_payer_waits_without_attempts_and_same_owner_resumes_after_e
             .await
             .err()
             .unwrap();
-        assert!(error.is::<document::PossiblePayment>());
+        assert!(crate::payment::may_have_charged(&error));
         assert_eq!(
             RetryDisposition::from_error(&error),
             if terminal {
@@ -674,19 +679,19 @@ async fn immutable_unavailability_is_terminal_and_drain_retains_cancelled_paid_o
         .await
         .err()
         .unwrap();
-    assert!(error.is::<document::PossiblePayment>());
+    assert!(crate::payment::may_have_charged(&error));
     let mut second_waiter = (*relay).clone();
     second_waiter.client = PaidClient::unavailable(
         crate::rotation::error::AdmissionError::WalletNotReady("fixture payer became unavailable"),
     );
     let error = second_waiter.fetch_fixture().await.err().unwrap();
-    assert!(error.is::<document::PossiblePayment>());
+    assert!(crate::payment::may_have_charged(&error));
     let error = second_waiter
         .fetch_fresh(TARGET, 4096, "max_spec_bytes", Vec::new(), None)
         .await
         .err()
         .unwrap();
-    assert!(error.is::<document::PossiblePayment>());
+    assert!(crate::payment::may_have_charged(&error));
     assert_eq!(f.signed.load(Ordering::SeqCst), 1);
     task.abort();
 }
@@ -789,7 +794,7 @@ async fn cheaper_relay_uses_low_marked_signer_and_shares_uncertain_response() ->
             .fetch_fresh(TARGET, 4096, "max_spec_bytes", vec![], None)
             .await,
     ] {
-        assert!(outcome.err().unwrap().is::<document::PossiblePayment>());
+        assert!(crate::payment::may_have_charged(&outcome.err().unwrap()));
     }
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 2);
     assert_eq!(fixture.signed.load(Ordering::SeqCst), 1);

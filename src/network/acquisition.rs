@@ -33,6 +33,7 @@ pub(crate) enum FailureKind {
     RemoteContent,
     Local,
     Validation,
+    RelayEnvelope,
 }
 
 /// Original errors remain typed; display strings never decide replay authority.
@@ -96,6 +97,15 @@ impl Failure {
             retry: false,
             fallback: false,
             retry_after: None,
+        }
+    }
+
+    /// A rejected service envelope permits a different relay, never
+    /// another origin attempt or a recursive relay request.
+    pub fn relay_envelope(error: anyhow::Error) -> Self {
+        Self {
+            kind: FailureKind::RelayEnvelope,
+            ..Self::local(error)
         }
     }
 

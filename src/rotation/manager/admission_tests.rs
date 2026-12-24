@@ -22,6 +22,14 @@ struct Fixture {
     worker: tokio::task::JoinHandle<()>,
     server: tokio::task::JoinHandle<()>,
 }
+impl PaymentOutcome {
+    fn signed(self) -> reqwest::Response {
+        let Self::Signed(response, _, _) = self else {
+            panic!("expected a signed request")
+        };
+        response
+    }
+}
 impl ManagedPool {
     pub(crate) async fn admit_fixture(
         &self,
@@ -29,25 +37,23 @@ impl ManagedPool {
         payer: PaymentCandidateHandle,
         retry: reqwest::Request,
         challenge: reqwest::Response,
-    ) -> Result<(reqwest::Response, bool)> {
-        let (response, omitted, _) = self
-            .pay_with_cover_observed(
-                http,
-                payer,
-                retry,
-                challenge,
-                None,
-                AdmissionObservation {
-                    observed_price: None,
-                    progress: &crate::payment::SubmissionProgress::default(),
-                    hint: None,
-                    promotion: None,
-                    through: self.inventory_boundary().await?,
-                    attempted: &[],
-                },
-            )
-            .await?;
-        Ok((response, omitted))
+    ) -> Result<PaymentOutcome> {
+        self.pay_with_cover_observed(
+            http,
+            payer,
+            retry,
+            challenge,
+            None,
+            AdmissionObservation {
+                observed_price: None,
+                progress: &mut crate::payment::SubmissionProgress::default().attempt(),
+                hint: None,
+                promotion: None,
+                through: self.inventory_boundary().await?,
+                attempted: &[],
+            },
+        )
+        .await
     }
 }
 impl Fixture {
@@ -64,7 +70,7 @@ impl Fixture {
     fn db(&self) -> rusqlite::Connection {
         rusqlite::Connection::open(self.dir.path().join("state/state.sqlite")).unwrap()
     }
-    async fn pay(&self) -> Result<(reqwest::Response, bool)> {
+    async fn pay(&self) -> Result<PaymentOutcome> {
         let http = crate::network::NetworkContext::new(Default::default())?
             .with_test_root(crate::test_tls::CA)
             .http(
@@ -160,7 +166,12 @@ async fn managed_payment_binds_the_original_offer_even_with_wide_metadata() {
             }
             Err(error) => Err(error),
         };
-        assert_eq!(result.is_ok(), allowed, "{result:?}");
+        assert_eq!(
+            matches!(result, Ok(PaymentOutcome::Signed(..))),
+            allowed,
+            "{result:?}"
+        );
+        assert!(!matches!(result, Ok(PaymentOutcome::Handoff(_))));
         let hashes: Vec<String> = f
             .db()
             .prepare("SELECT requirements_hash FROM payment_attempts")
@@ -424,7 +435,7 @@ async fn fixture_with_held_response(hold: bool) -> Fixture {
 async fn qualification_canonical_loop_ignores_bad_historical_readiness_and_resolves_later_wallet() {
     let mut f = fixture().await;
     f.pool.base = BaseRpc::new(&f.url.replace("/pay", "/rpc")).unwrap();
-    f.pay().await.unwrap().0.text().await.unwrap();
+    f.pay().await.unwrap().signed().text().await.unwrap();
     let other: PaymentCandidateHandle = f
         .db()
         .query_row(
@@ -459,7 +470,7 @@ async fn qualification_canonical_loop_ignores_bad_historical_readiness_and_resol
         .admit_fixture(&http, other, request, challenge)
         .await
         .unwrap()
-        .0
+        .signed()
         .text()
         .await
         .unwrap();
@@ -529,8 +540,9 @@ async fn malformed_text_address_hands_off_without_signing_to_a_healthy_sibling()
             .unwrap();
         assert_eq!(initial.wallet, other.wallet);
         assert_eq!(initial.address, other.address);
-        let error = f.pay().await.err().unwrap();
-        let selected = error.downcast_ref::<PayerHandoff>().unwrap().0.clone();
+        let PaymentOutcome::Handoff(selected) = f.pay().await.unwrap() else {
+            panic!("expected unsigned handoff")
+        };
         assert_eq!(selected.wallet, other.wallet);
         assert_eq!(selected.address, other.address);
         assert_eq!(f.signed.load(Ordering::SeqCst), 0);
@@ -543,7 +555,7 @@ async fn malformed_text_address_hands_off_without_signing_to_a_healthy_sibling()
             0
         );
         f.payer = selected;
-        assert!(f.pay().await.unwrap().0.status().is_success());
+        assert!(f.pay().await.unwrap().signed().status().is_success());
         assert_eq!(f.signed.load(Ordering::SeqCst), 1);
         let attempted: Vec<String> = f
             .db()
@@ -570,7 +582,7 @@ async fn old_low_missing_and_malformed_estimates_and_readiness_do_not_gate_signi
         )
         .unwrap();
         drop(db);
-        assert!(f.pay().await.unwrap().0.status().is_success());
+        assert!(f.pay().await.unwrap().signed().status().is_success());
         let after: String = f
             .db()
             .query_row(
@@ -595,7 +607,7 @@ async fn old_low_missing_and_malformed_estimates_and_readiness_do_not_gate_signi
             [&f.payer.wallet],
         )
         .unwrap();
-    assert!(f.pay().await.unwrap().0.status().is_success());
+    assert!(f.pay().await.unwrap().signed().status().is_success());
     assert_eq!(f.signed.load(Ordering::SeqCst), 5);
     f.close().await;
 }
@@ -656,7 +668,7 @@ async fn estimate_replacement_during_signing_is_used_without_revision_gate() {
             }
         })
     }));
-    assert!(f.pay().await.unwrap().0.status().is_success());
+    assert!(f.pay().await.unwrap().signed().status().is_success());
     assert_eq!(
         f.db()
             .query_row(
@@ -706,7 +718,7 @@ async fn new_advisory_authorization_can_resolve_and_unknown_estimate_refreshes_t
             [&f.payer.wallet],
         )
         .unwrap();
-    assert!(f.pay().await.unwrap().0.status().is_success());
+    assert!(f.pay().await.unwrap().signed().status().is_success());
     let endpoint = f.url.replace("/pay", "/rpc");
     f.pool.base = BaseRpc::new(&endpoint).unwrap();
     let pool = f.pool.pool.clone();

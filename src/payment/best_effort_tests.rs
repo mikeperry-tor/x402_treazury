@@ -524,8 +524,10 @@ async fn run_private(
         let (result, logs) =
             crate::limits::tests::capture(client.execute_manual_raw(route, headers)).await;
         let error = result.as_ref().unwrap_err();
-        assert!(error.is::<PrivatePayerHandoff>());
-        assert!(error.is::<PossiblePayment>());
+        let failure = crate::payment::error::ExchangeError::capture(error);
+        assert!(failure.private_handoff);
+        assert_eq!(failure.phase, crate::payment::error::Phase::Signed);
+        assert!(crate::payment::may_have_charged(error));
         if !matches!(wire, Wire::SettlementWithRefreshWriteFailure) {
             assert!(logs.contains("Private request headers cannot be sent under another wallet"));
         }
@@ -562,11 +564,13 @@ async fn run_private(
         if matches!(wire, Wire::UnsignedAfterSettlement(_)) {
             assert!(ResponseFacts::from_error(&e).unwrap().unsigned_target);
             assert!(
-                e.is::<PossiblePayment>(),
+                crate::payment::may_have_charged(&e),
                 "the earlier signed authorization remains chargeable"
             );
             let binding = crate::catalog_refresh::Binding::new(|_| {});
-            binding.observe(None, Some(&e));
+            let failure = crate::payment::error::ExchangeError::capture(&e);
+            assert_eq!(failure.phase, crate::payment::error::Phase::Unsigned);
+            binding.observe(None, Some(&failure));
             assert!(binding.refreshing());
         }
         if matches!(wire, Wire::ChangingSettlement) {
@@ -898,6 +902,16 @@ async fn v1_receipts_govern_traversal_and_preserve_each_authorization() {
         }
     }
 }
+#[tokio::test]
+async fn signed_insufficient_funds_does_not_replay_other_methods() {
+    for method in ["PUT", "PATCH", "DELETE"] {
+        let (success, signed, requests, _) = run(method, Wire::Settlement, 1).await;
+        assert!(!success);
+        assert_eq!(signed.len(), 1);
+        assert_eq!(requests.len(), 2);
+    }
+}
+
 #[tokio::test]
 async fn insufficient_funds_traverses_once_with_original_get_and_post_and_isolated_challenges() {
     for method in ["GET", "POST"] {
