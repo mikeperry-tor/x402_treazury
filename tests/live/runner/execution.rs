@@ -291,13 +291,10 @@ async fn ready(
             };
             match ready {
                 Ok(_) => break,
-                Err(e)
-                    if e.downcast_ref::<reqwest::Error>()
-                        .is_some_and(|e| e.is_connect()) =>
-                {
+                Err(mcp::Failure::Transport { connect: true, .. }) => {
                     tokio::time::sleep(Duration::from_millis(50)).await
                 }
-                Err(e) => return Err(e.context("MCP initialization failed")),
+                Err(e) => return Err(e).context("MCP initialization failed"),
             }
         }
         let expected = snapshot["inventory"]
@@ -565,7 +562,7 @@ fn round_batches(phase: &Phase, round_index: usize) -> Vec<Vec<String>> {
     }
 }
 
-type McpCompletion = (String, Result<(Vec<u8>, bool)>, Option<u128>, u128);
+type McpCompletion = (String, Result<(Vec<u8>, bool), mcp::Failure>, Option<u128>, u128);
 
 fn dispatch_batch(
     registry: &mut Registry,
@@ -602,15 +599,19 @@ fn dispatch_batch(
             let mut began = None;
             let result = tokio::select! {
                 biased;
-                _ = stop.cancelled() => Err(anyhow::anyhow!("case cancelled")),
-                _ = fault.cancelled() => Err(anyhow::anyhow!("child output failure")),
+                _ = stop.cancelled() => Err(mcp::Failure::Request("case cancelled")),
+                _ = fault.cancelled() => Err(mcp::Failure::Request("child output failure")),
                 result = tokio::time::timeout_at(end, async {
                     barrier.wait().await;
-                    check_stop(&stop)?;
-                    ensure!(!fault.is_cancelled() && Instant::now() < end, "case closed before dispatch");
+                    if stop.is_cancelled() || fault.is_cancelled() {
+                        return Err(mcp::Failure::Request("case closed before dispatch"));
+                    }
+                    if Instant::now() >= end {
+                        return Err(mcp::Failure::Deadline);
+                    }
                     began = Some(execution_origin.elapsed().as_millis());
                     client.call(&case.id, &case.tool, Value::Object(case.arguments), limit).await
-                }) => result.context("case deadline exceeded").and_then(|r|r),
+                }) => result.unwrap_or(Err(mcp::Failure::Deadline)),
             };
             (
                 case.id,
@@ -667,23 +668,10 @@ fn record_completion(
             } else {
                 registry.finish_managed(&m.run_id, &id, None, false)?;
             }
-            let category = if error
-                .downcast_ref::<reqwest::Error>()
-                .is_some_and(|e| e.is_timeout())
-            {
-                "mcp_transport_timeout"
-            } else if error
-                .downcast_ref::<tokio::time::error::Elapsed>()
-                .is_some()
-            {
-                "case_deadline"
-            } else {
-                "mcp_request_failure"
-            };
             registry.event(
                 &m.run_id,
                 "mcp_failure",
-                &json!({"case":id,"category":category,"error":format!("{error:#}")}),
+                &json!({"case":id,"category":error.category(),"error":error.to_string()}),
                 now()?,
             )?;
         }

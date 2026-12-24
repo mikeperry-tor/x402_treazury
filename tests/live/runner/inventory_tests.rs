@@ -535,6 +535,13 @@ async fn inventory_rpc_failure_and_cancellation_do_not_start_further_pages() {
 }
 
 #[tokio::test]
+async fn initialization_reports_the_document_bound() {
+    let fixture = InventoryFixture::new(vec![InventoryReply::Result(json!({}))]).await;
+    let result = fixture.client.rpc("init", "initialize", json!({}), 1).await;
+    assert!(matches!(result, Err(Failure::InitializationLimit(1))));
+}
+
+#[tokio::test]
 async fn inventory_response_byte_limit_applies_to_eager_and_discovery_pages() {
     let empty = json!({"jsonrpc":"2.0","id":"qualification-inventory-0","result":{"tools":[]}});
     let limit = serde_json::to_vec(&empty).unwrap().len();
@@ -545,16 +552,13 @@ async fn inventory_response_byte_limit_applies_to_eager_and_discovery_pages() {
         InventoryReply::Result(discovery_page(json!([]), Value::Null)),
     ])
     .await;
-    assert_eq!(
-        fixture
-            .client
-            .check_inventory(&json!({"tools":[],"discover_on_demand":true}), limit)
-            .await
-            .unwrap_err()
-            .to_string(),
-        format!(
-            "MCP response exceeds result_bytes={limit}; evidence rejected and case remains reserved"
-        )
+    let error = fixture
+        .client
+        .check_inventory(&json!({"tools":[],"discover_on_demand":true}), limit)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error.downcast_ref::<Failure>(), Some(Failure::Limit(bound)) if *bound == limit)
     );
     assert_eq!(
         fixture.trace(),
@@ -564,17 +568,13 @@ async fn inventory_response_byte_limit_applies_to_eager_and_discovery_pages() {
         ]
     );
     let fixture = InventoryFixture::new(vec![InventoryReply::Result(json!({"tools":[]}))]).await;
-    assert_eq!(
-        fixture
-            .client
-            .check_inventory(&json!({"tools":[],"discover_on_demand":true}), limit - 1)
-            .await
-            .unwrap_err()
-            .to_string(),
-        format!(
-            "MCP response exceeds result_bytes={}; evidence rejected and case remains reserved",
-            limit - 1
-        )
+    let error = fixture
+        .client
+        .check_inventory(&json!({"tools":[],"discover_on_demand":true}), limit - 1)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error.downcast_ref::<Failure>(), Some(Failure::Limit(bound)) if *bound == limit - 1)
     );
     assert_eq!(fixture.trace(), vec![inventory_request(0, None, false)]);
 }

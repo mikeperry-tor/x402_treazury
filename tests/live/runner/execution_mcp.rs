@@ -2,6 +2,53 @@
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+#[derive(Debug)]
+pub(super) enum Failure {
+    Request(&'static str),
+    Status(u16),
+    Limit(usize),
+    InitializationLimit(usize),
+    Transport { connect: bool, timeout: bool },
+    Deadline,
+}
+impl Failure {
+    pub(super) fn category(&self) -> &'static str {
+        match self {
+            Self::Transport { timeout: true, .. } => "mcp_transport_timeout",
+            Self::Deadline => "case_deadline",
+            Self::Limit(_) | Self::InitializationLimit(_) => "mcp_response_limit",
+            _ => "mcp_request_failure",
+        }
+    }
+}
+impl From<reqwest::Error> for Failure {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Transport {
+            connect: error.is_connect(),
+            timeout: error.is_timeout(),
+        }
+    }
+}
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Request(message) => f.write_str(message),
+            Self::Status(status) => write!(f, "MCP HTTP status {status}"),
+            Self::InitializationLimit(limit) => {
+                write!(f, "MCP initialization response exceeds {limit} bytes")
+            }
+            Self::Limit(limit) => write!(
+                f,
+                "MCP response exceeds result_bytes={limit}. Evidence rejected."
+            ),
+            Self::Transport { timeout: true, .. } => f.write_str("MCP transport timed out"),
+            Self::Transport { .. } => f.write_str("MCP transport failed"),
+            Self::Deadline => f.write_str("case deadline exceeded"),
+        }
+    }
+}
+impl std::error::Error for Failure {}
+
 #[derive(Clone)]
 pub struct Client {
     pub http: reqwest::Client,
@@ -15,7 +62,7 @@ impl Client {
         method: &str,
         params: Value,
         limit: usize,
-    ) -> Result<(Vec<u8>, Value)> {
+    ) -> Result<(Vec<u8>, Value), Failure> {
         let mut response = self
             .http
             .post(&self.endpoint)
@@ -23,17 +70,13 @@ impl Client {
             .header("accept", "application/json, text/event-stream")
             .json(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
             .send()
-            .await
-            .map_err(reqwest::Error::without_url)?;
-        ensure!(
-            response.status().is_success(),
-            "MCP HTTP status {}",
-            response.status().as_u16()
-        );
-        ensure!(
-            !response.headers().contains_key("mcp-session-id"),
-            "qualification requires stateless MCP"
-        );
+            .await?;
+        if !response.status().is_success() {
+            return Err(Failure::Status(response.status().as_u16()));
+        }
+        if response.headers().contains_key("mcp-session-id") {
+            return Err(Failure::Request("qualification requires stateless MCP"));
+        }
         let content_type = response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -41,30 +84,32 @@ impl Client {
             .unwrap_or("")
             .to_owned();
         let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(reqwest::Error::without_url)?
-        {
-            ensure!(
-                chunk.len() <= limit.saturating_sub(body.len()),
-                "MCP response exceeds result_bytes={limit}; evidence rejected and case remains reserved"
-            );
+        while let Some(chunk) = response.chunk().await? {
+            if chunk.len() > limit.saturating_sub(body.len()) {
+                return Err(if method == "initialize" {
+                    Failure::InitializationLimit(limit)
+                } else {
+                    Failure::Limit(limit)
+                });
+            }
             body.extend_from_slice(&chunk);
         }
-        let body = x402_treazury::mcp_wire::response_json(&body, &content_type)?;
-        let response: Value = x402_treazury::config_io::parse_json(&body).context("invalid MCP response JSON")?;
-        ensure!(
-            response["jsonrpc"] == "2.0" && response["id"] == id && response.get("error").is_none(),
-            "MCP response identity/protocol error; request may have executed"
-        );
+        let body = x402_treazury::mcp_wire::response_json(&body, &content_type)
+            .map_err(|_| Failure::Request("invalid MCP response framing"))?;
+        let response: Value = x402_treazury::config_io::parse_json(&body)
+            .map_err(|_| Failure::Request("invalid MCP response JSON"))?;
+        if response["jsonrpc"] != "2.0" || response["id"] != id || response.get("error").is_some() {
+            return Err(Failure::Request(
+                "MCP response identity/protocol error; request may have executed",
+            ));
+        }
         let result = response
             .get("result")
-            .context("MCP result missing")?
+            .ok_or(Failure::Request("MCP result missing"))?
             .clone();
         Ok((body, result))
     }
-    pub async fn initialize(&self) -> Result<()> {
+    pub async fn initialize(&self) -> Result<(), Failure> {
         self.rpc("qualification-initialize","initialize",json!({"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"treazury-live-integration","version":"1"}}),super::files::DOCUMENT_BYTES).await?;
         Ok(())
     }
@@ -222,7 +267,7 @@ impl Client {
         tool: &str,
         arguments: Value,
         limit: usize,
-    ) -> Result<(Vec<u8>, bool)> {
+    ) -> Result<(Vec<u8>, bool), Failure> {
         let (body, result) = self
             .rpc(
                 id,
@@ -231,8 +276,8 @@ impl Client {
                 limit,
             )
             .await?;
-        let result: rmcp::model::CallToolResult =
-            serde_json::from_value(result).context("malformed MCP tool result")?;
+        let result: rmcp::model::CallToolResult = x402_treazury::config_io::decode_json(&result)
+            .map_err(|_| Failure::Request("malformed MCP tool result"))?;
         Ok((body, !result.is_error.unwrap_or(false)))
     }
 }
