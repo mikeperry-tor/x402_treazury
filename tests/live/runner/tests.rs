@@ -314,6 +314,7 @@ fn funding_launch_requires_explicit_flag_and_zero_authority_never_enables_it() {
 
 #[test]
 fn payment_wait_observes_successful_peers_without_waiting_for_undispatched_work() {
+    use super::execution::bootstrap::WaitScope::{All, Dependencies, Round};
     let m = manifest();
     let mut report = json!({"cases":[
         {"case":"call","execution":"COMPLETED","semantic":"PASSED","settlement":"PENDING"},
@@ -323,27 +324,36 @@ fn payment_wait_observes_successful_peers_without_waiting_for_undispatched_work(
     let waiting = |r: &Value, phase, proofs| {
         super::execution::bootstrap::waiting_count(r, &m, phase, proofs).unwrap()
     };
-    assert_eq!(waiting(&report, None, &empty), 1);
+    assert_eq!(waiting(&report, All, &empty), 1);
+    let previous = round("d0", "call");
+    let unrelated = round("d1", "s1");
+    assert_eq!(waiting(&report, Round(&previous), &empty), 1);
+    assert_eq!(waiting(&report, Round(&unrelated), &empty), 0);
     let mut dependent = m.phases[0].clone();
     dependent.depends_on = vec!["smoke".into()];
-    assert_eq!(waiting(&report, Some(&dependent), &empty), 1);
+    assert_eq!(waiting(&report, Dependencies(&dependent), &empty), 1);
     report["cases"][0]["settlement"] = json!("USED");
-    assert_eq!(waiting(&report, None, &empty), 1);
+    assert_eq!(waiting(&report, All, &empty), 1);
     let verified = std::collections::BTreeMap::from([("call".into(), json!({}))]);
-    assert_eq!(waiting(&report, None, &verified), 0);
+    assert_eq!(waiting(&report, All, &verified), 0);
+    assert_eq!(waiting(&report, Round(&previous), &verified), 0);
     for terminal in ["EXPIRED_UNUSED", "NOT_SIGNED"] {
         report["cases"][0]["settlement"] = json!(terminal);
-        assert_eq!(waiting(&report, None, &empty), 0);
-        assert_eq!(waiting(&report, Some(&dependent), &empty), 0);
-        assert!(!super::execution::debit_complete(&report["cases"][0], &m, &empty));
+        assert_eq!(waiting(&report, All, &empty), 0);
+        assert_eq!(waiting(&report, Dependencies(&dependent), &empty), 0);
+        assert!(!super::execution::debit_complete(
+            &report["cases"][0],
+            &m,
+            &empty
+        ));
     }
     // Missing evidence for an actually consumed authorization still needs observation.
     report["cases"][0]["settlement"] = json!("USED");
-    assert_eq!(waiting(&report, None, &empty), 1);
+    assert_eq!(waiting(&report, All, &empty), 1);
     report["runtime_events"] = json!([]);
-    assert_eq!(waiting(&report, None, &empty), 0);
+    assert_eq!(waiting(&report, All, &empty), 0);
     report["cases"][0]["execution"] = json!("UNATTEMPTED");
-    assert_eq!(waiting(&report, Some(&dependent), &empty), 0);
+    assert_eq!(waiting(&report, Dependencies(&dependent), &empty), 0);
 }
 
 fn round(depletion: &str, service: &str) -> RotationRound {

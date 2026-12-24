@@ -393,7 +393,7 @@ async fn execute(
             bootstrap::wait_evidence(
                 registry,
                 m,
-                Some(phase),
+                bootstrap::WaitScope::Dependencies(phase),
                 child.running()?,
                 phase_deadline,
                 stop,
@@ -428,7 +428,15 @@ async fn execute(
         }
     }
     if !m.start.pools.is_empty() {
-        bootstrap::wait_evidence(registry, m, None, child.running()?, deadline, stop).await?;
+        bootstrap::wait_evidence(
+            registry,
+            m,
+            bootstrap::WaitScope::All,
+            child.running()?,
+            deadline,
+            stop,
+        )
+        .await?;
     }
     Ok(())
 }

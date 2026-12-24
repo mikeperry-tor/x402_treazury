@@ -99,20 +99,27 @@ pub(super) async fn wait(
         }
     }
 }
+#[derive(Clone, Copy)]
+pub(crate) enum WaitScope<'a> {
+    All,
+    Dependencies(&'a Phase),
+    Round(&'a crate::manifest::RotationRound),
+}
+
 /// Keep the child reconciliation tasks alive while successful dispatched cases
 /// await canonical evidence. Failed/unattempted prerequisites cannot be repaired
 /// by waiting, and no paid case is retried.
 pub(super) async fn wait_evidence(
     registry: &mut Registry,
     manifest: &Manifest,
-    phase: Option<&crate::manifest::Phase>,
+    scope: WaitScope<'_>,
     child: &mut Process,
     deadline: Instant,
     stop: &CancellationToken,
 ) -> Result<()> {
     #[cfg(test)]
     if super::orchestration_tests::active() {
-        return super::orchestration_tests::readiness(phase, child, deadline);
+        return super::orchestration_tests::readiness(scope, child, deadline);
     }
     let mut progress = Instant::now() - Duration::from_secs(15);
     let mut terminal_reported = std::collections::BTreeSet::new();
@@ -135,7 +142,7 @@ pub(super) async fn wait_evidence(
                 }
             }
         }
-        let waiting = waiting_count(&report, manifest, phase, &debits)?;
+        let waiting = waiting_count(&report, manifest, scope, &debits)?;
         if waiting == 0 {
             return Ok(());
         }
@@ -167,26 +174,30 @@ fn terminal_without_debit(case: &Value) -> bool {
 pub(crate) fn waiting_count(
     report: &Value,
     manifest: &Manifest,
-    phase: Option<&crate::manifest::Phase>,
+    scope: WaitScope<'_>,
     debits: &BTreeMap<String, Value>,
 ) -> Result<usize> {
     let cases = report["cases"].as_array().context("case report missing")?;
-    let selected = |case: &&Value| {
-        phase.is_none_or(|phase| {
-            phase.depends_on.iter().any(|id| {
-                manifest
-                    .phases
-                    .iter()
-                    .any(|p| p.id == *id && p.cases.iter().any(|c| case["case"] == *c))
-            })
-        })
+    let selected = |case: &&Value| match scope {
+        WaitScope::All => true,
+        WaitScope::Dependencies(phase) => phase.depends_on.iter().any(|id| {
+            manifest
+                .phases
+                .iter()
+                .any(|p| p.id == *id && p.cases.iter().any(|c| case["case"] == *c))
+        }),
+        WaitScope::Round(round) => round
+            .depletion_cases
+            .iter()
+            .chain(&round.service_cases)
+            .any(|id| case["case"] == *id),
     };
     let mut selected: Vec<_> = cases
         .iter()
         .filter(selected)
         .filter(|c| c["execution"] != "SKIPPED_TARGET_REACHED")
         .collect();
-    if phase.is_some()
+    if matches!(scope, WaitScope::Dependencies(_))
         && selected
             .iter()
             .any(|c| c["execution"] != "COMPLETED" || c["semantic"] != "PASSED")

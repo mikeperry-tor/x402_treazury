@@ -89,6 +89,19 @@ impl Controller {
             "partially dispatched rotation is observation-only; no automatic paid resumption"
         );
         registry.dependencies_ready(&m.run_id, &phase.id)?;
+        // Service can settle during restart or refill. Refresh the previous
+        // round before its report decides whether another round may start.
+        if round_index > 0 {
+            bootstrap::wait_evidence(
+                registry,
+                m,
+                bootstrap::WaitScope::Round(&rounds[round_index - 1]),
+                child,
+                deadline,
+                stop,
+            )
+            .await?;
+        }
         let report = registry.report(Some(&m.run_id), now()?)?;
         ensure!(
             !report["runtime_events"]
@@ -312,7 +325,15 @@ impl Controller {
             // Resolve each depletion payment before requesting another challenge.
             // After promotion, service must proceed immediately rather than wait
             // for either the triggering receipt or the new funding job.
-            bootstrap::wait_evidence(registry, m, None, child, deadline, stop).await?;
+            bootstrap::wait_evidence(
+                registry,
+                m,
+                bootstrap::WaitScope::Round(&self.round),
+                child,
+                deadline,
+                stop,
+            )
+            .await?;
         }
         Ok(())
     }

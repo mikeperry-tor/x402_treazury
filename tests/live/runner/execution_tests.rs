@@ -29,6 +29,7 @@ enum Failure {
     Finish,
     Restart,
     CancelRestart,
+    RoundSettlement,
     FinalReadiness,
     Settlement,
     BeforeDispatchStop,
@@ -43,6 +44,7 @@ struct Observations {
     finished: Vec<usize>,
     restarted: bool,
     reopened_pid: Option<u32>,
+    round_checked: bool,
     final_checked: bool,
 }
 tokio::task_local! { static OBSERVATIONS: RefCell<Observations>; }
@@ -76,6 +78,10 @@ pub(super) fn start_round(
         );
         if round > 0 {
             assert!(s.restarted);
+            assert!(
+                s.round_checked,
+                "previous settlement must precede next baseline"
+            );
         }
         Ok(())
     })
@@ -104,12 +110,25 @@ pub(super) fn finish_round(round: usize, child: &mut Process, deadline: Instant)
     })
 }
 pub(super) fn readiness(
-    phase: Option<&Phase>,
-    _child: &mut Process,
+    scope: bootstrap::WaitScope<'_>,
+    child: &mut Process,
     deadline: Instant,
 ) -> Result<()> {
     observe(|s| {
-        if let Some(phase) = phase {
+        if let bootstrap::WaitScope::Round(round) = scope {
+            assert_eq!(round.depletion_cases, ["d0"]);
+            assert_eq!(round.service_cases, ["s0"]);
+            assert_eq!(s.finished, [0]);
+            assert_eq!(s.phase_deadline, Some(deadline));
+            assert_eq!(s.reopened_pid, Some(child.pid()));
+            s.round_checked = true;
+            ensure!(
+                s.failure != Failure::RoundSettlement,
+                "fixture round settlement failed"
+            );
+            return Ok(());
+        }
+        if let bootstrap::WaitScope::Dependencies(phase) = scope {
             assert_eq!(phase.depends_on, ["prerequisite"]);
             assert!(
                 s.phase_deadline.is_none(),
@@ -485,6 +504,7 @@ async fn lifecycle_failures_retain_accepted_work_and_prevent_later_requests() {
         Failure::Finish,
         Failure::Restart,
         Failure::CancelRestart,
+        Failure::RoundSettlement,
         Failure::FinalReadiness,
         Failure::Settlement,
         Failure::BeforeDispatchStop,
@@ -520,6 +540,7 @@ async fn run_fixture(failure: Failure) {
         finished: Vec::new(),
         restarted: false,
         reopened_pid: None,
+        round_checked: false,
         final_checked: false,
     });
     OBSERVATIONS
@@ -545,6 +566,7 @@ async fn run_fixture(failure: Failure) {
                     Failure::Finish => "fixture refill readiness failed",
                     Failure::Restart => "fixture restart checkpoint failed after drain",
                     Failure::CancelRestart => "fixture restart cancelled after drain",
+                    Failure::RoundSettlement => "fixture round settlement failed",
                     Failure::FinalReadiness => "fixture final readiness failed",
                     Failure::Settlement => {
                         "post-batch wait cannot fit within remaining phase/run/window deadline"
@@ -566,7 +588,10 @@ async fn run_fixture(failure: Failure) {
                 | Failure::Dependency
                 | Failure::Reservation => vec![],
                 Failure::AfterCase | Failure::Settlement => vec!["d0"],
-                Failure::Finish | Failure::Restart | Failure::CancelRestart => vec!["d0", "s0"],
+                Failure::Finish
+                | Failure::Restart
+                | Failure::CancelRestart
+                | Failure::RoundSettlement => vec!["d0", "s0"],
                 Failure::None | Failure::FinalReadiness => vec!["d0", "s0", "d1", "s1"],
             };
             assert_eq!(*calls.lock().unwrap(), expected_calls);
