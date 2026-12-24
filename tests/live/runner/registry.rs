@@ -21,6 +21,11 @@ mod accounting;
 mod application;
 #[path = "registry_baseline.rs"]
 mod baseline;
+/// Dispatch has ended. Only COMPLETED carries a semantic verdict.
+pub(crate) fn dispatch_finished(state: &str) -> bool {
+    matches!(state, "COMPLETED" | "TRANSPORT_UNCERTAIN" | "RESPONSE_SAVED")
+}
+
 #[path = "registry_cases.rs"]
 mod cases;
 #[path = "registry_debits.rs"]

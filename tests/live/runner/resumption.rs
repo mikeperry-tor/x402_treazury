@@ -121,7 +121,7 @@ fn prior_observations(
                 "untouched case has payment evidence"
             ),
             "SKIPPED_TARGET_REACHED" => observed += 1, // Registry validates the immutable skip boundary.
-            "COMPLETED" | "TRANSPORT_UNCERTAIN" => {
+            state if crate::registry::dispatch_finished(state) => {
                 observed += 1;
                 match row.1 {
                     Some("NOT_SIGNED" | "EXPIRED_UNUSED") => ensure!(

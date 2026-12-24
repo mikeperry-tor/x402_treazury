@@ -562,7 +562,31 @@ fn round_batches(phase: &Phase, round_index: usize) -> Vec<Vec<String>> {
     }
 }
 
-type McpCompletion = (String, Result<(Vec<u8>, bool), mcp::Failure>, Option<u128>, u128);
+struct McpCompletion {
+    id: String,
+    result: Result<(Vec<u8>, bool), mcp::Failure>,
+    began: Option<u128>,
+    ended: u128,
+    late: bool,
+}
+
+impl McpCompletion {
+    fn capture(
+        id: String,
+        result: Result<(Vec<u8>, bool), mcp::Failure>,
+        began: Option<u128>,
+        origin: Instant,
+        deadline: Instant,
+    ) -> Self {
+        // timeout_at may return a ready result after a long final poll.
+        let finished = Instant::now();
+        Self {
+            id, result, began,
+            ended: finished.duration_since(origin).as_millis(),
+            late: finished >= deadline,
+        }
+    }
+}
 
 fn dispatch_batch(
     registry: &mut Registry,
@@ -613,12 +637,7 @@ fn dispatch_batch(
                     client.call(&case.id, &case.tool, Value::Object(case.arguments), limit).await
                 }) => result.unwrap_or(Err(mcp::Failure::Deadline)),
             };
-            (
-                case.id,
-                result,
-                began,
-                execution_origin.elapsed().as_millis(),
-            )
+            McpCompletion::capture(case.id, result, began, execution_origin, end)
         });
     }
     Ok(tasks)
@@ -648,33 +667,33 @@ async fn drain_batch(
     first_error.map_or(Ok(()), Err)
 }
 
+#[cfg(test)]
+pub(crate) fn record_expired_response(registry: &mut Registry, m: &Manifest, bytes: &[u8]) -> Result<()> {
+    let end = Instant::now();
+    let call = McpCompletion::capture("call".into(), Ok((bytes.to_vec(), true)), Some(0), end, end);
+    record_completion(registry, m, call)
+}
+
 fn record_completion(
     registry: &mut Registry,
     m: &Manifest,
-    (id, result, began, ended): McpCompletion,
+    McpCompletion { id, result, began, ended, late }: McpCompletion,
 ) -> Result<()> {
-    match result {
-        Ok((bytes, passed)) => {
-            if m.cases.iter().any(|c| c.id == id && c.unsigned) {
-                registry.finish_unsigned(&m.run_id, &id, &bytes, passed)?
-            } else {
-                registry.finish_managed(&m.run_id, &id, Some(&bytes), passed)?
-            }
-        }
-        Err(error) => {
-            diagnostic!("case {id} incomplete: {error:#}");
-            if m.cases.iter().any(|c| c.id == id && c.unsigned) {
-                registry.uncertain_unsigned(&m.run_id, &id)?;
-            } else {
-                registry.finish_managed(&m.run_id, &id, None, false)?;
-            }
-            registry.event(
-                &m.run_id,
-                "mcp_failure",
-                &json!({"case":id,"category":error.category(),"error":error.to_string()}),
-                now()?,
-            )?;
-        }
+    let unsigned = m.cases.iter().find(|c| c.id == id).context("unknown case")?.unsigned;
+    let (bytes, passed, failure) = match result {
+        Ok((bytes, _)) if late => (Some(bytes), None, Some(mcp::Failure::Deadline)),
+        Ok((bytes, passed)) => (Some(bytes), Some(passed), None),
+        Err(error) => (None, None, Some(error)),
+    };
+    registry.record_result(&m.run_id, &id, bytes.as_deref(), passed, unsigned)?;
+    if let Some(error) = failure {
+        diagnostic!("case {id} incomplete: {error}");
+        registry.event(
+            &m.run_id,
+            "mcp_failure",
+            &json!({"case":id,"category":error.category(),"error":error.to_string()}),
+            now()?,
+        )?;
     }
     registry.event(&m.run_id, "mcp_finished", &json!({"case":id,"mcp_started_ms":began,"mcp_finished_ms":ended,"scope":"MCP request interval, not payment/signature interval"}), now()?)?;
     Ok(())

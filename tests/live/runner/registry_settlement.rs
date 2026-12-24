@@ -155,10 +155,7 @@ impl Registry {
             if case.unsigned {
                 continue;
             }
-            let interrupted = matches!(row.execution.as_str(), "DISPATCHING" | "RESPONSE_SAVED");
-            if !(closed && interrupted
-                || matches!(row.execution.as_str(), "COMPLETED" | "TRANSPORT_UNCERTAIN"))
-            {
+            if !(dispatch_finished(&row.execution) || closed && row.execution == "DISPATCHING") {
                 continue;
             }
             let payments = grouped.remove(row.case.as_str()).unwrap_or_default();

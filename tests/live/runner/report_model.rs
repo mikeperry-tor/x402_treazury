@@ -42,6 +42,7 @@ fn state(value: &Value) -> State {
             | "RESERVED"
             | "DISPATCHING"
             | "TRANSPORT_UNCERTAIN"
+            | "RESPONSE_SAVED"
             | "manual_review_required"
             | "invalid"
             | "invalid_or_incomplete",
