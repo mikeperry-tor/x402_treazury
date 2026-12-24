@@ -258,6 +258,7 @@ fn evaluate_round(
     };
     let CaseOutcomes {
         overlap,
+        admission_failed,
         failures,
         unresolved,
         service_wallets,
@@ -289,17 +290,19 @@ fn evaluate_round(
     };
     verify_refill_readiness(ready, boundary, original, &promotion)?;
     let unobserved: Vec<_> = service_wallets.difference(&overlap_wallets).collect();
-    let passed = unobserved.is_empty() && unresolved.is_empty();
+    let passed = !admission_failed && unobserved.is_empty() && unresolved.is_empty();
     Ok((
         Assessment::new(
-            if !passed {
+            if admission_failed {
+                Status::Failed
+            } else if !passed {
                 Status::Incomplete
             } else if !failures.is_empty() {
                 Status::Failed
             } else {
                 Status::Passed
             },
-            json!({"failed_cases":failures,"unresolved_cases":unresolved,"rotation_status":if !unobserved.is_empty() || !unresolved.is_empty(){"incomplete"}else{"passed"},"pending_service_status":if !unobserved.is_empty(){"not_observed"}else{"observed"},"pending_service":overlap,"unobserved_service_wallets":unobserved,"replacement_job":job,"generation":generation,"promotion":true,"refill_ready":true,"source_submissions":1}),
+            json!({"failed_cases":failures,"unresolved_cases":unresolved,"rotation_status":if admission_failed {"failed"} else if !unobserved.is_empty() || !unresolved.is_empty(){"incomplete"}else{"passed"},"pending_service_status":if !unobserved.is_empty(){"not_observed"}else{"observed"},"pending_service":overlap,"unobserved_service_wallets":unobserved,"replacement_job":job,"generation":generation,"promotion":true,"refill_ready":true,"source_submissions":1}),
         ),
         passed.then_some(generation),
     ))
@@ -325,9 +328,11 @@ fn phase_result(
             settlement: row["settlement"].as_str().unwrap_or_default().into(),
         })
         .collect();
-    Ok(serde_json::to_value(
-        evaluate_round(phase, events, &cases, start, observation, config, proofs)?.0,
-    )?)
+    let (assessment, generation) =
+        evaluate_round(phase, events, &cases, start, observation, config, proofs)?;
+    let result = serde_json::to_value(assessment)?;
+    assert_eq!(generation.is_some(), result["rotation_status"] == "passed");
+    Ok(result)
 }
 fn active_wallet(pool: &Value) -> Result<&Value> {
     pool["addresses"]
@@ -468,10 +473,19 @@ struct Promotion<'a> {
 
 struct CaseOutcomes {
     overlap: Vec<Value>,
+    admission_failed: bool,
     failures: Vec<String>,
     unresolved: Vec<String>,
     service_wallets: std::collections::BTreeSet<String>,
     overlap_wallets: std::collections::BTreeSet<String>,
+}
+
+fn resolved_case(case: &CaseRow, has_proof: bool) -> bool {
+    match (case.semantic.as_str(), case.settlement.as_str()) {
+        ("PASSED" | "FAILED", "USED") => has_proof,
+        ("FAILED", "NOT_SIGNED" | "EXPIRED_UNUSED") => !has_proof,
+        _ => false,
+    }
 }
 
 fn case_outcomes(
@@ -486,6 +500,7 @@ fn case_outcomes(
     let outcomes = crate::registry::outcomes(events)?;
     let job = promotion.job;
     let mut overlap = Vec::new();
+    let mut admission_failed = false;
     let mut failures = Vec::new();
     let mut unresolved = Vec::new();
     let mut service_wallets = std::collections::BTreeSet::new();
@@ -514,15 +529,8 @@ fn case_outcomes(
         if round.service_cases.contains(id) {
             service_wallets.insert(wallet.as_str().unwrap().to_owned());
         }
-        if case.semantic == "FAILED" {
-            if !matches!(case.settlement.as_str(), "NOT_SIGNED" | "EXPIRED_UNUSED")
-                && !(case.settlement == "USED" && proofs.contains_key(id))
-            {
-                unresolved.push(id.clone());
-            }
-            continue;
-        }
-        if case.semantic != "PASSED" || case.settlement != "USED" || !proofs.contains_key(id) {
+        let failed = case.semantic == "FAILED";
+        if !resolved_case(case, proofs.contains_key(id)) {
             unresolved.push(id.clone());
             continue;
         }
@@ -531,34 +539,39 @@ fn case_outcomes(
             .filter(|e| e["kind"] == "application_payment" && e["detail"]["case"] == *id)
             .map(|e| &e["detail"])
             .collect();
-        ensure!(!payments.is_empty(), "rotation admission missing");
+        ensure!(failed || !payments.is_empty(), "rotation admission missing");
         for payment in payments {
             if !verify_case_admission(payment, wallet, observation, round, id, promotion)? {
-                failures.push(id.clone());
+                admission_failed = true;
+                if !failures.contains(id) {
+                    failures.push(id.clone());
+                }
                 continue;
             }
-            if outcomes
-                .get(payment["attempt_id"].as_str().context("attempt missing")?)
-                .copied()
-                == Some("EXPIRED_UNUSED")
+            if failed
+                || outcomes
+                    .get(payment["attempt_id"].as_str().context("attempt missing")?)
+                    .map(String::as_str)
+                    == Some("EXPIRED_UNUSED")
             {
                 continue;
             }
-            if round.service_cases.contains(id) {
-                let wallet_name = wallet
-                    .as_str()
-                    .context("service wallet missing")?
-                    .to_owned();
-                service_wallets.insert(wallet_name.clone());
-                if let Some(evidence) = service_overlap(events, payment, id, job)? {
-                    overlap_wallets.insert(wallet_name);
-                    overlap.push(evidence);
-                }
+            if !round.service_cases.contains(id) {
+                continue;
+            }
+            let wallet_name = wallet
+                .as_str()
+                .context("service wallet missing")?
+                .to_owned();
+            if let Some(evidence) = service_overlap(events, payment, id, job)? {
+                overlap_wallets.insert(wallet_name);
+                overlap.push(evidence);
             }
         }
     }
     Ok(CaseOutcomes {
         overlap,
+        admission_failed,
         failures,
         unresolved,
         service_wallets,
@@ -848,6 +861,29 @@ mod tests {
         .unwrap();
         assert_ne!(result["status"], "passed");
         assert_eq!(result["failed_cases"], json!(["s"]));
+        assert_eq!(result["rotation_status"], "failed");
+    }
+
+    #[test]
+    fn valid_overlap_cannot_mask_another_admission() {
+        let mut f = fixture();
+        assert_eq!(assess(&f).unwrap()["rotation_status"], "passed");
+        let mut wrong =
+            f.1.iter()
+                .find(|e| e["kind"] == "application_payment" && e["detail"]["case"] == "s")
+                .unwrap()
+                .clone();
+        wrong["detail"]["generation"] = json!(1);
+        wrong["detail"]["attempt_id"] = json!("second");
+        let ready =
+            f.1.iter()
+                .position(|e| e["kind"] == "rotation_refill_ready")
+                .unwrap();
+        f.1.insert(ready, wrong);
+        for semantic in ["PASSED", "FAILED"] {
+            f.2[1]["semantic"] = json!(semantic);
+            assert_eq!(assess(&f).unwrap()["rotation_status"], "failed");
+        }
     }
     #[test]
     fn each_service_wallet_must_be_observed_during_the_pending_refill() {
@@ -1143,7 +1179,7 @@ mod tests {
                 if !proof {
                     f.6.remove("d");
                 }
-                let unresolved = settlement == "UNKNOWN" || (settlement == "USED" && !proof);
+                let unresolved = settlement == "UNKNOWN" || (settlement == "USED") != proof;
                 let mut expected = assess(&fixture()).unwrap();
                 expected["failed_cases"] = json!(["d"]);
                 expected["status"] = json!(if unresolved { "incomplete" } else { "failed" });
