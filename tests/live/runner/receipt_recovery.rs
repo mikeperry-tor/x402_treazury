@@ -347,9 +347,7 @@ pub async fn reconcile(state: &Path, run: &str, evidence: &Path) -> Result<u8> {
             &serde_json::to_vec_pretty(&result)?,
         )?;
         ensure!(
-            result.success
-                && result.valid_output()
-                && !result.forced_kill
+            result.completed_in_time()
                 && !signals.stop.is_cancelled(),
             "receipt observer incomplete; no proofs imported, paid cases never replayed"
         );

@@ -68,9 +68,7 @@ impl Tor {
         .await?;
         save(evidence, "tor-version", &version)?;
         ensure!(
-            version.success
-                && version.valid_output()
-                && !version.forced_kill
+            version.completed_in_time()
                 && !stop.is_cancelled(),
             "cannot qualify installed Tor version"
         );
