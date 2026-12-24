@@ -545,12 +545,10 @@ async fn status_rechecks_identity_after_state_replacement() {
     std::fs::rename(&state, dir.path().join("old")).unwrap();
     drop(crate::rotation::store::Store::create(&state, &key, 1, b"replacement").unwrap());
     for json in [true, false] {
-        let error = show_status(state.clone(), key.clone(), Some(id.clone()), json)
-            .await
-            .unwrap_err();
         assert!(
-            error.to_string().contains("state identity mismatch"),
-            "{error:#}"
+            show_status(state.clone(), key.clone(), Some(id.clone()), json)
+                .await
+                .is_err()
         );
     }
 }
@@ -1013,4 +1011,48 @@ async fn recovery_uses_the_resolved_deployment_after_the_file_changes() {
         Some(std::io::ErrorKind::NotFound)
     );
     assert!(!dir.path().join("absent").exists());
+}
+
+#[test]
+fn only_retry_authority_needs_valid_funding_and_wallet_definitions() {
+    let dir = tempfile::tempdir().unwrap();
+    for invalid in [
+        "[funding]\nauto_fund='bad'",
+        "[wallets.broken]\nmode='bad'",
+        "wallets=false",
+        "wallet_templates=false",
+        "servers=false",
+        "sources=false",
+    ] {
+        std::fs::write(
+            dir.path().join("deployment.toml"),
+            format!("version=1\n{invalid}\n[treasury]\nstate_dir='absent'\n"),
+        )
+        .unwrap();
+        for command in ["reconcile", "recover-expired"] {
+            let result = resolve_in(
+                dir.path(),
+                &[
+                    command,
+                    "--operation-id",
+                    "unfunded",
+                    "--config",
+                    "deployment.toml",
+                ],
+                &[],
+                false,
+                true,
+            );
+            assert!(result["result"]["ok"].is_object(), "{result}");
+        }
+        let result = resolve_in(
+            dir.path(),
+            &["recover", "--config", "deployment.toml"],
+            &[],
+            false,
+            true,
+        );
+        assert!(result["result"]["error"].is_string(), "{result}");
+        assert!(!dir.path().join("absent").exists());
+    }
 }

@@ -29,9 +29,10 @@ pub(super) enum ConfigTier {
 impl Action {
     pub(super) fn tier(&self) -> ConfigTier {
         match self {
-            Self::Bootstrap { .. } | Self::Preview { .. } => ConfigTier::FullServing,
+            Self::Bootstrap { .. } | Self::Preview { .. } | Self::Sync { .. } => {
+                ConfigTier::FullServing
+            }
             Self::Init { birthday: None, .. }
-            | Self::Sync { .. }
             | Self::RecoverExpired { .. }
             | Self::Reconcile { .. } => ConfigTier::OnlineTreasury,
             Self::Recover { .. } if !self.offline_recovery() => ConfigTier::OnlineTreasury,
@@ -216,8 +217,27 @@ pub(super) fn online(
     policy: Option<&NetworkConfig>,
     recover: bool,
 ) -> Result<Loaded<Recovery>> {
-    let mut input: Online =
-        crate::config_io::parse_toml(&read(&path)?).context("invalid meta-config")?;
+    let raw = read(&path)?;
+    let mut input: Online = if recover {
+        crate::config_io::parse_toml(&raw)
+    } else {
+        // These commands cannot authorize a new attempt. Drop entire sections
+        // while keeping unknown root keys and active network policy strict.
+        let mut root: toml::Table =
+            crate::config_io::parse_toml(&raw).context("invalid meta-config")?;
+        for section in [
+            "funding",
+            "wallets",
+            "wallet_templates",
+            "wallet_assignment",
+            "servers",
+            "sources",
+        ] {
+            root.remove(section);
+        }
+        crate::config_io::decode_toml(toml::Value::Table(root))
+    }
+    .context("invalid meta-config")?;
     install(
         input.version,
         policy.map_or_else(|| input.network.clone(), |p| p.network.clone()),
