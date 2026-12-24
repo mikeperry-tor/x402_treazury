@@ -6,45 +6,10 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub fn object<'de, T: Deserialize<'de>>(raw: &'de str) -> Result<T> {
-    let event = crate::config_io::parse_json(raw.as_bytes())?;
-    // Positional arrays do not carry the keys used by the SQLite indexes.
-    ensure!(
-        raw.trim_ascii_start().starts_with('{'),
-        "expected a qualification event object"
-    );
-    Ok(event)
-}
-
-// Serde also accepts positional sequences for structs. Require named fields
-// before converting nested records to their typed representation.
-type Fields = serde_json::Map<String, Value>;
-
-fn record<T: serde::de::DeserializeOwned, E: serde::de::Error>(fields: Fields) -> Result<T, E> {
-    T::deserialize(Value::Object(fields)).map_err(E::custom)
-}
-
-fn named<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(
-    input: D,
-) -> Result<T, D::Error> {
-    record(Fields::deserialize(input)?)
-}
-
-fn optional_record<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(
-    input: D,
-) -> Result<Option<T>, D::Error> {
-    Option::<Fields>::deserialize(input)?
-        .map(record)
-        .transpose()
-}
-
-pub(super) fn records<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(
-    input: D,
-) -> Result<Vec<T>, D::Error> {
-    Vec::<Fields>::deserialize(input)?
-        .into_iter()
-        .map(record)
-        .collect()
+pub fn object<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T> {
+    let value: Value = crate::config_io::parse_json(raw.as_bytes())?;
+    ensure!(value.is_object(), "expected a qualification event object");
+    Ok(super::records::decode(&value)?)
 }
 
 pub fn visit<T: serde::de::DeserializeOwned>(
@@ -276,7 +241,6 @@ pub struct ApplicationDebitCheck {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[serde(default, deserialize_with = "optional_record")]
     pub proof: Option<crate::rotation::base::TransferProof>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub producer: Option<String>,
@@ -299,7 +263,6 @@ pub struct ApplicationFinished {
 #[serde(deny_unknown_fields)]
 pub struct ObservedAttempt {
     pub attempt_id: String,
-    #[serde(deserialize_with = "named")]
     pub resolution: super::state::PaymentResolution,
 }
 
@@ -308,7 +271,6 @@ pub struct ObservedAttempt {
 pub struct PaymentObserved {
     pub case: String,
     pub owner_closed: bool,
-    #[serde(deserialize_with = "records")]
     pub attempts: Vec<ObservedAttempt>,
     pub outcome: String,
 }
@@ -392,7 +354,6 @@ pub struct RestartRequested {
     pub pool: String,
     pub job: String,
     pub checkpoint: String,
-    #[serde(deserialize_with = "named")]
     pub binding: Binding,
     pub state: Value,
 }
@@ -402,7 +363,6 @@ pub struct RestartRequested {
 pub struct RestartDrained {
     pub phase: String,
     pub round: usize,
-    #[serde(deserialize_with = "named")]
     pub binding: Binding,
     pub closed: Value,
     pub state: Value,
@@ -413,9 +373,7 @@ pub struct RestartDrained {
 pub struct RestartCompleted {
     pub phase: String,
     pub round: usize,
-    #[serde(deserialize_with = "named")]
     pub previous_binding: Binding,
-    #[serde(deserialize_with = "named")]
     pub binding: Binding,
     pub state: Value,
     pub continuity: Value,

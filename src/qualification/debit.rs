@@ -43,11 +43,11 @@ struct Candidate {
     receipt: Value,
 }
 fn candidate(guard: &Guard, pool: &str) -> Result<Option<Candidate>> {
-    let db = guard.database()?;
+    let mut db = guard.database()?;
     let binding = &guard.binding;
     // One receipt per reconciliation pass. Oldest checked goes last, so a missing
     // receipt cannot indefinitely starve later payments in the same pool.
-    let tx = db.unchecked_transaction()?;
+    let tx = db.transaction()?;
     let run = &binding.run;
     let mut last = BTreeMap::new();
     events::visit(

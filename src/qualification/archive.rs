@@ -22,7 +22,6 @@ pub(crate) struct Charge {
 #[derive(Deserialize)]
 pub(crate) struct Settlement {
     pub case: String,
-    #[serde(deserialize_with = "super::events::records")]
     pub attempts: Vec<Canonical>,
 }
 #[derive(Deserialize)]
