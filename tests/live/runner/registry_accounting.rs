@@ -59,7 +59,7 @@ impl Registry {
             files::hash(raw_baseline.as_bytes()) == expected_hash,
             "accounting baseline hash mismatch"
         );
-        let baseline: Value = serde_json::from_str(&raw_baseline)?;
+        let baseline: Value = parse_json(raw_baseline.as_bytes())?;
         let mut q = self.db.prepare(
             "SELECT detail,at FROM events WHERE run=?1 AND kind='accounting_observed' ORDER BY seq LIMIT 10001",
         )?;
@@ -75,7 +75,7 @@ impl Registry {
         let mut sessions = std::collections::BTreeSet::new();
         let mut result = Vec::new();
         for (raw, at) in observations {
-            let observation: Value = serde_json::from_str(&raw)?;
+            let observation: Value = parse_json(raw.as_bytes())?;
             let session = observation["session"]
                 .as_str()
                 .context("accounting session missing")?;

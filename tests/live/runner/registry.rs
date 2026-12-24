@@ -1,4 +1,5 @@
 //! No network or signing. Reservations survive errors, cancellations and restarts.
+use x402_treazury::config_io::parse_json;
 use x402_treazury::private_fs::sqlite::{self, ParentPolicy::*};
 use super::{
     files,
@@ -399,7 +400,7 @@ impl Registry {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         ensure!(files::hash(&raw) == digest, "registry pin digest mismatch");
-        Ok((x402_treazury::config_io::parse_json(raw.as_bytes())?, digest))
+        Ok((parse_json(raw.as_bytes())?, digest))
     }
     pub fn event(&self, run: &str, kind: &str, detail: &Value, now: i64) -> Result<()> {
         ensure!(now >= 0 && identifier(kind), "invalid registry event");
@@ -422,7 +423,7 @@ impl Registry {
             [run],
             |r| r.get(0),
         )?;
-        Ok(x402_treazury::config_io::parse_json(raw.as_bytes())?)
+        Ok(parse_json(raw.as_bytes())?)
     }
     /// Decode only retained observations. The stored bytes and pins stay intact;
     /// execution continues to use the strict current manifest reader above.
@@ -430,7 +431,7 @@ impl Registry {
         let raw: String =
             self.db
                 .query_row("SELECT manifest FROM runs WHERE id=?1", [run], |r| r.get(0))?;
-        let mut value: Value = x402_treazury::config_io::parse_json(raw.as_bytes())?;
+        let mut value: Value = parse_json(raw.as_bytes())?;
         if let Some(fields) = value.as_object_mut() {
             fields.remove("pricing_checks");
         }
@@ -562,8 +563,13 @@ impl Registry {
             runtime_events.len() <= 50000,
             "report exceeds 50000 runtime events; select a single run"
         );
-        let runtime_events = runtime_events.into_iter().map(|(run,kind,detail,at)| Ok(json!({"run":run,"kind":kind,"detail":serde_json::from_str::<Value>(&detail)?,"at":at}))).collect::<Result<Vec<_>>>()?;
-        Ok(runtime_events)
+        runtime_events
+            .into_iter()
+            .map(|(run, kind, detail, at)| {
+                let detail: Value = parse_json(detail.as_bytes()).context("invalid runtime event")?;
+                Ok(json!({"run":run,"kind":kind,"detail":detail,"at":at}))
+            })
+            .collect()
     }
 
     fn append_run_report_sections(&self, run: &str, report: &mut Value) -> Result<()> {
