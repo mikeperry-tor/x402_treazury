@@ -83,40 +83,43 @@ fn runtime_egress_constructors_are_centralized() {
     }
 }
 
-// Test items in rustfmt output end with a top-level closing brace or
-// a declaration terminator, which can be indented on continuation lines.
+#[path = "../tools/complexity/src/test_attrs.rs"]
+mod test_attrs;
+
+// Parse complete items so strings, comments and nested braces cannot
+// change where scanning resumes. Keep conditional production code.
 fn production_source(text: &str) -> String {
-    let mut fixture = false;
-    let mut body = false;
-    let mut production = String::new();
-    for line in text.lines() {
-        fixture |=
-            line == "#[cfg(test)]" || line.starts_with("#[cfg(all(test,") || line == "#[test]";
-        if fixture {
-            // Rustfmt closes a top-level block in column zero. Nested
-            // braces, including those in macros and strings, do not end it.
-            let line = line
-                .match_indices("//")
-                .map(|(offset, _)| line[..offset].trim_end())
-                .find(|code| code.ends_with([';', '{', '}']))
-                .unwrap_or(line);
-            body |= line.ends_with('{') && !line.starts_with(' ');
-            if matches!(line, "}" | "};") || (!body && (line.ends_with(';') || line.ends_with('}')))
-            {
-                fixture = false;
-                body = false;
+    use quote::ToTokens;
+    use syn::parse::{ParseStream, Parser};
+
+    fn production(input: ParseStream<'_>) -> syn::Result<String> {
+        let inner = input.call(syn::Attribute::parse_inner)?;
+        let mut source = String::new();
+        while !input.is_empty() {
+            let attrs = input.call(syn::Attribute::parse_outer)?;
+            let item: syn::Item = input.parse()?;
+            if !test_attrs::test_attrs(&attrs) {
+                source.extend(item.into_token_stream().to_string().split_whitespace());
             }
-        } else {
-            production.extend(line.split_whitespace());
         }
+        Ok(if test_attrs::test_attrs(&inner) {
+            String::new()
+        } else {
+            source
+        })
     }
     production
+        .parse_str(text)
+        .expect("cannot parse audited Rust source")
 }
 
 #[test]
 fn multiline_fixtures_do_not_hide_following_production() {
     for fixture in [
         "fn empty() {}",
+        r#"const FIXTURE: &str = "{//comment}";"#,
+        "mod tests { fn fixture() {} } /* tests */",
+        "fn test() {} #[cfg(test)] fn another() {}",
         "type Hook =\n    Box<dyn Fn()>; // fixture",
         "mod tests { // helpers\n    fn fixture() {}\n} // tests",
         "const ORIGIN: &str = \"https://example.invalid\";",
@@ -131,6 +134,19 @@ fn multiline_fixtures_do_not_hide_following_production() {
         let source = format!("#[cfg(test)]\n{fixture}\nfn live() {{ inspect(); }}");
         assert_eq!(production_source(&source), "fnlive(){inspect();}");
     }
+}
+
+#[test]
+fn conditional_production_stays_in_the_audit() {
+    let input = r#"
+        #[cfg(all(unix, test))] fn fixture() { ignored(); }
+        #[cfg(any(test, unix))] fn live() { inspect(); }
+        #[cfg(not(test))] fn after() { inspect(); }
+    "#;
+    assert_eq!(
+        production_source(input),
+        "fnlive(){inspect();}fnafter(){inspect();}"
+    );
 }
 
 #[test]
