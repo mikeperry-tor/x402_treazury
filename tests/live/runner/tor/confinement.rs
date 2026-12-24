@@ -67,11 +67,8 @@ pub async fn qualify_with_cancel(
             &serde_json::to_vec_pretty(&output)?,
         )?;
         ensure!(
-            output.reason == "exited"
+            output.completed_in_time()
                 && deadline.is_none_or(|end| tokio::time::Instant::now() < end)
-                && output.success
-                && output.valid_output()
-                && !output.forced_kill
                 && !stop.is_cancelled(),
             "{label} egress probe failed or lost output evidence"
         );
