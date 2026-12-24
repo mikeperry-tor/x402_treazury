@@ -40,13 +40,11 @@ pub async fn record(
     tokio::task::spawn_blocking(move || {
         let mut db=connection(&context.guard.binding)?;
         let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let claimed: bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE run=?1 AND kind='application_claim' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.case')=?2 AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.session')=?3)",
-            params![context.guard.binding.run,context.case,context.guard.binding.session],|r|r.get(0))?;
-        ensure!(claimed,"help observation has no application claim");
+        context.require_claim(&tx)?;
         let count:i64=tx.query_row("SELECT COUNT(*) FROM events WHERE run=?1 AND kind='application_help' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.case')=?2",
-            params![context.guard.binding.run,context.case],|r|r.get(0))?;
+            params![context.guard.binding.run,context.claim.case],|r|r.get(0))?;
         ensure!(count==if started {0} else {1},"duplicate/out-of-order help evidence; at most one start and completion per case");
-        let event=json!({"case":context.case,"session":context.guard.binding.session,"observed_micros":context.elapsed_micros(),"cache":cache,"result":detail});
+        let event=json!({"case":context.claim.case,"session":context.guard.binding.session,"observed_micros":context.elapsed_micros(),"cache":cache,"result":detail});
         tx.execute("INSERT INTO events(run,kind,detail,at) VALUES(?1,'application_help',?2,?3)",params![context.guard.binding.run,event.to_string(),now()?])?;
         tx.commit()?;Ok(())
     }).await.context("help evidence worker stopped")?

@@ -11,7 +11,7 @@ pub use help::{HelpCache, record as record_help};
 #[derive(Clone)]
 pub struct PaymentContext {
     guard: Arc<Guard>,
-    case: String,
+    claim: Arc<ApplicationClaim>,
     unsigned: bool,
 }
 tokio::task_local! {
@@ -76,7 +76,7 @@ impl Claim {
         CASE.scope(
             PaymentContext {
                 guard: self.guard.clone(),
-                case: self.case.clone(),
+                claim: self.claim.clone(),
                 unsigned: self.unsigned,
             },
             future,
@@ -136,27 +136,81 @@ pub(super) fn reviewed_wallet(
     );
     Ok(wallet.to_owned())
 }
+#[derive(serde::Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ApplicationClaim {
+    pub case: String,
+    pub session: String,
+    pub server: String,
+    pub source: String,
+    pub tool: String,
+    pub mode: String,
+    pub started_micros: u64,
+}
+
+impl ApplicationClaim {
+    pub(super) fn verify(&self, db: &Connection, run: &str) -> Result<()> {
+        let mut claims = db.prepare(&format!(
+            "SELECT {} FROM events WHERE run=?1 AND kind='application_claim' ORDER BY seq",
+            document_column("detail")
+        ))?;
+        let mut matched = false;
+        for raw in claims.query_map([run], |row| row_document(row, 0))? {
+            let raw = raw?;
+            // Serde also accepts positional arrays, which have no SQLite $.case key.
+            ensure!(
+                raw.trim_ascii_start().starts_with('{'),
+                "expected an application claim object"
+            );
+            let claim: ApplicationClaim = crate::config_io::parse_json(raw.as_bytes())?;
+            if claim.case == self.case {
+                ensure!(
+                    !matched && &claim == self,
+                    "ambiguous or mismatched application claim"
+                );
+                matched = true;
+            }
+        }
+        ensure!(matched, "missing application claim");
+        Ok(())
+    }
+}
+
 impl PaymentContext {
+    fn require_claim(&self, db: &Connection) -> Result<()> {
+        self.claim.verify(db, &self.guard.binding.run)
+    }
+
     /// A new unsigned attempt may itself reach a free handler. Reuse the run's
     /// current authority/window before starting it; capture grants no renewal.
     pub(crate) async fn check_retry_start(&self) -> Result<()> {
+        self.retry_start_at(now).await
+    }
+    async fn retry_start_at(&self, clock: impl FnOnce() -> Result<i64>) -> Result<()> {
         let context = self.clone();
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            let db = connection(&context.guard.binding)?;
+        let (start, end) = tokio::task::spawn_blocking(move || -> Result<(i64, i64)> {
+            let mut connection = connection(&context.guard.binding)?;
+            let db = connection.transaction()?;
             let at = now()?;
             authority(&db, &context.guard.binding, at)?;
+            context.require_claim(&db)?;
             let (state, start, end): (String, i64, i64) = db.query_row(
                 "SELECT execution,window_start,window_end FROM cases WHERE run=?1 AND id=?2",
-                params![context.guard.binding.run, context.case],
+                params![context.guard.binding.run, context.claim.case],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )?;
             ensure!(
                 state == "DISPATCHING" && at >= start && at < end,
                 "qualification retry is outside its authorized case window"
             );
-            Ok(())
+            Ok((start, end.min(context.guard.binding.expires_at)))
         })
-        .await?
+        .await??;
+        ensure!(
+            (start..end).contains(&clock()?),
+            "qualification retry window closed during admission"
+        );
+        Ok(())
     }
     pub fn elapsed_micros(&self) -> u128 {
         self.guard.origin.elapsed().as_micros()
@@ -193,13 +247,13 @@ impl PaymentContext {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let matched: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM events WHERE run=?1 AND kind='application_payment' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.case')=?2 AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.session')=?3 AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.attempt_id')=?4)",
-            params![self.guard.binding.run,self.case,self.guard.binding.session,attempt], |r| r.get(0))?;
+            params![self.guard.binding.run,self.claim.case,self.guard.binding.session,attempt], |r| r.get(0))?;
         ensure!(matched, "receipt lacks correlated admitted payment");
         let exists: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM events WHERE run=?1 AND kind='application_receipt' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.attempt_id')=?2)",
             params![self.guard.binding.run,attempt], |r| r.get(0))?;
         ensure!(!exists, "receipt already recorded for attempt");
-        let event = json!({"case":self.case,"session":self.guard.binding.session,"attempt_id":attempt,
+        let event = json!({"case":self.claim.case,"session":self.guard.binding.session,"attempt_id":attempt,
             "receipt":receipt,"meaning":"unverified seller claim; never releases payment exposure"});
         tx.execute(
             "INSERT INTO events(run,kind,detail,at) VALUES(?1,'application_receipt',?2,?3)",
@@ -225,7 +279,7 @@ impl PaymentContext {
             .as_array()
             .context("qualification cases missing")?
             .iter()
-            .find(|c| c["id"] == self.case)
+            .find(|c| c["id"] == self.claim.case)
             .context("unreviewed payment case")?;
         ensure!(
             reviewed["unsigned"] == false,
@@ -247,19 +301,18 @@ impl PaymentContext {
                 .context("admitted amount missing")?,
             10,
         )?;
-        let (reservation,state,start,end): (i64,String,i64,i64) = tx.query_row("SELECT reservation,execution,window_start,window_end FROM cases WHERE run=?1 AND id=?2", params![self.guard.binding.run,self.case], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+        let (reservation,state,start,end): (i64,String,i64,i64) = tx.query_row("SELECT reservation,execution,window_start,window_end FROM cases WHERE run=?1 AND id=?2", params![self.guard.binding.run,self.claim.case], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
         ensure!(amount > U256::ZERO, "payment exceeds reserved case budget");
         ensure!(
             state == "DISPATCHING" && at >= start && at < end,
             "payment case is outside its execution window"
         );
-        let claimed: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE run=?1 AND kind='application_claim' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.case')=?2 AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.session')=?3)", params![self.guard.binding.run,self.case,self.guard.binding.session], |r| r.get(0))?;
-        ensure!(claimed, "payment lacks application acceptance");
+        self.require_claim(&tx)?;
         let mut event = attempt
             .as_object()
             .context("invalid payment attempt evidence")?
             .clone();
-        event.insert("case".into(), json!(self.case));
+        event.insert("case".into(), json!(self.claim.case));
         event.insert("session".into(), json!(self.guard.binding.session));
         event.insert("stage".into(), json!("signed_admission_pending"));
         event.insert("admission_evidence_version".into(), json!(2));
@@ -271,7 +324,8 @@ impl PaymentContext {
             params![self.guard.binding.run, Value::Object(event).to_string(), at],
         )
         .context("qualification payment already recorded or evidence journal unavailable")?;
-        let totals = super::budget::admission_totals(&tx, &self.guard.binding.run, &self.case)?;
+        let totals =
+            super::budget::admission_totals(&tx, &self.guard.binding.run, &self.claim.case)?;
         ensure!(
             totals.case <= U256::from(u64::try_from(reservation)?),
             "payment exceeds reserved case budget"
@@ -386,6 +440,53 @@ mod tests {
         );
     }
     #[tokio::test]
+    async fn ambiguous_claim_cannot_admit_payment_retry_or_observations() {
+        for rewrite in [
+            r#"UPDATE events SET detail=substr(detail,1,length(detail)-1)||',"session":"different"}' WHERE kind='application_claim'"#,
+            "UPDATE events SET detail=json_array(detail->>'case',detail->>'session',detail->>'server',detail->>'source',detail->>'tool',detail->>'mode',detail->>'started_micros') WHERE kind='application_claim'",
+        ] {
+            let (_dir, guard, db) = fixture(true);
+            let claim = claim(guard.clone()).await;
+            assert_eq!(db.execute(rewrite, []).unwrap(), 1);
+            assert!(
+                super::super::claim_with(
+                    guard,
+                    "listener",
+                    "read",
+                    &super::super::tests::args(),
+                    &super::super::tests::id()
+                )
+                .await
+                .is_err()
+            );
+            claim
+                .invoke(async {
+                    let context = payment_context().unwrap().unwrap();
+                    assert!(context.check_retry_start().await.is_err());
+                    assert!(context.record(&attempt("10000")).is_err());
+                    assert!(
+                        record_challenge(&reqwest::header::HeaderMap::new())
+                            .await
+                            .is_err()
+                    );
+                    assert!(record_help(true, None, None).await.is_err());
+                })
+                .await;
+            let writes:i64=db.query_row("SELECT COUNT(*) FROM events WHERE kind IN ('application_payment','application_challenge','application_help')",[],|r|r.get(0)).unwrap();
+            assert_eq!(writes, 0);
+            assert_eq!(
+                db.query_row(
+                    "SELECT COUNT(*) FROM events WHERE kind='application_claim'",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn repeated_wallet_attempts_share_existing_case_permit_and_keep_both_receipts() {
         let (_dir, guard, db) = fixture(true);
         let claim = claim(guard).await;
@@ -408,6 +509,13 @@ mod tests {
                     .unwrap();
                 assert!(context.save_receipt("attempt", json!({})).is_err());
                 context.check_retry_start().await.unwrap();
+                let expiry = context.guard.binding.expires_at;
+                db.execute("UPDATE cases SET window_end=?1", [expiry + 1])
+                    .unwrap();
+                assert!(context.retry_start_at(|| Ok(expiry)).await.is_err());
+                db.execute("UPDATE cases SET window_end=?1", [expiry - 1])
+                    .unwrap();
+                assert!(context.retry_start_at(|| Ok(expiry - 1)).await.is_err());
                 db.execute("UPDATE cases SET window_end=0", []).unwrap();
                 assert!(context.check_retry_start().await.is_err());
             })
@@ -783,7 +891,7 @@ mod tests {
                 .invoke(async {
                     let original = capture_case().unwrap();
                     let (inherited, unsigned, payment_allowed) = owned.await.unwrap();
-                    assert_eq!(inherited.case, original.case);
+                    assert_eq!(inherited.claim.case, original.claim.case);
                     assert!(Arc::ptr_eq(&inherited.guard, &original.guard));
                     assert_eq!(unsigned, !managed);
                     assert_eq!(payment_allowed, managed);
