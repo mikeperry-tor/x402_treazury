@@ -339,11 +339,10 @@ transaction. Ownership version 1 identifies the payer role and reserve
 claim. Balance schema 3 records an optional `estimate_atomic`. Legacy schema
 2 records still require `remaining == balance - exposure`. The report checks
 distinct payers or nonces and canonical debit proofs after the calls.
-The runner checks typed application events before dependent dispatch and resumption,
-including unsigned cases. Each current registry document must fit the
-16 MiB evidence limit. The runner checks executable identity and digest
-before publishing the session binding and records both launch events in
-one transaction before spawning the application.
+The runner checks typed application events for dispatch dependencies and
+execution eligibility, including unsigned cases. Each current registry
+document must fit the 16 MiB evidence limit. The runner checks executable
+identity and digest before publishing the session binding.
 Historical reports can display incomplete observations. Each observed
 authorization must match the case that admitted its attempt ID. Each paid
 attempt can contribute at most one proof marked `verified`.
@@ -605,6 +604,14 @@ target/release/examples/live_integration audit-tor \
 - Control logs must be private and end on a complete line. The runner
   hashes each event as it writes, syncs the log, and verifies the retained
   bytes on the same file descriptor before publishing completion evidence.
+- On initial launch and restart, the supervisor commits `application_session`
+  and `funding_execution` together before spawning the child. Cancellation,
+  expiry, or executable replacement after that commit can prevent launch.
+  Without `child_finished` for every registered session, `audit-tor` rejects
+  the entire scoped run. Preserve the registry and all interval files. The
+  [single start](#ownership-and-authority) remains consumed. Missing evidence
+  never permits replay. See the [deferred launch design](../../docs/plans/deferred/session_launch_handoff.md)
+  if this prevents live qualification.
 - Keep each execution interval intact. `interval-manifest.json` records the
   run, directory name, sessions, and SHA-256 digests of eight files.
   These are `tor-events.log`, `tor.process.json`, `tor-binary.sha256`,

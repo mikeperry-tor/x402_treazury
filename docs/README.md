@@ -64,6 +64,7 @@ requires explicit design decisions, including
 [mutation testing](plans/deferred/mutation_testing.md),
 [HTTP/2 cover traffic shaping](plans/deferred/http2_cover_traffic.md),
 [broader live acceptance](plans/deferred/live_integration_acceptance.md),
+[qualification session launch](plans/deferred/session_launch_handoff.md),
 [managed wallet follow-ups](plans/deferred/managed_wallet_followups.md),
 [swap timing tightening](plans/deferred/near_swap_timing_tightening.md),
 [optional Zcash Tor read recovery](plans/deferred/zcash_tor_read_recovery.md),
