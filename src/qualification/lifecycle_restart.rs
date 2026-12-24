@@ -76,16 +76,13 @@ fn selected<'a>(state: &'a LifecycleSnapshot, pool: &str, job: &str) -> Result<S
     ensure!(!job.operation_id.is_empty(), "restart operation ID missing");
     let ops = index(&state.source_operations, |o| &o.operation_id)?;
     let source = ops.get(job.operation_id.as_str()).copied();
-    if job
-        .source_status
-        .as_deref()
-        .is_some_and(|s| s != "PREPARING")
-    {
-        ensure!(
-            source.is_some(),
-            "restart prepared job lacks source operation"
-        );
-    }
+    // Preparation precedes the creation of a treasury operation. Once
+    // present, both projections describe the same submission in this read.
+    ensure!(
+        job.source_status.as_deref().filter(|s| *s != "PREPARING")
+            == source.map(|op| op.submission.as_str()),
+        "restart job and source operation disagree"
+    );
     ensure!(
         !job.complete || source.is_some_and(|o| o.submission == "CONFIRMED"),
         "restart completed refill lacks source confirmation"
@@ -123,15 +120,11 @@ fn reached(s: &Selected<'_>, checkpoint: Checkpoint) -> bool {
         return false;
     }
     match checkpoint {
-        Checkpoint::QueuedRefill => s.source.is_none(),
-        Checkpoint::SubmittedDeposit => {
-            matches!(
-                s.job.source_status.as_deref(),
-                Some("BROADCAST" | "CONFIRMED")
-            ) && s.submissions == 1
-                && s.source
-                    .is_some_and(|o| Some(&o.submission) == s.job.source_status.as_ref())
-        }
+        Checkpoint::QueuedRefill => true,
+        Checkpoint::SubmittedDeposit => matches!(
+            s.status.source_status.as_deref(),
+            Some("BROADCAST" | "CONFIRMED")
+        ),
     }
 }
 pub fn observed(state: &Value, pool: &str, job: &str, checkpoint: Checkpoint) -> Result<bool> {
@@ -408,12 +401,39 @@ mod tests {
         let mut missing = ready();
         missing["pools"][0]["reserve_claims"] = json!([]);
         assert!(observed(&missing, "p", "j", Checkpoint::SubmittedDeposit).is_err());
-        let mut ambiguous = submitted();
-        ambiguous["source_operations"][0]["submission"] = json!("UNKNOWN");
-        assert!(!observed(&ambiguous, "p", "j", Checkpoint::SubmittedDeposit).unwrap());
-        ambiguous["source_operations"][0]["submission"] = json!("BROADCAST_REQUESTED");
-        assert!(!observed(&ambiguous, "p", "j", Checkpoint::SubmittedDeposit).unwrap());
+        for status in ["UNKNOWN", "BROADCAST_REQUESTED"] {
+            let mut ambiguous = submitted();
+            ambiguous["source_operations"][0]["submission"] = json!(status);
+            assert!(observed(&ambiguous, "p", "j", Checkpoint::SubmittedDeposit).is_err());
+            ambiguous["funding_jobs"][0]["source_status"] = json!(status);
+            assert!(!observed(&ambiguous, "p", "j", Checkpoint::SubmittedDeposit).unwrap());
+        }
     }
+    #[test]
+    fn each_restart_snapshot_binds_the_job_to_its_own_source() {
+        let checkpoint = Checkpoint::SubmittedDeposit;
+        let valid = submitted();
+        for status in [Value::Null, json!("PREPARING"), json!("CONFIRMED")] {
+            let mut conflict = valid.clone();
+            conflict["funding_jobs"][0]["source_status"] = status;
+            assert!(continuity(&valid, &conflict, &valid, "p", "j", checkpoint).is_err());
+            assert!(continuity(&valid, &valid, &conflict, "p", "j", checkpoint).is_err());
+            assert!(observed(&conflict, "p", "j", checkpoint).is_err());
+        }
+        let mut preparing = queued();
+        preparing["funding_jobs"][0]["source_status"] = json!("PREPARING");
+        preparing["funding_jobs"][0]["quoted"] = json!(true);
+        continuity(
+            &queued(),
+            &preparing,
+            &valid,
+            "p",
+            "j",
+            Checkpoint::QueuedRefill,
+        )
+        .unwrap();
+    }
+
     #[test]
     fn restart_requires_current_fields_even_after_credit() {
         for field in [
