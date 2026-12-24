@@ -343,7 +343,10 @@ reports retain their recorded evidence.
   At that checkpoint, it gracefully restarts `x402_treazury` while keeping
   Tor running. If the selected replacement has a prepared record, the
   runner checks its `prepared_record_sha256` across the checkpoint, drain,
-  and reopening. It then verifies independent Base credit and Zcash
+  and reopening. In each snapshot, the selected job and its source
+  operation must agree on submission status. The job can be preparing
+  before the operation exists. Both can advance between snapshots.
+  The runner then verifies independent Base credit and Zcash
   confirmation. After refill readiness, the runner refreshes settlement
   and waits for canonical debit evidence for successful paid calls in
   round 1 within the same phase deadline. The runner requires both verified

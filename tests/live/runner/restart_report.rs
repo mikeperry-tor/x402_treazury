@@ -488,6 +488,12 @@ mod tests {
             (5, "/detail/forced_kill", json!(true)),
             (5, "/detail/valid_output", json!(false)),
             (9, "/detail/session", json!("old")),
+            (6, "/detail/state/funding_jobs/0/source_status", Value::Null),
+            (
+                8,
+                "/detail/state/funding_jobs/0/source_status",
+                json!("PREPARING"),
+            ),
             (8, "/detail/state/source_operations/0/attempts", json!(2)),
             (
                 8,
