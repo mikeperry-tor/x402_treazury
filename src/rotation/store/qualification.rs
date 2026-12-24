@@ -110,7 +110,7 @@ fn exact_admission_balance(payment: &mut Value) -> Result<()> {
         .as_str()
         .context("unsupported admission evidence: original exact support missing")?;
     let support: super::evidence::BalanceSupport =
-        serde_json::from_str(encoded).context("malformed exact admission support")?;
+        crate::strict_json::from_str(encoded).context("malformed exact admission support")?;
     support.observation.validate()?;
     ensure!(
         balance == support.observation.available()

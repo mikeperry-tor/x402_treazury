@@ -36,7 +36,7 @@ pub fn collect(config: &MetaConfig, manifest: &Manifest, evidence: &Evidence) ->
         reports.len() == 1,
         "expected exactly one cover shutdown summary; absent/duplicate evidence cannot qualify"
     );
-    let envelope: Envelope = serde_json::from_slice(reports[0])?;
+    let envelope: Envelope = x402_treazury::config_io::parse_json(reports[0])?;
     ensure!(
         envelope.version == 1 && envelope.connection_affinity == "pooled_best_effort_unobserved",
         "unsupported cover evidence version/affinity"

@@ -113,7 +113,12 @@ fn report_terminal_failure(error: &anyhow::Error) {
         "catalog_incomplete"
     } else if error.is::<std::io::Error>() {
         "io_failure"
-    } else if error.is::<serde_json::Error>() {
+    } else if error.is::<serde_json::Error>()
+        || matches!(
+            error.downcast_ref::<x402_treazury::config_io::ParseError>(),
+            Some(x402_treazury::config_io::ParseError::Json(_))
+        )
+    {
         "invalid_json"
     } else {
         "operation_failed"

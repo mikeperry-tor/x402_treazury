@@ -47,7 +47,7 @@ pub fn tool(path: &str) -> &'static ToolSpec {
                 "GET /best".into(),
                 "GET /services/{slug}".into(),
             ];
-            let document = serde_json::from_str(include_str!(
+            let document = crate::strict_json::from_str(include_str!(
                 "../../providers/x402-list/directory.openapi.json"
             ))
             .expect("bundled directory schema is valid");

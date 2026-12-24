@@ -17,7 +17,7 @@ pub fn response_json(body: &[u8], content_type: &str) -> Result<Vec<u8>> {
                         continue;
                     }
                     let message: Value =
-                        serde_json::from_str(&data).context("invalid MCP SSE message")?;
+                        crate::strict_json::from_str(&data).context("invalid MCP SSE message")?;
                     ensure!(message["jsonrpc"] == "2.0", "invalid MCP SSE protocol");
                     if message.get("result").is_some() || message.get("error").is_some() {
                         ensure!(terminal.is_none(), "multiple terminal MCP responses");
@@ -58,7 +58,7 @@ impl McpResponse for reqwest::Response {
             .unwrap_or("")
             .to_owned();
         let bytes = self.bytes().await?;
-        Ok(serde_json::from_slice(&response_json(
+        Ok(crate::strict_json::from_slice(&response_json(
             &bytes,
             &content_type,
         )?)?)
@@ -68,6 +68,12 @@ impl McpResponse for reqwest::Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ambiguous_notification_invalidates_stream() {
+        let data = b"data: {\"jsonrpc\":\"2.0\",\"method\":\"a\",\"method\":\"b\"}\n\ndata: {\"jsonrpc\":\"2.0\",\"result\":{}}\n\n";
+        assert!(response_json(data, "text/event-stream").is_err());
+    }
+
     #[test]
     fn sse_comments_multiline_and_terminal_completeness() {
         let body = b": keepalive\r\n\r\nevent: message\r\ndata: {\"jsonrpc\":\"2.0\",\r\ndata: \"id\":1,\"result\":{}}\r\n\r\n";

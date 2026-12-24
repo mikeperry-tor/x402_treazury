@@ -39,7 +39,7 @@ pub(super) fn request(args: &Map<String, Value>, curated: bool) -> Result<reqwes
 }
 
 pub(super) fn parse_response(bytes: &[u8]) -> Result<Value> {
-    let value: Value = serde_json::from_slice(bytes).map_err(|_| {
+    let value: Value = crate::strict_json::from_slice(bytes).map_err(|_| {
         anyhow::Error::new(crate::discovery_relay::RelayFailure::rejected_response())
             .context("coinbase_search response invalid_json")
     })?;
@@ -222,15 +222,9 @@ async fn origin(
             acquisition::FailureKind::Transport | acquisition::FailureKind::HttpStatus(_)
         ) {
             let error = failure.error.downcast_ref::<reqwest::Error>();
-            let reason = if error.is_some_and(|error| error.is_timeout() && error.is_connect()) {
-                "connection_timeout"
-            } else if error.is_some_and(reqwest::Error::is_timeout) {
-                "read_inactivity"
-            } else if error.is_some() {
-                "transport"
-            } else {
-                "http_status"
-            };
+            let reason = error
+                .map(crate::payment::diagnostics::transport_reason)
+                .unwrap_or("http_status");
             tracing::debug!(
                 stage = "coinbase_search_origin",
                 reason,
@@ -245,3 +239,10 @@ async fn origin(
 #[cfg(test)]
 #[path = "coinbase_tests.rs"]
 mod tests;
+
+#[test]
+fn directory_rejects_ambiguous_json() {
+    for raw in [r#"{"a":1,"\u0061":2}"#, r#"{"a":18446744073709551617}"#] {
+        assert!(parse_response(raw.as_bytes()).is_err());
+    }
+}

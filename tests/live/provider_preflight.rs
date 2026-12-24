@@ -106,7 +106,7 @@ async fn inspect(case: Case) -> Value {
         let status=response.status().as_u16();
         let encoded=response.headers().get("payment-required").map(|v|v.to_str().map(str::to_owned)).transpose()?;
         let body=bytes(response,2_000_000).await?;
-        let challenge:Value=if let Some(encoded)=encoded {serde_json::from_slice(&STANDARD.decode(encoded)?)?}else{serde_json::from_slice(&body).unwrap_or(Value::Null)};
+        let challenge:Value=if let Some(encoded)=encoded {x402_treazury::config_io::parse_json(&STANDARD.decode(encoded)?)?}else{x402_treazury::config_io::parse_json(&body).unwrap_or(Value::Null)};
         Ok::<_,anyhow::Error>(json!({"status":if status==402 || (200..300).contains(&status){"pass"}else{"fail"},"http_status":status,"bytes":body.len(),"offers":prices(&challenge),
             "extensions":challenge["extensions"].as_object().map(|m|m.keys().collect::<Vec<_>>()),"free_response":(200..300).contains(&status)}))
     }.await;
@@ -126,7 +126,7 @@ async fn main() -> Result<()> {
         "preflight requires Tor mode"
     );
     network::install(policy)?;
-    let cases: Vec<Case> = serde_json::from_slice(&std::fs::read(&args.manifest)?)?;
+    let cases: Vec<Case> = x402_treazury::config_io::parse_json(&std::fs::read(&args.manifest)?)?;
     ensure!(!cases.is_empty(), "empty manifest");
     for c in &cases {
         ensure!(

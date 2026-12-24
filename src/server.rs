@@ -393,7 +393,7 @@ impl Server {
             Ok(Invocation::Provider(output)) => CallToolResult::success(output.into_content()),
             Ok(Invocation::BuiltinJson(value)) => CallToolResult::structured(value),
             Ok(Invocation::BuiltinOutput(output)) => {
-                let structured = serde_json::from_str(&output.text).ok();
+                let structured = crate::strict_json::from_str(&output.text).ok();
                 let mut result = CallToolResult::success(output.into_content());
                 result.structured_content = structured;
                 result

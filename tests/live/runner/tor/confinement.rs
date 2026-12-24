@@ -67,7 +67,7 @@ pub async fn qualify_with_cancel(
             output.success && output.valid_output() && !output.forced_kill && !stop.is_cancelled(),
             "{label} egress probe failed or lost output evidence"
         );
-        let values: serde_json::Value = serde_json::from_slice(&output.stdout.bytes)?;
+        let values: serde_json::Value = x402_treazury::config_io::parse_json(&output.stdout.bytes)?;
         ensure!(
             values
                 .as_object()

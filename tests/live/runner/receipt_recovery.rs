@@ -353,7 +353,7 @@ pub async fn reconcile(state: &Path, run: &str, evidence: &Path) -> Result<u8> {
                 && !signals.stop.is_cancelled(),
             "receipt observer incomplete; no proofs imported, paid cases never replayed"
         );
-        let output: Value = serde_json::from_slice(&result.stdout.bytes)?;
+        let output: Value = x402_treazury::config_io::parse_json(&result.stdout.bytes)?;
         let scopes: Vec<network::ScopeObservation> =
             serde_json::from_value(output["http_scopes"].clone())?;
         let observations = validate_results(&task, &digest, &output, &digest)?;
