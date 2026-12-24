@@ -1330,6 +1330,81 @@ async fn unsigned_provider_501_drops_stalled_body_before_next_paid_provider() {
 }
 
 #[tokio::test]
+async fn relay_header_capacity_stops_and_shares_the_paid_failure() {
+    if crate::test_log_capture::run_in_child(
+        "discovery_relay::list_tests::relay_header_capacity_stops_and_shares_the_paid_failure",
+    ) {
+        return;
+    }
+    let mut envelope = curl(200, "{}");
+    let mut probe = reqwest::header::HeaderMap::new();
+    for i in 0.. {
+        let name = format!("x-{i}");
+        if probe
+            .try_insert(
+                name.parse::<reqwest::header::HeaderName>().unwrap(),
+                reqwest::header::HeaderValue::from_static("1"),
+            )
+            .is_err()
+        {
+            Format::Curl
+                .decode(
+                    &serde_json::to_vec(&envelope).unwrap(),
+                    &target(Method::GET),
+                    4096,
+                    "max_response_bytes",
+                )
+                .unwrap();
+            envelope["headers"][name] = json!("1");
+            break;
+        }
+        envelope["headers"][name] = json!("1");
+    }
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .without_time()
+        .with_ansi(false)
+        .with_writer(log.reopen().unwrap())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let harness = Harness::new(vec![
+        (Format::Curl, envelope),
+        (Format::Agproxy, agproxy(200, "must not buy", false)),
+    ])
+    .await;
+    let state = Arc::new(tokio::sync::Mutex::new(State::default()));
+    for first in [true, false] {
+        let error = harness
+            .acquire(
+                &target(Method::GET),
+                Contract::Catalog,
+                4096,
+                Some(state.clone()),
+            )
+            .await
+            .err()
+            .unwrap();
+        let failure = error.downcast_ref::<TargetFailure>().unwrap();
+        assert_eq!(failure.location, "local response policy");
+        assert!(!failure.exchange.advance && failure.exchange.may_have_charged);
+        assert_eq!(failure.exchange.cause.code(), "relay_header_capacity");
+        if first {
+            log_failure(&Config::default(), "catalog", &error);
+        }
+    }
+    assert_eq!(state.lock().await.outcomes.len(), 1);
+    harness.assert_order(&[(0, false), (0, true)]);
+    let logs = std::fs::read_to_string(log.path()).unwrap();
+    assert_eq!(
+        logs.lines()
+            .filter(|line| line.contains("WARN") && line.contains("possible_submission=true"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn catalog_relay_diagnostics_identify_each_failure_and_fallback_outcome() {
     if crate::test_log_capture::run_in_child(
         "discovery_relay::list_tests::catalog_relay_diagnostics_identify_each_failure_and_fallback_outcome",
