@@ -38,7 +38,7 @@ pub async fn record(
         "invalid help observation transition"
     );
     tokio::task::spawn_blocking(move || {
-        let mut db=connection(&context.guard.binding)?;
+        let mut db=context.guard.database()?;
         let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         context.require_claim(&tx)?;
         let count=events::count(&tx,&context.guard.binding.run,"application_help",|_,e:&events::ApplicationHelp| e.case==context.claim.case)?;

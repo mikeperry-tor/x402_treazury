@@ -21,7 +21,7 @@ pub(crate) async fn pool_observation(pool: &str) -> Option<PoolObservation> {
     }
 }
 fn pending(guard: Arc<Guard>, pool: &str) -> Result<Option<PoolObservation>> {
-    let db = connection(&guard.binding)?;
+    let db = guard.database()?;
     let Some(request) =
         events::pending_pool(&db, &guard.binding.run, &guard.binding.session, pool)?
     else {
@@ -40,6 +40,7 @@ fn pending(guard: Arc<Guard>, pool: &str) -> Result<Option<PoolObservation>> {
             .any(|p| p == &request.pool_name),
         "observation pool outside manifest"
     );
+    drop(db);
     let started_micros = guard.origin.elapsed().as_micros();
     Ok(Some(PoolObservation {
         guard,
@@ -50,7 +51,7 @@ fn pending(guard: Arc<Guard>, pool: &str) -> Result<Option<PoolObservation>> {
 impl PoolObservation {
     /// Invoked in the same store-worker command as successful reconciliation, gate held.
     pub(crate) fn record(&self, state: Value, balances: Value) -> Result<()> {
-        let mut db = connection(&self.guard.binding)?;
+        let mut db = self.guard.database()?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // Completion may outlive dispatch authority; it grants no further work.
         let pending = events::pending_pool(

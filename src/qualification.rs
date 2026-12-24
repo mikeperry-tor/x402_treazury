@@ -126,6 +126,8 @@ pub struct Binding {
 }
 struct Guard {
     binding: Binding,
+    db: std::sync::Mutex<Connection>,
+    identity: crate::private_fs::FileIdentity,
     slots: Arc<tokio::sync::Semaphore>,
     origin: Instant,
     managed: bool,
@@ -133,6 +135,19 @@ struct Guard {
     _registry: std::fs::File,
 }
 impl Guard {
+    fn database(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
+        let db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("qualification registry lock poisoned"))?;
+        let path = sqlite::checked(&self.binding.registry, StrictPrivateDir)?;
+        ensure!(
+            self.identity == crate::private_fs::FileIdentity::at(&path)?,
+            "qualification registry replaced"
+        );
+        check_registry_version(&db)?;
+        Ok(db)
+    }
     fn new(binding: Binding, managed: bool) -> Result<Arc<Self>> {
         let root = binding
             .registry
@@ -140,7 +155,15 @@ impl Guard {
             .context("registry parent missing")?;
         let directory = crate::private_fs::directory(root)?;
         fs2::FileExt::try_lock_shared(&directory).context("registry inspection in progress")?;
+        let identity = crate::private_fs::FileIdentity::at(&binding.registry)?;
+        let db = std::sync::Mutex::new(connection(&binding)?);
+        ensure!(
+            identity == crate::private_fs::FileIdentity::at(&binding.registry)?,
+            "registry changed during open"
+        );
         Ok(Arc::new(Self {
+            db,
+            identity,
             binding,
             managed,
             origin: Instant::now(),
@@ -282,7 +305,7 @@ pub fn install_managed(path: &Path, config: &Path) -> Result<()> {
 }
 pub fn managed_permits() -> Option<Arc<dyn crate::rotation::restriction::FundingPermits>> {
     active_guard().filter(|g| g.managed).map(|g| {
-        Arc::new(funding::registry::RegistryPermits::new(g.binding.clone()))
+        Arc::new(funding::registry::RegistryPermits::shared(g.clone()))
             as Arc<dyn crate::rotation::restriction::FundingPermits>
     })
 }
@@ -295,7 +318,7 @@ fn install_mode(path: &Path, config: &Path, managed: bool) -> Result<()> {
         "invalid qualification binding"
     );
     let guard = Guard::new(binding, managed)?;
-    let db = connection(&guard.binding)?;
+    let db = guard.database()?;
     let (manifest, pins) = session_authority(&db, &guard.binding, now()?)?;
     let files: std::collections::BTreeMap<String, String> =
         crate::config_io::decode_json(&pins["catalogs"]["files"])?;
@@ -339,6 +362,7 @@ fn install_mode(path: &Path, config: &Path, managed: bool) -> Result<()> {
         ACTIVE.set(session).is_ok(),
         "qualification guard already installed"
     );
+    drop(db);
     install_scope_observer(guard)?;
     Ok(())
 }
@@ -346,7 +370,7 @@ fn install_scope_observer(guard: Arc<Guard>) -> Result<()> {
     crate::network::install_http_scope_observer(move |observation| {
         // Private evidence only. Recording a scope grants no request or funding
         // authority; failure precedes disclosure of its SOCKS credentials.
-        let db = connection(&guard.binding)?;
+        let db = guard.database()?;
         let detail = json!({"session":guard.binding.session,"observation":observation});
         db.execute(
             "INSERT INTO events(run,kind,detail,at) VALUES(?1,'application_network_scope',?2,?3)",
@@ -399,7 +423,7 @@ async fn claim_with(
     let saved = case.clone();
     let (unsigned, claim) = tokio::task::spawn_blocking(move || -> Result<_> {
         let _permit = permit;
-        let mut db = connection(&work.binding)?;
+        let mut db = work.database()?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let at = now()?;
         let manifest = authority(&tx, &work.binding, at)?;
@@ -472,7 +496,7 @@ impl Claim {
         tokio::task::spawn_blocking(move || -> Result<()> {
             // Completion remains permitted after expiry/revocation; this records
             // accepted work and grants no new execution authority.
-            let db=connection(&self.guard.binding)?;
+            let db=self.guard.database()?;
             let detail=json!({"case":self.claim.case,"session":self.guard.binding.session,"is_error":is_error,"failure_category":failure,"elapsed_ms":elapsed,"finished_micros":self.guard.origin.elapsed().as_micros()});
             db.execute("INSERT INTO events(run,kind,detail,at) VALUES(?1,'application_finished',?2,?3)",params![self.guard.binding.run,detail.to_string(),now()?])?;
             Ok(())
@@ -759,6 +783,56 @@ mod tests {
         };
         assert_eq!(latest("new!").unwrap(), "new!");
         assert!(latest("new!!").is_err());
+    }
+
+    #[test]
+    fn child_reuses_one_connection_across_parent_writes() {
+        let (_dir, guard, mut parent) = fixture();
+        guard.database().unwrap().execute_batch("CREATE TEMP TABLE connection_probe(id INTEGER); INSERT INTO connection_probe VALUES (1)").unwrap();
+        let other = guard.clone();
+        let tx = parent
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let (send, recv) = std::sync::mpsc::channel();
+        let child = std::thread::spawn(move || {
+            let mut db = other.database().unwrap();
+            thread_local! {
+                static BUSY:std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>>=const {std::cell::RefCell::new(None)};
+            }
+            BUSY.with(|slot| slot.replace(Some(send)));
+            db.busy_handler(Some(|_| {
+                BUSY.with(|slot| {
+                    if let Some(send) = slot.take() {
+                        let _ = send.send(());
+                    }
+                });
+                std::thread::yield_now();
+                true
+            }))
+            .unwrap();
+            let tx = db
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            tx.execute("UPDATE connection_probe SET id=id+1", [])
+                .unwrap();
+            tx.commit().unwrap();
+        });
+        recv.recv().unwrap();
+        tx.commit().unwrap();
+        child.join().unwrap();
+        assert_eq!(
+            guard
+                .database()
+                .unwrap()
+                .query_row("SELECT id FROM connection_probe", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        let path = &guard.binding.registry;
+        std::fs::rename(path, path.with_extension("saved")).unwrap();
+        crate::private_fs::create_file(path).unwrap();
+        assert!(guard.database().is_err());
     }
 
     #[test]

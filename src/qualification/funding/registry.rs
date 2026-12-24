@@ -3,25 +3,26 @@
 #[path = "registry_state.rs"]
 mod state;
 use super::{Limits, Request};
-use crate::{
-    qualification::{self, Binding},
-    rotation::restriction::FundingPermits,
-};
+use crate::{qualification, rotation::restriction::FundingPermits};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 pub struct RegistryPermits {
-    binding: Binding,
+    session: std::sync::Arc<qualification::Guard>,
 }
 impl RegistryPermits {
-    pub fn new(binding: Binding) -> Self {
-        Self { binding }
+    pub(in crate::qualification) fn shared(guard: std::sync::Arc<qualification::Guard>) -> Self {
+        Self { session: guard }
+    }
+    #[cfg(test)]
+    fn new(binding: qualification::Binding) -> Self {
+        Self::shared(qualification::Guard::new(binding, true).unwrap())
     }
     fn authority(&self, db: &Connection, treasury: &str) -> Result<Value> {
         let at = qualification::now()?;
-        let manifest = qualification::authority(db, &self.binding, at)?;
+        let manifest = qualification::authority(db, &self.session.binding, at)?;
         ensure!(
             manifest["windows"]
                 .as_array()
@@ -44,7 +45,7 @@ impl RegistryPermits {
     fn permit_pool(&self, db: &Connection, job: &str) -> Result<String> {
         db.query_row(
             "SELECT pool FROM funding_permits WHERE run=?1 AND job=?2",
-            params![self.binding.run, job],
+            params![self.session.binding.run, job],
             |r| r.get(0),
         )
         .optional()?
@@ -65,7 +66,7 @@ impl RegistryPermits {
                 "SELECT {} FROM pins WHERE run=?1 ORDER BY revision DESC LIMIT 1",
                 crate::qualification::document_column("payload")
             ),
-            [&self.binding.run],
+            [&self.session.binding.run],
             |r| crate::qualification::row_document(r, 0),
         )?;
         let pins = qualification::bounded(raw)?;
@@ -118,7 +119,7 @@ impl RegistryPermits {
         }
         super::reserve(
             tx,
-            &self.binding.run,
+            &self.session.binding.run,
             &requests,
             run_limit,
             cumulative_limit,
@@ -144,7 +145,7 @@ impl RegistryPermits {
 }
 impl FundingPermits for RegistryPermits {
     fn validate_treasury(&self, treasury: &str) -> Result<()> {
-        let mut db = qualification::connection(&self.binding)?;
+        let mut db = self.session.database()?;
         let tx = db.transaction()?;
         self.authority(&tx, treasury)?;
         tx.commit()?;
@@ -159,7 +160,7 @@ impl FundingPermits for RegistryPermits {
         pool: &str,
         sequences: &[i64],
     ) -> Result<Vec<String>> {
-        let mut db = qualification::connection(&self.binding)?;
+        let mut db = self.session.database()?;
         let mut tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let manifest = self.authority(&tx, treasury)?;
         let allocations: Vec<_> = sequences.iter().map(|sequence| (pool, *sequence)).collect();
@@ -168,7 +169,7 @@ impl FundingPermits for RegistryPermits {
         Ok(jobs)
     }
     fn check_preparation(&self, treasury: &str, job: &str) -> Result<()> {
-        let mut db = qualification::connection(&self.binding)?;
+        let mut db = self.session.database()?;
         let tx = db.transaction()?;
         let manifest = self.authority(&tx, treasury)?;
         let pool = self.permit_pool(&tx, job)?;
@@ -183,20 +184,26 @@ impl FundingPermits for RegistryPermits {
         operation: &str,
         input_with_fee: u64,
     ) -> Result<()> {
-        let mut db = qualification::connection(&self.binding)?;
+        let mut db = self.session.database()?;
         let mut tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let manifest = self.authority(&tx, treasury)?;
         let pool = self.permit_pool(&tx, job)?;
         self.validate_pool_scope(&tx, &manifest, &pool)?;
-        super::reserve_source(&mut tx, &self.binding.run, job, operation, input_with_fee)?;
+        super::reserve_source(
+            &mut tx,
+            &self.session.binding.run,
+            job,
+            operation,
+            input_with_fee,
+        )?;
         tx.commit()?;
         Ok(())
     }
     fn retire_unprepared(&self, treasury: &str, job: &str, operation: &str) -> Result<()> {
-        let mut db = qualification::connection(&self.binding)?;
+        let mut db = self.session.database()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         self.authority(&tx, treasury)?;
-        super::retire_unprepared(&tx, &self.binding.run, job, operation)?;
+        super::retire_unprepared(&tx, &self.session.binding.run, job, operation)?;
         tx.commit()?;
         Ok(())
     }
@@ -218,7 +225,7 @@ mod tests {
         permits
             .reserve_preparation("treasury", &jobs[1], "small", 100)
             .unwrap();
-        let restarted = RegistryPermits::new(permits.binding.clone());
+        let restarted = RegistryPermits::new(permits.session.binding.clone());
         restarted
             .reserve_preparation("treasury", &jobs[0], "large", 9_000_000)
             .unwrap();
@@ -299,7 +306,7 @@ mod tests {
         let jobs = permits
             .reserve_allocations("treasury", "pool", &[0, 1])
             .unwrap();
-        let restarted = RegistryPermits::new(permits.binding.clone());
+        let restarted = RegistryPermits::new(permits.session.binding.clone());
         assert_eq!(
             restarted
                 .reserve_allocations("treasury", "pool", &[0, 1])

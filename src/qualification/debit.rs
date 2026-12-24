@@ -10,7 +10,7 @@ pub async fn reconcile_debit(base: &BaseRpc, store: &StoreHandle, pool: &str) ->
     let Some(guard) = active_guard().filter(|g| g.managed).cloned() else {
         return Ok(());
     };
-    let binding = guard.binding.clone();
+    let binding = guard.clone();
     let pool = pool.to_owned();
     let candidate = tokio::task::spawn_blocking(move || candidate(&binding, &pool))
         .await?
@@ -19,14 +19,14 @@ pub async fn reconcile_debit(base: &BaseRpc, store: &StoreHandle, pool: &str) ->
         return Ok(());
     };
     let snapshot = store.call(|s| s.qualification_state()).await?;
-    let binding = guard.binding.clone();
+    let binding = guard.clone();
     let (candidate, expected) = tokio::task::spawn_blocking(move || {
         let expected = checked_expectation(&binding, &candidate, &serde_json::to_value(snapshot)?)?;
         Ok::<_, anyhow::Error>((candidate, expected))
     })
     .await??;
     let result = base.verify_transfer(&expected).await;
-    let binding = guard.binding.clone();
+    let binding = guard.clone();
     tokio::task::spawn_blocking(move || record(&binding, &candidate, Check::Transfer(result)))
         .await??;
     Ok(())
@@ -42,8 +42,9 @@ struct Candidate {
     payment: Value,
     receipt: Value,
 }
-fn candidate(binding: &Binding, pool: &str) -> Result<Option<Candidate>> {
-    let db = connection(binding)?;
+fn candidate(guard: &Guard, pool: &str) -> Result<Option<Candidate>> {
+    let db = guard.database()?;
+    let binding = &guard.binding;
     // One receipt per reconciliation pass. Oldest checked goes last, so a missing
     // receipt cannot indefinitely starve later payments in the same pool.
     let tx = db.unchecked_transaction()?;
@@ -228,7 +229,7 @@ pub fn receipt_expectation(
 // durable fair queue as pending and unavailable chain observations. Persist only
 // a fixed category, never untrusted receipt or error prose.
 fn checked_expectation(
-    binding: &Binding,
+    guard: &Guard,
     candidate: &Candidate,
     snapshot: &Value,
 ) -> Result<TransferExpectation> {
@@ -236,7 +237,7 @@ fn checked_expectation(
         Ok(expected) => Ok(expected),
         Err(error) => {
             observation_failed("journal_validation");
-            record(binding, candidate, Check::Invalid)?;
+            record(guard, candidate, Check::Invalid)?;
             Err(error)
         }
     }
@@ -245,8 +246,9 @@ enum Check {
     Invalid,
     Transfer(Result<Option<TransferProof>>),
 }
-fn record(binding: &Binding, candidate: &Candidate, result: Check) -> Result<()> {
-    let mut db = connection(binding)?;
+fn record(guard: &Guard, candidate: &Candidate, result: Check) -> Result<()> {
+    let mut db = guard.database()?;
+    let binding = &guard.binding;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let mut event = json!({"case":candidate.payment["case"],"session":candidate.payment["session"],
         "attempt_id":candidate.payment["attempt_id"]});
@@ -315,7 +317,7 @@ mod tests {
     fn detached_receipt_observation_requires_complete_unique_correlation() {
         let (_dir, guard, db) = super::super::tests::fixture();
         let attempt = add(&db, "first", &guard.binding.session);
-        let selected = candidate(&guard.binding, "pool").unwrap().unwrap();
+        let selected = candidate(&guard, "pool").unwrap().unwrap();
         let snapshot = json!({"payment_attempts":[attempt.clone()]});
         let check = |payment: &Value, receipt: &Value, state: &Value| {
             receipt_expectation(payment, receipt, state)
@@ -392,12 +394,12 @@ mod tests {
             let (_dir, guard, db) = super::super::tests::fixture();
             let first = add(&db, "first", &guard.binding.session);
             let second = add(&db, "second", &guard.binding.session);
-            let mut invalid = candidate(&guard.binding, "pool").unwrap().unwrap().receipt;
+            let mut invalid = candidate(&guard, "pool").unwrap().unwrap().receipt;
             invalid["receipt"][field] = value;
             db.execute("UPDATE events SET detail=?1 WHERE kind='application_receipt' AND json_extract(detail,'$.attempt_id')='first'", [invalid.to_string()]).unwrap();
             let snapshot = json!({"payment_attempts":[first,second]});
-            let selected = candidate(&guard.binding, "pool").unwrap().unwrap();
-            assert!(checked_expectation(&guard.binding, &selected, &snapshot).is_err());
+            let selected = candidate(&guard, "pool").unwrap().unwrap();
+            assert!(checked_expectation(&guard, &selected, &snapshot).is_err());
             let detail: String = db
                 .query_row(
                     "SELECT detail FROM events WHERE kind='application_debit_check'",
@@ -412,12 +414,15 @@ mod tests {
                     "status":"invalid", "reason":"journal_validation"
                 })
             );
-            // Selection opens a fresh connection, so fairness survives reopening.
-            let selected = candidate(&guard.binding, "pool").unwrap().unwrap();
+            // Reopen the registry to verify that selection fairness is durable.
+            let binding = guard.binding.clone();
+            drop(guard);
+            let guard = Guard::new(binding, true).unwrap();
+            let selected = candidate(&guard, "pool").unwrap().unwrap();
             assert_eq!(selected.payment["case"], "second");
-            let expected = checked_expectation(&guard.binding, &selected, &snapshot).unwrap();
+            let expected = checked_expectation(&guard, &selected, &snapshot).unwrap();
             record(
-                &guard.binding,
+                &guard,
                 &selected,
                 Check::Transfer(Ok(Some(TransferProof {
                     transaction: expected.transaction.to_string(),
@@ -432,9 +437,9 @@ mod tests {
             .unwrap();
             let verified: String = db.query_row("SELECT json_extract(detail,'$.attempt_id') FROM events WHERE kind='application_debit_verified'", [], |r| r.get(0)).unwrap();
             assert_eq!(verified, "second");
-            let selected = candidate(&guard.binding, "pool").unwrap().unwrap();
+            let selected = candidate(&guard, "pool").unwrap().unwrap();
             assert_eq!(selected.payment["case"], "first");
-            assert!(checked_expectation(&guard.binding, &selected, &snapshot).is_err());
+            assert!(checked_expectation(&guard, &selected, &snapshot).is_err());
             let count: i64 = db
                 .query_row(
                     "SELECT COUNT(*) FROM events WHERE kind='application_debit_verified'",
@@ -460,8 +465,8 @@ mod tests {
         .unwrap();
         let first = add(&db, "first", &guard.binding.session);
         let second = add(&db, "second", &guard.binding.session);
-        assert!(candidate(&guard.binding, "other_pool").unwrap().is_none());
-        let selected = candidate(&guard.binding, "pool").unwrap().unwrap();
+        assert!(candidate(&guard, "other_pool").unwrap().is_none());
+        let selected = candidate(&guard, "pool").unwrap().unwrap();
         assert_eq!(selected.payment["case"], "first");
         let snapshot = json!({"payment_attempts":[first,second]});
         let expected =
@@ -470,8 +475,8 @@ mod tests {
         let mut wrong = snapshot.clone();
         wrong["payment_attempts"][0]["amount"] = json!("8");
         assert!(receipt_expectation(&selected.payment, &selected.receipt, &wrong).is_err());
-        record(&guard.binding, &selected, Check::Transfer(Ok(None))).unwrap();
-        let selected = candidate(&guard.binding, "pool").unwrap().unwrap();
+        record(&guard, &selected, Check::Transfer(Ok(None))).unwrap();
+        let selected = candidate(&guard, "pool").unwrap().unwrap();
         assert_eq!(selected.payment["case"], "second");
         let expected =
             receipt_expectation(&selected.payment, &selected.receipt, &snapshot).unwrap();
@@ -484,13 +489,8 @@ mod tests {
             amount_atomic: "7".into(),
             nonce: expected.nonce.to_string(),
         };
-        record(
-            &guard.binding,
-            &selected,
-            Check::Transfer(Ok(Some(proof.clone()))),
-        )
-        .unwrap();
-        record(&guard.binding, &selected, Check::Transfer(Ok(Some(proof)))).unwrap();
+        record(&guard, &selected, Check::Transfer(Ok(Some(proof.clone())))).unwrap();
+        record(&guard, &selected, Check::Transfer(Ok(Some(proof)))).unwrap();
         let count: i64 = db
             .query_row(
                 "SELECT COUNT(*) FROM events WHERE kind='application_debit_verified'",
@@ -500,7 +500,7 @@ mod tests {
             .unwrap();
         assert_eq!(count, 1);
         assert_eq!(
-            candidate(&guard.binding, "pool").unwrap().unwrap().payment["case"],
+            candidate(&guard, "pool").unwrap().unwrap().payment["case"],
             "first"
         );
         db.execute(
@@ -508,6 +508,6 @@ mod tests {
             [],
         )
         .unwrap();
-        assert!(candidate(&guard.binding, "pool").is_err());
+        assert!(candidate(&guard, "pool").is_err());
     }
 }
