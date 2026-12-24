@@ -2,7 +2,8 @@
 
 **Status** - In progress on `structural_consolidation`, branched from
 `deadcode_pruning` at `508f97c8`. Slices A, B and C passed integration
-review. D1 passed implementation review. D2 is in progress.
+review. D1 and D2 passed implementation review. D3 and D4 are blocked
+on review decisions. The D commits below are provisional until ID.
 
 The starting baseline for this plan is
 `5b6b64381bc6a501bb15076782f183b22d32c867` (following retirement of the dead
@@ -62,11 +63,11 @@ handoff.
 | [C2](#c2-discovery-candidate-sum-type-and-unified-validation) | `Candidate` sum type and shared listener record validation | `83b4fa53` | Clippy, 241 library and 110 integration passes before the path fix in IC | Reviewed tombstones, aliases and schema reference disclosure in inspection and MCP results | Done |
 | [C3](#c3-rotation-store-disposition-and-ownership-consolidation) | Shared disposition CTE helper, operation-scoped health, self-keyed `ChainView` | `842e2683` | Clippy, 585 library, 415 integration and 92 lifecycle passes | Reviewed legacy schema 23, late confirmations, archived callbacks, rekeyed balances and diagnostic isolation | Done |
 | IC | Integration boundary C (C1 through C3) | `842e2683` | Static, Clippy, 32 compatibility, 450 library, 393 integration, 19 proving, 92 lifecycle and one codec pass in `target/structural-ic-verified-*` | Reviewed rejection of empty treasury paths before resolution. Tree matched `bb103110` after autosquash. Combined review passed | Done |
-| [D1](#d1-shared-qualification-contract-and-host-predicate) | Shared `QualificationContract`, `HostPolicy::allows_address`, env list | Provisional | Clippy, 304 library, 336 integration passes and 290 runner passes after port checks | Reviewed owned Tor ports and child mode | Done |
-| [D2a](#d2-typed-qualification-events-and-lifecycle-snapshots) | Typed registry queries, Store output and archive adapter | Pending | Static, Clippy, qualification and runner tests | Pending | In progress |
-| [D2b](#d2-typed-qualification-events-and-lifecycle-snapshots) | Typed lifecycle consumers and continuity checks | Pending | Static, Clippy, lifecycle, rotation and restart tests | Pending | Pending |
-| [D3](#d3-deterministic-event-projection-and-controller-split) | `QualificationProjection`, atomic transaction gating, `Controller::start` split | Pending | Static, Clippy, rotation, restart, dependency, and complexity | Pending | Pending |
-| [D4](#d4-content-bound-execution-and-unified-tor-auditing) | Persistent child handle, single-load bundle, Tor manifest and `IdentityKey` | Pending | Static, Clippy, `integration_preparation` and Tor archive tests | Pending | Pending |
+| [D1](#d1-shared-qualification-contract-and-host-predicate) | Shared `QualificationContract`, `HostPolicy::allows_address`, env list | `40d71301`, `34f9af95`, `83cc6dad`, `d2dac308` | Clippy, 304 library, 336 integration passes and 290 runner passes after port checks | Reviewed owned Tor ports and child mode | Done |
+| [D2a](#d2-typed-qualification-events-and-lifecycle-snapshots) | Typed registry queries, Store output and archive adapter | `cf84322d`, `937d02eb`, `a41cfa28`, `681d3321`, `a025b178`, `6a6ee92e` | Clippy, 106 library and 291 runner passes | Reviewed event shapes, claim ownership, verified attempts and nonce conflicts | Done |
+| [D2b](#d2-typed-qualification-events-and-lifecycle-snapshots) | Typed lifecycle consumers and continuity checks | `4bce0479`, `4e55ceea` | Clippy, 106 library and 292 runner passes | Reviewed missing health, changed bindings and restart continuity | Done |
+| [D3](#d3-deterministic-event-projection-and-controller-split) | Transactional dispatch and settlement checks | `5ef91a37`, `bee27b33`, `233293b5` | Clippy and 297 runner passes. Controller start scored 4 cognitive and 28 cyclomatic | Three rounds covered atomic reservations, restart order and polling. Decision pending on JSON consumers | Blocked |
+| [D4](#d4-content-bound-execution-and-unified-tor-auditing) | Child connection, frozen inputs, executable checks, Tor identities and interval seals | `f27ec520`, `59e3c99d`, `fec6cca4`, `f5559ca0`, `d151302a`, `20d19e33`, `50666616`, `3de0f245` | Clippy, 225 library, one failover, 299 runner and 45 focused Tor passes. See `target/structural-seal*-*.log` | Reviewed contention, aliases, launch windows, control log privacy, early EOF and diagnostics. Decisions pending on cancellation before admission and on observer failure | Blocked |
 | ID | Final integration boundary D (D1 through D4) | Pending | Ordered `make check` stages and complexity | Pre-squash and post-squash | Pending |
 | F | Whole-branch combined review (`c074f313..HEAD`) | Pending | Full `make check COMPLEXITY_BASE_REF=c074f313` | Whole-changeset review | Pending |
 | [S](#pre-merge-branch-squash-mapping) | Authorized pre-merge squash of superseded `fix(...)` commits | Pending | Tree parity (`git diff` empty) and invalidated checks | Post-squash review | Pending |
@@ -74,26 +75,34 @@ handoff.
 
 #### Open findings and next action
 
-- **Next action** - Finish D2. Review the event and Store migration before
-  converting lifecycle consumers. Both parts retain the D2 acceptance tests.
-  Separate commits let reviewers check the persisted record shapes before
-  reviewing decisions that depend on them.
-- **Debit evidence** - Require distinct verified attempt IDs and the verified
-  status before aggregating debit proofs. Cover contradictory nonces before D3.
+- **D3** - Three rounds reached the [review limit](../workflows/review.md#convergence-limits-and-combined-diff-exceptions).
+  The user decision concerns typed scenario, resumption and summary results.
+  Some decisions still read JSON. Exercise the production wait loop and
+  reservation recheck after a change in evidence.
+- **D4** - Three launch review rounds reached the same limit. Cancellation
+  during initial verification can consume the one execution start before
+  launch fails. Await a decision on checking cancellation inside the start
+  transaction and verifying that the run remains unstarted.
+- **D4 observer** - The third interval review found that blocked or failed
+  stderr writes can prevent cancellation after control evidence loss.
+  Await a decision on cancelling before best-effort diagnostics in the
+  observer and signal handlers, including a failed-write regression.
+- **Next action** - Resolve the review escalations before ID. Leave all fixups
+  separate for boundary review. Review standalone fixes since `5b6b6438`.
 - **B1** - Payment and relay decisions share typed exchange facts.
   Original diagnostics and acquisition errors retain internal `anyhow`
   values to preserve source details. This differs from the edge-only target.
-- **B2** - Correct the stale comment in `src/strict_json.rs` when next
-  editing that module. The SDK receives bounded terms and the final v2
-  payload restores the original selected offer.
-- **Validation** - macOS offline checks covered 534 Rust files with no
-  complexity exclusions or new warnings against the plan baseline. Revisit
-  two runner warnings against main in D3 and D4. Linux, Docker consensus and
-  live qualification remain unverified.
+- **Validation** - Static checks at `20d19e33` covered 540 Rust files without
+  new complexity warnings against main or the plan baseline. See
+  `target/structural-id-initial*.log`. Repeat after changes. Linux, Docker
+  consensus and live qualification remain unverified.
 - **History** - Preserve the retired pruning plan and all checkpoint commits.
   Fold only eligible standalone fixes on `structural_consolidation_pruned`.
   Keep the implementation branch and every other existing ref unchanged
-  during Phase S.
+  during Phase S. Some Tier 1 fixes overlap earlier consumers than the
+  original target table indicates. Check the first consuming commit before
+  folding, especially JSON decoding in A2 and A3 and lifecycle evidence in
+  D2. Keep dependent changes together so intermediate commits still build.
 
 ## Preserved invariants, pinned dependencies, and authority limits
 
