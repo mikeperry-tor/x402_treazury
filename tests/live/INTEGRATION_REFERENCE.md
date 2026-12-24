@@ -351,7 +351,10 @@ execution eligibility, including unsigned cases. Each current registry
 document must fit the 16 MiB evidence limit. The runner checks executable
 identity and digest before publishing the session binding. The child
 requires a named JSON object in both the binding file and registry.
-Historical reports can display incomplete observations. Each observed
+Historical reports can display incomplete observations. When a run has
+skipped depletion calls, reports require an unambiguous case identifier
+on each claim, payment, and dispatch to rule out activity on skipped cases.
+Execution still requires complete current records. Each observed
 authorization must match the case that admitted its attempt ID. Each paid
 attempt can contribute at most one proof marked `verified`.
 A verified proof cannot reuse a payer and nonce or contradict a recorded

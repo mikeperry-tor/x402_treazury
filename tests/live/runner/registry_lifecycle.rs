@@ -115,7 +115,7 @@ impl Registry {
             "INSERT INTO events(run,kind,detail,at) VALUES(?1,'rotation_promotion',?2,?3)",
             params![run, detail, now],
         )?;
-        validate(&tx, &m, run)?;
+        validate(&tx, &m, run, false)?;
         tx.commit()?;
         eprintln!(
             "qualification phase {phase_id} round {index}: promotion recorded; {} unused depletion calls skipped, attempted reservations retained",
@@ -126,10 +126,14 @@ impl Registry {
     /// Recompute skipped-case legitimacy from the immutable manifest and retained snapshots.
     pub fn validated_skips(&self, run: &str) -> Result<BTreeSet<String>> {
         let m = self.observed_manifest(run)?;
-        validate(&self.db, &m, run)
+        validate(&self.db, &m, run, false)
+    }
+    pub(super) fn check_report_skips(&self, run: &str) -> Result<()> {
+        validate(&self.db, &self.observed_manifest(run)?, run, true)?;
+        Ok(())
     }
 }
-fn validate(db: &Connection, m: &Manifest, run: &str) -> Result<BTreeSet<String>> {
+fn validate(db: &Connection, m: &Manifest, run: &str, historical: bool) -> Result<BTreeSet<String>> {
     let mut query = db.prepare(&format!("SELECT {} FROM events WHERE run=?1 AND kind='rotation_promotion' ORDER BY seq LIMIT 10001", document_column("detail")))?;
     let rows = query
         .query_map([run], |r| row_document(r, 0))?
@@ -226,12 +230,23 @@ fn validate(db: &Connection, m: &Manifest, run: &str) -> Result<BTreeSet<String>
             ensure!(skipped.insert(id), "case skipped by multiple boundaries");
         }
     }
-    validate_skips(db,run,&skipped)?;
+    validate_skips(db,run,&skipped,historical)?;
     Ok(skipped)
 }
-fn validate_skips(db:&Connection,run:&str,skipped:&BTreeSet<String>)->Result<()>{
+fn validate_skips(db:&Connection,run:&str,skipped:&BTreeSet<String>,historical:bool)->Result<()>{
     let mut accepted_cases = std::collections::BTreeSet::new();
-    if !skipped.is_empty() {
+    if historical && !skipped.is_empty() {
+        // Historical charges can predate complete admission records.
+        #[derive(Deserialize)]
+        struct Attribution { case: String }
+        for kind in ["application_claim", "application_payment", "mcp_dispatch_intent"] {
+            events::visit(db, run, kind, |_, _, row: Attribution| {
+                ensure!(identifier(&row.case), "invalid historical case identifier");
+                accepted_cases.insert(row.case);
+                Ok(())
+            })?;
+        }
+    } else if !skipped.is_empty() {
         events::visit(
             db,
             run,
@@ -260,6 +275,8 @@ fn validate_skips(db:&Connection,run:&str,skipped:&BTreeSet<String>)->Result<()>
             },
         )?;
     }
+    ensure!(accepted_cases.is_disjoint(skipped), "skipped case was accepted or dispatched");
+    let mut found = 0;
     let mut cases =
         db.prepare("SELECT id,execution,semantic,settlement,result_hash FROM cases WHERE run=?1")?;
     for row in cases.query_map([run], |r| {
@@ -281,13 +298,14 @@ fn validate_skips(db:&Connection,run:&str,skipped:&BTreeSet<String>)->Result<()>
                 semantic == "NOT_EXECUTED" && settlement == "NOT_SIGNED" && result.is_none(),
                 "skipped case has execution evidence"
             );
-            let accepted = accepted_cases.contains(&id);
+            found += 1;
             let reserved: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM batches, json_each(batches.members) member WHERE batches.run=?1 AND member.value=?2)",params![run,id],|r|r.get(0))?;
             ensure!(
-                !accepted && !reserved,
-                "skipped case was reserved, accepted or dispatched"
+                !reserved,
+                "skipped case was reserved"
             );
         }
     }
+    ensure!(found == skipped.len(), "missing skipped case");
     Ok(())
 }
