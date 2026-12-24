@@ -372,6 +372,9 @@ target/release/examples/live_integration authorize-registry \
   sidecars can be absent or have zero links during concurrent removal.
   The supervised process checks live registry paths without opening extra
   descriptors that could release another transaction's SQLite locks.
+  Each child serializes access to one connection. It checks the file identity
+  and registry version before use and releases the connection lock before
+  asynchronous work. The parent retains a separate connection for reservations.
 - Omit `swap_control` on every qualification listener, including status-only
   tables. For managed runs with a nonempty `relays.GET` list, set
   `provider_metadata = false` under `[relay_fallback]`. Managed startup
@@ -380,6 +383,14 @@ target/release/examples/live_integration authorize-registry \
 - `prepare` pins binary build identity and SHA-256, fetches and hashes full
   catalogs (up to 128 MiB), validates tools and arguments, reloads the frozen
   catalogs to verify exact parity, and writes an immutable `prepared` record.
+  At execution the supervisor verifies the frozen files once. The application
+  launcher and owned Tor supervisor share the resulting configuration and
+  catalog snapshot. A restart uses the same pins and original deadline.
+- The supervisor resolves the application and Tor executable paths and checks
+  file identity and SHA-256 before version probes and launches. Keep the
+  executables and parent directories under trusted control. macOS lacks
+  portable descriptor-based `fexecve`. A path can still change between the
+  last check and process creation.
   The runner writes the planned settings, including inherited provider
   fields, to private `inspection.toml`. Configured relays use private copies
   of their resolved settings and validated local bootstrap catalogs.
@@ -527,11 +538,20 @@ target/release/examples/live_integration audit-tor \
   needs its own attempt ID, the same session claim, and the exact wallet
   ID from the treasury.
 - Control logs must be private and end on a complete line. The runner
-  checks the retained bytes against the observed events before publishing
-  a completion marker. Each session interval requires a matching
-  `control-completion.json`. For archives without session scopes, a
-  missing completion marker limits the audit to
-  `observed_streams_only` with exit code `3`.
+  hashes each event as it writes, syncs the log and verifies the retained
+  bytes on the same file descriptor before publishing completion evidence.
+- Keep each execution interval intact. `interval-manifest.json` records the
+  run, directory name, sessions and SHA-256 digests of the control log, process
+  record, Tor binary digest, confinement profile and probe result, initial and
+  final identity maps and HTTP scopes. Both `session-scope.json` version 2
+  and `control-completion.json` must name the same manifest digest. Offline
+  verification checks all eight files before using the evidence. These local
+  hashes detect mixed or damaged evidence. They cannot authenticate an archive
+  against a writer able to replace all files.
+- Earlier scoped intervals lack these anchors and cannot qualify under this
+  format. Preserve the original evidence for historical inspection. For older
+  archives without session scopes, a missing completion marker limits the
+  audit to `observed_streams_only` with exit code `3`.
 
 ### Owned-Tor receipt recovery
 

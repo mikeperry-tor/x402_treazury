@@ -9,7 +9,8 @@ use std::{
 };
 pub struct Runtime {
     tor: Option<Tor>,
-    events: Option<Vec<String>>,
+    events: Option<super::control::Observed>,
+    digests: std::collections::BTreeMap<&'static str, String>,
     evidence: PathBuf,
     pub(crate) profile: String,
     socks: std::net::SocketAddr,
@@ -26,7 +27,9 @@ impl Runtime {
     }
     async fn stop(&mut self) -> Result<()> {
         if let Some(tor) = self.tor.take() {
-            self.events = Some(tor.stop(&self.evidence).await?);
+            let (events, process) = tor.stop_observed(&self.evidence).await?;
+            self.digests.insert("tor.process.json", process);
+            self.events = Some(events);
         }
         ensure!(
             self.events.is_some(),
@@ -92,47 +95,155 @@ fn qualification_scope(managed: bool, outage_qualified: bool) -> &'static str {
         "unsigned discovery identities and confined MCP; no outage, payment or wallet isolation claim"
     }
 }
+enum Task {
+    Prepare(Box<preparation::Inputs>),
+    Run(preparation::VerifiedBundle),
+}
+impl Task {
+    async fn execute(
+        self,
+        runtime: &mut Runtime,
+        registry: &mut Registry,
+        m: &Manifest,
+        state: &Path,
+        allow: bool,
+        expected: &mut Option<Expected>,
+    ) -> Result<u8> {
+        runtime
+            .tor
+            .as_mut()
+            .context("owned Tor missing")?
+            .healthy()?;
+        let bundle = match self {
+            Task::Run(bundle) => bundle,
+            Task::Prepare(inputs) => {
+                let (plan, pins) = preparation::collect_catalogs_confined(
+                    m,
+                    *inputs,
+                    Some(&runtime.profile),
+                    runtime.stop.clone(),
+                )
+                .await?;
+                registry.prepare(
+                    &plan,
+                    &pins,
+                    i64::try_from(x402_treazury::rotation::base::now()?)?,
+                )?;
+                return Ok(0);
+            }
+        };
+        let snapshot = bundle.snapshot.clone();
+        let interval_scope = super::scope::Sessions::default();
+        let map = identities::for_interval(
+            m,
+            &snapshot,
+            state,
+            |name| std::env::var(name).ok(),
+            &[],
+            false,
+        )?;
+        runtime.publish("identities.json", &map)?;
+        runtime
+            .tor
+            .as_mut()
+            .context("owned Tor missing")?
+            .healthy()?;
+        let execution =
+            execution::run_owned_with_funding(registry, &m.run_id, runtime, bundle, allow).await;
+        let report = registry.network_evidence(&m.run_id)?;
+        let projection = interval_scope.project(m, &report)?;
+        let map = identities::for_interval(
+            &projection.manifest,
+            &snapshot,
+            state,
+            |name| std::env::var(name).ok(),
+            &projection.payments,
+            false,
+        )?;
+        let scopes = super::http_scopes::from_report(&report, &projection.sessions)?;
+        runtime.publish("identities-final.json", &map)?;
+        runtime.publish("http-scopes.json", &scopes)?;
+        *expected = Some(Expected {
+            map,
+            scopes,
+            sessions: projection.sessions,
+        });
+        execution
+    }
+
+    async fn load(
+        state: &Path,
+        m: &Manifest,
+        registry: &Registry,
+        prepare_only: bool,
+    ) -> Result<Self> {
+        if !prepare_only {
+            registry.require_unstarted(&m.run_id)?;
+            ensure!(
+                serde_json::to_value(registry.manifest(&m.run_id)?)? == serde_json::to_value(m)?,
+                "registered manifest changed"
+            );
+        }
+        if prepare_only {
+            Ok(Self::Prepare(Box::new(
+                preparation::collect(m, state).await?,
+            )))
+        } else {
+            let pins = registry.pins(&m.run_id)?;
+            let bundle = pins
+                .catalogs
+                .as_ref()
+                .context("run requires prepare")?
+                .verify(m, &pins)?;
+            ensure!(
+                bundle
+                    .config
+                    .treasury
+                    .as_ref()
+                    .context("missing treasury")?
+                    .state_dir
+                    .canonicalize()?
+                    == state.canonicalize()?,
+                "frozen treasury state mismatch"
+            );
+            Ok(Self::Run(bundle))
+        }
+    }
+}
+struct Expected {
+    map: audit::Identities,
+    scopes: Vec<x402_treazury::network::ScopeObservation>,
+    sessions: std::collections::BTreeSet<String>,
+}
+impl Runtime {
+    fn publish(&mut self, name: &'static str, value: &impl serde::Serialize) -> Result<()> {
+        let raw = serde_json::to_vec_pretty(value)?;
+        files::publish(&self.evidence.join(name), &raw)?;
+        self.digests.insert(name, files::hash(raw));
+        Ok(())
+    }
+    fn verify(&self, m: &Manifest, expected: Option<Expected>) -> Result<serde_json::Value> {
+        let events = self.events.as_ref().context("Tor events missing")?;
+        let expected = expected.context("Tor session evidence missing")?;
+        super::seal::publish(
+            &self.evidence,
+            &m.run_id,
+            &expected.sessions,
+            events,
+            &self.digests,
+        )?;
+        audit::verify_with_scopes(&expected.map, &expected.scopes, &events.lines)
+    }
+}
 async fn supervise(state: &Path, m: &Manifest, allow: bool, prepare_only: bool) -> Result<u8> {
     // Preparation never allocates or spends, regardless of declared future authority.
     let (managed, outage_required) = qualification_policy(m, allow || prepare_only)?;
     let mut signals = crate::process::StopSignals::install()?;
     let mut registry = Registry::open(state, false)?;
-    if !prepare_only {
-        registry.require_unstarted(&m.run_id)?;
-        ensure!(
-            serde_json::to_value(registry.manifest(&m.run_id)?)? == serde_json::to_value(m)?,
-            "registered manifest changed"
-        );
-    }
-    let (inputs, prepared) = if prepare_only {
-        (Some(preparation::collect(m, state).await?), None)
-    } else {
-        let pins = registry.pins(&m.run_id)?;
-        let bundle = pins
-            .catalogs
-            .as_ref()
-            .context("run requires prepare")?
-            .verify(m, &pins)?;
-        ensure!(
-            bundle
-                .config
-                .treasury
-                .as_ref()
-                .context("missing treasury")?
-                .state_dir
-                .canonicalize()?
-                == state.canonicalize()?,
-            "frozen treasury state mismatch"
-        );
-        (None, Some(bundle))
-    };
-    let deployment = match &inputs {
-        Some(inputs) => &inputs.deployment,
-        None => prepared
-            .as_ref()
-            .context("frozen inputs missing")?
-            .config
-            .as_ref(),
+    let task = Task::load(state, m, &registry, prepare_only).await?;
+    let deployment = match &task {
+        Task::Prepare(i) => &i.deployment,
+        Task::Run(b) => b.config.as_ref(),
     };
     let policy = deployment.network.clone();
     let socks =
@@ -171,6 +282,14 @@ async fn supervise(state: &Path, m: &Manifest, allow: bool, prepare_only: bool) 
     .await?;
     signals.observe_faults(tor.faults());
     let mut runtime = Runtime {
+        digests: std::collections::BTreeMap::from([
+            ("client.sb", files::hash(profile.as_bytes())),
+            (
+                "confinement.json",
+                files::hash(serde_json::to_vec_pretty(&confine)?),
+            ),
+            ("tor-binary.sha256", files::hash(tor.binary.as_bytes())),
+        ]),
         tor: Some(tor),
         events: None,
         evidence: evidence.clone(),
@@ -180,88 +299,17 @@ async fn supervise(state: &Path, m: &Manifest, allow: bool, prepare_only: bool) 
         stop: signals.stop.clone(),
     };
     let mut expected = None;
-    let outcome = async {
-        runtime
-            .tor
-            .as_mut()
-            .context("owned Tor missing")?
-            .healthy()?;
-        if prepare_only {
-            let (plan, pins) = preparation::collect_catalogs_confined(
-                m,
-                inputs.context("preparation inputs missing")?,
-                Some(&runtime.profile),
-                signals.stop.clone(),
-            )
-            .await?;
-            registry.prepare(
-                &plan,
-                &pins,
-                i64::try_from(x402_treazury::rotation::base::now()?)?,
-            )?;
-            return Ok(0);
-        }
-        let bundle = prepared.context("prepared snapshot missing")?;
-        let snapshot = bundle.snapshot.clone();
-        let interval_scope = super::scope::Sessions::default();
-        let map = identities::for_interval(
-            m,
-            &snapshot,
-            state,
-            |name| std::env::var(name).ok(),
-            &[],
-            false,
-        )?;
-        files::publish(
-            &evidence.join("identities.json"),
-            &serde_json::to_vec_pretty(&map)?,
-        )?;
-        expected = Some((map, Vec::new()));
-        runtime
-            .tor
-            .as_mut()
-            .context("owned Tor missing")?
-            .healthy()?;
-        let execution = execution::run_owned_with_funding(
-            &mut registry,
-            &m.run_id,
-            &mut runtime,
-            bundle,
-            allow,
-        )
+    let outcome = task
+        .execute(&mut runtime, &mut registry, m, state, allow, &mut expected)
         .await;
-        let report = registry.network_evidence(&m.run_id)?;
-        let projection = interval_scope.project(m, &report)?;
-        let map = identities::for_interval(
-            &projection.manifest,
-            &snapshot,
-            state,
-            |name| std::env::var(name).ok(),
-            &projection.payments,
-            false,
-        )?;
-        let scopes = super::http_scopes::from_report(&report, &projection.sessions)?;
-        files::publish(
-            &evidence.join("session-scope.json"),
-            &serde_json::to_vec_pretty(
-                &json!({"version":1,"sessions":projection.sessions,"catalogs_fetched":false}),
-            )?,
-        )?;
-        files::publish(
-            &evidence.join("identities-final.json"),
-            &serde_json::to_vec_pretty(&map)?,
-        )?;
-        files::publish(
-            &evidence.join("http-scopes.json"),
-            &serde_json::to_vec_pretty(&scopes)?,
-        )?;
-        expected = Some((map, scopes));
-        execution
-    }
-    .await;
     let stopped = runtime.stop().await;
     if prepare_only {
         stopped?;
+        super::seal::complete(
+            &evidence,
+            runtime.events.as_ref().context("Tor events missing")?,
+            None,
+        )?;
         let code = outcome?;
         ensure!(
             !signals.stop.is_cancelled(),
@@ -274,17 +322,7 @@ async fn supervise(state: &Path, m: &Manifest, allow: bool, prepare_only: bool) 
         );
         return Ok(code);
     }
-    let isolation = match (expected, stopped) {
-        (Some((expected, scopes)), Ok(())) => audit::verify_with_scopes(
-            &expected,
-            &scopes,
-            runtime.events.as_deref().context("Tor events missing")?,
-        ),
-        (_, Err(error)) => Err(error),
-        (None, _) => Err(anyhow::anyhow!(
-            "catalog preparation did not produce an identity map"
-        )),
-    };
+    let isolation = stopped.and_then(|_| runtime.verify(m, expected));
     let passed = outcome.as_ref().is_ok_and(|code| *code == 0)
         && isolation.is_ok()
         && (!outage_required || runtime.outage_completed)

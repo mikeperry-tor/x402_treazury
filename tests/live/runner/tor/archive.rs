@@ -6,20 +6,26 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 pub(super) fn document(path: &Path) -> Result<Value> {
-    Ok(x402_treazury::config_io::parse_json(&files::read_private(path)?)?)
+    Ok(x402_treazury::config_io::parse_json(&files::read_private(
+        path,
+    )?)?)
 }
 pub(super) fn read_events(directory: &Path) -> Result<(Vec<u8>, Vec<String>)> {
     let event_path = directory.join("tor-events.log");
     let bytes = files::read_private(&event_path)?;
+    let events = parse_events(&bytes)?;
+    Ok((bytes, events))
+}
+pub(super) fn parse_events(bytes: &[u8]) -> Result<Vec<String>> {
     ensure!(
         bytes.is_empty() || bytes.ends_with(b"\n"),
         "incomplete trailing Tor event line"
     );
-    let events: Vec<_> = std::str::from_utf8(&bytes)?
+    let events: Vec<_> = std::str::from_utf8(bytes)?
         .lines()
         .map(str::to_owned)
         .collect();
-    Ok((bytes, events))
+    Ok(events)
 }
 pub(super) fn complete(marker: Option<&Value>, bytes: &[u8], count: usize) -> Result<bool> {
     let Some(marker) = marker else {
@@ -73,16 +79,20 @@ pub fn audit_run(state: &Path, run: &str, output: &Path) -> Result<u8> {
         manifest.network.tor_mode == crate::manifest::TorMode::Owned,
         "offline Tor audit requires an originally owned-Tor run"
     );
-    x402_treazury::config_io::decode_json::<x402_treazury::deployment::MetaConfig>(&snapshot["deployment"])
-        .context("unsupported archived deployment")?;
+    x402_treazury::config_io::decode_json::<x402_treazury::deployment::MetaConfig>(
+        &snapshot["deployment"],
+    )
+    .context("unsupported archived deployment")?;
     let directory = manifest.evidence_dir.join(format!("{run}-tor-run"));
     files::directory(&directory)?;
-    let status = x402_treazury::rotation::store::status_owned(state, &treasury, x402_treazury::rotation::store::ExpectedIdentity::MustMatch(&manifest.treasury_id))?;
-    let scope_path = directory.join("session-scope.json");
-    if scope_path.try_exists()? || scope_path.is_symlink() {
+    let status = x402_treazury::rotation::store::status_owned(
+        state,
+        &treasury,
+        x402_treazury::rotation::store::ExpectedIdentity::MustMatch(&manifest.treasury_id),
+    )?;
+    if super::seal::scoped(&directory)? {
         let report = registry.network_evidence(run)?;
-        let count =
-            super::resume::verify_intervals(&status, &manifest, &report, &snapshot)?;
+        let count = super::resume::verify_intervals(&status, &manifest, &report, &snapshot)?;
         let result = json!({"version":1,"run":run,"qualification":"qualified","tor_intervals":count,
             "scope":"offline session-scoped Tor stream and confinement evidence only; no payment, cover or complete unlinkability claim"});
         files::publish(output, &serde_json::to_vec_pretty(&result)?)?;

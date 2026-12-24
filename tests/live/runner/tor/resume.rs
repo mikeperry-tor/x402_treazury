@@ -1,8 +1,5 @@
 //! Read-only verification of retained Tor intervals, including historical continuations.
-use super::{
-    archive::{complete, document, read_events},
-    audit, identities, scope,
-};
+use super::{audit, identities, scope, seal};
 use crate::{files, manifest::Manifest};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
@@ -41,18 +38,8 @@ fn interval(
     snapshot: &Value,
 ) -> Result<BTreeSet<String>> {
     files::directory(path)?;
-    let scope = document(&path.join("session-scope.json"))?;
-    ensure!(
-        scope["version"] == 1,
-        "prior Tor interval lacks supported session scope; observation only"
-    );
-    ensure!(
-        scope["catalogs_fetched"] == false,
-        "Tor interval catalog scope differs from its preparation kind"
-    );
-    let raw_ids: Vec<String> = serde_json::from_value(scope["sessions"].clone())?;
-    let ids: BTreeSet<String> = raw_ids.iter().cloned().collect();
-    ensure!(ids.len() == raw_ids.len(), "duplicate Tor interval session");
+    let verified = seal::verify(path, &m.run_id)?;
+    let ids = verified.ids;
     let projected = scope::Sessions::including(report, &ids)?.project(m, report)?;
     let derived = identities::for_interval_status(
         &projected.manifest,
@@ -62,36 +49,13 @@ fn interval(
         &projected.payments,
         false,
     )?;
-    let process = document(&path.join("tor.process.json"))?;
-    ensure!(
-        process["success"] == true
-            && process["valid_output"] == true
-            && process["forced_kill"] == false,
-        "prior Tor process lacks complete clean shutdown evidence"
-    );
-    ensure!(
-        document(&path.join("confinement.json"))?["status"] == "qualified",
-        "prior confinement was not qualified"
-    );
-    let map_path = path.join("identities-final.json");
-    let map: audit::Identities = x402_treazury::config_io::parse_json(&files::read_private(&map_path)?)?;
-    validate_identity(&map, &derived)?;
-    let (bytes, events) = read_events(path)?;
-    let marker = document(&path.join("control-completion.json"))?;
-    complete(Some(&marker), &bytes, events.len())?;
+    validate_identity(&verified.identities, &derived)?;
     let scopes = super::http_scopes::from_report(report, &ids)?;
-    let scope_path = path.join("http-scopes.json");
-    if scope_path.try_exists()? || scope_path.is_symlink() {
-        let archived: Vec<x402_treazury::network::ScopeObservation> =
-            serde_json::from_value(document(&scope_path)?)?;
-        ensure!(
-            archived == scopes,
-            "prior HTTP scopes differ from registered session evidence"
-        );
-    } else {
-        ensure!(scopes.is_empty(), "prior HTTP scope evidence is missing");
-    }
-    audit::verify_with_scopes(&map, &scopes, &events)?;
+    ensure!(
+        verified.scopes == scopes,
+        "prior HTTP scopes differ from registered session evidence"
+    );
+    audit::verify_with_scopes(&verified.identities, &scopes, &verified.events)?;
     Ok(ids)
 }
 fn is_interval(run: &str, name: &str) -> bool {
@@ -216,10 +180,9 @@ mod tests {
         let publish = |name: &str, value: Value| {
             files::publish(&evidence.join(name), &serde_json::to_vec(&value).unwrap()).unwrap()
         };
-        publish(
-            "session-scope.json",
-            json!({"version":1,"catalogs_fetched":false,"sessions":["session"]}),
-        );
+        publish("identities.json", serde_json::to_value(&map).unwrap());
+        publish("tor-binary.sha256", json!("fixture"));
+        publish("client.sb", json!("fixture"));
         publish("identities-final.json", serde_json::to_value(&map).unwrap());
         publish("http-scopes.json", json!([scope]));
         publish(
@@ -231,10 +194,17 @@ mod tests {
             "650 STREAM 1 NEW 0 {host}:443 PURPOSE=USER SOCKS_USERNAME=scope-user SOCKS_PASSWORD=public-scope-fixture\n650 STREAM 1 SUCCEEDED 11 {host}:443\n"
         );
         files::publish(&evidence.join("tor-events.log"), events.as_bytes()).unwrap();
-        publish(
-            "control-completion.json",
-            json!({"version":1,"complete":true,"event_count":2,"events_sha256":files::hash(events.as_bytes())}),
-        );
+        seal::publish(
+            &evidence,
+            &m.run_id,
+            &BTreeSet::from(["session".into()]),
+            &crate::tor::control::Observed {
+                digest: files::hash(events.as_bytes()),
+                lines: events.lines().map(str::to_owned).collect(),
+            },
+            &Default::default(),
+        )
+        .unwrap();
         assert_eq!(
             interval(&evidence, &status, &m, &report, &snapshot).unwrap(),
             BTreeSet::from(["session".into()])
@@ -257,7 +227,7 @@ mod tests {
         }
         let partial = events.trim_end().as_bytes();
         std::fs::write(evidence.join("tor-events.log"), partial).unwrap();
-        assert!(read_events(&evidence).is_err());
+        assert!(crate::tor::archive::read_events(&evidence).is_err());
         std::fs::write(evidence.join("tor-events.log"), events).unwrap();
         std::fs::write(evidence.join("http-scopes.json"), b"[]").unwrap();
         assert!(
