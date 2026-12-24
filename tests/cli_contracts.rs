@@ -2303,6 +2303,20 @@ async fn invalid_toml_never_prints_configuration_values() {
         assert!(!error.trim().is_empty());
         assert!(!error.contains("PRIVATE_VALUE"));
     }
+    for content in [None, Some("[broken"), Some("extends='more.toml'")] {
+        if let Some(text) = content {
+            std::fs::write(dir.path().join("PRIVATE_VALUE"), text).unwrap();
+        }
+        std::fs::write(dir.path().join("provider.toml"), "extends='PRIVATE_VALUE'").unwrap();
+        let error = bad(run(
+            dir.path(),
+            &["config", "show", "--provider", "provider.toml"],
+            &[],
+        )
+        .await);
+        assert!(!error.trim().is_empty());
+        assert!(!error.contains("PRIVATE_VALUE"));
+    }
     for patch in [
         "overrides_patch = { 'PRIVATE_VALUE/~' = true }",
         "overrides_patch = { tool = { params = { 'PRIVATE_VALUE/~' = true } } }",

@@ -239,6 +239,8 @@ The CLI separately sanitizes stdio initialization failures.
   Discard parser causes before adding context or logging. The application
   and integration runner report a fixed TOML category and the byte offset
   when available. A malformed `--env-file` entry reveals only its position.
+  A provider read or parse error can identify the explicit `--provider`
+  argument. Omit filenames supplied through `extends` or relay settings.
 - **JSON decoding:** Use `strict_json` or `config_io::parse_json` before
   projecting operational documents. `tests/network_audit.rs` checks operational
   sources for direct serde_json readers. The note exclusion reader frames

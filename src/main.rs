@@ -582,6 +582,14 @@ fn validate_meta_arguments(
     Ok(())
 }
 
+async fn explicit_provider(path: &str) -> Result<x402_treazury::config::ResolvedProvider> {
+    let path = std::path::Path::new(path);
+    let table = x402_treazury::config::read_table(path)
+        .await
+        .with_context(|| format!("reading {}", path.display()))?;
+    x402_treazury::config::resolve(table, path).await
+}
+
 async fn show_config(
     args: &Args,
     network_override: Option<&x402_treazury::network::NetworkConfig>,
@@ -594,7 +602,7 @@ async fn show_config(
             .config
             .as_ref()
             .context("config show requires --provider or --config")?;
-        serde_json::to_value(x402_treazury::config::load(std::path::Path::new(path)).await?)?
+        serde_json::to_value(explicit_provider(path).await?)?
     };
     if args.meta_config.is_none() {
         value["network"] = network_override
@@ -808,8 +816,7 @@ async fn serve_deployment(
 
 async fn standalone_config(args: &Args, env: &BTreeMap<String, String>) -> Result<Config> {
     let mut cfg: Config = if let Some(path) = &args.config {
-        let resolved = x402_treazury::config::load(std::path::Path::new(path)).await?;
-        resolved.settings
+        explicit_provider(path).await?.settings
     } else {
         Config::default()
     };
