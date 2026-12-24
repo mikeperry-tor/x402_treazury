@@ -1034,9 +1034,9 @@ fn rotation_fixture() -> Fixture {
     f
 }
 fn rotation_states(treasury: &str) -> (Value, Value) {
-    let wallet = |id, n, role| json!({"id":id,"address":format!("0x{n:040x}"),"role":role,"target":"2000000","destination_recorded":role!="ALLOCATED"});
-    let before = json!({"schema_version":2,"treasury_id":treasury,"pools":[{"id":"p","name":"pool","generation":0,"addresses":[wallet("a",1,"ACTIVE"),wallet("b",2,"READY")],"reserve_claims":[{"slot":"small","enabled":true,"generation":0,"wallet_id":"b","destination_ready":true}]}],"funding_jobs":[],"source_operations":[]});
-    let after = json!({"schema_version":2,"treasury_id":treasury,"pools":[{"id":"p","name":"pool","generation":0,"addresses":[wallet("a",1,"RETAINED"),wallet("b",2,"ACTIVE"),wallet("c",3,"ALLOCATED")],"reserve_claims":[{"slot":"small","enabled":true,"generation":1,"wallet_id":"c","destination_ready":false}]}],"funding_jobs":[{"id":"job","pool_id":"p","wallet_id":"c","recipient":format!("0x{:040x}",3),"target":"2000000","operation_id":"op","complete":false,"quoted":false,"source_status":null,"credit_recorded":false,"provider_outcome":null,"timed_out":false}],"source_operations":[]});
+    let wallet = |id, n, role| json!({"id":id,"address":format!("0x{n:040x}"),"balance_estimate_atomic":"0","low_balance":false,"destination_disputed":null,"role":role,"target":"2000000","destination_recorded":role!="ALLOCATED"});
+    let before = json!({"schema_version":2,"state_schema_version":23,"treasury_id":treasury,"pools":[{"id":"p","name":"pool","enabled":true,"retirement_accounting":{"historical_unknown_count":0},"serving_ready":true,"inventory_ready":true,"retained_wallets":0,"retired_wallets":0,"funding_degraded":false,"generation":0,"addresses":[wallet("a",1,"ACTIVE"),wallet("b",2,"READY")],"reserve_claims":[{"slot":"small","target_atomic":"100","maximum_output_atomic":"2000000","enabled":true,"generation":0,"wallet_id":"b","destination_ready":true}]}],"funding_jobs":[],"source_operations":[]});
+    let after = json!({"schema_version":2,"state_schema_version":23,"treasury_id":treasury,"pools":[{"id":"p","name":"pool","enabled":true,"retirement_accounting":{"historical_unknown_count":0},"serving_ready":true,"inventory_ready":true,"retained_wallets":0,"retired_wallets":0,"funding_degraded":false,"generation":0,"addresses":[wallet("a",1,"RETAINED"),wallet("b",2,"ACTIVE"),wallet("c",3,"ALLOCATED")],"reserve_claims":[{"slot":"small","target_atomic":"100","maximum_output_atomic":"2000000","enabled":true,"generation":1,"wallet_id":"c","destination_ready":false}]}],"funding_jobs":[{"id":"job","pool_id":"p","pool_name":"pool","wallet_id":"c","recipient":format!("0x{:040x}",3),"target":"2000000","operation_id":"op","complete":false,"quoted":false,"source_status":null,"credit_recorded":false,"provider_outcome":null,"timed_out":false}],"source_operations":[]});
     (before, after)
 }
 
@@ -1048,7 +1048,7 @@ fn capacity_consumption_vacancy_durably_stops_depletion_before_refill_allocation
     let run = &f.manifest.run_id;
     let (before, mut after) = rotation_states(&f.manifest.treasury_id);
     after["pools"][0]["addresses"].as_array_mut().unwrap().pop();
-    after["pools"][0]["reserve_claims"] = json!([{"slot":"small","enabled":true,"generation":1,"wallet_id":null,"destination_ready":false}]);
+    after["pools"][0]["reserve_claims"] = json!([{"slot":"small","target_atomic":"100","maximum_output_atomic":"2000000","enabled":true,"generation":1,"wallet_id":null,"destination_ready":false}]);
     after["funding_jobs"] = json!([]);
     r.reserve_batch(run, "first", &["call".into()], 10).unwrap();
     r.dispatching(run, "call").unwrap();
@@ -1219,9 +1219,9 @@ fn rotation_boundaries_require_new_jobs_and_consecutive_reserve_claims() {
     rotated["pools"][0]["addresses"]
         .as_array_mut()
         .unwrap()
-        .push(json!({"id":"d","address":address,"role":"ALLOCATED","target":"2000000","destination_recorded":false}));
-    rotated["pools"][0]["reserve_claims"] = json!([{"slot":"small","enabled":true,"generation":2,"wallet_id":"d","destination_ready":false}]);
-    rotated["funding_jobs"].as_array_mut().unwrap().push(json!({"id":"second_job","pool_id":"p","wallet_id":"d","recipient":address,"target":"2000000","complete":false,"quoted":false,"source_status":null,"credit_recorded":false,"provider_outcome":null,"timed_out":false}));
+        .push(json!({"id":"d","address":address,"balance_estimate_atomic":"0","low_balance":false,"destination_disputed":null,"role":"ALLOCATED","target":"2000000","destination_recorded":false}));
+    rotated["pools"][0]["reserve_claims"] = json!([{"slot":"small","target_atomic":"100","maximum_output_atomic":"2000000","enabled":true,"generation":2,"wallet_id":"d","destination_ready":false}]);
+    rotated["funding_jobs"].as_array_mut().unwrap().push(json!({"id":"second_job","operation_id":"second_op","pool_id":"p","pool_name":"pool","wallet_id":"d","recipient":address,"target":"2000000","complete":false,"quoted":false,"source_status":null,"credit_recorded":false,"provider_outcome":null,"timed_out":false}));
     // A coherent boundary may consume the next slot, but cannot change the
     // existing group's identity between rounds.
     let mut changed_before = ready.clone();

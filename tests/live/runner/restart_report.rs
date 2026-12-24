@@ -184,12 +184,12 @@ mod tests {
                 })
                 .collect(),
         };
-        let wallet = |id: &str, n: u64, role: &str| json!({"id":id,"address":format!("0x{n:040x}"),"role":role,"target":"100","destination_recorded":role!="ALLOCATED"});
-        let before = json!({"schema_version":2,"treasury_id":"t","pools":[{"id":"p","name":"pool","generation":0,
-            "addresses":[wallet("a",1,"ACTIVE"),wallet("b",2,"READY")],"reserve_claims":[{"slot":"small","enabled":true,"generation":0,"wallet_id":"b","destination_ready":true}]}],"funding_jobs":[],"source_operations":[]});
-        let state = json!({"schema_version":2,"treasury_id":"t","pools":[{"id":"p","name":"pool","generation":0,
-            "addresses":[wallet("a",1,"RETAINED"),wallet("b",2,"ACTIVE"),wallet("c",3,"ALLOCATED")],"reserve_claims":[{"slot":"small","enabled":true,"generation":1,"wallet_id":"c","destination_ready":false}]}],
-            "funding_jobs":[{"id":"j","pool_id":"p","wallet_id":"c","recipient":format!("0x{:040x}",3),"target":"100","operation_id":"op","complete":false,"quoted":true,"source_status":"BROADCAST","credit_recorded":false,"provider_outcome":null,"timed_out":false}],
+        let wallet = |id: &str, n: u64, role: &str| json!({"id":id,"address":format!("0x{n:040x}"),"balance_estimate_atomic":"0","low_balance":false,"destination_disputed":null,"role":role,"target":"100","destination_recorded":role!="ALLOCATED"});
+        let before = json!({"schema_version":2,"state_schema_version":23,"treasury_id":"t","pools":[{"id":"p","name":"pool","enabled":true,"retirement_accounting":{"historical_unknown_count":0},"serving_ready":true,"inventory_ready":true,"retained_wallets":0,"retired_wallets":0,"funding_degraded":false,"generation":0,
+            "addresses":[wallet("a",1,"ACTIVE"),wallet("b",2,"READY")],"reserve_claims":[{"slot":"small","target_atomic":"100","maximum_output_atomic":"2000000","enabled":true,"generation":0,"wallet_id":"b","destination_ready":true}]}],"funding_jobs":[],"source_operations":[]});
+        let state = json!({"schema_version":2,"state_schema_version":23,"treasury_id":"t","pools":[{"id":"p","name":"pool","enabled":true,"retirement_accounting":{"historical_unknown_count":0},"serving_ready":true,"inventory_ready":true,"retained_wallets":0,"retired_wallets":0,"funding_degraded":false,"generation":0,
+            "addresses":[wallet("a",1,"RETAINED"),wallet("b",2,"ACTIVE"),wallet("c",3,"ALLOCATED")],"reserve_claims":[{"slot":"small","target_atomic":"100","maximum_output_atomic":"2000000","enabled":true,"generation":1,"wallet_id":"c","destination_ready":false}]}],
+            "funding_jobs":[{"id":"j","pool_id":"p","pool_name":"pool","wallet_id":"c","recipient":format!("0x{:040x}",3),"target":"100","operation_id":"op","complete":false,"quoted":true,"source_status":"BROADCAST","credit_recorded":false,"provider_outcome":null,"timed_out":false}],
             "source_operations":[{"operation_id":"op","submission":"BROADCAST","attempts":1,"facts":{"txid":"tx","expiry_height":200,"amount_zatoshis":100,"fee_zatoshis":10,"deadline":5000},"prepared_record_sha256":"ab".repeat(32)}]});
         let binding = |session: &str| {
             json!({"version":1,"run":m.run_id,"session":session,"registry":"registry.sqlite",

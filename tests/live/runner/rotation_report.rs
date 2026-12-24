@@ -19,62 +19,7 @@ fn selected<'a>(state: &'a Value, pool: &str) -> Result<&'a Value> {
         .find(|p| p["id"] == pool)
         .context("rotation pool missing")
 }
-pub(crate) fn refill_ready(state: &Value, pool: &str, job: &str, generation: u64) -> Result<bool> {
-    let selected = selected(state, pool)?;
-    ensure!(
-        selected["generation"].as_u64() == Some(generation),
-        "unexpected promotion while awaiting refill"
-    );
-    let job = state["funding_jobs"]
-        .as_array()
-        .context("refill jobs missing")?
-        .iter()
-        .find(|j| j["id"] == job)
-        .context("replacement job disappeared")?;
-    ensure!(job["pool_id"] == pool, "refill job changed pool");
-    let status = x402_treazury::qualification::lifecycle::parse_job(job)?;
-    if !status.is_ready_for_refill() {
-        return Ok(false);
-    }
-    let wallet = selected["addresses"]
-        .as_array()
-        .context("refill wallets missing")?
-        .iter()
-        .find(|w| w["id"] == job["wallet_id"])
-        .context("replacement wallet missing")?;
-    ensure!(
-        wallet["role"] == "READY"
-            && wallet["address"] == job["recipient"]
-            && wallet["target"] == job["target"],
-        "completed refill wallet binding/role mismatch"
-    );
-    let claim = selected["reserve_claims"]
-        .as_array()
-        .context("refill reserve claims missing")?
-        .iter()
-        .find(|claim| claim["wallet_id"] == wallet["id"])
-        .context("refill current claim missing")?;
-    ensure!(
-        wallet["destination_recorded"] == true
-            && wallet
-                .get("destination_disputed")
-                .is_some_and(Value::is_null)
-            && claim["enabled"] == true
-            && claim["destination_ready"] == true,
-        "completed refill lacks undisputed destination support"
-    );
-    let source = state["source_operations"]
-        .as_array()
-        .context("refill source evidence missing")?
-        .iter()
-        .find(|o| o["operation_id"] == job["operation_id"])
-        .context("completed refill source operation missing")?;
-    ensure!(
-        source["submission"] == "CONFIRMED" && source["attempts"].as_u64() == Some(1),
-        "refill requires one confirmed source submission"
-    );
-    Ok(true)
-}
+pub(crate) use x402_treazury::qualification::lifecycle::refill_ready;
 pub(crate) fn unique<'a>(
     events: &'a [Value],
     kind: &str,
@@ -652,7 +597,7 @@ fn verify_refill_readiness(
 mod tests {
     use super::*;
     fn wallet(id: &str, n: u64, role: &str, balance: &str) -> Value {
-        json!({"id":id,"address":format!("0x{n:040x}"),"role":role,"target":"100","balance_estimate_atomic":balance,"destination_recorded":role!="ALLOCATED","destination_disputed":null})
+        json!({"id":id,"address":format!("0x{n:040x}"),"low_balance":false,"role":role,"target":"100","balance_estimate_atomic":balance,"destination_recorded":role!="ALLOCATED","destination_disputed":null})
     }
     fn balance(amount: &str) -> Value {
         json!({"schema_version":2,"confirmed_balance_atomic":amount,"latest_balance_atomic":amount,"conservative_balance_atomic":amount,"block_height":12,"block_hash":format!("0x{:064x}",1),"latest_block_height":24,"latest_block_hash":format!("0x{:064x}",2)})
@@ -668,8 +613,8 @@ mod tests {
     );
     fn fixture() -> Fixture {
         let phase:Phase=serde_json::from_value(json!({"id":"rotation","window":"w","cases":["d","s"],"pools":["pool"],"required":true,"scenario":{"kind":"rotation","refill_slots":1,"rounds":[{"pool":"pool","expected_price_usdc":"0.000010","depletion_cases":["d"],"service_cases":["s"]}]}})).unwrap();
-        let before = json!({"schema_version":2,"treasury_id":"t","pools":[{"id":"p","name":"pool","generation":0,"addresses":[wallet("a",1,"ACTIVE","0"),wallet("b",2,"READY","100")],"reserve_claims":[{"slot":"small","enabled":true,"generation":4,"wallet_id":"b","destination_ready":true}]}],"funding_jobs":[],"source_operations":[]});
-        let after = json!({"schema_version":2,"treasury_id":"t","pools":[{"id":"p","name":"pool","generation":0,"addresses":[wallet("a",1,"RETAINED","0"),wallet("b",2,"ACTIVE","90"),wallet("c",3,"ALLOCATED","0")],"reserve_claims":[{"slot":"small","enabled":true,"generation":5,"wallet_id":"c","destination_ready":false}]}],"funding_jobs":[{"id":"j","pool_id":"p","wallet_id":"c","recipient":format!("0x{:040x}",3),"target":"100","operation_id":"op","complete":false,"quoted":false,"source_status":null,"credit_recorded":false,"provider_outcome":null,"timed_out":false}],"source_operations":[]});
+        let before = json!({"schema_version":2,"state_schema_version":23,"treasury_id":"t","pools":[{"id":"p","name":"pool","enabled":true,"retirement_accounting":{"historical_unknown_count":0},"serving_ready":true,"inventory_ready":true,"retained_wallets":0,"retired_wallets":0,"funding_degraded":false,"generation":0,"addresses":[wallet("a",1,"ACTIVE","0"),wallet("b",2,"READY","100")],"reserve_claims":[{"slot":"small","target_atomic":"100","maximum_output_atomic":"2000000","enabled":true,"generation":4,"wallet_id":"b","destination_ready":true}]}],"funding_jobs":[],"source_operations":[]});
+        let after = json!({"schema_version":2,"state_schema_version":23,"treasury_id":"t","pools":[{"id":"p","name":"pool","enabled":true,"retirement_accounting":{"historical_unknown_count":0},"serving_ready":true,"inventory_ready":true,"retained_wallets":0,"retired_wallets":0,"funding_degraded":false,"generation":0,"addresses":[wallet("a",1,"RETAINED","0"),wallet("b",2,"ACTIVE","90"),wallet("c",3,"ALLOCATED","0")],"reserve_claims":[{"slot":"small","target_atomic":"100","maximum_output_atomic":"2000000","enabled":true,"generation":5,"wallet_id":"c","destination_ready":false}]}],"funding_jobs":[{"id":"j","pool_id":"p","pool_name":"pool","wallet_id":"c","recipient":format!("0x{:040x}",3),"target":"100","operation_id":"op","complete":false,"quoted":false,"source_status":null,"credit_recorded":false,"provider_outcome":null,"timed_out":false}],"source_operations":[]});
         let observation = json!({"session":"session","pool":"p","pool_name":"pool","observed_micros":10,"state":before,"balances":{"schema_version":2,"block_height":12,"block_hash":format!("0x{:064x}",1),"wallets":{"a":balance("0"),"b":balance("100")},"unresolved":{}}});
         let start = json!({"phase":"rotation","round":0,"request":"request","estimate":x402_treazury::qualification::depletion_estimate(&observation,"10",1).unwrap()});
         let mut ready = after.clone();
@@ -680,7 +625,7 @@ mod tests {
         ready["funding_jobs"][0]["source_status"] = json!("CONFIRMED");
         ready["funding_jobs"][0]["quoted"] = json!(true);
         ready["source_operations"] =
-            json!([{"operation_id":"op","submission":"CONFIRMED","attempts":1}]);
+            json!([{"operation_id":"op","submission":"CONFIRMED","attempts":1,"facts":{"txid":"tx","expiry_height":200,"amount_zatoshis":100,"fee_zatoshis":10,"deadline":5000},"prepared_record_sha256":"ab".repeat(32)}]);
         let mut events = vec![
             json!({"kind":"rotation_promotion","detail":{"phase":"rotation","round":0,"before":before,"after":after,"replacement_job":"j","skipped":[]}}),
         ];
@@ -958,7 +903,7 @@ mod tests {
             refill_ready(&omitted_dispute, "p", "j", 0)
                 .unwrap_err()
                 .to_string(),
-            "completed refill lacks undisputed destination support"
+            "invalid lifecycle snapshot"
         );
         for field in [
             "complete",
@@ -1271,6 +1216,20 @@ mod tests {
     }
 
     #[test]
+    fn service_timeout_evidence_is_independent_of_allocation_identity() {
+        for kind in ["application_payment", "application_receipt"] {
+            for timeout in [None,Some(Value::Null),Some(json!("false")),Some(json!(1))] {
+                let mut f=delayed();
+                let job=&mut service_state(&mut f,kind)["funding_jobs"][0];
+                if let Some(value)=timeout {job["timed_out"]=value;} else {job.as_object_mut().unwrap().remove("timed_out");}
+                assert_eq!(assess(&f).unwrap()["status"],"incomplete");
+                service_state(&mut f,kind)["funding_jobs"][0]["recipient"]=json!("changed");
+                assert!(assess(&f).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn readiness_cannot_supply_missing_pending_service_evidence() {
         let mut f = delayed();
         let vacant = f.1[0]["detail"]["after"].clone();
@@ -1301,7 +1260,7 @@ mod tests {
         let mut f = delayed();
         let mut other = service_state(&mut f, "application_payment").clone();
         let boundary = &mut f.1[0]["detail"];
-        let large = json!({"slot":"large","enabled":true,"generation":9,"wallet_id":"d","destination_ready":true});
+        let large = json!({"slot":"large","target_atomic":"100","maximum_output_atomic":"2000000","enabled":true,"generation":9,"wallet_id":"d","destination_ready":true});
         for state in ["before", "after"] {
             let pool = &mut boundary[state]["pools"][0];
             pool["addresses"]
@@ -1321,7 +1280,7 @@ mod tests {
             .push(wallet("d", 4, "ACTIVE", "90"));
         pool["reserve_claims"] = json!([
             boundary["before"]["pools"][0]["reserve_claims"][0],
-            {"slot":"large","enabled":true,"generation":10,"wallet_id":"c","destination_ready":false}
+            {"slot":"large","target_atomic":"100","maximum_output_atomic":"2000000","enabled":true,"generation":10,"wallet_id":"c","destination_ready":false}
         ]);
         assert!(
             allocation(boundary, "p", &boundary["after"])
