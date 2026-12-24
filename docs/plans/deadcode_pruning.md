@@ -1,10 +1,9 @@
 # Dead code and compatibility pruning before release
 
-**Status** - Implementation and I3b are complete on `deadcode_pruning`.
-The local squash, post-squash checks and independent review through
-`2d8a27b5` are complete. The whole-branch review through `b5c12481`
-found issues in relay spending, saved sources and qualification. F remains open.
-Cleanup C requires a clean review and user confirmation.
+**Status** - Implementation, I3b and the fixes from whole-branch review
+are complete on `deadcode_pruning`. Offline validation and independent
+review cover the branch through `50faa7ce`. Checkpoint F awaits user
+review. Cleanup C remains pending.
 The audit and implementation baseline is
 `46a550b5520437b80c9b6f2a02d9409ac59d32cb`.
 
@@ -67,7 +66,13 @@ Update the table in place after each boundary or at handoff.
 | I3a | Pause: pre-squash cross-LLM fixup review (W0 through Q) | `f2aa121e` | I3 checks below | Local and manual reviews complete | Done |
 | I3 Store | Preserve confirmation over stale expiry | `a8478dbe` | Reorg, observation, retirement and scan demand | Clean | Done |
 | I3b | Pause: post-squash cross-LLM clean-branch review (W0 through Q) | `73f438fa..a8478dbe` | I3 checks below, W3 amended during F | Manual findings addressed, clean review passed | Done |
-| F | Whole branch and user review | `46a550b5..b5c12481` | Full check at `9f1bfbc4`, later stage results and complexity comparison below | Combined review found pre-existing defects, user confirmation pending | In progress |
+| F | Whole branch and user review | `46a550b5..50faa7ce` | Ordered checks and focused regressions below | Independent review complete, user confirmation pending | In progress |
+| F final review | Reject conflicting v1 copies and refresh settlement before the next round | `83760150`, `e067adf5` | Both payers, settlement scope and restart | Clean | Done |
+| F dependencies | Require verified debit for paid prerequisites at readiness and reservation | `50faa7ce` | Unused, partial, verified and unsigned cases | Clean | Done |
+| F sources | Stop paid fallback on structural rejection and reject duplicate registry IDs | `1123738b`, `4a0b4463` | Origin, relay, journal and WAL tests | Clean | Done |
+| F qualification | Preserve refill capacity, reopen funded pools and audit the routed destination | `be2aefb1`, `58a3e7d9`, `db72defa` | Presets, permit ownership and Tor evidence | Clean | Done |
+| F evidence | Track delayed allocation, require a generation advance and order each round | `32d11866`, `86a77f6e`, `9b8f220b`, `c4a00701` | Lifecycle, rotation and restart tests | Clean | Done |
+| F wallets | Pause redundant reads, test damaged refund evidence and preserve v2 offers | `34076a46`, `07f01ec5`, `9c2f40c3` | Reserve release, synthetic rebroadcast and both payer paths | Clean | Done |
 | F follow-up | Handle concurrent qualification journal removal | `8b69feda` | Static, Clippy, compatibility, qualification, and integration preparation | Clean | Done |
 | F private-fs | Share private storage validation across qualification and runner | `52a386fa` | Registry, cache, inspection, and evidence tests | Independent review complete | Done |
 | F follow-up | Review signing and frozen qualification inputs | `1fda1ced`, `8d626adb`, `353644cd..26d44705` | Full `make check` at `9f1bfbc4` | Clean | Done |
@@ -76,53 +81,81 @@ Update the table in place after each boundary or at handoff.
 
 #### Open findings and next action
 
-- **Next action** - Address the following pre-existing issues in separate
-  fixes with offline regressions. Revalidate changed paths and repeat the
-  independent combined review before asking the user to clear F.
-- **Paid catalog fallback** - In `src/catalog.rs`, classify
-  `expansion::ComplexityLimit` as terminal validation. In
-  `src/discovery_relay/sequence.rs`, stop traversal on the same error.
-  A complete document over depth 64 currently permits another paid read.
-  Check zero relay calls after an origin rejection and no further relay
-  after a charged attempt. Preserve invalid JSON fallback, remote source
-  failure handling and prior charges.
-- **Registry repair** - Both `State.records` and the inspection snapshot in
-  `src/discovery/store.rs` decode into maps. Duplicate UUID keys silently
-  discard the first record before scope checks. Reject duplicates on both
-  paths using a literal JSON fixture with a tombstone and a live record.
-  Check that the rejected registry and its journals remain unchanged.
-- **Tor destinations** - The unsigned and managed maps in
-  `tests/live/runner/tor/identities*.rs` overlook `ToolSpec.request_url`.
-  Share destination selection with the paid attempt check. Exercise the
-  LoneStar rates fixture in live-session and archived audit tests offline.
-  The operation and gateway use different hosts.
-- **Pending refill** - `validate_start_readiness` in
-  `src/qualification/funding/registry_state.rs` requires full inventory
-  when reopening a funded pool with positive job authority. Test the
-  second child with the same run's pending replacement, preserving payer
-  ownership, permit checks and full inventory on a fresh funded start
-  with positive job authority.
-- **Delayed allocation** - `rotation_report.rs` and `restart_report.rs`
-  require the replacement job in the promotion snapshot even when its
-  slot was still vacant. Bind the first later observation to the consumed
-  slot and generation, then verify the operation and recipient through
-  readiness. Report incomplete evidence when continuity cannot be proven.
-  Correct the service order in the live reference. Round one dispatches
-  service before sampling the restart checkpoint.
-- **Preset assumption** - Check whether a first payment on the independent
-  pool in `treasury-only.example.toml` consumes a reserve and competes
-  for one of the two planned replacement jobs. Keep the reviewed ceiling.
-- **Other review limits** - The opaque-number test in
-  `src/payment/lifetime_tests.rs` bypasses challenge normalization, which
-  can round large metadata numbers or reject them. Verify both payer paths
-  against the [offer contract](../architecture.md#payment-extensions-and-offer-metadata).
-  The W1 receiver fixtures do not exercise rebroadcast with a damaged
-  saved receiver. Check that path with synthetic signed data. Also verify
-  the observation stop rule for a released, previously credited reserve.
-  `released_credit_state` cannot recognize a later credit when
-  `prior_credit=1`. A scalar balance alone cannot prove settlement.
+- **Next action** - Wait for user review of F before cleanup C. The
+  findings recorded at `40e921f9` have separate commits and offline
+  regression coverage. No material findings remain open.
+- **Live evidence** - [Two-round acceptance](deferred/live_integration_acceptance.md#1-confirmed-refill-and-two-round-lifecycle)
+  still requires a separately authorized run. Offline fixtures cannot
+  establish live settlement, Tor routing or service during a real refill.
+  The reports check each slot advance and session order. Confirming
+  continuity between the first ready slot and the next depletion
+  baseline remains part of that live acceptance work.
+- **Precision** - Version 1 compares decoded offers. Large finite numbers
+  in informational fields can round to the same value. They do not
+  determine the amount, payee or timeout. Version 2 retains the original
+  accepted offer.
+- **Report wording** - Before removing the plan, reconcile
+  [payment verification](../../tests/live/INTEGRATION.md),
+  [offer capture](../../tests/live/INTEGRATION_REFERENCE.md#offers-and-fees)
+  and the fee report explanation in `tests/live/runner/fees.rs`.
+  An unused attempt can have proof of expiry without a debit.
+  Capture records each challenge and can include a normalized v1 body
+  offer. Managed signing precedes the admission record. These wording
+  issues do not affect dependency decisions.
 
 #### F review summary
+
+- **Results through `50faa7ce`** - Independent design, commit and fixup
+  reviews covered source recovery, payment admission, wallet observation
+  and qualification. The integration review covered the unsquashed series.
+  Five local fixups folded into their introducing commits. The trees at
+  `bca83903` and `c4a00701` match. Whole-branch review caught two
+  pre-existing issues at `c4a00701`. Both have standalone fixes and
+  regression tests. Fresh review covered `46a550b5..e067adf5`.
+- **Offline validation** - On macOS with Rust and Cargo 1.100.1, the
+  ordered `make check` stages with `COMPLEXITY_BASE_REF=46a550b5` passed
+  at `965245fe` (same tree as `86a77f6e`). The log at
+  `target/f-followup-full.log` records Clippy,
+  117 Python tests, 10 analyzer tests, 2,516 default tests (46 ignored)
+  and 112 optimized `zcash-testutils` tests (one ignored). The 64 focused
+  tests also passed. After the runner-only ordering changes, static checks,
+  Clippy and all 272 active `integration_preparation` tests passed
+  at `bca83903` (`target/f-followup-single.log`, eight ignored).
+- **Final review fixes** - Both payers signed a conflicting v1 offer when
+  the other copy contained an out-of-range number. The runner could
+  check a stale payment status after restart. The failures reproduced
+  in `target/f-followup-v1-red.log` and `target/f-followup-settlement-red.log`.
+  At `e067adf5`, `make check-static COMPLEXITY_BASE_REF=46a550b5`,
+  `make check-clippy check-compat` and `make test` with
+  `CARGO_ARGS='--lib --test integration_preparation'` passed
+  (`target/f-followup-late.log`, 32 compatibility, 1,740 library and
+  272 runner tests). The optimized treasury stages were not repeated.
+  These checks did not include Linux CI, coverage, Docker, live Tor or
+  funded operations.
+- **Paid dependencies** - The third review also found that an unused
+  authorization or a partial debit proof could let a dependent phase
+  reserve more calls. The user authorized a separate fix and one more
+  review. Both failures reproduced in `target/f-followup-dependency-red.log`.
+  At `50faa7ce`, static checks, Clippy and 272 runner tests passed
+  (eight ignored, `target/f-followup-dependency.log`). The additional
+  review covered the fix and the net diff from `46a550b5`.
+- **Complexity** - `target/complexity-runs/20261224T011917Z-bcff6181` covers
+  527 Rust files and 13,592 callable spaces with no exclusions. The
+  three dispositions below still apply. `Controller::start` rose from
+  40 to 42 cyclomatic. It checks dispatch eligibility and dependencies
+  before refreshing the previous round, then reads the report before
+  requesting a new baseline. Moving the wait to the phase loop would
+  repeat eligibility checks or wait on completed and partial rounds.
+  `wait_evidence` owns observation, cancellation and the existing
+  deadline. The orchestration tests cover ordering and no dispatch
+  after failure. The payment wait test checks unrelated cases.
+- **Scope** - A complete over-budget catalog stops further paid reads,
+  including when decoding reaches its own depth limit. The structural
+  limits are unchanged. Both payers preserve the original v2 offer.
+  A released wallet's positive balance can pause redundant reads while
+  its delivery liability remains open. The treasury-only preset keeps
+  four jobs and limits payments to `test_pool` (26 calls, $5.20).
+  The funded extended preset still exercises both pools.
 
 - **Combined review through `b5c12481`** - One independent review covered
   the net diff. Focused reviews covered payment and network behavior,
