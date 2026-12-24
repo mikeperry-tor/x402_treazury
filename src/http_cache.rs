@@ -408,7 +408,7 @@ pub(crate) struct Slot {
     source: String,
     limit: usize,
     pub catalog_ttl: crate::catalog::CacheLifetime,
-    revision: Option<(String, String)>,
+    revisions: std::collections::BTreeMap<String, String>,
     force_refresh: bool,
     family: Option<String>,
     replace_family: bool,
@@ -497,16 +497,18 @@ impl Slot {
             replace_family: false,
             #[cfg(test)]
             before_commit: None,
-            revision: (kind == "catalog").then(|| {
-                (
+            revisions: if kind != "catalog" {
+                Default::default()
+            } else if cfg.cache_revisions.is_empty() {
+                std::collections::BTreeMap::from([(
                     cfg.discovery_source
                         .clone()
                         .unwrap_or_else(|| "standalone".into()),
-                    cfg.cache_revision
-                        .clone()
-                        .unwrap_or_else(|| configuration_revision(cfg)),
-                )
-            }),
+                    configuration_revision(cfg),
+                )])
+            } else {
+                cfg.cache_revisions.clone()
+            },
         })
     }
     /// An accepted replacement supersedes provenance variants, never their active I/O.
@@ -531,24 +533,66 @@ impl Slot {
             direct.check_primary_revision().await;
         }
     }
+    // A new source can share the document. Once it has read that entry, its
+    // own configuration must still match in the transaction using the bytes.
+    fn compatible_revision(&self, db: &Connection) -> Result<bool> {
+        for (source, revision) in &self.revisions {
+            let saved: Option<String> = db
+                .query_row(
+                    "SELECT revision FROM catalog_revisions WHERE key=?1 AND source=?2",
+                    params![self.key, source],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if saved.as_ref().is_some_and(|old| old != revision) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn reuse_generation(&self, db: &Connection, data: &[u8]) -> Result<bool> {
+        if self.force_refresh || !self.compatible_revision(db)? {
+            return Ok(false);
+        }
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM entries JOIN catalogs USING(key)
+             WHERE entries.key=?1 AND entries.data=?2 AND catalogs.expires>?3)",
+            params![self.key, data, i64::try_from(now())?],
+            |r| r.get(0),
+        )?)
+    }
+
+    fn register_revision(&self, db: &Connection) -> Result<()> {
+        for (source, revision) in &self.revisions {
+            db.execute(
+                "INSERT INTO catalog_revisions SELECT key,?2,?3 FROM entries WHERE key=?1
+                 ON CONFLICT(key,source) DO NOTHING",
+                params![self.key, source, revision],
+            )?;
+        }
+        Ok(())
+    }
+
     async fn check_primary_revision(&self) {
         let slot = self.clone();
         let _ = blocking(move || {
-            if !slot.directory.exists() { return Ok(()); }
+            if !slot.directory.exists() {
+                return Ok(());
+            }
             let mut db = open(&slot.directory)?;
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let mut retired = Vec::new();
-            if let Some((source, revision)) = &slot.revision {
-                let old: Option<String> = tx.query_row("SELECT revision FROM catalog_revisions WHERE key=?1 AND source=?2", params![slot.key, source], |r| r.get(0)).optional()?;
-                if old.as_ref().is_some_and(|old| old != revision) {
-                    tx.execute("DELETE FROM entries WHERE key=?1", [&slot.key])?;
-                    retired.push(slot.key.clone());
-                }
-                tx.execute("INSERT INTO catalog_revisions SELECT key,?2,?3 FROM entries WHERE key=?1 ON CONFLICT(key,source) DO UPDATE SET revision=excluded.revision", params![slot.key, source, revision])?;
+            if slot.compatible_revision(&tx)? {
+                slot.register_revision(&tx)?;
+            } else {
+                tx.execute("DELETE FROM entries WHERE key=?1", [&slot.key])?;
+                retired.push(slot.key.clone());
             }
             commit_cache(&slot, tx, retired, None, None, None)?;
             Ok(())
-        }).await;
+        })
+        .await;
     }
     pub async fn read(&self) -> Option<Entry> {
         let ordinary = self.read_primary().await;
@@ -589,6 +633,9 @@ impl Slot {
             let mut connection = open(&slot.directory)?;
             let db =
                 connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if !slot.compatible_revision(&db)? {
+                return Ok(None);
+            }
             let size: Option<(i64, i64)> = db
                 .query_row(
                     "SELECT length(CAST(metadata AS BLOB)), length(data) FROM entries WHERE key=?1",
@@ -622,7 +669,10 @@ impl Slot {
                 }
             };
             let hints = if slot.resource == "catalog" {
-                hydrate(&slot, &db, &metadata)?
+                slot.register_revision(&db)?;
+                let hints = prepare_hints(&slot, &db, &metadata)?;
+                let publish = hints.as_ref().map(|_| &metadata);
+                commit_cache(&slot, db, Vec::new(), hints, publish, None)?.1
             } else {
                 None
             };
@@ -675,7 +725,7 @@ impl Slot {
                 tracing::warn!(limit_bytes = slot.limit.min(CAPACITY), limit_metadata_bytes = METADATA_LIMIT, "HTTP cache entry exceeds resource limit; complete response used without persistence");
                 return Ok((false,None));
             }
-            let unchanged = !slot.force_refresh && tx.query_row("SELECT data=?2 AND EXISTS(SELECT 1 FROM catalogs WHERE catalogs.key=entries.key AND expires>?3) FROM entries WHERE key=?1",params![slot.key,entry.data,i64::try_from(now())?],|r|r.get::<_,bool>(0)).optional()?.unwrap_or(false);
+            let unchanged = slot.reuse_generation(&tx, &entry.data)?;
             if !unchanged {
                 tx.execute("DELETE FROM entries WHERE key=?1", [&slot.key])?;
                 retired.push(slot.key.clone());
@@ -695,7 +745,7 @@ impl Slot {
                 tx.execute("INSERT INTO catalogs VALUES(?1,?2,?3) ON CONFLICT(key) DO UPDATE SET expires=excluded.expires", params![slot.key, uuid::Uuid::new_v4().to_string(), i64::try_from(entry.metadata.expires)?])?;
                 prepare_hints(&slot,&tx,&entry.metadata)?
             } else { None };
-            if let Some((source,revision)) = &slot.revision { tx.execute("INSERT OR IGNORE INTO catalog_revisions VALUES(?1,?2,?3)",params![slot.key,source,revision])?; }
+            slot.register_revision(&tx)?;
             commit_cache(&slot, tx, retired, hints, Some(&entry.metadata), advertisement.as_ref())
         }).await;
         if matches!(result, Ok(Ok((true, _)))) {
@@ -939,16 +989,6 @@ impl Slot {
     }
 }
 
-fn hydrate(
-    slot: &Slot,
-    db: &Connection,
-    metadata: &Metadata,
-) -> Result<Option<std::sync::Arc<crate::pricing::runtime::CatalogHints>>> {
-    let hints = prepare_hints(slot, db, metadata)?;
-    let mut registry = registry().lock().expect("catalog registry poisoned");
-    Ok(hints.map(|hints| publish_hints(slot, hints, metadata, &mut registry)))
-}
-
 fn prepare_hints(
     slot: &Slot,
     db: &Connection,
@@ -1034,19 +1074,13 @@ pub(crate) fn configuration_revision(cfg: &crate::catalog::Config) -> String {
         serde_json::to_vec(cfg).expect("serializable catalog configuration"),
     ))
 }
-impl Slot {
-    pub(crate) async fn record_configuration(&self, cfg: &crate::catalog::Config) {
-        let mut slot = self.clone();
-        slot.revision = Some((
-            cfg.discovery_source
-                .clone()
-                .unwrap_or_else(|| "standalone".into()),
-            cfg.cache_revision
-                .clone()
-                .unwrap_or_else(|| configuration_revision(cfg)),
-        ));
-        slot.check_primary_revision().await;
-    }
+#[cfg(test)]
+pub(crate) fn set_test_revision(cfg: &mut crate::catalog::Config, revision: String) {
+    let source = cfg
+        .discovery_source
+        .clone()
+        .unwrap_or_else(|| "standalone".into());
+    cfg.cache_revisions.insert(source, revision);
 }
 
 #[cfg(test)]

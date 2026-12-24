@@ -437,7 +437,6 @@ impl Runtime {
             .sources
             .get_mut(id)
             .expect("published source");
-        hints.slot.record_configuration(&source.config).await;
         for tool in &mut source.tools {
             tool.catalog_hints = Some(hints.clone());
         }

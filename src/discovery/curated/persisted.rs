@@ -391,7 +391,7 @@ impl From<Config> for Settings {
             allow_empty_selection: _,
             selection_notices: _,
             discovery_source: _,
-            cache_revision: _,
+            cache_revisions: _,
             relay_fallback: _,
             wait_for_startup_socks: _,
             catalog_cache_force_refresh: _,

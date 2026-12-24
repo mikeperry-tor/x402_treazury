@@ -243,9 +243,21 @@ fn client(url: &str) -> reqwest::Client {
         )
         .unwrap()
 }
-async fn catalog(url: &str, cfg: &Config) -> Result<serde_json::Value> {
+fn catalog_config(url: &str, cfg: &Config) -> Config {
     let mut cfg = cfg.clone();
     cfg.spec = url.to_owned();
+    cfg
+}
+fn catalog_slot(url: &str, cfg: &Config) -> Option<Slot> {
+    Slot::new(
+        &catalog_config(url, cfg),
+        url,
+        "catalog",
+        cfg.max_spec_bytes,
+    )
+}
+async fn catalog(url: &str, cfg: &Config) -> Result<serde_json::Value> {
+    let cfg = catalog_config(url, cfg);
     catalog::load_and_commit_json_discovery(&cfg, crate::network::global()).await
 }
 #[test]
@@ -269,11 +281,12 @@ async fn pricing_migration_reacquires_a_fresh_direct_catalog_and_retires_prices(
     let (url, origin, task) = fixture().await;
     let mut cfg = config(dir.path());
     cfg.spec = url.clone();
-    cfg.cache_revision = Some(pre_migration_revision(&cfg));
+    let previous = pre_migration_revision(&cfg);
+    set_test_revision(&mut cfg, previous);
     catalog(&url, &cfg).await.unwrap();
     catalog(&url, &cfg).await.unwrap();
     assert_eq!(origin.lock().unwrap().calls.len(), 1);
-    let slot = Slot::new(&cfg, &url, "catalog", cfg.max_spec_bytes).unwrap();
+    let slot = catalog_slot(&url, &cfg).unwrap();
     let hints = slot.read().await.unwrap().hints.unwrap();
     let key = hints.operation("GET", "/read");
     key.learn(
@@ -281,7 +294,7 @@ async fn pricing_migration_reacquires_a_fresh_direct_catalog_and_retires_prices(
         crate::pricing::runtime::received().unwrap(),
     );
     assert!(key.get().is_some());
-    cfg.cache_revision = None;
+    cfg.cache_revisions.clear();
     for _ in 0..2 {
         assert_eq!(catalog(&url, &cfg).await.unwrap()["value"], 1);
     }
@@ -298,7 +311,7 @@ async fn ambiguous_validators_force_an_unconditional_origin_read() {
     let cfg = config(dir.path());
     let (url, origin, task) = fixture().await;
     catalog(&url, &cfg).await.unwrap();
-    let slot = Slot::new(&cfg, &url, "catalog", cfg.max_spec_bytes).unwrap();
+    let slot = catalog_slot(&url, &cfg).unwrap();
     let mut metadata = slot.read().await.unwrap().metadata;
     metadata.expires = 0;
     let raw = serde_json::to_string(&metadata).unwrap().replacen(
@@ -331,7 +344,7 @@ async fn catalogs_survive_reopen_revalidate_replace_and_never_serve_stale_errors
     assert_eq!(catalog(&url, &cfg).await.unwrap()["value"], 1);
     assert_eq!(catalog(&url, &cfg).await.unwrap()["value"], 1);
     assert_eq!(origin.lock().unwrap().calls.len(), 1);
-    let slot = Slot::new(&cfg, &url, "catalog", cfg.max_spec_bytes).unwrap();
+    let slot = catalog_slot(&url, &cfg).unwrap();
     let expire = |slot: Slot| async move {
         let mut entry = slot.read().await.unwrap();
         entry.metadata.expires = 0;
@@ -389,7 +402,7 @@ async fn opt_out_isolation_missing_state_and_corruption() {
     catalog(&url, &cfg).await.unwrap();
     assert_eq!(origin.lock().unwrap().calls.len(), 4);
     cfg.http_cache_enabled = true;
-    let slot = Slot::new(&cfg, &url, "catalog", cfg.max_spec_bytes).unwrap();
+    let slot = catalog_slot(&url, &cfg).unwrap();
     let mut entry = slot.read().await.unwrap();
     entry.data = b"broken".to_vec();
     slot.write(Some(entry)).await;
@@ -473,7 +486,7 @@ async fn origin_limit_has_consumer_error_and_sanitized_log() {
     cfg.max_spec_bytes = 1024;
     let (url, origin, task) = fixture().await;
     catalog(&url, &cfg).await.unwrap();
-    let slot = Slot::new(&cfg, &url, "catalog", cfg.max_spec_bytes).unwrap();
+    let slot = catalog_slot(&url, &cfg).unwrap();
     let mut entry = slot.read().await.unwrap();
     entry.metadata.expires = 0;
     slot.write(Some(entry)).await;
@@ -493,11 +506,7 @@ async fn origin_limit_has_consumer_error_and_sanitized_log() {
     assert!(logs.contains("download limit exceeded"));
     assert!(logs.contains("limit_bytes=1024"));
     assert!(!logs.contains(&url));
-    let retained = Slot::new(&cfg, &url, "catalog", 1024)
-        .unwrap()
-        .read()
-        .await
-        .unwrap();
+    let retained = catalog_slot(&url, &cfg).unwrap().read().await.unwrap();
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&retained.data).unwrap()["value"],
         1
@@ -588,7 +597,7 @@ async fn cache_bounds_evict_and_report_without_losing_complete_catalog() {
     let mut cfg = config(dir.path());
     cfg.max_spec_bytes = 1024;
     let (url, _, task) = fixture().await;
-    let slot = Slot::new(&cfg, &url, "catalog", cfg.max_spec_bytes).unwrap();
+    let slot = catalog_slot(&url, &cfg).unwrap();
     catalog(&url, &cfg).await.unwrap();
     let entry = slot.read().await.unwrap();
     let db = open(&slot.directory).unwrap();
@@ -880,7 +889,7 @@ async fn headerless_and_private_vary_catalogs_reuse_disk_without_cookies() {
                 assert!(!h.contains_key("cookie") && !h.contains_key("authorization"));
             }
         }
-        let slot = Slot::new(&cfg, &url, "catalog", cfg.max_spec_bytes).unwrap();
+        let slot = catalog_slot(&url, &cfg).unwrap();
         let saved = slot.read().await;
         if mode == 12 {
             assert!(saved.is_none());
@@ -1002,10 +1011,10 @@ async fn catalog_ttl_changes_partition_cache_and_zero_disables_it() {
     let (url, origin, task) = fixture().await;
     let mut cfg = config(dir.path());
     catalog(&url, &cfg).await.unwrap();
-    let original = Slot::new(&cfg, &url, "catalog", cfg.max_spec_bytes).unwrap();
+    let original = catalog_slot(&url, &cfg).unwrap();
     cfg.catalog_cache_ttl_seconds = 120.into();
     catalog(&url, &cfg).await.unwrap();
-    let slot = Slot::new(&cfg, &url, "catalog", cfg.max_spec_bytes).unwrap();
+    let slot = catalog_slot(&url, &cfg).unwrap();
     assert_ne!(
         original.key, slot.key,
         "catalog lifetime changes cannot reuse a different policy slot"
@@ -1013,7 +1022,7 @@ async fn catalog_ttl_changes_partition_cache_and_zero_disables_it() {
     let metadata = slot.read().await.unwrap().metadata;
     assert_eq!(metadata.expires - metadata.stored, 120);
     cfg.catalog_cache_ttl_seconds = 0.into();
-    assert!(Slot::new(&cfg, &url, "catalog", cfg.max_spec_bytes).is_none());
+    assert!(catalog_slot(&url, &cfg).is_none());
     catalog(&url, &cfg).await.unwrap();
     catalog(&url, &cfg).await.unwrap();
     assert_eq!(origin.lock().unwrap().calls.len(), 4);
@@ -1040,7 +1049,7 @@ async fn unsolicited_and_conflicting_304_fail_once_at_headers() {
             assert!(!state.calls[0].contains_key("if-none-match"));
             assert!(!state.calls[0].contains_key("if-modified-since"));
         }
-        if let Some(slot) = Slot::new(&cfg, &url, "catalog", cfg.max_spec_bytes) {
+        if let Some(slot) = catalog_slot(&url, &cfg) {
             assert!(slot.read().await.is_none());
         }
         task.abort();
@@ -1049,7 +1058,7 @@ async fn unsolicited_and_conflicting_304_fail_once_at_headers() {
     let cfg = config(dir.path());
     let (url, origin, task) = fixture().await;
     catalog(&url, &cfg).await.unwrap();
-    let slot = Slot::new(&cfg, &url, "catalog", cfg.max_spec_bytes).unwrap();
+    let slot = catalog_slot(&url, &cfg).unwrap();
     let mut entry = slot.read().await.unwrap();
     entry.metadata.expires = 0;
     slot.write(Some(entry)).await;
@@ -1076,7 +1085,7 @@ async fn successful_uncacheable_responses_remove_previous_catalog() {
         let cfg = config(dir.path());
         let (url, origin, task) = fixture().await;
         catalog(&url, &cfg).await.unwrap();
-        let slot = Slot::new(&cfg, &url, "catalog", cfg.max_spec_bytes).unwrap();
+        let slot = catalog_slot(&url, &cfg).unwrap();
         let mut entry = slot.read().await.unwrap();
         entry.metadata.expires = 0;
         slot.write(Some(entry)).await;
@@ -1623,7 +1632,7 @@ async fn tor_catalog_retries_promote_only_valid_json_or_304_and_stop_on_local_or
     ));
 
     // Expire disk cache entry to trigger conditional revalidation: 503 on promoted_1 (reusing pooled HTTP/2 connection) -> 304 on candidate -> promotes candidate.
-    let slot = Slot::new(&cfg, &url, "catalog", cfg.max_spec_bytes).unwrap();
+    let slot = catalog_slot(&url, &cfg).unwrap();
     let mut entry = slot.read().await.unwrap();
     entry.metadata.expires = 0;
     slot.write(Some(entry)).await;
