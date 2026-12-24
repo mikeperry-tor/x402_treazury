@@ -134,14 +134,14 @@ pub fn protected_paths(config: &MetaConfig, path: &Path) -> Vec<PathBuf> {
 }
 pub fn validate_registry_path(config: &MetaConfig, path: &Path) -> Result<()> {
     let protected = protected_paths(config, path);
-    for listener in config.servers.values() {
+    for (id, listener) in &config.servers {
         if let Some(file) = &listener.source_registry_file {
             super::store::protect(file, &protected)?;
             for other in config
                 .servers
-                .values()
-                .filter_map(|listener| listener.source_registry_file.as_ref())
-                .filter(|other| *other != file)
+                .iter()
+                .filter(|(other_id, _)| *other_id != id)
+                .filter_map(|(_, listener)| listener.source_registry_file.as_ref())
             {
                 super::store::protect(file, std::slice::from_ref(other))?;
             }

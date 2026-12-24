@@ -679,6 +679,8 @@ async fn supported_paid_cli_refresh(state: &PaidImport) {
     let saved = store::Store::open(&registry, &[]).unwrap();
     let original = saved.load().unwrap();
     drop(saved);
+    let mut shared_registry = value.clone();
+    shared_registry["servers"]["reader"] = value["servers"]["writer"].clone();
     let mut reserved_cfg = value.clone();
     reserved_cfg["sources"] =
         json!({"static_reserved":{"spec":schema,"base_url":"https://spec.example.com"}});
@@ -705,6 +707,7 @@ async fn supported_paid_cli_refresh(state: &PaidImport) {
             },
             "invalid source name",
         ),
+        (&shared_registry, |_: &mut Record| {}, "registry aliases"),
         (
             &reserved_cfg,
             |record: &mut Record| {
