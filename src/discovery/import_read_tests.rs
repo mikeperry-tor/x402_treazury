@@ -752,6 +752,12 @@ async fn supported_paid_cli_refresh(state: &PaidImport) {
             "expected {expected_error}, got {error}"
         );
         assert_eq!(store::inspect(&registry).unwrap()["sources"][0]["id"], id);
+        if case_cfg["servers"].get("reader").is_some() {
+            assert!(maintain_cli(&config, "writer", &id, false).await.is_err());
+            assert!(inspect_cli(&config).await.is_err());
+            assert_eq!(std::fs::read(&registry).unwrap(), before);
+            std::fs::write(&config, toml::to_string(&value).unwrap()).unwrap();
+        }
         maintain_cli(&config, "writer", &id, false).await.unwrap();
         let mut saved = store::Store::open(&registry, &[]).unwrap();
         assert!(saved.load().unwrap().records[&id].removed);

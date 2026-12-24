@@ -42,9 +42,10 @@ Authority boundaries:
 - **Endpoint isolation:** Dynamic registrations belong only to the listener
   that created them and cannot modify configured sources, wallet settings, or
   spending limits. Persistent listeners must each use a distinct
-  `source_registry_file`. Deployment validation and `sources refresh`
-  check normalized registry and sidecar paths before catalog requests,
-  even when listeners share a wallet. A registry or its sidecar cannot
+  `source_registry_file`. Deployment validation and all registry commands
+  check registry and sidecar paths against other listeners, deployment and
+  provider files, local specs, trusted CA files, and treasury paths. These
+  checks reject dangling symlinks. A registry or its sidecar cannot
   serve as a directory for another registry. Give each listener a separate
   directory on case-insensitive volumes. For files that do not yet exist,
   path comparison cannot detect every spelling the volume treats as equal.
@@ -294,8 +295,9 @@ centralized factory in `src/network.rs`:
   operations, 256 KiB per generated tool schema, 64 bytes per source name, and
   512 bytes per tool name, and reject external, unresolved, or cyclic `$ref`s
   and per-path or per-operation server overrides. Accepted live dynamic
-  documents cap at 128 MiB in memory, and serialized SQLite registries cap at
-  256 MiB. Usage documents use `max_help_bytes` (4 MiB) and API responses use
+  documents cap at 128 MiB in memory. Each serialized registry snapshot can
+  contain up to 256 MiB of UTF-8 JSON. SQLite pages and recovery journals
+  are separate. Usage documents use `max_help_bytes` (4 MiB) and API responses use
   `max_response_bytes` (16 MiB); bundled imports keep their configured provider
   limits.
 - **Timeouts:** Bundled imports preserve the provider's `read_timeout_seconds`

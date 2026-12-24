@@ -58,14 +58,14 @@ fn candidate(binding: &Binding, pool: &str) -> Result<Option<Candidate>> {
         malformed == 0,
         "malformed structured payment observation; debit verification refused"
     );
-    let query = "SELECT p.detail,r.detail FROM events p JOIN events r ON r.run=p.run
+    let query = format!("SELECT {},{} FROM events p JOIN events r ON r.run=p.run
         AND r.kind='application_receipt'
         AND json_extract(CASE WHEN json_valid(r.detail) THEN r.detail END,'$.case')=json_extract(CASE WHEN json_valid(p.detail) THEN p.detail END,'$.case')
         AND json_extract(CASE WHEN json_valid(r.detail) THEN r.detail END,'$.attempt_id')=json_extract(CASE WHEN json_valid(p.detail) THEN p.detail END,'$.attempt_id')
         WHERE p.run=?1 AND p.kind='application_payment' AND json_extract(CASE WHEN json_valid(p.detail) THEN p.detail END,'$.pool')=?2
         AND json_extract(CASE WHEN json_valid(r.detail) THEN r.detail END,'$.receipt.classification')='seller_success'
         AND NOT EXISTS(SELECT 1 FROM events v WHERE v.run=p.run AND v.kind='application_debit_verified'
-          AND json_extract(CASE WHEN json_valid(v.detail) THEN v.detail END,'$.attempt_id')=json_extract(CASE WHEN json_valid(p.detail) THEN p.detail END,'$.attempt_id'))";
+          AND json_extract(CASE WHEN json_valid(v.detail) THEN v.detail END,'$.attempt_id')=json_extract(CASE WHEN json_valid(p.detail) THEN p.detail END,'$.attempt_id'))", crate::qualification::document_column("p.detail"),crate::qualification::document_column("r.detail"));
     let count: i64 = db.query_row(
         &format!("SELECT COUNT(*) FROM ({query})"),
         params![binding.run, pool],
@@ -85,7 +85,7 @@ fn candidate(binding: &Binding, pool: &str) -> Result<Option<Candidate>> {
     let row: Option<(String,String)> = db.query_row(
         &format!("{query} ORDER BY COALESCE((SELECT MAX(c.seq) FROM events c WHERE c.run=p.run
           AND c.kind='application_debit_check' AND json_extract(CASE WHEN json_valid(c.detail) THEN c.detail END,'$.attempt_id')=json_extract(CASE WHEN json_valid(p.detail) THEN p.detail END,'$.attempt_id')),0),p.seq LIMIT 1"),
-        params![binding.run,pool], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+        params![binding.run,pool], |r| Ok((crate::qualification::row_document(r,0)?,crate::qualification::row_document(r,1)?))).optional()?;
     row.map(|(payment, receipt)| {
         Ok(Candidate {
             payment: bounded(payment)?,

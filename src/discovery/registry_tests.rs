@@ -770,3 +770,35 @@ async fn saved_selection_survives_sibling_registration_and_reopen() {
         1
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn offline_registry_operations_reject_protected_aliases_before_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("registry.sqlite");
+    let config = operator_config(dir.path(), &file);
+    let original = std::fs::read_to_string(&config).unwrap();
+    drop(store::Store::open(&file, &[]).unwrap());
+    let before = std::fs::read(&file).unwrap();
+    std::os::unix::fs::symlink("registry.sqlite-wal", dir.path().join("dangling")).unwrap();
+    std::fs::write(dir.path().join("provider.toml"), "spec='registry.sqlite'").unwrap();
+    std::fs::write(dir.path().join("relay.toml"), "extends='provider.toml'").unwrap();
+    for entry in [
+        "[relay_fallback.relays]\nGET=['relay.toml']".into(),
+        format!("[network]\ntrusted_ca_files=['{}']", file.display()),
+        "[sources.api]\nspec='registry.sqlite'".into(),
+        "[sources.api]\nextends='provider.toml'".into(),
+        "[sources.api]\nspec='dangling'".into(),
+    ] {
+        std::fs::write(&config, format!("{original}\n{entry}\n")).unwrap();
+        assert!(inspect_cli(&config).await.is_err());
+        for operation in [Maintenance::Remove("id".into()), Maintenance::RemoveAll] {
+            assert!(
+                maintain_cli_owned(&config, "writer", operation, None)
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+    }
+}

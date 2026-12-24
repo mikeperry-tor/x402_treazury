@@ -61,9 +61,12 @@ impl RegistryPermits {
             "qualification funding pool is outside reviewed scope"
         );
         let raw: String = db.query_row(
-            "SELECT payload FROM pins WHERE run=?1 ORDER BY revision DESC LIMIT 1",
+            &format!(
+                "SELECT {} FROM pins WHERE run=?1 ORDER BY revision DESC LIMIT 1",
+                crate::qualification::document_column("payload")
+            ),
             [&self.binding.run],
-            |r| r.get(0),
+            |r| crate::qualification::row_document(r, 0),
         )?;
         let pins = qualification::bounded(raw)?;
         ensure!(

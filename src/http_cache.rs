@@ -786,28 +786,15 @@ fn open(directory: &Path) -> Result<Connection> {
         Err(error)
             if error
                 .downcast_ref::<std::io::Error>()
-                .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) =>
-        {
-            crate::private_fs::check_sqlite_database(&path)?;
-        }
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) => {}
         Err(error) => return Err(error),
     }
-    for suffix in ["-journal", "-wal", "-shm"] {
-        let sidecar = directory.join(format!("discovery-v1.sqlite{suffix}"));
-        crate::private_fs::check_sqlite_sidecar(&sidecar)?;
-    }
-    let db = Connection::open_with_flags(
-        directory.canonicalize()?.join("discovery-v1.sqlite"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    let db = crate::private_fs::sqlite::open_shared(
+        &path,
+        Duration::from_secs(2),
+        Some(DATABASE_LIMIT),
     )?;
-    db.busy_timeout(Duration::from_secs(2))?;
-    let page_size: i64 = db.query_row("PRAGMA page_size", [], |r| r.get(0))?;
-    let page_count: i64 = db.query_row("PRAGMA page_count", [], |r| r.get(0))?;
-    ensure!(
-        page_size == 4096 && page_count <= 36864,
-        "cache database exceeds storage limit"
-    );
-    db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=DELETE; PRAGMA max_page_count=36864; CREATE TABLE IF NOT EXISTS entries(key TEXT PRIMARY KEY,metadata TEXT NOT NULL,data BLOB NOT NULL,stored INTEGER NOT NULL);")?;
+    db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=DELETE; CREATE TABLE IF NOT EXISTS entries(key TEXT PRIMARY KEY,metadata TEXT NOT NULL,data BLOB NOT NULL,stored INTEGER NOT NULL);")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS catalogs(key TEXT PRIMARY KEY REFERENCES entries(key) ON DELETE CASCADE,generation TEXT NOT NULL,expires INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS prices(key TEXT NOT NULL REFERENCES catalogs(key) ON DELETE CASCADE,operation TEXT NOT NULL,amount TEXT NOT NULL,version INTEGER NOT NULL,PRIMARY KEY(key,operation)); CREATE TABLE IF NOT EXISTS catalog_revisions(key TEXT NOT NULL REFERENCES entries(key) ON DELETE CASCADE,source TEXT NOT NULL,revision TEXT NOT NULL,PRIMARY KEY(key,source)); CREATE TABLE IF NOT EXISTS catalog_families(key TEXT PRIMARY KEY REFERENCES entries(key) ON DELETE CASCADE,family TEXT NOT NULL); CREATE INDEX IF NOT EXISTS catalog_family ON catalog_families(family);")?;
     Ok(db)
 }

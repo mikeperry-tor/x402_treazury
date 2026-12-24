@@ -23,8 +23,9 @@ pub use payment::{
     HelpCache, check_retry_authority, payment_context, record_challenge, record_help, unsigned_case,
 };
 
+use crate::private_fs::sqlite::{self, ParentPolicy::*};
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -145,43 +146,27 @@ fn identifier(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
+fn document_column(column: &'static str) -> String {
+    sqlite::document_column(column, LIMIT)
+}
+fn row_document(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<String> {
+    sqlite::read_document(
+        row,
+        index,
+        LIMIT,
+        "qualification registry document size limit",
+        "qualification_document_bytes",
+    )
+}
 fn bounded(text: String) -> Result<Value> {
-    ensure!(
-        text.len() <= LIMIT,
-        "qualification registry document exceeds {LIMIT}-byte limit"
-    );
     Ok(serde_json::from_str(&text)?)
 }
 fn connection(binding: &Binding) -> Result<Connection> {
-    crate::private_fs::check_sqlite_database(&binding.registry)?;
-    for suffix in ["-journal", "-wal", "-shm"] {
-        let sidecar = PathBuf::from(format!("{}{suffix}", binding.registry.display()));
-        crate::private_fs::check_sqlite_sidecar(&sidecar)?;
-    }
-    let canonical_parent = binding
-        .registry
-        .parent()
-        .context("registry parent missing")?
-        .canonicalize()?;
-    crate::private_fs::parent_acl(&canonical_parent)?;
-    let database = canonical_parent.join(
-        binding
-            .registry
-            .file_name()
-            .context("registry filename missing")?,
-    );
-    let readonly = Connection::open_with_flags(
-        &database,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
+    let readonly = sqlite::open_readonly(&binding.registry, StrictPrivateDir)?;
     readonly.busy_timeout(Duration::from_secs(5))?;
     check_registry_version(&readonly)?;
     drop(readonly);
-    let db = Connection::open_with_flags(
-        database,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    db.busy_timeout(Duration::from_secs(5))?;
+    let db = sqlite::open_shared(&binding.registry, Duration::from_secs(5), None)?;
     check_registry_version(&db)?;
     db.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?;
     Ok(db)
@@ -192,7 +177,7 @@ fn connection(binding: &Binding) -> Result<Connection> {
 pub fn open_readonly_registry(
     root: &Path,
 ) -> Result<(Connection, Option<crate::private_fs::TempDir>)> {
-    let snapshot = crate::rotation::store::preflight::snapshot_named(root, "registry.sqlite")?;
+    let snapshot = sqlite::snapshot(&root.join("registry.sqlite"), StrictPrivateDir)?;
     check_registry_version(&snapshot.db)?;
     Ok(snapshot.into_parts())
 }
@@ -216,15 +201,18 @@ fn session_authority(db: &Connection, binding: &Binding, at: i64) -> Result<(Val
         at < binding.expires_at,
         "qualification start authority expired"
     );
-    let registered:String=db.query_row("SELECT detail FROM events WHERE run=?1 AND kind='application_session' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.session')=?2 ORDER BY seq DESC LIMIT 1",params![binding.run,binding.session],|r|r.get(0))?;
+    let registered:String=db.query_row(&format!("SELECT {} FROM events WHERE run=?1 AND kind='application_session' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.session')=?2 ORDER BY seq DESC LIMIT 1", document_column("detail")),params![binding.run,binding.session],|r|row_document(r,0))?;
     ensure!(
         bounded(registered)? == serde_json::to_value(binding)?,
         "qualification session binding differs from registry"
     );
     let (raw, digest): (String, String) = db.query_row(
-        "SELECT payload,digest FROM pins WHERE run=?1 ORDER BY revision DESC LIMIT 1",
+        &format!(
+            "SELECT {},digest FROM pins WHERE run=?1 ORDER BY revision DESC LIMIT 1",
+            document_column("payload")
+        ),
         [&binding.run],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((row_document(r, 0)?, r.get(1)?)),
     )?;
     use sha2::{Digest, Sha256};
     ensure!(
@@ -240,9 +228,12 @@ fn session_authority(db: &Connection, binding: &Binding, at: i64) -> Result<(Val
         "qualification executable build binding differs"
     );
     let (raw, auth): (String, String) = db.query_row(
-        "SELECT manifest,authorization FROM runs WHERE id=?1",
+        &format!(
+            "SELECT {},authorization FROM runs WHERE id=?1",
+            document_column("manifest")
+        ),
         [&binding.run],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((row_document(r, 0)?, r.get(1)?)),
     )?;
     let current: String = db.query_row(
         "SELECT id FROM authorizations ORDER BY seq DESC LIMIT 1",
@@ -693,6 +684,22 @@ mod tests {
             assert_eq!(count, 1);
         }
     }
+    #[test]
+    fn oversized_latest_registry_document_never_selects_an_older_revision() {
+        let db = Connection::open_in_memory().unwrap();
+        let sql = format!(
+            "WITH pins(revision,payload) AS (VALUES (1,'old'), (2,?1)) SELECT {} FROM pins ORDER BY revision DESC LIMIT 1",
+            sqlite::document_column("payload", 4)
+        );
+        let latest = |text: &str| {
+            db.query_row(&sql, [text], |row| {
+                sqlite::read_document(row, 0, 4, "registry size limit", "fixture")
+            })
+        };
+        assert_eq!(latest("new!").unwrap(), "new!");
+        assert!(latest("new!!").is_err());
+    }
+
     #[test]
     fn concurrent_registry_validation_preserves_sqlite_writer_locks() {
         for mode in ["DELETE", "WAL"] {

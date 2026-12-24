@@ -260,8 +260,10 @@ recovery that needs no SDK wallet can proceed without decoding that snapshot.
 
 - **Stopped-state preflight:** Clean stopped databases are read in place.
   Stopped databases with nonempty SQLite journals are verified in a temporary
-  private subdirectory copy that is removed afterward without altering original
-  files. Before a writable open, the owner verifies the schema, instance,
+  private copy. Recovery uses the system temporary directory if the wallet
+  directory is read-only. Leave room for the database and its journals.
+  Inspection removes the copy afterward and leaves original files unchanged.
+  Before a writable open, the owner verifies the schema, instance,
   network, and encryption key against this snapshot. The instance must have
   exactly one valid treasury UUID. Status, qualification, and address
   inspection apply the same identity check before reading state or decrypting
@@ -272,7 +274,7 @@ recovery that needs no SDK wallet can proceed without decoding that snapshot.
   WAL data stays visible while `serve` holds the exclusive lock (SQLite may
   create or update WAL and SHM reader files without altering financial
   journals).
-- **Interrupted rollback:** When a stopped wallet needs SQLite rollback,
+- **Interrupted writes:** When a stopped wallet has a WAL or rollback journal,
   identity discovery, startup ownership checks, and wallet inspection take
   the owner lock and read a recovered private copy. The original journal
   stays in place until the wallet authenticates for writable use.

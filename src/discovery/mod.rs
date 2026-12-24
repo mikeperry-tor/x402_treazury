@@ -1347,7 +1347,11 @@ pub async fn inspect_cli(meta_config: &std::path::Path) -> Result<()> {
                 meta_config.display()
             )
         })?)?;
+    if let Some(t) = &mut cfg.treasury {
+        t.resolve(meta_config);
+    }
     policy::resolve(&mut cfg, meta_config);
+    policy::validate_registry_path(&cfg, meta_config)?;
     let registries: Vec<_> = cfg
         .servers
         .into_iter()
@@ -1542,6 +1546,7 @@ async fn maintain_cli_owned(
             t.resolve(path);
         }
         policy::resolve(&mut cfg, path);
+        policy::validate_registry_path(&cfg, path)?;
         (cfg, None)
     };
     let listener = cfg.servers.get(owner).context("unknown source endpoint")?;
@@ -1551,7 +1556,7 @@ async fn maintain_cli_owned(
         .context("persistent registry not configured")?;
     ensure!(file.is_file(), "source registry does not exist");
     let (mut store, mut state) =
-        store::Store::open_and_load(file, &policy::protected_paths(&cfg, path))?;
+        store::Store::open_and_load(file, &policy::protected_paths(&cfg, path)?)?;
     ensure!(
         state.records.values().all(|record| record.owner == owner),
         "source registry belongs to another endpoint"

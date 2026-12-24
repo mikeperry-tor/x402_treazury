@@ -9,14 +9,11 @@ use std::{
 pub const DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
 pub const CATALOG_BYTES: usize = x402_treazury::deployment::QUALIFICATION_SNAPSHOT_BYTES;
 pub type Ownership = x402_treazury::private_fs::ExclusiveLock;
+#[cfg(test)]
 pub fn regular(path: &Path) -> Result<()> {
     x402_treazury::private_fs::open_file(path, false)
         .with_context(|| format!("file must be owner-only and singly linked: {}", path.display()))?;
     Ok(())
-}
-pub fn sqlite_sidecar(path: &Path) -> Result<()> {
-    x402_treazury::private_fs::check_sqlite_sidecar(path)
-        .with_context(|| format!("SQLite sidecar must be private: {}", path.display()))
 }
 pub fn directory(path: &Path) -> Result<()> {
     x402_treazury::private_fs::directory(path)?;
