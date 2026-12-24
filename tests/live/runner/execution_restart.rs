@@ -63,7 +63,7 @@ pub(super) async fn perform(
     let mut progress = Instant::now() - Duration::from_secs(15);
     let observed = loop {
         let snapshot = rotation::snapshot(state,&m.treasury_id).await?;
-        check_stop(wait.stop)?;
+        check_observation(application.running()?, wait.deadline, wait.stop)?;
         match evaluate_checkpoint(&snapshot, pool, job, checkpoint)? {
             CheckpointState::Observed => break snapshot,
             CheckpointState::Missed(funding) => {
@@ -85,12 +85,12 @@ pub(super) async fn perform(
         rotation::tick(application.running()?, wait.deadline, wait.stop).await?;
     };
     let previous = serde_json::to_value(&application.current.binding)?;
-    registry.event(
-        &m.run_id,
+    record_observation(
+        registry, &m.run_id,
         "restart_requested",
         &json!({"phase":phase.id,"round":0,
         "pool":pool,"job":job,"checkpoint":restart,"binding":previous,"state":observed}),
-        now()?,
+        application.running()?, wait.deadline, wait.stop,
     )?;
     eprintln!(
         "qualification phase {} restarting application deliberately: draining for transaction safety; the owned Tor instance remains running",
@@ -129,8 +129,9 @@ pub(super) async fn perform(
     .await?;
     let reopened = rotation::snapshot(state,&m.treasury_id).await?;
     let continuity = restart::continuity(&observed, &drained, &reopened, pool, job, checkpoint)?;
-    registry.event(&m.run_id, "restart_completed", &json!({"phase":phase.id,"round":0,
-        "previous_binding":previous,"binding":application.current.binding,"state":reopened,"continuity":continuity}), now()?)?;
+    record_observation(registry, &m.run_id, "restart_completed", &json!({"phase":phase.id,"round":0,
+        "previous_binding":previous,"binding":application.current.binding,"state":reopened,"continuity":continuity}),
+        application.running()?, wait.deadline, wait.stop)?;
     Ok(())
 }
 
