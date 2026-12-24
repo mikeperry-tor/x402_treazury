@@ -25,12 +25,14 @@ pub struct Control {
     reader: JoinHandle<Result<(std::fs::File, Observed)>>,
     pub fault: CancellationToken,
     closing: CancellationToken,
+    stop: CancellationToken,
 }
 impl Control {
     pub async fn connect(
         address: std::net::SocketAddr,
         cookie: &[u8],
         path: &Path,
+        stop: CancellationToken,
     ) -> Result<Self> {
         ensure!(
             cookie.len() == 32,
@@ -45,13 +47,18 @@ impl Control {
         let closing = CancellationToken::new();
         let failed = fault.clone();
         let closing_reader = closing.clone();
+        let supervisor = stop.clone();
         let reader = tokio::spawn(async move {
             let result = observe(BufReader::new(read), file, send, &closing_reader).await;
             if let Err(error) = &result {
                 // A bootstrap failure can drop the handle before finish runs.
                 // Only the outer diagnostic is safe to print.
-                eprintln!("Tor control evidence incomplete. {error}");
-                failed.cancel();
+                crate::process::cancel_with_diagnostic(
+                    &supervisor,
+                    Some(&failed),
+                    std::io::stderr(),
+                    format_args!("Tor control evidence incomplete. {error}"),
+                );
             }
             result
         });
@@ -62,6 +69,7 @@ impl Control {
             reader,
             fault,
             closing,
+            stop,
         };
         let auth = format!("AUTHENTICATE {}", alloy_primitives::hex::encode(cookie));
         control.command(&auth).await?;
@@ -92,6 +100,7 @@ impl Control {
         .and_then(|r| r);
         if result.is_err() && !(self.closing.is_cancelled() && command == "SIGNAL SHUTDOWN") {
             self.fault.cancel();
+            self.stop.cancel();
         }
         result
     }
@@ -316,7 +325,9 @@ mod socket_tests {
         });
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("events");
-        let mut client = Control::connect(address, &[1; 32], &path).await.unwrap();
+        let mut client = Control::connect(address, &[1; 32], &path, CancellationToken::new())
+            .await
+            .unwrap();
         assert_eq!(
             client.command("GETINFO test").await.unwrap(),
             vec!["250-test=value", "250 OK"]
@@ -341,12 +352,15 @@ mod socket_tests {
             write.write_all(b"250 OK\r\n250 OK\r\n").await.unwrap();
         });
         let tmp = tempfile::tempdir().unwrap();
-        let mut client = Control::connect(address, &[1; 32], &tmp.path().join("events"))
-            .await
-            .unwrap();
+        let stop = CancellationToken::new();
+        let mut client =
+            Control::connect(address, &[1; 32], &tmp.path().join("events"), stop.clone())
+                .await
+                .unwrap();
         tokio::time::timeout(Duration::from_secs(2), client.fault.cancelled())
             .await
             .unwrap();
+        assert!(stop.is_cancelled());
         assert!(client.command("GETINFO test").await.is_err());
         assert!(client.finish().await.is_err());
         server.await.unwrap();

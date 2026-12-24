@@ -17,10 +17,10 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 /// Install before starting any children, including Tor/bootstrap inspectors.
-/// Dropping the scope aborts watchers; it never leaves a detached signal task.
+/// Dropping the scope aborts the signal watcher.
 pub struct StopSignals {
     pub stop: CancellationToken,
-    tasks: Vec<JoinHandle<()>>,
+    task: JoinHandle<()>,
 }
 impl StopSignals {
     pub fn install() -> Result<Self> {
@@ -34,10 +34,14 @@ impl StopSignals {
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
             tokio::spawn(async move {
                 tokio::select! {_ = interrupt.recv()=>{}, _ = terminate.recv()=>{}}
-                eprintln!(
-                    "qualification interrupted: deliberately draining owned children and retaining incomplete evidence"
+                cancel_with_diagnostic(
+                    &signal_stop,
+                    None,
+                    std::io::stderr(),
+                    format_args!(
+                        "qualification interrupted. Draining owned children and retaining incomplete evidence"
+                    ),
                 );
-                signal_stop.cancel();
             })
         };
         #[cfg(not(unix))]
@@ -45,28 +49,30 @@ impl StopSignals {
             let _ = tokio::signal::ctrl_c().await;
             signal_stop.cancel();
         });
-        Ok(Self {
-            stop,
-            tasks: vec![task],
-        })
-    }
-    pub fn observe_faults(&mut self, faults: [CancellationToken; 2]) {
-        let stop = self.stop.clone();
-        self.tasks.push(tokio::spawn(async move {
-            tokio::select! {_ = faults[0].cancelled()=>{}, _ = faults[1].cancelled()=>{}}
-            eprintln!(
-                "owned Tor/control evidence failed: stopping progression and draining children"
-            );
-            stop.cancel();
-        }));
+        Ok(Self { stop, task })
     }
 }
 impl Drop for StopSignals {
     fn drop(&mut self) {
-        for task in &self.tasks {
-            task.abort();
-        }
+        self.task.abort();
     }
+}
+
+pub(crate) fn cancel_with_diagnostic(
+    stop: &CancellationToken,
+    fault: Option<&CancellationToken>,
+    writer: impl std::io::Write,
+    diagnostic: std::fmt::Arguments<'_>,
+) {
+    stop.cancel();
+    if let Some(fault) = fault {
+        fault.cancel();
+    }
+    write_diagnostic(writer, diagnostic);
+}
+
+fn write_diagnostic(mut writer: impl std::io::Write, diagnostic: impl std::fmt::Display) {
+    let _ = writeln!(writer, "{diagnostic}");
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -98,7 +104,10 @@ impl Evidence {
 fn output_diagnostic(output: &Output, collector_finished: bool) -> String {
     format!(
         "captured_bytes={} limit_exceeded={} read_error={} pipe_incomplete={} collector_finished={collector_finished}",
-        output.bytes.len(), output.limit_exceeded, output.read_error, output.pipe_incomplete
+        output.bytes.len(),
+        output.limit_exceeded,
+        output.read_error,
+        output.pipe_incomplete
     )
 }
 pub struct Process {
@@ -153,7 +162,8 @@ impl ProcessSlot {
         if let Err(error) = &result {
             eprintln!(
                 "child cleanup owner failed: cancelled={} panicked={}; accepted work must remain uncertain",
-                error.is_cancelled(), error.is_panic()
+                error.is_cancelled(),
+                error.is_panic()
             );
         }
         result.context("application cleanup task failed")?
@@ -171,6 +181,7 @@ impl Process {
         cwd: &Path,
         limit: usize,
         profile: Option<&str>,
+        window: (&CancellationToken, Option<Instant>),
     ) -> Result<Self> {
         if let Some(profile) = profile {
             ensure!(
@@ -189,9 +200,10 @@ impl Process {
                 env,
                 cwd,
                 limit,
+                window,
             )
         } else {
-            Self::launch(binary, args, env, cwd, limit)
+            Self::launch(binary, args, env, cwd, limit, window)
         }
     }
     pub fn launch(
@@ -200,6 +212,7 @@ impl Process {
         env: &BTreeMap<String, String>,
         cwd: &Path,
         limit: usize,
+        (stop, deadline): (&CancellationToken, Option<Instant>),
     ) -> Result<Self> {
         ensure!(
             (1..=super::files::CATALOG_BYTES).contains(&limit),
@@ -216,6 +229,11 @@ impl Process {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        ensure!(!stop.is_cancelled(), "child launch cancelled");
+        ensure!(
+            deadline.is_none_or(|end| Instant::now() < end),
+            "child launch deadline exceeded"
+        );
         let mut child = command.spawn().context("cannot start pinned child")?;
         let pid = child.id().context("child PID missing")?;
         let stdin = child.stdin.take();
@@ -225,12 +243,14 @@ impl Process {
             limit,
             "stdout",
             fault.clone(),
+            stop.clone(),
         );
         let err = capture(
             child.stderr.take().context("child stderr missing")?,
             limit,
             "stderr",
             fault.clone(),
+            stop.clone(),
         );
         Ok(Self {
             child,
@@ -257,7 +277,17 @@ impl Process {
         };
         self.shutdown(reason, cleanup).await
     }
-    pub async fn shutdown(mut self, reason: &str, cleanup: Duration) -> Result<Evidence> {
+    pub async fn shutdown(self, reason: &str, cleanup: Duration) -> Result<Evidence> {
+        self.shutdown_with_writer(reason, cleanup, std::io::stderr())
+            .await
+    }
+
+    async fn shutdown_with_writer(
+        mut self,
+        reason: &str,
+        cleanup: Duration,
+        mut writer: impl std::io::Write,
+    ) -> Result<Evidence> {
         ensure!(
             !cleanup.is_zero() && cleanup <= Duration::from_secs(86400),
             "invalid child cleanup deadline"
@@ -266,6 +296,7 @@ impl Process {
         let eof_requested = self.stdin.take().is_some();
         let started = Instant::now();
         let deadline = started + cleanup;
+        let mut diagnostics = Vec::new();
         let mut forced = false;
         let status = match tokio::time::timeout_at(deadline, self.child.wait()).await {
             Ok(status) => status?,
@@ -277,13 +308,21 @@ impl Process {
                     Ok(None) => ("running", None, None),
                     Err(error) => ("wait_error", None, error.raw_os_error()),
                 };
-                eprintln!(
+                diagnostics.push(format!(
                     "child cleanup deadline exceeded; terminating owned child; accepted work must remain uncertain; pid={} elapsed_ms={} cleanup_ms={} eof_requested={eof_requested} child_state={child_state} observed_exit_code={observed_exit_code:?} os_error={os_error:?}",
-                    self.pid, started.elapsed().as_millis(), cleanup.as_millis()
-                );
+                    self.pid,
+                    started.elapsed().as_millis(),
+                    cleanup.as_millis()
+                ));
                 for (label, (output, task)) in ["stdout", "stderr"].into_iter().zip(&self.output) {
-                    eprintln!("child cleanup snapshot: pid={} stream={label} {}", self.pid,
-                        output_diagnostic(&output.lock().expect("capture lock"), task.is_finished()));
+                    diagnostics.push(format!(
+                        "child cleanup snapshot: pid={} stream={label} {}",
+                        self.pid,
+                        output_diagnostic(
+                            &output.lock().expect("capture lock"),
+                            task.is_finished()
+                        )
+                    ));
                 }
                 forced = true;
                 self.child.start_kill()?;
@@ -296,15 +335,27 @@ impl Process {
             match tokio::time::timeout_at(deadline, &mut *task).await {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
-                    eprintln!("child output collector failed; evidence is incomplete; pid={} stream={label} cancelled={} panicked={}", self.pid, error.is_cancelled(), error.is_panic());
+                    diagnostics.push(format!(
+                        "child output collector failed; evidence is incomplete; pid={} stream={label} cancelled={} panicked={}",
+                        self.pid,
+                        error.is_cancelled(),
+                        error.is_panic()
+                    ));
                     output.lock().expect("capture lock").read_error = true;
                 }
                 Err(_) => {
-                    eprintln!(
+                    diagnostics.push(format!(
                         "child output pipe remained open at cleanup deadline; evidence is incomplete; pid={} stream={label} elapsed_ms={} cleanup_ms={} child_success={} exit_code={:?} forced_kill={forced} {}",
-                        self.pid, started.elapsed().as_millis(), cleanup.as_millis(), status.success(), status.code(),
-                        output_diagnostic(&output.lock().expect("capture lock"), task.is_finished())
-                    );
+                        self.pid,
+                        started.elapsed().as_millis(),
+                        cleanup.as_millis(),
+                        status.success(),
+                        status.code(),
+                        output_diagnostic(
+                            &output.lock().expect("capture lock"),
+                            task.is_finished()
+                        )
+                    ));
                     output.lock().expect("capture lock").pipe_incomplete = true;
                     task.abort();
                 }
@@ -312,6 +363,9 @@ impl Process {
         }
         let stdout = self.output[0].0.lock().expect("capture lock").clone();
         let stderr = self.output[1].0.lock().expect("capture lock").clone();
+        for message in diagnostics {
+            write_diagnostic(&mut writer, message);
+        }
         Ok(Evidence {
             pid: self.pid,
             exit_code: status.code(),
@@ -338,6 +392,7 @@ fn capture<R: AsyncRead + Unpin + Send + 'static>(
     limit: usize,
     label: &'static str,
     fault: CancellationToken,
+    stop: CancellationToken,
 ) -> (Arc<Mutex<Output>>, JoinHandle<()>) {
     let output = Arc::new(Mutex::new(Output::default()));
     let saved = output.clone();
@@ -352,17 +407,26 @@ fn capture<R: AsyncRead + Unpin + Send + 'static>(
                     state.bytes.extend_from_slice(&buffer[..keep]);
                     if keep < n && !state.limit_exceeded {
                         state.limit_exceeded = true;
-                        eprintln!(
-                            "child {label} exceeded configured {limit}-byte capture limit; output is incomplete; stopping child"
+                        drop(state);
+                        cancel_with_diagnostic(
+                            &stop,
+                            Some(&fault),
+                            std::io::stderr(),
+                            format_args!(
+                                "child {label} exceeded configured {limit}-byte capture limit. Output is incomplete. Stopping child"
+                            ),
                         );
-                        fault.cancel();
                     }
                     // Continue draining after visible failure until shutdown closes the child.
                 }
                 Err(_) => {
                     saved.lock().expect("capture lock").read_error = true;
-                    eprintln!("child {label} capture failed; output evidence is incomplete");
-                    fault.cancel();
+                    cancel_with_diagnostic(
+                        &stop,
+                        Some(&fault),
+                        std::io::stderr(),
+                        format_args!("child {label} capture failed. Output evidence is incomplete"),
+                    );
                     break;
                 }
             }
@@ -374,6 +438,49 @@ fn capture<R: AsyncRead + Unpin + Send + 'static>(
 mod tests {
     use super::*;
     #[test]
+    fn failed_diagnostic_cannot_prevent_stop_or_fault() {
+        struct Broken<'a>(&'a CancellationToken, Option<&'a CancellationToken>, bool);
+        impl std::io::Write for Broken<'_> {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                assert!(self.0.is_cancelled());
+                assert!(self.1.is_none_or(CancellationToken::is_cancelled));
+                self.2 = true;
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        for fault in [None, Some(CancellationToken::new())] {
+            let stop = CancellationToken::new();
+            let mut broken = Broken(&stop, fault.as_ref(), false);
+            cancel_with_diagnostic(&stop, fault.as_ref(), &mut broken, format_args!("fixture"));
+            assert!(broken.2);
+        }
+    }
+    #[tokio::test]
+    async fn cancelled_or_expired_launch_never_starts_the_child() {
+        let dir = tempfile::tempdir().unwrap();
+        for cancel in [false, true] {
+            let stop = CancellationToken::new();
+            if cancel {
+                stop.cancel();
+            }
+            let deadline = (!cancel).then(Instant::now);
+            let child = Process::launch_confined(
+                Path::new("/bin/sh"),
+                &["-c".into(), "touch unexpected".into()],
+                &BTreeMap::new(),
+                dir.path(),
+                1024,
+                None,
+                (&stop, deadline),
+            );
+            assert!(child.is_err());
+            assert!(!dir.path().join("unexpected").exists());
+        }
+    }
+    #[test]
     fn cleanup_diagnostics_include_metadata_without_child_prose() {
         let output = Output {
             bytes: b"private-child-output".to_vec(),
@@ -381,8 +488,10 @@ mod tests {
             read_error: true,
             pipe_incomplete: false,
         };
-        assert_eq!(output_diagnostic(&output, false),
-            "captured_bytes=20 limit_exceeded=true read_error=true pipe_incomplete=false collector_finished=false");
+        assert_eq!(
+            output_diagnostic(&output, false),
+            "captured_bytes=20 limit_exceeded=true read_error=true pipe_incomplete=false collector_finished=false"
+        );
     }
     async fn shell(script: &str, limit: usize, timeout: Duration) -> Evidence {
         let dir = tempfile::tempdir().unwrap();
@@ -392,6 +501,7 @@ mod tests {
             &BTreeMap::new(),
             dir.path(),
             limit,
+            (&CancellationToken::new(), None),
         )
         .unwrap();
         child
@@ -419,6 +529,36 @@ mod tests {
         assert!(!e.valid_output());
     }
     #[tokio::test]
+    async fn forced_cleanup_survives_broken_diagnostics() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let child = Process::launch(
+            Path::new("/bin/sleep"),
+            &["5".into()],
+            &BTreeMap::new(),
+            dir.path(),
+            128,
+            (&CancellationToken::new(), None),
+        )?;
+        struct Broken(Arc<Mutex<Output>>, bool);
+        impl std::io::Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                assert!(self.0.try_lock().is_ok());
+                self.1 = true;
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut writer = Broken(child.output[0].0.clone(), false);
+        let evidence = child
+            .shutdown_with_writer("deadline", Duration::from_millis(50), &mut writer)
+            .await?;
+        assert!(writer.1 && evidence.forced_kill && !evidence.success);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn deadline_and_inherited_output_pipes_cannot_hang_supervision() {
         let e = shell("exec /bin/sleep 5", 128, Duration::from_millis(20)).await;
         assert!(e.forced_kill);
@@ -438,6 +578,7 @@ mod tests {
             &BTreeMap::new(),
             dir.path(),
             1024,
+            (&CancellationToken::new(), None),
         )
         .unwrap();
         let mut slot = ProcessSlot::new(process);
