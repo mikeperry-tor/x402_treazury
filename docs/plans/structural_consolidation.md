@@ -1,8 +1,8 @@
 # Pre-merge structural consolidation
 
 **Status** - In progress on `structural_consolidation`, branched from
-`deadcode_pruning` at `508f97c8`. Slices A and B passed integration
-review. The next phase is C1.
+`deadcode_pruning` at `508f97c8`. Slices A, B and C passed integration
+review. The next phase is D1.
 
 The starting baseline for this plan is
 `5b6b64381bc6a501bb15076782f183b22d32c867` (following retirement of the dead
@@ -58,10 +58,10 @@ handoff.
 | [B1](#b1-typed-payment-error-model-and-method-retry-policy) | Typed `ExchangeError`, single `MethodRetryPolicy`, relay pre-check | `61c6dd9a` | Clippy, compatibility, 1766 library and 179 integration passes. Final relay phase tests passed 205 cases | Reviewed phase and charge risk, attribution, signer fallback, refresh, warnings and relay advancement | Done |
 | [B2](#b2-unified-single-pass-challenge-to-offer-pipeline) | Single challenge-to-offer pipeline for static and managed payers | `09ce6a21` | Clippy, compatibility, 208 library and 356 integration passes before the final amount and pin tests in IB | Reviewed signing domains, original offers, extension forwarding, receipt Unicode, native amounts and padded observations | Done |
 | IB | Integration boundary B (B1 through B2) | `09ce6a21` | Static, Clippy, 32 compatibility, 1775 library and 473 integration passes in `target/structural-ib-final-*` | Consolidation and combined reviews passed. Tree matched `2568bc9d` after autosquash | Done |
-| [C1](#c1-store-identity-snapshots-and-single-parse-wallet-cli) | `StoreSnapshot` with singleton `instance` and `wallet_cli` `ConfigTier` | Pending | Static, Clippy, store integrity, wallet CLI, and sync tests | Pending | Pending |
-| [C2](#c2-discovery-candidate-sum-type-and-unified-validation) | `Candidate` sum type and shared listener record validation | Pending | Static, Clippy, discovery import, restore, and inspect tests | Pending | Pending |
-| [C3](#c3-rotation-store-disposition-and-ownership-consolidation) | Shared disposition CTE helper, operation-scoped health, self-keyed `ChainView` | Pending | Static, Clippy, rotation store, expiry, and lifecycle tests | Pending | Pending |
-| IC | Integration boundary C (C1 through C3) | Pending | Static, Clippy, compat, proving, lifecycle, codec, complexity | Pre-squash and post-squash | Pending |
+| [C1](#c1-store-identity-snapshots-and-single-parse-wallet-cli) | `StoreSnapshot` with singleton `instance` and `wallet_cli` `ConfigTier` | `4e5885b1` | Clippy, 32 compatibility, 581 library and 459 integration passes | Reviewed identity modes, keyed evidence, retry bindings and key errors | Done |
+| [C2](#c2-discovery-candidate-sum-type-and-unified-validation) | `Candidate` sum type and shared listener record validation | `83b4fa53` | Clippy, 241 library and 110 integration passes before the path fix in IC | Reviewed tombstones, aliases and schema reference disclosure in inspection and MCP results | Done |
+| [C3](#c3-rotation-store-disposition-and-ownership-consolidation) | Shared disposition CTE helper, operation-scoped health, self-keyed `ChainView` | `842e2683` | Clippy, 585 library, 415 integration and 92 lifecycle passes | Reviewed legacy schema 23, late confirmations, archived callbacks, rekeyed balances and diagnostic isolation | Done |
+| IC | Integration boundary C (C1 through C3) | `842e2683` | Static, Clippy, 32 compatibility, 450 library, 393 integration, 19 proving, 92 lifecycle and one codec pass in `target/structural-ic-verified-*` | Reviewed rejection of empty treasury paths before resolution. Tree matched `bb103110` after autosquash. Combined review passed | Done |
 | [D1](#d1-shared-qualification-contract-and-host-predicate) | Shared `QualificationContract`, `HostPolicy::allows_address`, env list | Pending | Static, Clippy, `integration_preparation` planning and prep tests | Pending | Pending |
 | [D2](#d2-typed-qualification-events-and-lifecycle-snapshots) | Typed `QualificationEvent` and `QualificationState` with archive adapter | Pending | Static, Clippy, qualification and runner lifecycle tests | Pending | Pending |
 | [D3](#d3-deterministic-event-projection-and-controller-split) | `QualificationProjection`, atomic transaction gating, `Controller::start` split | Pending | Static, Clippy, rotation, restart, dependency, and complexity | Pending | Pending |
@@ -73,18 +73,20 @@ handoff.
 
 #### Open findings and next action
 
-- **Next action** - Implement C1. Design review covered schema 23 migration,
-  snapshot identity, missing key files and recovery authority. Preserve
-  generated wallet bindings and reject malformed network or funding settings.
+- **Next action** - Implement D1. Design review covered typed qualification
+  settings, host and environment policy, owned Tor supervision and preserving
+  offline archive access.
+- **C1** - Runtime reporting uses the serialized owner's connection. Clarify
+  the snapshot comment when editing the store in D2.
 - **B1** - Payment and relay decisions share typed exchange facts.
   Original diagnostics and acquisition errors retain internal `anyhow`
   values to preserve source details. This differs from the edge-only target.
 - **B2** - Correct the stale comment in `src/strict_json.rs` when next
   editing that module. The SDK receives bounded terms and the final v2
   payload restores the original selected offer.
-- **Validation** - macOS offline checks covered 532 Rust files with no
+- **Validation** - macOS offline checks covered 534 Rust files with no
   complexity exclusions or new warnings against the plan baseline. Revisit
-  three warnings against main in D2 through D4. Linux, Docker consensus and
+  two runner warnings against main in D3 and D4. Linux, Docker consensus and
   live qualification remain unverified.
 - **D2** - Payment, offer and help checks currently trust SQLite field
   matches for application claims. Require the shared decoder to reject
