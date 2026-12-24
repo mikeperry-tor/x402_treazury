@@ -137,8 +137,10 @@ async fn generated_name_builds_once_under_the_final_name_and_keeps_failure_atomi
     };
     record.id = Uuid::new_v4().to_string();
     record.candidate.name = "api-example-com".into();
-    record.candidate.spec_url = "https://api.example.com/third.json".into();
-    record.candidate.selection.include_tools = vec!["dyn_api-example-com__read".into()];
+    record
+        .candidate
+        .set_url("https://api.example.com/third.json".into());
+    record.candidate.selection_mut().include_tools = vec!["dyn_api-example-com__read".into()];
     record.built = None;
     let before = m.catalog.read();
     assert!(

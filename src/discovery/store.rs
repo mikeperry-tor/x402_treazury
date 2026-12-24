@@ -155,7 +155,7 @@ impl Store {
             validate_saved_record(id, r)?;
             ensure!(r.revision > 0, "corrupt source revision");
             ensure!(
-                r.removed || super::hash(r.document.as_bytes()) == r.hash,
+                r.removed() || super::hash(r.document.as_bytes()) == r.hash,
                 "corrupt source document hash"
             );
         }
@@ -194,17 +194,37 @@ fn validate_saved_record(id: &str, record: &Record) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn inspect_for_listener(
+    path: &Path,
+    owner: &str,
+    listener: &super::ListenerConfig,
+) -> Result<serde_json::Value> {
+    inspect_saved(path, MAX_REGISTRY_STATE_BYTES, Some((owner, listener)))
+}
+
+#[cfg(test)]
 pub fn inspect(path: &Path) -> Result<serde_json::Value> {
     inspect_with_limit(path, MAX_REGISTRY_STATE_BYTES)
 }
 
+#[cfg(test)]
 fn inspect_with_limit(path: &Path, max_bytes: usize) -> Result<serde_json::Value> {
+    inspect_saved(path, max_bytes, None)
+}
+
+type Endpoint<'a> = (&'a str, &'a super::ListenerConfig);
+
+fn inspect_saved(
+    path: &Path,
+    max_bytes: usize,
+    endpoint: Option<Endpoint<'_>>,
+) -> Result<serde_json::Value> {
     let path = parent_normalized(path)?;
     sqlite::inspect(
         &path,
         ExistingDirNoAcl,
         &sqlite::sibling(&path, ".owner.lock"),
-        |db| inspect_connection(db, max_bytes),
+        |db| inspect_connection(db, max_bytes, endpoint),
     )
 }
 
@@ -228,7 +248,11 @@ fn read_document(db: &Connection, limit: usize) -> Result<Option<String>> {
         .optional()?)
 }
 
-fn inspect_connection(db: &Connection, max_bytes: usize) -> Result<serde_json::Value> {
+fn inspect_connection(
+    db: &Connection,
+    max_bytes: usize,
+    endpoint: Option<Endpoint<'_>>,
+) -> Result<serde_json::Value> {
     let version: u32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     ensure!(version == 1, "unsupported source registry version");
     let data = read_document(db, max_bytes)?;
@@ -248,7 +272,9 @@ fn inspect_connection(db: &Connection, max_bytes: usize) -> Result<serde_json::V
     for (id, raw) in state.records {
         // Keep unknown settings opaque and omit untrusted document and error text.
         let source = match crate::config_io::parse_json::<Record>(raw.get().as_bytes()) {
-            Ok(record) if validate_saved_record(&id, &record).is_ok() => inspect_source(&record),
+            Ok(record) if validate_saved_record(&id, &record).is_ok() => {
+                inspect_source(&record, endpoint)
+            }
             _ => serde_json::json!({
                 "id": uuid::Uuid::parse_str(&id).ok().map(|_| id),
                 "tools": null,
@@ -260,17 +286,16 @@ fn inspect_connection(db: &Connection, max_bytes: usize) -> Result<serde_json::V
     Ok(serde_json::json!({"generation":state.generation,"sources":sources}))
 }
 
-fn inspect_source(record: &Record) -> serde_json::Value {
-    let mut source = serde_json::json!({"id":record.id,"name":record.candidate.name,"owner":record.owner,"revision":record.revision,"targets":record.targets,"disabled":record.disabled,"removed":record.removed,"spec_hash":record.hash});
-    if let Some(provider) = &record.candidate.provider {
-        source["provider_id"] = serde_json::json!(provider.id);
-        source["schema"] = serde_json::json!({"kind": if record.candidate.remote_spec().is_some() { "remote" } else { "bundled" }, "reference": provider.settings.spec});
-    }
-    if record.removed {
+fn inspect_source(record: &Record, endpoint: Option<Endpoint<'_>>) -> serde_json::Value {
+    let mut source = serde_json::json!({"id":record.id,"name":record.candidate.name,"owner":record.owner,"revision":record.revision,"targets":record.targets,"disabled":record.disabled,"removed":record.removed(),"spec_hash":record.hash});
+    if record.removed() && endpoint.is_none_or(|(owner, _)| record.owner == owner) {
         source["tools"] = serde_json::json!([]);
         return source;
     }
     let tools = (|| -> Result<_> {
+        if let Some((owner, listener)) = endpoint {
+            record.validate_for_listener(owner, listener)?;
+        }
         ensure!(
             record.format == super::FORMAT,
             "unsupported saved source format"
@@ -279,10 +304,11 @@ fn inspect_source(record: &Record) -> serde_json::Value {
             super::hash(record.document.as_bytes()) == record.hash,
             "corrupt source document hash"
         );
-        super::import::saved_tools(&record.candidate, record.document.as_bytes())
+        super::import::build(&record.candidate, record.document.as_bytes())
     })();
     match tools {
         Ok(built) => {
+            record.describe_provider(&mut source);
             source["omitted_operations"] = serde_json::json!(built.issues);
             source["tools"] = built.tools.into_iter().map(|tool| serde_json::json!({"name":tool.name,"method":tool.method,"path":tool.path})).collect();
         }
@@ -354,7 +380,7 @@ mod tests {
             built: None,
             id: uuid::Uuid::from_u128(number).to_string(),
             owner: "toolbox".into(),
-            candidate: serde_json::from_value(json!({"name":name,"spec_url":"https://offline.invalid/openapi.json","lifetime":"persistent"})).unwrap(),
+            candidate: serde_json::from_value(json!({"name":name,"spec_url":"https://api.example.com/openapi.json","lifetime":"persistent"})).unwrap(),
             targets: vec!["toolbox".into()],
             revision: 1,
             hash: super::super::hash(document.as_bytes()),
@@ -362,7 +388,6 @@ mod tests {
             format: super::super::FORMAT,
             accepted_at: 1,
             updated_at: 1,
-            removed: false,
             disabled: None,
         }
     }
@@ -372,7 +397,7 @@ mod tests {
         let directory = crate::private_fs::tempdir().unwrap();
         let path = directory.path().join("registry.sqlite");
         let mut store = Store::open(&path, &[]).unwrap();
-        let document = json!({"openapi":"3.0.3","paths":{"/read":{"get":{}}}});
+        let document = json!({"openapi":"3.0.3","servers":[{"url":"https://api.example.com"}],"paths":{"/read":{"get":{}}}});
         let saved = record(1, "oversized", &document);
         let state = State {
             generation: 1,
@@ -501,7 +526,7 @@ mod tests {
         let directory = crate::private_fs::tempdir().unwrap();
         let path = directory.path().join("registry.sqlite");
         let store = Store::open(&path, &[]).unwrap();
-        let document = json!({"openapi":"3.0.3","paths":{"/read":{"get":{}}}});
+        let document = json!({"openapi":"3.0.3","servers":[{"url":"https://api.example.com"}],"paths":{"/read":{"get":{}}}});
         let good = record(1, "good", &document);
         let bad = record(2, "incompatible", &document);
         for patch in [
@@ -617,19 +642,18 @@ mod tests {
         }});
         let mut selected = record(1, "selected", &document);
         let prefix = "dyn_selected_";
-        selected.candidate.selection.include = vec!["/api".into()];
-        selected.candidate.selection.tags = vec!["company".into()];
-        selected.candidate.selection.include_tools =
+        selected.candidate.selection_mut().include = vec!["/api".into()];
+        selected.candidate.selection_mut().tags = vec!["company".into()];
+        selected.candidate.selection_mut().include_tools =
             vec![format!("{prefix}_read"), format!("{prefix}_write")];
-        selected.candidate.selection.exclude_tools = vec![format!("{prefix}_write")];
+        selected.candidate.selection_mut().exclude_tools = vec![format!("{prefix}_write")];
         let mut disabled = record(2, "disabled", &document);
-        disabled.candidate.selection.include = vec!["/api".into()];
-        disabled.candidate.selection.tags = vec!["company".into()];
+        disabled.candidate.selection_mut().include = vec!["/api".into()];
+        disabled.candidate.selection_mut().tags = vec!["company".into()];
         disabled.disabled = Some("policy_or_catalog_invalid".into());
         let disabled_prefix = "dyn_disabled_";
         let mut removed = record(3, "removed", &document);
-        removed.removed = true;
-        removed.document.clear();
+        removed.remove();
         let mut invalid = record(4, "invalid_json", &document);
         invalid.document = "{PRIVATE_SCHEMA_SENTINEL".into();
         invalid.hash = super::super::hash(invalid.document.as_bytes());
@@ -642,9 +666,17 @@ mod tests {
             "cyclic",
             &json!({"openapi":"3.0.3","paths":{},"components":{"schemas":{"loop":{"$ref":"#/components/schemas/loop"}}}}),
         );
+        let mut private = record(8, "private", &document);
+        private
+            .candidate
+            .set_url("https://127.0.0.1/PRIVATE_SCHEMA_SENTINEL".into());
+        let mut empty = record(9, "empty", &document);
+        empty.candidate.selection_mut().include_tools = vec!["dyn_empty__absent".into()];
         let state = State {
             generation: 7,
             records: [
+                private,
+                empty,
                 selected.clone(),
                 disabled,
                 removed,
@@ -676,7 +708,7 @@ mod tests {
         let shown = inspect(&path).unwrap();
         assert_eq!(contents(), before);
         assert_eq!(shown["generation"], 7);
-        assert_eq!(shown["sources"].as_array().unwrap().len(), 7);
+        assert_eq!(shown["sources"].as_array().unwrap().len(), 9);
         assert!(!shown.to_string().contains("PRIVATE_SCHEMA_SENTINEL"));
         let source = |name: &str| {
             shown["sources"]
@@ -700,7 +732,14 @@ mod tests {
         assert_eq!(source("disabled")["disabled"], "policy_or_catalog_invalid");
         assert_eq!(source("removed")["tools"], json!([]));
         assert!(source("removed").get("tools_error").is_none());
-        for name in ["invalid_json", "unknown_format", "hash_mismatch", "cyclic"] {
+        for name in [
+            "invalid_json",
+            "unknown_format",
+            "hash_mismatch",
+            "cyclic",
+            "private",
+            "empty",
+        ] {
             assert_eq!(source(name)["tools"], Value::Null);
             assert_eq!(source(name)["tools_error"], "saved_catalog_invalid");
         }

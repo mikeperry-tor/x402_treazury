@@ -136,7 +136,7 @@ fn registered_id(m: &Manager, response: &Value) -> String {
         .records
         .values()
         .find(|record| {
-            !record.removed
+            !record.removed()
                 && record.owner == "writer"
                 && record.candidate.name == response["name"].as_str().unwrap()
         })
@@ -238,7 +238,8 @@ fn imported_and_saved_catalogs_share_post_preference_and_body_routing() {
     doc["paths"]["/read"]["post"] = json!({"requestBody":{"content":{"application/json":{"schema":{"type":"object","properties":{"q":{"type":"string"}}}}}}});
     let bytes = serde_json::to_vec(&doc).unwrap();
     let built = import::build(&c, &bytes).unwrap();
-    let saved = import::saved_tools(&c, &bytes).unwrap();
+    let restored: Candidate = serde_json::from_value(serde_json::to_value(&c).unwrap()).unwrap();
+    let saved = import::build(&restored, &bytes).unwrap();
     assert_eq!(
         serde_json::to_value(&built.tools).unwrap(),
         serde_json::to_value(saved.tools).unwrap()
@@ -313,7 +314,7 @@ fn import_pipeline_preserves_origin_checks_and_validation_before_selection() {
     );
 
     // Invalid operations are rejected even when selection would exclude them.
-    c.selection.include = vec!["/write".into()];
+    c.selection_mut().include = vec!["/write".into()];
     for (node, field, value, error) in [
         (
             "path",
@@ -349,7 +350,7 @@ fn import_pipeline_preserves_origin_checks_and_validation_before_selection() {
     }
     // Selection still restricts the inventory without a per-source quota.
     assert_eq!(build(&c, &spec()).unwrap().tools.len(), 1);
-    c.selection.include.clear();
+    c.selection_mut().include.clear();
     assert_eq!(build(&c, &spec()).unwrap().tools.len(), 2);
 
     let cross_origin = json!({"openapi":"3.0.3", "servers":[{"url":"https://api.example.com"}],
@@ -1258,7 +1259,7 @@ async fn shared_managed_registration_does_not_allocate_or_fund() {
             .state
             .records
             .values()
-            .filter(|r| !r.removed)
+            .filter(|r| !r.removed())
             .count(),
         3
     );
@@ -1297,7 +1298,7 @@ async fn operator_removal_requires_exclusive_ownership_and_allows_readdition() {
     maintain_cli(&config, "writer", &id, false).await.unwrap();
     let m = manager(Some(file)).await;
     assert!(m.catalog.read().views["writer"].is_empty());
-    assert!(m.inner.lock().unwrap().state.records[&id].removed);
+    assert!(m.inner.lock().unwrap().state.records[&id].removed());
     let second = add(&m, "saved").await;
     assert_ne!(id, registered_id(&m, &second));
 }
@@ -1312,7 +1313,9 @@ async fn accepted_add_commits_after_waiter_cancellation() {
     record.id = Uuid::new_v4().to_string();
     record.built = None;
     record.candidate.name = "second".into();
-    record.candidate.spec_url = "https://api.example.com/second.json".into();
+    record
+        .candidate
+        .set_url("https://api.example.com/second.json".into());
     let worker = m.clone();
     let task = tokio::spawn(async move { worker.commit("writer".into(), false, record).await });
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -4011,7 +4014,6 @@ async fn partial_registration_publishes_visible_issues_with_tools_and_restores_t
                 format: FORMAT,
                 accepted_at: epoch(),
                 updated_at: epoch(),
-                removed: false,
                 disabled: None,
             },
         )

@@ -345,7 +345,7 @@ async fn legacy_generic_url_repeat_wins_even_when_curated_source_coexists() {
         .spec
         .clone();
     let mut c: Candidate = serde_json::from_value(candidate("legacy", "process")).unwrap();
-    c.spec_url = url.clone();
+    c.set_url(url.clone());
     let mut legacy_document = netintel_document();
     legacy_document["servers"] = json!([{ "url":"https://api.example.com" }]);
     let doc = legacy_document.to_string();
@@ -365,7 +365,6 @@ async fn legacy_generic_url_repeat_wins_even_when_curated_source_coexists() {
             format: FORMAT,
             accepted_at: epoch(),
             updated_at: epoch(),
-            removed: false,
             disabled: None,
         },
     )

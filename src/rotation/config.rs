@@ -411,6 +411,18 @@ fn empty_path(path: &Path) -> bool {
 fn nonempty_path<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<PathBuf, D::Error> {
     nonempty_string(d).map(PathBuf::from)
 }
+// Joining an empty path to a deployment file's parent would select that
+// directory as treasury state. Preserve all nonempty native path names.
+fn state_directory<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<PathBuf, D::Error> {
+    let path = PathBuf::deserialize(d)?;
+    if empty_path(&path) {
+        return Err(serde::de::Error::custom("empty treasury state directory"));
+    }
+    Ok(path)
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TreasuryConfig {
@@ -421,6 +433,7 @@ pub struct TreasuryConfig {
         skip_serializing_if = "String::is_empty"
     )]
     pub id: String,
+    #[serde(deserialize_with = "state_directory")]
     pub state_dir: PathBuf,
     #[serde(
         default,

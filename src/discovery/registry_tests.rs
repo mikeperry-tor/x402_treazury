@@ -80,7 +80,7 @@ async fn registry_crash_journals_recover_only_after_acceptance() {
         .unwrap()
         .clone();
     let live = serde_json::to_string(&row).unwrap();
-    row.removed = true;
+    row.remove();
     row.owner = "reader".into();
     row.targets = vec![row.owner.clone()];
     let tombstone = serde_json::to_string(&row).unwrap();
@@ -305,7 +305,7 @@ async fn operator_removal_updates_only_the_selected_endpoints_file() {
             .load()
             .unwrap()
             .records[&id]
-            .removed
+            .removed()
     );
     let restored = open(configured).await.unwrap();
     assert!(restored.catalog.read().views["writer"].is_empty());
@@ -326,7 +326,6 @@ fn saved_record(number: u128, name: &str) -> Record {
         format: FORMAT,
         accepted_at: 1,
         updated_at: 1,
-        removed: false,
         disabled: None,
     }
 }
@@ -344,6 +343,73 @@ fn write_records(file: &std::path::Path, records: Vec<Record>) {
 
 fn read_records(file: &std::path::Path) -> State {
     store::Store::open(file, &[]).unwrap().load().unwrap()
+}
+
+#[tokio::test]
+async fn inspection_checks_tombstone_ownership_and_hides_rejected_schema_references() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("writer.sqlite");
+    let config = operator_config(dir.path(), &file);
+    let live = saved_record(1, "active");
+    let mut old = saved_record(2, "active");
+    old.remove();
+    let mut foreign = saved_record(3, "foreign");
+    foreign.owner = "reader".into();
+    foreign.targets = vec!["reader".into()];
+    foreign.remove();
+    let mut invalid = saved_record(4, "invalid");
+    invalid.candidate.source = import::CandidateSource::Bundled {
+        provider: Box::new(AcceptedProvider::new(
+            "fixture",
+            crate::catalog::Config {
+                spec: "https://user:PRIVATE_SCHEMA_SENTINEL@api.example.com/spec".into(),
+                ..Default::default()
+            },
+        )),
+    };
+    write_records(&file, vec![live, old, foreign, invalid]);
+    let before = std::fs::read(&file).unwrap();
+    let report = inspect_registries(&config).await.unwrap();
+    let rows = &report["writer"]["sources"];
+    assert!(!rows[0]["tools"].as_array().unwrap().is_empty());
+    assert_eq!(rows[1]["tools"], json!([]));
+    for index in [2usize, 3] {
+        assert!(rows[index]["tools"].is_null());
+        assert_eq!(rows[index]["tools_error"], "saved_catalog_invalid");
+    }
+    assert!(!rows.to_string().contains("PRIVATE_SCHEMA_SENTINEL"));
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+}
+
+#[tokio::test]
+async fn disabled_provider_repeats_do_not_publish_saved_schema_credentials() {
+    for scheme in ["https", "HTTPS"] {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("writer.sqlite");
+        let mut bad = saved_record(1, "rejected");
+        let mut provider = AcceptedProvider::current("netintel").unwrap();
+        provider.settings.spec =
+            format!("{scheme}://user:PRIVATE_SCHEMA_SENTINEL@api.example.com/spec");
+        bad.candidate.source = import::CandidateSource::Bundled {
+            provider: Box::new(provider),
+        };
+        write_records(&file, vec![bad]);
+        let m = manager(Some(file.clone())).await;
+        let result = m
+            .add_source("writer", json!({"provider_id":"netintel"}))
+            .await
+            .unwrap();
+        assert_eq!(result["status"], "disabled");
+        assert!(result.get("schema").is_none());
+        assert!(!result.to_string().contains("PRIVATE_SCHEMA_SENTINEL"));
+        assert!(
+            !store::inspect(&file)
+                .unwrap()
+                .to_string()
+                .contains("PRIVATE_SCHEMA_SENTINEL")
+        );
+        assert!(m.fetches.lock().unwrap().is_empty());
+    }
 }
 
 #[tokio::test]
@@ -372,7 +438,7 @@ async fn removal_by_saved_name_handles_disabled_registration_and_preserves_ident
     let removed = &state.records[&id];
     assert_eq!(removed.candidate.name, "Saved_Name");
     assert_eq!(removed.revision, 2);
-    assert!(removed.removed);
+    assert!(removed.removed());
     assert!(removed.document.is_empty());
 }
 
@@ -400,8 +466,9 @@ async fn refresh_by_saved_name_keeps_id_and_replaces_accepted_bundled_contract()
         let mut record = saved_record(1, "saved_local");
         let mut accepted = AcceptedProvider::current(provider.id).unwrap();
         accepted.settings.instructions_text = Some("Previously accepted instructions".into());
-        record.candidate.provider = Some(accepted);
-        record.candidate.spec_url.clear();
+        record.candidate.source = import::CandidateSource::Bundled {
+            provider: Box::new(accepted),
+        };
         record.disabled = Some("explicit_refresh_required".into());
         let id = record.id.clone();
         write_records(&file, vec![record]);
@@ -425,14 +492,13 @@ async fn refresh_by_saved_name_keeps_id_and_replaces_accepted_bundled_contract()
         assert_eq!(refreshed.candidate.name, "saved_local");
         assert_eq!(refreshed.revision, 2);
         assert!(refreshed.disabled.is_none());
-        assert!(!refreshed.removed);
+        assert!(!refreshed.removed());
         assert_eq!(refreshed.document, provider.local_schema.unwrap());
         assert_eq!(refreshed.hash, hash(refreshed.document.as_bytes()));
         assert_eq!(
             refreshed
                 .candidate
-                .provider
-                .as_ref()
+                .provider()
                 .unwrap()
                 .settings
                 .instructions_text,
@@ -454,7 +520,7 @@ async fn remove_all_tombstones_active_and_disabled_sources_and_preserves_sibling
     let mut disabled = saved_record(2, "disabled");
     disabled.disabled = Some("invalid_catalog".into());
     let mut tombstone = saved_record(3, "removed");
-    tombstone.removed = true;
+    tombstone.remove();
     tombstone.document.clear();
     tombstone.revision = 5;
     write_records(&file, vec![active, disabled, tombstone.clone()]);
@@ -478,12 +544,12 @@ async fn remove_all_tombstones_active_and_disabled_sources_and_preserves_sibling
     let state = read_records(&file);
     assert_eq!(state.generation, 8);
     assert_eq!(state.records.len(), 3);
-    assert!(state.records.values().all(|record| record.removed));
+    assert!(state.records.values().all(|record| record.removed()));
     for number in [1, 2] {
         let removed = &state.records[&Uuid::from_u128(number).to_string()];
         assert_eq!(removed.revision, 2);
         assert!(removed.document.is_empty());
-        assert!(removed.candidate.provider.is_none());
+        assert!(removed.candidate.provider().is_none());
     }
     assert_eq!(
         serde_json::to_value(&state.records[&tombstone.id]).unwrap(),
@@ -515,7 +581,7 @@ async fn remove_all_revision_overflow_cannot_persist_partial_tombstones() {
         read_records(&file)
             .records
             .values()
-            .all(|record| !record.removed)
+            .all(|record| !record.removed())
     );
 }
 
@@ -540,8 +606,8 @@ async fn saved_names_must_be_unambiguous_and_live_ids_take_precedence() {
         .await
         .unwrap();
     let state = read_records(&file);
-    assert!(state.records[&first_id].removed);
-    assert!(!state.records[&collision_id].removed);
+    assert!(state.records[&first_id].removed());
+    assert!(!state.records[&collision_id].removed());
     assert_eq!(state.records[&collision_id].revision, 1);
     let before_repeat = std::fs::read(&file).unwrap();
     let error = maintain_cli(&config, "writer", &first_id, false)
@@ -552,7 +618,7 @@ async fn saved_names_must_be_unambiguous_and_live_ids_take_precedence() {
         "{error:#}"
     );
     assert_eq!(std::fs::read(&file).unwrap(), before_repeat);
-    assert!(!read_records(&file).records[&collision_id].removed);
+    assert!(!read_records(&file).records[&collision_id].removed());
 }
 
 #[test]
@@ -690,6 +756,19 @@ async fn mixed_v1_registry_restores_accepted_settings_and_selectors() {
     let id = |n| Uuid::from_u128(n).to_string();
     records[&id(3)]["candidate"]["name"] = "invalid name".into();
     let vector = json!({"generation":17,"records":records});
+    let mut removed_bundle = vector.clone();
+    removed_bundle["records"][id(4)]["candidate"]["spec_url"] = json!("");
+    let restored: State = serde_json::from_value(removed_bundle).unwrap();
+    let tombstone = &restored.records[&id(4)];
+    assert!(tombstone.removed());
+    assert!(tombstone.candidate.remote_spec().is_none());
+    let encoded = serde_json::to_value(tombstone).unwrap();
+    assert!(encoded["candidate"].get("spec_url").is_none());
+    assert_eq!(
+        encoded["candidate"]["selection"]["exclude_tools"],
+        json!(["dyn_removed__write"])
+    );
+    assert!(serde_json::from_value::<Record>(encoded).unwrap().removed());
     let mut invalid = vector.clone();
     invalid["records"][id(1)]["candidate"]["provider"]["settings"]["image_limits"] =
         json!({"unknown":true});
@@ -721,7 +800,7 @@ async fn mixed_v1_registry_restores_accepted_settings_and_selectors() {
                 current.revision,
                 &current.owner,
                 &current.targets,
-                current.removed,
+                current.removed(),
                 &current.disabled
             ),
             (
@@ -729,12 +808,12 @@ async fn mixed_v1_registry_restores_accepted_settings_and_selectors() {
                 r.revision,
                 &r.owner,
                 &r.targets,
-                r.removed,
+                r.removed(),
                 &r.disabled
             )
         );
     }
-    let settings = &saved[&id(1)].candidate.provider.as_ref().unwrap().settings;
+    let settings = &saved[&id(1)].candidate.provider().unwrap().settings;
     assert_eq!(settings.recommended_tools, ["fixture_read"]);
     assert!(!settings.use_recommended_tools);
 }
@@ -745,8 +824,10 @@ async fn saved_selection_survives_sibling_registration_and_reopen() {
     let path = dir.path().join("writer.sqlite");
     let configured = with_registry(listeners(), Some(path.clone()));
     let mut first = saved_record(1, "first");
-    first.candidate.spec_url = "https://api.example.com/first.json".into();
-    first.candidate.selection.exclude_tools = vec!["dyn_first__write".into()];
+    first
+        .candidate
+        .set_url("https://api.example.com/first.json".into());
+    first.candidate.selection_mut().exclude_tools = vec!["dyn_first__write".into()];
     let id = first.id.clone();
     write_records(&path, vec![first]);
     let manager = open(configured.clone()).await.unwrap();

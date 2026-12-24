@@ -70,23 +70,28 @@ async fn streamed_import_limits_partial_chunks_and_slow_download() {
 #[test]
 fn public_spec_and_base_origins_are_independent() {
     let mut c: Candidate = serde_json::from_value(candidate("origins", "process")).unwrap();
-    c.spec_url = "https://spec.example.com:8443/spec".into();
+    c.set_url("https://spec.example.com:8443/spec".into());
     let mut doc = spec();
     assert!(import::build(&c, &serde_json::to_vec(&doc).unwrap()).is_ok());
-    c.provider = Some(crate::discovery::curated::AcceptedProvider::new(
+    let mut provider = crate::discovery::curated::AcceptedProvider::new(
         "fixture",
         crate::catalog::Config {
-            spec: c.spec_url.clone(),
+            spec: c.remote_spec().unwrap().into(),
             base_url: Some("https://other.example.com".into()),
             ..Default::default()
         },
-    ));
-    assert!(import::build(&c, &serde_json::to_vec(&doc).unwrap()).is_ok());
-    let mut provider = c.provider.take().unwrap();
+    );
+    let mut bundled = c.clone();
+    bundled.source = import::CandidateSource::Bundled {
+        provider: Box::new(provider.clone()),
+    };
+    assert!(import::build(&bundled, &serde_json::to_vec(&doc).unwrap()).is_ok());
     doc["servers"] = json!([{"url":"https://other.example.com"}]);
     assert!(import::build(&c, &serde_json::to_vec(&doc).unwrap()).is_ok());
     provider.settings.base_url = Some("https://127.0.0.1".into());
-    c.provider = Some(provider);
+    c.source = import::CandidateSource::Bundled {
+        provider: Box::new(provider),
+    };
     assert!(import::build(&c, &serde_json::to_vec(&doc).unwrap()).is_err());
 }
 
@@ -198,7 +203,7 @@ fn generated_schema_limit_warns_without_logging_document_content() {
 #[test]
 fn operation_count_limit_warns_even_when_selection_excludes_operations() {
     let mut c: Candidate = serde_json::from_value(candidate("operations", "process")).unwrap();
-    c.selection.include = vec!["/read".into()];
+    c.selection_mut().include = vec!["/read".into()];
     let mut doc = spec();
     for index in 0..10_000 {
         doc["paths"][format!("/excluded-{index}")] = json!({"get":{}});
@@ -486,7 +491,7 @@ async fn reserved_source_delimiter_warns_for_add_inspection_and_restore() {
     );
     let c: Candidate = serde_json::from_value(candidate("PRIVATE__LABEL", "process")).unwrap();
     let logs = capture_limit_logs(|| {
-        assert!(import::saved_tools(&c, &serde_json::to_vec(&spec()).unwrap()).is_err());
+        assert!(import::build(&c, &serde_json::to_vec(&spec()).unwrap()).is_err());
     });
     assert!(
         logs.contains("WARN") && logs.contains("source_name_contains_reserved_double_underscore"),
