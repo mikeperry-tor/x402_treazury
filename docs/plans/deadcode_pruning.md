@@ -2,7 +2,7 @@
 
 **Status** - Implementation, I3b and the fixes from whole-branch review
 are complete on `deadcode_pruning`. Offline validation and independent
-review cover the branch through `50faa7ce`. Checkpoint F awaits user
+review cover the branch through `c24fd705`. Checkpoint F awaits user
 review. Cleanup C remains pending.
 The audit and implementation baseline is
 `46a550b5520437b80c9b6f2a02d9409ac59d32cb`.
@@ -66,24 +66,42 @@ Update the table in place after each boundary or at handoff.
 | I3a | Pause: pre-squash cross-LLM fixup review (W0 through Q) | `f2aa121e` | I3 checks below | Local and manual reviews complete | Done |
 | I3 Store | Preserve confirmation over stale expiry | `a8478dbe` | Reorg, observation, retirement and scan demand | Clean | Done |
 | I3b | Pause: post-squash cross-LLM clean-branch review (W0 through Q) | `73f438fa..a8478dbe` | I3 checks below, W3 amended during F | Manual findings addressed, clean review passed | Done |
-| F | Whole branch and user review | `46a550b5..50faa7ce` | Ordered checks and focused regressions below | Independent review complete, user confirmation pending | In progress |
-| F final review | Reject conflicting v1 copies and refresh settlement before the next round | `83760150`, `e067adf5` | Both payers, settlement scope and restart | Clean | Done |
-| F dependencies | Require verified debit for paid prerequisites at readiness and reservation | `50faa7ce` | Unused, partial, verified and unsigned cases | Clean | Done |
+| F | Whole branch and user review | `46a550b5..c24fd705` | Ordered checks and focused regressions below | Independent review complete, user confirmation pending | In progress |
+| F first review | Preserve payment, registry and wallet identity checks | `0dad424f..2e19ce9a` | Payment, journal, balance and status tests | Clean | Done |
+| F follow-up | Handle concurrent qualification journal removal | `8b69feda` | Static, Clippy, compatibility, qualification, and integration preparation | Clean | Done |
+| F private-fs | Share private storage validation across qualification and runner | `52a386fa` | Registry, cache, inspection, and evidence tests | Independent review complete | Done |
+| F payment and cache | Check retry evidence and retain SQLite locks | `95174b15`, `f11497a2` | Retry and concurrent open tests | Clean | Done |
+| F follow-up | Review signing and frozen qualification inputs | `f11497a2..8d626adb`, `353644cd..26d44705` | Full `make check` at `9f1bfbc4` | Clean | Done |
+| F preflight | Reject incompatible qualification settings before registration | `2d8a27b5` | Clippy, compatibility and integration preparation | Clean | Done |
+| F templates and tooling | Review Zcash defaults, CI, test grouping and analyzer scope | `75a06d15..b5c12481` | Test inventory and checks below | Clean | Done |
 | F sources | Stop paid fallback on structural rejection and reject duplicate registry IDs | `1123738b`, `4a0b4463` | Origin, relay, journal and WAL tests | Clean | Done |
 | F qualification | Preserve refill capacity, reopen funded pools and audit the routed destination | `be2aefb1`, `58a3e7d9`, `db72defa` | Presets, permit ownership and Tor evidence | Clean | Done |
 | F evidence | Track delayed allocation, require a generation advance and order each round | `32d11866`, `86a77f6e`, `9b8f220b`, `c4a00701` | Lifecycle, rotation and restart tests | Clean | Done |
 | F wallets | Pause redundant reads, test damaged refund evidence and preserve v2 offers | `34076a46`, `07f01ec5`, `9c2f40c3` | Reserve release, synthetic rebroadcast and both payer paths | Clean | Done |
-| F follow-up | Handle concurrent qualification journal removal | `8b69feda` | Static, Clippy, compatibility, qualification, and integration preparation | Clean | Done |
-| F private-fs | Share private storage validation across qualification and runner | `52a386fa` | Registry, cache, inspection, and evidence tests | Independent review complete | Done |
-| F follow-up | Review signing and frozen qualification inputs | `1fda1ced`, `8d626adb`, `353644cd..26d44705` | Full `make check` at `9f1bfbc4` | Clean | Done |
-| F preflight | Reject incompatible qualification settings before registration | `2d8a27b5` | Clippy, compatibility and integration preparation | Clean | Done |
+| F final review | Reject conflicting v1 copies and refresh settlement before the next round | `83760150`, `e067adf5` | Both payers, settlement scope and restart | Clean | Done |
+| F dependencies | Require verified debit for paid prerequisites at readiness and reservation | `50faa7ce` | Unused, partial, verified and unsigned cases | Clean | Done |
+| F local access | Redact TOML errors and keep local wallet access independent of serving | `a66d194a`, `6962e4f7` | CLI errors, state identity and backup | Clean | Done |
+| F registry paths | Reject shared registries and normalize sidecar paths before refresh | `1d8b2ea9`, `bafce9f6` | Paid refresh and SQLite aliases | Clean | Done |
+| F signing | Check static USDC domains, classify managed relay failures and remove dead test branches | `6c9d3ffd`, `83e31757`, `7ce3e00f` | Signature recovery, relay traversal and journal entries | Clean | Done |
+| F readiness | Check paid caps, prerequisite scenarios, help mode and execution limits | `bcdb2f6a`, `43eb7ca3`, `dcf54570`, `4bbdbfdf` | Planning, reservation and evidence boundaries | Clean | Done |
+| F fee evidence | Distinguish challenges, signed admissions and verified spending | `7afa75bd` | Fee and report composition tests | Clean | Done |
+| F path and error handling | Reject nested registry paths and omit TOML values in runner diagnostics | `153c44c1`, `52ccad35` | Paid refresh and malformed manifests | Clean | Done |
+| F execution checks | Require a positive budget for paid runs and verify numeric Host compatibility | `817bea3a`, `3eaafff5` | Paid and unsigned plans, IPv4, IPv6 and ports | Clean | Done |
+| F independent phases | Correct balance guidance and skip only phases with unmet prerequisites | `ebbab48a`, `e32db4f4` | Plan, lifecycle, restart and reservation tests | Clean | Done |
+| F CLI and run authority | Redact invalid environment entries and check remaining API budget before starting | `42d4d543`, `6b6b3379` | CLI errors and consecutive runs | Clean | Done |
+| F guide scope | Explain filesystem identity limits and qualification metadata | `c24fd705` | Guide and link checks | Clean | Done |
 | C | Move remaining work and remove plan | - | Pending | Cleanup and combined | Pending |
 
 #### Open findings and next action
 
-- **Next action** - Wait for user review of F before cleanup C. The
-  findings recorded at `40e921f9` have separate commits and offline
-  regression coverage. No material findings remain open.
+- **Next action** - Wait for user review of F before cleanup C. No
+  material findings remain open. During C, update the references to
+  R1 and checkpoint F in the [analyzer plan](complexity_analyzer_update.md).
+- **Registry paths** - [Endpoint isolation](../agent-sources.md#configuration-and-authority)
+  covers normalized paths and existing file identities. For missing files,
+  case variants on case-insensitive volumes can still alias. Use distinct
+  directories. Unconditional case folding would reject distinct paths on
+  case-sensitive volumes.
 - **Live evidence** - [Two-round acceptance](deferred/live_integration_acceptance.md#1-confirmed-refill-and-two-round-lifecycle)
   still requires a separately authorized run. Offline fixtures cannot
   establish live settlement, Tor routing or service during a real refill.
@@ -94,16 +112,53 @@ Update the table in place after each boundary or at handoff.
   in informational fields can round to the same value. They do not
   determine the amount, payee or timeout. Version 2 retains the original
   accepted offer.
-- **Report wording** - Before removing the plan, reconcile
-  [payment verification](../../tests/live/INTEGRATION.md),
-  [offer capture](../../tests/live/INTEGRATION_REFERENCE.md#offers-and-fees)
-  and the fee report explanation in `tests/live/runner/fees.rs`.
-  An unused attempt can have proof of expiry without a debit.
-  Capture records each challenge and can include a normalized v1 body
-  offer. Managed signing precedes the admission record. These wording
-  issues do not affect dependency decisions.
 
 #### F review summary
+
+- **Whole branch through `c24fd705`** - Independent reviews covered the
+  net diff from `46a550b5`, the earlier findings, dependent plans and
+  the standalone fixes since `9c670833`. Focused reviews traced CLI and
+  registry access, payment and relay attempts, wallet recovery, catalog
+  and provider behavior, qualification, tests and CI. One simplification
+  removed unreachable payment test branches. The default tests caught
+  missing diagnostic categories and stale network requirements in
+  wallet tests. The local squash folded nine fixups into four commits.
+  The trees at `f2400d60` and `c24fd705` match.
+- **Dependency deadlines** - The third review found that a paid success
+  without a seller receipt could consume a phase deadline and
+  abort unrelated work. The user authorized one more fix and review.
+  When run time remains, an expired dependency wait skips its phase.
+  Final observation and round settlement retain their deadlines. The
+  regression reproduced the abort in `target/f-audit-timeout-red.log`.
+  The eight tests in `target/f-audit-timegreen.log` passed, including
+  the pending charge, skipped lifecycle and later independent call.
+- **Offline validation** - On macOS with Rust and Cargo 1.100.1,
+  `make check-static COMPLEXITY_BASE_REF=46a550b5`,
+  `make check-clippy check-compat` and `make check-default-remaining`
+  ran at `73938afd` (`target/f-audit-finalstatic.log` and
+  `target/f-audit-complete.log`). An old treasury sync test expected
+  unrelated settings to block local addresses. The updated tests compare
+  saved addresses with sync and check online recovery separately.
+  At `5e279ca3`, static checks and Clippy passed, followed by
+  `make test CARGO_ARGS='--test treasury_sync --examples' TEST_ARGS='--test-threads=8'`
+  and `make check-proving check-lifecycle check-codec`
+  (`target/f-audit-remaining.log`). After the test and runner changes,
+  static checks, Clippy and compatibility tests passed at `a4c6f1cc`.
+  `make test` with eight threads covered the library, `treasury_sync`,
+  `cli_contracts` and `integration_preparation` again
+  (`target/f-audit-authorized.log`). At `f2400d60`, the wallet test
+  disables timestamped tracing when comparing CLI failures. Static
+  checks, Clippy and the 49 CLI tests passed again
+  (`target/f-audit-cli-precision.log`). The continuation totals were
+  117 Python tests, 10 analyzer tests, 2,534 default tests including 32
+  compatibility tests (46 ignored) and 112 optimized `zcash-testutils`
+  tests (one ignored). Checks omitted coverage measurement, Linux CI, Docker
+  consensus, live Tor, release builds and funded operations.
+- **Complexity** - Both source sets match the hashes in
+  `target/complexity-runs/20261224T020904Z-be878252`. The branch has
+  527 Rust files and 13,637 callable spaces with no exclusions.
+  The four warnings for `unsigned_stage`, `read`, `run_inner` and
+  `Controller::start` retain the dispositions below.
 
 - **Results through `50faa7ce`** - Independent design, commit and fixup
   reviews covered source recovery, payment admission, wallet observation
@@ -142,9 +197,10 @@ Update the table in place after each boundary or at handoff.
 - **Complexity** - `target/complexity-runs/20261224T011917Z-bcff6181` covers
   527 Rust files and 13,592 callable spaces with no exclusions. The
   three dispositions below still apply. `Controller::start` rose from
-  40 to 42 cyclomatic. It checks dispatch eligibility and dependencies
-  before refreshing the previous round, then reads the report before
-  requesting a new baseline. Moving the wait to the phase loop would
+  40 to 42 cyclomatic at that revision. At `c24fd705` it measures 41.
+  The phase loop checks dependencies. The controller checks dispatch
+  eligibility, refreshes the previous round and then reads the report
+  before requesting a new baseline. Moving the wait to the phase loop would
   repeat eligibility checks or wait on completed and partial rounds.
   `wait_evidence` owns observation, cancellation and the existing
   deadline. The orchestration tests cover ordering and no dispatch
