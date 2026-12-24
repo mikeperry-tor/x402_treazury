@@ -72,6 +72,8 @@ target/release/examples/live_integration authorize-registry \
   counts, reserve sizes, and spendable ZEC.
 - Each paid case needs a managed wallet with a positive, finite
   `max_api_payment_usdc` and a reservation at least as large as that cap.
+  A run with paid cases needs a positive `total_test_budget_usdc`.
+  The sum of reservations can exceed this running budget.
 - Existing charges and liabilities cannot be erased by reauthorizing. See
   [authorization details](INTEGRATION_REFERENCE.md#registry-authorization-and-preparation).
 

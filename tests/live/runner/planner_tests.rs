@@ -385,6 +385,19 @@ fn planner_phase_state_and_scenario_errors_keep_order() {
     );
 }
 #[test]
+fn planner_requires_a_positive_run_budget_only_for_paid_cases() {
+    let (mut paid, config, _, _) = planner_scenario("smoke");
+    paid.limits.total_test_budget_usdc = "0.00".into();
+    assert!(planner::build(&paid, &config).is_err());
+    paid.limits.total_test_budget_usdc = "0.000001".into();
+    planner::build(&paid, &config).unwrap();
+
+    let (mut unsigned, config, _, _) = planner_scenario("unsigned");
+    unsigned.limits.total_test_budget_usdc = "0".into();
+    planner::build(&unsigned, &config).unwrap();
+}
+
+#[test]
 fn planner_allocation_final_guards_and_sum_overflow_remain_distinct() {
     let cfg = config();
     let mut m = manifest();

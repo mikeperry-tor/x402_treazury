@@ -94,6 +94,10 @@ pub fn build(m: &Manifest, config: &Value) -> Result<Plan> {
     );
     let only_unsigned = m.cases.iter().all(|c| c.unsigned);
     ensure!(
+        only_unsigned || ceiling > 0,
+        "paid cases require a positive total_test_budget_usdc"
+    );
+    ensure!(
         !only_unsigned
             || (m.start.mode == StartMode::FundedPools && m.start.pools.is_empty() && jobs == 0),
         "unsigned suite must not initialize or select managed pools"
