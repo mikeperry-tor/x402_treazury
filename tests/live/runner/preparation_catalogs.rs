@@ -96,6 +96,35 @@ impl CatalogPins {
         x402_treazury::qualification::read_prepared(&self.directory.join(name), digest, limit)
     }
 }
+// Mirror rmcp's private host_is_allowed for the numeric HTTP URL used by
+// the runner. URL serialization omits port 80, even when explicitly set.
+fn validate_listener(listener: x402_treazury::deployment::ListenerConfig) -> Result<()> {
+    use axum::http::uri::Authority;
+    use rmcp::transport::streamable_http_server::StreamableHttpServerConfig;
+
+    let listen = listener.listen;
+    ensure!(
+        listen.ip().is_loopback() && listen.port() != 0,
+        "prepared listeners require fixed literal loopback addresses"
+    );
+    let hosts = listener
+        .allowed_hosts
+        .unwrap_or_else(|| StreamableHttpServerConfig::default().allowed_hosts);
+    let ip = listen.ip().to_string();
+    let port = (listen.port() != 80).then_some(listen.port());
+    ensure!(
+        listener.disable_host_check || hosts.is_empty() || hosts.iter().any(|entry| {
+            let Ok(authority) = entry.parse::<Authority>() else {
+                return entry == &ip;
+            };
+            authority.host().trim_matches(['[', ']']) == ip
+                && (authority.port_u16().is_none() || authority.port_u16() == port)
+        }),
+        "listener Host policy excludes the runner's numeric loopback address"
+    );
+    Ok(())
+}
+
 fn execution_contract(m: &Manifest, config: &Value, confined: bool) -> Result<()> {
     ensure!(
         m.limits.result_bytes <= files::DOCUMENT_BYTES,
@@ -141,6 +170,7 @@ fn execution_contract(m: &Manifest, config: &Value, confined: bool) -> Result<()
                 && server["raw_url_calls"] != true,
             "qualification refuses provider management and raw URL calls"
         );
+        validate_listener(x402_treazury::deployment::ListenerConfig::deserialize(server)?)?;
     }
     if managed {
         let relay = Option::<Policy>::deserialize(&config["relay_fallback"])?;
@@ -419,12 +449,6 @@ pub async fn collect_catalogs_confined(
         config.servers.values().all(|s| !x402_treazury::discovery::policy::EndpointPolicy::from(s).any()),
         "qualification refuses provider management and raw URL calls"
     );
-    for listener in config.servers.values() {
-        ensure!(
-            listener.listen.ip().is_loopback() && listener.listen.port() != 0,
-            "prepared listeners require fixed literal loopback addresses"
-        );
-    }
     if let Some(profile) = profile {
         save("client.sb".into(), profile.as_bytes())?;
     }
@@ -525,6 +549,7 @@ mod execution_contract_tests {
         }
         let mode = if managed { "zcash_rotation" } else { "static" };
         let disabled = json!({
+            "listen":"127.0.0.1:8765",
             "provider_management_local":false, "provider_management_remote":false,
             "raw_url_calls":false, "swap_control":null
         });
@@ -571,6 +596,31 @@ mod execution_contract_tests {
         execution_contract(&unsigned, &keyless, false).unwrap();
         config["relay_fallback"]["provider_metadata"] = json!(false);
         execution_contract(&m, &config, false).unwrap();
+    }
+
+    #[test]
+    fn listener_must_accept_the_runners_numeric_host() {
+        let (m, mut config) = inputs(true);
+        for (listen, hosts, disabled, accepted) in [
+            ("127.0.0.1:8765", json!(["localhost"]), false, false),
+            ("127.0.0.1:8765", json!(["127.0.0.1:8764"]), false, false),
+            ("127.0.0.1:8765", json!(["127.0.0.1:8765"]), false, true),
+            ("127.0.0.1:80", json!(["127.0.0.1:80"]), false, false),
+            ("127.0.0.2:8765", Value::Null, false, false),
+            ("127.0.0.2:8765", Value::Null, true, true),
+            ("127.0.0.2:8765", json!([]), false, true),
+            ("127.0.0.2:8765", json!(["127.0.0.2"]), false, true),
+            ("[::1]:8765", Value::Null, false, true),
+            ("[::1]:8765", json!(["[::1]:8765"]), false, true),
+            ("[::1]:8765", json!(["[::1]:8764"]), false, false),
+            ("127.0.0.1:0", Value::Null, false, false),
+            ("0.0.0.0:8765", Value::Null, true, false),
+        ] {
+            config["servers"]["other"] = json!({
+                "listen":listen, "allowed_hosts":hosts, "disable_host_check":disabled
+            });
+            assert_eq!(execution_contract(&m, &config, false).is_ok(), accepted, "{listen} {hosts}");
+        }
     }
 
     #[test]

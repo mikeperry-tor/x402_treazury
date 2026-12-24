@@ -74,6 +74,9 @@ target/release/examples/live_integration authorize-registry \
   `max_api_payment_usdc` and a reservation at least as large as that cap.
   A run with paid cases needs a positive `total_test_budget_usdc`.
   The sum of reservations can exceed this running budget.
+- Bind each authenticated listener to a fixed loopback port. The runner
+  connects to the numeric address. If you set `allowed_hosts`, include
+  that IP or the matching authority. HTTP omits the default port 80.
 - Existing charges and liabilities cannot be erased by reauthorizing. See
   [authorization details](INTEGRATION_REFERENCE.md#registry-authorization-and-preparation).
 
