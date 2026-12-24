@@ -6,7 +6,6 @@ use std::path::PathBuf;
 use x402_treazury::qualification::Binding;
 
 pub(super) struct Launcher<'a> {
-    pub binary: &'a Path,
     pub directory: &'a Path,
     pub frozen: &'a Path,
     pub environment: &'a BTreeMap<String, String>,
@@ -24,6 +23,7 @@ pub(super) struct Session {
 pub(super) struct Application<'a> {
     launcher: Launcher<'a>,
     pub current: Session,
+    pub bundle: crate::preparation::VerifiedBundle,
     completed: Vec<Value>,
 }
 impl<'a> Application<'a> {
@@ -31,10 +31,13 @@ impl<'a> Application<'a> {
         launcher: Launcher<'a>,
         registry: &Registry,
         manifest: &Manifest,
+        bundle: crate::preparation::VerifiedBundle,
+        window: (&CancellationToken, Instant),
     ) -> Result<Self> {
-        let current = launcher.launch(registry, manifest, None)?;
+        let current = launcher.launch(registry, manifest, None, &bundle, window)?;
         Ok(Self {
             launcher,
+            bundle,
             current,
             completed: Vec::new(),
         })
@@ -42,13 +45,8 @@ impl<'a> Application<'a> {
     pub(super) fn running(&mut self) -> Result<&mut Process> {
         self.current.child.running()
     }
-    pub(super) fn config(&self) -> Result<MetaConfig> {
-        let bytes = x402_treazury::qualification::read_prepared(
-            self.launcher.frozen,
-            &self.current.binding.config_sha256,
-            files::DOCUMENT_BYTES,
-        )?;
-        Ok(x402_treazury::config_io::parse_toml(std::str::from_utf8(&bytes)?)?)
+    pub(super) fn config(&self) -> std::sync::Arc<MetaConfig> {
+        self.bundle.config.clone()
     }
     pub(super) async fn close(
         &mut self,
@@ -92,7 +90,12 @@ impl<'a> Application<'a> {
         self.current.closed = Some(closed.clone());
         Ok(closed)
     }
-    pub(super) fn reopen(&mut self, registry: &Registry, manifest: &Manifest) -> Result<()> {
+    pub(super) fn reopen(
+        &mut self,
+        registry: &Registry,
+        manifest: &Manifest,
+        window: (&CancellationToken, Instant),
+    ) -> Result<()> {
         let closed = self
             .current
             .closed
@@ -106,15 +109,13 @@ impl<'a> Application<'a> {
             self.completed.len() < manifest.phases.len(),
             "application restarts exceed declared phase bound"
         );
-        let pins = registry.pins(&manifest.run_id)?;
-        let catalogs = pins
-            .catalogs
-            .as_ref()
-            .context("restart catalog pins missing")?;
-        catalogs.verify(manifest, &pins)?;
-        let next = self
-            .launcher
-            .launch(registry, manifest, Some(&self.current.binding))?;
+        let next = self.launcher.launch(
+            registry,
+            manifest,
+            Some(&self.current.binding),
+            &self.bundle,
+            window,
+        )?;
         self.completed.push(closed.clone());
         self.current = next;
         Ok(())
@@ -153,6 +154,8 @@ impl Launcher<'_> {
         registry: &Registry,
         manifest: &Manifest,
         previous: Option<&Binding>,
+        bundle: &crate::preparation::VerifiedBundle,
+        window: (&CancellationToken, Instant),
     ) -> Result<Session> {
         ensure!(
             now()? < self.expires_at,
@@ -172,9 +175,13 @@ impl Launcher<'_> {
                 .context("session name missing")?
                 .to_str()
                 .context("session name must be UTF8")?,
-            files::hash_private(self.frozen)?,
+            bundle.config_digest.clone(),
             self.expires_at,
         )?;
+        ensure!(
+            binding.pin_digest == bundle.pins_digest,
+            "application pins changed"
+        );
         if let Some(previous) = previous {
             unchanged_authority(previous, &binding)?;
         }
@@ -194,8 +201,13 @@ impl Launcher<'_> {
             "total_test_budget_usdc":manifest.limits.total_test_budget_usdc}),
             now()?,
         )?;
+        let (binary, _) = bundle.binary.checked_for(window)?;
+        ensure!(
+            now()? < self.expires_at,
+            "application authority expired before launch"
+        );
         let process = Process::launch_confined(
-            self.binary,
+            binary,
             &self.arguments(&binding_file),
             self.environment,
             self.directory,
@@ -264,7 +276,6 @@ mod tests {
         for managed in [false, true] {
             for new_funding in [false, true] {
                 let launcher = Launcher {
-                    binary: Path::new("app"),
                     directory: Path::new("private"),
                     frozen: Path::new("frozen.toml"),
                     environment: &environment,

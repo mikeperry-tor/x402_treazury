@@ -31,7 +31,7 @@ pub async fn collect(manifest: &Manifest, state: &Path) -> Result<Inputs> {
     let revision = git(repo, &["rev-parse", "HEAD"])?;
     let dirty = git(repo, &["status", "--porcelain", "--untracked-files=normal"])?;
     let pins = Pins {
-        binary_sha256: files::hash_file(&manifest.binary)?,
+        binary_sha256: files::Executable::load(&manifest.binary)?.digest,
         cargo_lock_sha256: files::hash_file(&repo.join("Cargo.lock"))?,
         source_revision: String::from_utf8(revision)?.trim().to_owned(),
         source_dirty: !dirty.is_empty(),
@@ -70,4 +70,4 @@ fn git(repo: &Path, args: &[&str]) -> Result<Vec<u8>> {
 
 #[path = "preparation_catalogs.rs"]
 mod catalogs;
-pub use catalogs::{CatalogPins, collect_catalogs, collect_catalogs_confined};
+pub use catalogs::{VerifiedBundle,CatalogPins, collect_catalogs, collect_catalogs_confined};

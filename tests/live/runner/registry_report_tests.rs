@@ -14,7 +14,7 @@ fn report_install_catalogs(f: &mut Fixture) {
             "frozen-snapshot.json",
             serde_json::to_vec(&snapshot).unwrap(),
         ),
-        ("deployment.toml", b"synthetic".to_vec()),
+        ("deployment.toml", b"version = 1\n[servers]\n".to_vec()),
         ("build.json", b"{}".to_vec()),
     ] {
         files::create_file(&directory.join(name))
@@ -319,6 +319,11 @@ fn report_composition_application_and_debit_failures_remain_nonfatal() {
                 json!([{"http_status":null,"scope":"rotation_0","state":"incomplete"}]);
         }
         assert_eq!(r.report(Some("test_run"), 10).unwrap(), expected);
+        r.seed_observation("test_run", "application_session", &json!({"session":"scope"}), 10).unwrap();
+        let scope = r.network_evidence("test_run").unwrap();
+        let events = scope["runtime_events"].as_array().unwrap();
+        assert_eq!(events.len(), if kind == "application_claim" { 2 } else { 1 });
+        assert_eq!(events.last().unwrap()["detail"]["session"], "scope");
     }
 }
 #[test]

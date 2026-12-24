@@ -38,8 +38,7 @@ impl Tor {
         // before launch so persistent data and control files keep their identity.
         let evidence_path = evidence.canonicalize()?;
         let evidence = evidence_path.as_path();
-        let binary_path = binary.canonicalize()?;
-        let binary = binary_path.as_path();
+        let executable = files::Executable::load(binary)?;
         if !data.try_exists()? {
             files::create_dir(data)?;
         }
@@ -51,8 +50,10 @@ impl Tor {
             files::create_file(&lock)?.sync_all()?;
         }
         let ownership = files::lock(&lock)?;
+        let checked = executable.checked()?;
+        ensure!(!stop.is_cancelled(), "Tor launch cancelled");
         let version = Process::launch(
-            binary,
+            checked,
             &["--version".into()],
             &BTreeMap::new(),
             evidence,
@@ -74,7 +75,7 @@ impl Tor {
         );
         files::publish(
             &evidence.join("tor-binary.sha256"),
-            files::hash_file(binary)?.as_bytes(),
+            executable.digest.as_bytes(),
         )?;
         let config = evidence.join("torrc");
         files::publish(
@@ -133,8 +134,10 @@ impl Tor {
             "--Log".into(),
             "notice stdout".into(),
         ];
+        let checked = executable.checked()?;
+        ensure!(!stop.is_cancelled(), "Tor launch cancelled");
         let mut process = Process::launch(
-            binary,
+            checked,
             &args,
             &BTreeMap::new(),
             evidence,
@@ -193,7 +196,9 @@ impl Tor {
         );
         let events = events?;
         let bytes = files::read_private(&evidence.join("tor-events.log"))?;
-        let observed = events.iter().flat_map(|line| line.as_bytes().iter().chain(b"\n"));
+        let observed = events
+            .iter()
+            .flat_map(|line| line.as_bytes().iter().chain(b"\n"));
         ensure!(
             bytes.iter().eq(observed),
             "retained Tor log differs from observed control events"
@@ -434,9 +439,10 @@ exec {} --exact tor::owned::tests::fake_tor --ignored --nocapture
             // The owned listener is closed, and the next instance can reuse the data/port.
             let probe = tokio::net::TcpListener::bind(socks).await.unwrap();
             drop(probe);
-            let result: serde_json::Value =
-                serde_json::from_slice(&files::read_private(&evidence.join("tor.process.json")).unwrap())
-                    .unwrap();
+            let result: serde_json::Value = serde_json::from_slice(
+                &files::read_private(&evidence.join("tor.process.json")).unwrap(),
+            )
+            .unwrap();
             assert_eq!(result["forced_kill"], false);
             assert_eq!(result["success"], true);
         }
@@ -463,9 +469,10 @@ exec {} --exact tor::owned::tests::fake_tor --ignored --nocapture
         assert!(result.err().unwrap().to_string().contains("cancelled"));
         let probe = tokio::net::TcpListener::bind(socks).await.unwrap();
         drop(probe);
-        let result: serde_json::Value =
-            serde_json::from_slice(&files::read_private(&evidence.join("tor.process.json")).unwrap())
-                .unwrap();
+        let result: serde_json::Value = serde_json::from_slice(
+            &files::read_private(&evidence.join("tor.process.json")).unwrap(),
+        )
+        .unwrap();
         assert_eq!(result["forced_kill"], false);
         assert_eq!(result["valid_output"], true);
     }

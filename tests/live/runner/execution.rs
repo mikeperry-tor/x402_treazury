@@ -32,27 +32,25 @@ fn now() -> Result<i64> {
 
 #[cfg(test)]
 pub async fn run(state: &Path, run: &str) -> Result<u8> {
-    run_inner(state, run, None, false).await
+    run_with_funding(state,run,false).await
 }
 pub async fn run_with_funding(state: &Path, run: &str, allow: bool) -> Result<u8> {
-    run_inner(state, run, None, allow).await
+    let mut registry=Registry::open(state,false)?;
+    let signals=crate::process::StopSignals::install()?;
+    run_inner(&mut registry,run,None,allow,signals.stop.clone()).await
 }
-pub async fn run_owned_with_funding(
-    state: &Path,
-    run: &str,
-    runtime: &mut crate::tor::session::Runtime,
-    allow: bool,
-) -> Result<u8> {
-    run_inner(state, run, Some(runtime), allow).await
+pub async fn run_owned_with_funding(registry:&mut Registry,run:&str,runtime:&mut crate::tor::session::Runtime,bundle:crate::preparation::VerifiedBundle,allow:bool)->Result<u8>{
+    let stop=runtime.stop.clone();
+    run_inner(registry,run,Some((runtime,bundle)),allow,stop).await
 }
-
 async fn run_inner(
-    state: &Path,
-    run: &str,
-    mut runtime: Option<&mut crate::tor::session::Runtime>,
-    allow_funding: bool,
-) -> Result<u8> {
-    let mut registry = Registry::open(state, false)?;
+    registry:&mut Registry,
+    run:&str,
+    owned:Option<(&mut crate::tor::session::Runtime,crate::preparation::VerifiedBundle)>,
+    allow_funding:bool,
+    stop:CancellationToken,
+)->Result<u8>{
+    let (mut runtime,prepared)=owned.unzip();
     registry.require_unstarted(run)?;
     let manifest = registry.manifest(run)?;
     ensure!(
@@ -71,7 +69,11 @@ async fn run_inner(
         .as_ref()
         .context("run requires complete prepare artifacts")?;
     eprintln!("qualification verifying frozen catalog and executable provenance before serving");
-    catalogs.verify(&manifest, &pins)?;
+    let bundle=match prepared{
+        Some(bundle)=>bundle,
+        None=>catalogs.verify(&manifest,&pins)?,
+    };
+    ensure!(bundle.pins_digest==files::hash(serde_json::to_vec(&pins)?),"execution pins changed");
     let profile = runtime.as_ref().map(|r| r.profile.clone());
     if let Some(profile) = &profile {
         ensure!(
@@ -92,12 +94,10 @@ async fn run_inner(
         eprintln!(
             "no untouched cases in an open execution window; no child started; prior work remains observation-only"
         );
-        return summarize(&registry, &manifest);
+        return summarize(registry, &manifest);
     }
     let frozen = catalogs.directory.join("deployment.toml");
-    let config: MetaConfig = x402_treazury::config_io::parse_toml(std::str::from_utf8(
-        &catalogs.read("deployment.toml", files::DOCUMENT_BYTES)?,
-    )?)?;
+    let config=bundle.config.clone();
     let end = registry.begin_execution(run, now()?)?;
     let seconds = end
         .checked_sub(now()?)
@@ -106,6 +106,73 @@ async fn run_inner(
     let deadline = Instant::now() + Duration::from_secs(seconds as u64);
     let new_funding = funding_enabled(&manifest, &config, allow_funding)?;
     let mut environment = BTreeMap::new();
+    let clients=listener_clients(&manifest,&config,&mut environment)?;
+    if managed {
+        managed_environment(&config, &mut environment, |name| std::env::var(name).ok())?;
+    }
+    let launcher = session::Launcher {
+        directory: &catalogs.directory,
+        frozen: &frozen,
+        environment: &environment,
+        profile: profile.as_deref(),
+        managed,
+        new_funding,
+        expires_at: end,
+    };
+    let mut application=session::Application::start(launcher,registry,&manifest,bundle,(&stop,deadline))?;
+    let faults = runtime
+        .as_ref()
+        .map(|r| r.faults())
+        .transpose()?
+        .unwrap_or_else(|| [CancellationToken::new(), CancellationToken::new()]);
+    let outcome = tokio::select! {
+        result = execute(registry, &manifest, &clients, &mut application, deadline, &stop, &mut runtime) => result,
+        _ = stop.cancelled() => Err(anyhow::anyhow!("qualification cancelled; accepted calls remain reserved")),
+        _ = faults[0].cancelled() => Err(anyhow::anyhow!("owned Tor output evidence failed; stopping dispatch")),
+        _ = faults[1].cancelled() => Err(anyhow::anyhow!("owned Tor control observer failed; stopping dispatch")),
+    };
+    eprintln!(
+        "qualification stopping: draining the supervised application deliberately; accepted work and durable reservations are preserved"
+    );
+    application
+        .close(
+            registry,
+            &manifest,
+            &config,
+            if outcome.is_ok() {
+                "cases_finished"
+            } else {
+                "execution_failure"
+            },
+        )
+        .await?;
+    let sessions = application.summaries();
+    let complete = !sessions.is_empty() && sessions.iter().all(|s| s["complete"] == true);
+    let cover = cover_report::combine(&sessions);
+    let cover_value = cover
+        .as_ref()
+        .cloned()
+        .unwrap_or_else(|_| json!({"status":"invalid_or_incomplete","sessions":sessions}));
+    let application_evidence = registry.application_evidence(run);
+    if managed && complete && application_evidence.is_ok() {
+        registry.observe_settlement(run, true)?;
+        registry.capture_accounting(run, &application.current.binding.session, now()?)?;
+    }
+    crate::publish_result(registry,run,now()?,&application.current.directory,cover_value,application_evidence.as_ref().ok())?;
+    ensure!(
+        complete,
+        "child did not finish with complete evidence; see private process record"
+    );
+    application_evidence?;
+    cover_report::require_samples(&cover?)?;
+    if let Err(error) = outcome {
+        eprintln!("qualification incomplete: {error:#}");
+        crate::print_run(registry,run,now()?)?;
+        return Ok(3);
+    }
+    summarize(registry, &manifest)
+}
+fn listener_clients(manifest:&Manifest,config:&MetaConfig,environment:&mut BTreeMap<String,String>)->Result<BTreeMap<String,mcp::Client>>{
     let mut clients = BTreeMap::new();
     let local = NetworkContext::new(NetworkPolicy::default())?;
     for (name, listener) in &config.servers {
@@ -132,94 +199,7 @@ async fn run_inner(
             },
         );
     }
-    if managed {
-        managed_environment(&config, &mut environment, |name| std::env::var(name).ok())?;
-    }
-    let launcher = session::Launcher {
-        binary: &manifest.binary,
-        directory: &catalogs.directory,
-        frozen: &frozen,
-        environment: &environment,
-        profile: profile.as_deref(),
-        managed,
-        new_funding,
-        expires_at: end,
-    };
-    let mut application = session::Application::start(launcher, &registry, &manifest)?;
-    let stop = runtime
-        .as_ref()
-        .map_or_else(CancellationToken::new, |r| r.stop.clone());
-    let signals = tokio::spawn(signal_stop(stop.clone()));
-    let faults = runtime
-        .as_ref()
-        .map(|r| r.faults())
-        .transpose()?
-        .unwrap_or_else(|| [CancellationToken::new(), CancellationToken::new()]);
-    let outcome = tokio::select! {
-        result = execute(&mut registry, &manifest, &clients, &mut application, deadline, &stop, &mut runtime) => result,
-        _ = stop.cancelled() => Err(anyhow::anyhow!("qualification cancelled; accepted calls remain reserved")),
-        _ = faults[0].cancelled() => Err(anyhow::anyhow!("owned Tor output evidence failed; stopping dispatch")),
-        _ = faults[1].cancelled() => Err(anyhow::anyhow!("owned Tor control observer failed; stopping dispatch")),
-    };
-    signals.abort();
-    eprintln!(
-        "qualification stopping: draining the supervised application deliberately; accepted work and durable reservations are preserved"
-    );
-    application
-        .close(
-            &registry,
-            &manifest,
-            &config,
-            if outcome.is_ok() {
-                "cases_finished"
-            } else {
-                "execution_failure"
-            },
-        )
-        .await?;
-    let sessions = application.summaries();
-    let complete = !sessions.is_empty() && sessions.iter().all(|s| s["complete"] == true);
-    let cover = cover_report::combine(&sessions);
-    let cover_value = cover
-        .as_ref()
-        .cloned()
-        .unwrap_or_else(|_| json!({"status":"invalid_or_incomplete","sessions":sessions}));
-    let application_evidence = registry.application_evidence(run);
-    if managed && complete && application_evidence.is_ok() {
-        registry.observe_settlement(run, true)?;
-        registry.capture_accounting(run, &application.current.binding.session, now()?)?;
-    }
-    crate::publish_result(&registry,run,now()?,&application.current.directory,cover_value,application_evidence.as_ref().ok())?;
-    ensure!(
-        complete,
-        "child did not finish with complete evidence; see private process record"
-    );
-    application_evidence?;
-    cover_report::require_samples(&cover?)?;
-    if let Err(error) = outcome {
-        eprintln!("qualification incomplete: {error:#}");
-        crate::print_run(&registry,run,now()?)?;
-        return Ok(3);
-    }
-    summarize(&registry, &manifest)
-}
-async fn signal_stop(stop: CancellationToken) {
-    #[cfg(unix)]
-    {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut term) => {
-                tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
-            }
-            Err(_) => {
-                let _ = tokio::signal::ctrl_c().await;
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
-    stop.cancel();
+    Ok(clients)
 }
 fn summarize(registry: &Registry, m: &Manifest) -> Result<u8> {
     let projection=registry.projection(m,true)?;
@@ -778,13 +758,9 @@ async fn prepare_execution(
     child: &mut session::Application<'_>,
     deadline: Instant,
     stop: &CancellationToken,
-) -> Result<Value> {
-    let pins = registry.pins(&m.run_id)?;
-    let snapshot = pins
-        .catalogs
-        .as_ref()
-        .context("catalog pins missing")?
-        .snapshot("snapshot.json")?;
+)->Result<std::sync::Arc<Value>>{
+    let pins=registry.pins(&m.run_id)?;
+    let snapshot=child.bundle.snapshot.clone();
     ready(
         clients,
         &snapshot,
