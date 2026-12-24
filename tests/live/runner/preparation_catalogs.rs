@@ -471,6 +471,21 @@ mod execution_contract_tests {
     }
 
     #[test]
+    fn only_owned_tor_requires_distinct_ports_across_address_families() {
+        let (mut m, mut config) = inputs(true);
+        config["servers"]["other"]["listen"] = json!("[::1]:8765");
+        execution_contract(&m, &config, false).unwrap();
+        m.network.tor_mode = crate::manifest::TorMode::Owned;
+        m.network.confinement = crate::manifest::Confinement::MacosSandbox;
+        m.network.require_isolation_evidence = true;
+        m.network.tor_binary = Some("fixture".into());
+        config["network"] = json!({"mode":"tor","socks_endpoint":"127.0.0.1:9050"});
+        assert!(execution_contract(&m, &config, true).is_err());
+        config["servers"]["other"]["listen"] = json!("[::1]:8766");
+        execution_contract(&m, &config, true).unwrap();
+    }
+
+    #[test]
     fn preparation_respects_execution_document_limit() {
         let (mut m, config) = inputs(true);
         m.limits.result_bytes = files::DOCUMENT_BYTES;

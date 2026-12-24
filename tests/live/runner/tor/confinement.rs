@@ -2,23 +2,13 @@
 use crate::{files, process::Process};
 use anyhow::{Context, Result, ensure};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     path::Path,
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
 pub fn profile(socks: u16, mcp: &[u16]) -> Result<String> {
-    ensure!(
-        socks != 0 && mcp.iter().all(|p| *p != 0),
-        "confinement ports must be nonzero"
-    );
-    let mut seen = BTreeSet::from([socks]);
-    for port in mcp {
-        ensure!(
-            seen.insert(*port),
-            "confinement SOCKS/MCP ports must be distinct"
-        );
-    }
+    x402_treazury::qualification::contract::confinement_ports(socks, mcp.iter().copied())?;
     let mut result = format!(
         "(version 1)\n(allow default)\n(deny network*)\n(allow network-outbound (remote tcp \"localhost:{socks}\"))\n"
     );

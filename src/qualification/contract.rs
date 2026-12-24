@@ -235,11 +235,26 @@ impl QualificationContract {
     }
 }
 
+pub fn confinement_ports(socks: u16, listeners: impl IntoIterator<Item = u16>) -> Result<()> {
+    let mut seen = std::collections::BTreeSet::new();
+    for port in std::iter::once(socks).chain(listeners) {
+        ensure!(port != 0, "confinement ports must be nonzero");
+        ensure!(
+            seen.insert(port),
+            "confinement SOCKS/MCP ports must be distinct"
+        );
+    }
+    Ok(())
+}
+
 fn validate_listeners(
     servers: &BTreeMap<String, ListenerConfig>,
     socks: Option<SocketAddr>,
 ) -> Result<()> {
     ensure!(!servers.is_empty(), "missing servers");
+    if let Some(socks) = socks {
+        confinement_ports(socks.port(), servers.values().map(|s| s.listen.port()))?;
+    }
     for server in servers.values() {
         ensure!(
             server.auth,
@@ -257,10 +272,6 @@ fn validate_listeners(
         ensure!(
             listen.ip().is_loopback() && listen.port() != 0,
             "prepared listeners require fixed literal loopback addresses"
-        );
-        ensure!(
-            socks.is_none_or(|s| s.port() != listen.port()),
-            "owned SOCKS and MCP ports must differ"
         );
         ensure!(
             HostPolicy::new(server.allowed_hosts.clone(), server.disable_host_check)?
@@ -337,5 +348,34 @@ impl QualificationContract {
     pub fn validate_pins(snapshot: &serde_json::Value, inputs: &QualificationInputs) -> Result<()> {
         let pins: ResolvedDeployment = crate::config_io::decode_json(snapshot)?;
         Self::check(&pins, inputs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bound_manifest_preserves_mode_and_requires_the_reviewed_child() {
+        let mut manifest: serde_json::Value = toml::from_str(include_str!(
+            "../../tests/live/integration/short.example.toml"
+        ))
+        .unwrap();
+        assert!(QualificationInputs::from_binding(&manifest, false, true).is_err());
+        let inputs = QualificationInputs::from_binding(&manifest, true, true).unwrap();
+        assert!(!inputs.unsigned && !inputs.outage);
+        inputs.validate_mode().unwrap();
+        assert!(
+            QualificationInputs::from_binding(&manifest, true, false)
+                .unwrap()
+                .validate_mode()
+                .is_err()
+        );
+        manifest["phases"][0]["scenario"]["kind"] = serde_json::json!("tor_outage");
+        assert!(
+            QualificationInputs::from_binding(&manifest, true, true)
+                .unwrap()
+                .validate_mode()
+                .is_err()
+        );
     }
 }
