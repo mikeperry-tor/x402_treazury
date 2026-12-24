@@ -104,21 +104,18 @@ pub(crate) fn round_baseline<'a>(
 }
 pub(crate) type PassedRounds = std::collections::BTreeMap<(String, usize), u64>;
 
-pub(crate) fn report(
+use crate::registry::decisions::{Assessment, Section, Status};
+use crate::registry::projection::CaseRow;
+pub(crate) fn assess(
     registry: &Registry,
     m: &Manifest,
-    report: &Value,
+    events: &[Value],
+    cases: &[CaseRow],
     proofs: &std::collections::BTreeMap<String, Value>,
-) -> Result<(Value, PassedRounds)> {
+) -> Result<(Section, PassedRounds)> {
     let mut passed = PassedRounds::new();
-    let events = report["runtime_events"]
-        .as_array()
-        .context("runtime events missing")?;
-    let cases = report["cases"]
-        .as_array()
-        .context("rotation cases missing")?;
     let config = registry.pins(&m.run_id)?.resolved_config;
-    let mut results = Vec::new();
+    let mut results = Section::default();
     for phase in &m.phases {
         let (rounds, lifecycle) = match &phase.scenario {
             Scenario::Rotation { rounds, .. } | Scenario::RefillService { rounds, .. } => {
@@ -146,36 +143,60 @@ pub(crate) fn report(
                     }
                     result
                 }
-                None => json!({"status":"incomplete","reason":"rotation not started"}),
+                None => {
+                    Assessment::new(Status::Incomplete, json!({"reason":"rotation not started"}))
+                }
             };
-            result["round"] = json!(index);
+            result.detail["round"] = json!(index);
             round_results.push(result);
         }
         let mut result = if lifecycle {
-            let restart = crate::restart_report::report(events, m, phase)?;
-            json!({"status":if round_results.iter().any(|r| r["rotation_status"] != "passed") || restart["status"] != "passed" {"incomplete"}
-                else if round_results.iter().any(|r| r["status"] == "failed") {"failed"} else {"passed"},
-                "rounds":round_results,"restart":restart})
+            let verified = crate::restart_report::assess(events, m, phase)?;
+            apply_restart(&mut passed, phase, &verified);
+            let restart = verified.evidence;
+            let status = lifecycle_status(&restart, &round_results);
+            Assessment::new(status, json!({"rounds":round_results,"restart":restart}))
         } else {
             round_results
                 .into_iter()
                 .next()
                 .context("rotation round missing")?
         };
-        result["phase"] = json!(phase.id);
-        results.push(result);
+        result.detail["phase"] = json!(phase.id);
+        results.record(&phase.id, result.status);
+        results.rows.push(result);
     }
-    Ok((json!(results), passed))
+    Ok((results, passed))
+}
+pub(crate) fn apply_restart(
+    generations: &mut PassedRounds,
+    phase: &Phase,
+    restart: &crate::restart_report::RestartOutcome,
+) {
+    if !restart.reopened {
+        generations.retain(|(id, _), _| id != &phase.id);
+    }
+}
+fn lifecycle_status(restart: &Assessment, round_results: &[Assessment]) -> Status {
+    if restart.status != Status::Passed
+        || round_results.iter().any(|r| r.status == Status::Incomplete)
+    {
+        Status::Incomplete
+    } else if round_results.iter().any(|r| r.status == Status::Failed) {
+        Status::Failed
+    } else {
+        Status::Passed
+    }
 }
 fn evaluate_round(
     phase: &Phase,
     events: &[Value],
-    cases: &[Value],
+    cases: &[CaseRow],
     start: &Value,
     observation: &Value,
     config: &Value,
     proofs: &std::collections::BTreeMap<String, Value>,
-) -> Result<(Value, Option<u64>)> {
+) -> Result<(Assessment, Option<u64>)> {
     let rounds = match &phase.scenario {
         Scenario::Rotation { rounds, .. }
         | Scenario::RefillService { rounds, .. }
@@ -197,7 +218,10 @@ fn evaluate_round(
         round_event(events, "rotation_promotion", &phase.id, index, rounds.len())?
     else {
         return Ok((
-            json!({"status":"incomplete","reason":"promotion not observed"}),
+            Assessment::new(
+                Status::Incomplete,
+                json!({"reason":"promotion not observed"}),
+            ),
             None,
         ));
     };
@@ -211,7 +235,10 @@ fn evaluate_round(
         .context("rotation pool ID missing")?;
     let Some(original) = replacement_job(boundary, pool, events, round)? else {
         return Ok((
-            json!({"status":"incomplete","reason":"replacement allocation continuity not observed"}),
+            Assessment::new(
+                Status::Incomplete,
+                json!({"reason":"replacement allocation continuity not observed"}),
+            ),
             None,
         ));
     };
@@ -253,7 +280,10 @@ fn evaluate_round(
     )?
     else {
         return Ok((
-            json!({"status":"incomplete","reason":"confirmed refill readiness not observed","pending_service":overlap,"failed_cases":failures,"unresolved_cases":unresolved}),
+            Assessment::new(
+                Status::Incomplete,
+                json!({"reason":"confirmed refill readiness not observed","pending_service":overlap,"failed_cases":failures,"unresolved_cases":unresolved}),
+            ),
             None,
         ));
     };
@@ -261,7 +291,16 @@ fn evaluate_round(
     let unobserved: Vec<_> = service_wallets.difference(&overlap_wallets).collect();
     let passed = unobserved.is_empty() && unresolved.is_empty();
     Ok((
-        json!({"status":if !unobserved.is_empty() || !unresolved.is_empty(){"incomplete"}else if !failures.is_empty(){"failed"}else{"passed"},"failed_cases":failures,"unresolved_cases":unresolved,"rotation_status":if !unobserved.is_empty() || !unresolved.is_empty(){"incomplete"}else{"passed"},"pending_service_status":if !unobserved.is_empty(){"not_observed"}else{"observed"},"pending_service":overlap,"unobserved_service_wallets":unobserved,"replacement_job":job,"generation":generation,"promotion":true,"refill_ready":true,"source_submissions":1}),
+        Assessment::new(
+            if !passed {
+                Status::Incomplete
+            } else if !failures.is_empty() {
+                Status::Failed
+            } else {
+                Status::Passed
+            },
+            json!({"failed_cases":failures,"unresolved_cases":unresolved,"rotation_status":if !unobserved.is_empty() || !unresolved.is_empty(){"incomplete"}else{"passed"},"pending_service_status":if !unobserved.is_empty(){"not_observed"}else{"observed"},"pending_service":overlap,"unobserved_service_wallets":unobserved,"replacement_job":job,"generation":generation,"promotion":true,"refill_ready":true,"source_submissions":1}),
+        ),
         passed.then_some(generation),
     ))
 }
@@ -276,7 +315,19 @@ fn phase_result(
     config: &Value,
     proofs: &std::collections::BTreeMap<String, Value>,
 ) -> Result<Value> {
-    Ok(evaluate_round(phase, events, cases, start, observation, config, proofs)?.0)
+    let cases: Vec<_> = cases
+        .iter()
+        .map(|row| CaseRow {
+            case: row["case"].as_str().unwrap().into(),
+            execution: row["execution"].as_str().unwrap().into(),
+            phase: phase.id.clone(),
+            semantic: row["semantic"].as_str().unwrap_or_default().into(),
+            settlement: row["settlement"].as_str().unwrap_or_default().into(),
+        })
+        .collect();
+    Ok(serde_json::to_value(
+        evaluate_round(phase, events, &cases, start, observation, config, proofs)?.0,
+    )?)
 }
 fn active_wallet(pool: &Value) -> Result<&Value> {
     pool["addresses"]
@@ -426,7 +477,7 @@ struct CaseOutcomes {
 fn case_outcomes(
     round: &RotationRound,
     events: &[Value],
-    cases: &[Value],
+    cases: &[CaseRow],
     observation: &Value,
     config: &Value,
     proofs: &std::collections::BTreeMap<String, Value>,
@@ -442,15 +493,15 @@ fn case_outcomes(
     for id in round.depletion_cases.iter().chain(&round.service_cases) {
         let case = cases
             .iter()
-            .find(|c| c["case"] == *id)
+            .find(|c| c.case == *id)
             .context("phase case missing")?;
-        if case["execution"] == "SKIPPED_TARGET_REACHED" {
+        if case.execution == "SKIPPED_TARGET_REACHED" {
             continue;
         } // registry independently validates skipped suffixes
-        if case["semantic"] == "FAILED" {
+        if case.semantic == "FAILED" {
             failures.push(id.clone());
         }
-        if case["execution"] != "COMPLETED" {
+        if case.execution != "COMPLETED" {
             unresolved.push(id.clone());
             continue;
         }
@@ -463,18 +514,15 @@ fn case_outcomes(
         if round.service_cases.contains(id) {
             service_wallets.insert(wallet.as_str().unwrap().to_owned());
         }
-        if case["semantic"] == "FAILED" {
-            if !matches!(
-                case["settlement"].as_str(),
-                Some("NOT_SIGNED" | "EXPIRED_UNUSED")
-            ) && !(case["settlement"] == "USED" && proofs.contains_key(id))
+        if case.semantic == "FAILED" {
+            if !matches!(case.settlement.as_str(), "NOT_SIGNED" | "EXPIRED_UNUSED")
+                && !(case.settlement == "USED" && proofs.contains_key(id))
             {
                 unresolved.push(id.clone());
             }
             continue;
         }
-        if case["semantic"] != "PASSED" || case["settlement"] != "USED" || !proofs.contains_key(id)
-        {
+        if case.semantic != "PASSED" || case.settlement != "USED" || !proofs.contains_key(id) {
             unresolved.push(id.clone());
             continue;
         }

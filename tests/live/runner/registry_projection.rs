@@ -9,6 +9,7 @@ pub(crate) struct CaseRow {
     pub execution: String,
     pub semantic: String,
     pub settlement: String,
+    #[serde(default)]
     pub phase: String,
 }
 
@@ -16,7 +17,6 @@ pub(crate) struct CaseRow {
 pub(crate) struct RoundState {
     pub started: bool,
     pub generation: Option<u64>,
-    pub restart: RestartState,
 }
 #[derive(Default)]
 pub(crate) struct RestartState {
@@ -40,111 +40,39 @@ impl RestartState {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum ScenarioStatus {
-    #[default]
-    Failed,
-    Incomplete,
-    Passed,
-}
-
-impl ScenarioStatus {
-    pub fn evaluate(evidence: &Value, phase: &crate::manifest::Phase) -> Result<Self> {
-        use crate::manifest::Scenario;
-        let (_, provider) = crate::semantics::qualification(evidence, Some(&phase.cases))?;
-        let (_, help) = crate::help::qualification(evidence, Some(&phase.cases))?;
-        if !provider || !help {
-            return Ok(Self::Failed);
-        }
-        let status = |row: &Value| match row["status"].as_str() {
-            Some("passed") => Self::Passed,
-            Some("incomplete") => Self::Incomplete,
-            _ => Self::Failed,
-        };
-        let matching = |row: &&Value| row["phase"] == phase.id;
-        let worst = |rows: Vec<Self>| rows.into_iter().min().unwrap_or_default();
-        Ok(match &phase.scenario {
-            Scenario::Rotation { .. }
-            | Scenario::RefillService { .. }
-            | Scenario::Lifecycle { .. } => worst(
-                evidence["rotation"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(matching)
-                    .map(status)
-                    .collect(),
-            ),
-            Scenario::Concurrency { batches } => {
-                let rows = evidence["concurrency"]
-                    .as_array()
-                    .context("concurrency evidence missing")?;
-                worst(
-                    batches
-                        .iter()
-                        .map(|batch| {
-                            let cases = json!(batch);
-                            worst(
-                                rows.iter()
-                                    .filter(matching)
-                                    .filter(|row| row["cases"] == cases)
-                                    .map(status)
-                                    .collect(),
-                            )
-                        })
-                        .collect(),
-                )
-            }
-            Scenario::Reliability { .. } => {
-                let groups = evidence["reliability"]
-                    .as_array()
-                    .context("reliability evidence missing")?;
-                worst(
-                    phase
-                        .cases
-                        .iter()
-                        .map(|id| {
-                            worst(
-                                groups
-                                    .iter()
-                                    .flat_map(|g| g["samples"].as_array().into_iter().flatten())
-                                    .filter(matching)
-                                    .filter(|row| row["case"] == *id)
-                                    .map(status)
-                                    .collect(),
-                            )
-                        })
-                        .collect(),
-                )
-            }
-            _ => Self::Passed,
-        })
-    }
+use super::decisions::{Outcome, Readiness, Status};
+pub(crate) struct Evaluation {
+    pub timeline: Vec<(bool, Option<u64>)>,
+    pub application: Result<bool>,
+    pub outage: bool,
+    pub outcome: Outcome,
 }
 #[derive(Default)]
 pub(crate) struct PhaseReadiness {
     pub rounds: BTreeMap<usize, RoundState>,
     pub cases_ready: bool,
-    pub scenario: ScenarioStatus,
+    pub scenario: Readiness,
 }
 pub(crate) struct QualificationProjection {
     pub phases: BTreeMap<String, PhaseReadiness>,
     pub admitted: BTreeSet<String>,
     pub debits: BTreeMap<String, Value>,
     pub cases: Vec<CaseRow>,
-    pub evidence: Value,
+    pub evaluation: Option<Evaluation>,
+    pub skipped: BTreeSet<String>,
 }
 impl QualificationProjection {
     fn from_run(
         m: &Manifest,
         cases: Vec<CaseRow>,
-        events: &[QualificationEvent],
-        skipped: &BTreeSet<String>,
+        events: &[CurrentEvent],
+        skipped: BTreeSet<String>,
         debits: BTreeMap<String, Value>,
     ) -> Result<Self> {
         let mut phases = BTreeMap::new();
         let mut admitted = BTreeSet::new();
-        for (at, e) in events.iter().enumerate() {
+        for record in events {
+            let e = &record.detail;
             use QualificationEvent::*;
             let (phase, round) = match e {
                 ApplicationPayment(p) => {
@@ -170,7 +98,11 @@ impl QualificationProjection {
                 }
                 RestartRequested(_) | RestartDrained(_) | RestartCompleted(_) => {
                     ensure!(state.started && round == 0, "restart outside initial round");
-                    state.restart.record(e.kind(), at)?;
+                    ensure!(
+                        m.phases.iter().any(|p| p.id == *phase
+                            && matches!(p.scenario, crate::manifest::Scenario::Lifecycle { .. })),
+                        "restart outside lifecycle"
+                    );
                 }
                 _ => unreachable!(),
             }
@@ -200,8 +132,65 @@ impl QualificationProjection {
             admitted,
             debits,
             cases,
-            evidence: Value::Null,
+            evaluation: None,
+            skipped,
         })
+    }
+}
+
+pub(super) enum Scope {
+    Payments,
+    Dispatch,
+    Scenarios,
+}
+
+pub(super) struct CurrentEvent {
+    detail: QualificationEvent,
+    at: i64,
+}
+
+impl CurrentEvent {
+    pub(super) fn observation(&self, run: &str) -> Result<Value> {
+        let detail = serde_json::to_value(&self.detail)?;
+        Ok(json!({"run":run,"kind":self.detail.kind(),"detail":detail,"at":self.at}))
+    }
+}
+
+impl Registry {
+    pub(super) fn current_events(&self, run: &str, scope: Scope) -> Result<Vec<CurrentEvent>> {
+        let mut statement = self.db.prepare(
+            "SELECT kind,detail,at FROM events WHERE run=?1 AND (
+                kind='application_payment' OR (?4 AND kind IN ('application_receipt','application_debit_verified','payment_observed'))
+                OR (?2 AND kind IN ('rotation_started','restart_requested','restart_drained','restart_completed'))
+                OR (?3 AND kind IN ('execution_started','execution_resumed','cover_observed','funding_execution',
+                    'bootstrap_wait_started','bootstrap_wait_progress','bootstrap_ready','mcp_dispatch_intent',
+                    'mcp_finished','mcp_failure','child_finished','application_network_scope','application_claim',
+                    'application_help','application_challenge','application_debit_check','application_finished',
+                    'tor_outage_started','tor_outage_qualified','rotation_promotion','pool_observation_requested',
+                    'application_pool_observation','rotation_refill_ready','application_session','restart_checkpoint_unobserved'))
+             ) ORDER BY seq LIMIT 50001",
+        )?;
+        let mut rows = statement.query(params![
+            run,
+            !matches!(scope, Scope::Payments),
+            matches!(scope, Scope::Scenarios),
+            !matches!(scope, Scope::Dispatch)
+        ])?;
+        let mut records = Vec::new();
+        while let Some(row) = rows.next()? {
+            ensure!(
+                records.len() < 50000,
+                "projection exceeds 50000 runtime events"
+            );
+            records.push(CurrentEvent {
+                detail: QualificationEvent::decode(
+                    &row.get::<_, String>(0)?,
+                    &row.get::<_, String>(1)?,
+                )?,
+                at: row.get(2)?,
+            });
+        }
+        Ok(records)
     }
 }
 
@@ -237,34 +226,51 @@ impl Registry {
             "case inventory differs from manifest"
         );
         let skipped = self.validated_skips(run)?;
-        let payments = self.payment_events(run)?;
-        let debits = super::debits::verified(&payments)?;
-        let mut records = Vec::new();
-        let mut stmt=self.db.prepare("SELECT kind,detail FROM events WHERE run=?1 AND kind IN ('application_payment','rotation_started','restart_requested','restart_drained','restart_completed') ORDER BY seq")?;
-        let mut cursor = stmt.query([run])?;
-        while let Some(row) = cursor.next()? {
-            ensure!(
-                records.len() < 50000,
-                "projection exceeds 50000 runtime events"
-            );
-            records.push(QualificationEvent::decode(
-                &row.get::<_, String>(0)?,
-                &row.get::<_, String>(1)?,
-            )?);
-        }
-        drop(cursor);
-        let mut result = QualificationProjection::from_run(m, rows, &records, &skipped, debits)?;
+        let scope = if scenarios {
+            Scope::Scenarios
+        } else {
+            Scope::Dispatch
+        };
+        let records = self.current_events(run, scope)?;
+        // Without scenario evaluation, keep the separate payment and dispatch
+        // row budgets. Neither projection can crowd the other out.
+        let events = if scenarios {
+            records
+                .iter()
+                .map(|e| e.observation(run))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            self.payment_events(run)?
+        };
+        let debits = super::debits::verified(&events)?;
+        let mut result = QualificationProjection::from_run(m, rows, &records, skipped, debits)?;
         if scenarios {
-            let events = self.report_runtime_events(Some(run))?;
-            let application = match self.application_evidence(run) {
-                Ok(application) => application,
+            let (claims, completion) = match self.application_observation(run) {
+                Ok((_, count, complete)) => (decisions::Application::Verified(count), Ok(complete)),
                 Err(error) if !result.debits.is_empty() => return Err(error),
-                Err(_) => json!({"status":"invalid_or_incomplete"}),
+                Err(error) => (decisions::Application::Invalid, Err(error)),
             };
-            let mut evidence = json!({"cases":result.cases,"application_evidence":application});
-            evidence["runtime_events"] = Value::Array(events);
-            let passed = self.evaluate_scenarios(m, &mut evidence, Ok(&result.debits))?;
-            for ((phase, round), generation) in passed {
+            let timeline = events
+                .iter()
+                .map(|e| (e["kind"] == "execution_started", e["at"].as_u64()))
+                .collect();
+            let outage = events.iter().any(|e| e["kind"] == "tor_outage_qualified");
+            let decisions =
+                self.evaluate_scenarios(m, &result.cases, &events, claims, Ok(&result.debits))?;
+            for phase in &m.phases {
+                result
+                    .phases
+                    .get_mut(&phase.id)
+                    .context("missing phase")?
+                    .scenario = decisions.readiness(phase);
+            }
+            result.evaluation = Some(Evaluation {
+                timeline,
+                application: completion,
+                outage,
+                outcome: decisions.outcome(),
+            });
+            for ((phase, round), generation) in decisions.generations {
                 let status = result
                     .phases
                     .get_mut(&phase)
@@ -272,14 +278,6 @@ impl Registry {
                     .context("verified rotation lacks start")?;
                 status.generation = Some(generation);
             }
-            for phase in &m.phases {
-                result
-                    .phases
-                    .get_mut(&phase.id)
-                    .context("missing phase")?
-                    .scenario = ScenarioStatus::evaluate(&evidence, phase)?;
-            }
-            result.evidence = evidence;
         }
         if let Some(tx) = tx {
             tx.commit()?;
@@ -322,7 +320,48 @@ impl QualificationProjection {
         ids.iter().all(|id| {
             self.phases
                 .get(id)
-                .is_some_and(|phase| phase.cases_ready && phase.scenario == ScenarioStatus::Passed)
+                .is_some_and(|phase| phase.cases_ready && phase.scenario == Readiness::Passed)
         })
+    }
+}
+
+impl QualificationProjection {
+    pub fn summary(&self, m: &Manifest) -> Result<Outcome> {
+        let evaluation = self
+            .evaluation
+            .as_ref()
+            .context("missing scenario evidence")?;
+        evaluation
+            .application
+            .as_ref()
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let mut outcome = evaluation.outcome;
+        for c in &self.cases {
+            if self.skipped.contains(&c.case) {
+                continue;
+            }
+            if c.execution != "COMPLETED"
+                || !matches!(
+                    c.settlement.as_str(),
+                    "NOT_SIGNED" | "USED" | "EXPIRED_UNUSED"
+                )
+                || !crate::execution::has_debit(
+                    &c.case,
+                    Some(&c.settlement),
+                    Some(&c.semantic),
+                    m,
+                    &self.debits,
+                )
+            {
+                return Ok(Outcome::Incomplete);
+            }
+            let expected_failure = evaluation.outage
+                && c.semantic == "FAILED"
+                && crate::tor::outage::uncached(m, &c.case);
+            if c.semantic != "PASSED" && !expected_failure {
+                outcome.include(Status::Failed);
+            }
+        }
+        Ok(outcome)
     }
 }

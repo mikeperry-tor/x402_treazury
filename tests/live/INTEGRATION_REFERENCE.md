@@ -193,6 +193,13 @@ Use Git revision `46a550b5` for offline inspection of schema-1 registries,
 phase-only lifecycle reports, or older Tor exports. Keep the original
 evidence in place. Do not use historical reports as execution authority.
 
+The runner evaluates provider checks, help cache observations, concurrent
+batches, reliability samples and rotation rounds before rendering a report.
+A verified replacement generation can coexist with a failed API case.
+A dependent phase requires its own prerequisite samples to pass. Later
+samples in the same reliability group can still be pending. Incomplete
+evidence takes precedence over an observed failure in the final exit code.
+
 ## Report output
 
 ```sh
@@ -302,7 +309,10 @@ transaction. Ownership version 1 identifies the payer role and reserve
 claim. Balance schema 3 records an optional `estimate_atomic`. Legacy schema
 2 records still require `remaining == balance - exposure`. The report checks
 distinct payers or nonces and canonical debit proofs after the calls.
-Each paid attempt can contribute at most one proof marked `verified`.
+Current dispatch validates typed event details before checking dependencies.
+Historical reports can display incomplete observations. Each observed
+authorization must match the case that admitted its attempt ID. Each paid
+attempt can contribute at most one proof marked `verified`.
 A verified proof cannot reuse a payer and nonce or contradict a recorded
 `EXPIRED_UNUSED` outcome. Conflicting proofs block dependent reservations.
 The runner
@@ -331,7 +341,8 @@ bytes, quotes, or upstream prose).
   and reopening. It then verifies independent Base credit and Zcash
   confirmation. After refill readiness, the runner refreshes settlement
   and waits for canonical debit evidence for successful paid calls in
-  round 1 within the same phase deadline. It checks the round 1 report
+  round 1 within the same phase deadline. The runner requires both verified
+  round 1 readiness and the ordered restart evidence through reopening
   before taking the round 2 observation. Round 2 has no restart.
 - Promotion advances the consumed slot's generation by one even if the
   slot remains vacant. Both generations must be nonnegative integers in

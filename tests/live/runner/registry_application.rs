@@ -13,6 +13,9 @@ impl Registry {
         Ok(completion.failure_category)
     }
     pub fn application_evidence(&self, run: &str) -> Result<Value> {
+        Ok(self.application_observation(run)?.0)
+    }
+    pub(super) fn application_observation(&self,run:&str)->Result<(Value,usize,bool)>{
         let m = self.observed_manifest(run)?;
         let cases: BTreeMap<_, _> = m.cases.iter().map(|c| (c.id.as_str(), c)).collect();
         let mut query=self.db.prepare("SELECT kind,detail FROM events WHERE run=?1 AND kind IN ('application_claim','application_finished') ORDER BY seq LIMIT 20001")?;
@@ -104,9 +107,9 @@ impl Registry {
         let payment_attempts = payments.len();
         let receipts = self.receipt_evidence(run, &payments)?;
         let debits = self.verified_debits(run)?;
-        Ok(
-            json!({"verified_debits":debits,"seller_receipts":receipts,"claims":claims.len(),"finished":finished.len(),"without_completion":pending,"payment_attempts_correlated":payment_attempts,"scope":"application acceptance/completion, versioned admission-intent correlation and canonical receipt debit proofs; intent alone does not prove financial commit, settlement or Tor isolation"}),
-        )
+        Ok((
+            json!({"verified_debits":debits,"seller_receipts":receipts,"claims":claims.len(),"finished":finished.len(),"without_completion":pending,"payment_attempts_correlated":payment_attempts,"scope":"application acceptance/completion, versioned admission-intent correlation and canonical receipt debit proofs; intent alone does not prove financial commit, settlement or Tor isolation"}),claims.len(),pending.is_empty()
+        ))
     }
     fn receipt_evidence(&self, run: &str, payments: &BTreeMap<String, Value>) -> Result<Value> {
         let mut query = self.db.prepare("SELECT detail FROM events WHERE run=?1 AND kind='application_receipt' ORDER BY seq LIMIT 10001")?;

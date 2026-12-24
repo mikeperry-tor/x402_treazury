@@ -1,4 +1,5 @@
 //! Explicit provider-content assertions, separate from MCP delivery and settlement.
+use crate::registry::decisions::{Assessment, Check as CaseCheck, Status};
 use crate::{
     manifest::{Manifest, Scenario},
     registry::Registry,
@@ -40,8 +41,26 @@ pub fn validate(checks: &[Check]) -> Result<()> {
     }
     Ok(())
 }
-fn outcome(status: &str, category: &str) -> Value {
-    json!({"status":status,"category":category})
+struct ProviderResult {
+    status: Status,
+    category: &'static str,
+    checks: Option<Vec<Value>>,
+}
+impl ProviderResult {
+    fn assessment(self) -> Assessment {
+        let mut detail = json!({"category":self.category});
+        if let Some(checks) = self.checks {
+            detail["checks"] = Value::Array(checks);
+        }
+        Assessment::new(self.status, detail)
+    }
+}
+fn outcome(status: Status, category: &'static str) -> ProviderResult {
+    ProviderResult {
+        status,
+        category,
+        checks: None,
+    }
 }
 fn nested_error(values: &[Value]) -> Result<bool> {
     let mut stack: Vec<_> = values.iter().map(|v| (v, 0)).collect();
@@ -74,17 +93,17 @@ fn nested_error(values: &[Value]) -> Result<bool> {
     }
     Ok(failed)
 }
-pub fn evaluate(response: &Value, checks: &[Check]) -> Result<Value> {
+fn evaluate_content(response: &Value, checks: &[Check]) -> Result<ProviderResult> {
     validate(checks)?;
     let Some(result) = response.get("result").filter(|v| v.is_object()) else {
-        return Ok(outcome("manual_review_required", "missing_mcp_result"));
+        return Ok(outcome(Status::ManualReviewRequired, "missing_mcp_result"));
     };
     if result["isError"] == true {
-        return Ok(outcome("failed", "mcp_is_error"));
+        return Ok(outcome(Status::Failed, "mcp_is_error"));
     }
     if result.get("isError").is_some_and(|v| !v.is_boolean()) {
         return Ok(outcome(
-            "manual_review_required",
+            Status::ManualReviewRequired,
             "malformed_mcp_error_flag",
         ));
     }
@@ -93,10 +112,10 @@ pub fn evaluate(response: &Value, checks: &[Check]) -> Result<Value> {
         Err(assessment) => return Ok(assessment),
     };
     match nested_error(&content.json_values) {
-        Ok(true) => return Ok(outcome("failed", "nested_is_error")),
+        Ok(true) => return Ok(outcome(Status::Failed, "nested_is_error")),
         Err(_) => {
             return Ok(outcome(
-                "manual_review_required",
+                Status::ManualReviewRequired,
                 "semantic_scan_limit_100000_nodes_64_levels_exceeded",
             ));
         }
@@ -104,7 +123,7 @@ pub fn evaluate(response: &Value, checks: &[Check]) -> Result<Value> {
     }
     if checks.is_empty() {
         return Ok(outcome(
-            "manual_review_required",
+            Status::ManualReviewRequired,
             "no_declared_provider_assertions",
         ));
     }
@@ -116,12 +135,18 @@ struct ProviderContent<'a> {
     texts: Vec<&'a str>,
 }
 
-fn collect_provider_content(result: &Value) -> Result<ProviderContent<'_>, Value> {
+fn collect_provider_content(result: &Value) -> Result<ProviderContent<'_>, ProviderResult> {
     let Some(content) = result["content"].as_array() else {
-        return Err(outcome("manual_review_required", "unsupported_mcp_content"));
+        return Err(outcome(
+            Status::ManualReviewRequired,
+            "unsupported_mcp_content",
+        ));
     };
     if content.len() > 1000 {
-        return Err(outcome("manual_review_required", "content_block_limit_1000_exceeded"));
+        return Err(outcome(
+            Status::ManualReviewRequired,
+            "content_block_limit_1000_exceeded",
+        ));
     }
     let mut json_values = Vec::new();
     let mut texts = Vec::new();
@@ -134,27 +159,31 @@ fn collect_provider_content(result: &Value) -> Result<ProviderContent<'_>, Value
             if let Some(text) = block["text"].as_str() {
                 texts.push(text);
                 let body = if has_images {
-                    text.strip_prefix(x402_treazury::output::IMAGE_METADATA_PREFIX).unwrap_or(text)
+                    text.strip_prefix(x402_treazury::output::IMAGE_METADATA_PREFIX)
+                        .unwrap_or(text)
                 } else {
                     text
                 };
                 if let Some(value) = x402_treazury::qualification::provider_json(body)
-                    .map_err(|_| outcome("invalid", "ambiguous_provider_json"))?
+                    .map_err(|_| outcome(Status::Invalid, "ambiguous_provider_json"))?
                     && !json_values.contains(&value)
                 {
                     json_values.push(value);
                 }
             } else {
-                return Err(outcome("manual_review_required", "malformed_text_content"));
+                return Err(outcome(
+                    Status::ManualReviewRequired,
+                    "malformed_text_content",
+                ));
             }
         }
     }
     Ok(ProviderContent { json_values, texts })
 }
 
-fn evaluate_assertions(content: &ProviderContent<'_>, checks: &[Check]) -> Value {
+fn evaluate_assertions(content: &ProviderContent<'_>, checks: &[Check]) -> ProviderResult {
     let mut results = Vec::new();
-    for (index, check) in checks.iter().enumerate() {
+    for check in checks {
         let tested = match check {
             Check::JsonEquals { pointer, value } => (content.json_values.len() == 1)
                 .then(|| content.json_values[0].pointer(pointer) == Some(value)),
@@ -163,100 +192,101 @@ fn evaluate_assertions(content: &ProviderContent<'_>, checks: &[Check]) -> Value
             Check::TextContains { text } => (!content.texts.is_empty())
                 .then(|| content.texts.iter().any(|actual| actual.contains(text))),
         };
-        results.push(json!({"index":index,"status":match tested {Some(true)=>"passed",Some(false)=>"failed",None=>"manual_review_required"}}));
+        results.push(match tested {
+            Some(true) => Status::Passed,
+            Some(false) => Status::Failed,
+            None => Status::ManualReviewRequired,
+        });
     }
-    let status = if results.iter().any(|r| r["status"] == "failed") {
-        "failed"
-    } else if results
-        .iter()
-        .any(|r| r["status"] == "manual_review_required")
-    {
-        "manual_review_required"
+    let status = if results.contains(&Status::Failed) {
+        Status::Failed
+    } else if results.contains(&Status::ManualReviewRequired) {
+        Status::ManualReviewRequired
     } else {
-        "passed"
+        Status::Passed
     };
-    json!({"status":status,"category":"declared_assertions","checks":results})
+    let checks: Vec<_> = results
+        .iter()
+        .enumerate()
+        .map(|(index, status)| json!({"index":index,"status":status}))
+        .collect();
+    ProviderResult {
+        status,
+        category: "declared_assertions",
+        checks: Some(checks),
+    }
 }
 
-pub fn report(registry: &Registry, manifest: &Manifest, report: &Value) -> Result<Value> {
-    let cases = report["cases"]
-        .as_array()
-        .context("semantic case report missing")?;
+pub(crate) fn assess(
+    registry: &Registry,
+    manifest: &Manifest,
+    cases: &[crate::registry::projection::CaseRow],
+) -> Result<Vec<CaseCheck>> {
     let mut results = Vec::new();
     for case in &manifest.cases {
         let recorded = cases
             .iter()
-            .find(|r| r["case"] == case.id)
+            .find(|r| r.case == case.id)
             .context("semantic case missing")?;
         let phase = manifest
             .phases
             .iter()
             .find(|p| p.cases.contains(&case.id))
             .context("semantic phase missing")?;
-        let skipped = recorded["execution"] == "SKIPPED_TARGET_REACHED";
-        let mut evaluation = if skipped {
-            outcome("not_executed", "validated_rotation_target_reached")
-        } else if recorded["execution"] == "COMPLETED" {
+        let skipped = recorded.execution == "SKIPPED_TARGET_REACHED";
+        let evaluation = if skipped {
+            outcome(Status::NotExecuted, "validated_rotation_target_reached")
+        } else if recorded.execution == "COMPLETED" {
             match registry.response(&manifest.run_id, &case.id) {
-                Ok(body) => evaluate(&body, &case.checks)?,
-                Err(_) => outcome("invalid", "missing_or_changed_response_evidence"),
+                Ok(body) => evaluate_content(&body, &case.checks)?,
+                Err(_) => outcome(Status::Invalid, "missing_or_changed_response_evidence"),
             }
         } else {
-            outcome("unobserved", "response_not_completed")
+            outcome(Status::Unobserved, "response_not_completed")
         };
         // A successful delivery can skip assertions only after the nested
         // error scan completes. Expected Tor outage failures are not successes.
-        let scan_required = recorded["execution"] == "COMPLETED"
-            && recorded["semantic"] == "PASSED"
-            && evaluation["category"] != "no_declared_provider_assertions";
-        evaluation["case"] = json!(case.id);
-        evaluation["required"] = json!(
-            !skipped
-                && (scan_required
-                    || evaluation["status"] == "invalid"
-                    || evaluation["category"] == "nested_is_error"
-                    || !case.checks.is_empty()
-                    || matches!(
-                        phase.scenario,
-                        Scenario::ProviderSweep {} | Scenario::Reliability { .. }
-                    ))
-        );
-        results.push(evaluation);
+        let scan_required = recorded.execution == "COMPLETED"
+            && recorded.semantic == "PASSED"
+            && evaluation.category != "no_declared_provider_assertions";
+        let required = !skipped
+            && (scan_required
+                || evaluation.status == Status::Invalid
+                || evaluation.category == "nested_is_error"
+                || !case.checks.is_empty()
+                || matches!(
+                    phase.scenario,
+                    Scenario::ProviderSweep {} | Scenario::Reliability { .. }
+                ));
+        results.push(CaseCheck {
+            case: case.id.clone(),
+            required,
+            assessment: evaluation.assessment(),
+        });
     }
-    Ok(Value::Array(results))
+    Ok(results)
 }
 
-/// Missing/manual evidence is incomplete; an observed semantic rejection is a failure.
-pub fn qualification(report: &Value, selected: Option<&[String]>) -> Result<(bool, bool)> {
-    let rows = report["provider_semantics"]
-        .as_array()
-        .context("provider semantic report missing")?;
-    let mut complete = true;
-    let mut passed = true;
-    let mut seen = std::collections::BTreeSet::new();
-    for row in rows {
-        let id = row["case"]
-            .as_str()
-            .context("provider assessment case missing")?;
-        ensure!(
-            seen.insert(id) && row["required"].is_boolean(),
-            "duplicate or malformed provider assessment"
-        );
-    }
+#[cfg(test)]
+fn evaluate(response: &Value, checks: &[Check]) -> Result<Value> {
+    Ok(serde_json::to_value(
+        evaluate_content(response, checks)?.assessment(),
+    )?)
+}
+
+#[cfg(test)]
+fn qualification(report: &Value, selected: Option<&[String]>) -> Result<(bool, bool)> {
+    let checks = crate::registry::decisions::Scenarios::fixture(
+        &json!({"provider_semantics":report["provider_semantics"],"help_stages":[]}),
+    )?;
     if let Some(ids) = selected {
         ensure!(
-            ids.iter().all(|id| seen.contains(id.as_str())),
-            "dependency provider assessment missing"
+            ids.iter()
+                .all(|id| checks.provider.iter().any(|c| &c.case == id)),
+            "missing assessment"
         );
     }
-    for row in rows.iter().filter(|row| {
-        row["required"] == true
-            && selected.is_none_or(|ids| ids.iter().any(|id| row["case"] == *id))
-    }) {
-        complete &= matches!(row["status"].as_str(), Some("passed" | "failed"));
-        passed &= row["status"] == "passed";
-    }
-    Ok((complete, passed))
+    Ok(checks.qualification(selected))
 }
 
 #[cfg(test)]
@@ -307,10 +337,18 @@ mod tests {
         let prefix = x402_treazury::output::IMAGE_METADATA_PREFIX;
         let text = format!("{prefix}{}", json!({"data":{"isError":true}}));
         let mut response = json!({"result":{"content":[{"type":"text","text":text}]}});
-        let checks = [Check::TextContains { text: prefix.into() }];
+        let checks = [Check::TextContains {
+            text: prefix.into(),
+        }];
         assert_eq!(evaluate(&response, &checks).unwrap()["status"], "passed");
-        response["result"]["content"].as_array_mut().unwrap().push(json!({"type":"image"}));
-        assert_eq!(evaluate(&response, &checks).unwrap()["category"], "nested_is_error");
+        response["result"]["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"image"}));
+        assert_eq!(
+            evaluate(&response, &checks).unwrap()["category"],
+            "nested_is_error"
+        );
     }
 
     #[test]
@@ -323,11 +361,18 @@ mod tests {
             let response = json!({"result":{"structuredContent":{"degraded":false},
                 "content":[{"type":"text","text":text}]}});
             for check in [
-                Check::JsonEquals { pointer: "/degraded".into(), value: json!(false) },
-                Check::TextContains { text: "degraded".into() },
+                Check::JsonEquals {
+                    pointer: "/degraded".into(),
+                    value: json!(false),
+                },
+                Check::TextContains {
+                    text: "degraded".into(),
+                },
             ] {
-                assert_eq!(evaluate(&response, &[check]).unwrap(),
-                    outcome("invalid", "ambiguous_provider_json"));
+                assert_eq!(
+                    evaluate(&response, &[check]).unwrap(),
+                    json!({"status":"invalid","category":"ambiguous_provider_json"})
+                );
             }
         }
     }
