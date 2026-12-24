@@ -87,6 +87,10 @@ fn provider_assertions_gate_dependencies_without_rewriting_mcp_or_payment_eviden
             if degraded { "failed" } else { "passed" }
         );
         assert_eq!(
+            r.dependencies_ready("test_run", "dependent").is_err(),
+            degraded
+        );
+        assert_eq!(
             r.reserve_batch("test_run", "two", &["next".into()], 12)
                 .is_err(),
             degraded
@@ -702,7 +706,7 @@ fn settlement_observation_requires_canonical_reason_or_drained_unsigned_evidence
         ("MISSING", None, false, "PENDING"),
         ("MISSING", None, true, "NOT_SIGNED"),
     ] {
-        let f = Fixture::new();
+        let f = with_dependent_phase(Fixture::new());
         let mut r = f.open();
         f.prepare(&mut r);
         r.reserve_batch("test_run", "batch", &["call".into()], 10)
@@ -743,6 +747,7 @@ fn settlement_observation_requires_canonical_reason_or_drained_unsigned_evidence
             .filter(|e| e["kind"] == "payment_observed")
             .count();
         assert_eq!(events, usize::from(expected != "PENDING"));
+        assert_dependency_reservation(&mut r, false);
         assert_eq!(reserved(&r), 20000);
     }
 }
@@ -750,7 +755,7 @@ fn settlement_observation_requires_canonical_reason_or_drained_unsigned_evidence
 #[test]
 fn later_success_never_hides_an_earlier_pending_authorization() {
     for earlier in [None, Some("EXPIRED_UNUSED"), Some("USED")] {
-        let f = Fixture::new();
+        let f = with_dependent_phase(Fixture::new());
         let mut r = f.open();
         f.prepare(&mut r);
         r.reserve_batch("test_run", "batch", &["call".into()], 10)
@@ -767,7 +772,7 @@ fn later_success_never_hides_an_earlier_pending_authorization() {
         let mut attempts = Vec::new();
         let mut resolutions = Vec::new();
         for (id, outcome) in [("a", earlier), ("b", Some("USED"))] {
-            r.event("test_run","application_payment",&json!({"case":"call","session":"s","stage":"signed_admission_pending","admission_evidence_version":2,"ownership_evidence_version":1,"payer_role":"ACTIVE","reserve_slot":null,"claim_generation":null,"balance_evidence":{"schema_version":3,"estimate_atomic":null},"amount":"1","attempt_id":id,"pool":"p","wallet":id,"generation":0}),10).unwrap();
+            r.event("test_run","application_payment",&json!({"case":"call","session":"s","stage":"signed_admission_pending","admission_evidence_version":2,"ownership_evidence_version":1,"payer_role":"ACTIVE","reserve_slot":null,"claim_generation":null,"balance_evidence":{"schema_version":3,"estimate_atomic":null},"amount":"1","address":format!("0x{:040x}",1),"attempt_id":id,"pool":"p","wallet":id,"generation":0}),10).unwrap();
             attempts.push(json!({"id":id,"pool":"p","wallet":id,"generation":0,"amount":"1","state":if outcome.is_some(){"RESOLVED"}else{"POSSIBLY_SUBMITTED"}}));
             if let Some(outcome) = outcome {
                 resolutions.push(json!({"attempt_id":id,"outcome":outcome,"height":12,"hash":"block","block_time":100}));
@@ -788,6 +793,19 @@ fn later_success_never_hides_an_earlier_pending_authorization() {
             2
         );
         assert!(r.verified_debits("test_run").unwrap().is_empty());
+        let payer = format!("0x{:040x}", 1);
+        let transaction = format!("0x{:064x}", 2);
+        let receipt = json!({"case":"call","session":"s","attempt_id":"b","receipt":{
+            "classification":"seller_success","network":"eip155:8453","transaction":transaction,"payer":payer}});
+        r.event("test_run", "application_receipt", &receipt, 12)
+            .unwrap();
+        let proof = json!({"case":"call","session":"s","attempt_id":"b","status":"verified","proof":{
+            "transaction":transaction,"block_height":42,"block_hash":format!("0x{:064x}",4),
+            "payer":payer,"payee":format!("0x{:040x}",5),"nonce":format!("0x{:064x}",6),"amount_atomic":"1"}});
+        r.record_receipt_observations("test_run", &[proof], 12)
+            .unwrap();
+        // One verified debit covers the case only if the other attempt expired unused.
+        assert_dependency_reservation(&mut r, earlier == Some("EXPIRED_UNUSED"));
     }
 }
 #[test]
@@ -1420,11 +1438,27 @@ fn unsigned_dependency() -> Fixture {
     f.manifest.start.pools.clear();
     f.manifest.cases[0].unsigned = true;
     f.manifest.cases[0].reserve_usdc = "0".into();
+    f.manifest.phases[0].pools.clear();
+    f.manifest.phases[0].scenario = crate::manifest::Scenario::Unsigned {};
+    with_dependent_phase(f)
+}
+
+fn assert_dependency_reservation(r: &mut Registry, allowed: bool) {
+    let ready = r.dependencies_ready("test_run", "dependent");
+    let reservation = r.reserve_batch("test_run", "two", &["next".into()], 12);
+    assert_eq!(ready.is_ok(), allowed, "{ready:?}");
+    assert_eq!(reservation.is_ok(), allowed, "{reservation:?}");
+    assert_eq!(
+        r.execution_state("test_run", "next").unwrap(),
+        if allowed { "RESERVED" } else { "UNATTEMPTED" }
+    );
+    assert_eq!(reserved(r), if allowed { 40000 } else { 20000 });
+}
+
+fn with_dependent_phase(mut f: Fixture) -> Fixture {
     let mut next = f.manifest.cases[0].clone();
     next.id = "next".into();
     f.manifest.cases.push(next);
-    f.manifest.phases[0].pools.clear();
-    f.manifest.phases[0].scenario = crate::manifest::Scenario::Unsigned {};
     let mut phase = f.manifest.phases[0].clone();
     phase.id = "dependent".into();
     phase.cases = vec!["next".into()];

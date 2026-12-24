@@ -116,7 +116,10 @@ target/release/examples/live_integration report \
 - **Execution safety:** Each batch reserves atomically before dispatch.
   Independent provider phases continue after normal provider failures, while
   unknown payment outcomes or missing safety evidence stop dependent work and
-  retain charges. Let graceful drain finish and never replay a reserved,
+  retain charges. Each paid prerequisite must have a `USED` settlement
+  and verified debit evidence covering every consumed authorization.
+  A successful unsigned prerequisite needs no debit. Validated depletion
+  skips remain exempt. Let graceful drain finish and never replay a reserved,
   uncertain, or completed case.
 - **Payment verification:** Canonical `EXPIRED_UNUSED` and `NOT_SIGNED` stop
   observation with a warning (an MCP success without verified debit cannot pass
