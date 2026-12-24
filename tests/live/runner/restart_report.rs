@@ -120,25 +120,21 @@ pub(crate) fn report(events: &[Value], manifest: &Manifest, phase: &Phase) -> Re
         promotions.next().is_none(),
         "duplicate restart first promotion"
     );
-    let promoted = promotion["after"]["pools"]
-        .as_array()
-        .context("promoted pools missing")?
-        .iter()
-        .find(|p| p["id"] == pool)
-        .context("promoted pool missing")?;
     ensure!(
         rounds.len() == 2
             && selected["name"] == rounds[0].pool
-            && requested["state"]["treasury_id"] == manifest.treasury_id
-            && promotion["replacement_job"] == job
-            && promoted["generation"] == selected["generation"]
-            && x402_treazury::qualification::lifecycle::consumed_reserve(
-                &promotion["before"],
-                &promotion["after"],
-                pool
-            )?
-            .as_deref()
-                == Some(job),
+            && requested["state"]["treasury_id"] == manifest.treasury_id,
+        "restart does not belong to the first rotation pool"
+    );
+    let Some(original) =
+        crate::rotation_report::replacement_job(promotion, pool, events, &rounds[0])?
+    else {
+        return Ok(
+            json!({"status":"incomplete","reason":"replacement allocation continuity not observed"}),
+        );
+    };
+    ensure!(
+        original["id"] == job,
         "restart does not belong to the first verified replacement"
     );
     let checkpoint = match restart {
@@ -157,6 +153,17 @@ pub(crate) fn report(events: &[Value], manifest: &Manifest, phase: &Phase) -> Re
         completed["continuity"] == continuity,
         "recorded restart continuity differs from durable evidence"
     );
+    // The rotation report owns the readiness proof. Check its position
+    // against the restart transcript whenever the event is present.
+    let ready_at = events.iter().position(|e| {
+        e["kind"] == "rotation_refill_ready"
+            && e["detail"]["phase"] == phase.id
+            && e["detail"]["round"] == 0
+    });
+    ensure!(
+        ready_at.is_none_or(|at| completed_at < at),
+        "first refill readiness preceded restart completion"
+    );
     for (index, expected_session) in [(0, &previous.session), (1, &next.session)] {
         let mut starts = events.iter().enumerate().filter(|(_, e)| {
             e["kind"] == "rotation_started"
@@ -172,8 +179,9 @@ pub(crate) fn report(events: &[Value], manifest: &Manifest, phase: &Phase) -> Re
         let request = start["detail"]["request"]
             .as_str()
             .context("round observation request missing")?;
-        let (_, observation) = unique(events, "application_pool_observation", "request", request)?
-            .context("restart round observation missing")?;
+        let (observed_at, observation) =
+            unique(events, "application_pool_observation", "request", request)?
+                .context("restart round observation missing")?;
         ensure!(
             observation["session"] == *expected_session,
             "rotation used another restart session"
@@ -182,7 +190,7 @@ pub(crate) fn report(events: &[Value], manifest: &Manifest, phase: &Phase) -> Re
             if index == 0 {
                 at < requested_at
             } else {
-                at > completed_at
+                ready_at.unwrap_or(completed_at) < observed_at && observed_at < at
             },
             "rotation baseline lies outside its restart interval"
         );
@@ -286,6 +294,62 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn first_refill_readiness_follows_reopening_and_precedes_round_two() {
+        let (m, phase, events) = fixture();
+        let ready =
+            json!({"kind":"rotation_refill_ready","detail":{"phase":"lifecycle","round":0}});
+        for index in [5, 8, 9, 10, 11] {
+            let mut observed = events.clone();
+            observed.insert(index, ready.clone());
+            let result = report(&observed, &m, &phase);
+            if index == 9 {
+                assert_eq!(result.unwrap()["status"], "passed");
+            } else {
+                assert!(result.is_err(), "accepted readiness at {index}");
+            }
+        }
+    }
+
+    #[test]
+    fn restart_can_first_observe_allocation_in_the_vacant_slot() {
+        let (m, phase, mut events) = fixture();
+        let promotion = &mut events[3]["detail"];
+        promotion["replacement_job"] = Value::Null;
+        let vacant = &mut promotion["after"];
+        vacant["pools"][0]["addresses"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        vacant["pools"][0]["reserve_claims"][0]["wallet_id"] = Value::Null;
+        vacant["funding_jobs"] = json!([]);
+        vacant["source_operations"] = json!([]);
+        let vacant = vacant.clone();
+        assert_eq!(report(&events, &m, &phase).unwrap()["status"], "passed");
+        let mut wrong = events.clone();
+        for i in [4, 6, 8] {
+            wrong[i]["detail"]["state"]["pools"][0]["reserve_claims"][0]["generation"] = json!(2);
+        }
+        assert!(report(&wrong, &m, &phase).is_err());
+        let mut missing = events.clone();
+        missing[4]["detail"]["state"] = vacant;
+        assert_eq!(
+            report(&missing, &m, &phase).unwrap()["status"],
+            "incomplete"
+        );
+
+        // A consistent restart transcript can still disagree with the
+        // replacement observed during paid service.
+        let state = events[4]["detail"]["state"].clone();
+        events.insert(
+            4,
+            json!({"kind":"application_payment","detail":{"case":"s0","lifecycle":state}}),
+        );
+        assert_eq!(report(&events, &m, &phase).unwrap()["status"], "passed");
+        events[4]["detail"]["lifecycle"]["funding_jobs"][0]["operation_id"] = json!("other");
+        assert!(report(&events, &m, &phase).is_err());
+    }
+
     #[test]
     fn restart_rejects_extended_authority_forced_exit_mixed_baselines_and_extra_submissions() {
         let (m, phase, events) = fixture();

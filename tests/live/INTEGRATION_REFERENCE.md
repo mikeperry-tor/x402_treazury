@@ -270,13 +270,20 @@ bytes, quotes, or upstream prose).
 - **Natural `READY` consumption:** Stops depletion when a payment journal
   consumes the captured `READY` reserve slot (recording exact slot and
   generation), marking unused suffix cases `SKIPPED_TARGET_REACHED`.
-- **Two-round lifecycle and restart:** Round 1 depletes `test_pool` ->
-  consumes `READY` -> observes queued refill -> gracefully restarts
-  `x402_treazury` while keeping Tor running (verifying exact
-  `prepared_record_sha256` continuity across pre-restart, drained, and
-  post-restart snapshots) -> dispatches service calls from both pools while
-  refill is pending -> verifies independent Base credit and Zcash confirmation.
-  Round 2 repeats without restarting.
+- **Two-round lifecycle and restart.** Round 1 depletes `test_pool` until a
+  payment consumes a `READY` reserve. The runner dispatches service calls
+  for the selected cases before checking for the restart checkpoint.
+  At that checkpoint, it gracefully restarts `x402_treazury` while keeping
+  Tor running. If the selected replacement has a prepared record, the
+  runner checks its `prepared_record_sha256` across the checkpoint, drain,
+  and reopening. It then verifies independent Base credit and Zcash
+  confirmation. Round 2 repeats without a restart.
+- A promotion can leave the consumed slot vacant. The report keeps the
+  promotion snapshot and uses the first allocation it observes at promotion,
+  during service, or at the restart checkpoint. It checks the promoted payer,
+  slot, reserve generation, replacement wallet, funding job, recipient, and
+  operation through readiness. Evidence first seen at readiness cannot
+  establish continuity and leaves the round incomplete.
 - Service during refill requires both observations to record
   `timed_out` as false. Missing or malformed timeout evidence leaves the
   observation incomplete. Source status and provider outcome must be

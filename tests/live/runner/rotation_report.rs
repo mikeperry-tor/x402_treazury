@@ -56,7 +56,9 @@ pub(crate) fn refill_ready(state: &Value, pool: &str, job: &str, generation: u64
         .context("refill current claim missing")?;
     ensure!(
         wallet["destination_recorded"] == true
-            && wallet.get("destination_disputed").is_some_and(Value::is_null)
+            && wallet
+                .get("destination_disputed")
+                .is_some_and(Value::is_null)
             && claim["enabled"] == true
             && claim["destination_ready"] == true,
         "completed refill lacks undisputed destination support"
@@ -211,26 +213,24 @@ fn phase_result(
     let pool = observation["pool"]
         .as_str()
         .context("rotation pool ID missing")?;
-    let Some(job) = replacement_job(boundary, pool, events, &phase.id, index, rounds.len())? else {
+    let Some(original) = replacement_job(boundary, pool, events, round)? else {
         return Ok(
-            json!({"status":"incomplete","reason":"reserve consumption recorded; replacement readiness not yet observed"}),
+            json!({"status":"incomplete","reason":"replacement allocation continuity not observed"}),
         );
     };
+    let job = original["id"]
+        .as_str()
+        .context("replacement job ID missing")?;
     let promoted = selected(&boundary["after"], pool)?;
     let generation = promoted["generation"]
         .as_u64()
         .context("promoted generation missing")?;
-    let active = promoted["addresses"]
-        .as_array()
-        .context("promoted wallets missing")?
-        .iter()
-        .find(|w| w["role"] == "ACTIVE")
-        .context("promoted active missing")?;
+    let active = active_wallet(promoted)?;
     let promotion = Promotion {
         pool,
         generation,
         active,
-        job: &job,
+        job,
     };
     let CaseOutcomes {
         overlap,
@@ -259,50 +259,141 @@ fn phase_result(
             json!({"status":"incomplete","reason":"confirmed refill readiness not observed","pending_service":overlap,"failed_cases":failures,"unresolved_cases":unresolved}),
         );
     };
-    verify_refill_readiness(ready, boundary, observation, &promotion)?;
+    verify_refill_readiness(ready, boundary, original, &promotion)?;
     let unobserved: Vec<_> = service_wallets.difference(&overlap_wallets).collect();
     Ok(
         json!({"status":if !unobserved.is_empty() || !unresolved.is_empty(){"incomplete"}else if !failures.is_empty(){"failed"}else{"passed"},"failed_cases":failures,"unresolved_cases":unresolved,"rotation_status":if !unobserved.is_empty() || !unresolved.is_empty(){"incomplete"}else{"passed"},"pending_service_status":if !unobserved.is_empty(){"not_observed"}else{"observed"},"pending_service":overlap,"unobserved_service_wallets":unobserved,"replacement_job":job,"generation":generation,"promotion":true,"refill_ready":true,"source_submissions":1}),
     )
 }
 
-// Keep the original promotion snapshot even when allocation is only seen later.
-fn replacement_job(
-    boundary: &Value,
-    pool: &str,
-    events: &[Value],
-    phase: &str,
-    index: usize,
-    count: usize,
-) -> Result<Option<String>> {
-    let initial_job = x402_treazury::qualification::lifecycle::consumed_reserve(
+fn active_wallet(pool: &Value) -> Result<&Value> {
+    pool["addresses"]
+        .as_array()
+        .context("promoted wallets missing")?
+        .iter()
+        .find(|w| w["role"] == "ACTIVE")
+        .context("promoted active missing")
+}
+
+// Recheck the consumed slot and its generation against the same baseline.
+// Another READY payer could independently satisfy consumed_reserve.
+fn allocation<'a>(boundary: &Value, pool: &str, state: &'a Value) -> Result<Option<&'a Value>> {
+    let job = x402_treazury::qualification::lifecycle::consumed_reserve(
         &boundary["before"],
-        &boundary["after"],
+        state,
         pool,
     )?;
     ensure!(
-        boundary["replacement_job"] == json!(initial_job),
-        "replacement job mismatch"
+        active_wallet(selected(state, pool)?)?["id"]
+            == active_wallet(selected(&boundary["after"], pool)?)?["id"],
+        "refill changed the promoted wallet"
     );
-    let job = if let Some(job) = initial_job {
-        job
-    } else {
-        let Some(ready) = round_event(events, "rotation_refill_ready", phase, index, count)? else {
-            return Ok(None);
-        };
-        let job = x402_treazury::qualification::lifecycle::consumed_reserve(
-            &boundary["before"],
-            &ready["state"],
-            pool,
-        )?
-        .context("replacement allocation missing from readiness observation")?;
-        ensure!(
-            ready["job"] == job,
-            "later replacement correlation mismatch"
-        );
-        job
+    let Some(id) = job else {
+        return Ok(None);
     };
-    Ok(Some(job))
+    state["funding_jobs"]
+        .as_array()
+        .context("refill jobs missing")?
+        .iter()
+        .find(|job| job["id"] == id)
+        .context("replacement job disappeared")
+        .map(Some)
+}
+
+fn same_job(original: &Value, observed: &Value) -> Result<()> {
+    for field in ["id", "pool_id", "wallet_id", "recipient", "operation_id"] {
+        ensure!(
+            original[field] == observed[field],
+            "refill changed its original funding operation/binding"
+        );
+    }
+    Ok(())
+}
+
+fn replacement_snapshot<'a>(
+    event: &'a Value,
+    boundary: &Value,
+    round: &RotationRound,
+) -> Option<(&'a str, &'a Value)> {
+    let detail = &event["detail"];
+    let kind = event["kind"].as_str()?;
+    let same_round = detail["phase"] == boundary["phase"] && detail["round"] == boundary["round"];
+    let state = match kind {
+        "rotation_promotion" if same_round => &detail["after"],
+        "restart_requested" | "rotation_refill_ready" if same_round => &detail["state"],
+        "application_payment" | "application_receipt" => {
+            let case = detail["case"].as_str()?;
+            if !round.service_cases.iter().any(|id| id == case) {
+                return None;
+            }
+            let state = if kind == "application_payment" {
+                &detail["lifecycle"]
+            } else {
+                &detail["receipt"]["lifecycle"]["state"]
+            };
+            if state.is_null() || state["available"] == false {
+                return None;
+            }
+            state
+        }
+        _ => return None,
+    };
+    Some((kind, state))
+}
+
+// The promotion can leave a vacancy. Keep the first observed allocation
+// through service and the restart checkpoint, independently of readiness.
+pub(crate) fn replacement_job<'a>(
+    boundary: &Value,
+    pool: &str,
+    events: &'a [Value],
+    round: &RotationRound,
+) -> Result<Option<&'a Value>> {
+    let mut original = None;
+    let mut checkpoint = false;
+    let mut snapshots = events
+        .iter()
+        .filter_map(|event| replacement_snapshot(event, boundary, round))
+        .enumerate();
+    while let Some((index, (kind, state))) = snapshots.next() {
+        if kind == "rotation_refill_ready" {
+            ensure!(
+                snapshots.next().is_none(),
+                "refill observation follows readiness"
+            );
+            break;
+        }
+        ensure!(
+            !checkpoint,
+            "service observation follows the restart request"
+        );
+        checkpoint = kind == "restart_requested";
+        let observed = allocation(boundary, pool, state)?;
+        if index == 0 {
+            ensure!(
+                kind == "rotation_promotion",
+                "refill observation predates promotion"
+            );
+            ensure!(
+                boundary.get("replacement_job")
+                    == Some(observed.map_or(&Value::Null, |j| &j["id"])),
+                "replacement job mismatch"
+            );
+        }
+        let Some(job) = observed else {
+            ensure!(original.is_none(), "replacement allocation disappeared");
+            continue;
+        };
+        if job["operation_id"].as_str().is_none_or(str::is_empty) {
+            return Ok(None);
+        }
+        if let Some(first) = original {
+            same_job(first, job)?;
+        } else {
+            original = Some(job);
+        }
+    }
+    Ok(original)
 }
 
 struct Promotion<'a> {
@@ -390,21 +481,6 @@ fn case_outcomes(
                 ),
                 "duplicate rotation evidence: application_payment"
             );
-            let find = |kind: &str| -> Result<&Value> {
-                let mut rows = events.iter().filter(|e| {
-                    e["kind"] == kind
-                        && e["detail"]["case"] == *id
-                        && e["detail"]["attempt_id"] == payment["attempt_id"]
-                });
-                let found = rows
-                    .next()
-                    .context("rotation attempt observation missing")?;
-                ensure!(
-                    rows.next().is_none(),
-                    "duplicate rotation attempt observation"
-                );
-                Ok(&found["detail"])
-            };
             if !verify_case_admission(payment, wallet, observation, round, id, promotion)? {
                 failures.push(id.clone());
                 continue;
@@ -420,11 +496,7 @@ fn case_outcomes(
                     .context("service wallet missing")?
                     .to_owned();
                 service_wallets.insert(wallet_name.clone());
-                let receipt = find("application_receipt")?;
-                let debit = find("application_debit_verified")?;
-                if let Some(evidence) = x402_treazury::qualification::lifecycle::refill_service(
-                    payment, receipt, debit, job,
-                )? {
+                if let Some(evidence) = service_overlap(events, payment, id, job)? {
                     overlap_wallets.insert(wallet_name);
                     overlap.push(evidence);
                 }
@@ -438,6 +510,37 @@ fn case_outcomes(
         service_wallets,
         overlap_wallets,
     })
+}
+
+fn service_overlap(
+    events: &[Value],
+    payment: &Value,
+    id: &str,
+    job: &str,
+) -> Result<Option<Value>> {
+    let find = |kind: &str| -> Result<&Value> {
+        let mut rows = events.iter().filter(|e| {
+            e["kind"] == kind
+                && e["detail"]["case"] == id
+                && e["detail"]["attempt_id"] == payment["attempt_id"]
+        });
+        let found = rows
+            .next()
+            .context("rotation attempt observation missing")?;
+        ensure!(
+            rows.next().is_none(),
+            "duplicate rotation attempt observation"
+        );
+        Ok(&found["detail"])
+    };
+    let receipt = find("application_receipt")?;
+    let debit = find("application_debit_verified")?;
+    if payment["lifecycle"]["available"] == false
+        || receipt["receipt"]["lifecycle"]["state"].is_null()
+    {
+        return Ok(None);
+    }
+    x402_treazury::qualification::lifecycle::refill_service(payment, receipt, debit, job)
 }
 
 fn verify_case_admission(
@@ -468,6 +571,7 @@ fn verify_case_admission(
     );
     if round.service_cases.iter().any(|case| case == id) && *wallet == round.pool {
         return Ok(payment["pool"] == pool
+            && payment["wallet"] == active["id"]
             && payment["generation"].as_u64() == Some(generation)
             && payment["address"]
                 .as_str()
@@ -484,7 +588,7 @@ fn verify_case_admission(
 fn verify_refill_readiness(
     ready: &Value,
     boundary: &Value,
-    observation: &Value,
+    original: &Value,
     promotion: &Promotion<'_>,
 ) -> Result<()> {
     let Promotion {
@@ -494,27 +598,13 @@ fn verify_refill_readiness(
         ..
     } = *promotion;
     ensure!(
-        ready["job"] == job && ready["state"]["treasury_id"] == observation["state"]["treasury_id"],
+        ready["job"] == job && ready["state"]["treasury_id"] == boundary["before"]["treasury_id"],
         "refill readiness identity mismatch"
     );
-    let original_job = boundary["after"]["funding_jobs"]
-        .as_array()
-        .context("promotion jobs missing")?
-        .iter()
-        .find(|j| j["id"] == job)
-        .context("promoted job missing")?;
-    let completed_job = ready["state"]["funding_jobs"]
-        .as_array()
-        .context("ready jobs missing")?
-        .iter()
-        .find(|j| j["id"] == job)
-        .context("completed job missing")?;
-    for field in ["pool_id", "wallet_id", "recipient", "operation_id"] {
-        ensure!(
-            !original_job[field].is_null() && original_job[field] == completed_job[field],
-            "refill changed its original funding operation/binding"
-        );
-    }
+    let completed_job = allocation(boundary, pool, &ready["state"])
+        .context("refill changed its original funding operation/binding")?
+        .context("ready reserve does not occupy the consumed slot")?;
+    same_job(original, completed_job)?;
     ensure!(
         refill_ready(&ready["state"], pool, job, generation)?,
         "recorded refill is not ready"
@@ -557,7 +647,6 @@ mod tests {
             json!([{"operation_id":"op","submission":"CONFIRMED","attempts":1}]);
         let mut events = vec![
             json!({"kind":"rotation_promotion","detail":{"phase":"rotation","round":0,"before":before,"after":after,"replacement_job":"j","skipped":[]}}),
-            json!({"kind":"rotation_refill_ready","detail":{"phase":"rotation","round":0,"job":"j","state":ready}}),
         ];
         let mut cases = Vec::new();
         let mut proofs = std::collections::BTreeMap::new();
@@ -566,7 +655,7 @@ mod tests {
                 json!({"case":id,"execution":"COMPLETED","semantic":"PASSED","settlement":"USED"}),
             );
             events.push(json!({"kind":"application_claim","detail":{"case":id,"server":"main","source":"api","session":"session"}}));
-            let payment = json!({"case":id,"session":"session","attempt_id":id,"pool":"p","pool_name":"pool","generation":0,"address":format!("0x{:040x}",2),"amount":"10","admitted_micros":20,"lifecycle":after});
+            let payment = json!({"case":id,"session":"session","attempt_id":id,"pool":"p","pool_name":"pool","wallet":"b","generation":0,"address":format!("0x{:040x}",2),"amount":"10","admitted_micros":20,"lifecycle":after});
             let receipt = json!({"case":id,"session":"session","attempt_id":id,"receipt":{"classification":"seller_success","transaction":id,"signed_request_started_micros":30,"response_observed_micros":40,"lifecycle":{"observed_micros":50,"state":after}}});
             let debit = json!({"case":id,"session":"session","attempt_id":id,"status":"verified","proof":{"payer":payment["address"],"amount_atomic":"10","transaction":id}});
             proofs.insert(id.into(), debit["proof"].clone());
@@ -578,6 +667,7 @@ mod tests {
                 events.push(json!({"kind":kind,"detail":detail}));
             }
         }
+        events.push(json!({"kind":"rotation_refill_ready","detail":{"phase":"rotation","round":0,"job":"j","state":ready}}));
         (
             phase,
             events,
@@ -726,7 +816,7 @@ mod tests {
                 }
                 _ => unreachable!(),
             }
-            events.push(event);
+            events.insert(events.len() - 1, event);
         }
         assert_eq!(
             phase_result(
@@ -763,7 +853,7 @@ mod tests {
     #[test]
     fn readiness_requires_current_destination_and_one_confirmed_source_submission() {
         let (_, events, _, _, _, _, _) = fixture();
-        let state = &events[1]["detail"]["state"];
+        let state = &events.last().unwrap()["detail"]["state"];
         assert!(refill_ready(state, "p", "j", 0).unwrap());
         for (pointer, value) in [
             ("/pools/0/addresses/2/destination_recorded", json!(false)),
@@ -1042,9 +1132,12 @@ mod tests {
             ),
         ] {
             let mut f = fixture();
-            let mut events = json!(f.1);
-            *events.pointer_mut(pointer).unwrap() = value;
-            f.1 = events.as_array().unwrap().clone();
+            let index = if pointer.starts_with("/0/") {
+                0
+            } else {
+                f.1.len() - 1
+            };
+            *f.1[index].pointer_mut(&pointer[2..]).unwrap() = value;
             assert_eq!(assess(&f).unwrap_err().to_string(), error, "{pointer}");
         }
         for kind in [
@@ -1059,7 +1152,7 @@ mod tests {
                     .find(|e| e["kind"] == kind && e["detail"]["case"] == "s")
                     .unwrap()
                     .clone();
-            f.1.push(duplicate);
+            f.1.insert(f.1.len() - 1, duplicate);
             assert_eq!(
                 assess(&f).unwrap_err().to_string(),
                 if matches!(kind, "application_receipt" | "application_debit_verified") {
@@ -1075,35 +1168,150 @@ mod tests {
         assert_eq!(assess(&f).unwrap(), assess(&fixture()).unwrap());
     }
 
-    #[test]
-    fn delayed_replacement_allocation_does_not_rewrite_the_promotion_snapshot() {
+    fn delayed() -> Fixture {
         let mut f = fixture();
-        let before = f.4["state"].clone();
-        let after = f.1[0]["detail"]["after"].clone();
-        let mut vacant = after.clone();
+        let promotion = &mut f.1[0]["detail"];
+        promotion["replacement_job"] = Value::Null;
+        let vacant = &mut promotion["after"];
         vacant["pools"][0]["addresses"]
             .as_array_mut()
             .unwrap()
             .pop();
         vacant["pools"][0]["reserve_claims"][0]["wallet_id"] = Value::Null;
         vacant["funding_jobs"] = json!([]);
-        f.4["state"] = before.clone();
-        f.3["estimate"] = x402_treazury::qualification::depletion_estimate(&f.4, "10", 1).unwrap();
-        f.1[0]["detail"]["before"] = before;
-        f.1[0]["detail"]["after"] = vacant;
-        f.1[0]["detail"]["replacement_job"] = Value::Null;
-        f.1[1]["detail"]["state"] = after;
-        // Skip cases to isolate the correlation between promotion and later allocation.
-        for case in &mut f.2 {
-            case["execution"] = json!("SKIPPED_TARGET_REACHED");
+        f
+    }
+
+    fn service_state<'a>(f: &'a mut Fixture, kind: &str) -> &'a mut Value {
+        let event =
+            f.1.iter_mut()
+                .find(|e| e["kind"] == kind && e["detail"]["case"] == "s")
+                .unwrap();
+        if kind == "application_payment" {
+            &mut event["detail"]["lifecycle"]
+        } else {
+            &mut event["detail"]["receipt"]["lifecycle"]["state"]
         }
-        let ready = f.1.remove(1);
-        assert_eq!(
-            assess(&f).unwrap(),
-            json!({"status":"incomplete",
-            "reason":"reserve consumption recorded; replacement readiness not yet observed"})
-        );
+    }
+
+    #[test]
+    fn delayed_allocation_uses_pending_service_without_rewriting_promotion() {
+        let mut f = delayed();
+        let promotion = f.1[0].clone();
+        assert_eq!(assess(&f).unwrap(), assess(&fixture()).unwrap());
+        assert_eq!(f.1[0], promotion);
+        let ready = f.1.pop().unwrap();
+        let pending = assess(&f).unwrap();
+        assert_eq!(pending["status"], "incomplete");
+        assert_eq!(pending["pending_service"][0]["job"], "j");
         f.1.insert(1, ready);
-        assert_eq!(assess(&f).unwrap_err().to_string(), "promoted job missing");
+        assert!(
+            assess(&f).is_err(),
+            "pending service cannot follow readiness"
+        );
+    }
+
+    #[test]
+    fn readiness_cannot_supply_missing_pending_service_evidence() {
+        let mut f = delayed();
+        let vacant = f.1[0]["detail"]["after"].clone();
+        *service_state(&mut f, "application_payment") = vacant.clone();
+        // Allocation during the call cannot prove a full pending interval.
+        let result = assess(&f).unwrap();
+        assert_eq!(result["status"], "incomplete");
+        assert_eq!(result["pending_service_status"], "not_observed");
+        *service_state(&mut f, "application_receipt") = vacant;
+        assert_eq!(assess(&f).unwrap()["status"], "incomplete");
+        let mut f = delayed();
+        service_state(&mut f, "application_payment")["funding_jobs"][0]["operation_id"] =
+            Value::Null;
+        assert_eq!(assess(&f).unwrap()["status"], "incomplete");
+        for kind in ["application_payment", "application_receipt"] {
+            let mut f = delayed();
+            *service_state(&mut f, kind) = if kind == "application_payment" {
+                json!({"available":false,"reason":"status_observation_unavailable"})
+            } else {
+                Value::Null
+            };
+            assert_eq!(assess(&f).unwrap()["status"], "incomplete");
+        }
+    }
+
+    #[test]
+    fn another_valid_promotion_cannot_supply_the_delayed_replacement() {
+        let mut f = delayed();
+        let mut other = service_state(&mut f, "application_payment").clone();
+        let boundary = &mut f.1[0]["detail"];
+        let large = json!({"slot":"large","enabled":true,"generation":9,"wallet_id":"d","destination_ready":true});
+        for state in ["before", "after"] {
+            let pool = &mut boundary[state]["pools"][0];
+            pool["addresses"]
+                .as_array_mut()
+                .unwrap()
+                .push(wallet("d", 4, "READY", "100"));
+            pool["reserve_claims"]
+                .as_array_mut()
+                .unwrap()
+                .push(large.clone());
+        }
+        let pool = &mut other["pools"][0];
+        pool["addresses"][1] = wallet("b", 2, "READY", "100");
+        pool["addresses"]
+            .as_array_mut()
+            .unwrap()
+            .push(wallet("d", 4, "ACTIVE", "90"));
+        pool["reserve_claims"] = json!([
+            boundary["before"]["pools"][0]["reserve_claims"][0],
+            {"slot":"large","enabled":true,"generation":10,"wallet_id":"c","destination_ready":false}
+        ]);
+        assert!(
+            allocation(boundary, "p", &boundary["after"])
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            x402_treazury::qualification::lifecycle::consumed_reserve(
+                &boundary["before"],
+                &other,
+                "p"
+            )
+            .unwrap()
+            .as_deref(),
+            Some("j")
+        );
+        assert!(allocation(boundary, "p", &other).is_err());
+    }
+
+    #[test]
+    fn delayed_allocation_rejects_changed_service_or_readiness_evidence() {
+        for (path, value) in [
+            ("/pools/0/reserve_claims/0/generation", json!(6)),
+            ("/pools/0/reserve_claims/0/slot", json!("large")),
+            ("/funding_jobs/0/id", json!("other")),
+            ("/funding_jobs/0/operation_id", json!("other")),
+            ("/funding_jobs/0/wallet_id", json!("other")),
+            ("/funding_jobs/0/recipient", json!(format!("0x{:040x}", 4))),
+        ] {
+            for kind in [
+                "application_payment",
+                "application_receipt",
+                "rotation_refill_ready",
+            ] {
+                let mut f = delayed();
+                let state = if kind == "rotation_refill_ready" {
+                    &mut f.1.last_mut().unwrap()["detail"]["state"]
+                } else {
+                    service_state(&mut f, kind)
+                };
+                *state.pointer_mut(path).unwrap() = value.clone();
+                assert!(assess(&f).is_err(), "{kind} {path}");
+            }
+        }
+        // Consistent admission and receipt still have to match readiness.
+        let mut f = delayed();
+        for kind in ["application_payment", "application_receipt"] {
+            service_state(&mut f, kind)["funding_jobs"][0]["operation_id"] = json!("other");
+        }
+        assert!(assess(&f).is_err());
     }
 }
