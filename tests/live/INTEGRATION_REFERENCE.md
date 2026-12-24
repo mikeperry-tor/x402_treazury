@@ -259,7 +259,8 @@ Keep listener credential names separate from managed transport variables.
   application failure, registry errors during readiness, and deadlines for
   the run, rotation rounds, or final observation stop execution. The runner
   rechecks cancellation, child health, and the applicable deadline after
-  reading readiness evidence. Late observations cannot establish readiness.
+  reading readiness evidence. Late observations cannot establish readiness,
+  qualify a Tor outage, or mark a post-batch wait complete.
   It records answered peers and retains uncertain reservations while it drains
   the batch. A call cancelled before dispatch has no start time and cannot
   establish overlap.

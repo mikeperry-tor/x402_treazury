@@ -920,7 +920,7 @@ async fn rotation_early_guards_preserve_attempted_state_and_reject_second_baseli
 }
 
 #[tokio::test]
-async fn outage_preparation_refuses_managed_application_before_any_dispatch() {
+async fn managed_outage_and_late_observations_cannot_publish_success() {
     let mut f = Fixture::new(Failure::None);
     let environment = BTreeMap::new();
     let launcher = session::Launcher {
@@ -953,14 +953,17 @@ async fn outage_preparation_refuses_managed_application_before_any_dispatch() {
         .registry
         .report(Some(&f.manifest.run_id), now().unwrap())
         .unwrap();
+    let stop = CancellationToken::new();
+    let context = ExecutionContext {
+        manifest: &f.manifest,
+        clients: &BTreeMap::new(),
+        snapshot: &Value::Null,
+        origin: Instant::now(),
+        stop: &stop,
+    };
     let error = prepare_outage(
-        &mut f.registry,
-        &f.manifest,
-        (&phase, Instant::now() + Duration::from_secs(5)),
-        &BTreeMap::new(),
-        &json!({}),
-        &mut None,
-        &CancellationToken::new(),
+        &f.registry, &context, &phase, Instant::now() + Duration::from_secs(5),
+        application.running().unwrap(), &mut None,
     )
     .await
     .unwrap_err();
@@ -968,6 +971,39 @@ async fn outage_preparation_refuses_managed_application_before_any_dispatch() {
         error.to_string(),
         "refusing Tor outage while a managed application is running; use a separate keyless deployment"
     );
+    let evidence = json!({"phase":phase.id,"cached_case":"s0","uncached_case":"d1",
+        "cached_help_identical":true,"uncached_http_connect_failure":true,"scope":"fixture"});
+    assert!(record_observation(
+        &f.registry, &f.manifest.run_id, "tor_outage_qualified", &evidence,
+        application.running().unwrap(), Instant::now(), &stop,
+    ).is_err());
+
+    // Simulate a delayed wake after the initial fit check succeeds.
+    let mut unsigned = f.manifest.clone();
+    unsigned.start.pools.clear();
+    unsigned.limits.post_batch_wait_ms = 100;
+    tokio::time::pause();
+    {
+        let wait = settle_batch(
+            &mut f.registry, &unsigned, &unsigned.phases[0], "fixture",
+            &mut application, Instant::now() + Duration::from_secs(1), &stop,
+        );
+        tokio::pin!(wait);
+        tokio::select! {
+            biased;
+            result = &mut wait => panic!("wait ended before clock advance: {result:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(wait.await.is_err());
+    }
+    tokio::time::resume();
+    let db = rusqlite::Connection::open(f.state.join("live-integration/registry.sqlite")).unwrap();
+    let count = |kind| db.query_row(
+        "SELECT COUNT(*) FROM events WHERE kind=?1", [kind], |row| row.get::<_, i64>(0),
+    ).unwrap();
+    assert_eq!(count("post_batch_wait"), 1);
+    assert_eq!(count("post_batch_wait_completed"), 0);
     let after = f
         .registry
         .report(Some(&f.manifest.run_id), now().unwrap())

@@ -208,12 +208,11 @@ impl Controller {
         let observation =
             await_baseline(registry, m, phase, &request, child, deadline, stop).await?;
         let (estimate, generation) = estimate_baseline(&observation, &pool, phase, &round, prior)?;
-        check_observation(child, deadline, stop)?;
-        registry.event(
+        record_observation(registry,
             &m.run_id,
             "rotation_started",
             &json!({"phase":phase.id,"round":round_index,"request":request,"estimate":estimate}),
-            now()?,
+            child, deadline, stop,
         )?;
         Ok(Some(Self {
             phase: phase.clone(),
@@ -374,12 +373,11 @@ impl Controller {
             let expected_generation = self.generation;
             if crate::rotation_report::refill_ready(&state, &self.pool, &job, expected_generation)?
             {
-                check_observation(child, deadline, stop)?;
-                registry.event(
+                record_observation(registry,
                     &m.run_id,
                     "rotation_refill_ready",
                     &json!({"phase":self.phase.id,"round":self.round_index,"job":job,"state":state}),
-                    now()?,
+                    child, deadline, stop,
                 )?;
                 return Ok(());
             }

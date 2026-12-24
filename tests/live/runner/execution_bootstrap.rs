@@ -73,13 +73,12 @@ pub(super) async fn wait(
             "funding or destination confirmation has not completed"
         };
         if ready(&snapshot, &manifest.start.pools)? {
-            check_observation(child, deadline, stop)?;
-            registry.event(
+            record_observation(registry,
                 &manifest.run_id,
                 "bootstrap_ready",
                 &json!({"pools":manifest.start.pools,
                 "snapshot":snapshot["treasury_status"]}),
-                now()?,
+                child, deadline, stop,
             )?;
             eprintln!(
                 "qualification managed pools bootstrapped; proceeding with reviewed API cases"

@@ -247,6 +247,21 @@ fn check_observation(child: &mut Process, deadline: Instant, stop: &Cancellation
     Ok(())
 }
 
+// Validate readiness after the evidence has been assembled. Facts about
+// completed work and cleanup must remain recordable even after expiry.
+fn record_observation(
+    registry: &Registry,
+    run: &str,
+    kind: &str,
+    detail: &Value,
+    child: &mut Process,
+    deadline: Instant,
+    stop: &CancellationToken,
+) -> Result<()> {
+    check_observation(child, deadline, stop)?;
+    registry.event(run, kind, detail, now()?)
+}
+
 async fn inventory(client: &mcp::Client, expected: &Value, limit: usize, deadline: Instant, stop: &CancellationToken) -> Result<()> {
     tokio::select! {
         biased;
@@ -328,15 +343,8 @@ async fn execute(
             continue;
         }
         prepare_outage(
-            registry,
-            m,
-            (phase, phase_deadline),
-            clients,
-            &snapshot,
-            runtime,
-            stop,
-        )
-        .await?;
+            registry, &execution, phase, phase_deadline, child.running()?, runtime,
+        ).await?;
         let round_count = match &phase.scenario {
             Scenario::Lifecycle { rounds, .. } => rounds.len(),
             _ => 1,
@@ -347,10 +355,11 @@ async fn execute(
                 .await?;
         }
         if matches!(&phase.scenario, Scenario::TorOutage { .. }) {
-            check_stop(stop)?;
-            ensure!(Instant::now() < phase_deadline, "outage deadline exceeded");
             let evidence = crate::tor::outage::results(registry, m, phase)?;
-            registry.event(&m.run_id, "tor_outage_qualified", &evidence, now()?)?;
+            record_observation(
+                registry, &m.run_id, "tor_outage_qualified", &evidence,
+                child.running()?, phase_deadline, stop,
+            )?;
             runtime
                 .as_mut()
                 .context("owned runtime missing")?
@@ -713,13 +722,12 @@ async fn settle_batch(
         tokio::select! {
             _ = stop.cancelled() => anyhow::bail!("post-batch wait cancelled"),
             _ = fault.cancelled() => anyhow::bail!("child evidence failed during post-batch wait"),
+            _ = tokio::time::sleep_until(phase_deadline) => anyhow::bail!("post-batch deadline reached"),
             _ = tokio::time::sleep(wait) => {},
         }
-        registry.event(
-            &m.run_id,
-            "post_batch_wait_completed",
-            &json!({"batch":batch}),
-            now()?,
+        record_observation(
+            registry, &m.run_id, "post_batch_wait_completed", &json!({"batch":batch}),
+            child.running()?, phase_deadline, stop,
         )?;
     }
     if !m.start.pools.is_empty() {
@@ -787,14 +795,15 @@ fn phase_deadline(m: &Manifest, phase: &Phase, deadline: Instant) -> Result<Opti
 }
 
 async fn prepare_outage(
-    registry: &mut Registry,
-    m: &Manifest,
-    (phase, phase_deadline): (&Phase, Instant),
-    clients: &BTreeMap<String, mcp::Client>,
-    snapshot: &Value,
+    registry: &Registry,
+    execution: &ExecutionContext<'_>,
+    phase: &Phase,
+    phase_deadline: Instant,
+    child: &mut Process,
     runtime: &mut Option<&mut crate::tor::session::Runtime>,
-    stop: &CancellationToken,
 ) -> Result<()> {
+    let m = execution.manifest;
+    let stop = execution.stop;
     if let Scenario::TorOutage { warm_case, .. } = &phase.scenario {
         ensure!(
             m.start.pools.is_empty(),
@@ -805,9 +814,10 @@ async fn prepare_outage(
             warm["result"]["isError"] != true,
             "warm help failed; refusing outage qualification"
         );
+        check_observation(child, phase_deadline, stop)?;
         runtime.as_mut().context("Tor outage requires owned runtime")?.outage(phase_deadline).await?;
-        for (name, client) in clients {
-            let expected = snapshot["inventory"]
+        for (name, client) in execution.clients {
+            let expected = execution.snapshot["inventory"]
                 .as_array()
                 .context("inventory missing")?
                 .iter()
@@ -815,13 +825,12 @@ async fn prepare_outage(
                 .context("listener missing")?;
             inventory(client, expected, m.limits.result_bytes, phase_deadline, stop).await?;
         }
-        check_stop(stop)?;
-        ensure!(Instant::now() < phase_deadline, "outage deadline exceeded");
-        registry.event(
+        record_observation(
+            registry,
             &m.run_id,
             "tor_outage_started",
             &json!({"phase":phase.id,"socks_closed":true,"inventory_unchanged":true}),
-            now()?,
+            child, phase_deadline, stop,
         )?;
     }
     Ok(())
