@@ -87,8 +87,7 @@ pub async fn record(headers: &reqwest::header::HeaderMap) -> Result<()> {
         let mut db = connection(&context.guard.binding)?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         context.require_claim(&tx)?;
-        let count: i64 = tx.query_row("SELECT COUNT(*) FROM events WHERE run=?1 AND kind='application_challenge' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.case')=?2",
-            params![context.guard.binding.run,context.claim.case], |r|r.get(0))?;
+        let count=events::count(&tx,&context.guard.binding.run,"application_challenge",|_,e:&events::ApplicationChallenge| e.case==context.claim.case)?;
         let event = json!({"case":context.claim.case,"session":context.guard.binding.session,"ordinal":count,
             "observed_micros":context.elapsed_micros(),"observation":observation});
         tx.execute("INSERT INTO events(run,kind,detail,at) VALUES(?1,'application_challenge',?2,?3)",

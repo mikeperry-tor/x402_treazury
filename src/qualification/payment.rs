@@ -150,27 +150,10 @@ pub struct ApplicationClaim {
 
 impl ApplicationClaim {
     pub(super) fn verify(&self, db: &Connection, run: &str) -> Result<()> {
-        let mut claims = db.prepare(&format!(
-            "SELECT {} FROM events WHERE run=?1 AND kind='application_claim' ORDER BY seq",
-            document_column("detail")
-        ))?;
-        let mut matched = false;
-        for raw in claims.query_map([run], |row| row_document(row, 0))? {
-            let raw = raw?;
-            // Serde also accepts positional arrays, which have no SQLite $.case key.
-            ensure!(
-                raw.trim_ascii_start().starts_with('{'),
-                "expected an application claim object"
-            );
-            let claim: ApplicationClaim = crate::config_io::parse_json(raw.as_bytes())?;
-            if claim.case == self.case {
-                ensure!(
-                    !matched && &claim == self,
-                    "ambiguous or mismatched application claim"
-                );
-                matched = true;
-            }
-        }
+        let stored = events::unique::<Self>(db, run, "application_claim", |claim| {
+            claim.case == self.case
+        })?;
+        let matched = stored.as_ref() == Some(self);
         ensure!(matched, "missing application claim");
         Ok(())
     }
@@ -237,13 +220,18 @@ impl PaymentContext {
     fn save_receipt(&self, attempt: &str, receipt: Value) -> Result<()> {
         let mut db = connection(&self.guard.binding)?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let matched: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM events WHERE run=?1 AND kind='application_payment' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.case')=?2 AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.session')=?3 AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.attempt_id')=?4)",
-            params![self.guard.binding.run,self.claim.case,self.guard.binding.session,attempt], |r| r.get(0))?;
-        ensure!(matched, "receipt lacks correlated admitted payment");
-        let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM events WHERE run=?1 AND kind='application_receipt' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.attempt_id')=?2)",
-            params![self.guard.binding.run,attempt], |r| r.get(0))?;
+        let run = &self.guard.binding.run;
+        events::require_receipt_target(
+            &tx,
+            run,
+            attempt,
+            &self.claim.case,
+            &self.guard.binding.session,
+        )?;
+        let exists = events::unique(&tx, run, "application_receipt", |r: &events::AttemptId| {
+            r.attempt_id == attempt
+        })?
+        .is_some();
         ensure!(!exists, "receipt already recorded for attempt");
         let event = json!({"case":self.claim.case,"session":self.guard.binding.session,"attempt_id":attempt,
             "receipt":receipt,"meaning":"unverified seller claim; never releases payment exposure"});
@@ -309,11 +297,13 @@ impl PaymentContext {
         event.insert("stage".into(), json!("signed_admission_pending"));
         event.insert("admission_evidence_version".into(), json!(2));
         event.insert("admitted_micros".into(), json!(self.elapsed_micros()));
+        let encoded = Value::Object(event).to_string();
+        let _: events::ApplicationPayment = events::object(&encoded)?;
         // Every authorization consumes this case's existing permit. Earlier
         // attempts remain charged even when another wallet later succeeds.
         tx.execute(
             "INSERT INTO events(run,kind,detail,at) VALUES(?1,'application_payment',?2,?3)",
-            params![self.guard.binding.run, Value::Object(event).to_string(), at],
+            params![self.guard.binding.run, encoded, at],
         )
         .context("qualification payment already recorded or evidence journal unavailable")?;
         let totals =
@@ -373,7 +363,7 @@ mod tests {
         (dir, Guard::new(binding, true).unwrap(), db)
     }
     fn attempt(amount: &str) -> Value {
-        json!({"attempt_id":"attempt","pool":"pool_uuid","pool_name":"pool","wallet":"wallet_uuid","generation":0,"amount":amount,"address":"0x00","requirements_hash":"hash"})
+        json!({"attempt_id":"attempt","pool":"pool_uuid","pool_name":"pool","wallet":"wallet_uuid","generation":0,"amount":amount,"address":"0x00","requirements_hash":"hash","ownership_evidence_version":1,"payer_role":"ACTIVE","reserve_slot":null,"claim_generation":null,"balance_evidence":{"schema_version":3,"estimate_atomic":null},"lifecycle":{"available":false,"reason":"status_observation_unavailable"}})
     }
     pub(super) async fn claim(guard: Arc<Guard>) -> Claim {
         super::super::claim_with(
@@ -435,6 +425,7 @@ mod tests {
     async fn ambiguous_claim_cannot_admit_payment_retry_or_observations() {
         for rewrite in [
             r#"UPDATE events SET detail=substr(detail,1,length(detail)-1)||',"session":"different"}' WHERE kind='application_claim'"#,
+            "UPDATE events SET detail=json_set(detail,'$.tool','different') WHERE kind='application_claim'",
             "UPDATE events SET detail=json_array(detail->>'case',detail->>'session',detail->>'server',detail->>'source',detail->>'tool',detail->>'mode',detail->>'started_micros') WHERE kind='application_claim'",
         ] {
             let (_dir, guard, db) = fixture(true);

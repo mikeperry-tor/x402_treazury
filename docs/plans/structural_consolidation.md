@@ -2,7 +2,7 @@
 
 **Status** - In progress on `structural_consolidation`, branched from
 `deadcode_pruning` at `508f97c8`. Slices A, B and C passed integration
-review. The next phase is D1.
+review. D1 passed implementation review. D2 is in progress.
 
 The starting baseline for this plan is
 `5b6b64381bc6a501bb15076782f183b22d32c867` (following retirement of the dead
@@ -62,8 +62,9 @@ handoff.
 | [C2](#c2-discovery-candidate-sum-type-and-unified-validation) | `Candidate` sum type and shared listener record validation | `83b4fa53` | Clippy, 241 library and 110 integration passes before the path fix in IC | Reviewed tombstones, aliases and schema reference disclosure in inspection and MCP results | Done |
 | [C3](#c3-rotation-store-disposition-and-ownership-consolidation) | Shared disposition CTE helper, operation-scoped health, self-keyed `ChainView` | `842e2683` | Clippy, 585 library, 415 integration and 92 lifecycle passes | Reviewed legacy schema 23, late confirmations, archived callbacks, rekeyed balances and diagnostic isolation | Done |
 | IC | Integration boundary C (C1 through C3) | `842e2683` | Static, Clippy, 32 compatibility, 450 library, 393 integration, 19 proving, 92 lifecycle and one codec pass in `target/structural-ic-verified-*` | Reviewed rejection of empty treasury paths before resolution. Tree matched `bb103110` after autosquash. Combined review passed | Done |
-| [D1](#d1-shared-qualification-contract-and-host-predicate) | Shared `QualificationContract`, `HostPolicy::allows_address`, env list | Pending | Static, Clippy, `integration_preparation` planning and prep tests | Pending | Pending |
-| [D2](#d2-typed-qualification-events-and-lifecycle-snapshots) | Typed `QualificationEvent` and `QualificationState` with archive adapter | Pending | Static, Clippy, qualification and runner lifecycle tests | Pending | Pending |
+| [D1](#d1-shared-qualification-contract-and-host-predicate) | Shared `QualificationContract`, `HostPolicy::allows_address`, env list | Provisional | Clippy, 304 library, 336 integration passes and 290 runner passes after port checks | Reviewed owned Tor ports and child mode | Done |
+| [D2a](#d2-typed-qualification-events-and-lifecycle-snapshots) | Typed registry queries, Store output and archive adapter | Pending | Static, Clippy, qualification and runner tests | Pending | In progress |
+| [D2b](#d2-typed-qualification-events-and-lifecycle-snapshots) | Typed lifecycle consumers and continuity checks | Pending | Static, Clippy, lifecycle, rotation and restart tests | Pending | Pending |
 | [D3](#d3-deterministic-event-projection-and-controller-split) | `QualificationProjection`, atomic transaction gating, `Controller::start` split | Pending | Static, Clippy, rotation, restart, dependency, and complexity | Pending | Pending |
 | [D4](#d4-content-bound-execution-and-unified-tor-auditing) | Persistent child handle, single-load bundle, Tor manifest and `IdentityKey` | Pending | Static, Clippy, `integration_preparation` and Tor archive tests | Pending | Pending |
 | ID | Final integration boundary D (D1 through D4) | Pending | Ordered `make check` stages and complexity | Pre-squash and post-squash | Pending |
@@ -73,11 +74,12 @@ handoff.
 
 #### Open findings and next action
 
-- **Next action** - Implement D1. Design review covered typed qualification
-  settings, host and environment policy, owned Tor supervision and preserving
-  offline archive access.
-- **C1** - Runtime reporting uses the serialized owner's connection. Clarify
-  the snapshot comment when editing the store in D2.
+- **Next action** - Finish D2. Review the event and Store migration before
+  converting lifecycle consumers. Both parts retain the D2 acceptance tests.
+  Separate commits let reviewers check the persisted record shapes before
+  reviewing decisions that depend on them.
+- **Debit evidence** - Require distinct verified attempt IDs and the verified
+  status before aggregating debit proofs. Cover contradictory nonces before D3.
 - **B1** - Payment and relay decisions share typed exchange facts.
   Original diagnostics and acquisition errors retain internal `anyhow`
   values to preserve source details. This differs from the edge-only target.
@@ -88,12 +90,10 @@ handoff.
   complexity exclusions or new warnings against the plan baseline. Revisit
   two runner warnings against main in D3 and D4. Linux, Docker consensus and
   live qualification remain unverified.
-- **D2** - Payment, offer and help checks currently trust SQLite field
-  matches for application claims. Require the shared decoder to reject
-  duplicate session keys before granting authority. Test that a damaged
-  claim cannot authorize a payment or consume a new attempt.
-- **History** - The user authorized local bugfix consolidation after main.
-  Apply Tier 1 in Phase S and preserve main, its ancestors and other refs.
+- **History** - Preserve the retired pruning plan and all checkpoint commits.
+  Fold only eligible standalone fixes on `structural_consolidation_pruned`.
+  Keep the implementation branch and every other existing ref unchanged
+  during Phase S.
 
 ## Preserved invariants, pinned dependencies, and authority limits
 
@@ -934,17 +934,16 @@ Also keep separate:
 - **Dead code pruning plan and checkpoint commits (`67a714a9` through
   `15e0fb41`, excluding `c074f313` on `origin/main`):** Note that retaining
   post-`92b2c5e7` checkpoint commits while folding Tier 1 fixes forward leaves
-  checkpoint SHA citations referring to moved commits; during Phase S, the user
-  chooses whether to drop retired `deadcode_pruning` checkpoint commits in an
-  authorized pre-merge branch cleanup or keep history unrewritten and merge
-  with Slices A through D appended cleanly.
+  checkpoint SHA citations referring to moved commits. The user chose to
+  retain these historical citations. The original commits stay reachable
+  from `deadcode_pruning` and `structural_consolidation`.
 
 ### Phase S execution rules
 
-1. Obtain explicit user authorization before rewriting any unpublished commit
-   in `c074f313..5b6b6438`, choosing between Tier 1 folding (keeping Tier 2
-   in place), a full clean rebuild of `c074f313..HEAD`, or keeping history
-   unrewritten. Never rewrite `c074f313` (`origin/main`) or earlier commits.
+1. The user authorized Tier 1 standalone bugfix folds on a new local
+   `structural_consolidation_pruned` branch only. Keep Tier 2, Tier 3,
+   companion commits and all plan history. Preserve `c074f313`, its
+   ancestors and all existing refs. Do not publish the new branch.
 2. Ensure every folded commit's regression tests survive in its target slice
    commit and every remaining commit stays buildable and bisectable.
 3. Verify exact tree parity (`git diff <pre-squash-HEAD> HEAD` is empty),

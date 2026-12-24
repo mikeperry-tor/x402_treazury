@@ -23,7 +23,7 @@ pub(super) async fn snapshot(state: &Path,treasury:&str) -> Result<Value> {
         x402_treazury::rotation::store::qualification_state(&state,x402_treazury::rotation::store::ExpectedIdentity::MustMatch(&treasury))
     })
     .await??;
-    Ok(snapshot["lifecycle"].clone())
+    Ok(serde_json::to_value(snapshot.lifecycle)?)
 }
 fn pool<'a>(state: &'a Value, id: &str) -> Result<&'a Value> {
     state["pools"]

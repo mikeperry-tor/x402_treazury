@@ -82,7 +82,8 @@ const SCHEMA: &str = concat!(
     include_str!("store/schema.sql"),
     include_str!("store/extensions.sql")
 );
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct Status {
     pub schema_version: u32,
     pub state_schema_version: u32,
@@ -155,7 +156,8 @@ impl SyncObservation {
         self.height.is_some() && self.height == self.observed_tip_height
     }
 }
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct PoolStatus {
     pub id: String,
     pub name: String,
@@ -174,11 +176,13 @@ pub struct PoolStatus {
     pub funding_degraded: bool,
     pub addresses: Vec<AddressStatus>,
 }
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct ReserveClaimStatus {
     pub slot: String,
     pub enabled: bool,
     pub generation: i64,
+    #[serde(deserialize_with = "crate::qualification::state::required_nullable")]
     pub wallet_id: Option<String>,
     /// Lower nominal sizing bound for the slot; not a credited-balance promise.
     pub target_atomic: String,
@@ -188,7 +192,8 @@ pub struct ReserveClaimStatus {
     /// Completed initial funding still occupies an uncredited reserve slot.
     pub blocked_funding_job_id: Option<String>,
 }
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct RetirementStatus {
     pub confirmed_amount: String,
     pub latest_amount: String,
@@ -201,7 +206,8 @@ pub struct RetirementStatus {
     pub disputed: Option<String>,
     pub recorded_at: i64,
 }
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct AddressStatus {
     pub id: String,
     pub address: String,
@@ -678,7 +684,7 @@ impl Store {
             "funding permits already installed"
         );
         permits.validate_treasury(&self.id)?;
-        permits.validate_state(&self.qualification_state()?)?;
+        permits.validate_state(&serde_json::to_value(self.qualification_state()?)?)?;
         self.funding_permits = Some(permits);
         Ok(())
     }
@@ -1105,7 +1111,8 @@ impl<'a> From<Option<&'a str>> for ExpectedIdentity<'a> {
     }
 }
 
-/// Borrows one existing transaction. Identity verification precedes all financial reads.
+/// Borrow the caller's transaction or the serialized runtime owner's connection.
+/// Verify identity before reading financial state.
 struct StoreSnapshot<'a> {
     db: &'a Connection,
     id: String,

@@ -1033,7 +1033,7 @@ mod tests {
         let value = serde_json::to_value(store.status().unwrap()).unwrap();
         assert_eq!(value["schema_version"], 6);
         assert_eq!(value["state_schema_version"], 23);
-        let snapshot = store.qualification_state().unwrap();
+        let snapshot = serde_json::json!(store.qualification_state().unwrap());
         assert_eq!(snapshot["treasury_status"], value);
         assert_eq!(snapshot["lifecycle"]["schema_version"], 2);
         assert_eq!(snapshot["lifecycle"]["state_schema_version"], 23);

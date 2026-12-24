@@ -272,7 +272,7 @@ async fn paid_fixture() {
         .unwrap();
     assert_eq!(consumed.generation, 1);
     assert!(consumed.wallet_id.is_none());
-    let before_reopen = store.call(|s| s.qualification_state()).await.unwrap();
+    let before_reopen = serde_json::json!(store.call(|s| s.qualification_state()).await.unwrap());
     assert_eq!(
         before_reopen["payment_attempts"].as_array().unwrap().len(),
         2
@@ -295,7 +295,7 @@ async fn paid_fixture() {
         &treasury_id,
     )
     .unwrap();
-    let after_reopen = reopened.qualification_state().unwrap();
+    let after_reopen = serde_json::json!(reopened.qualification_state().unwrap());
     assert_eq!(
         after_reopen["payment_attempts"],
         before_reopen["payment_attempts"]

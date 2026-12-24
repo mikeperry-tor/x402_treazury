@@ -62,7 +62,13 @@ impl Registry {
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE run=?1 AND kind='rotation_promotion' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.phase')=?2 AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.round')=?3)",params![run,phase_id,i64::try_from(index)?],|r|r.get(0))?;
+        let exists = events::unique(
+            &tx,
+            run,
+            "rotation_promotion",
+            |p: &events::RotationPromotion| p.phase == phase_id && p.round == index,
+        )?
+        .is_some();
         ensure!(!exists, "rotation boundary already recorded; observe only");
         let mut skipped = Vec::new();
         let mut attempted = 0;
@@ -220,6 +226,40 @@ fn validate(db: &Connection, m: &Manifest, run: &str) -> Result<BTreeSet<String>
             ensure!(skipped.insert(id), "case skipped by multiple boundaries");
         }
     }
+    validate_skips(db,run,&skipped)?;
+    Ok(skipped)
+}
+fn validate_skips(db:&Connection,run:&str,skipped:&BTreeSet<String>)->Result<()>{
+    let mut accepted_cases = std::collections::BTreeSet::new();
+    if !skipped.is_empty() {
+        events::visit(
+            db,
+            run,
+            "application_claim",
+            |_, _, c: events::ApplicationClaim| {
+                accepted_cases.insert(c.case);
+                Ok(())
+            },
+        )?;
+        events::visit(
+            db,
+            run,
+            "application_payment",
+            |_, _, p: events::ApplicationPayment| {
+                accepted_cases.insert(p.case);
+                Ok(())
+            },
+        )?;
+        events::visit(
+            db,
+            run,
+            "mcp_dispatch_intent",
+            |_, _, m: events::McpDispatchIntent| {
+                accepted_cases.insert(m.case);
+                Ok(())
+            },
+        )?;
+    }
     let mut cases =
         db.prepare("SELECT id,execution,semantic,settlement,result_hash FROM cases WHERE run=?1")?;
     for row in cases.query_map([run], |r| {
@@ -241,7 +281,7 @@ fn validate(db: &Connection, m: &Manifest, run: &str) -> Result<BTreeSet<String>
                 semantic == "NOT_EXECUTED" && settlement == "NOT_SIGNED" && result.is_none(),
                 "skipped case has execution evidence"
             );
-            let accepted: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE run=?1 AND kind IN ('application_claim','mcp_dispatch_intent','application_payment') AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.case')=?2)",params![run,id],|r|r.get(0))?;
+            let accepted = accepted_cases.contains(&id);
             let reserved: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM batches, json_each(batches.members) member WHERE batches.run=?1 AND member.value=?2)",params![run,id],|r|r.get(0))?;
             ensure!(
                 !accepted && !reserved,
@@ -249,5 +289,5 @@ fn validate(db: &Connection, m: &Manifest, run: &str) -> Result<BTreeSet<String>
             );
         }
     }
-    Ok(skipped)
+    Ok(())
 }

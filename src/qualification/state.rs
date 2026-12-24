@@ -1,0 +1,161 @@
+//! Current Store evidence. Legacy reports use the archive reader.
+use crate::rotation::{
+    store::{PoolStatus, ReserveRelease, Status},
+    transaction::TransactionFacts,
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QualificationState {
+    pub wallet_observations: Vec<WalletObservation>,
+    pub lifecycle: LifecycleSnapshot,
+    #[serde(deserialize_with = "current_status")]
+    pub treasury_status: Status,
+    pub payment_attempts: Vec<PaymentAttempt>,
+    pub payment_resolutions: Vec<PaymentResolution>,
+    pub source_preparations: Vec<Preparation>,
+    pub pending_source_operations: Vec<String>,
+    pub unprepared_archives: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LifecycleSnapshot {
+    pub schema_version: u32,
+    pub state_schema_version: u32,
+    pub treasury_id: String,
+    pub pools: Vec<PoolStatus>,
+    pub funding_jobs: Vec<LifecycleJob>,
+    pub source_operations: Vec<SourceOperation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reserve_releases: Vec<ReserveRelease>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceOperation {
+    pub operation_id: String,
+    pub submission: String,
+    pub attempts: i64,
+    pub facts: TransactionFacts,
+    pub prepared_record_sha256: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WalletObservation {
+    pub id: String,
+    pub pool: String,
+    pub role: String,
+    pub balance: Option<String>,
+    pub height: Option<i64>,
+    pub hash: Option<String>,
+    pub observation_model: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaymentAttempt {
+    pub id: String,
+    pub pool: String,
+    pub wallet: String,
+    pub generation: i64,
+    pub amount: String,
+    pub state: String,
+    pub payer: Option<String>,
+    pub payee: Option<String>,
+    pub nonce: Option<String>,
+    pub valid_after: Option<i64>,
+    pub valid_before: Option<i64>,
+    pub requirements_hash: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaymentResolution {
+    pub attempt_id: String,
+    pub outcome: String,
+    pub height: i64,
+    pub hash: String,
+    pub block_time: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Preparation {
+    pub operation_id: String,
+    pub preparation_sha256: String,
+    pub prepared_record_sha256: Option<String>,
+    pub job_id: Option<String>,
+    pub pool_name: Option<String>,
+}
+
+pub(crate) fn required_nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    Option::<T>::deserialize(d)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LifecycleJob {
+    pub id: String,
+    pub pool_id: String,
+    pub pool_name: String,
+    pub wallet_id: String,
+    pub recipient: String,
+    pub target: String,
+    pub operation_id: String,
+    pub quoted: bool,
+    #[serde(deserialize_with = "required_nullable")]
+    pub source_status: Option<String>,
+    pub credit_recorded: bool,
+    pub complete: bool,
+    #[serde(deserialize_with = "required_nullable")]
+    pub provider_outcome: Option<String>,
+    pub timed_out: bool,
+}
+
+// Generic status supports older display records. A current qualification
+// snapshot also requires explicit health and completion observations.
+fn current_status<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Status, D::Error> {
+    use serde::de::Error;
+    let raw = serde_json::Value::deserialize(d)?;
+    let jobs = raw
+        .get("funding_jobs")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| D::Error::custom("funding jobs missing"))?;
+    for job in jobs {
+        crate::qualification::lifecycle::parse_job(job)
+            .map_err(|_| D::Error::custom("missing current job evidence"))?;
+    }
+    Status::deserialize(raw).map_err(|_| D::Error::custom("invalid current status"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rotation::store::Store;
+    #[test]
+    fn current_snapshot_and_nested_lifecycle_are_strict() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::create(
+            &dir.path().join("state"),
+            &dir.path().join("key"),
+            1,
+            b"snapshot",
+        )
+        .unwrap();
+        let state = store.qualification_state().unwrap();
+        let mut value = serde_json::to_value(&state).unwrap();
+        let decoded: QualificationState = crate::config_io::decode_json(&value).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), value);
+        assert!(value["lifecycle"].get("reserve_releases").is_none());
+        value["lifecycle"]["unknown"] = true.into();
+        assert!(crate::config_io::decode_json::<QualificationState>(&value).is_err());
+        value["lifecycle"] = serde_json::to_value(state.lifecycle).unwrap();
+        value["unknown"] = true.into();
+        assert!(crate::config_io::decode_json::<QualificationState>(&value).is_err());
+    }
+}
