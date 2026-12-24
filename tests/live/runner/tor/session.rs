@@ -99,27 +99,45 @@ async fn supervise(state: &Path, m: &Manifest, allow: bool, prepare_only: bool) 
     let mut registry = Registry::open(state, false)?;
     if !prepare_only {
         registry.require_unstarted(&m.run_id)?;
+        ensure!(
+            serde_json::to_value(registry.manifest(&m.run_id)?)? == serde_json::to_value(m)?,
+            "registered manifest changed"
+        );
     }
-    let inputs = preparation::collect(m, state).await?;
-    let prepared = if prepare_only {
-        None
+    let (inputs, prepared) = if prepare_only {
+        (Some(preparation::collect(m, state).await?), None)
     } else {
         let pins = registry.pins(&m.run_id)?;
-        let snapshot = pins.catalogs
+        let bundle = pins
+            .catalogs
             .as_ref()
             .context("run requires prepare")?
             .verify(m, &pins)?;
         ensure!(
-            inputs.pins.resolved_config == pins.resolved_config,
-            "configuration changed; prepare a new run"
+            bundle
+                .config
+                .treasury
+                .as_ref()
+                .context("missing treasury")?
+                .state_dir
+                .canonicalize()?
+                == state.canonicalize()?,
+            "frozen treasury state mismatch"
         );
-        Some(snapshot)
+        (None, Some(bundle))
     };
-    let policy = inputs.deployment.network.clone();
+    let deployment = match &inputs {
+        Some(inputs) => &inputs.deployment,
+        None => prepared
+            .as_ref()
+            .context("frozen inputs missing")?
+            .config
+            .as_ref(),
+    };
+    let policy = deployment.network.clone();
     let socks =
         x402_treazury::qualification::contract::owned_socks(policy.socks_endpoint.as_ref())?;
-    let ports: Vec<_> = inputs
-        .deployment
+    let ports: Vec<_> = deployment
         .servers
         .values()
         .map(|s| s.listen.port())
@@ -171,7 +189,7 @@ async fn supervise(state: &Path, m: &Manifest, allow: bool, prepare_only: bool) 
         if prepare_only {
             let (plan, pins) = preparation::collect_catalogs_confined(
                 m,
-                inputs,
+                inputs.context("preparation inputs missing")?,
                 Some(&runtime.profile),
                 signals.stop.clone(),
             )
@@ -183,7 +201,8 @@ async fn supervise(state: &Path, m: &Manifest, allow: bool, prepare_only: bool) 
             )?;
             return Ok(0);
         }
-        let snapshot = prepared.context("prepared snapshot missing")?;
+        let bundle = prepared.context("prepared snapshot missing")?;
+        let snapshot = bundle.snapshot.clone();
         let interval_scope = super::scope::Sessions::default();
         let map = identities::for_interval(
             m,
@@ -198,17 +217,20 @@ async fn supervise(state: &Path, m: &Manifest, allow: bool, prepare_only: bool) 
             &serde_json::to_vec_pretty(&map)?,
         )?;
         expected = Some((map, Vec::new()));
-        drop(registry);
         runtime
             .tor
             .as_mut()
             .context("owned Tor missing")?
             .healthy()?;
-        let execution =
-            execution::run_owned_with_funding(state, &m.run_id, &mut runtime, allow)
-                .await;
-        let registry = Registry::open(state, true)?;
-        let report = registry.projection(m,true)?.evidence;
+        let execution = execution::run_owned_with_funding(
+            &mut registry,
+            &m.run_id,
+            &mut runtime,
+            bundle,
+            allow,
+        )
+        .await;
+        let report = registry.network_evidence(&m.run_id)?;
         let projection = interval_scope.project(m, &report)?;
         let map = identities::for_interval(
             &projection.manifest,

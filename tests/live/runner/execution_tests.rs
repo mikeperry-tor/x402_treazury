@@ -173,7 +173,7 @@ pub(super) async fn restart(
     })?;
     let previous = application.current.binding.clone();
     let old_pid = application.running()?.pid();
-    let config = application.config()?;
+    let config = application.config();
     let closed = application
         .close(registry, m, &config, "fixture_checkpoint")
         .await?;
@@ -191,7 +191,7 @@ pub(super) async fn restart(
         !wait.stop.is_cancelled(),
         "fixture restart cancelled after drain"
     );
-    application.reopen(registry, m)?;
+    application.reopen(registry, m, (wait.stop, wait.deadline))?;
     let next = &application.current.binding;
     assert_ne!(next.session, previous.session);
     let mut normalized = next.clone();
@@ -228,6 +228,14 @@ struct Fixture {
     tool: Value,
 }
 impl Fixture {
+    fn bundle(&self) -> crate::preparation::VerifiedBundle {
+        let pins = self.registry.pins(&self.manifest.run_id).unwrap();
+        pins.catalogs
+            .as_ref()
+            .unwrap()
+            .verify(&self.manifest, &pins)
+            .unwrap()
+    }
     fn new(failure: Failure) -> Self {
         use crate::registry::{Authorization, Pins};
         use std::os::unix::fs::PermissionsExt;
@@ -285,7 +293,10 @@ impl Fixture {
             m.cases.truncate(2);
             m.limits.new_funding_jobs = 1;
         }
-        if matches!(failure, Failure::Dependency | Failure::Unqualified | Failure::MissingReceipt) {
+        if matches!(
+            failure,
+            Failure::Dependency | Failure::Unqualified | Failure::MissingReceipt
+        ) {
             let mut prerequisite = m.cases[0].clone();
             prerequisite.id = "prerequisite".into();
             m.cases.push(prerequisite);
@@ -451,10 +462,13 @@ async fn endpoint(
                         "address":"0x00","requirements_hash":"hash","pool_name":"pool","admitted_micros":1,
                         "lifecycle":{"available":false,"reason":"status_observation_unavailable"}
                     })));
-                    events.push(("application_receipt", json!({
-                        "case":id,"session":session,"attempt_id":"attempt",
-                        "receipt":{"classification":"missing","http_status":200}
-                    })));
+                    events.push((
+                        "application_receipt",
+                        json!({
+                            "case":id,"session":session,"attempt_id":"attempt",
+                            "receipt":{"classification":"missing","http_status":200}
+                        }),
+                    ));
                 }
                 events.push((
                     "application_finished",
@@ -569,7 +583,6 @@ async fn run_fixture(failure: Failure) {
     let environment = BTreeMap::new();
     let expires_at = now().unwrap() + 30;
     let launcher = session::Launcher {
-        binary: &f.manifest.binary,
         directory: &f.directory,
         frozen: &f.frozen,
         environment: &environment,
@@ -578,7 +591,17 @@ async fn run_fixture(failure: Failure) {
         new_funding: false,
         expires_at,
     };
-    let mut application = session::Application::start(launcher, &f.registry, &f.manifest).unwrap();
+    let mut application = session::Application::start(
+        launcher,
+        &f.registry,
+        &f.manifest,
+        f.bundle(),
+        (
+            &CancellationToken::new(),
+            Instant::now() + Duration::from_secs(30),
+        ),
+    )
+    .unwrap();
     let stop = CancellationToken::new();
     let seconds = if failure == Failure::MissingReceipt {
         4
@@ -718,7 +741,7 @@ async fn run_fixture(failure: Failure) {
                 Ok(())
             })
             .unwrap();
-            let config = application.config().unwrap();
+            let config = application.config();
             let closed = application
                 .close(&f.registry, &f.manifest, &config, "fixture_done")
                 .await
@@ -742,7 +765,6 @@ async fn rotation_early_guards_preserve_attempted_state_and_reject_second_baseli
         let mut f = Fixture::new(Failure::None);
         let environment = BTreeMap::new();
         let launcher = session::Launcher {
-            binary: &f.manifest.binary,
             directory: &f.directory,
             frozen: &f.frozen,
             environment: &environment,
@@ -751,8 +773,17 @@ async fn rotation_early_guards_preserve_attempted_state_and_reject_second_baseli
             new_funding: false,
             expires_at: now().unwrap() + 30,
         };
-        let mut application =
-            session::Application::start(launcher, &f.registry, &f.manifest).unwrap();
+        let mut application = session::Application::start(
+            launcher,
+            &f.registry,
+            &f.manifest,
+            f.bundle(),
+            (
+                &CancellationToken::new(),
+                Instant::now() + Duration::from_secs(30),
+            ),
+        )
+        .unwrap();
         if mode != "repeated" {
             let ids = if mode == "partial" {
                 vec!["d0".into()]
@@ -821,7 +852,7 @@ async fn rotation_early_guards_preserve_attempted_state_and_reject_second_baseli
         assert_eq!(before["cases"], after["cases"]);
         assert_eq!(before["runtime_events"], after["runtime_events"]);
         assert_eq!(before["api_reserved_atomic"], after["api_reserved_atomic"]);
-        let config = application.config().unwrap();
+        let config = application.config();
         assert_eq!(
             application
                 .close(&f.registry, &f.manifest, &config, "guards_done")
@@ -837,7 +868,6 @@ async fn outage_preparation_refuses_managed_application_before_any_dispatch() {
     let mut f = Fixture::new(Failure::None);
     let environment = BTreeMap::new();
     let launcher = session::Launcher {
-        binary: &f.manifest.binary,
         directory: &f.directory,
         frozen: &f.frozen,
         environment: &environment,
@@ -846,7 +876,17 @@ async fn outage_preparation_refuses_managed_application_before_any_dispatch() {
         new_funding: false,
         expires_at: now().unwrap() + 30,
     };
-    let mut application = session::Application::start(launcher, &f.registry, &f.manifest).unwrap();
+    let mut application = session::Application::start(
+        launcher,
+        &f.registry,
+        &f.manifest,
+        f.bundle(),
+        (
+            &CancellationToken::new(),
+            Instant::now() + Duration::from_secs(30),
+        ),
+    )
+    .unwrap();
     let mut phase = f.manifest.phases[0].clone();
     phase.scenario = Scenario::TorOutage {
         warm_case: "d0".into(),
@@ -878,7 +918,7 @@ async fn outage_preparation_refuses_managed_application_before_any_dispatch() {
     assert_eq!(before["cases"], after["cases"]);
     assert_eq!(before["runtime_events"], after["runtime_events"]);
     assert_eq!(after["api_reserved_atomic"], 0);
-    let config = application.config().unwrap();
+    let config = application.config();
     assert_eq!(
         application
             .close(&f.registry, &f.manifest, &config, "outage_refused")
@@ -886,4 +926,16 @@ async fn outage_preparation_refuses_managed_application_before_any_dispatch() {
             .unwrap()["complete"],
         true
     );
+}
+
+#[test]
+fn verified_bundle_retains_its_configuration_and_rejects_new_tampered_inputs() {
+    let f = Fixture::new(Failure::None);
+    let bundle = f.bundle();
+    let pins = f.registry.pins(&f.manifest.run_id).unwrap();
+    let catalogs = pins.catalogs.as_ref().unwrap();
+    let original = files::read_private(&f.frozen).unwrap();
+    std::fs::write(&f.frozen, b"changed").unwrap();
+    assert_eq!(bundle.config_digest, files::hash(original));
+    assert!(catalogs.verify(&f.manifest, &pins).is_err());
 }
