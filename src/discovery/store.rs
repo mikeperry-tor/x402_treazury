@@ -1,5 +1,6 @@
 //! Single serialized registry snapshot; no wallet material or network activity.
 use super::{Record, State};
+use crate::private_fs::sqlite::{self, ParentPolicy::*};
 use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
 use std::{
@@ -25,8 +26,14 @@ fn normalized(path: &Path) -> Result<PathBuf> {
     if path.is_relative() {
         return normalized(&std::env::current_dir()?.join(path));
     }
-    if path.exists() {
-        return Ok(path.canonicalize()?);
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => return Ok(path.canonicalize()?),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) => {}
+        Err(e) => return Err(e.into()),
     }
     let parent = path.parent().context("registry parent missing")?;
     if path.file_name().is_none() {
@@ -35,11 +42,12 @@ fn normalized(path: &Path) -> Result<PathBuf> {
     Ok(normalized(parent)?.join(path.file_name().unwrap()))
 }
 pub fn protect(path: &Path, protected: &[PathBuf]) -> Result<()> {
+    let path = parent_normalized(path)?;
+    protect_registry(&path, protected)
+}
+fn protect_registry(path: &Path, protected: &[PathBuf]) -> Result<()> {
     for suffix in ["", ".owner.lock", "-journal", "-wal", "-shm"] {
-        protect_one(
-            &PathBuf::from(format!("{}{suffix}", path.display())),
-            protected,
-        )?;
+        protect_one(&sqlite::sibling(path, suffix), protected)?;
     }
     Ok(())
 }
@@ -48,7 +56,7 @@ fn protect_one(path: &Path, protected: &[PathBuf]) -> Result<()> {
     for p in protected {
         let protected = normalized(p)?;
         ensure!(
-            !path.starts_with(&protected),
+            !path.starts_with(&protected) && !protected.starts_with(&path),
             "registry aliases a protected config/treasury path"
         );
         #[cfg(unix)]
@@ -86,27 +94,20 @@ impl Store {
     }
 
     pub fn open_and_load(path: &Path, protected: &[PathBuf]) -> Result<(Self, State)> {
-        protect(path, protected)?;
         let path = parent_normalized(path)?;
-        protect(&path, protected)?;
+        protect_registry(&path, protected)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        crate::private_fs::parent_acl(path.parent().context("registry parent missing")?)?;
-        check_sidecars(&path)?;
-        let lock = open_or_create(&PathBuf::from(format!("{}.owner.lock", path.display())))?;
+        let path = sqlite::validate_parent(&path, ExistingDirNoAcl)?;
+        let lock = open_or_create(&sqlite::sibling(&path, ".owner.lock"))?;
         let lock = crate::private_fs::ExclusiveLock::acquire(lock, "source_registry")
             .context("source registry already owned")?;
-        check_sidecars(&path)?;
-        drop(open_or_create(&path)?);
-        // SQLite can recover a journal on the first read. Decode the stopped
-        // registry under ownership before allowing recovery on the original.
-        let snapshot = crate::rotation::store::preflight::snapshot_named(
-            path.parent().context("registry parent missing")?,
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .context("invalid registry name")?,
-        )?;
+        if !path.try_exists()? {
+            crate::private_fs::create_file(&path)?;
+        }
+        // Authenticate the stopped registry before permitting SQLite recovery.
+        let snapshot = sqlite::snapshot(&path, ExistingDirNoAcl)?;
         let version: u32 = snapshot
             .db
             .query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -123,7 +124,7 @@ impl Store {
             Self::read(&snapshot.db)?
         };
         drop(snapshot);
-        let db = Connection::open(&path)?;
+        let db = sqlite::open_exclusive(&path, ExistingDirNoAcl, &lock)?;
         if version == 0 {
             db.execute_batch("BEGIN IMMEDIATE; CREATE TABLE snapshot(id INTEGER PRIMARY KEY CHECK(id=1),json TEXT NOT NULL); PRAGMA user_version=1; COMMIT;")?;
         }
@@ -145,20 +146,9 @@ impl Store {
         Self::read(&self.db)
     }
     fn read(db: &Connection) -> Result<State> {
-        use rusqlite::OptionalExtension;
-        let data: Option<String> = db
-            .query_row("SELECT json FROM snapshot WHERE id=1", [], |r| r.get(0))
-            .optional()?;
+        let data = read_document(db, MAX_REGISTRY_STATE_BYTES)?;
         let state: State = data
-            .map(|s| {
-                crate::limits::check(
-                    s.len(),
-                    MAX_REGISTRY_STATE_BYTES,
-                    "registry size limit",
-                    "hardcoded_registry_state_bytes",
-                )?;
-                serde_json::from_str(&s).context("corrupt source registry")
-            })
+            .map(|s| serde_json::from_str(&s).context("corrupt source registry"))
             .unwrap_or_else(|| Ok(State::default()))?;
         for (id, r) in &state.records {
             validate_saved_record(id, r)?;
@@ -207,66 +197,40 @@ pub fn inspect(path: &Path) -> Result<serde_json::Value> {
     inspect_with_limit(path, MAX_REGISTRY_STATE_BYTES)
 }
 
-fn check_sidecars(path: &Path) -> Result<()> {
-    for suffix in ["-journal", "-wal", "-shm"] {
-        crate::private_fs::check_sqlite_sidecar(&PathBuf::from(format!(
-            "{}{suffix}",
-            path.display()
-        )))?;
-    }
-    Ok(())
+fn inspect_with_limit(path: &Path, max_bytes: usize) -> Result<serde_json::Value> {
+    let path = parent_normalized(path)?;
+    sqlite::inspect(
+        &path,
+        ExistingDirNoAcl,
+        &sqlite::sibling(&path, ".owner.lock"),
+        |db| inspect_connection(db, max_bytes),
+    )
 }
 
-fn inspect_with_limit(path: &Path, max_bytes: usize) -> Result<serde_json::Value> {
-    crate::private_fs::check_sqlite_database(path)?;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    crate::private_fs::parent_acl(parent)?;
-    check_sidecars(path)?;
-    let parent = parent.canonicalize()?;
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .context("invalid registry name")?;
-    let database = parent.join(file_name);
-    let lock_path = PathBuf::from(format!("{}.owner.lock", database.display()));
-    let stopped_lock = match crate::private_fs::open_file(&lock_path, false) {
-        Ok(file) => match crate::private_fs::ExclusiveLock::try_reader(file, "source_registry") {
-            Ok(lock) => Some(lock),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => None,
-            Err(error) => return Err(error.into()),
-        },
-        Err(error)
-            if error
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            None
-        }
-        Err(error) => return Err(error),
-    };
-    if let Some(_lock) = stopped_lock {
-        // When stopped, inspect under ownership via preflight so hot rollback
-        // journals recover privately and WAL registries do not create -shm.
-        let snapshot = crate::rotation::store::preflight::snapshot_named(&parent, file_name)?;
-        return inspect_connection(&snapshot.db, max_bytes);
-    }
-    let db = Connection::open_with_flags(
-        &database,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    inspect_connection(&db, max_bytes)
+fn read_document(db: &Connection, limit: usize) -> Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    let column = sqlite::document_column("json", limit);
+    Ok(db
+        .query_row(
+            &format!("SELECT {column} FROM snapshot WHERE id=1"),
+            [],
+            |row| {
+                sqlite::read_document(
+                    row,
+                    0,
+                    limit,
+                    "registry size limit",
+                    "hardcoded_registry_state_bytes",
+                )
+            },
+        )
+        .optional()?)
 }
 
 fn inspect_connection(db: &Connection, max_bytes: usize) -> Result<serde_json::Value> {
     let version: u32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     ensure!(version == 1, "unsupported source registry version");
-    use rusqlite::OptionalExtension;
-    let data: Option<String> = db
-        .query_row("SELECT json FROM snapshot WHERE id=1", [], |r| r.get(0))
-        .optional()?;
+    let data = read_document(db, max_bytes)?;
     #[derive(Default, serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Snapshot<'a> {
@@ -276,15 +240,7 @@ fn inspect_connection(db: &Connection, max_bytes: usize) -> Result<serde_json::V
     }
     let state: Snapshot<'_> = data
         .as_deref()
-        .map(|s| {
-            crate::limits::check(
-                s.len(),
-                max_bytes,
-                "registry size limit",
-                "hardcoded_registry_state_bytes",
-            )?;
-            serde_json::from_str(s).map_err(anyhow::Error::from)
-        })
+        .map(|s| serde_json::from_str(s).map_err(anyhow::Error::from))
         .transpose()?
         .unwrap_or_default();
     let mut sources = Vec::new();
@@ -427,6 +383,71 @@ mod tests {
         assert!(error.contains("registry size limit"), "{error}");
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert_eq!(inspect(&path).unwrap()["sources"][0]["name"], "oversized");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readonly_registry_supports_inspection_but_cannot_admit_a_writer() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::private_fs::tempdir().unwrap();
+        let path = dir.path().join("registry.sqlite");
+        drop(Store::open(&path, &[]).unwrap());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        inspect(&path).unwrap();
+        if std::fs::OpenOptions::new().write(true).open(&path).is_err() {
+            assert!(Store::open(&path, &[]).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn registry_limit_counts_utf8_document_bytes_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::private_fs::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.path().join("registry.sqlite");
+        let mut store = Store::open(&path, &[]).unwrap();
+        store
+            .db
+            .execute_batch("PRAGMA journal_mode=PERSIST")
+            .unwrap();
+        let saved = record(2, "example", &json!({"title":"\u{e9}".repeat(512)}));
+        let state = State {
+            generation: 1,
+            records: [(saved.id.clone(), saved)].into_iter().collect(),
+        };
+        let limit = serde_json::to_vec(&state).unwrap().len();
+        store.save(&state).unwrap();
+        store.save(&state).unwrap();
+        drop(store);
+        let journal = sqlite::sibling(&path, "-journal");
+        let before = std::fs::read(&journal).unwrap();
+        assert!(before.len() > limit);
+        assert_eq!(inspect_with_limit(&path, limit).unwrap()["generation"], 1);
+        assert!(inspect_with_limit(&path, limit - 1).is_err());
+        assert_eq!(std::fs::read(journal).unwrap(), before);
+    }
+
+    #[test]
+    fn registry_limits_use_utf8_even_in_utf16_databases() {
+        for encoding in ["UTF-16le", "UTF-16be"] {
+            let db = Connection::open_in_memory().unwrap();
+            db.pragma_update(None, "encoding", encoding).unwrap();
+            db.execute_batch("CREATE TABLE snapshot(id INTEGER PRIMARY KEY, json TEXT)")
+                .unwrap();
+            for text in [
+                "1234567890".to_owned(),
+                serde_json::to_string(&"\u{6f22}".repeat(20)).unwrap(),
+            ] {
+                db.execute("INSERT OR REPLACE INTO snapshot VALUES(1,?1)", [&text])
+                    .unwrap();
+                assert_eq!(
+                    read_document(&db, text.len()).unwrap().as_ref(),
+                    Some(&text)
+                );
+                assert!(read_document(&db, text.len() - 1).is_err());
+            }
+        }
     }
 
     #[test]

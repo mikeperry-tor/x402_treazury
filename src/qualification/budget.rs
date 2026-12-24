@@ -17,10 +17,11 @@ pub fn atomic(text: &str) -> Result<u64> {
 /// Funding transfers and later settlement observations do not change this total.
 pub fn used(db: &Connection, run: Option<&str>) -> Result<u64> {
     let mut total = 0_u64;
-    let mut payments = db.prepare(
-        "SELECT detail FROM events WHERE kind='application_payment' AND (?1 IS NULL OR run=?1)",
-    )?;
-    for raw in payments.query_map([run], |r| r.get::<_, String>(0))? {
+    let mut payments = db.prepare(&format!(
+        "SELECT {} FROM events WHERE kind='application_payment' AND (?1 IS NULL OR run=?1)",
+        super::document_column("detail")
+    ))?;
+    for raw in payments.query_map([run], |r| crate::qualification::row_document(r, 0))? {
         let event: Value = serde_json::from_str(&raw?)?;
         let amount = event_amount(&event)?;
         total = total
@@ -48,10 +49,15 @@ pub(crate) struct AdmissionTotals {
 
 pub(crate) fn admission_totals(db: &Connection, run: &str, case: &str) -> Result<AdmissionTotals> {
     let mut totals = AdmissionTotals::default();
-    let mut payments =
-        db.prepare("SELECT run=?1,detail FROM events WHERE kind='application_payment'")?;
+    let mut payments = db.prepare(&format!(
+        "SELECT run=?1,{} FROM events WHERE kind='application_payment'",
+        super::document_column("detail")
+    ))?;
     for row in payments.query_map([run], |row| {
-        Ok((row.get::<_, Option<bool>>(0)?, row.get::<_, String>(1)?))
+        Ok((
+            row.get::<_, Option<bool>>(0)?,
+            crate::qualification::row_document(row, 1)?,
+        ))
     })? {
         let (current_run, raw) = row?;
         let event: Value =

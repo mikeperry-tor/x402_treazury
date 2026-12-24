@@ -760,6 +760,10 @@ fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(move || tracing::dispatcher::with_default(&dispatch, work))
 }
 
+// The first creator publishes a private inode before it closes its descriptor.
+// A sibling must not acquire SQLite locks until that close has completed.
+static CACHE_CREATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn open(directory: &Path) -> Result<Connection> {
     match crate::private_fs::create_dir(directory) {
         Ok(()) => (),
@@ -773,30 +777,24 @@ fn open(directory: &Path) -> Result<Connection> {
         Err(error) => return Err(error),
     }
     let path = directory.join("discovery-v1.sqlite");
-    match crate::private_fs::create_file(&path) {
-        Ok(_) => (),
+    let creation = {
+        let _guard = CACHE_CREATE.lock().unwrap_or_else(|e| e.into_inner());
+        crate::private_fs::create_file(&path).map(drop)
+    };
+    match creation {
+        Ok(()) => (),
         Err(error)
             if error
                 .downcast_ref::<std::io::Error>()
-                .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) =>
-        {
-            crate::private_fs::open_file(&path, true)?;
-        }
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) => {}
         Err(error) => return Err(error),
     }
-    for suffix in ["-journal", "-wal", "-shm"] {
-        let sidecar = directory.join(format!("discovery-v1.sqlite{suffix}"));
-        crate::private_fs::check_sqlite_sidecar(&sidecar)?;
-    }
-    let db = Connection::open(path)?;
-    db.busy_timeout(Duration::from_secs(2))?;
-    let page_size: i64 = db.query_row("PRAGMA page_size", [], |r| r.get(0))?;
-    let page_count: i64 = db.query_row("PRAGMA page_count", [], |r| r.get(0))?;
-    ensure!(
-        page_size == 4096 && page_count <= 36864,
-        "cache database exceeds storage limit"
-    );
-    db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=DELETE; PRAGMA max_page_count=36864; CREATE TABLE IF NOT EXISTS entries(key TEXT PRIMARY KEY,metadata TEXT NOT NULL,data BLOB NOT NULL,stored INTEGER NOT NULL);")?;
+    let db = crate::private_fs::sqlite::open_shared(
+        &path,
+        Duration::from_secs(2),
+        Some(DATABASE_LIMIT),
+    )?;
+    db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=DELETE; CREATE TABLE IF NOT EXISTS entries(key TEXT PRIMARY KEY,metadata TEXT NOT NULL,data BLOB NOT NULL,stored INTEGER NOT NULL);")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS catalogs(key TEXT PRIMARY KEY REFERENCES entries(key) ON DELETE CASCADE,generation TEXT NOT NULL,expires INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS prices(key TEXT NOT NULL REFERENCES catalogs(key) ON DELETE CASCADE,operation TEXT NOT NULL,amount TEXT NOT NULL,version INTEGER NOT NULL,PRIMARY KEY(key,operation)); CREATE TABLE IF NOT EXISTS catalog_revisions(key TEXT NOT NULL REFERENCES entries(key) ON DELETE CASCADE,source TEXT NOT NULL,revision TEXT NOT NULL,PRIMARY KEY(key,source)); CREATE TABLE IF NOT EXISTS catalog_families(key TEXT PRIMARY KEY REFERENCES entries(key) ON DELETE CASCADE,family TEXT NOT NULL); CREATE INDEX IF NOT EXISTS catalog_family ON catalog_families(family);")?;
     Ok(db)
 }

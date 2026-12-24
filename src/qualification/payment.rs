@@ -92,9 +92,12 @@ pub(super) fn reviewed_wallet(
     reviewed: &Value,
 ) -> Result<String> {
     let raw: String = db.query_row(
-        "SELECT payload FROM pins WHERE run=?1 ORDER BY revision DESC LIMIT 1",
+        &format!(
+            "SELECT {} FROM pins WHERE run=?1 ORDER BY revision DESC LIMIT 1",
+            crate::qualification::document_column("payload")
+        ),
         [&binding.run],
-        |r| r.get(0),
+        |r| crate::qualification::row_document(r, 0),
     )?;
     let pins = bounded(raw)?;
     let config = &pins["resolved_config"];

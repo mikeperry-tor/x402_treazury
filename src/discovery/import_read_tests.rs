@@ -679,6 +679,11 @@ async fn supported_paid_cli_refresh(state: &PaidImport) {
     let saved = store::Store::open(&registry, &[]).unwrap();
     let original = saved.load().unwrap();
     drop(saved);
+    let mut shared_registry = value.clone();
+    shared_registry["servers"]["reader"] = value["servers"]["writer"].clone();
+    let mut nested = shared_registry.clone();
+    nested["servers"]["reader"]["source_registry_file"] =
+        json!(format!("{}.owner.lock/child.sqlite", registry.display()));
     let mut reserved_cfg = value.clone();
     reserved_cfg["sources"] =
         json!({"static_reserved":{"spec":schema,"base_url":"https://spec.example.com"}});
@@ -705,6 +710,8 @@ async fn supported_paid_cli_refresh(state: &PaidImport) {
             },
             "invalid source name",
         ),
+        (&shared_registry, |_: &mut Record| {}, "registry aliases"),
+        (&nested, |_: &mut Record| {}, "registry aliases"),
         (
             &reserved_cfg,
             |record: &mut Record| {
@@ -745,6 +752,12 @@ async fn supported_paid_cli_refresh(state: &PaidImport) {
             "expected {expected_error}, got {error}"
         );
         assert_eq!(store::inspect(&registry).unwrap()["sources"][0]["id"], id);
+        if case_cfg["servers"].get("reader").is_some() {
+            assert!(maintain_cli(&config, "writer", &id, false).await.is_err());
+            assert!(inspect_cli(&config).await.is_err());
+            assert_eq!(std::fs::read(&registry).unwrap(), before);
+            std::fs::write(&config, toml::to_string(&value).unwrap()).unwrap();
+        }
         maintain_cli(&config, "writer", &id, false).await.unwrap();
         let mut saved = store::Store::open(&registry, &[]).unwrap();
         assert!(saved.load().unwrap().records[&id].removed);

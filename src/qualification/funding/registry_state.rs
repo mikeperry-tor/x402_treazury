@@ -30,9 +30,12 @@ pub(super) fn validate(guard: &RegistryPermits, current: &Value) -> Result<()> {
     let existing_funds_only = manifest["start"]["mode"] == "funded_pools" && run_limits.jobs == 0;
     let baseline = verified_baseline(&tx, status)?;
     let raw: String = tx.query_row(
-        "SELECT payload FROM pins WHERE run=?1 ORDER BY revision DESC LIMIT 1",
+        &format!(
+            "SELECT {} FROM pins WHERE run=?1 ORDER BY revision DESC LIMIT 1",
+            crate::qualification::document_column("payload")
+        ),
         [&guard.binding.run],
-        |r| r.get(0),
+        |r| crate::qualification::row_document(r, 0),
     )?;
     let pins = qualification::bounded(raw)?;
     let profiles = pins["resolved_config"]["resolved_wallets"]
@@ -64,9 +67,12 @@ pub(super) fn validate(guard: &RegistryPermits, current: &Value) -> Result<()> {
 
 fn verified_baseline(db: &Connection, status: &Value) -> Result<Value> {
     let (raw, hash): (String, String) = db.query_row(
-        "SELECT baseline,baseline_hash FROM identity WHERE singleton=1",
+        &format!(
+            "SELECT {},baseline_hash FROM identity WHERE singleton=1",
+            crate::qualification::document_column("baseline")
+        ),
         [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((crate::qualification::row_document(r, 0)?, r.get(1)?)),
     )?;
     ensure!(
         alloy_primitives::hex::encode(Sha256::digest(raw.as_bytes())) == hash,
@@ -397,7 +403,7 @@ fn validate_payments(db: &Connection, run: &str, old: &Value, current: &Value) -
             count == 1,
             "payment liability requires correlated application evidence or reconciliation before a fresh run"
         );
-        let raw: String = db.query_row("SELECT detail FROM events WHERE run=?1 AND kind='application_payment' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.attempt_id')=?2", params![run,id], |r| r.get(0))?;
+        let raw: String = db.query_row(&format!("SELECT {} FROM events WHERE run=?1 AND kind='application_payment' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.attempt_id')=?2", crate::qualification::document_column("detail")), params![run,id], |r| crate::qualification::row_document(r,0))?;
         let event = qualification::bounded(raw)?;
         for field in ["pool", "wallet", "generation", "amount"] {
             ensure!(
@@ -433,8 +439,8 @@ fn validate_prior_payment(
         "earlier payment resolution is unclassified or malformed"
     );
     let _: alloy_primitives::B256 = name(resolution, "hash")?.parse()?;
-    let rows = db.prepare("SELECT run,detail FROM events WHERE kind='application_payment' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.attempt_id')=?1 LIMIT 2")?
-        .query_map([id],|r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let rows = db.prepare(&format!("SELECT run,{} FROM events WHERE kind='application_payment' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.attempt_id')=?1 LIMIT 2", crate::qualification::document_column("detail")))?
+        .query_map([id],|r| Ok((r.get::<_,String>(0)?,crate::qualification::row_document(r,1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     ensure!(
         rows.len() == 1 && rows[0].0 != run,
         "resolved earlier payment requires exactly one original run correlation"
@@ -464,7 +470,7 @@ fn validate_prior_payment(
         reserved,
         "earlier payment needs its original charged case and matching observed settlement; reconcile that run first"
     );
-    let rows=db.prepare("SELECT detail FROM events WHERE run=?1 AND kind='payment_observed' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.case')=?2")?.query_map(params![prior_run,case],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let rows=db.prepare(&format!("SELECT {} FROM events WHERE run=?1 AND kind='payment_observed' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.case')=?2", crate::qualification::document_column("detail")))?.query_map(params![prior_run,case],|r|crate::qualification::row_document(r,0))?.collect::<rusqlite::Result<Vec<_>>>()?;
     let mut matched = 0;
     for raw in rows {
         let observed = qualification::bounded(raw)?;

@@ -2115,7 +2115,7 @@ impl Deployment {
             snapshot.views.insert(name.clone(), tools);
         }
         let catalog = std::sync::Arc::new(crate::catalog_state::CatalogState::new(snapshot));
-        let protected = crate::discovery::policy::protected_paths(&self.config, &self.config_path);
+        let protected = crate::discovery::policy::protected_paths(&self.config, &self.config_path)?;
         let manager = if crate::discovery::policy::enabled(&self.config) {
             Some(
                 crate::discovery::Manager::new_with_search(
