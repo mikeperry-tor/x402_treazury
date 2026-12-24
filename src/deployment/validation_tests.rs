@@ -13,6 +13,7 @@ fn config(value: &Value) -> MetaConfig {
 }
 fn error(value: &Value, expected: &str) {
     let actual = config(value).validate().err().expect("must reject");
+    assert!(!format!("{actual:?}").contains("PRIVATE_VALUE"));
     assert_eq!(format!("{actual:#}"), expected);
 }
 fn resolved(value: &Value) -> Value {
@@ -57,12 +58,12 @@ fn bootstrap_policy_validates_resolved_managed_groups_without_allocating() {
             "wallet_bootstrap.deferred_groups must not be empty",
         ),
         (
-            json!({"bootstrap_group":"missing","deferred_groups":["participant"]}),
-            "wallet_bootstrap group missing must name a resolved managed wallet",
+            json!({"bootstrap_group":"https://example.invalid/PRIVATE_VALUE","deferred_groups":["participant"]}),
+            "wallet_bootstrap group must name a resolved managed wallet",
         ),
         (
             json!({"bootstrap_group":"payer","deferred_groups":["missing"]}),
-            "wallet_bootstrap group missing must name a resolved managed wallet",
+            "wallet_bootstrap group must name a resolved managed wallet",
         ),
         (
             json!({"bootstrap_group":"payer","deferred_groups":["payer"]}),
@@ -70,7 +71,7 @@ fn bootstrap_policy_validates_resolved_managed_groups_without_allocating() {
         ),
         (
             json!({"bootstrap_group":"payer","deferred_groups":["participant","participant"]}),
-            "duplicate wallet_bootstrap participant participant",
+            "duplicate wallet_bootstrap participant",
         ),
     ] {
         value["wallet_bootstrap"] = policy;
@@ -81,13 +82,13 @@ fn bootstrap_policy_validates_resolved_managed_groups_without_allocating() {
     value["wallets"]["participant"] = fixture()["wallets"]["payer"].clone();
     error(
         &value,
-        "wallet_bootstrap group participant must name a resolved managed wallet",
+        "wallet_bootstrap group must name a resolved managed wallet",
     );
     value["wallets"]["participant"] = managed();
     value["wallets"]["payer"] = fixture()["wallets"]["payer"].clone();
     error(
         &value,
-        "wallet_bootstrap group payer must name a resolved managed wallet",
+        "wallet_bootstrap group must name a resolved managed wallet",
     );
 }
 
@@ -115,6 +116,27 @@ fn bootstrap_policy_accepts_explicit_generated_participants_and_absence() {
 }
 
 #[test]
+fn identifiers_precede_policy_checks_in_strict_resolution() {
+    let mut v = fixture();
+    let mut server = v["servers"]["one"].take();
+    server["raw_url_calls"] = json!(true);
+    server.as_object_mut().unwrap().remove("wallet");
+    server["sources"] = json!(["missing"]);
+    v["servers"] = json!({"https://example.invalid/PRIVATE_VALUE":server});
+    v["startup"] = json!({"catalog_concurrency":0});
+    let deployment = config(&v);
+    for error in [
+        deployment.validate().err().unwrap(),
+        crate::rotation::assignment::resolve(&deployment)
+            .err()
+            .unwrap(),
+    ] {
+        assert!(error.to_string().contains("invalid identifier in servers"));
+        assert!(!format!("{error:?}").contains("PRIVATE_VALUE"));
+    }
+}
+
+#[test]
 fn preliminary_stages_precede_structural_validation() {
     let mut v = fixture();
     v["startup"] = json!({"catalog_concurrency":0});
@@ -128,7 +150,7 @@ fn preliminary_stages_precede_structural_validation() {
     v.as_object_mut().unwrap().remove("network");
     error(&v, "relay_fallback.wallet must name a declared wallet");
     v.as_object_mut().unwrap().remove("relay_fallback");
-    error(&v, "unsupported meta-config version 2");
+    error(&v, "unsupported meta-config version");
     v["version"] = json!(1);
     error(&v, "at least one server is required");
 }
@@ -150,18 +172,17 @@ fn identifier_categories_and_names_precede_wallet_and_reference_checks() {
         ("wallet_templates", "C"),
         ("servers", "D"),
     ] {
-        error(
-            &v,
-            &format!("invalid identifier {name}: use lowercase letters, digits and underscores"),
-        );
+        let error = config(&v).validate().err().expect("must reject identifier");
+        assert!(error.to_string().starts_with("invalid identifier"));
+        assert!(!format!("{error:#}").contains(name));
         v[category].as_object_mut().unwrap().remove(name);
     }
     error(&v, "wallet payer: invalid environment reference");
     v["wallets"]["payer"]["private_key_env"] = json!("ABSENT_TEST_KEY");
     v["servers"]["one"]["wallet"] = json!("also_missing");
-    error(&v, "source a: unknown wallet missing");
+    error(&v, "source a: unknown wallet");
     v["sources"]["a"]["wallet"] = json!("payer");
-    error(&v, "server one: unknown wallet also_missing");
+    error(&v, "server one: unknown wallet");
 }
 
 #[test]
@@ -188,15 +209,15 @@ fn listener_checks_keep_their_first_error_and_context() {
         "server one: bearer_token_env is required unless auth = false",
     );
     v["servers"]["one"]["bearer_token_env"] = json!("TOKEN");
-    error(&v, "server one: unknown wallet missing");
+    error(&v, "server one: unknown wallet");
     v["servers"]["one"]["wallet"] = json!("payer");
     error(&v, "server one: sources cannot be empty");
     v["servers"]["one"]["sources"] = json!(["missing"]);
-    error(&v, "server one: unknown source missing");
+    error(&v, "server one: unknown source");
     v["servers"]["one"]["sources"] = json!(["a", "a", "missing"]);
     error(&v, "server one: duplicate source a");
     v["servers"]["one"]["sources"] = json!(["missing", "a", "a"]);
-    error(&v, "server one: unknown source missing");
+    error(&v, "server one: unknown source");
     v["servers"]["one"]["sources"] = json!(["a"]);
     error(&v, "empty tool selector");
     v["servers"]["one"]["include_tools"] = json!(["literal[brackets]*?"]);
@@ -293,7 +314,7 @@ fn dynamic_only_listener_is_valid_but_does_not_bypass_policy() {
     );
     v["servers"]["one"]["wallet"] = json!("payer");
     v["version"] = json!(2);
-    error(&v, "unsupported meta-config version 2");
+    error(&v, "unsupported meta-config version");
     v["version"] = json!(1);
     assert_eq!(resolved(&v)["bindings"], json!({"one":{}}));
 }
@@ -309,7 +330,7 @@ fn assignment_precedes_resolved_treasury_and_funding_requirements() {
     v["servers"]["one"]["exclude_tools"] = json!([""]);
     error(&v, "empty tool selector");
     v["servers"]["one"]["exclude_tools"] = json!([]);
-    error(&v, "unknown wallet template missing");
+    error(&v, "unknown wallet template");
     v["wallet_assignment"]["template"] = json!("small");
     error(&v, "managed profiles require [treasury]");
     v["treasury"] = treasury();
@@ -410,6 +431,9 @@ fn all_required_listener_tokens_fail_closed() {
     let mut custom = listener.clone();
     custom.bearer_token_env = "CUSTOM_TOKEN".into();
     assert!(custom.token(&env).is_err());
+    custom.bearer_token_env = "https://example.invalid/PRIVATE_VALUE".into();
+    let error = custom.token(&env).unwrap_err();
+    assert!(!format!("{error:?}").contains("PRIVATE_VALUE"));
     custom.auth = false;
     assert_eq!(custom.token(&env).unwrap(), None);
 }

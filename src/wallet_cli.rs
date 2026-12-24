@@ -122,6 +122,20 @@ enum Action {
 }
 
 impl Action {
+    fn local_only(&self) -> bool {
+        self.offline_recovery()
+            || matches!(
+                self,
+                Self::Status { .. }
+                    | Self::Notes { .. }
+                    | Self::Addresses
+                    | Self::Address
+                    | Self::Backup { .. }
+                    | Self::Rename { .. }
+                    | Self::RecoverUnprepared { .. }
+            )
+    }
+
     fn offline_recovery(&self) -> bool {
         matches!(
             self,
@@ -137,7 +151,7 @@ impl Action {
 }
 
 fn network_override(args: &WalletArgs) -> Result<Option<crate::network::NetworkConfig>> {
-    if args.command.offline_recovery() {
+    if args.command.local_only() {
         return Ok(None);
     }
     anyhow::ensure!(
@@ -270,6 +284,9 @@ fn load_wallet_settings(
     action: &Action,
 ) -> Result<Option<crate::rotation::config::TreasuryConfig>> {
     use anyhow::{Context, ensure};
+    if action.local_only() {
+        return config_path.map(|path| local_treasury(path)).transpose();
+    }
     let settings = if let Some(path) = config_path {
         let config = crate::deployment::MetaConfig::parse_with_network(
             &std::fs::read_to_string(path).with_context(|| {
@@ -278,11 +295,9 @@ fn load_wallet_settings(
             policy,
         )?;
         ensure!(config.version == 1, "unsupported deployment version");
-        if !matches!(action, Action::Rename { .. }) {
-            crate::network::install(config.network)?;
-        }
+        crate::network::install(config.network)?;
         let mut treasury = config.treasury.context("missing [treasury]")?;
-        if matches!(action, Action::Sync { .. } | Action::Rename { .. }) {
+        if matches!(action, Action::Sync { .. }) {
             treasury.validate_shared()?;
         } else {
             treasury.validate()?;
@@ -290,9 +305,7 @@ fn load_wallet_settings(
         treasury.resolve(path);
         Some(treasury)
     } else {
-        if let Some(policy) = policy
-            && !matches!(action, Action::Rename { .. })
-        {
+        if let Some(policy) = policy {
             crate::network::install(policy.network.clone())?;
         }
         None
@@ -381,10 +394,10 @@ fn resolve_init_endpoint(
     } else if let Some(t) = settings {
         Some(t.indexer_endpoint(|name| std::env::var(name).ok())?)
     } else if let Some(name) = indexer_url_env {
-        Some(
-            std::env::var(name)
-                .with_context(|| format!("missing birthday indexer environment variable {name}"))?,
-        )
+        Some(std::env::var(name).ok().with_context(|| {
+            let name = crate::config_io::diagnostic_env_name(name);
+            format!("missing birthday indexer environment variable {name}")
+        })?)
     } else {
         None
     };
@@ -917,24 +930,32 @@ pub(crate) async fn funding_recovery_reports(
     Ok(reports)
 }
 
+fn local_treasury(path: &std::path::Path) -> Result<crate::rotation::config::TreasuryConfig> {
+    #[derive(serde::Deserialize)]
+    struct OfflineConfig {
+        version: u32,
+        treasury: crate::rotation::config::TreasuryConfig,
+    }
+    let config: OfflineConfig =
+        crate::config_io::parse_toml(&std::fs::read_to_string(path).with_context(|| {
+            format!("failed to read deployment config file '{}'", path.display())
+        })?)
+        .context("invalid meta-config")?;
+    anyhow::ensure!(config.version == 1, "unsupported deployment version");
+    let mut settings = config.treasury;
+    settings.validate_shared()?;
+    settings.resolve(path);
+    Ok(settings)
+}
+
 async fn offline_recovery(
     path: PathBuf,
     operation_id: String,
     network: crate::rotation::store::TreasuryNetwork,
     quarantine_source: bool,
 ) -> Result<()> {
-    #[derive(serde::Deserialize)]
-    struct OfflineConfig {
-        version: u32,
-        treasury: crate::rotation::config::TreasuryConfig,
-    }
     let result = tokio::task::spawn_blocking(move || {
-        let config: OfflineConfig =
-            toml::from_str(&std::fs::read_to_string(&path)?).context("invalid meta-config")?;
-        anyhow::ensure!(config.version == 1, "unsupported deployment version");
-        let mut settings = config.treasury;
-        settings.validate_shared()?;
-        settings.resolve(&path);
+        let settings = local_treasury(&path)?;
         let mut store = crate::rotation::store::Store::open_with_network(
             &settings.state_dir,
             &settings.key_file,

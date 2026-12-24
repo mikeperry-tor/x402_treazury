@@ -64,8 +64,21 @@ mod test_log_capture;
 #[path = "../tests/support/ports.rs"]
 pub(crate) mod test_ports;
 
+pub mod config_io;
 pub mod private_fs;
 mod strict_json;
+
+/// TOML diagnostics can quote a whole source line or a rejected value.
+/// Preserve the usual CLI cause chain only when it has no TOML parser error.
+pub fn terminal_error(error: &anyhow::Error) -> String {
+    let Some(parse) = error
+        .chain()
+        .find_map(|e| e.downcast_ref::<toml::de::Error>())
+    else {
+        return format!("{error:#}");
+    };
+    config_io::toml_error(parse).to_string()
+}
 
 #[cfg(test)]
 #[path = "../tests/support/exact.rs"]

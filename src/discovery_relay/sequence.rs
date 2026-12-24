@@ -179,7 +179,7 @@ async fn load_provider(provider: &Path) -> Result<(Config, Format, Vec<u8>)> {
     let cfg = if crate::qualification::active() {
         let bytes = frozen_relay_file(provider).await?;
         // The saved settings are complete. Never resolve another extends path.
-        let cfg = toml::from_str(std::str::from_utf8(&bytes)?)?;
+        let cfg = crate::config_io::parse_toml(std::str::from_utf8(&bytes)?)?;
         crate::config::validate(&cfg)?;
         cfg
     } else {

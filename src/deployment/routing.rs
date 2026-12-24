@@ -90,7 +90,7 @@ impl EffectiveBindings {
                 let settings = config
                     .sources
                     .get(source)
-                    .with_context(|| format!("server {name}: unknown source {source}"))?;
+                    .with_context(|| format!("server {name}: unknown source"))?;
                 ensure!(
                     seen.insert(source),
                     "server {name}: duplicate source {source}"
@@ -136,7 +136,7 @@ fn validate_rules(id: &str, rules: &[SendToolsRule], config: &MetaConfig) -> Res
             for target in rule.to.names() {
                 ensure!(
                     target != "exclude" && config.servers.contains_key(target),
-                    "source {id}: send_tools[{index}] unknown destination {target}"
+                    "source {id}: send_tools[{index}] unknown destination"
                 );
                 ensure!(
                     seen.insert(target),

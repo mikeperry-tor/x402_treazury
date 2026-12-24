@@ -96,15 +96,13 @@ impl std::fmt::Display for SocksEndpoint {
         }
     }
 }
+pub(crate) const INVALID_SOCKS_ENDPOINT: &str = "SOCKS endpoint must be an IP literal or network name with a nonzero port, or unix:/absolute/path";
+
 impl std::str::FromStr for SocksEndpoint {
     type Err = anyhow::Error;
 
     fn from_str(value: &str) -> Result<Self> {
-        let invalid = || {
-            anyhow::anyhow!(
-                "SOCKS endpoint must be an IP literal or network name with a nonzero port, or unix:/absolute/path"
-            )
-        };
+        let invalid = || anyhow::anyhow!(INVALID_SOCKS_ENDPOINT);
         let value = value.trim();
         if let Some(path) = value.strip_prefix("unix:")
             && path.starts_with('/')
@@ -291,9 +289,10 @@ pub struct NetworkConfig {
 }
 impl NetworkConfig {
     pub fn load(path: &Path) -> Result<Self> {
-        let mut file: Self =
-            toml::from_str(&std::fs::read_to_string(path).context("reading network config")?)
-                .context("invalid network config")?;
+        let mut file: Self = crate::config_io::parse_toml(
+            &std::fs::read_to_string(path).context("reading network config")?,
+        )
+        .context("invalid network config")?;
         file.network.validate()?;
         if let Some(relay) = &mut file.relay_fallback {
             relay.resolve_paths(path)?;

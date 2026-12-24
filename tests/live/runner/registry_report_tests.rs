@@ -274,10 +274,11 @@ fn report_composition_strict_event_errors_precede_later_integrity_failures() {
         [],
     )
     .unwrap();
-    assert_eq!(
-        r.report(Some("test_run"), 10).unwrap_err().to_string(),
-        "expected ident at line 1 column 2"
-    );
+    let error = r.report(Some("test_run"), 10).unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<x402_treazury::config_io::ParseError>(),
+        Some(x402_treazury::config_io::ParseError::Json(1))
+    ));
 }
 #[test]
 fn report_composition_application_wrapper_does_not_hide_later_fatal_help_evidence() {
@@ -430,12 +431,12 @@ async fn historical_pricing_evidence_is_readable_without_live_manifest_authority
             .to_string()
             .contains("pricing_checks")
     );
-    assert!(
-        r.manifest(&f.manifest.run_id)
-            .unwrap_err()
-            .to_string()
-            .contains("pricing_checks")
-    );
+    let rejected = r.manifest(&f.manifest.run_id).unwrap_err();
+    assert!(matches!(
+        rejected.downcast_ref::<x402_treazury::config_io::ParseError>(),
+        Some(x402_treazury::config_io::ParseError::Json(_))
+    ));
+    assert!(!format!("{rejected:?}").contains("pricing_checks"));
     drop(r);
     // Exercise the real offline interface: a historical manifest must reach
     // the original-run Tor constraint, never fail on its retired pricing field.
@@ -471,7 +472,7 @@ async fn historical_pricing_evidence_is_readable_without_live_manifest_authority
         projection["eligibility"]["reason"]
             .as_str()
             .unwrap()
-            .contains("pricing_checks")
+            .contains(&rejected.to_string())
     );
     assert!(
         projection["runtime_events"]
@@ -483,7 +484,7 @@ async fn historical_pricing_evidence_is_readable_without_live_manifest_authority
     let error = crate::execution::run(&f.state, &f.manifest.run_id)
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("pricing_checks"), "{error:#}");
+    assert_eq!(error.to_string(), rejected.to_string());
     let r = Registry::open(&f.state, true).unwrap();
     assert_eq!(r.report(Some(&f.manifest.run_id), 3).unwrap(), before);
     assert_eq!(

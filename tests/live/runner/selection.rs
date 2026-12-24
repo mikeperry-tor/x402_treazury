@@ -89,13 +89,13 @@ fn select(
     for source in options.source.iter().chain(&options.exclude_source) {
         ensure!(
             sources.contains(source.as_str()),
-            "unknown source selector {source}"
+            "unknown source selector"
         );
     }
     for case in options.cases.iter().chain(&options.exclude_cases) {
         ensure!(
             cases.contains(case.as_str()),
-            "unknown case selector {case}"
+            "unknown case selector"
         );
     }
     let mut tags: BTreeMap<&str, Vec<String>> = BTreeMap::new();
@@ -106,14 +106,14 @@ fn select(
             if value.is_null() {
                 Vec::new()
             } else {
-                serde_json::from_value(value.clone())?
+                x402_treazury::config_io::decode_json(value)?
             },
         );
     }
     for tag in &options.exclude_reliability_tag {
         ensure!(
             tags.values().any(|v| v.contains(tag)),
-            "unknown reliability tag selector {tag}"
+            "unknown reliability tag selector"
         );
     }
     let mut selected = input.clone();

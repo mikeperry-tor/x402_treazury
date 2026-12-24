@@ -37,7 +37,7 @@ fn resolve_spec(table: &mut toml::Table, declaring: &Path) {
     }
 }
 pub async fn read_table(path: &Path) -> Result<toml::Table> {
-    toml::from_str(
+    crate::config_io::parse_toml(
         &tokio::fs::read_to_string(path)
             .await
             .with_context(|| format!("reading {}", path.display()))?,
@@ -140,9 +140,9 @@ pub async fn resolve(mut local: toml::Table, declaring: &Path) -> Result<Resolve
             provider.display()
         );
         // Validate inherited fields even if a local override would hide an error.
-        let inherited_settings: Config = toml::Value::Table(inherited.clone())
-            .try_into()
-            .context("invalid provider fields")?;
+        let inherited_settings: Config =
+            crate::config_io::decode_toml(toml::Value::Table(inherited.clone()))
+                .context("invalid provider fields")?;
         if let Some(pricing) = &inherited_settings.pricing {
             pricing.validate()?;
         }
@@ -159,8 +159,7 @@ pub async fn resolve(mut local: toml::Table, declaring: &Path) -> Result<Resolve
         origins.insert(key.clone(), declaring.clone());
         inherited.insert(key, value);
     }
-    let settings: Config = toml::Value::Table(inherited)
-        .try_into()
+    let settings: Config = crate::config_io::decode_toml(toml::Value::Table(inherited))
         .context("invalid source fields")?;
     validate(&settings)?;
     for key in serde_json::to_value(&settings)?.as_object().unwrap().keys() {

@@ -1,8 +1,7 @@
 fn planner_error(m: &Manifest, cfg: &Value) -> String {
-    planner::build(m, cfg)
-        .err()
-        .expect("invalid fixture accepted")
-        .to_string()
+    let error = planner::build(m, cfg).err().expect("invalid fixture accepted");
+    assert!(!format!("{error:?}").contains("PRIVATE_VALUE"));
+    error.to_string()
 }
 fn planner_add_case(m: &mut Manifest, id: &str) {
     let mut case = m.cases[0].clone();
@@ -188,7 +187,7 @@ fn planner_deployment_validation_preserves_exact_first_failures() {
         (
             "/resolved_wallets/pool/mode",
             json!("static"),
-            "unknown managed pool pool",
+            "unknown managed pool",
         ),
         (
             "/treasury/id",
@@ -247,6 +246,13 @@ fn planner_case_bindings_require_current_cap_and_reservation_boundaries() {
         .remove("max_api_payment_usdc");
     cfg["resolved_wallets"]["pool"]["max_price_usd"] = json!("0.02");
     assert_eq!(planner_error(&m,&cfg),"wallet cap missing");
+    cfg["resolved_wallets"]["pool"]["max_api_payment_usdc"] = json!("0.000000");
+    assert!(planner::build(&m, &cfg).is_err());
+    let (unsigned, _, _, _) = planner_scenario("unsigned");
+    planner::build(&unsigned, &cfg).unwrap();
+    cfg["resolved_wallets"]["unused"]["max_api_payment_usdc"] = json!("0");
+    cfg["resolved_wallets"]["pool"]["max_api_payment_usdc"] = json!("0.000001");
+    planner::build(&m, &cfg).unwrap();
     cfg["resolved_wallets"]["pool"]["max_api_payment_usdc"] = json!("0.02");
     let mut equality = m.clone();
     equality.limits.total_test_budget_usdc = "0.02".into();
@@ -289,18 +295,18 @@ fn planner_phase_state_and_scenario_errors_keep_order() {
         let mut m = manifest();
         m.phases[0].depends_on = vec!["later".into(), "later".into()];
         m.phases[0].cases.clear();
-        rows.push((m, "invalid/duplicate dependency: later"));
+        rows.push((m, "invalid/duplicate dependency"));
         let mut m = manifest();
         m.phases[0].depends_on = vec!["later".into()];
         m.phases[0].pools.clear();
         rows.push((
             m,
-            "phase smoke dependency later must precede it (no cycles/forward dependencies)",
+            "phase smoke dependency must precede it (no cycles/forward dependencies)",
         ));
         let mut m = manifest();
         m.phases[0].pools.push("pool".into());
         m.phases[0].cases.clear();
-        rows.push((m, "invalid/duplicate phase pool: pool"));
+        rows.push((m, "invalid/duplicate phase pool"));
         let mut m = manifest();
         m.phases[0].cases.clear();
         m.phases[0].pools = vec!["absent".into()];
@@ -308,14 +314,14 @@ fn planner_phase_state_and_scenario_errors_keep_order() {
         let mut m = manifest();
         m.phases[0].pools = vec!["unused".into()];
         m.phases[0].window = "missing".into();
-        rows.push((m, "phase smoke references unselected pool unused"));
+        rows.push((m, "phase smoke references unselected pool"));
         let mut m = manifest();
         m.phases[0].window = "missing".into();
-        m.phases[0].cases = vec!["unknown".into()];
+        m.phases[0].cases = vec!["https://example.invalid/PRIVATE_VALUE".into()];
         rows.push((m, "phase has unknown window"));
         let mut m = manifest();
-        m.phases[0].cases = vec!["unknown".into()];
-        rows.push((m, "unknown phase case unknown"));
+        m.phases[0].cases = vec!["https://example.invalid/PRIVATE_VALUE".into()];
+        rows.push((m, "unknown phase case"));
         let mut m = manifest();
         m.phases[0].cases.push("call".into());
         rows.push((
@@ -345,12 +351,12 @@ fn planner_phase_state_and_scenario_errors_keep_order() {
             "batch size exceeds concurrency or is below two",
         ),
         (
-            vec![vec!["call".into(), "unknown".into()]],
-            "batch contains unknown or repeated case unknown",
+            vec![vec!["call".into(), "https://example.invalid/PRIVATE_VALUE".into()]],
+            "batch contains unknown or repeated case",
         ),
         (
             vec![vec!["call".into(), "call".into()]],
-            "batch contains unknown or repeated case call",
+            "batch contains unknown or repeated case",
         ),
     ] {
         let mut m = base.clone();
@@ -377,6 +383,19 @@ fn planner_phase_state_and_scenario_errors_keep_order() {
         "lifecycle requires paid cases, pools and exactly two refill slots"
     );
 }
+#[test]
+fn planner_requires_a_positive_run_budget_only_for_paid_cases() {
+    let (mut paid, config, _, _) = planner_scenario("smoke");
+    paid.limits.total_test_budget_usdc = "0.00".into();
+    assert!(planner::build(&paid, &config).is_err());
+    paid.limits.total_test_budget_usdc = "0.000001".into();
+    planner::build(&paid, &config).unwrap();
+
+    let (mut unsigned, config, _, _) = planner_scenario("unsigned");
+    unsigned.limits.total_test_budget_usdc = "0".into();
+    planner::build(&unsigned, &config).unwrap();
+}
+
 #[test]
 fn planner_allocation_final_guards_and_sum_overflow_remain_distinct() {
     let cfg = config();
@@ -461,7 +480,7 @@ fn planner_scenario_specific_guards_preserve_ordered_rejections() {
     );
     let mut m = outage.clone();
     if let Scenario::TorOutage { warm_case, .. } = &mut m.phases[1].scenario {
-        *warm_case = "unknown".into();
+        *warm_case = "https://example.invalid/PRIVATE_VALUE".into();
     }
     assert_eq!(planner_error(&m, &cfg), "outage warm case missing");
     let mut m = outage.clone();

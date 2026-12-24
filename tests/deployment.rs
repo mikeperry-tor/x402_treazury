@@ -425,7 +425,7 @@ async fn validation_and_inventory_need_no_wallet_credentials() {
         ),
         (
             configuration().replace("mode = \"static\"", "mode = \"zcash_rotation\""),
-            "unknown field `private_key_env`",
+            "unknown field",
         ),
         (
             configuration().replace("127.0.0.1:0", "127.0.0.1:8173"),
@@ -698,6 +698,16 @@ async fn wallet_bindings_are_explicit_offline_and_provider_files_cannot_assign_t
         shown["wallet_bindings"]["beta_only"]["beta"]["wallet"],
         "specific"
     );
+    write_config(
+        dir.path(),
+        &text.replace("wallet = 'specific'", "wallet = 987654321"),
+    );
+    let error = Deployment::show_config(&path).await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<x402_treazury::config_io::ParseError>(),
+        Some(x402_treazury::config_io::ParseError::Toml(..))
+    ));
+    assert!(!format!("{error:?}").contains("987654321"));
     for (bad, expected) in [
         (
             text.replace("wallet = 'specific'", "wallet = 'missing'"),
@@ -707,7 +717,6 @@ async fn wallet_bindings_are_explicit_offline_and_provider_files_cannot_assign_t
             text.replace("wallet = 'specific'", "wallet = ''"),
             "unknown wallet",
         ),
-        (text.replace("wallet = 'specific'", "wallet = 1"), "string"),
         (
             text.replace("wallet = \"shared\"\n", ""),
             "wallet required on source or server",

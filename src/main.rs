@@ -76,8 +76,7 @@ fn finish(result: Result<()>) -> std::process::ExitCode {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             report_terminal_failure(&error);
-            // Display the cause chain, never anyhow's Debug backtrace.
-            eprintln!("error: {error:#}");
+            eprintln!("error: {}", x402_treazury::terminal_error(&error));
             if error.is::<x402_treazury::server::ForcedShutdown>() {
                 // The operator explicitly chose force. Returning from tokio::main
                 // would still join blocking store/scan/proving work indefinitely.
@@ -152,13 +151,12 @@ async fn run() -> Result<()> {
 async fn run_command(command: cli::Command, matches: &clap::ArgMatches) -> Result<()> {
     let default_filter = "warn,x402_treazury=info";
     let filter = match std::env::var("RUST_LOG") {
-        Ok(value) => {
-            tracing_subscriber::EnvFilter::try_new(value).context("invalid RUST_LOG filter")
-        }
+        Ok(value) => tracing_subscriber::EnvFilter::try_new(value)
+            .map_err(|_| anyhow::anyhow!("invalid RUST_LOG filter")),
         Err(std::env::VarError::NotPresent) => {
             Ok(tracing_subscriber::EnvFilter::new(default_filter))
         }
-        Err(error) => Err(anyhow::Error::new(error).context("invalid RUST_LOG environment value")),
+        Err(_) => Err(anyhow::anyhow!("invalid RUST_LOG environment value")),
     };
     let (filter, filter_error) = match filter {
         Ok(filter) => (filter, None),
@@ -276,12 +274,9 @@ async fn run_command(command: cli::Command, matches: &clap::ArgMatches) -> Resul
     {
         x402_treazury::network::install(policy.network.clone())?;
     }
-    let mut env: BTreeMap<String, String> = std::env::vars().collect();
+    let mut env = x402_treazury::config_io::environment()?;
     if let Some(path) = &args.env_file {
-        for item in dotenvy::from_path_iter(path)? {
-            let (k, v) = item?;
-            env.insert(k, v);
-        }
+        env.extend(x402_treazury::config_io::parse_env_file(path.as_ref())?);
     }
     if let Some(path) = &args.meta_config {
         return run_deployment(&args, &env, path, network_override.as_ref()).await;
@@ -422,7 +417,10 @@ async fn inspect_standalone(
             .context("unknown tool")?;
         println!(
             "{}",
-            serde_json::to_string_pretty(&tool.route(base, &serde_json::from_str(&args.args)?)?)?
+            serde_json::to_string_pretty(&tool.route(
+                base,
+                &x402_treazury::config_io::parse_json(args.args.as_bytes())?
+            )?)?
         );
         return Ok(true);
     }

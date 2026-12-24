@@ -191,9 +191,16 @@ async fn terminal_cli_diagnostics_distinguish_inspection_and_unavailable_serving
         assert!(error.contains("catalog_incomplete"), "{error}");
         assert!(error.contains("catalog_operations_omitted"), "{error}");
     }
-    let invalid_filter = bad(run(directory, &["build-info"], &[("RUST_LOG", "[invalid")]).await);
+    let invalid_filter = bad(run(
+        directory,
+        &["build-info"],
+        &[("RUST_LOG", "[PRIVATE_VALUE")],
+    )
+    .await);
     assert!(
-        invalid_filter.contains("WARN") && invalid_filter.contains("invalid RUST_LOG filter"),
+        !invalid_filter.contains("PRIVATE_VALUE")
+            && invalid_filter.contains("WARN")
+            && invalid_filter.contains("invalid RUST_LOG filter"),
         "{invalid_filter}"
     );
 }
@@ -2231,6 +2238,95 @@ async fn network_override_routes_catalog_warming_and_serving_through_the_selecte
     }
     assert!(!dir.path().join("state/wallet.key").exists());
     server.abort();
+}
+
+#[tokio::test]
+async fn invalid_env_file_never_prints_configuration_values() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("invalid.env"),
+        "TOKEN=PRIVATE_VALUE broken\n",
+    )
+    .unwrap();
+    let error = bad(run(
+        dir.path(),
+        &[
+            "serve",
+            "--config",
+            "missing.toml",
+            "--env-file",
+            "invalid.env",
+        ],
+        &[],
+    )
+    .await);
+    assert!(!error.contains("PRIVATE_VALUE"));
+    assert!(!error.contains("missing.toml"));
+}
+
+#[tokio::test]
+async fn invalid_toml_never_prints_configuration_values() {
+    let dir = tempfile::tempdir().unwrap();
+    for wallet in ["", "wallet='absent'"] {
+        std::fs::write(
+            dir.path().join("broken.toml"),
+            format!("version=1\n[servers.'https://example.invalid/PRIVATE_VALUE']\nlisten='127.0.0.1:0'\nraw_url_calls=true\n{wallet}\n"),
+        ).unwrap();
+        let error = bad(run(
+            dir.path(),
+            &["config", "show", "--config", "broken.toml"],
+            &[],
+        )
+        .await);
+        assert!(error.contains("invalid identifier"));
+        assert!(!error.contains("PRIVATE_VALUE"));
+    }
+    for patch in [
+        "overrides_patch = { 'PRIVATE_VALUE/~' = true }",
+        "overrides_patch = { tool = { params = { 'PRIVATE_VALUE/~' = true } } }",
+        "response_mappings_patch = { 'PRIVATE_VALUE/~' = 1 }",
+    ] {
+        std::fs::write(
+            dir.path().join("provider.toml"),
+            format!("spec='local.json'\n{patch}"),
+        )
+        .unwrap();
+        let error = bad(run(
+            dir.path(),
+            &["config", "show", "--provider", "provider.toml"],
+            &[],
+        )
+        .await);
+        assert!(error.contains("patch entry"), "{error}");
+        assert!(!error.contains("PRIVATE_VALUE"));
+    }
+    for setting in ["indexer_urll", "confirmations"] {
+        std::fs::write(
+            dir.path().join("broken.toml"),
+            format!("version=1\nservers={{}}\n[treasury]\nstate_dir='state'\n{setting}='https://example.invalid/PRIVATE_VALUE'\n"),
+        ).unwrap();
+        for command in [["wallet", "status"], ["config", "show"]] {
+            let mut args = command.to_vec();
+            args.extend(["--config", "broken.toml"]);
+            let error = bad(run(dir.path(), &args, &[]).await);
+            assert!(!error.contains("PRIVATE_VALUE"));
+        }
+    }
+    for setting in ["max_response_bytes", "use_recommended_tools"] {
+        std::fs::write(
+            dir.path().join("provider.toml"),
+            format!("spec='local.json'\n{setting}='PRIVATE_VALUE'\n"),
+        )
+        .unwrap();
+        let error = bad(run(
+            dir.path(),
+            &["config", "show", "--provider", "provider.toml"],
+            &[],
+        )
+        .await);
+        assert!(!error.contains("PRIVATE_VALUE"));
+    }
+    assert!(!dir.path().join("state").exists());
 }
 
 #[tokio::test]

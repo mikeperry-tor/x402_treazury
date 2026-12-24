@@ -37,7 +37,7 @@ pub(super) fn for_interval_status(
     }
 }
 fn discovery_catalogs(m: &Manifest, snapshot: &Value, fetched: bool) -> Result<Identities> {
-    let policy: NetworkPolicy = serde_json::from_value(snapshot["deployment"]["network"].clone())?;
+    let policy: NetworkPolicy = x402_treazury::config_io::decode_json(&snapshot["deployment"]["network"])?;
     let context = NetworkContext::new(policy)?;
     let mut result = Identities::new();
     let mut add = |url: &str, required: bool| -> Result<()> {
@@ -142,7 +142,7 @@ fn unsigned_map_catalogs(
         status.treasury_id == m.treasury_id,
         "identity export treasury mismatch"
     );
-    let policy: NetworkPolicy = serde_json::from_value(snapshot["deployment"]["network"].clone())?;
+    let policy: NetworkPolicy = x402_treazury::config_io::decode_json(&snapshot["deployment"]["network"])?;
     let context = NetworkContext::new(policy)?;
     let mut add = |label: String,
                    identity: IsolationId,
@@ -200,7 +200,7 @@ fn unsigned_map_catalogs(
     // that cannot be resolved must not silently become another destination.
     if !snapshot["deployment"]["funding"].is_null() {
         let funding: x402_treazury::rotation::config::FundingConfig =
-            serde_json::from_value(snapshot["deployment"]["funding"].clone())?;
+            x402_treazury::config_io::decode_json(&snapshot["deployment"]["funding"])?;
         for url in funding.base_rpc_urls(|_| None)? {
             let url = reqwest::Url::parse(&url)?;
             let origin = url.origin().ascii_serialization();

@@ -17,7 +17,9 @@ bounds.
   defaults). If `--network-config` also contains `[relay_fallback]`, it
   replaces the deployment's relay table; otherwise the deployment's relay table
   is preserved. Standalone provider, wallet, and diagnostic commands accept
-  `--network-config` without loading relay providers. Supervised qualification
+  `--network-config` without loading relay providers.
+  [Local wallet commands](wallet-cli.md#one-configuration-for-wallet-commands)
+  ignore the override. Supervised qualification
   rejects `--network-config` and requires policy inside its pinned deployment.
 - **Base RPC privacy in direct mode:** Direct Base RPC reads expose your public
   IP alongside queried wallet addresses, so direct serving logs a warning. Tor

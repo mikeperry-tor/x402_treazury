@@ -79,26 +79,6 @@ async fn run_inner(
             "confinement profile differs from preparation"
         );
     }
-    ensure!(
-        manifest.limits.result_bytes <= files::DOCUMENT_BYTES,
-        "runner result_bytes exceeds supported {}-byte evidence limit; lower it explicitly",
-        files::DOCUMENT_BYTES
-    );
-    ensure!(
-        manifest.phases.iter().all(|p| matches!(
-            p.scenario,
-            Scenario::Unsigned {}
-                | Scenario::Smoke {}
-                | Scenario::ProviderSweep {}
-                | Scenario::Reliability { .. }
-                | Scenario::Concurrency { .. }
-                | Scenario::TorOutage { .. }
-                | Scenario::Rotation { .. }
-                | Scenario::RefillService { .. }
-                | Scenario::Lifecycle { .. }
-        )),
-        "this runner does not yet implement the requested scenario assertions"
-    );
     let inspection = crate::resumption::inspect(
         &manifest,
         &registry.report(Some(run), now()?)?,
@@ -115,7 +95,7 @@ async fn run_inner(
         return summarize(&registry, &manifest);
     }
     let frozen = catalogs.directory.join("deployment.toml");
-    let config: MetaConfig = toml::from_str(std::str::from_utf8(
+    let config: MetaConfig = x402_treazury::config_io::parse_toml(std::str::from_utf8(
         &catalogs.read("deployment.toml", files::DOCUMENT_BYTES)?,
     )?)?;
     let end = registry.begin_execution(run, now()?)?;
