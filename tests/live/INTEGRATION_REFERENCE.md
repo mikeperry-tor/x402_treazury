@@ -77,6 +77,11 @@ value = false
   blocks, 100,000 JSON nodes, and 64 nesting levels. Exceeding a bound marks
   the case unassessed with the limit category rather than clipping.
 
+The manifest records `phases[].required` and `catalog.record_live_discovery`
+as metadata. Setting `required = false` leaves the phase in the overall
+qualification result. Preparation still captures catalogs when
+`record_live_discovery = false`.
+
 ## Offers and fees
 
 Single-run reports emit `fee_observations` recording challenge offers, admitted

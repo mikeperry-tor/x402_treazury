@@ -42,7 +42,9 @@ Authority boundaries:
 - **Endpoint isolation:** Dynamic registrations belong only to the listener
   that created them and cannot modify configured sources, wallet settings, or
   spending limits. Persistent listeners must each use a distinct
-  `source_registry_file`; sharing one file across listeners is rejected.
+  `source_registry_file`. Give each listener a separate directory on
+  case-insensitive volumes. For files that do not yet exist, path comparison
+  cannot detect every spelling the volume treats as equal.
 - **No wallet allocation or funding:** Listing, searching, probing, and
   registering APIs never create wallet pools or trigger funding. Registered
   APIs share the listener's explicit wallet and its `max_api_payment_usdc` cap.
