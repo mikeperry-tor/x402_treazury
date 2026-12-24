@@ -279,8 +279,10 @@ bytes, quotes, or upstream prose).
   Tor running. If the selected replacement has a prepared record, the
   runner checks its `prepared_record_sha256` across the checkpoint, drain,
   and reopening. It then verifies independent Base credit and Zcash
-  confirmation. Round 2 repeats without a restart.
-  Round 2 takes its observation after the first refill is ready.
+  confirmation. After refill readiness, the runner refreshes settlement
+  and waits for canonical debit evidence for successful paid calls in
+  round 1 within the same phase deadline. It checks the round 1 report
+  before taking the round 2 observation. Round 2 has no restart.
 - Promotion advances the consumed slot's generation by one even if the
   slot remains vacant. Both generations must be nonnegative integers in
   the Store's signed 64-bit range. The report keeps the
