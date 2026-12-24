@@ -8,9 +8,12 @@ fn relay_http_status_keeps_specific_categories_through_shared_failure_caching() 
         (StatusCode::TOO_MANY_REQUESTS, "rate limited"),
         (StatusCode::SERVICE_UNAVAILABLE, "provider unavailable"),
     ] {
-        let error = anyhow::Error::new(super::super::RelayFailure::http_status(status.as_u16()))
-            .context(crate::payment::ResponseFacts::provider(status))
-            .context(crate::payment::ApiExecution { non_read: false });
+        let error = crate::payment::error::ExchangeError::api(
+            anyhow::Error::new(super::super::RelayFailure::http_status(status.as_u16()))
+                .context(crate::payment::ResponseFacts::provider(status)),
+            false,
+            false,
+        );
         let expected = format!("Provider API HTTP {status}: {kind}.");
         assert_eq!(crate::payment::present_api_error(&error).unwrap(), expected);
         let shared = SharedFailure::capture(&error, "cached relay unavailable");
@@ -87,7 +90,7 @@ fn relay_admission_reasons_survive_presentation_and_shared_failure_caching() {
         let original = anyhow::Error::new(admission).context("PRIVATE upstream prose");
         let safe = RelayFailure::from_error(&original);
         let mut failure = TargetFailure::new(safe.kind(), safe.status(), false);
-        failure.response = status.map(crate::payment::ResponseFacts::provider);
+        failure.exchange.response = status.map(crate::payment::ResponseFacts::provider);
         let error = failure.error(possible);
         let expected = crate::payment::present_api_error(&error).unwrap();
         assert!(!expected.contains("PRIVATE"));
@@ -179,7 +182,7 @@ fn partial_document_reason_is_independent_of_http_status() {
         return;
     }
     for status in [200, 206] {
-        let failure = Failure::validation(IncompleteDocument { status }.into());
+        let failure = Failure::validation(IncompleteResponse::Document(status).into());
         let logs = capture(RequestKind::Document, &failure, tracing::Level::INFO);
         assert!(logs.contains(&format!("http_status={status}")), "{logs}");
         assert!(

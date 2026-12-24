@@ -56,7 +56,7 @@ impl Manager {
             directory::AGENTS_TRUST_BASE,
         )?;
         let route = directory::agents_trust_request(&base, args)
-            .map_err(|error| crate::payment::ApiExecution { non_read: false }.attach(error))?;
+            .map_err(|error| crate::payment::error::ExchangeError::api(error, false, false))?;
         client
             .execute_rendered_refresh(route, None, None, &Default::default(), None)
             .await

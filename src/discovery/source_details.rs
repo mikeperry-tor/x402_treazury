@@ -293,7 +293,7 @@ fn usage_failure(documentation: &mut Value, error: &anyhow::Error) {
     if let Some(status) = captured.status() {
         documentation["http_status"] = json!(status);
     }
-    if error.is::<document::IncompleteDocument>() {
+    if error.is::<document::IncompleteResponse>() {
         documentation["status"] = json!("http_error");
         documentation["reason"] = json!("documentation partial_response");
     } else if let Some(status) = error.downcast_ref::<RejectedDocument>() {
@@ -311,10 +311,10 @@ fn usage_failure(documentation: &mut Value, error: &anyhow::Error) {
         documentation["status"] = json!(response_status(status));
     } else {
         documentation["status"] = json!("unreachable");
-        documentation["reason"] = json!(match error.downcast_ref::<reqwest::Error>() {
-            Some(e) if e.is_timeout() && e.is_connect() => "documentation connection_timeout",
-            Some(e) if e.is_timeout() => "documentation read_inactivity",
-            Some(e) if e.is_connect() => "documentation connection_failed",
+        documentation["reason"] = json!(match captured.transport() {
+            Some("connection_timeout") => "documentation connection_timeout",
+            Some("read_inactivity") => "documentation read_inactivity",
+            Some("connection") => "documentation connection_failed",
             _ => "documentation request_failed",
         });
     }
@@ -377,7 +377,7 @@ fn failure(error: &anyhow::Error) -> Value {
     let captured = SharedFailure::capture(error, "document request_failed");
     let mut result = if let Some(limit) = error.downcast_ref::<crate::limits::DownloadLimit>() {
         json!({"status":"too_large","reason":limit.to_string()})
-    } else if error.is::<document::IncompleteDocument>() {
+    } else if error.is::<document::IncompleteResponse>() {
         json!({"status":"invalid_document","reason":"partial_response"})
     } else if let Some(status) = error.downcast_ref::<RejectedDocument>() {
         json!({"status":status.0})
@@ -387,9 +387,9 @@ fn failure(error: &anyhow::Error) -> Value {
     {
         json!({"status":response_status(status)})
     } else {
-        let category = match error.downcast_ref::<reqwest::Error>() {
-            Some(e) if e.is_timeout() => "timeout",
-            Some(e) if e.is_connect() => "connection_failed",
+        let category = match captured.transport() {
+            Some("connection_timeout" | "read_inactivity") => "timeout",
+            Some("connection") => "connection_failed",
             _ => "request_failed",
         };
         json!({"status":"unreachable","reason":category})

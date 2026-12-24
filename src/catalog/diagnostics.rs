@@ -36,6 +36,7 @@ impl std::fmt::Display for Problem {
 }
 impl std::error::Error for Problem {}
 
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Failure {
     pub stage: &'static str,
     pub reason: &'static str,
@@ -106,7 +107,7 @@ impl Failure {
             "The catalog exceeds the configured download size limit; no partial catalog was accepted"
         } else if error.is::<super::IncompleteCatalog>() {
             "Selected API operations have unsupported input contracts; complete inspection requires resolving or explicitly excluding the reported operations"
-        } else if error.is::<super::IncompleteRelayCatalog>() {
+        } else if error.is::<crate::payment::IncompleteResponse>() {
             "The server returned only part of the catalog; a complete document is required"
         } else if let Some(relay) = relay {
             relay.explanation()
@@ -148,7 +149,11 @@ impl Failure {
             stage,
             reason,
             http_status,
-            retained_code: relay.map(|relay| relay.kind()),
+            retained_code: relay.map(|relay| relay.kind()).or_else(|| {
+                error
+                    .is::<crate::payment::IncompleteResponse>()
+                    .then_some("incomplete_document")
+            }),
         }
     }
 }
@@ -383,7 +388,10 @@ mod incomplete_contract_tests {
         let failure = Failure::from_error(&operation, "generation");
         assert!(failure.reason.contains("unsupported input contracts"));
         assert!(!failure.reason.contains("private_path"));
-        let partial = anyhow::Error::new(super::super::IncompleteRelayCatalog);
+        let partial = anyhow::Error::new(crate::payment::IncompleteResponse::Catalog(206));
+        let diagnostic = Failure::from_error(&partial, "body");
+        assert_eq!(diagnostic.http_status, Some(206));
+        assert_eq!(diagnostic.code(), "incomplete_document");
         assert!(
             Failure::from_error(&partial, "body")
                 .reason

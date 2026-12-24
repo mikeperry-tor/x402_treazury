@@ -23,18 +23,15 @@ pub struct PaymentCandidateHandle {
     pub address: String,
 }
 #[derive(Debug)]
-pub(crate) struct PayerHandoff(pub PaymentCandidateHandle);
-impl std::fmt::Display for PayerHandoff {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("unsigned payer handoff required")
-    }
+pub(crate) enum PaymentOutcome {
+    Handoff(PaymentCandidateHandle),
+    Signed(reqwest::Response, bool, U256),
 }
-impl std::error::Error for PayerHandoff {}
 pub(crate) struct AdmissionObservation<'a> {
     pub observed_price: Option<&'a mut Option<crate::output::ObservedPrice>>,
     pub through: i64,
     pub attempted: &'a [String],
-    pub progress: &'a crate::payment::SubmissionProgress,
+    pub progress: &'a mut crate::payment::Attempt,
     pub hint: Option<(
         crate::pricing::runtime::OperationKey,
         crate::pricing::runtime::Receipt,
@@ -296,7 +293,7 @@ impl ManagedPool {
         response: reqwest::Response,
         cover: Option<&crate::cover::runtime::Call>,
         observation: AdmissionObservation<'_>,
-    ) -> Result<(reqwest::Response, bool, U256)> {
+    ) -> Result<PaymentOutcome> {
         let AdmissionObservation {
             observed_price,
             progress,
@@ -335,7 +332,7 @@ impl ManagedPool {
                 ))
                 .context(facts)?;
             if selected.wallet != expected.wallet {
-                return Err(anyhow::Error::new(PayerHandoff(selected)).context(facts));
+                return Ok(PaymentOutcome::Handoff(selected));
             }
         }
         #[cfg(test)]
@@ -395,11 +392,15 @@ impl ManagedPool {
         // This bound attempt owns its own signature. A seller response never erases it.
         let signed_request_started = qualification.as_ref().map(|c| c.elapsed_micros());
         diagnostics::stage("signed_request");
-        let result = http.execute(retry).await.map_err(|_| {
-            anyhow::anyhow!(AdmissionError::OutcomeUnknown(
-                "signed request transport failed"
-            ))
-        });
+        // Relay traversal needs the transport classification. The signed
+        // attempt remains journaled regardless of the next relay's result.
+        let result = http
+            .execute(retry)
+            .await
+            .map_err(reqwest::Error::without_url)
+            .context(AdmissionError::OutcomeUnknown(
+                "signed request transport failed",
+            ));
         if let Ok(response) = &result {
             diagnostics::response(response);
         }
@@ -438,7 +439,7 @@ impl ManagedPool {
         } else {
             result?
         };
-        Ok((response, omitted, offer.amount))
+        Ok(PaymentOutcome::Signed(response, omitted, offer.amount))
     }
 }
 

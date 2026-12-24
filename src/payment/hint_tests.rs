@@ -689,7 +689,7 @@ async fn managed_body_rejection_retains_offer_status_and_liability_without_repla
         Some(reqwest::StatusCode::OK)
     );
     assert!(error.is::<crate::limits::DownloadLimit>());
-    assert!(error.is::<super::PossiblePayment>());
+    assert!(crate::payment::may_have_charged(&error));
     let presented = super::present_api_error(&error).unwrap();
     assert!(presented.contains("max_response_bytes=1024"));
     assert_eq!(f.unsigned.load(Ordering::SeqCst), 1);

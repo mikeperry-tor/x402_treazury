@@ -26,12 +26,15 @@ mod document_identity;
 mod lifetime;
 pub(crate) mod signer;
 pub(crate) use lifetime::{BoundedClient, MAX_AUTHORITY_SECONDS};
+pub(crate) mod error;
 mod presentation;
+mod retry;
 #[cfg(test)]
 pub(crate) use presentation::RETRY_GUIDANCE;
 pub(crate) use presentation::{
-    ApiExecution, ResponseFacts, present as present_api_error, summary as api_error_summary,
+    ResponseFacts, present as present_api_error, summary as api_error_summary,
 };
+use retry::MethodRetryPolicy;
 mod v1;
 pub(crate) use document_identity::Authority;
 pub(crate) use v1::V1ExactClient;
@@ -50,30 +53,24 @@ impl std::fmt::Display for HttpFailure {
 }
 impl std::error::Error for HttpFailure {}
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) enum IncompleteResponse {
+    Catalog(u16),
+    Document(u16),
     Relay,
     Directory,
 }
 impl std::fmt::Display for IncompleteResponse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            Self::Catalog(_) => "catalog partial_response",
+            Self::Document(_) => "document partial_response",
             Self::Relay => "relay service partial_response",
             Self::Directory => "the directory returned an incomplete response",
         })
     }
 }
 impl std::error::Error for IncompleteResponse {}
-/// Operation-scoped refusal, with a fixed safe diagnostic reason.
-#[derive(Debug)]
-struct PrivatePayerHandoff;
-impl std::fmt::Display for PrivatePayerHandoff {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("private headers cannot follow another wallet")
-    }
-}
-impl std::error::Error for PrivatePayerHandoff {}
-
 #[cfg(test)]
 mod best_effort_tests;
 #[cfg(test)]
@@ -142,7 +139,13 @@ impl Payer {
     }
 }
 mod submission;
-pub(crate) use submission::{PossiblePayment, SubmissionProgress, with_payment_context};
+use error::{CallFailure, CallResult, Phase};
+#[cfg(test)]
+pub(crate) use submission::with_submission;
+pub(crate) use submission::{Attempt, SubmissionProgress, with_payment_context};
+pub(crate) fn may_have_charged(error: &anyhow::Error) -> bool {
+    error::ExchangeError::capture(error).may_have_charged
+}
 
 pub(crate) mod diagnostics;
 pub(crate) mod ownership;
@@ -607,12 +610,13 @@ impl PaidClient {
             &SubmissionProgress::default(),
             None,
             false,
-            |output, _status| {
+            |output, _status, _phase| {
                 let text = output.render(None, &Default::default())?.into_text()?;
                 Ok((text, true))
             },
         )
         .await
+        .map_err(CallFailure::into_diagnostic)
     }
     pub async fn execute_response(
         &self,
@@ -669,9 +673,10 @@ impl PaidClient {
             operation,
             true,
             refresh,
-            move |output, _status| Ok((output.render(mapping.as_ref(), &limits)?, true)),
+            move |output, _status, _phase| Ok((output.render(mapping.as_ref(), &limits)?, true)),
         )
         .await
+        .map_err(CallFailure::into_diagnostic)
     }
     pub(crate) async fn execute_response_scoped(
         &self,
@@ -681,23 +686,48 @@ impl PaidClient {
     ) -> Result<crate::output::HttpOutput> {
         self.execute_response_scoped_status(route, progress, operation)
             .await
-            .map(|(output, _status)| output)
+            .map(|(output, _status, _phase)| output)
+            .map_err(CallFailure::into_diagnostic)
     }
-    pub(crate) async fn execute_response_scoped_status(
+    pub(crate) async fn execute_relay(
+        &self,
+        route: RoutedRequest,
+        progress: &SubmissionProgress,
+    ) -> std::result::Result<
+        (
+            crate::output::HttpOutput,
+            Option<reqwest::StatusCode>,
+            Phase,
+        ),
+        error::ExchangeError,
+    > {
+        self.execute_response_scoped_status(route, progress, None)
+            .await
+            .map_err(|failure| failure.facts)
+    }
+
+    async fn execute_response_scoped_status(
         &self,
         route: RoutedRequest,
         progress: &SubmissionProgress,
         operation: Option<crate::pricing::runtime::OperationKey>,
-    ) -> Result<(crate::output::HttpOutput, Option<reqwest::StatusCode>)> {
+    ) -> CallResult<(
+        crate::output::HttpOutput,
+        Option<reqwest::StatusCode>,
+        Phase,
+    )> {
         self.execute_finished(
             route,
             Default::default(),
             progress,
             operation,
             false,
-            |output, facts| {
+            |output, facts, phase| {
                 let valid = output.is_valid_unmapped();
-                Ok(((output, facts.and_then(|facts| facts.provider)), valid))
+                Ok((
+                    (output, facts.and_then(|facts| facts.provider), phase),
+                    valid,
+                ))
             },
         )
         .await
@@ -718,9 +748,10 @@ impl PaidClient {
             &SubmissionProgress::default(),
             None,
             true,
-            |output, _status| Ok((output.render(None, &Default::default())?, true)),
+            |output, _status, _phase| Ok((output.render(None, &Default::default())?, true)),
         )
         .await
+        .map_err(CallFailure::into_diagnostic)
     }
 
     async fn execute_finished<T: Send + 'static>(
@@ -730,10 +761,14 @@ impl PaidClient {
         progress: &SubmissionProgress,
         operation: Option<crate::pricing::runtime::OperationKey>,
         activate: bool,
-        finish: impl FnOnce(crate::output::HttpOutput, Option<ResponseFacts>) -> Result<(T, bool)>
+        finish: impl FnOnce(
+            crate::output::HttpOutput,
+            Option<ResponseFacts>,
+            Phase,
+        ) -> Result<(T, bool)>
         + Send
         + 'static,
-    ) -> Result<T> {
+    ) -> CallResult<T> {
         self.execute_finished_refresh(route, headers, progress, operation, activate, None, finish)
             .await
     }
@@ -747,18 +782,21 @@ impl PaidClient {
         operation: Option<crate::pricing::runtime::OperationKey>,
         activate: bool,
         refresh: Option<Arc<crate::catalog_refresh::Binding>>,
-        finish: impl FnOnce(crate::output::HttpOutput, Option<ResponseFacts>) -> Result<(T, bool)>
+        finish: impl FnOnce(
+            crate::output::HttpOutput,
+            Option<ResponseFacts>,
+            Phase,
+        ) -> Result<(T, bool)>
         + Send
         + 'static,
-    ) -> Result<T> {
+    ) -> CallResult<T> {
         let client = self.clone();
         let progress = progress.clone();
         let span = diagnostics::span(&self.source_identity, &route.method);
-        let execution = ApiExecution {
-            non_read: !matches!(route.method.as_str(), "GET" | "HEAD"),
-        };
+        let method = MethodRetryPolicy::for_method(&route.method, headers.is_private());
         self.run_owned(
             diagnostics::scope(async move {
+                let mut attempt = progress.attempt();
                 let mut observed_price = None;
                 let mut final_facts = None;
                 let mut admitted = false;
@@ -767,7 +805,6 @@ impl PaidClient {
                         binding.check()?;
                     }
                     admitted = true;
-                    let private = headers.is_private();
                     let mut request = build_request(route)?;
                     let padding = client.cover.as_ref().and_then(|(config, _)| {
                         config
@@ -782,8 +819,8 @@ impl PaidClient {
                     effective
                         .execute_response_owned(
                             request,
-                            private,
-                            &progress,
+                            method,
+                            &mut attempt,
                             operation,
                             &mut observed_price,
                         )
@@ -794,29 +831,30 @@ impl PaidClient {
                     final_facts = status;
                     output.observed_price = observed_price;
                     diagnostics::stage("output_conversion");
-                    let (output, valid) = finish(output, status).map_err(|error| match status {
-                        Some(facts) => error.context(facts),
-                        None => error,
-                    })?;
+                    let (output, valid) =
+                        finish(output, status, attempt.phase).map_err(|error| match status {
+                            Some(facts) => error.context(facts),
+                            None => error,
+                        })?;
                     if valid && let Some((selected, transport)) = unsigned_promotion {
                         crate::network::global().promote_http(&selected, &transport);
                     }
                     Ok(output)
                 });
+                let result = result.map_err(|mut failure| {
+                    if let Some(price) = observed_price {
+                        failure.diagnostic = price.attach(failure.diagnostic);
+                    }
+                    failure.finish(&attempt, method, client.relay_call)
+                });
                 if admitted && let Some(binding) = &refresh {
-                    binding.observe(final_facts, result.as_ref().err());
+                    binding.observe(
+                        final_facts,
+                        result.as_ref().err().map(|failure| &failure.facts),
+                    );
                 }
-                diagnostics::finish(&result, &progress, client.relay_call);
-                with_payment_context(
-                    progress.possible(),
-                    result.map_err(|error| {
-                        let error = match observed_price {
-                            Some(price) => price.attach(error),
-                            None => error,
-                        };
-                        execution.attach(error)
-                    }),
-                )
+                diagnostics::finish_call(&result, &progress, client.relay_call);
+                result
             })
             .instrument(span),
         )
@@ -838,8 +876,8 @@ impl PaidClient {
         failed: String,
         status: reqwest::StatusCode,
         cost: alloy_primitives::U256,
-        private: bool,
-    ) -> Result<crate::rotation::manager::PaymentCandidateHandle> {
+        policy: &ChallengePolicy<'_>,
+    ) -> CallResult<crate::rotation::manager::PaymentCandidateHandle> {
         use crate::rotation::store::HealthTrigger;
         // Retain this rejection only on local exits before the next exchange.
         let rejected = ResponseFacts {
@@ -848,10 +886,17 @@ impl PaidClient {
         };
         retry.rejected.push(failed.clone());
         let _ = retry.pool.note_insufficient(failed.clone()).await;
-        if private {
+        if !policy.method.can_retry_with_another_payer() {
             self.report_funding_outage(retry.rejected.clone(), HealthTrigger::Exhausted)
                 .await;
-            return Err(anyhow::Error::new(PrivatePayerHandoff).context(rejected));
+            if !policy.method.unrestricted {
+                return Err(CallFailure::refused(rejected));
+            }
+            return Err(anyhow::anyhow!(
+                "insufficient_funds: this method cannot be retried after signing"
+            )
+            .context(rejected)
+            .into());
         }
         retry.attempted.push(failed);
         let next = retry
@@ -865,7 +910,7 @@ impl PaidClient {
             return Err(anyhow::anyhow!(
                 "insufficient_funds: captured eligible wallets exhausted; earlier authorizations may still charge or execute"
             )
-            .context(rejected));
+            .context(rejected).into());
         };
         Ok(next)
     }
@@ -874,19 +919,23 @@ impl PaidClient {
         &self,
         retry: &mut ManagedRetryState<'_>,
         failed_wallet: String,
-        error: anyhow::Error,
-        signer_fallback: bool,
+        error: CallFailure,
+        method: MethodRetryPolicy,
         observed_price: Option<&crate::output::ObservedPrice>,
         challenge_facts: ResponseFacts,
-    ) -> Result<crate::rotation::manager::PaymentCandidateHandle> {
+    ) -> CallResult<crate::rotation::manager::PaymentCandidateHandle> {
         use crate::rotation::store::HealthTrigger;
-        let Some(reason) = error.downcast_ref::<WalletSignerFailure>() else {
+        let error::Cause::Signer(reason) = error.facts.cause else {
             return Err(error);
         };
-        if !signer_fallback {
+        if !method.can_retry_with_another_payer() {
             self.report_funding_outage(retry.rejected.clone(), HealthTrigger::DamagedSigner)
                 .await;
-            return Err(error);
+            return Err(if method.unrestricted {
+                error
+            } else {
+                error.private_handoff()
+            });
         }
         retry.attempted.push(failed_wallet.clone());
         let next = retry
@@ -935,10 +984,9 @@ struct ChallengeStage {
 }
 
 struct ChallengePolicy<'a> {
-    private: bool,
+    method: MethodRetryPolicy,
     unsigned_only: bool,
-    signer_fallback: bool,
-    progress: &'a SubmissionProgress,
+    progress: &'a mut Attempt,
     operation: Option<crate::pricing::runtime::OperationKey>,
     observed_price: &'a mut Option<crate::output::ObservedPrice>,
 }
@@ -951,8 +999,8 @@ impl PaidClient {
         attempt_capacity: &mut Vec<crate::network::DiscoveryPermit>,
         retry_state: Option<&mut ManagedRetryState<'_>>,
         candidate: Option<crate::rotation::manager::PaymentCandidateHandle>,
-        policy: ChallengePolicy<'_>,
-    ) -> Result<ChallengeOutcome> {
+        mut policy: ChallengePolicy<'_>,
+    ) -> CallResult<ChallengeOutcome> {
         diagnostics::stage("challenge_preparation");
         if policy.unsigned_only {
             let facts = ResponseFacts::provider(stage.response.status());
@@ -963,7 +1011,7 @@ impl PaidClient {
                 code = "qualification_payment_denied",
                 "unsigned qualification case refused HTTP 402; no payment signed or retried"
             );
-            return Err(anyhow::anyhow!("qualification_payment_denied: unsigned-only mode; HTTP 402 received; no payment signed or retried").context(facts));
+            return Err(anyhow::anyhow!("qualification_payment_denied: unsigned-only mode; HTTP 402 received; no payment signed or retried").context(facts).into());
         }
         let challenge_facts = ResponseFacts::provider(stage.response.status());
         let original_headers = stage.response.headers().clone();
@@ -1013,7 +1061,7 @@ impl PaidClient {
                 crate::rotation::manager::AdmissionObservation {
                     observed_price: Some(&mut *policy.observed_price),
                     progress: policy.progress,
-                    hint: policy.operation.zip(stage.receipt),
+                    hint: policy.operation.take().zip(stage.receipt),
                     promotion: Some((&stage.selected, &stage.transport)),
                     through: retry_state.through,
                     attempted: &retry_state.attempted,
@@ -1021,7 +1069,7 @@ impl PaidClient {
             )
             .await
         {
-            Ok((paid, omitted, cost)) => {
+            Ok(crate::rotation::manager::PaymentOutcome::Signed(paid, omitted, cost)) => {
                 if paid.status() == reqwest::StatusCode::PAYMENT_REQUIRED
                     && insufficient_funds(paid.headers())
                 {
@@ -1043,7 +1091,7 @@ impl PaidClient {
                             failed_wallet,
                             status,
                             cost,
-                            policy.private,
+                            &policy,
                         )
                         .await?;
                     return Ok(ChallengeOutcome::Retry {
@@ -1057,17 +1105,11 @@ impl PaidClient {
                     extensions_omitted: omitted,
                 })
             }
-            Err(error) if error.is::<crate::rotation::manager::PayerHandoff>() => {
-                ensure!(
-                    !policy.private,
-                    anyhow::Error::new(PrivatePayerHandoff).context(challenge_facts)
-                );
+            Ok(crate::rotation::manager::PaymentOutcome::Handoff(next)) => {
+                if !policy.method.unrestricted {
+                    return Err(CallFailure::refused(challenge_facts));
+                }
                 retry_state.attempted.push(failed_wallet);
-                let next = error
-                    .downcast_ref::<crate::rotation::manager::PayerHandoff>()
-                    .expect("typed handoff")
-                    .0
-                    .clone();
                 Ok(ChallengeOutcome::Retry {
                     candidate: next,
                     paid_submission: false,
@@ -1080,8 +1122,8 @@ impl PaidClient {
                     .fallback_after_damaged_signer(
                         retry_state,
                         failed_wallet,
-                        error,
-                        policy.signer_fallback,
+                        error.into(),
+                        policy.method,
                         policy.observed_price.as_ref(),
                         challenge_facts,
                     )
@@ -1098,11 +1140,11 @@ impl PaidClient {
     async fn execute_response_owned(
         &self,
         request: reqwest::Request,
-        private: bool,
-        progress: &SubmissionProgress,
+        method: MethodRetryPolicy,
+        attempt: &mut Attempt,
         operation: Option<crate::pricing::runtime::OperationKey>,
         observed_price: &mut Option<crate::output::ObservedPrice>,
-    ) -> Result<(
+    ) -> CallResult<(
         crate::output::HttpOutput,
         Option<(
             Arc<crate::network::HttpTransport>,
@@ -1115,7 +1157,7 @@ impl PaidClient {
         if let Err(error) = self.require_available() {
             self.report_funding_outage(Vec::new(), HealthTrigger::Exhausted)
                 .await;
-            return Err(error);
+            return Err(error.into());
         }
         let unsigned_only = self.unsigned_only || crate::qualification::unsigned_case();
         let through = match &self.managed {
@@ -1135,8 +1177,6 @@ impl PaidClient {
         let mut paid_submission = false;
         let mut extensions_omitted = false;
         // Each new payer must get its own challenge on its own transport.
-        let signer_fallback =
-            !private && matches!(request.method().as_str(), "GET" | "HEAD" | "POST");
         let mut candidate = match &self.managed {
             Some(pool) if !unsigned_only => {
                 let candidate = pool
@@ -1152,8 +1192,10 @@ impl PaidClient {
                 let Some(candidate) = candidate else {
                     self.report_funding_outage(Vec::new(), HealthTrigger::Exhausted)
                         .await;
-                    return Err(crate::rotation::error::AdmissionError::WalletNotReady(
-                        "no eligible payment identity",
+                    return Err(anyhow::Error::new(
+                        crate::rotation::error::AdmissionError::WalletNotReady(
+                            "no eligible payment identity",
+                        ),
                     )
                     .into());
                 };
@@ -1161,9 +1203,12 @@ impl PaidClient {
             }
             _ => None,
         };
+        let mut destination_rejected = false;
         let (response, mut cover, unsigned_promotion, _attempt_capacity) = loop {
+            attempt.phase = Phase::Unsigned;
+            let progress = &attempt.progress;
             let stage = self
-                .unsigned_stage(&request, private, unsigned_only, candidate.as_ref())
+                .unsigned_stage(&request, method, unsigned_only, candidate.as_ref())
                 .await;
             let UnsignedStage {
                 selected,
@@ -1176,15 +1221,33 @@ impl PaidClient {
             } = match stage {
                 Ok(stage) => stage,
                 Err(failure) => {
-                    if private {
-                        return Err(failure.error);
+                    if !method.unrestricted {
+                        return Err(failure.error.into());
                     }
                     return self
                         .relay_after_unsigned_failure(failure, &request, progress, unsigned_only)
                         .await
-                        .map(|(output, facts)| (output, None, facts));
+                        .map(|(output, facts)| (output, None, facts))
+                        .map_err(Into::into);
                 }
             };
+            match self.relay_for_response(&request, method, unsigned_only, progress, &response) {
+                Ok(Some(plan)) => {
+                    let delay =
+                        crate::network::parse_retry_after(response.status(), response.headers())
+                            .map(crate::network::RetryAfter::after);
+                    drop((response, cover, attempt_capacity));
+                    return plan
+                        .acquire(progress, &self.attempt_capacity, delay)
+                        .await
+                        .map(|(output, facts)| (output, None, facts))
+                        .map_err(Into::into);
+                }
+                Err(error) => {
+                    destination_rejected = crate::discovery_relay::api::rejects_destination(&error)
+                }
+                Ok(None) => {}
+            }
             let mut stage_paid = false;
             if response.status() == reqwest::StatusCode::PAYMENT_REQUIRED {
                 match self
@@ -1201,10 +1264,9 @@ impl PaidClient {
                         retry_state.as_mut(),
                         candidate.clone(),
                         ChallengePolicy {
-                            private,
+                            method,
                             unsigned_only,
-                            signer_fallback,
-                            progress,
+                            progress: attempt,
                             operation: operation.clone(),
                             observed_price,
                         },
@@ -1256,6 +1318,7 @@ impl PaidClient {
         let status = response.status();
         let facts = ResponseFacts {
             unsigned_target: !self.relay_call && unsigned_promotion.is_some(),
+            destination_rejected,
             ..ResponseFacts::provider(status)
         };
         let result = self
@@ -1268,6 +1331,7 @@ impl PaidClient {
             .map_err(|error| {
                 let facts = ResponseFacts {
                     unsigned_target: facts.unsigned_target,
+                    destination_rejected,
                     ..ResponseFacts::from_error(&error).unwrap_or(facts)
                 };
                 error.context(facts)
@@ -1278,11 +1342,31 @@ impl PaidClient {
             call.complete();
         }
         let result = result.map(|output| (output, unsigned_promotion, Some(facts)));
-        if extensions_omitted {
+        (if extensions_omitted {
             result.context(crate::rotation::manager::OMITTED_EXTENSIONS)
         } else {
             result
+        })
+        .map_err(Into::into)
+    }
+
+    fn relay_for_response(
+        &self,
+        request: &reqwest::Request,
+        method: MethodRetryPolicy,
+        unsigned_only: bool,
+        progress: &SubmissionProgress,
+        response: &reqwest::Response,
+    ) -> Result<Option<crate::discovery_relay::api::PreparedApi>> {
+        if method.can_retry_with_another_payer()
+            && !self.relay_call
+            && !unsigned_only
+            && !progress.possible()
+            && crate::network::acquisition::blocking_status(response.status().as_u16())
+        {
+            return crate::discovery_relay::api::prepare(self, request);
         }
+        Ok(None)
     }
 
     /// A failed unsigned phase can hand off without entering target signing.
@@ -1321,7 +1405,7 @@ impl PaidClient {
     async fn unsigned_stage(
         &self,
         request: &reqwest::Request,
-        private: bool,
+        method: MethodRetryPolicy,
         unsigned_only: bool,
         candidate: Option<&crate::rotation::manager::PaymentCandidateHandle>,
     ) -> std::result::Result<UnsignedStage, crate::network::acquisition::Failure> {
@@ -1351,10 +1435,8 @@ impl PaidClient {
         let participating_tor = factory.policy.mode == crate::network::Mode::Tor;
         // Manual writes can act without a payment gate. Only their TLS setup
         // failures retain ordinary recovery; never retry their status/body.
-        let response_replay = matches!(request.method().as_str(), "GET" | "HEAD")
-            || (!private && request.method() == reqwest::Method::POST);
-        let runtime_relay = !private && response_replay && self.request_relay().is_some();
-        let common_transport = self.relay_call || response_replay;
+        let runtime_relay = method.can_retry_with_another_payer() && self.request_relay().is_some();
+        let common_transport = self.relay_call || method.unsigned_replay;
         let collect_unsigned = (runtime_relay || (participating_tor && common_transport))
             .then_some((self.max_response_bytes, unsigned_only));
         let acquired = acquisition::run(
@@ -1378,34 +1460,16 @@ impl PaidClient {
                 let (response, retry, receipt) =
                     unsigned_response(&transport, request, cover.as_mut(), self, collect_unsigned)
                         .await
-                        .map_err(|error| {
-                            // TLS can fail after a write executes, even before response
-                            // headers arrive. Only connection setup proves this attempt
-                            // could not have delivered the request.
-                            let ordinary_retry =
-                                error.downcast_ref::<reqwest::Error>().is_some_and(|error| {
-                                    error.is_connect() && crate::network::tls_failure(error)
-                                });
-                            let mut failure = if error.is::<IncompleteResponse>() {
-                                Failure::validation(error)
-                            } else {
-                                Failure::body(error)
-                            };
-                            if !common_transport {
-                                failure.retry &= ordinary_retry;
-                                failure.fallback = false;
-                            }
-                            failure
-                        })?;
+                        .map_err(|error| error::unsigned_failure(error, common_transport))?;
                 let status = response.status();
                 let relay_rejected = self.relay_call
                     && !status.is_success()
                     && status != reqwest::StatusCode::PAYMENT_REQUIRED;
                 if relay_rejected
                     || (participating_tor
-                        && response_replay
+                        && method.unsigned_replay
+                        && (attempt < max_attempts || !runtime_relay)
                         && crate::network::eligible_retry_status(status))
-                    || (runtime_relay && acquisition::blocking_status(status.as_u16()))
                 {
                     let error = HttpFailure {
                         status,
@@ -1417,7 +1481,14 @@ impl PaidClient {
                         }
                         .into(),
                     };
-                    let failure = Failure::status(error.into(), status, response.headers());
+                    let facts = ResponseFacts {
+                        unsigned_target: !self.relay_call,
+                        ..ResponseFacts::provider(status)
+                    };
+                    let mut failure =
+                        Failure::status(facts.attach(error.into()), status, response.headers());
+                    // A service rejection can advance the configured relay list.
+                    failure.fallback |= relay_rejected;
                     drop(response);
                     drop(cover);
                     drop(attempt_capacity);
@@ -1627,7 +1698,7 @@ async fn static_payment(
     retry: reqwest::Request,
     mut response: reqwest::Response,
     cover: Option<&crate::cover::runtime::Call>,
-    progress: &SubmissionProgress,
+    progress: &mut Attempt,
 ) -> Result<reqwest::Response> {
     diagnostics::stage("challenge_preparation");
     let facts = ResponseFacts::provider(response.status());
