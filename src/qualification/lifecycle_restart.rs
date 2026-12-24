@@ -616,6 +616,19 @@ mod tests {
                 "{pointer}"
             );
         }
+        let mut unknown = submitted();
+        unknown["source_operations"][0]["facts"]["other"] = json!(1);
+        assert!(
+            continuity(
+                &submitted(),
+                &submitted(),
+                &unknown,
+                "p",
+                "j",
+                Checkpoint::SubmittedDeposit
+            )
+            .is_err()
+        );
         let mut duplicate = submitted();
         let operation = duplicate["source_operations"][0].clone();
         duplicate["source_operations"]
