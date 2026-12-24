@@ -249,7 +249,7 @@ pub(super) fn read_operations(db: &Connection) -> Result<Vec<OperationStatus>> {
         };
         Ok(OperationStatus {
             operation_id,
-            facts: serde_json::from_str(&facts)?,
+            facts: crate::strict_json::from_str(&facts)?,
             submission,
             attempts,
         })
