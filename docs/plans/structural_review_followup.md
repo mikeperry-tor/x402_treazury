@@ -7,7 +7,7 @@ and the four opportunities to simplify their shared code. Start on
 changes. R4-R16 also affect main. The descriptions below distinguish
 observed code paths from proposed remedies. They imply no live incident.
 
-**Status** Group A passed integration review. Group B is next.
+**Status** Groups A and B passed integration review. Group C is next.
 
 ## Agent handoff protocol
 
@@ -50,11 +50,11 @@ remain below for context.
 | S | R6 settlement design decision | 2ccf696a | Crash and lock analysis | Independent design passed | Done |
 | A6 | R6 settlement recovery | 2d392116 | Recovery and admission | Independent review passed | Done |
 | I | Integrate A1-A6 | 2d392116 | State, compatibility, and evidence | Before and after squash passed | Done |
-| B1a | R7 fallible diagnostics | - | Cancellation and drain | Exact SHA | Pending |
-| B1b | R16 redact MCP errors | - | Malformed responses | Exact SHA | Pending |
-| B2 | R8 completion deadlines | - | Timing and dependencies | Exact SHA | Pending |
-| B3 | R12 saved direct debit cap | - | Legacy and recovery | Exact SHA | Pending |
-| II | Integrate B1-B3 with A | - | Drain and financial continuity | Boundary | Pending |
+| B1a | R7 fallible diagnostics | 243bb565 | Cancellation and drain | Independent review passed | Done |
+| B1b | R16 redact MCP errors | 6e891761 | Malformed responses | Independent review passed | Done |
+| B2 | R8 completion deadlines | 20142329 | Timing and dependencies | Independent review passed | Done |
+| B3 | R12 saved direct debit cap | 8ad6ff9c | Legacy and recovery | Independent review passed | Done |
+| II | Integrate B1-B3 with A | 8ad6ff9c | Drain and financial continuity | Before and after squash passed | Done |
 | C1 | R9 relay header capacity | - | Paid fallback | Exact SHA | Pending |
 | C2 | R14 cache revisions | - | Contention and reuse | Exact SHA | Pending |
 | C3a | R11 selector display | - | Logs and CLI | Exact SHA | Pending |
@@ -66,7 +66,25 @@ remain below for context.
 
 #### Open findings and next action
 
-- Start B1a. No open group A findings.
+- Start C1. No unresolved material findings in A or B.
+
+#### Group B evidence
+
+The supervisor retains connection retry classification without retaining
+response values. Late responses preserve their hashes without qualifying.
+Settlement, eligibility inspection and both report formats recognize the
+saved state. Signed transactions remain observable when saved direct
+authority cannot authorize new work.
+
+The default test profile passed 3 cancellation and Tor cases, 5 MCP cases,
+21 timing and reporting cases and 16 direct-send and reorg cases. See
+`b1a.log`, `b1bretry.log`, `b2fix.log` and `b3retry.log` under
+`target/structural-review/`. Static and Clippy checks passed in `ii.log`.
+Two inventory tests exposed changed fixed messages. Restoring the safe
+messages passed the full preparation target (327 passed, 9 ignored,
+`iiretry.log`). The squash preserved the tree. Completion recording
+fell from 13 cognitive and 20 cyclomatic to 2 and 13. Group A's dispatch
+warning remains the only complexity warning. Full checks remain due at III.
 
 #### Group A evidence
 

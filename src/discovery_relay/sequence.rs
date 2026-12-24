@@ -709,14 +709,19 @@ impl Entry {
             .decode(&output.bytes, target, limit, setting)
             .map_err(|error| {
                 let attributable = error.is::<TargetDeliveryFailure>();
-                let local =
-                    error.is::<PolicyViolation>() || error.is::<crate::limits::DownloadLimit>();
-                let (reason, location) = if attributable {
-                    ("origin_request", "target delivery reported by relay")
-                } else if local {
-                    ("response_rejected", "local response policy")
-                } else {
-                    ("invalid_relay_envelope", "relay response validation")
+                let limit = error.downcast_ref::<crate::limits::DownloadLimit>();
+                let (reason, location, local) = match error.downcast_ref::<PolicyViolation>() {
+                    Some(PolicyViolation::HeaderCapacity) => {
+                        ("relay_header_capacity", "local response policy", true)
+                    }
+                    Some(PolicyViolation::Destination) => {
+                        ("response_rejected", "local response policy", true)
+                    }
+                    None if limit.is_some() => ("download_limit", "local response policy", true),
+                    None if attributable => {
+                        ("origin_request", "target delivery reported by relay", false)
+                    }
+                    None => ("invalid_relay_envelope", "relay response validation", false),
                 };
                 let mut failure = TargetFailure::new(reason, None, !local)
                     .at_relay(self, location)
@@ -726,7 +731,7 @@ impl Entry {
                 }
                 failure.exchange.response =
                     provider_status.map(crate::payment::ResponseFacts::provider);
-                if let Some(limit) = error.downcast_ref::<crate::limits::DownloadLimit>() {
+                if let Some(limit) = limit {
                     failure.exchange.cause = Cause::Limit(*limit);
                 }
                 tracing::debug!(

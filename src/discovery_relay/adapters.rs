@@ -35,10 +35,16 @@ pub(crate) struct TargetRequest {
 }
 
 #[derive(Debug)]
-pub(crate) struct PolicyViolation;
+pub(crate) enum PolicyViolation {
+    Destination,
+    HeaderCapacity,
+}
 impl std::fmt::Display for PolicyViolation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("relay target destination policy rejected")
+        f.write_str(match self {
+            Self::Destination => "relay target destination policy rejected",
+            Self::HeaderCapacity => "relay response exceeds HTTP header map capacity",
+        })
     }
 }
 impl std::error::Error for PolicyViolation {}
@@ -65,13 +71,13 @@ pub(crate) struct Decoded {
 
 impl TargetRequest {
     fn destination(&self, value: &str) -> Result<Url> {
-        let url = crate::network::public_url(value).map_err(|_| PolicyViolation)?;
+        let url = crate::network::public_url(value).map_err(|_| PolicyViolation::Destination)?;
         ensure!(
             self.allowed_origins.is_empty()
                 || self
                     .allowed_origins
                     .contains(&url.origin().ascii_serialization()),
-            PolicyViolation
+            PolicyViolation::Destination
         );
         Ok(url)
     }
@@ -334,7 +340,9 @@ fn response_headers(value: &Value) -> Result<HeaderMap> {
             value.as_str().context("invalid relay header value")?,
         )
         .context("invalid relay header value")?;
-        headers.insert(name, value);
+        headers
+            .try_insert(name, value)
+            .map_err(|_| PolicyViolation::HeaderCapacity)?;
     }
     Ok(headers)
 }
@@ -410,7 +418,6 @@ fn decode_curl(value: &Value, target: &TargetRequest) -> Result<(u16, Url, bool,
         final_url = target.destination(hop.as_str().context("invalid relay redirect hop")?)?;
     }
     // Check complete attribution/shape before granting target-failure advancement.
-    response_headers(value)?;
     let body = text(value, "body")?.as_bytes().to_vec();
     let error = value.get("error");
     ensure!(
