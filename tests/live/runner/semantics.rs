@@ -128,11 +128,17 @@ fn collect_provider_content(result: &Value) -> Result<ProviderContent<'_>, Value
     if let Some(value) = result.get("structuredContent") {
         json_values.push(value.clone());
     }
+    let has_images = content.iter().any(|block| block["type"] == "image");
     for block in content {
         if block["type"] == "text" {
             if let Some(text) = block["text"].as_str() {
                 texts.push(text);
-                if let Some(value) = x402_treazury::qualification::provider_json(text)
+                let body = if has_images {
+                    text.strip_prefix(x402_treazury::output::IMAGE_METADATA_PREFIX).unwrap_or(text)
+                } else {
+                    text
+                };
+                if let Some(value) = x402_treazury::qualification::provider_json(body)
                     .map_err(|_| outcome("invalid", "ambiguous_provider_json"))?
                     && !json_values.contains(&value)
                 {
@@ -198,10 +204,16 @@ pub fn report(registry: &Registry, manifest: &Manifest, report: &Value) -> Resul
         } else {
             outcome("unobserved", "response_not_completed")
         };
+        // A successful delivery can skip assertions only after the nested
+        // error scan completes. Expected Tor outage failures are not successes.
+        let scan_required = recorded["execution"] == "COMPLETED"
+            && recorded["semantic"] == "PASSED"
+            && evaluation["category"] != "no_declared_provider_assertions";
         evaluation["case"] = json!(case.id);
         evaluation["required"] = json!(
             !skipped
-                && (evaluation["status"] == "invalid"
+                && (scan_required
+                    || evaluation["status"] == "invalid"
                     || evaluation["category"] == "nested_is_error"
                     || !case.checks.is_empty()
                     || matches!(
@@ -290,6 +302,17 @@ mod tests {
             "passed"
         );
     }
+    #[test]
+    fn mapped_image_metadata_participates_in_the_nested_error_scan() {
+        let prefix = x402_treazury::output::IMAGE_METADATA_PREFIX;
+        let text = format!("{prefix}{}", json!({"data":{"isError":true}}));
+        let mut response = json!({"result":{"content":[{"type":"text","text":text}]}});
+        let checks = [Check::TextContains { text: prefix.into() }];
+        assert_eq!(evaluate(&response, &checks).unwrap()["status"], "passed");
+        response["result"]["content"].as_array_mut().unwrap().push(json!({"type":"image"}));
+        assert_eq!(evaluate(&response, &checks).unwrap()["category"], "nested_is_error");
+    }
+
     #[test]
     fn ambiguous_text_cannot_pass_via_a_structured_copy_or_text_assertion() {
         for text in [

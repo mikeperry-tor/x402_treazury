@@ -958,6 +958,9 @@ method and original OpenAPI path:
 omit = ["/results/*/figures"]
 ```
 
+- Mapped responses must be unambiguous JSON. Duplicate keys and numbers
+  that would lose precision fail conversion before extraction or omission.
+  Unmapped text is delivered unchanged.
 - Paths use RFC 6901 pointer escaping (`~0` for `~`, `~1` for `/`), with `*`
   traversing array elements (never matching object keys). Only object fields
   can be removed, not array elements. Empty root paths and invalid escapes fail
