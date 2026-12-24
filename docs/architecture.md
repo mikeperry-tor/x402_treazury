@@ -344,6 +344,9 @@ canonical Base mainnet USDC (`0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`).
   `"permit2"`. Managed profiles support
   v1 and v2 `exact` EIP-3009 only, requiring v2 `extra.assetTransferMethod` to
   be absent or `"eip3009"` (rejecting Permit2 and unknown transfer selectors).
+- **USDC domain.** Both payers skip EIP-3009 offers unless `extra.name` is
+  `"USD Coin"` and `extra.version` is `"2"`. A later valid offer remains
+  eligible. Only v2 uses the transfer selector.
 - **Version selection:** An operator can pin the
   [provider payment version](configuration.md#provider-payment-version).
   The bounded unsigned challenge selects the envelope before either signer

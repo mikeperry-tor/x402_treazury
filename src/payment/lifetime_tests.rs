@@ -98,6 +98,45 @@ async fn static_payer_bounds_all_registered_schemes_and_preserves_original_offer
 }
 
 #[tokio::test]
+async fn static_exact_skips_invalid_usdc_domains_before_signing() {
+    let payer = Payer::new(&format!("{:064x}", 91), SpendPolicy { max_atomic: None }).unwrap();
+    for version in [1, 2] {
+        let valid = offer(version, "exact", 60);
+        let mut invalid = Vec::new();
+        for (field, value) in [("name", "USDC Coin"), ("version", "1")] {
+            let mut wrong = valid.clone();
+            wrong["extra"][field] = value.into();
+            if version == 1 {
+                wrong["extra"]["assetTransferMethod"] = "permit2".into();
+            }
+            invalid.push(wrong);
+        }
+        let mut missing = valid.clone();
+        missing.as_object_mut().unwrap().remove("extra");
+        invalid.push(missing);
+        let headers = |offers| {
+            payer
+                .client
+                .make_payment_headers(response(version, &challenge(version, offers)))
+        };
+        assert!(headers(invalid.clone()).await.is_err());
+        invalid.push(valid);
+        let signed = headers(invalid).await.unwrap();
+        let key = if version == 1 {
+            "x-payment"
+        } else {
+            "payment-signature"
+        };
+        let payload: Value =
+            serde_json::from_slice(&STANDARD.decode(signed[key].as_bytes()).unwrap()).unwrap();
+        assert_eq!(
+            crate::test_signatures::recover_exact(&payload).to_string(),
+            payer.address
+        );
+    }
+}
+
+#[tokio::test]
 async fn static_offer_keeps_opaque_numbers_exactly() {
     let payer = Payer::new(&format!("{:064x}", 91), SpendPolicy { max_atomic: None }).unwrap();
     let mut raw = offer(2, "exact", 3600);
