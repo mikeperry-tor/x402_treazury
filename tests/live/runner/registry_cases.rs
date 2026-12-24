@@ -6,66 +6,91 @@ pub enum Outcome {
     TransportUncertain,
 }
 impl Registry {
-    pub fn dependencies_ready(&self, run: &str, phase: &str) -> Result<()> {
-        self.validated_skips(run)?;
-        self.verified_debits(run)?;
+    pub fn dependencies_ready(&self, run: &str, phase: &str) -> Result<bool> {
         let m = self.manifest(run)?;
         let phase = m
             .phases
             .iter()
             .find(|p| p.id == phase)
             .context("unknown phase")?;
-        self.rotation_dependencies_ready(run, &phase.depends_on)?;
-        check_dependencies(&self.db, run, &phase.depends_on)
+        Ok(self.scenario_dependencies_ready(run, &m, &phase.depends_on)?
+            && self.check_dependencies(run, &m, &phase.depends_on)?)
     }
-    fn rotation_dependencies_ready(&self, run: &str, dependencies: &[String]) -> Result<()> {
-        let m = self.manifest(run)?;
-        if !dependencies.is_empty() {
-            let cases = m
-                .phases
-                .iter()
-                .filter(|p| dependencies.contains(&p.id))
-                .flat_map(|p| p.cases.clone())
-                .collect::<Vec<_>>();
-            let evidence = self.report(Some(run), 0)?;
-            let (_, provider_passed) = crate::semantics::qualification(&evidence, Some(&cases))?;
-            let (_, help_passed) = crate::help::qualification(&evidence, Some(&cases))?;
-            let passed = provider_passed && help_passed;
-            ensure!(
-                passed,
-                "dependency provider/help assertions failed or require manual review"
-            );
+    fn scenario_dependencies_ready(
+        &self,
+        run: &str,
+        m: &Manifest,
+        dependencies: &[String],
+    ) -> Result<bool> {
+        if dependencies.is_empty() {
+            return Ok(true);
         }
+        Self::scenario_dependencies_match(&self.report(Some(run), 0)?, m, dependencies, &["passed"])
+    }
+
+    pub(crate) fn scenario_dependencies_match(
+        report: &Value,
+        m: &Manifest,
+        dependencies: &[String],
+        statuses: &[&str],
+    ) -> Result<bool> {
+        use crate::manifest::Scenario;
         let selected: Vec<_> = m
             .phases
             .iter()
-            .filter(|p| {
-                dependencies.contains(&p.id)
-                    && matches!(
-                        p.scenario,
-                        crate::manifest::Scenario::Rotation { .. }
-                            | crate::manifest::Scenario::RefillService { .. }
-                            | crate::manifest::Scenario::Lifecycle { .. }
-                    )
-            })
+            .filter(|p| dependencies.contains(&p.id))
             .collect();
-        if selected.is_empty() {
-            return Ok(());
+        let cases = selected
+            .iter()
+            .flat_map(|p| p.cases.clone())
+            .collect::<Vec<_>>();
+        let (_, provider_passed) = crate::semantics::qualification(report, Some(&cases))?;
+        let (_, help_passed) = crate::help::qualification(report, Some(&cases))?;
+        if !provider_passed || !help_passed {
+            return Ok(false);
         }
-        let report = self.report(Some(run), 0)?;
-        let results = report["rotation"]
-            .as_array()
-            .context("rotation dependency report missing")?;
         for phase in selected {
-            ensure!(
-                results
-                    .iter()
-                    .any(|r| r["phase"] == phase.id && r["status"] == "passed"),
-                "dependency {} lacks complete rotation/refill qualification",
-                phase.id
-            );
+            let matches = |row: &Value| {
+                row["phase"] == phase.id
+                    && row["status"]
+                        .as_str()
+                        .is_some_and(|s| statuses.contains(&s))
+            };
+            let qualified = match &phase.scenario {
+                Scenario::Rotation { .. }
+                | Scenario::RefillService { .. }
+                | Scenario::Lifecycle { .. } => report["rotation"]
+                    .as_array()
+                    .is_some_and(|rows| rows.iter().any(matches)),
+                Scenario::Concurrency { batches } => {
+                    let rows = report["concurrency"]
+                        .as_array()
+                        .context("concurrency report missing")?;
+                    batches.iter().all(|batch| {
+                        let cases = json!(batch);
+                        rows.iter().any(|row| matches(row) && row["cases"] == cases)
+                    })
+                }
+                // Later observations in the same group may depend on this phase.
+                Scenario::Reliability { .. } => {
+                    let groups = report["reliability"]
+                        .as_array()
+                        .context("reliability report missing")?;
+                    phase.cases.iter().all(|id| {
+                        groups.iter().any(|group| {
+                            group["samples"].as_array().is_some_and(|rows| {
+                                rows.iter().any(|row| matches(row) && row["case"] == *id)
+                            })
+                        })
+                    })
+                }
+                _ => true,
+            };
+            if !qualified {
+                return Ok(false);
+            }
         }
-        Ok(())
+        Ok(true)
     }
     // Kept private to the supervisor modules; no CLI exposes synthetic reservations.
     pub fn reserve_batch(
@@ -79,8 +104,6 @@ impl Registry {
             identifier(batch) && !ids.is_empty(),
             "invalid/empty reservation batch"
         );
-        self.validated_skips(run)?;
-        self.verified_debits(run)?;
         let m = self.manifest(run)?;
         let p = m
             .phases
@@ -105,10 +128,15 @@ impl Registry {
             ids.len() <= m.limits.max_in_flight,
             "batch exceeds max_in_flight"
         );
-        self.rotation_dependencies_ready(run, &p.depends_on)?;
-        let tx = self
-            .db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        ensure!(
+            self.scenario_dependencies_ready(run, &m, &p.depends_on)?,
+            "prerequisite scenario or provider assertions have not passed"
+        );
+        // Registry proof readers must see the same snapshot as the reservation.
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.db,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         let authority: String = tx.query_row(
             "SELECT id FROM authorizations ORDER BY seq DESC LIMIT 1",
             [],
@@ -118,7 +146,10 @@ impl Registry {
             authority == m.registry_authorization,
             "run authority has changed; no new dispatch allowed"
         );
-        check_dependencies(&tx, run, &p.depends_on)?;
+        ensure!(
+            self.check_dependencies(run, &m, &p.depends_on)?,
+            "prerequisite cases lack completion or settlement evidence"
+        );
         let mut sum = 0i64;
         let mut unique = BTreeSet::new();
         for id in ids {
@@ -197,19 +228,50 @@ impl Registry {
     }
 }
 
-fn check_dependencies(db: &Connection, run: &str, dependencies: &[String]) -> Result<()> {
-    for dependency in dependencies {
-        let blocked:i64=db.query_row("SELECT COUNT(*) FROM cases WHERE run=?1 AND phase=?2 AND execution!='SKIPPED_TARGET_REACHED' AND (execution!='COMPLETED' OR semantic!='PASSED' OR settlement NOT IN ('NOT_SIGNED','USED','EXPIRED_UNUSED'))",params![run,dependency],|r|r.get(0))?;
-        let unverified:i64=db.query_row("SELECT COUNT(*) FROM cases c WHERE c.run=?1 AND c.phase=?2 AND c.settlement='USED' AND NOT EXISTS(SELECT 1 FROM events e WHERE e.run=c.run AND e.kind='application_debit_verified' AND json_extract(CASE WHEN json_valid(e.detail) THEN e.detail END,'$.case')=c.id)", params![run,dependency],|r|r.get(0))?;
-        ensure!(
-            blocked == 0 && unverified == 0,
-            "dependency {dependency} has incomplete/unqualified cases"
-        );
-    }
-    Ok(())
-}
-
 impl Registry {
+    fn check_dependencies(
+        &self,
+        run: &str,
+        manifest: &Manifest,
+        dependencies: &[String],
+    ) -> Result<bool> {
+        let skipped = self.validated_skips(run)?;
+        let debits = self.verified_debits(run)?;
+        let mut status = self.db.prepare(
+            "SELECT execution,semantic,settlement FROM cases WHERE run=?1 AND phase=?2 AND id=?3",
+        )?;
+        for dependency in dependencies {
+            let phase = manifest
+                .phases
+                .iter()
+                .find(|p| p.id == *dependency)
+                .context("unknown dependency phase")?;
+            for id in &phase.cases {
+                let (execution, semantic, settlement): (String, String, String) = status
+                    .query_row(params![run, dependency, id], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                    })?;
+                if skipped.contains(id) {
+                    continue;
+                }
+                let case = manifest
+                    .cases
+                    .iter()
+                    .find(|c| c.id == *id)
+                    .context("unknown dependency case")?;
+                let settlement_verified = if case.unsigned {
+                    settlement == "NOT_SIGNED"
+                } else {
+                    settlement == "USED" && debits.contains_key(id)
+                };
+                if execution != "COMPLETED" || semantic != "PASSED" || !settlement_verified {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     pub fn response(&self, run: &str, id: &str) -> Result<Value> {
         let hash: String = self.db.query_row(
             "SELECT result_hash FROM cases WHERE run=?1 AND id=?2 AND execution='COMPLETED'",

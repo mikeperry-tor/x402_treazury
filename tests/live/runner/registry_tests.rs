@@ -87,6 +87,10 @@ fn provider_assertions_gate_dependencies_without_rewriting_mcp_or_payment_eviden
             if degraded { "failed" } else { "passed" }
         );
         assert_eq!(
+            r.dependencies_ready("test_run", "dependent").unwrap(),
+            !degraded
+        );
+        assert_eq!(
             r.reserve_batch("test_run", "two", &["next".into()], 12)
                 .is_err(),
             degraded
@@ -124,7 +128,7 @@ fn duplicate_provider_flags_block_unchecked_dependencies() {
     assert_eq!(report["cases"][0]["settlement"], "NOT_SIGNED");
     assert_eq!(report["provider_semantics"][0]["status"], "invalid");
     assert_eq!(report["provider_semantics"][0]["required"], true);
-    assert!(r.dependencies_ready("test_run", "dependent").is_err());
+    assert!(!r.dependencies_ready("test_run", "dependent").unwrap());
     let before = reserved(&r);
     assert!(r.reserve_batch("test_run", "two", &["next".into()], 12).is_err());
     assert_eq!(r.execution_state("test_run", "next").unwrap(), "UNATTEMPTED");
@@ -144,12 +148,8 @@ fn help_cache_dependency_cannot_pass_from_mcp_success_alone() {
     let report = r.report(Some("test_run"), 11).unwrap();
     assert_eq!(report["cases"][0]["semantic"], "PASSED");
     assert_eq!(report["help_stages"][0]["status"], "incomplete");
-    assert!(
-        r.reserve_batch("test_run", "two", &["next".into()], 12)
-            .unwrap_err()
-            .to_string()
-            .contains("provider/help assertions")
-    );
+    assert!(!r.dependencies_ready("test_run", "dependent").unwrap());
+    assert!(r.reserve_batch("test_run", "two", &["next".into()], 12).is_err());
     assert_eq!(
         r.execution_state("test_run", "next").unwrap(),
         "UNATTEMPTED"
@@ -764,7 +764,7 @@ fn settlement_observation_requires_canonical_reason_or_drained_unsigned_evidence
         ("MISSING", None, false, "PENDING"),
         ("MISSING", None, true, "NOT_SIGNED"),
     ] {
-        let f = Fixture::new();
+        let f = with_dependent_phase(Fixture::new());
         let mut r = f.open();
         f.prepare(&mut r);
         r.reserve_batch("test_run", "batch", &["call".into()], 10)
@@ -805,6 +805,7 @@ fn settlement_observation_requires_canonical_reason_or_drained_unsigned_evidence
             .filter(|e| e["kind"] == "payment_observed")
             .count();
         assert_eq!(events, usize::from(expected != "PENDING"));
+        assert_dependency_reservation(&mut r, false);
         assert_eq!(reserved(&r), 20000);
     }
 }
@@ -812,7 +813,7 @@ fn settlement_observation_requires_canonical_reason_or_drained_unsigned_evidence
 #[test]
 fn later_success_never_hides_an_earlier_pending_authorization() {
     for earlier in [None, Some("EXPIRED_UNUSED"), Some("USED")] {
-        let f = Fixture::new();
+        let f = with_dependent_phase(Fixture::new());
         let mut r = f.open();
         f.prepare(&mut r);
         r.reserve_batch("test_run", "batch", &["call".into()], 10)
@@ -829,7 +830,7 @@ fn later_success_never_hides_an_earlier_pending_authorization() {
         let mut attempts = Vec::new();
         let mut resolutions = Vec::new();
         for (id, outcome) in [("a", earlier), ("b", Some("USED"))] {
-            r.event("test_run","application_payment",&json!({"case":"call","session":"s","stage":"signed_admission_pending","admission_evidence_version":2,"ownership_evidence_version":1,"payer_role":"ACTIVE","reserve_slot":null,"claim_generation":null,"balance_evidence":{"schema_version":3,"estimate_atomic":null},"amount":"1","attempt_id":id,"pool":"p","wallet":id,"generation":0}),10).unwrap();
+            r.event("test_run","application_payment",&json!({"case":"call","session":"s","stage":"signed_admission_pending","admission_evidence_version":2,"ownership_evidence_version":1,"payer_role":"ACTIVE","reserve_slot":null,"claim_generation":null,"balance_evidence":{"schema_version":3,"estimate_atomic":null},"amount":"1","address":format!("0x{:040x}",1),"attempt_id":id,"pool":"p","wallet":id,"generation":0}),10).unwrap();
             attempts.push(json!({"id":id,"pool":"p","wallet":id,"generation":0,"amount":"1","state":if outcome.is_some(){"RESOLVED"}else{"POSSIBLY_SUBMITTED"}}));
             if let Some(outcome) = outcome {
                 resolutions.push(json!({"attempt_id":id,"outcome":outcome,"height":12,"hash":"block","block_time":100}));
@@ -850,6 +851,19 @@ fn later_success_never_hides_an_earlier_pending_authorization() {
             2
         );
         assert!(r.verified_debits("test_run").unwrap().is_empty());
+        let payer = format!("0x{:040x}", 1);
+        let transaction = format!("0x{:064x}", 2);
+        let receipt = json!({"case":"call","session":"s","attempt_id":"b","receipt":{
+            "classification":"seller_success","network":"eip155:8453","transaction":transaction,"payer":payer}});
+        r.event("test_run", "application_receipt", &receipt, 12)
+            .unwrap();
+        let proof = json!({"case":"call","session":"s","attempt_id":"b","status":"verified","proof":{
+            "transaction":transaction,"block_height":42,"block_hash":format!("0x{:064x}",4),
+            "payer":payer,"payee":format!("0x{:040x}",5),"nonce":format!("0x{:064x}",6),"amount_atomic":"1"}});
+        r.record_receipt_observations("test_run", &[proof], 12)
+            .unwrap();
+        // One verified debit covers the case only if the other attempt expired unused.
+        assert_dependency_reservation(&mut r, earlier == Some("EXPIRED_UNUSED"));
     }
 }
 #[test]
@@ -1500,16 +1514,152 @@ fn readonly_open_and_baseline_capture_recover_hot_rollback_journals_privately() 
     Ok(())
 }
 
+#[test]
+fn concurrency_dependency_requires_overlap_in_each_batch() {
+    for overlap in [false, true] {
+        let mut f = with_dependent_phase(Fixture::new());
+        let mut case = f.manifest.cases[0].clone();
+        case.unsigned = true;
+        case.reserve_usdc = "0".into();
+        f.manifest.cases[0] = case.clone();
+        for id in ["peer", "third", "last"] {
+            case.id = id.into();
+            f.manifest.cases.push(case.clone());
+        }
+        let batches: Vec<Vec<String>> = vec![
+            vec!["call".into(), "peer".into()],
+            vec!["third".into(), "last".into()],
+        ];
+        let phase = &mut f.manifest.phases[0];
+        phase.pools.clear();
+        phase.cases = batches.concat();
+        phase.scenario = crate::manifest::Scenario::Concurrency {
+            batches: batches.clone(),
+        };
+        let mut r = f.open();
+        f.prepare(&mut r);
+        for batch in batches {
+            r.reserve_batch("test_run", &batch[0], &batch, 10).unwrap();
+            for id in batch {
+                r.dispatching("test_run", &id).unwrap();
+                let start = if !overlap && id == "last" { 2 } else { 0 };
+                r.event("test_run","application_claim",&json!({"case":id,"session":"s","server":"main","source":"api","tool":"api_read","mode":"unsigned","started_micros":start}),10).unwrap();
+                r.event(
+                    "test_run",
+                    "application_finished",
+                    &json!({"case":id,"session":"s","finished_micros":start+2,"is_error":false}),
+                    10,
+                )
+                .unwrap();
+                r.event(
+                    "test_run",
+                    "mcp_finished",
+                    &json!({"case":id,"mcp_started_ms":0,"mcp_finished_ms":1}),
+                    10,
+                )
+                .unwrap();
+                r.finish_unsigned("test_run", &id, b"{}", true).unwrap();
+            }
+        }
+        let report = r.report(Some("test_run"), 11).unwrap();
+        assert_eq!(report["concurrency"][0]["status"], "passed");
+        assert_eq!(
+            report["concurrency"][1]["status"],
+            if overlap { "passed" } else { "failed" }
+        );
+        assert_scenario_dependency(&mut r, overlap);
+    }
+}
+
+#[test]
+fn reliability_dependency_requires_the_earlier_dispatch_only() {
+    let mut f = with_dependent_phase(Fixture::new());
+    let mut case = f.manifest.cases[0].clone();
+    case.unsigned = true;
+    case.reserve_usdc = "0".into();
+    case.checks = vec![crate::semantics::Check::JsonExists {
+        pointer: "/ok".into(),
+    }];
+    f.manifest.cases[0] = case.clone();
+    case.id = "future".into();
+    f.manifest.cases.push(case);
+    f.manifest.windows[0].not_after = 100;
+    f.manifest.windows.push(crate::manifest::Window {
+        id: "later".into(),
+        not_before: 101,
+        not_after: 200,
+    });
+    let phase = &mut f.manifest.phases[0];
+    phase.pools.clear();
+    phase.scenario = crate::manifest::Scenario::Reliability {
+        min_spacing_seconds: 1,
+        later_utc_day: false,
+    };
+    let mut later = phase.clone();
+    later.window = "later".into();
+    later.id = "later".into();
+    later.cases = vec!["future".into()];
+    f.manifest.phases.push(later);
+    let mut r = dispatch_first(&f);
+    let body = json!({"result":{"isError":false,"content":[{"type":"text","text":json!({"ok":true}).to_string()}]}});
+    r.finish_unsigned(
+        "test_run",
+        "call",
+        &serde_json::to_vec(&body).unwrap(),
+        true,
+    )
+    .unwrap();
+    assert_scenario_dependency(&mut r, false);
+    r.event(
+        "test_run",
+        "mcp_dispatch_intent",
+        &json!({"case":"call"}),
+        10,
+    )
+    .unwrap();
+    assert_scenario_dependency(&mut r, true);
+}
+
+fn assert_scenario_dependency(r: &mut Registry, allowed: bool) {
+    assert_eq!(
+        r.dependencies_ready("test_run", "dependent").unwrap(),
+        allowed
+    );
+    let result = r.reserve_batch("test_run", "dependent", &["next".into()], 12);
+    assert_eq!(result.is_ok(), allowed, "{result:?}");
+    assert_eq!(
+        r.execution_state("test_run", "next").unwrap(),
+        if allowed { "RESERVED" } else { "UNATTEMPTED" }
+    );
+    assert_eq!(reserved(r), if allowed { 20000 } else { 0 });
+}
+
 fn unsigned_dependency() -> Fixture {
     let mut f = Fixture::new();
     f.manifest.start.pools.clear();
     f.manifest.cases[0].unsigned = true;
     f.manifest.cases[0].reserve_usdc = "0".into();
+    f.manifest.phases[0].pools.clear();
+    f.manifest.phases[0].scenario = crate::manifest::Scenario::Unsigned {};
+    with_dependent_phase(f)
+}
+
+fn assert_dependency_reservation(r: &mut Registry, allowed: bool) {
+    let ready = r.dependencies_ready("test_run", "dependent");
+    let reservation = r.reserve_batch("test_run", "two", &["next".into()], 12);
+    assert_eq!(ready.unwrap(), allowed);
+    assert_eq!(reservation.is_ok(), allowed, "{reservation:?}");
+    assert_eq!(
+        r.execution_state("test_run", "next").unwrap(),
+        if allowed { "RESERVED" } else { "UNATTEMPTED" }
+    );
+    assert_eq!(reserved(r), if allowed { 40000 } else { 20000 });
+}
+
+fn with_dependent_phase(mut f: Fixture) -> Fixture {
     let mut next = f.manifest.cases[0].clone();
     next.id = "next".into();
     f.manifest.cases.push(next);
-    f.manifest.phases[0].pools.clear();
-    f.manifest.phases[0].scenario = crate::manifest::Scenario::Unsigned {};
     let mut phase = f.manifest.phases[0].clone();
     phase.id = "dependent".into();
     phase.cases = vec!["next".into()];

@@ -81,6 +81,12 @@ value = false
   blocks, 100,000 JSON nodes, and 64 nesting levels. Exceeding a bound marks
   the case unassessed with the limit category rather than clipping.
 
+A phase listed in `depends_on` must pass its scenario checks before the
+runner reserves a dependent batch. Each concurrency batch needs overlapping
+MCP and application intervals. For reliability, only samples in the
+prerequisite phase need to pass. Later samples can depend on earlier ones.
+Rotation and lifecycle phases require a passing report.
+
 The manifest records `phases[].required` and `catalog.record_live_discovery`
 as metadata. Setting `required = false` leaves the phase in the overall
 qualification result. Preparation still captures catalogs when

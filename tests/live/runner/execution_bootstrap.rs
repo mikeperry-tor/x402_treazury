@@ -106,6 +106,11 @@ pub(crate) enum WaitScope<'a> {
     Round(&'a crate::manifest::RotationRound),
 }
 
+pub(super) enum WaitOutcome {
+    Finished,
+    DependencyDeadline,
+}
+
 /// Keep the child reconciliation tasks alive while successful dispatched cases
 /// await canonical evidence. Failed/unattempted prerequisites cannot be repaired
 /// by waiting, and no paid case is retried.
@@ -116,10 +121,11 @@ pub(super) async fn wait_evidence(
     child: &mut Process,
     deadline: Instant,
     stop: &CancellationToken,
-) -> Result<()> {
+) -> Result<WaitOutcome> {
     #[cfg(test)]
     if super::orchestration_tests::active() {
-        return super::orchestration_tests::readiness(scope, child, deadline);
+        super::orchestration_tests::readiness(scope, child, deadline)?;
+        return Ok(WaitOutcome::Finished);
     }
     let mut progress = Instant::now() - Duration::from_secs(15);
     let mut terminal_reported = std::collections::BTreeSet::new();
@@ -144,7 +150,7 @@ pub(super) async fn wait_evidence(
         }
         let waiting = waiting_count(&report, manifest, scope, &debits)?;
         if waiting == 0 {
-            return Ok(());
+            return Ok(WaitOutcome::Finished);
         }
         ensure!(
             !child.exited()? && !child.fault.is_cancelled(),
@@ -157,8 +163,15 @@ pub(super) async fn wait_evidence(
             progress = Instant::now();
         }
         tokio::select! {
+            biased;
             _ = stop.cancelled() => anyhow::bail!("payment observation cancelled; reservations remain held"),
-            _ = tokio::time::sleep_until(deadline) => anyhow::bail!("payment observation deadline reached; unresolved debit evidence remains incomplete"),
+            _ = child.fault.cancelled() => anyhow::bail!("application failed while awaiting payment evidence"),
+            _ = tokio::time::sleep_until(deadline) => {
+                if matches!(scope, WaitScope::Dependencies(_)) {
+                    return Ok(WaitOutcome::DependencyDeadline);
+                }
+                anyhow::bail!("payment observation deadline reached; unresolved debit evidence remains incomplete")
+            }
             _ = tokio::time::sleep(Duration::from_secs(1)) => {},
         }
     }
@@ -192,33 +205,38 @@ pub(crate) fn waiting_count(
             .chain(&round.service_cases)
             .any(|id| case["case"] == *id),
     };
-    let mut selected: Vec<_> = cases
+    let selected: Vec<_> = cases
         .iter()
         .filter(selected)
         .filter(|c| c["execution"] != "SKIPPED_TARGET_REACHED")
         .collect();
-    if matches!(scope, WaitScope::Dependencies(_))
-        && selected
-            .iter()
-            .any(|c| c["execution"] != "COMPLETED" || c["semantic"] != "PASSED")
-    {
-        return Ok(0);
-    }
-    // Independent failed cases must not prevent observing successful peers.
-    selected.retain(|c| c["execution"] == "COMPLETED" && c["semantic"] == "PASSED");
-    let admitted = |case: &&&Value| {
+    let admitted = |case: &Value| {
         report["runtime_events"].as_array().is_some_and(|events| {
             events
                 .iter()
                 .any(|e| e["kind"] == "application_payment" && e["detail"]["case"] == case["case"])
         })
     };
+    let successful = |c: &Value| c["execution"] == "COMPLETED" && c["semantic"] == "PASSED";
+    let observable = |c: &Value| admitted(c) && !terminal_without_debit(c);
+    if let WaitScope::Dependencies(phase) = scope {
+        // Waiting can resolve a pending debit, but cannot create an admission
+        // or repair a failed assertion. Never change settlement here.
+        if selected.iter().any(|c| {
+            !successful(c) || (!observable(c) && !super::debit_complete(c, manifest, debits))
+        }) || !Registry::scenario_dependencies_match(
+            report,
+            manifest,
+            &phase.depends_on,
+            &["passed", "incomplete"],
+        )? {
+            return Ok(0);
+        }
+    }
+    // Independent failed cases must not prevent observing successful peers.
     let waiting = selected
         .iter()
-        .filter(admitted)
-        // Canonical unused/unsigned outcomes cannot acquire a debit by waiting.
-        // They still fail paid-success qualification in debit_complete.
-        .filter(|c| !terminal_without_debit(c))
+        .filter(|c| successful(c) && observable(c))
         .filter(|c| c["settlement"] == "PENDING" || !super::debit_complete(c, manifest, debits))
         .count();
 
