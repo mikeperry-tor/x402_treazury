@@ -80,18 +80,21 @@ fn fixture() -> (tempfile::TempDir, Store) {
                 }),
             )
             .unwrap();
-        // Authored historical disposition lets the next fixture owner prepare.
+        // Authored historical expiry lets the next fixture owner prepare.
         if id == "z-source" {
-            store.confirm_spend(id).unwrap();
+            store
+                .db
+                .execute("UPDATE outgoing SET state='RESOLVED' WHERE id=?1", [id])
+                .unwrap();
+            store
+                .db
+                .execute(
+                    "INSERT INTO expired_operations VALUES(?1,201,?2)",
+                    params![id, store.snapshot().unwrap().0],
+                )
+                .unwrap();
         }
     }
-    store
-        .db
-        .execute(
-            "INSERT INTO expired_operations VALUES('z-source',201,?1)",
-            [store.snapshot().unwrap().0],
-        )
-        .unwrap();
     (dir, store)
 }
 
@@ -347,7 +350,7 @@ fn raw_record_hashes_and_expiry_are_exact_without_exporting_or_validating_signed
         "expiry projection must not hide an invalid original submission column"
     );
     assert!(store.status().is_err());
-    store.db.execute_batch("UPDATE treasury_operations SET submission='CONFIRMED' WHERE id='z-source'; PRAGMA ignore_check_constraints=OFF").unwrap();
+    store.db.execute_batch("UPDATE treasury_operations SET submission='PREPARED' WHERE id='z-source'; PRAGMA ignore_check_constraints=OFF").unwrap();
     store
         .db
         .execute("UPDATE outgoing SET raw=X'00' WHERE id='a-source'", [])

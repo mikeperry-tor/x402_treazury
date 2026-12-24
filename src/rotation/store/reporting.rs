@@ -235,7 +235,7 @@ fn populate_current_pool(db: &Connection, pool: &mut PoolStatus) -> Result<()> {
 }
 
 pub(super) fn read_operations(db: &Connection) -> Result<Vec<OperationStatus>> {
-    let mut stmt = db.prepare("SELECT o.id,o.facts,o.submission,o.attempts,EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=o.id) FROM treasury_operations o ORDER BY o.id")?;
+    let mut stmt = db.prepare(&format!("SELECT o.id,o.facts,o.submission,o.attempts,EXISTS(SELECT 1 FROM {EFFECTIVE_EXPIRY} e WHERE e.id=o.id) FROM treasury_operations o ORDER BY o.id"))?;
     let rows = stmt.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,

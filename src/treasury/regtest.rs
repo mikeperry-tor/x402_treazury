@@ -77,7 +77,11 @@ fn operation_cost(state: &Path, operation: &str) -> Result<(i64, i64)> {
         state.join("state.sqlite"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?;
-    let (state,facts):(String,String)=db.query_row("SELECT CASE WHEN e.id IS NOT NULL THEN 'EXPIRED' ELSE t.submission END,t.facts FROM treasury_operations t LEFT JOIN expired_operations e ON e.id=t.id WHERE t.id=?1",[operation],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    let (state, facts): (String, String) = db.query_row(
+        "SELECT CASE WHEN t.submission='CONFIRMED' THEN 'CONFIRMED' WHEN e.id IS NOT NULL THEN 'EXPIRED' ELSE t.submission END,t.facts FROM treasury_operations t LEFT JOIN expired_operations e ON e.id=t.id WHERE t.id=?1",
+        [operation],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
     let facts: crate::rotation::transaction::TransactionFacts = serde_json::from_str(&facts)?;
     let cost = i64::try_from(facts.amount_zatoshis + facts.fee_zatoshis)?;
     Ok(match state.as_str() {

@@ -170,9 +170,9 @@ impl From<&funding::FundingJob> for LifecycleJob {
 
 fn lifecycle_jobs(db: &Connection) -> Result<Vec<LifecycleJob>> {
     let mut query = db.prepare(
-        "SELECT f.id,w.pool_id,p.name,w.id,w.address,f.target,j.operation_id,\
+        &format!("SELECT f.id,w.pool_id,p.name,w.id,w.address,f.target,j.operation_id,\
          j.quote IS NOT NULL,\
-         CASE WHEN EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=j.operation_id) AND COALESCE(o.submission,'')!='CONFIRMED' THEN 'EXPIRED' \
+         CASE WHEN EXISTS(SELECT 1 FROM {EFFECTIVE_EXPIRY} e WHERE e.id=j.operation_id) THEN 'EXPIRED' \
               WHEN o.submission IS NOT NULL THEN o.submission \
               WHEN EXISTS(SELECT 1 FROM operation_network n WHERE n.operation_id=j.operation_id AND n.preparation IS NOT NULL) THEN 'PREPARING' \
               ELSE NULL END,\
@@ -190,7 +190,7 @@ fn lifecycle_jobs(db: &Connection) -> Result<Vec<LifecycleJob>> {
          JOIN pools p ON p.id=w.pool_id \
          LEFT JOIN treasury_operations o ON o.id=j.operation_id \
          LEFT JOIN funding_health h ON h.job_id=f.id \
-         ORDER BY f.rowid",
+         ORDER BY f.rowid"),
     )?;
     let rows = query.query_map([], |row| {
         Ok(LifecycleJob {

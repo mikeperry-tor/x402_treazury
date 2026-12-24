@@ -161,9 +161,10 @@ async fn exact_balance_evidence_preserves_both_anchors_amounts_and_original_life
         .view(fixture::query())
         .await
         .unwrap();
-    assert_eq!(view.observations.len(), 2);
-    for (wallet, observation) in &view.observations {
-        assert_eq!(&observation.wallet, wallet);
+    assert!(view.balance_certificates.is_empty());
+    assert_eq!(view.diagnostic_reads().len(), 2);
+    for observation in view.diagnostic_reads() {
+        let wallet = &observation.wallet;
         assert_eq!(observation.confirmed.anchor.height, 88);
         assert_eq!(observation.latest.anchor.height, 100);
         assert_eq!(observation.confirmed.amount, U256::from(9));
@@ -198,7 +199,8 @@ async fn history_uses_its_original_proof_without_requiring_a_fresh_balance_tip()
         .await
         .unwrap();
     assert_eq!(view.released, vec!["history"]);
-    assert!(view.observations.is_empty());
+    assert!(view.diagnostic_reads().is_empty());
+    assert!(view.balance_certificates.is_empty());
     assert_eq!(
         logs.lock()
             .unwrap()
