@@ -79,7 +79,10 @@ value = false
   continue.
 - Bounds: at most 32 checks per case (4,096 serialized bytes each), 1,000 MCP
   blocks, 100,000 JSON nodes, and 64 nesting levels. Exceeding a bound marks
-  the case unassessed with the limit category rather than clipping.
+  the case unassessed with the limit category. A successful MCP delivery
+  requires a complete content scan before dependent work can start, even
+  without declared checks. The scan includes JSON metadata accompanying
+  extracted images.
 
 A phase listed in `depends_on` must pass its scenario checks before the
 runner reserves a dependent batch. Each concurrency batch needs overlapping

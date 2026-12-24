@@ -343,6 +343,10 @@ impl HttpOutput {
     }
 }
 
+/// The qualification reader recognizes this envelope only with image blocks.
+pub const IMAGE_METADATA_PREFIX: &str =
+    "Image payloads extracted into numbered MCP image attachments; metadata follows:\n";
+
 fn mapped_output(
     text: &str,
     mapping: &ResponseMapping,
@@ -350,7 +354,8 @@ fn mapped_output(
 ) -> Result<ToolOutput> {
     let mut total: usize = 0;
     mapping.validate(limits)?;
-    let mut doc: Value = serde_json::from_str(text).context("response mapping requires JSON")?;
+    let mut doc: Value =
+        crate::strict_json::from_str(text).context("response mapping requires unambiguous JSON")?;
     let mut images = Vec::new();
     // Read every field before replacing any; MIME pointers may refer to other fields.
     for field in &mapping.images {
@@ -395,9 +400,7 @@ fn mapped_output(
         text: if images.is_empty() {
             text
         } else {
-            format!(
-                "Image payloads extracted into numbered MCP image attachments; metadata follows:\n{text}"
-            )
+            format!("{IMAGE_METADATA_PREFIX}{text}")
         },
         images,
     })
@@ -483,6 +486,37 @@ mod tests {
         .unwrap_err();
         assert!(error.downcast_ref::<serde_json::Error>().is_some());
         assert_eq!(ObservedPrice::from_error(&error), Some(price));
+    }
+
+    #[test]
+    fn projection_rejects_ambiguous_input_before_omission_and_retains_payment_risk() {
+        let mapping = ResponseMapping {
+            images: vec![],
+            omit: vec!["/private".into()],
+        };
+        for text in [
+            r#"{"isError":true,"isError":false}"#,
+            r#"{"private":{"a":1,"a":2}}"#,
+            r#"{"amount":18446744073709551617}"#,
+        ] {
+            let output = || HttpOutput {
+                observed_price: None,
+                advisories: vec![],
+                bytes: text.as_bytes().to_vec(),
+                mime_type: Some("application/json".into()),
+                paid_submission: true,
+                relay_payment_may_have_occurred: false,
+            };
+            let error = output()
+                .render(Some(&mapping), &Default::default())
+                .unwrap_err();
+            assert!(error.is::<serde_json::Error>());
+            assert!(error.is::<crate::payment::PossiblePayment>());
+            assert_eq!(
+                output().render(None, &Default::default()).unwrap().text,
+                text
+            );
+        }
     }
 
     #[test]

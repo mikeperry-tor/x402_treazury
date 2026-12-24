@@ -65,6 +65,8 @@ impl Fixture {
         .unwrap();
     }
 }
+const EMPTY_MCP_SUCCESS: &[u8] = br#"{"result":{"content":[]}}"#;
+
 fn reserved(r: &Registry) -> Value {
     r.report(None, 10).unwrap()["api_reserved_atomic"].clone()
 }
@@ -114,6 +116,29 @@ fn provider_assertions_gate_dependencies_without_rewriting_mcp_or_payment_eviden
         assert_eq!(report["cases"][0]["semantic"], "PASSED");
     }
 }
+#[test]
+fn unchecked_prerequisites_need_a_complete_provider_scan() {
+    let mut deep = Value::Null;
+    for _ in 0..66 {
+        deep = json!([deep]);
+    }
+    for (text, ready) in [
+        ("ordinary text".to_owned(), true),
+        (json!({"isError":true,"data":deep}).to_string(), false),
+    ] {
+        let f = unsigned_dependency();
+        let mut r = dispatch_first(&f);
+        let bytes = serde_json::to_vec(&json!({"result":{"content":[{"type":"text","text":text}]}})).unwrap();
+        r.finish_unsigned("test_run", "call", &bytes, true).unwrap();
+        let report = r.report(Some("test_run"), 11).unwrap();
+        assert_eq!(report["provider_semantics"][0]["required"], !ready);
+        assert_eq!(report["provider_semantics"][0]["status"], "manual_review_required");
+        assert_eq!(r.dependencies_ready("test_run", "dependent").unwrap(), ready);
+        assert_eq!(r.reserve_batch("test_run", "two", &["next".into()], 12).is_ok(), ready);
+        assert_eq!(r.execution_state("test_run", "next").unwrap(), if ready { "RESERVED" } else { "UNATTEMPTED" });
+    }
+}
+
 #[test]
 fn duplicate_provider_flags_block_unchecked_dependencies() {
     let mut f = unsigned_dependency();
@@ -779,7 +804,7 @@ fn settlement_observation_requires_canonical_reason_or_drained_unsigned_evidence
         )
         .unwrap();
         r.event("test_run", "application_payment", &json!({"case":"call","session":"session","stage":"signed_admission_pending","admission_evidence_version":2,"ownership_evidence_version":1,"payer_role":"ACTIVE","reserve_slot":null,"claim_generation":null,"balance_evidence":{"schema_version":3,"estimate_atomic":null},"amount":"1","attempt_id":"attempt","pool":"p","wallet":"w","generation":0}), 10).unwrap();
-        r.finish_managed("test_run", "call", Some(b"{}"), true)
+        r.finish_managed("test_run", "call", Some(EMPTY_MCP_SUCCESS), true)
             .unwrap();
         let mut snapshot = json!({"treasury_status":{"treasury_id":f.manifest.treasury_id},"payment_attempts":[],"payment_resolutions":[]});
         if state != "MISSING" {
@@ -836,7 +861,7 @@ fn later_success_never_hides_an_earlier_pending_authorization() {
                 resolutions.push(json!({"attempt_id":id,"outcome":outcome,"height":12,"hash":"block","block_time":100}));
             }
         }
-        r.finish_managed("test_run", "call", Some(b"{}"), true)
+        r.finish_managed("test_run", "call", Some(EMPTY_MCP_SUCCESS), true)
             .unwrap();
         let snapshot = json!({"treasury_status":{"treasury_id":f.manifest.treasury_id},"payment_attempts":attempts,"payment_resolutions":resolutions});
         r.apply_settlement("test_run", &snapshot, true).unwrap();
@@ -987,7 +1012,7 @@ fn capacity_consumption_vacancy_durably_stops_depletion_before_refill_allocation
     after["funding_jobs"] = json!([]);
     r.reserve_batch(run, "first", &["call".into()], 10).unwrap();
     r.dispatching(run, "call").unwrap();
-    r.finish_managed(run, "call", Some(b"{}"), true).unwrap();
+    r.finish_managed(run, "call", Some(EMPTY_MCP_SUCCESS), true).unwrap();
     assert_eq!(
         r.stop_depletion(run, "smoke", 0, &before, &after, 10)
             .unwrap(),
@@ -1025,7 +1050,7 @@ fn rotation_boundary_durably_skips_only_unused_tail_without_refunding_attempts()
         r.stop_depletion(run, "smoke", 0, &before, &after, 10)
             .is_err()
     );
-    r.finish_managed(run, "call", Some(b"{}"), true).unwrap();
+    r.finish_managed(run, "call", Some(EMPTY_MCP_SUCCESS), true).unwrap();
     let mut bad = after.clone();
     bad["pools"][0]["generation"] = json!(2);
     assert!(
@@ -1126,7 +1151,7 @@ fn rotation_boundaries_require_new_jobs_and_consecutive_reserve_claims() {
     let finish = |r: &mut Registry, id: &str| {
         r.reserve_batch(run, id, &[id.into()], 10).unwrap();
         r.dispatching(run, id).unwrap();
-        r.finish_managed(run, id, Some(b"{}"), true).unwrap();
+        r.finish_managed(run, id, Some(EMPTY_MCP_SUCCESS), true).unwrap();
     };
     finish(&mut r, "call");
     r.stop_depletion(run, "smoke", 0, &before, &after, 10)
@@ -1558,7 +1583,7 @@ fn concurrency_dependency_requires_overlap_in_each_batch() {
                     10,
                 )
                 .unwrap();
-                r.finish_unsigned("test_run", &id, b"{}", true).unwrap();
+                r.finish_unsigned("test_run", &id, EMPTY_MCP_SUCCESS, true).unwrap();
             }
         }
         let report = r.report(Some("test_run"), 11).unwrap();
