@@ -276,6 +276,9 @@ impl ParsedChallenge {
         let omitted = managed && strip_extensions(&mut challenge)?;
         let offer = select_original(&challenge, policy, self.originals, managed)?;
         if matches!(offer.transfer, Transfer::Upto(_)) {
+            if !managed {
+                validated_extensions(&challenge)?;
+            }
             // The registered Permit2 client has no gas sponsorship provider.
             challenge
                 .as_object_mut()
@@ -315,15 +318,23 @@ impl ParsedChallenge {
         Ok((challenge, offer, omitted))
     }
 }
+fn validated_extensions(challenge: &Value) -> Result<Option<&serde_json::Map<String, Value>>> {
+    challenge
+        .get("extensions")
+        .map(|value| {
+            value
+                .as_object()
+                .context(AdmissionError::UnsupportedPayment(
+                    "malformed extensions: expected an object",
+                ))
+        })
+        .transpose()
+}
+
 fn strip_extensions(challenge: &mut Value) -> Result<bool> {
-    let Some(extensions) = challenge.get("extensions") else {
+    let Some(extensions) = validated_extensions(challenge)? else {
         return Ok(false);
     };
-    let extensions = extensions
-        .as_object()
-        .context(AdmissionError::UnsupportedPayment(
-            "malformed extensions: expected an object",
-        ))?;
     let omitted = !extensions.is_empty();
     if omitted {
         diagnostics::omitted_extensions(extensions);
