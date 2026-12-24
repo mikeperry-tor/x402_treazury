@@ -1,9 +1,9 @@
 # Pre-merge structural consolidation
 
-**Status** - Blocked on `structural_consolidation`, branched from
+**Status** - In progress on `structural_consolidation`, branched from
 `deadcode_pruning` at `508f97c8`. Slices A, B, and C passed integration
-review. D3a and D4a passed implementation review. Integration review
-stopped before autosquash on positional lifecycle evidence. The D commits
+review. D3a and D4a passed implementation review. The user approved a
+shared lifecycle decoder after the third integration review. The D commits
 below remain provisional.
 
 The starting baseline for this plan is
@@ -71,20 +71,16 @@ handoff.
 | [D4](#d4-content-bound-execution-and-unified-tor-auditing) | Child connection, frozen inputs, executable checks, Tor identities and interval seals | `f27ec520`, `59e3c99d`, `fec6cca4`, `f5559ca0`, `d151302a`, `20d19e33`, `50666616`, `3de0f245` | Clippy, 225 library, one failover, 299 runner and 45 focused Tor passes. See `target/structural-seal*-*.log` | Reviewed contention, aliases, launch windows, control log privacy, early EOF and diagnostics. Completed in D4a | Done |
 | [D3a](#d3a-typed-qualification-decisions) | Typed decisions and polling | `98091f39`, `895c13ac`, `e3a6d9e0`, `f374388a` | Clippy and 304 runner passes before ID | Reviewed reopening, readiness, reservation races, and original deadlines | Done |
 | [D4a](#d4a-cancellation-and-admission) | Start transaction, launches and fault notification | `32ee6f6b`, `3a2a72c8`, `8db06c22` | Clippy, 225 library, 306 runner, and one failover pass | Reviewed outage deadlines and forced cleanup with broken diagnostics | Done |
-| ID | Integration boundary D | `f374388a` | Static, Clippy, 156 library, 306 runner, and one failover pass | Three rounds reviewed attempt ownership, typed projections, and nested evidence. Positional lifecycle records remain open | Blocked |
+| [D2c](#d2c-named-lifecycle-records) | Shared current lifecycle decoder | Pending | D2 checks and complexity | Design reviewed | In progress |
+| ID | Integration boundary D | `f374388a` | Static, Clippy, 156 library, 306 runner, and one failover pass | Three rounds reviewed attempt ownership, typed projections, and nested evidence. Resume after D2c | In progress |
 | F | Whole-branch combined review (`c074f313..HEAD`) | Pending | Full `make check COMPLEXITY_BASE_REF=c074f313` | Whole-changeset review | Pending |
 | [S](#pre-merge-branch-squash-mapping) | Authorized pre-merge squash of superseded `fix(...)` commits | Pending | Tree parity (`git diff` empty) and invalidated checks | Post-squash review | Pending |
 | C | Remove completed plan and review final plan-free branch | Pending | Links, anchors, `git diff --check` | Cleanup review | Pending |
 
 #### Open findings and next action
 
-- **Next action** - Wait for the user to resolve the third-round escalation
-  before further review or autosquash. A positional funding job in
-  `restart_drained.state` can qualify reopening
-  because Serde accepts arrays for structs. The same issue affects nested
-  operations, claims, and wallets. The proposed fix is a shared decoder
-  that preserves list fields and historical report display. Verify that
-  malformed evidence cannot qualify reopening or dependent dispatch.
+- **Next action** - Implement D2c and review the committed changes. Resume
+  independent integration review before autosquash.
 - **B1** - Payment and relay decisions share typed exchange facts.
   Original diagnostics and acquisition errors retain internal `anyhow`
   values to preserve source details. This differs from the edge-only target.
@@ -882,6 +878,27 @@ not authorize reuse of an existing Tor evidence directory.
 Both slices retain their parent phase checks, complexity comparisons,
 financial and network invariants and owning integration guides. Run fresh
 implementation reviews before the combined boundary review.
+
+#### D2c. Named lifecycle records
+
+Serde accepted positional arrays for records. A funding job in the drained
+snapshot could qualify a restart without named fields. The user authorized
+this slice after three integration review rounds.
+
+Use one qualification decoder over borrowed JSON values. Require objects
+when decoding structs, including records nested in lists and optional
+fields. Keep list order, nulls, ignored allocation status, and opaque JSON
+intact. Preserve redacted errors, existing Store formats, and historical
+report display. Scope this rule to current evidence so generic Store and
+archive readers keep their contracts.
+
+Route full and allocation snapshots, current job status, estimates, service
+evidence, and restart checks through this decoder. Verify the original
+drained job case, nested operations, claims, wallets, and valid list fields.
+Malformed records must not prove reopening or release dependent work.
+Update the [integration reference](../../tests/live/INTEGRATION_REFERENCE.md).
+Run the D2 checks and complexity review, then fresh implementation and
+integration reviews before squashing.
 
 ## Pre-merge branch squash mapping
 
