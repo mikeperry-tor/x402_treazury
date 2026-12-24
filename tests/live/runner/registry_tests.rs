@@ -885,7 +885,7 @@ fn later_success_never_hides_an_earlier_pending_authorization() {
         let proof = json!({"case":"call","session":"s","attempt_id":"b","status":"verified","proof":{
             "transaction":transaction,"block_height":42,"block_hash":format!("0x{:064x}",4),
             "payer":payer,"payee":format!("0x{:040x}",5),"nonce":format!("0x{:064x}",6),"amount_atomic":"1"}});
-        r.record_receipt_observations("test_run", &[proof], 12)
+        r.record_receipt_observations("test_run", std::slice::from_ref(&proof), 12)
             .unwrap();
         if earlier == Some("EXPIRED_UNUSED") {
             let db = report_db(&f);
@@ -905,6 +905,27 @@ fn later_success_never_hides_an_earlier_pending_authorization() {
                     db.execute("DELETE FROM events WHERE seq=last_insert_rowid()", []).unwrap();
                 }
             }
+        }
+        if earlier.is_some(){
+            // A second transaction cannot revive an unused authorization or
+            // provide two independent proofs for the same payer and nonce.
+            let mut second=receipt.clone();
+            second["attempt_id"]=json!("a");
+            second["receipt"]["transaction"]=json!(format!("0x{:064x}",77));
+            r.seed_observation("test_run","application_receipt",&second,12).unwrap();
+            let mut conflict=proof.clone();
+            conflict["attempt_id"]=json!("a");
+            conflict["proof"]["transaction"]=second["receipt"]["transaction"].clone();
+            if earlier==Some("EXPIRED_UNUSED") {
+                conflict["proof"]["nonce"]=json!(format!("0x{:064x}",88));
+            }
+            let db=report_db(&f);
+            db.execute("INSERT INTO events(run,kind,detail,at) VALUES('test_run','application_debit_verified',?1,12)",[conflict.to_string()]).unwrap();
+            assert!(r.verified_debits("test_run").is_err());
+            assert!(r.reserve_batch("test_run","invalid",&["next".into()],12).is_err());
+            assert_eq!(r.execution_state("test_run","next").unwrap(),"UNATTEMPTED");
+            assert_eq!(reserved(&r),20000);
+            db.execute("DELETE FROM events WHERE seq=last_insert_rowid()",[]).unwrap();
         }
         // One verified debit covers the case only if the other attempt expired unused.
         assert_dependency_reservation(&mut r, earlier == Some("EXPIRED_UNUSED"));

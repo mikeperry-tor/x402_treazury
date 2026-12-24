@@ -303,7 +303,9 @@ claim. Balance schema 3 records an optional `estimate_atomic`. Legacy schema
 2 records still require `remaining == balance - exposure`. The report checks
 distinct payers or nonces and canonical debit proofs after the calls.
 Each paid attempt can contribute at most one proof marked `verified`.
-Conflicting proof rows block dependent reservations. The runner
+A verified proof cannot reuse a payer and nonce or contradict a recorded
+`EXPIRED_UNUSED` outcome. Conflicting proofs block dependent reservations.
+The runner
 reports admission-to-response and signed-request overlap separately.
 
 ## Rotation and lifecycle assertions
