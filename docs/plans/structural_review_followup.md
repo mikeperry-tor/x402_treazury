@@ -1,0 +1,362 @@
+# Structural consolidation review follow-up
+
+Record all 16 actionable findings from the review of `c074f313..5af4eb58`
+and the four opportunities to simplify their shared code. Start on
+`structural_consolidation_reviewable` at
+`5af4eb5858258e40b90aacb4c452b00c708e7248`. R1-R3 concern the branch
+changes. R4-R16 also affect main. The descriptions below distinguish
+observed code paths from proposed remedies. They imply no live incident.
+
+**Status** Implementation awaits a request to proceed. The first group
+covers the branch findings and the three high-priority inherited issues.
+R10 shares R4's initialization checks.
+
+## Agent handoff protocol
+
+Run these read-only commands from the repository root.
+
+```sh
+git status --short --branch
+git rev-parse HEAD
+git merge-base --is-ancestor 5af4eb58 HEAD
+git log --reverse --oneline 5af4eb58..HEAD
+git diff --stat 5af4eb58 HEAD
+```
+
+Reconcile the table with the checkout. Skip a Done row only if its commit,
+evidence, and reviewed scope still match. Reopen invalidated rows. Follow
+[planning](../workflows/planning.md) for checkpoint commits and pauses.
+Use the [validation commands](#validation-and-review) below. This plan
+stands alone if the original local review report is unavailable.
+
+### Execution checkpoints
+
+| Phase or item | Target | Commit or ref | Validation | Review | Status |
+| --- | --- | --- | --- | --- | --- |
+| D | Challenge scope, dependencies, and proposed designs | 5af4eb58 | Source and pins | Design | Pending |
+| A1a | R4 reserve wallet filenames | - | Storage and CLI | Exact SHA | Pending |
+| A1b | R10 validate external key parent | - | Retry and reopen | Exact SHA | Pending |
+| A2 | R5 private observer inputs | - | Recovery and confinement | Exact SHA | Pending |
+| A3 | R1 historical skip checks | - | Both report modes | Exact SHA | Pending |
+| A4 | R2 registry inspection | - | Mixed snapshots | Exact SHA | Pending |
+| A5 | R3 strict validation order | - | CLI and offline access | Exact SHA | Pending |
+| S | R6 settlement design decision | - | Crash and lock analysis | Independent design | Pending |
+| A6 | R6 settlement recovery | - | Recovery and admission | Exact SHA | Pending |
+| I | Integrate A1-A6 | - | State, compatibility, and evidence | Boundary | Pending |
+| B1a | R7 fallible diagnostics | - | Cancellation and drain | Exact SHA | Pending |
+| B1b | R16 redact MCP errors | - | Malformed responses | Exact SHA | Pending |
+| B2 | R8 completion deadlines | - | Timing and dependencies | Exact SHA | Pending |
+| B3 | R12 saved direct debit cap | - | Legacy and recovery | Exact SHA | Pending |
+| II | Integrate B1-B3 with A | - | Drain and financial continuity | Boundary | Pending |
+| C1 | R9 relay header capacity | - | Paid fallback | Exact SHA | Pending |
+| C2 | R14 cache revisions | - | Contention and reuse | Exact SHA | Pending |
+| C3a | R11 selector display | - | Logs and CLI | Exact SHA | Pending |
+| C3b | R13 inherited paths | - | Error chains | Exact SHA | Pending |
+| C4 | R15 interrupted responses | - | HTTP facts and reasons | Exact SHA | Pending |
+| III | Integrate C1-C4 with A and B | - | Full offline checks | Final boundary | Pending |
+| F | All findings and simplifications | - | Combined diff and guides | Whole changeset | Pending |
+| X | Retire plan and index entry | - | Links and clean diff | Plan-free review | Pending |
+
+#### Open findings and next action
+
+- All R1-R16 remain open. When implementation is requested, start D.
+- Resolve the recovery entry point and lock order at S before A6. An
+  offline report must remain read-only.
+
+## Scope and design decisions
+
+Keep [AGENTS.md](../../AGENTS.md) and its linked guides authoritative.
+Preserve Ironwood-only spending, exact accepted inputs and signed bytes,
+journal-before-disclosure, listener ownership, stable state identities,
+per-payment limits, and distinct direct-send caps. Keep estimates advisory.
+Preserve centralized transport construction, identity isolation, and Tor
+remote DNS without direct fallback. Reject ambiguous documents and redact
+rejected values. Keep local wallet maintenance independent of serving
+configuration. Use the versions pinned in `Cargo.lock` below.
+
+Concentrate the four changes in existing owners.
+
+1. A6 shares one projection of canonical Store resolutions between shutdown
+   and offline reconciliation. Keep semantic results and debit proofs separate.
+2. B2 checks the existing deadlines when publishing results. Reuse readiness
+   checks where the same clock and conditions apply.
+3. A3 separates current execution checks from historical display. A4 applies
+   the same principle to inspection without relaxing saved-state admission.
+4. C2 checks configuration revision and reads catalog data and price hints in
+   one transaction. Apply the same comparison before reusing a generation.
+
+No new ledger, persistent schema, configuration switch, timeout, or dependency
+is proposed. Justify any change to those assumptions before implementation.
+Keep the
+[pre-release registry migration](../agent-sources.md#pre-release-registry-migration).
+Populated registries from main still require migration, including tombstones.
+
+Keep [session launch](deferred/session_launch_handoff.md) and
+[broader qualification](deferred/live_integration_acceptance.md) deferred.
+A1 covers ordinary configured paths. Leave hostile ancestor substitution
+to the [portability assessment](portability_fixes.md) and seed restoration
+to [wallet recovery](seed_based_wallet_recovery.md). C2 preserves existing
+pricing semantics and leaves [new adapters](custom-pricing-adapters.md)
+and [OpenAPI authentication](openapi_authentication.md) separate. Recheck
+[active and deferred plans](../README.md#plans-and-documentation-policy)
+before changing shared interfaces.
+
+## A. Branch findings and high-priority inherited issues
+
+### A1. Make wallet creation retryable for invalid paths
+
+**A1a, R4 (high).** In `src/rotation/store.rs`,
+`Store::create_with_network` creates the state directory and lock before
+opening the key. A custom key named `state.sqlite-journal` inside the state
+directory can disappear when SQLite opens the empty database
+(`libsqlite3-sys` 0.39.1). The in-memory
+wallet can still supply funding instructions in `src/wallet_cli.rs`.
+
+Check key placement before publishing state or creating a key.
+Reserve `owner.lock`, `state.sqlite`, and the SQLite sidecars with suffixes
+`-journal`, `-wal`, and `-shm`. Cover aliases
+under Linux and macOS filesystem semantics. Test refusal without an address,
+key, or stranded state. Verify default and valid custom keys after reopen.
+
+**A1b, R10 (medium).** A missing external key parent leaves a directory
+that blocks retry. Extend the same checks to distinguish a key inside the
+new state directory from a missing external parent. Test that correcting
+the parent permits retry without removing state. Preserve existing
+files and locks. Never delete a failed wallet to permit retry. Update
+[wallet administration](../wallet-cli.md).
+
+### A2. Keep RPC credentials out of receipt evidence
+
+**R5 (high).** `tests/live/runner/receipt_recovery.rs` writes resolved
+Base URLs from `src/rotation/config.rs` to `task.json` before launch.
+Paths and queries can contain credentials. At D choose a private child
+channel compatible with confinement. Bind the observer to approved endpoints
+and identities, preserve task integrity, and retain only safe public evidence.
+Avoid credentials in arguments, logs, and files. Test synthetic path and query
+markers on success, failed launch, and observer failure. Reject a mismatched
+destination before I/O and verify Tor isolation. Document the handoff and
+handling of existing evidence in the
+[technical reference](../../tests/live/INTEGRATION_REFERENCE.md).
+Leave existing evidence untouched.
+
+### A3. Preserve incomplete historical observations
+
+**R1 (medium).** In `tests/live/runner/registry_lifecycle.rs`, a legitimate
+skipped depletion suffix triggers full current decoding even for unrelated
+attempted cases. Use a strict object with an unambiguous case for archived
+skip exclusion in `registry.rs`. Keep full validation for current execution.
+Remove repeated validation of the same run where the snapshot is unchanged.
+
+Test a schema 2 payment missing `admitted_micros` with a valid case, amount,
+and attempt ID. Single and aggregate reports must retain the charge and
+incomplete observation. Reject ambiguous attribution and evidence naming a
+skipped case. Incomplete history cannot enable dispatch. Update the
+technical reference on retained observations.
+
+### A4. Isolate bad records during source inspection
+
+**R2 (medium).** `src/discovery/store.rs` checks every number before
+isolating raw records. Use the redacted raw JSON path for the inspection
+envelope, with typed generation and duplicate-key rejection throughout.
+Decode each record exactly. Test a revision of `18446744073709551616`
+beside a healthy sibling. Only the bad record gets `saved_record_invalid`.
+Check unchanged database and journals, writer refusal, and rejection of
+nested duplicates. Verify [source management](../agent-sources.md).
+
+### A5. Restore identifier precedence
+
+**R3 (low).** Strict inspection calls `Deployment::registry_config` in
+`src/deployment.rs` before identifier checks. Separate strict validation
+from registry-only checks. Compare `config show` with strict validation
+for an invalid listener name combined with bad version or path. Require
+the identifier section first without echoing the value. Exercise offline
+wallet and registry commands with unrelated errors and retain registry
+version and path checks. Verify [configuration](../configuration.md).
+
+### S and A6. Reconcile interrupted qualification payments
+
+**R6 (high).** A signed attempt can resolve after the final observation.
+`src/qualification/funding/registry_state.rs` correctly requires the
+original charged case and one matching `payment_observed` for a prior
+post-baseline payment. The original run cannot relaunch. Receipt recovery
+imports debit proofs only. In `tests/live/runner/registry_cases.rs`, a
+crash can leave `DISPATCHING` or `RESPONSE_SAVED`. The settlement loop
+skips both. A seller receipt naming another payer can also fail run-wide
+application validation and prevent observation of unrelated peers.
+
+At S have a fresh reviewer trace the Store and registry locks, snapshot
+identity, admission correlation, and crash points. Decide how an operator
+invokes offline reconciliation and how to exclude concurrent owners without
+holding locks across network work. Evaluate committing response metadata
+and semantic results together after durable file publication. Preserve
+callers requiring separate stages and recovery of old intermediate states.
+Record the decision and rejected alternatives before A6.
+
+In `registry_settlement.rs` reuse one idempotent projection under exclusive
+ownership for shutdown and offline recovery. Preserve live batch observation
+without inferring absence of signing while the owner is active. Match
+treasury, run, charged case, admission, payer, wallet, generation, amount,
+attempt, and exact canonical resolution. Atomically record settlement and
+its observation. Keep unresolved work pending and reject contradictions.
+Isolate seller claims from canonical facts. Never infer execution success,
+release a charge, replay a call, or relax fresh-run eligibility.
+
+Test cancellation, both interrupted states, mixed outcomes across attempts,
+delayed `USED` and `EXPIRED_UNUSED`, conflicting evidence, a mismatched
+seller payer beside a healthy peer, lock contention, and repeated recovery.
+Verify one observation per resolved attempt and unchanged reservations.
+Prove that recovery never signs or dispatches and that a fresh run remains
+blocked until all requirements hold.
+Update the [runbook](../../tests/live/INTEGRATION.md) and technical
+reference. Verify the
+[reconciliation policy](../wallet-rotation.md#recovery-and-reconciliation-policy).
+
+## B. Completion, diagnostics, and saved payment authority
+
+### B1. Keep supervision running when diagnostics fail
+
+**B1a, R7 (medium).** In `tests/live/runner/execution.rs` stderr failure
+can panic before uncertainty is recorded. Use fallible diagnostics while
+children are live. Route report output errors through cleanup. Close a
+subprocess stderr reader after dispatch and cancel. Check answered peers,
+uncertain reservations, EOF drain, child completion, and owned Tor shutdown.
+Test failed stdout too. Verify the technical reference.
+
+**B1b, R16 (low likelihood).** In `execution_mcp.rs` a malformed local
+`isError` string can enter stderr and the saved `mcp_failure` through a
+Serde error. The pinned `rmcp` 3.9.0 child ordinarily supplies a boolean.
+Use redacted decoding and safe failure categories. Verify that a synthetic
+invalid boolean marker stays out of stderr, the registry, and reports under
+the [diagnostic policy](../development.md#logging-and-diagnostics).
+
+### B2. Check completion against the call deadline
+
+**R8 (medium).** Tokio 1.54.1 polls the inner future first. A final decode
+crossing the deadline can qualify in `execution.rs`. Capture completion
+time at the call boundary before queueing the result. Compare it with the
+existing call deadline, preserving bytes and liabilities. Test a
+final poll crossing expiry, an on-time peer collected late, the last
+unsigned call with no post-batch wait, and a paid prerequisite expiring
+before its phase. Late success must neither qualify nor enable dependent
+work. Verify cancellation and document timing in the technical reference.
+
+### B3. Decode saved direct-send limits without losing recovery
+
+**R12 (low likelihood).** `src/rotation/store/direct_swap/send.rs` can
+interpret a misspelled cap field as unlimited. This requires malformed
+authenticated data. No current writer was found. Explicitly handle legacy
+`max_fee_zatoshis` and legitimate uncapped records. Reject unknown authority
+for new preparation and submission while keeping accepted bytes available
+for reconciliation. Test resealed malformed records, valid capped and
+uncapped sends, legacy data, and restart with signed work. Demonstrate no
+new disclosure on invalid authority. Check
+[direct swaps](../configuration.md#direct-swap-control)
+and [wallet rotation](../wallet-rotation.md).
+
+## C. Relay, cache, and diagnostic fixes
+
+### C1. Return a terminal relay capacity error
+
+**R9 (medium).** In `src/discovery_relay/adapters.rs`, `http` 1.5.0
+`HeaderMap::insert` can panic after payment even inside the byte limit.
+Use fallible insertion and classify capacity failure as local and terminal
+in `sequence.rs`. Remove the duplicate Curl header parse. Test both sides
+of the capacity boundary, shared outcome publication, one possible-charge
+warning, and no further purchase. Preserve ordinary malformed-envelope
+handling under [relay fallback](../network-egress.md#relay-fallback).
+
+### C2. Bind cache reuse to configuration revision
+
+**R14 (medium).** In `src/http_cache.rs`, failed invalidation or a writer
+between revision check and read can expose a previous catalog and prices.
+Check the revision inside the read transaction before hydration and inside
+the write transaction before retaining a generation for identical bytes.
+Bypass unverifiable hits. Preserve intentional sharing for a new source.
+
+Extend `src/http_cache/price_tests.rs` failed deletion coverage to the new
+reader. Exercise contention, concurrent replacement, identical bytes,
+ordinary and directly warmed entries, and the pricing migration. Keep old
+readers' valid observations intact on rollback. Verify no stale hints or
+cross-identity validator reuse. Check [configuration](../configuration.md)
+and [network policy](../network-egress.md).
+
+### C3. Redact arbitrary selector and inherited path values
+
+**C3a, R11 (medium).** Unmatched selectors reach logs and strict errors
+in `src/catalog.rs`, `src/deployment/routing.rs`, and
+`src/deployment/selection_diagnostics.rs`. Share safe selector formatting.
+Retain tool names and use the setting and index for arbitrary values.
+Test synthetic URLs in exclusions and strict inclusions at all three
+levels alongside valid selectors. Check structured fields, prose, and
+CLI errors against the diagnostic policy.
+
+**C3b, R13 (medium).** In `src/config.rs`, errors can echo an inherited
+`extends` path. Use fixed context throughout inherited-file error chains.
+Test missing, malformed, and nested inherited files with synthetic path
+markers. Verify redaction in `config show --provider` and its error chain.
+
+### C4. Retain response facts on interrupted downloads
+
+**R15 (low).** Body errors lose known HTTP status in
+`src/discovery_relay/document.rs` and `src/catalog.rs`. Preserve response
+facts and distinguish transport failure from unsuccessful status. Test
+interrupted HTTP 200 bodies in both consumers, non-success responses,
+redaction, and unchanged fallback decisions. Verify network policy and
+diagnostic guidance.
+
+## Validation and review
+
+At D challenge the proposed ownership, compatibility, and tests against
+the baseline and pinned implementations. At S resolve the financial design
+before coding it. Follow [independent review](../workflows/review.md)
+including fresh read-only reviewers, the three-round escalation rule, and
+renewed design review for changed boundaries.
+
+Each finding gets its own `fix` commit, including separate commits for
+the lettered steps within A1, B1, and C3. Include consumers, tests that
+fail without the fix, and necessary edits to the named guides. Use
+[validation selection and order](../testing.md#validation-order-and-continuation).
+From the root select the applicable commands below. Run features sequentially
+with frozen sources and executables. Confirm nonzero relevant cases and
+absence of forbidden effects.
+
+```sh
+git diff --check 5af4eb58
+make check-static COMPLEXITY_BASE_REF=5af4eb58
+make check-clippy check-compat
+make test CARGO_ARGS='--lib'
+make test CARGO_ARGS='--test cli_contracts --test deployment --test catalog'
+make test CARGO_ARGS='--example live_integration --test integration_preparation'
+make check-default-remaining check-proving check-lifecycle check-codec
+```
+
+Use library and CLI checks for A1, A4, A5, B3, and C. Include deployment
+and catalog consumers for A4, A5, and C. Use runner and preparation tests
+for A2, A3, A6, B1, and B2 plus library tests for shared evidence. Avoid
+repeating valid results. Finish all ordered offline stages by III, or run
+`make check COMPLEXITY_BASE_REF=5af4eb58` on stable sources. Record exact
+SHAs, commands, profiles, features, counts, gaps, and ignored log paths.
+Existing review evidence does not cover the proposed regressions.
+Use synthetic unfunded fixtures. Live qualification, private state changes,
+vendoring, pushing, merging, and rewriting existing history are out of scope.
+
+Require independent review of each exact commit and fix. Use local
+`--fixup` for defects introduced in this series on unpublished commits and
+standalone fixes for inherited issues. At I, II, and III review the indicated
+group and cumulative interactions, prior findings, unsquashed fixes, and all
+standalone fixes since the baseline. Include
+[complexity review](../../tests/COMPLEXITY.md#review-discipline)
+with source-matched cognitive and cyclomatic comparisons. Require passing
+selected checks, accounted-for gaps, and no unresolved material findings
+before dependent work. Squash eligible local fixups only after convergence,
+verify identical trees, and obtain fresh post-squash review when rewritten.
+Record final refs after each boundary.
+
+At F review `git diff 5af4eb58..HEAD` and the complete fix history with a
+fresh reviewer. Check all 16 outcomes, four simplifications, remaining
+coverage gaps, guide ownership, [writing style](../writing-style.md), and
+AGENTS.md links. After clean combined and user review rounds, follow
+[cleanup](../workflows/planning.md#complete-the-plan-and-clean-up) at X.
+Retain enduring guidance, resolve dependent links, and remove this plan
+and its index entry. Verify links, anchors, and whitespace. Review
+the cleanup commit and final plan-free diff independently.
