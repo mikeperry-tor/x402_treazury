@@ -88,7 +88,6 @@ impl Controller {
                 .is_ok_and(|s| s == "UNATTEMPTED")),
             "partially dispatched rotation is observation-only; no automatic paid resumption"
         );
-        registry.dependencies_ready(&m.run_id, &phase.id)?;
         // Service can settle during restart or refill. Refresh the previous
         // round before its report decides whether another round may start.
         if round_index > 0 {

@@ -87,8 +87,8 @@ fn provider_assertions_gate_dependencies_without_rewriting_mcp_or_payment_eviden
             if degraded { "failed" } else { "passed" }
         );
         assert_eq!(
-            r.dependencies_ready("test_run", "dependent").is_err(),
-            degraded
+            r.dependencies_ready("test_run", "dependent").unwrap(),
+            !degraded
         );
         assert_eq!(
             r.reserve_batch("test_run", "two", &["next".into()], 12)
@@ -127,12 +127,8 @@ fn help_cache_dependency_cannot_pass_from_mcp_success_alone() {
     let report = r.report(Some("test_run"), 11).unwrap();
     assert_eq!(report["cases"][0]["semantic"], "PASSED");
     assert_eq!(report["help_stages"][0]["status"], "incomplete");
-    assert!(
-        r.reserve_batch("test_run", "two", &["next".into()], 12)
-            .unwrap_err()
-            .to_string()
-            .contains("provider/help assertions")
-    );
+    assert!(!r.dependencies_ready("test_run", "dependent").unwrap());
+    assert!(r.reserve_batch("test_run", "two", &["next".into()], 12).is_err());
     assert_eq!(
         r.execution_state("test_run", "next").unwrap(),
         "UNATTEMPTED"
@@ -1541,7 +1537,7 @@ fn reliability_dependency_requires_the_earlier_dispatch_only() {
 
 fn assert_scenario_dependency(r: &mut Registry, allowed: bool) {
     assert_eq!(
-        r.dependencies_ready("test_run", "dependent").is_ok(),
+        r.dependencies_ready("test_run", "dependent").unwrap(),
         allowed
     );
     let result = r.reserve_batch("test_run", "dependent", &["next".into()], 12);
@@ -1566,7 +1562,7 @@ fn unsigned_dependency() -> Fixture {
 fn assert_dependency_reservation(r: &mut Registry, allowed: bool) {
     let ready = r.dependencies_ready("test_run", "dependent");
     let reservation = r.reserve_batch("test_run", "two", &["next".into()], 12);
-    assert_eq!(ready.is_ok(), allowed, "{ready:?}");
+    assert_eq!(ready.unwrap(), allowed);
     assert_eq!(reservation.is_ok(), allowed, "{reservation:?}");
     assert_eq!(
         r.execution_state("test_run", "next").unwrap(),

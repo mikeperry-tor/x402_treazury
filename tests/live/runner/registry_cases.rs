@@ -6,26 +6,35 @@ pub enum Outcome {
     TransportUncertain,
 }
 impl Registry {
-    pub fn dependencies_ready(&self, run: &str, phase: &str) -> Result<()> {
+    pub fn dependencies_ready(&self, run: &str, phase: &str) -> Result<bool> {
         let m = self.manifest(run)?;
         let phase = m
             .phases
             .iter()
             .find(|p| p.id == phase)
             .context("unknown phase")?;
-        self.scenario_dependencies_ready(run, &m, &phase.depends_on)?;
-        self.check_dependencies(run, &m, &phase.depends_on)
+        Ok(self.scenario_dependencies_ready(run, &m, &phase.depends_on)?
+            && self.check_dependencies(run, &m, &phase.depends_on)?)
     }
     fn scenario_dependencies_ready(
         &self,
         run: &str,
         m: &Manifest,
         dependencies: &[String],
-    ) -> Result<()> {
-        use crate::manifest::Scenario;
+    ) -> Result<bool> {
         if dependencies.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
+        Self::scenario_dependencies_match(&self.report(Some(run), 0)?, m, dependencies, &["passed"])
+    }
+
+    pub(crate) fn scenario_dependencies_match(
+        report: &Value,
+        m: &Manifest,
+        dependencies: &[String],
+        statuses: &[&str],
+    ) -> Result<bool> {
+        use crate::manifest::Scenario;
         let selected: Vec<_> = m
             .phases
             .iter()
@@ -35,28 +44,31 @@ impl Registry {
             .iter()
             .flat_map(|p| p.cases.clone())
             .collect::<Vec<_>>();
-        let report = self.report(Some(run), 0)?;
-        let (_, provider_passed) = crate::semantics::qualification(&report, Some(&cases))?;
-        let (_, help_passed) = crate::help::qualification(&report, Some(&cases))?;
-        ensure!(
-            provider_passed && help_passed,
-            "dependency provider/help assertions failed or require manual review"
-        );
+        let (_, provider_passed) = crate::semantics::qualification(report, Some(&cases))?;
+        let (_, help_passed) = crate::help::qualification(report, Some(&cases))?;
+        if !provider_passed || !help_passed {
+            return Ok(false);
+        }
         for phase in selected {
-            let passed = |row: &Value| row["phase"] == phase.id && row["status"] == "passed";
+            let matches = |row: &Value| {
+                row["phase"] == phase.id
+                    && row["status"]
+                        .as_str()
+                        .is_some_and(|s| statuses.contains(&s))
+            };
             let qualified = match &phase.scenario {
                 Scenario::Rotation { .. }
                 | Scenario::RefillService { .. }
                 | Scenario::Lifecycle { .. } => report["rotation"]
                     .as_array()
-                    .is_some_and(|rows| rows.iter().any(passed)),
+                    .is_some_and(|rows| rows.iter().any(matches)),
                 Scenario::Concurrency { batches } => {
                     let rows = report["concurrency"]
                         .as_array()
                         .context("concurrency report missing")?;
                     batches.iter().all(|batch| {
                         let cases = json!(batch);
-                        rows.iter().any(|row| passed(row) && row["cases"] == cases)
+                        rows.iter().any(|row| matches(row) && row["cases"] == cases)
                     })
                 }
                 // Later observations in the same group may depend on this phase.
@@ -67,20 +79,18 @@ impl Registry {
                     phase.cases.iter().all(|id| {
                         groups.iter().any(|group| {
                             group["samples"].as_array().is_some_and(|rows| {
-                                rows.iter().any(|row| passed(row) && row["case"] == *id)
+                                rows.iter().any(|row| matches(row) && row["case"] == *id)
                             })
                         })
                     })
                 }
                 _ => true,
             };
-            ensure!(
-                qualified,
-                "dependency {} lacks passing scenario evidence",
-                phase.id
-            );
+            if !qualified {
+                return Ok(false);
+            }
         }
-        Ok(())
+        Ok(true)
     }
     // Kept private to the supervisor modules; no CLI exposes synthetic reservations.
     pub fn reserve_batch(
@@ -118,7 +128,10 @@ impl Registry {
             ids.len() <= m.limits.max_in_flight,
             "batch exceeds max_in_flight"
         );
-        self.scenario_dependencies_ready(run, &m, &p.depends_on)?;
+        ensure!(
+            self.scenario_dependencies_ready(run, &m, &p.depends_on)?,
+            "prerequisite scenario or provider assertions have not passed"
+        );
         // Registry proof readers must see the same snapshot as the reservation.
         let tx = rusqlite::Transaction::new_unchecked(
             &self.db,
@@ -133,7 +146,10 @@ impl Registry {
             authority == m.registry_authorization,
             "run authority has changed; no new dispatch allowed"
         );
-        self.check_dependencies(run, &m, &p.depends_on)?;
+        ensure!(
+            self.check_dependencies(run, &m, &p.depends_on)?,
+            "prerequisite cases lack completion or settlement evidence"
+        );
         let mut sum = 0i64;
         let mut unique = BTreeSet::new();
         for id in ids {
@@ -218,7 +234,7 @@ impl Registry {
         run: &str,
         manifest: &Manifest,
         dependencies: &[String],
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let skipped = self.validated_skips(run)?;
         let debits = self.verified_debits(run)?;
         let mut status = self.db.prepare(
@@ -248,13 +264,12 @@ impl Registry {
                 } else {
                     settlement == "USED" && debits.contains_key(id)
                 };
-                ensure!(
-                    execution == "COMPLETED" && semantic == "PASSED" && settlement_verified,
-                    "dependency {dependency} has incomplete/unqualified cases"
-                );
+                if execution != "COMPLETED" || semantic != "PASSED" || !settlement_verified {
+                    return Ok(false);
+                }
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     pub fn response(&self, run: &str, id: &str) -> Result<Value> {
