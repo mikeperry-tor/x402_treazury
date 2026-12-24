@@ -1328,7 +1328,7 @@ async fn fetch_catalog_origin(
                     })?;
                 // Tor I/O is complete; local parsing/cache publication owns no slot.
                 drop(_permit);
-                let document = parse_document(&bytes).map_err(Failure::invalid_remote_content)?;
+                let document = parse_remote_document(&bytes)?;
                 let expires = crate::http_cache::advertised_expiry(
                     cfg.catalog_cache_ttl_seconds,
                     std::time::Duration::ZERO,
@@ -1477,9 +1477,34 @@ fn revalidate_cached_catalog(
     ))
 }
 
+/// The same content policy governs the first paid read and relay advancement.
+pub(crate) fn parse_remote_document(
+    bytes: &[u8],
+) -> std::result::Result<Value, crate::network::acquisition::Failure> {
+    use crate::network::acquisition::Failure;
+    parse_document(bytes).map_err(|error| {
+        if error.is::<expansion::ComplexityLimit>() {
+            Failure::validation(error)
+        } else {
+            Failure::invalid_remote_content(error)
+        }
+    })
+}
+
+#[test]
+fn duplicate_routing_keys_fail_before_operation_selection() {
+    assert!(parse_document(br#"{"paths":{"/a":{},"/a":{}}}"#).is_err());
+}
+
 pub(crate) fn parse_document(bytes: &[u8]) -> Result<Value> {
     let started = std::time::Instant::now();
-    let document: Value = serde_json::from_slice(bytes).context(LoadStage::Parse)?;
+    let document: Value = match crate::strict_json::from_slice(bytes) {
+        Ok(document) => document,
+        Err(error) => {
+            expansion::check_decode_depth(bytes)?;
+            return Err(error).context(LoadStage::Parse);
+        }
+    };
     // Validate actual conversion before cache publication, preserving the original
     // document and accepting generic JSON used by the shared document loader.
     if document.get("paths").is_some() || document.get("operations").is_some() {

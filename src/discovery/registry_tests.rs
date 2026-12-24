@@ -66,7 +66,35 @@ async fn endpoint_files_restore_independently_and_ephemeral_sibling_disappears()
 
 #[tokio::test]
 async fn registry_crash_journals_recover_only_after_acceptance() {
-    for (wal, valid) in [(false, false), (true, false), (false, true), (true, true)] {
+    let directory = crate::private_fs::tempdir().unwrap();
+    let manager = manager(Some(directory.path().join("seed.sqlite"))).await;
+    register(&manager, "writer").await;
+    let mut row = manager
+        .inner
+        .lock()
+        .unwrap()
+        .state
+        .records
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    let live = serde_json::to_string(&row).unwrap();
+    row.removed = true;
+    row.owner = "reader".into();
+    row.targets = vec![row.owner.clone()];
+    let tombstone = serde_json::to_string(&row).unwrap();
+    let duplicate = format!(
+        r#"{{"generation":1,"records":{{"{id}":{tombstone},"{id}":{live}}}}}"#,
+        id = row.id
+    );
+    let invalid =
+        r#"{"generation":1,"records":{"00000000-0000-0000-0000-000000000001":{"retired":true}}}"#;
+    let empty = r#"{"generation":1,"records":{}}"#;
+    for (wal, data) in [false, true]
+        .into_iter()
+        .flat_map(|wal| [empty, invalid, duplicate.as_str()].map(|data| (wal, data)))
+    {
         let source = crate::private_fs::tempdir().unwrap();
         let path = source.path().join("writer.sqlite");
         drop(store::Store::open(&path, &[]).unwrap());
@@ -75,15 +103,8 @@ async fn registry_crash_journals_recover_only_after_acceptance() {
             db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
                 .unwrap();
         }
-        db.execute(
-            "INSERT INTO snapshot VALUES(1,?1)",
-            [if valid {
-                r#"{"generation":1,"records":{}}"#
-            } else {
-                r#"{"generation":1,"records":{"00000000-0000-0000-0000-000000000001":{"retired":true}}}"#
-            }],
-        )
-        .unwrap();
+        db.execute("INSERT INTO snapshot VALUES(1,?1)", [data])
+            .unwrap();
         if !wal {
             db.execute_batch("BEGIN IMMEDIATE; DELETE FROM snapshot;")
                 .unwrap();
@@ -124,7 +145,7 @@ async fn registry_crash_journals_recover_only_after_acceptance() {
             crate::private_fs::open_file(&frozen.path().join("writer.sqlite.owner.lock"), false)
                 .unwrap();
         fs2::FileExt::try_lock_shared(&reader).unwrap();
-        let inspected = store::inspect(&registry).unwrap();
+        let inspected = store::inspect(&registry);
         drop(reader);
         #[cfg(unix)]
         {
@@ -135,14 +156,16 @@ async fn registry_crash_journals_recover_only_after_acceptance() {
             )
             .unwrap();
         }
-        assert_eq!(inspected["generation"], 1);
-        if valid {
-            assert_eq!(inspected["sources"], serde_json::json!([]));
+        if data == duplicate {
+            assert!(inspected.is_err());
         } else {
-            assert_eq!(
-                inspected["sources"][0]["tools_error"],
-                "saved_record_invalid"
-            );
+            let shown = inspected.as_ref().unwrap();
+            assert_eq!(shown["generation"], 1);
+            if data == empty {
+                assert_eq!(shown["sources"], serde_json::json!([]));
+            } else {
+                assert_eq!(shown["sources"][0]["tools_error"], "saved_record_invalid");
+            }
         }
         assert!(
             contents() == before,
@@ -150,7 +173,7 @@ async fn registry_crash_journals_recover_only_after_acceptance() {
         );
         assert!(!frozen.path().join("writer.sqlite-shm").exists());
         let configured = with_registry(listeners(), Some(registry.clone()));
-        if valid {
+        if data == empty {
             let _manager = open(configured).await.unwrap();
             assert_eq!(store::inspect(&registry).unwrap()["generation"], 1);
             continue;
@@ -165,8 +188,12 @@ async fn registry_crash_journals_recover_only_after_acceptance() {
             "rejection changed {sidecar} or its database"
         );
         assert!(!frozen.path().join("writer.sqlite-shm").exists());
-        let after_rejection = store::inspect(&registry).unwrap();
-        assert_eq!(after_rejection, inspected);
+        let after_rejection = store::inspect(&registry);
+        if data == duplicate {
+            assert!(after_rejection.is_err());
+        } else {
+            assert_eq!(after_rejection.unwrap(), inspected.unwrap());
+        }
         assert!(contents() == before);
         assert!(!frozen.path().join("writer.sqlite-shm").exists());
     }

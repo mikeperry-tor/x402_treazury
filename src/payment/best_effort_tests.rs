@@ -47,6 +47,7 @@ enum Wire {
     QualifiedThree,
     DuplicateVerification,
     DuplicateSettlement,
+    ConflictingFields(&'static str, &'static str),
     SettledWithVerification,
     MalformedSettlementWithVerification,
     SettlementWithGenericChallenge,
@@ -259,6 +260,12 @@ async fn seller(
             )
                 .into_response()
         }
+        Wire::ConflictingFields(header, raw) => (
+            StatusCode::PAYMENT_REQUIRED,
+            [(header, STANDARD.encode(raw))],
+            "{}",
+        )
+            .into_response(),
         Wire::DuplicateVerification | Wire::DuplicateSettlement => {
             let fixture: Value = serde_json::from_str(include_str!(
                 "../../tests/fixtures/x402/insufficient-funds.json"
@@ -991,7 +998,19 @@ async fn recognized_failure_headers_allow_fallback_without_reading_oversized_or_
 
 #[tokio::test]
 async fn duplicate_failure_headers_never_authorize_another_payer() {
-    for wire in [Wire::DuplicateVerification, Wire::DuplicateSettlement] {
+    for wire in [
+        Wire::DuplicateVerification,
+        Wire::DuplicateSettlement,
+        Wire::ConflictingFields("payment-required", r#"[2,"insufficient_funds",[]]"#),
+        Wire::ConflictingFields(
+            "payment-required",
+            r#"{"x402Version":2,"error":"other","error":"insufficient_funds","accepts":[]}"#,
+        ),
+        Wire::ConflictingFields(
+            "payment-response",
+            r#"{"success":true,"success":false,"errorReason":"insufficient_funds","network":"eip155:8453","transaction":""}"#,
+        ),
+    ] {
         let (success, signed, requests, _) = run("POST", wire, 1).await;
         assert!(!success, "ambiguous failure cannot authorize a repeat");
         assert_eq!(signed.len(), 1);

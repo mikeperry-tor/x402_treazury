@@ -22,7 +22,7 @@ pub fn used(db: &Connection, run: Option<&str>) -> Result<u64> {
         super::document_column("detail")
     ))?;
     for raw in payments.query_map([run], |r| crate::qualification::row_document(r, 0))? {
-        let event: Value = serde_json::from_str(&raw?)?;
+        let event: Value = crate::strict_json::from_str(&raw?)?;
         let amount = event_amount(&event)?;
         total = total
             .checked_add(amount)
@@ -61,7 +61,7 @@ pub(crate) fn admission_totals(db: &Connection, run: &str, case: &str) -> Result
     })? {
         let (current_run, raw) = row?;
         let event: Value =
-            serde_json::from_str(&raw).context("malformed qualification payment event")?;
+            crate::strict_json::from_str(&raw).context("malformed qualification payment event")?;
         if current_run == Some(true) && event["case"] == case {
             // Preserve the case parser's ORIGINAL text domain; u64 -> U256 would
             // wrongly accept historical +1 that this parser rejects.
@@ -286,6 +286,7 @@ mod tests {
     #[test]
     fn full_json_and_checked_per_event_and_total_bounds_are_preserved() {
         for detail in [
+            r#"{"amount":"2","amount":"1"}"#,
             r#"{"amount":1}"#,
             r#"{"case":"other"}"#,
             r#"{"amount":null}"#,

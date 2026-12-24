@@ -84,7 +84,7 @@ fn runtime_egress_constructors_are_centralized() {
 }
 
 #[test]
-fn private_sqlite_constructors_are_centralized() {
+fn private_storage_and_untrusted_decoders_are_centralized() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     for path in operational_sources(root) {
         let relative = path.strip_prefix(root).unwrap();
@@ -115,6 +115,37 @@ fn private_sqlite_constructors_are_centralized() {
                 }
             } else {
                 production.extend(line.split_whitespace());
+            }
+        }
+        if matches!(
+            relative.to_str(),
+            Some(
+                "src/payment/challenge.rs"
+                    | "src/payment/lifetime.rs"
+                    | "src/payment/diagnostics.rs"
+                    | "src/rotation/manager.rs"
+                    | "src/rotation/base/transport.rs"
+                    | "src/rotation/near.rs"
+                    | "src/discovery_relay/adapters.rs"
+                    | "src/discovery/store.rs"
+                    | "src/discovery/mod.rs"
+                    | "src/discovery/import.rs"
+                    | "src/discovery/source_details.rs"
+                    | "src/catalog.rs"
+                    | "src/qualification.rs"
+                    | "src/qualification/budget.rs"
+            )
+        ) {
+            for decoder in [
+                "serde_json::from_slice",
+                "serde_json::from_str",
+                "serde_json::from_reader",
+            ] {
+                assert!(
+                    !production.contains(decoder),
+                    "{} bypasses strict JSON",
+                    relative.display()
+                );
             }
         }
         assert!(

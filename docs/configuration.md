@@ -1265,12 +1265,19 @@ trusted_ca_files = ["/absolute/path/private-ca.pem"]
 ## Provider payment version
 
 Set `x402_version = 1` or `x402_version = 2` in a provider TOML or deployment
-source to require that version on paid API calls. Omit the setting to use
-normal negotiation.
+source to require that version on paid API calls. With or without a version
+pin, the client rejects repeated `PAYMENT-REQUIRED` headers, duplicate JSON
+keys, and the reserved JSON key `$serde_json::private::RawValue` before signing.
 
+- **Normal negotiation** applies when you omit the setting. A version 1 body
+  can supply the offer only when the header is absent or also advertises
+  version 1. A malformed version 2 header prevents fallback to a version 1 body.
 - **Version 1:** Uses a version 1 challenge from the response header or JSON
-  body. Two version 1 copies must carry identical offers. A header advertising
-  version 2 can accompany a version 1 body, as in
+  body. If both carry version 1 challenges, the client compares their
+  decoded `accepts` arrays and rejects a mismatch before signing.
+  The client rejects either version 1 copy if decoding could round a
+  numeric annotation or turn a wide integer into a floating-point value.
+  A version 2 header can accompany a version 1 body, as in
   [Carredge](../providers/CAVEATS.md#carredgetoml--carredge).
 - **Version 2:** Requires a version 2 `PAYMENT-REQUIRED` header. The v1 body
   cannot supply a payment when the v2 challenge fails.

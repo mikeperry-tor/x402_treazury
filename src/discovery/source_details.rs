@@ -145,7 +145,7 @@ impl Manager {
                 possible_payment = result.payment_may_have_occurred;
                 if !result.advisories.is_empty() { output["warnings"] = json!(result.advisories); }
                 let text = result.text;
-                let listing: Value = match serde_json::from_str(&text) {
+                let listing: Value = match crate::strict_json::from_str(&text) {
                     Ok(listing) => listing,
                     Err(_) => {
                         output["listing"] = json!(text);
@@ -464,7 +464,7 @@ fn classify(kind: &str, mime: Option<&str>, bytes: &[u8]) -> &'static str {
             "unverified_candidate"
         };
     }
-    let Ok(doc) = serde_json::from_slice::<Value>(bytes) else {
+    let Ok(doc) = crate::strict_json::from_slice::<Value>(bytes) else {
         return "invalid_document";
     };
     if doc["openapi"].as_str().is_some_and(|v| v.starts_with("3."))
@@ -483,6 +483,12 @@ fn classify(kind: &str, mime: Option<&str>, bytes: &[u8]) -> &'static str {
 #[cfg(test)]
 mod root_tests {
     use super::*;
+    #[test]
+    fn ambiguous_paths_never_verify_a_candidate() {
+        let bytes =
+            br#"{"openapi":"3.0.3","info":{"title":"test","version":"1"},"paths":null,"paths":{}}"#;
+        assert_eq!(classify("openapi", None, bytes), "invalid_document");
+    }
     #[test]
     fn origin_root_only_probes_fixed_documents() {
         let urls = candidates("https://api.example.com/", None).unwrap();

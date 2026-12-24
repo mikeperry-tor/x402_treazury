@@ -1,6 +1,7 @@
 //! A bounded, redacted projection of a seller's untrusted HTTP 402 header.
 //! This observation neither selects an offer nor grants signing authority.
 use super::*;
+#[cfg(test)]
 use base64::{Engine, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
 
@@ -23,11 +24,7 @@ fn summary(headers: &reqwest::header::HeaderMap) -> Value {
         return json!({"status":"header_limit_exceeded","limit_bytes":HEADER_BYTES,"offers":[]});
     }
     let digest = alloy_primitives::hex::encode(Sha256::digest(header.as_bytes()));
-    let parsed = STANDARD
-        .decode(header.as_bytes())
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-    let Some(challenge) = parsed else {
+    let Some(challenge) = crate::payment::decode_payment_header(header.as_bytes()) else {
         return json!({"status":"malformed_header","header_sha256":digest,"offers":[]});
     };
     let Some(offers) = challenge["accepts"].as_array() else {
@@ -150,6 +147,13 @@ mod tests {
         let _guard = tracing::subscriber::set_default(subscriber);
         let mut h = reqwest::header::HeaderMap::new();
         assert_eq!(summary(&h)["status"], "header_absent");
+        let ambiguous = r#"{"x402Version":2,"accepts":[{"amount":"7","amount":"8"}]}"#;
+        h.insert(
+            "payment-required",
+            STANDARD.encode(ambiguous).parse().unwrap(),
+        );
+        assert_eq!(summary(&h)["status"], "malformed_header");
+        assert_eq!(summary(&h)["offers"], json!([]));
         h.insert("payment-required", "invalid".parse().unwrap());
         assert_eq!(summary(&h)["status"], "malformed_header");
         h.append("payment-required", "invalid".parse().unwrap());

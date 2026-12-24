@@ -233,7 +233,27 @@ async fn attempt(
             }
         }
     })?;
-    let value: Value = serde_json::from_slice(&body)
+    decode_response(method, status, &body)
+}
+
+#[test]
+fn duplicate_rpc_results_cannot_supply_evidence() {
+    assert!(
+        decode_response(
+            "eth_call",
+            200,
+            br#"{"jsonrpc":"2.0","id":1,"result":"0x1","result":"0x2"}"#
+        )
+        .is_err()
+    );
+}
+
+fn decode_response(
+    method: &'static str,
+    status: u16,
+    body: &[u8],
+) -> std::result::Result<Value, AttemptFailure> {
+    let value: Value = crate::strict_json::from_slice(body)
         .map_err(|_| RpcFailure::new(method, "invalid JSON body", "decode", Some(status)))?;
     if value.get("error").is_some() {
         let mut error = RpcFailure::new(method, "RPC rejection", "envelope", Some(status));

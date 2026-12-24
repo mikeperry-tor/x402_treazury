@@ -2,7 +2,8 @@
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::header::HeaderMap;
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
+use std::collections::BTreeMap;
 
 const HEADER: &str = "payment-required";
 
@@ -10,6 +11,8 @@ const HEADER: &str = "payment-required";
 pub(crate) enum PinError {
     DuplicateHeaders,
     ConflictingV1Offers,
+    AmbiguousJson,
+    InvalidHeader,
     Missing(X402Version),
 }
 
@@ -18,6 +21,8 @@ impl PinError {
         [
             Self::DuplicateHeaders,
             Self::ConflictingV1Offers,
+            Self::AmbiguousJson,
+            Self::InvalidHeader,
             Self::Missing(X402Version::V1),
             Self::Missing(X402Version::V2),
         ]
@@ -29,6 +34,8 @@ impl PinError {
         match self {
             Self::DuplicateHeaders => "duplicate_payment_challenge_headers",
             Self::ConflictingV1Offers => "conflicting_v1_offers",
+            Self::AmbiguousJson => "ambiguous_payment_challenge",
+            Self::InvalidHeader => "invalid_payment_challenge_header",
             Self::Missing(X402Version::V1) => "missing_pinned_v1_challenge",
             Self::Missing(X402Version::V2) => "missing_pinned_v2_challenge",
         }
@@ -38,6 +45,8 @@ impl PinError {
         match self {
             Self::DuplicateHeaders => "the provider sent duplicate payment challenge headers",
             Self::ConflictingV1Offers => "the provider sent conflicting x402 version 1 offers",
+            Self::AmbiguousJson => "the provider sent an ambiguous payment challenge",
+            Self::InvalidHeader => "the provider sent an invalid payment challenge header",
             Self::Missing(X402Version::V1) => {
                 "the provider did not send the configured x402 version 1 challenge"
             }
@@ -96,62 +105,112 @@ pub(crate) async fn bound_challenge(
     .await
     .context("payment challenge rejected before signing")?;
     let headers = envelope.headers_mut().expect("valid status");
-    if let Some(version) = version {
-        select_version(headers, &mut body, version)?;
-    } else if !headers.contains_key(HEADER)
-        && let Some(challenge) = v1_body(&body)
-    {
-        // Managed admission and qualification read the normalized header.
-        set_header(headers, challenge)?;
-    }
-    Ok(envelope.body(body)?.into())
-}
-
-fn select_version(headers: &mut HeaderMap, body: &mut Vec<u8>, version: X402Version) -> Result<()> {
     ensure!(
         headers.get_all(HEADER).iter().count() <= 1,
         PinError::DuplicateHeaders,
     );
-    let header: Option<Value> = headers
+    let header = headers
         .get(HEADER)
         .and_then(|value| STANDARD.decode(value.as_bytes()).ok())
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-    match version {
-        X402Version::V1 => {
-            let header = header.filter(|value| value["x402Version"] == 1);
-            let body = v1_body(body);
-            if let (Some(header), Some(body)) = (&header, &body) {
-                ensure!(
-                    header["accepts"] == body["accepts"],
-                    PinError::ConflictingV1Offers,
-                );
-            }
-            let challenge = header.or(body).context(PinError::Missing(version))?;
-            set_header(headers, challenge)?;
-        }
-        X402Version::V2 => {
-            ensure!(
-                header.is_some_and(|value| value["x402Version"] == 2),
-                PinError::Missing(version),
-            );
-            // The static SDK otherwise falls back to a v1 body if its typed
-            // v2 deserialization fails. This buffered challenge is for signing.
+        .map(|bytes| payment_json(&bytes))
+        .transpose()?
+        .flatten();
+    if version == Some(X402Version::V2) {
+        ensure!(
+            header.is_some_and(|value| value["x402Version"] == 2),
+            PinError::Missing(X402Version::V2),
+        );
+        body.clear();
+    } else if version.is_none()
+        && headers.contains_key(HEADER)
+        && header
+            .as_ref()
+            .is_none_or(|value| value["x402Version"] != 1)
+    {
+        // A non-v1 header governs unpinned negotiation; clear the body so the
+        // static SDK cannot fall back from a malformed v2 header to a v1 body.
+        ensure!(header.is_some(), PinError::InvalidHeader);
+        body.clear();
+    } else {
+        let legacy = payment_json(&body)?.filter(|value| value["x402Version"] == 1);
+        if legacy.is_none() {
             body.clear();
         }
+        let v1_header = header.as_ref().filter(|value| value["x402Version"] == 1);
+        if let (Some(header), Some(body)) = (v1_header, &legacy) {
+            ensure!(
+                header["accepts"] == body["accepts"],
+                PinError::ConflictingV1Offers
+            );
+        }
+        if version == Some(X402Version::V1) {
+            let challenge = v1_header
+                .or(legacy.as_ref())
+                .context(PinError::Missing(X402Version::V1))?;
+            set_header(headers, challenge)?;
+        } else if !headers.contains_key(HEADER)
+            && let Some(challenge) = legacy
+        {
+            set_header(headers, &challenge)?;
+        }
+    }
+    Ok(envelope.body(body)?.into())
+}
+
+// Preserve unrecognized seller metadata, but never let a map overwrite a
+// signing or retry decision, including fields nested in accepts and extra.
+pub(crate) fn payment_json(bytes: &[u8]) -> Result<Option<Value>> {
+    if !bytes.trim_ascii_start().starts_with(b"{") {
+        return Ok(None);
+    }
+    match crate::strict_json::challenge(bytes) {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.is_data() => Err(PinError::AmbiguousJson.into()),
+        // A provider may wrap a header challenge in a non-JSON response.
+        Err(_) => Ok(None),
+    }
+}
+
+pub(crate) fn truncate_description(resource: &mut Value) {
+    if let Some(desc) = resource.get_mut("description")
+        && let Some(text) = desc.as_str()
+        && text.chars().count() > 500
+    {
+        tracing::debug!(
+            limit_chars = 500,
+            "x402 challenge description truncated for facilitator protocol compatibility"
+        );
+        *desc = Value::String(text.chars().take(500).collect());
+    }
+}
+
+pub(super) fn sanitize_challenge(response: &mut reqwest::Response) -> Result<()> {
+    let Some(header) = response.headers().get(HEADER) else {
+        return Ok(());
+    };
+    let bytes = STANDARD.decode(header.as_bytes())?;
+    let mut challenge: BTreeMap<String, Box<RawValue>> = crate::strict_json::raw(&bytes)?;
+    if challenge.get("x402Version").is_some_and(|v| v.get() == "1") {
+        let mut envelope = axum::http::Response::builder().status(response.status());
+        *envelope.headers_mut().expect("valid status") = response.headers().clone();
+        *response = envelope.body(bytes)?.into();
+    } else if let Some(raw) = challenge.get_mut("resource") {
+        let mut resource: Value = crate::strict_json::from_str(raw.get())?;
+        truncate_description(&mut resource);
+        *raw = serde_json::value::to_raw_value(&resource)?;
+        set_header(response.headers_mut(), &challenge)?;
     }
     Ok(())
 }
 
-fn v1_body(body: &[u8]) -> Option<Value> {
-    serde_json::from_slice::<Value>(body)
-        .ok()
-        .filter(|challenge| challenge["x402Version"] == 1)
+pub(crate) fn decode_payment_header(raw: &[u8]) -> Option<Value> {
+    payment_json(&STANDARD.decode(raw).ok()?).ok().flatten()
 }
 
-fn set_header(headers: &mut HeaderMap, challenge: Value) -> Result<()> {
+fn set_header(headers: &mut HeaderMap, challenge: &impl serde::Serialize) -> Result<()> {
     headers.insert(
         HEADER,
-        STANDARD.encode(serde_json::to_vec(&challenge)?).parse()?,
+        STANDARD.encode(serde_json::to_vec(challenge)?).parse()?,
     );
     Ok(())
 }

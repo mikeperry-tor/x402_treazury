@@ -98,15 +98,58 @@ async fn static_payer_bounds_all_registered_schemes_and_preserves_original_offer
 }
 
 #[tokio::test]
+async fn static_exact_skips_invalid_usdc_domains_before_signing() {
+    let payer = Payer::new(&format!("{:064x}", 91), SpendPolicy { max_atomic: None }).unwrap();
+    for version in [1, 2] {
+        let valid = offer(version, "exact", 60);
+        let mut invalid = Vec::new();
+        for (field, value) in [("name", "USDC Coin"), ("version", "1")] {
+            let mut wrong = valid.clone();
+            wrong["extra"][field] = value.into();
+            if version == 1 {
+                wrong["extra"]["assetTransferMethod"] = "permit2".into();
+            }
+            invalid.push(wrong);
+        }
+        let mut missing = valid.clone();
+        missing.as_object_mut().unwrap().remove("extra");
+        invalid.push(missing);
+        let headers = |offers| {
+            payer
+                .client
+                .make_payment_headers(response(version, &challenge(version, offers)))
+        };
+        assert!(headers(invalid.clone()).await.is_err());
+        invalid.push(valid);
+        let signed = headers(invalid).await.unwrap();
+        let key = if version == 1 {
+            "x-payment"
+        } else {
+            "payment-signature"
+        };
+        let payload: Value =
+            serde_json::from_slice(&STANDARD.decode(signed[key].as_bytes()).unwrap()).unwrap();
+        assert_eq!(
+            crate::test_signatures::recover_exact(&payload).to_string(),
+            payer.address
+        );
+    }
+}
+
+#[tokio::test]
 async fn static_offer_keeps_opaque_numbers_exactly() {
     let payer = Payer::new(&format!("{:064x}", 91), SpendPolicy { max_atomic: None }).unwrap();
-    let original = offer(2, "exact", 3600).to_string().replace(
+    let mut raw = offer(2, "exact", 3600);
+    raw["extra"]["annotation"] = raw["unknown"]["nested"].clone();
+    raw["outputSchema"] = raw["unknown"].clone();
+    let original = raw.to_string().replace(
         "[\"original\",42]",
         "[\"original\",18446744073709551617,1e400]",
     );
     assert!(original.contains("1e400"));
     let challenge = format!(
-        r#"{{"x402Version":2,"resource":{{"url":"https://example.com/pay"}},"accepts":[{original}]}}"#
+        r#"{{"x402Version":2,"resource":{{"url":"https://example.com/pay","description":"{}"}},"accepts":[{original}]}}"#,
+        "x".repeat(501)
     );
     let response = reqwest::Response::from(
         axum::http::Response::builder()
@@ -115,6 +158,10 @@ async fn static_offer_keeps_opaque_numbers_exactly() {
             .body(Vec::<u8>::new())
             .unwrap(),
     );
+    let mut response = crate::payment::bound_challenge(response, 4096, None)
+        .await
+        .unwrap();
+    crate::payment::sanitize_challenge(&mut response).unwrap();
     let headers = payer.client.make_payment_headers(response).await.unwrap();
     let payload: BTreeMap<String, Box<RawValue>> = serde_json::from_slice(
         &STANDARD
@@ -124,12 +171,59 @@ async fn static_offer_keeps_opaque_numbers_exactly() {
     .unwrap();
     assert_eq!(payload["accepted"].get(), original);
     let signed: Value = serde_json::from_str(payload["payload"].get()).unwrap();
+    let resource: Value = serde_json::from_str(payload["resource"].get()).unwrap();
+    assert_eq!(resource["description"], "x".repeat(500));
+    assert_eq!(
+        crate::test_signatures::recover_exact(&serde_json::json!({"payload":signed})).to_string(),
+        payer.address
+    );
     let before: u64 = signed["authorization"]["validBefore"]
         .as_str()
         .unwrap()
         .parse()
         .unwrap();
     assert!(before <= now() + MAX_AUTHORITY_SECONDS);
+}
+
+#[tokio::test]
+async fn static_exact_rejects_unknown_methods_even_with_wide_metadata() {
+    let payer = Payer::new(&format!("{:064x}", 91), SpendPolicy { max_atomic: None }).unwrap();
+    for (method, expected) in [
+        ("1e400", None),
+        ("null", None),
+        (r#""future""#, None),
+        (r#""eip3009""#, Some("authorization")),
+        (r#""permit2""#, Some("permit2Authorization")),
+    ] {
+        let mut raw = offer(2, "exact", 60);
+        raw["extra"]["assetTransferMethod"] = "METHOD".into();
+        raw["extra"]["info"] = "WIDE".into();
+        let body = challenge(2, vec![raw])
+            .to_string()
+            .replace(r#""METHOD""#, method)
+            .replace(r#""WIDE""#, "1e400");
+        let response = axum::http::Response::builder()
+            .status(402)
+            .header("payment-required", STANDARD.encode(body))
+            .body(Vec::<u8>::new())
+            .unwrap()
+            .into();
+        let mut response = crate::payment::bound_challenge(response, 4096, None)
+            .await
+            .unwrap();
+        crate::payment::sanitize_challenge(&mut response).unwrap();
+        let result = payer.client.make_payment_headers(response).await;
+        let Some(field) = expected else {
+            assert!(result.is_err(), "{method}");
+            continue;
+        };
+        let signed = STANDARD
+            .decode(result.unwrap()["payment-signature"].as_bytes())
+            .unwrap();
+        let fields: BTreeMap<String, &RawValue> = serde_json::from_slice(&signed).unwrap();
+        let payload: Value = serde_json::from_str(fields["payload"].get()).unwrap();
+        assert!(payload[field].is_object(), "{method}");
+    }
 }
 
 #[tokio::test]

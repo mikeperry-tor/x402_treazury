@@ -159,7 +159,7 @@ fn row_document(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Strin
     )
 }
 fn bounded(text: String) -> Result<Value> {
-    Ok(serde_json::from_str(&text)?)
+    Ok(crate::strict_json::from_str(&text)?)
 }
 fn connection(binding: &Binding) -> Result<Connection> {
     let readonly = sqlite::open_readonly(&binding.registry, StrictPrivateDir)?;
@@ -278,7 +278,7 @@ pub fn managed_permits() -> Option<Arc<dyn crate::rotation::restriction::Funding
 
 fn install_mode(path: &Path, config: &Path, managed: bool) -> Result<()> {
     let file = crate::private_fs::open_file(path, false)?;
-    let binding: Binding = serde_json::from_slice(&read_document(file, path, LIMIT)?)?;
+    let binding: Binding = crate::strict_json::from_slice(&read_document(file, path, LIMIT)?)?;
     ensure!(
         binding.version == 1 && identifier(&binding.run) && identifier(&binding.session),
         "invalid qualification binding"

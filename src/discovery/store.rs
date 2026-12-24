@@ -4,6 +4,7 @@ use crate::private_fs::sqlite::{self, ParentPolicy::*};
 use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
 use std::{
+    collections::BTreeMap,
     fs::File,
     path::{Path, PathBuf},
 };
@@ -148,7 +149,7 @@ impl Store {
     fn read(db: &Connection) -> Result<State> {
         let data = read_document(db, MAX_REGISTRY_STATE_BYTES)?;
         let state: State = data
-            .map(|s| serde_json::from_str(&s).context("corrupt source registry"))
+            .map(|s| crate::strict_json::from_str(&s).context("corrupt source registry"))
             .unwrap_or_else(|| Ok(State::default()))?;
         for (id, r) in &state.records {
             validate_saved_record(id, r)?;
@@ -236,17 +237,17 @@ fn inspect_connection(db: &Connection, max_bytes: usize) -> Result<serde_json::V
     struct Snapshot<'a> {
         generation: u64,
         #[serde(borrow)]
-        records: std::collections::BTreeMap<String, &'a serde_json::value::RawValue>,
+        records: BTreeMap<String, &'a serde_json::value::RawValue>,
     }
     let state: Snapshot<'_> = data
         .as_deref()
-        .map(|s| serde_json::from_str(s).map_err(anyhow::Error::from))
+        .map(|s| crate::strict_json::from_str(s).map_err(anyhow::Error::from))
         .transpose()?
         .unwrap_or_default();
     let mut sources = Vec::new();
     for (id, raw) in state.records {
         // Keep unknown settings opaque and omit untrusted document and error text.
-        let source = match serde_json::from_str::<Record>(raw.get()) {
+        let source = match crate::strict_json::from_str::<Record>(raw.get()) {
             Ok(record) if validate_saved_record(&id, &record).is_ok() => inspect_source(&record),
             _ => serde_json::json!({
                 "id": uuid::Uuid::parse_str(&id).ok().map(|_| id),
@@ -448,6 +449,27 @@ mod tests {
                 assert!(read_document(&db, text.len() - 1).is_err());
             }
         }
+    }
+
+    #[test]
+    fn nested_duplicate_settings_block_registry_admission_and_inspection() {
+        let directory = crate::private_fs::tempdir().unwrap();
+        let path = directory.path().join("registry.sqlite");
+        let store = Store::open(&path, &[]).unwrap();
+        let saved = record(1, "saved", &json!({}));
+        let text = serde_json::to_string(&State {
+            generation: 1,
+            records: [(saved.id.clone(), saved)].into_iter().collect(),
+        })
+        .unwrap()
+        .replace(r#""candidate":{"#, r#""candidate":{"name":"other","#);
+        store
+            .db
+            .execute("INSERT INTO snapshot VALUES(1,?1)", [&text])
+            .unwrap();
+        drop(store);
+        assert!(inspect(&path).is_err());
+        assert!(Store::open(&path, &[]).is_err());
     }
 
     #[test]

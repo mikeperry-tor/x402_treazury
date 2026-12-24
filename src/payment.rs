@@ -5,6 +5,7 @@ use crate::payment::signer::EvmSigner;
 use crate::rotation::error::WalletSignerFailure;
 use alloy_primitives::U256;
 use anyhow::{Context, Result, ensure};
+#[cfg(test)]
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
 use std::sync::Arc;
@@ -16,7 +17,9 @@ use x402_types::scheme::client::{PaymentCandidate, PaymentSelector};
 mod bootstrap_tests;
 mod challenge;
 pub use challenge::X402Version;
-pub(crate) use challenge::{PinError, bound_challenge};
+use challenge::sanitize_challenge;
+pub(crate) use challenge::{PinError, bound_challenge, decode_payment_header};
+pub(crate) use challenge::{payment_json, truncate_description};
 #[cfg(test)]
 mod challenge_tests;
 mod document_identity;
@@ -1252,7 +1255,7 @@ impl PaidClient {
         diagnostics::stage("response_body");
         let status = response.status();
         let facts = ResponseFacts {
-            unsigned_target: unsigned_promotion.is_some(),
+            unsigned_target: !self.relay_call && unsigned_promotion.is_some(),
             ..ResponseFacts::provider(status)
         };
         let result = self
@@ -1296,7 +1299,13 @@ impl PaidClient {
         }
         // An earlier signed wallet remains chargeable, even on a later wallet's
         // unsigned failure. Qualification's unsigned-only mode grants no fee.
-        if unsigned_only || progress.possible() {
+        // A transport failure while reading the final origin challenge does
+        // not authorize a relay fee, even after unsigned Tor retries.
+        if unsigned_only
+            || progress.possible()
+            || ResponseFacts::from_error(&failure.error)
+                .is_some_and(|facts| facts.provider == Some(reqwest::StatusCode::PAYMENT_REQUIRED))
+        {
             return Err(failure.error);
         }
         crate::discovery_relay::api::fallback(
@@ -1482,11 +1491,11 @@ impl PaidClient {
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .map(|v| v.split(';').next().unwrap().trim().to_ascii_lowercase());
-        let detail = response
-            .headers()
-            .get("payment-required")
-            .and_then(|h| STANDARD.decode(h.as_bytes()).ok())
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        let mut challenges = response.headers().get_all("payment-required").iter();
+        let detail = challenges
+            .next()
+            .filter(|_| challenges.next().is_none())
+            .and_then(|h| decode_payment_header(h.as_bytes()))
             .and_then(|v| v.get("error").cloned());
         let facts = ResponseFacts {
             insufficient_funds: status == reqwest::StatusCode::PAYMENT_REQUIRED
@@ -1717,33 +1726,6 @@ fn reserve_runtime_headers(request: &mut reqwest::Request, padding: Option<&str>
         .map_err(crate::catalog::headers::capacity_error)
 }
 
-fn sanitize_challenge(response: &mut reqwest::Response) -> Result<()> {
-    if let Some(header) = response.headers().get("payment-required") {
-        let mut challenge: Value = serde_json::from_slice(&STANDARD.decode(header.as_bytes())?)?;
-        if let Some(desc) = challenge.pointer_mut("/resource/description")
-            && let Some(text) = desc.as_str()
-        {
-            if text.chars().count() > 500 {
-                tracing::debug!(
-                    limit_chars = 500,
-                    "x402 challenge description truncated for facilitator protocol compatibility"
-                );
-            }
-            *desc = Value::String(text.chars().take(500).collect());
-        }
-        let encoded = serde_json::to_vec(&challenge)?;
-        response
-            .headers_mut()
-            .insert("payment-required", STANDARD.encode(&encoded).parse()?);
-        if challenge["x402Version"] == 1 {
-            let mut envelope = axum::http::Response::builder().status(response.status());
-            *envelope.headers_mut().expect("valid status") = response.headers().clone();
-            *response = envelope.body(encoded)?.into();
-        }
-    }
-    Ok(())
-}
-
 /// Structured forms emitted by the pinned x402 HTTP resource server. Call only
 /// after this payer's signed dispatch; an unsigned challenge never earns retry.
 fn insufficient_funds(headers: &reqwest::header::HeaderMap) -> bool {
@@ -1759,9 +1741,7 @@ fn insufficient_funds(headers: &reqwest::header::HeaderMap) -> bool {
     {
         return false;
     }
-    let decoded = |name: &str| -> Option<serde_json::Value> {
-        serde_json::from_slice(&STANDARD.decode(headers.get(name)?.as_bytes()).ok()?).ok()
-    };
+    let decoded = |name: &str| decode_payment_header(headers.get(name)?.as_bytes());
     // A receipt describes settlement of this signed attempt. A simultaneous
     // challenge cannot override success, another failure or an unreadable receipt.
     if let Some(name) = receipts

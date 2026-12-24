@@ -420,9 +420,13 @@ groups).
   `errorReason`). Each attempt uses that wallet's own transport and fresh
   challenge; all prior signed authorizations remain potentially chargeable.
   Settlement receipts (`PAYMENT-RESPONSE` and `X-PAYMENT-RESPONSE`) take
-  precedence over simultaneous challenges, and duplicate protocol headers never
-  permit a retry. Other HTTP errors, transport errors, malformed replies, and
+  precedence over simultaneous challenges. The client does not retry if a
+  protocol header or a JSON field used for this decision appears twice.
+  Other HTTP errors, transport errors, malformed replies, and
   successful responses never trigger another wallet attempt.
+- **Upstream JSON:** Base RPC and NEAR Intents responses with duplicate
+  object keys or numbers that lose precision on decoding cannot supply
+  balance evidence, quote terms, or bridge minimums.
 - **Canonical Base proofs (`rotation/base.rs`):** Verify chain ID, the
   provider's `finalized` anchor (no separate depth setting), block-pinned USDC
   balances, and EIP-3009 nonce usage. Used nonces or confirmed-chain-time

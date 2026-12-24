@@ -189,8 +189,8 @@ recovery semantics remain unverified.
 
 `api.x402node.dev` has no enabled provider definition. Its Base USDC challenge
 sets the EIP-712 domain name to `"USDC Coin"` instead of the contract's
-`"USD Coin"`, causing EIP-3009 validation to fail with `payment rejected`, and
-its pay-to wallet (`0x4466d4A84b7c49a6A094ec6eef4a0712D6dd125e`) shows no
+`"USD Coin"`. Both payers skip this offer before signing.
+Its pay-to wallet (`0x4466d4A84b7c49a6A094ec6eef4a0712D6dd125e`) shows no
 recent incoming USDC transfers. Its working domains are also covered more
 cheaply by APEX, 2s, Otto, and OpenWeb Ninja; revisit only if payment
 settlement is fixed.

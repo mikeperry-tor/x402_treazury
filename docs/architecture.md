@@ -21,6 +21,7 @@ across these modules:
 | `src/catalog_state.rs` | Owns live source snapshots, runtime publication, tool-name ambiguity suppression, and on-demand search cursors. |
 | `src/catalog_refresh.rs`, `src/discovery/refresh.rs` | Coalesces automatic catalog refreshes triggered by final unsigned HTTP `404`, `405`, or `410` responses for static and dynamic sources. |
 | `src/payment.rs` | Handles x402 challenges, payment caps, wallet selection, EIP-3009 and Permit2 signing, recognized insufficient-funds wallet traversal, and optional HTTP/2 cover traffic. |
+| `src/strict_json.rs` | Checks decoded object keys and numeric precision before routing, payment, registry, and qualification decisions. Raw offer fields retain their original bytes. |
 | `src/http_cache.rs` | Implements the private owner-only SQLite discovery cache (`http-cache/discovery-v1.sqlite`) for remote catalogs, external pricing, and observed offers. |
 | `src/discovery_relay.rs` | Executes ordered paid relay fallback for catalogs, help documents, directory searches, and opt-in API requests. |
 | `src/providers.rs` | Embeds bundled provider metadata, curated schemas, and offline search support. |
@@ -335,9 +336,14 @@ canonical Base mainnet USDC (`0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`).
 
 - **Supported schemes and mechanism selectors:** Static profiles support x402
   v1 and v2 `exact` and v2 `upto` (Permit2 `upto` requires an externally
-  provisioned allowance and never auto-approves one). Managed profiles support
+  provisioned allowance and never auto-approves one). Static v2 `exact`
+  requires `extra.assetTransferMethod` to be absent, `"eip3009"`, or
+  `"permit2"`. Managed profiles support
   v1 and v2 `exact` EIP-3009 only, requiring v2 `extra.assetTransferMethod` to
   be absent or `"eip3009"` (rejecting Permit2 and unknown transfer selectors).
+- **USDC domain.** Both payers skip EIP-3009 offers unless `extra.name` is
+  `"USD Coin"` and `extra.version` is `"2"`. A later valid offer remains
+  eligible. Only v2 uses the transfer selector.
 - **Version selection:** An operator can pin the
   [provider payment version](configuration.md#provider-payment-version).
   The bounded unsigned challenge selects the envelope before either signer
@@ -350,8 +356,12 @@ canonical Base mainnet USDC (`0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`).
   payment; see
   [payment extension boundaries](../providers/CAVEATS.md#payment-extension-and-offer-boundaries).
 - **Opaque offer metadata and amount fields:** `accepts[].outputSchema` and
-  informational `extra` fields are treated as opaque metadata and echoed
-  unchanged without affecting payment authority. On v2 challenges, `amount`
+  informational `extra` fields do not affect payment authority.
+  [Version 1 negotiation](configuration.md#provider-payment-version)
+  compares decoded offers. Both payers preserve the original v2 offer
+  in `accepted`, including numeric annotations outside
+  the range of machine integers and floating-point numbers. Managed payment
+  journals hash that same offer. On v2 challenges, `amount`
   alone governs the atomic payment amount (any legacy `maxAmountRequired` is
   opaque); v1 challenges use `maxAmountRequired`. Per-payment
   `max_api_payment_usdc` is checked in exact atomic micro-USDC before signing,
