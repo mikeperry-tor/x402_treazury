@@ -187,8 +187,9 @@ target/release/examples/live_integration report --state-dir /private/state \
 ## Execution and existing-pool adoption
 
 `tests/live/live_integration.rs` plans offline, freezes complete catalogs
-(128 MiB capture cap; 16 MiB evidence cap), and supervises the pinned
-`x402_treazury` executable.
+(128 MiB capture cap), and supervises the pinned `x402_treazury` executable.
+Preparation rejects `result_bytes` or a frozen `deployment.toml` above
+the 16 MiB evidence limit before registering the run.
 
 - **Settlement observation:** MCP results leave settlement `PENDING`. The
   runner observes canonical Base `USED` or `EXPIRED_UNUSED` outcomes after

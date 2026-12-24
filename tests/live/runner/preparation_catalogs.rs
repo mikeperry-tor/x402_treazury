@@ -98,6 +98,11 @@ impl CatalogPins {
 }
 fn execution_contract(m: &Manifest, config: &Value, confined: bool) -> Result<()> {
     ensure!(
+        m.limits.result_bytes <= files::DOCUMENT_BYTES,
+        "runner result_bytes exceeds supported {}-byte evidence limit",
+        files::DOCUMENT_BYTES
+    );
+    ensure!(
         matches!(m.catalog.execution, CatalogMode::Frozen),
         "catalog runner requires frozen execution"
     );
@@ -333,6 +338,15 @@ async fn freeze_relays(
 pub async fn collect_catalogs(m: &Manifest, state: &Path) -> Result<(Plan, Pins)> {
     collect_catalogs_confined(m, collect(m, state).await?, None, CancellationToken::new()).await
 }
+fn publish_artifact(directory: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    let path = directory.join(name);
+    if name == "deployment.toml" {
+        files::publish(&path, bytes)
+    } else {
+        files::publish_catalog(&path, bytes)
+    }
+}
+
 pub async fn collect_catalogs_confined(
     m: &Manifest,
     inputs: super::Inputs,
@@ -372,7 +386,7 @@ pub async fn collect_catalogs_confined(
     }
     let mut artifacts = BTreeMap::new();
     let mut save = |name: String, bytes: &[u8]| -> Result<()> {
-        files::publish_catalog(&directory.join(&name), bytes)?;
+        publish_artifact(&directory, &name, bytes)?;
         artifacts.insert(name, files::hash(bytes));
         Ok(())
     };
@@ -521,6 +535,27 @@ mod execution_contract_tests {
             "servers":{"main":disabled,"other":disabled}
         });
         (m, config)
+    }
+
+    #[test]
+    fn preparation_respects_execution_document_limit() {
+        let (mut m, config) = inputs(true);
+        m.limits.result_bytes = files::DOCUMENT_BYTES;
+        execution_contract(&m, &config, false).unwrap();
+        m.limits.result_bytes += 1;
+        assert!(execution_contract(&m, &config, false).is_err());
+    }
+
+    #[test]
+    fn frozen_deployment_uses_the_execution_document_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("artifacts");
+        files::create_dir(&dir).unwrap();
+        let bytes = vec![b' '; files::DOCUMENT_BYTES + 1];
+        assert!(publish_artifact(&dir, "deployment.toml", &bytes).is_err());
+        assert!(!dir.join("deployment.toml").exists());
+        publish_artifact(&dir, "deployment.toml", &bytes[1..]).unwrap();
+        publish_artifact(&dir, "snapshot.json", &bytes).unwrap();
     }
 
     #[test]

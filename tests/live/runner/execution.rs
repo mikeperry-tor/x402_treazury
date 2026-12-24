@@ -79,26 +79,6 @@ async fn run_inner(
             "confinement profile differs from preparation"
         );
     }
-    ensure!(
-        manifest.limits.result_bytes <= files::DOCUMENT_BYTES,
-        "runner result_bytes exceeds supported {}-byte evidence limit; lower it explicitly",
-        files::DOCUMENT_BYTES
-    );
-    ensure!(
-        manifest.phases.iter().all(|p| matches!(
-            p.scenario,
-            Scenario::Unsigned {}
-                | Scenario::Smoke {}
-                | Scenario::ProviderSweep {}
-                | Scenario::Reliability { .. }
-                | Scenario::Concurrency { .. }
-                | Scenario::TorOutage { .. }
-                | Scenario::Rotation { .. }
-                | Scenario::RefillService { .. }
-                | Scenario::Lifecycle { .. }
-        )),
-        "this runner does not yet implement the requested scenario assertions"
-    );
     let inspection = crate::resumption::inspect(
         &manifest,
         &registry.report(Some(run), now()?)?,
