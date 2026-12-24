@@ -83,7 +83,7 @@ pub fn open_file(path: &Path, write: bool) -> Result<File> {
     }
 }
 
-pub(crate) fn validate_file(file: &File) -> Result<()> {
+pub fn validate_file(file: &File) -> Result<()> {
     validate_metadata(&file.metadata()?, false)?;
     #[cfg(target_os = "macos")]
     macos::validate_acl(file)?;

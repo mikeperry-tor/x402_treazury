@@ -127,6 +127,10 @@ target/release/examples/live_integration report \
 - **Exit codes:** `0` = qualified success, `2` = completed failures, `3` =
   incomplete work, `4` = safety, configuration, or process-evidence error.
 - **Execution safety:** Each batch reserves atomically before dispatch.
+  The runner rechecks prerequisites inside the reservation transaction,
+  including scenario results, validated skips and settlement evidence.
+  Settlement waits read case and payment records without rebuilding the
+  full report on every poll.
   Independent provider phases continue after normal provider failures, while
   unknown payment outcomes or missing safety evidence stop dependent work and
   retain charges. Each paid prerequisite must have a `USED` settlement
