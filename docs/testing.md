@@ -364,7 +364,7 @@ circuits. Current status across verification layers:
 
 | Scope | Status | Basis and limits |
 | --- | --- | --- |
-| Offline application suite (`make check`) | Qualified on macOS at `f61d93a7` with host Rust 1.100.1. Linux CI qualification covers earlier revisions. | The [ordered checks](#validation-order-and-continuation) covered unfunded fixtures, localhost sockets, synthetic-chain proving, and [lifecycle](../tests/LIFECYCLE.md). The [release toolchain](../scripts/rust-toolchain-pin.toml) was not used. |
+| Offline application suite (`make check`) | Qualified on macOS at `eaec2638` with host Rust 1.100.1. Linux CI qualification covers earlier revisions. | The [ordered checks](#validation-order-and-continuation) covered unfunded fixtures, localhost sockets, synthetic-chain proving, and [lifecycle](../tests/LIFECYCLE.md). The [release toolchain](../scripts/rust-toolchain-pin.toml) was not used. |
 | Docker Zcash consensus (`zcash-regtest`) | Opt-in; NU6.3 images predate v8 SDK | Temporary Zebra and Zaino regtest containers (`tests/REGTEST.md`); requires requalification on v8 SDK. |
 | Live Tor circuit isolation and confinement | Qualified on macOS (`scripts/qualify_tor.py`) | Verified on macOS 26.6.2 with Tor 0.4.9.13 using dummy identities and `zec.rocks` reads (`tests/TOR.md`); Linux namespace confinement remains separate. |
 | Reproducible release builds | Qualified on prior 1.99.0 profile; 1.99.1 pending | Same-host network-denied two-build comparison on Apple Silicon macOS (`docs/reproducible-builds.md`). |
@@ -377,6 +377,10 @@ circuits. Current status across verification layers:
 Registry schema 2, refill checkpoint evidence, and Tor archive rejection
 are covered by offline fixtures. See [retained observations](../tests/live/INTEGRATION_REFERENCE.md#pricing-and-retained-observations)
 for historical readers. These checks do not qualify a funded run.
+
+Before qualifying a run, review the
+[launch hazard for scoped Tor audits](../tests/live/INTEGRATION_REFERENCE.md#offline-tor-re-audit)
+and the [deferred launch design](plans/deferred/session_launch_handoff.md).
 
 ## Live runner regression map
 
