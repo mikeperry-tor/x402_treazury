@@ -278,7 +278,9 @@ make test CARGO_ARGS='--test integration_preparation'
 
 `plan` uses `Deployment::qualification_inputs` offline (no catalogs, keys, wallet state,
 or Tor). Concurrency assertions require overlapping MCP and application
-intervals in one session and reviewed wallet bindings. For paid cases,
+intervals in one session and reviewed wallet bindings. Before a retry,
+payment admission, challenge or help observation, the child requires one
+unambiguous stored claim matching the case it accepted. For paid cases,
 the Store records ownership and advisory balance evidence in the admission
 transaction. Ownership version 1 identifies the payer role and reserve
 claim. Balance schema 3 records an optional `estimate_atomic`. Legacy schema
