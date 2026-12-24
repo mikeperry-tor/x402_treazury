@@ -104,6 +104,13 @@ signed-byte journal with managed funding.
   exceeds the cap with the minimum fee leaves a saved rejection without a
   deposit quote or spending authority. Status and identical retries report
   the rejection. Applies only to direct sends, never managed funding.
+  A native retry can supply authority only for a fresh reservation with
+  no prior source work. It cannot replace a missing accepted cap with the
+  current listener policy.
+  A missing or malformed debit field in saved authority blocks preparation
+  and submission. An explicit null records an uncapped send. The retired
+  fee field adds no limit. Signed transactions remain available for chain
+  reconciliation even when the saved authority is unreadable.
 - **Non-executable previews (`swap_preview`):** Request advisory Ironwood
   spendability and ZIP-317 fee via the treasury actor using an unsigned
   proposal (for foreign sends, an internal transparent-output shape and an
