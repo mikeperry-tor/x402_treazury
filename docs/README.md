@@ -52,7 +52,6 @@ requires explicit design decisions, including
 [artifact storage](plans/artifact_storage.md),
 [complexity analyzer update](plans/complexity_analyzer_update.md),
 [custom pricing adapters](plans/custom-pricing-adapters.md),
-[dead code and compatibility pruning](plans/deadcode_pruning.md),
 [discovery improvements](plans/discovery_improvements.md),
 [OpenAPI authentication](plans/openapi_authentication.md),
 [portability assessments](plans/portability_fixes.md),

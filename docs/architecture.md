@@ -359,9 +359,10 @@ canonical Base mainnet USDC (`0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`).
   payment; see
   [payment extension boundaries](../providers/CAVEATS.md#payment-extension-and-offer-boundaries).
 - **Opaque offer metadata and amount fields:** `accepts[].outputSchema` and
-  informational `extra` fields are treated as opaque metadata and echoed
-  unchanged without affecting payment authority. Both payers preserve the
-  original v2 offer in `accepted`, including numeric annotations outside
+  informational `extra` fields do not affect payment authority.
+  [Version 1 negotiation](configuration.md#provider-payment-version)
+  compares decoded offers. Both payers preserve the original v2 offer
+  in `accepted`, including numeric annotations outside
   the range of machine integers and floating-point numbers. Managed payment
   journals hash that same offer. On v2 challenges, `amount`
   alone governs the atomic payment amount (any legacy `maxAmountRequired` is
