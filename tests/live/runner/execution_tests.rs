@@ -1077,3 +1077,46 @@ fn absolute_expiry_preserves_fractional_seconds_and_caps_distant_windows() {
     assert_eq!(remaining_budget(wall, 100, 60), Duration::ZERO);
     assert_eq!(remaining_budget(wall, u64::MAX, 60), Duration::from_secs(60));
 }
+
+#[tokio::test]
+async fn malformed_mcp_boolean_stays_out_of_diagnostics_and_reports() {
+    const MARKER: &str = "REJECTED_MCP_BOOLEAN";
+    let mut f = Fixture::new(Failure::None);
+    let run = &f.manifest.run_id;
+    f.registry
+        .reserve_batch(run, "batch", &["d0".into()], now().unwrap())
+        .unwrap();
+    f.registry.dispatching(run, "d0").unwrap();
+    let app = axum::Router::new().route(
+        "/mcp",
+        axum::routing::post(|| async {
+            axum::Json(json!({"jsonrpc":"2.0","id":"d0","result":{"content":[],"isError":MARKER}}))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = mcp::Client {
+        http: NetworkContext::new(Default::default())
+            .unwrap()
+            .discovery(&endpoint, Duration::from_secs(2))
+            .unwrap(),
+        endpoint,
+        token: "fixture".into(),
+    };
+    let result = client.call("d0", "api_read", json!({}), 10000).await;
+    let error = result.as_ref().unwrap_err();
+    assert!(!format!("{error:#} {error:?}").contains(MARKER));
+    record_completion(
+        &mut f.registry,
+        &f.manifest,
+        ("d0".into(), result, Some(0), 1),
+    )
+    .unwrap();
+    let report = f.registry.report(Some(run), now().unwrap()).unwrap();
+    assert!(!report.to_string().contains(MARKER));
+    assert!(report["runtime_events"].as_array().unwrap().iter().any(|e|
+        e["kind"] == "mcp_failure" && e["detail"]["category"] == "mcp_request_failure"
+    ));
+    server.abort();
+}
