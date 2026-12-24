@@ -19,6 +19,7 @@ use x402_treazury::{
     build_identity::{self, BuildIdentity},
     catalog::Config,
     deployment::MetaConfig,
+    discovery_relay::Policy,
 };
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -35,7 +36,7 @@ impl CatalogPins {
             &pins.resolved_config,
             self.files.contains_key("client.sb"),
         )?;
-        let (snapshot, _) = self.verify_archive(m)?;
+        let (snapshot, _) = self.verify_catalogs(m, CaseUse::Execution)?;
         ensure!(
             files::hash_file(&m.binary)? == pins.binary_sha256,
             "prepared executable changed"
@@ -46,6 +47,9 @@ impl CatalogPins {
     /// Validate immutable retained evidence without granting permission to run a
     /// changed executable. Post-run observers may use a newer implementation.
     pub fn verify_archive(&self, m: &Manifest) -> Result<(Value, Value)> {
+        self.verify_catalogs(m, CaseUse::Archive)
+    }
+    fn verify_catalogs(&self, m: &Manifest, usage: CaseUse) -> Result<(Value, Value)> {
         files::directory(&self.directory)?;
         ensure!(
             self.directory == m.evidence_dir.join(&m.run_id),
@@ -75,9 +79,9 @@ impl CatalogPins {
             }
         }
         let snapshot = self.snapshot("snapshot.json")?;
-        validate_cases(m, &snapshot)?;
+        validate_cases(m, &snapshot, usage)?;
         let frozen = self.snapshot("frozen-snapshot.json")?;
-        validate_cases(m, &frozen)?;
+        validate_cases(m, &frozen, usage)?;
         ensure!(
             snapshot["inventory"] == frozen["inventory"],
             "frozen catalog inventory changed"
@@ -92,7 +96,41 @@ impl CatalogPins {
         x402_treazury::qualification::read_prepared(&self.directory.join(name), digest, limit)
     }
 }
+// Mirror rmcp's private host_is_allowed for the numeric HTTP URL used by
+// the runner. URL serialization omits port 80, even when explicitly set.
+fn validate_listener(listener: x402_treazury::deployment::ListenerConfig) -> Result<()> {
+    use axum::http::uri::Authority;
+    use rmcp::transport::streamable_http_server::StreamableHttpServerConfig;
+
+    let listen = listener.listen;
+    ensure!(
+        listen.ip().is_loopback() && listen.port() != 0,
+        "prepared listeners require fixed literal loopback addresses"
+    );
+    let hosts = listener
+        .allowed_hosts
+        .unwrap_or_else(|| StreamableHttpServerConfig::default().allowed_hosts);
+    let ip = listen.ip().to_string();
+    let port = (listen.port() != 80).then_some(listen.port());
+    ensure!(
+        listener.disable_host_check || hosts.is_empty() || hosts.iter().any(|entry| {
+            let Ok(authority) = entry.parse::<Authority>() else {
+                return entry == &ip;
+            };
+            authority.host().trim_matches(['[', ']']) == ip
+                && (authority.port_u16().is_none() || authority.port_u16() == port)
+        }),
+        "listener Host policy excludes the runner's numeric loopback address"
+    );
+    Ok(())
+}
+
 fn execution_contract(m: &Manifest, config: &Value, confined: bool) -> Result<()> {
+    ensure!(
+        m.limits.result_bytes <= files::DOCUMENT_BYTES,
+        "runner result_bytes exceeds supported {}-byte evidence limit",
+        files::DOCUMENT_BYTES
+    );
     ensure!(
         matches!(m.catalog.execution, CatalogMode::Frozen),
         "catalog runner requires frozen execution"
@@ -120,15 +158,26 @@ fn execution_contract(m: &Manifest, config: &Value, confined: bool) -> Result<()
         managed || (m.cases.iter().all(|c| c.unsigned) && config["funding"]["auto_fund"] != true),
         "unsigned preparation refuses payments/automatic funding"
     );
-    ensure!(
-        config["servers"]
-            .as_object()
-            .context("missing servers")?
-            .values()
-            .all(|server| ["provider_management_local", "provider_management_remote", "raw_url_calls"].iter().all(|field| server[*field] != true)),
-        "qualification refuses provider management and raw URL calls"
-    );
+    let servers = config["servers"].as_object().context("missing servers")?;
+    for server in servers.values() {
+        ensure!(
+            server["swap_control"].is_null(),
+            "omit swap_control from qualification listeners"
+        );
+        ensure!(
+            server["provider_management_local"] != true
+                && server["provider_management_remote"] != true
+                && server["raw_url_calls"] != true,
+            "qualification refuses provider management and raw URL calls"
+        );
+        validate_listener(x402_treazury::deployment::ListenerConfig::deserialize(server)?)?;
+    }
     if managed {
+        let relay = Option::<Policy>::deserialize(&config["relay_fallback"])?;
+        ensure!(
+            !relay.is_some_and(|p| p.provider_metadata && p.has_method("GET")),
+            "managed qualification with GET relays requires relay_fallback.provider_metadata=false"
+        );
         ensure!(
             m.limits.new_funding_jobs == 0 || config["funding"]["auto_fund"] == true,
             "positive funding plan requires auto_fund=true"
@@ -169,7 +218,12 @@ fn verify_build(build: &BuildIdentity, pins: &Pins) -> Result<()> {
     );
     Ok(())
 }
-fn validate_cases(m: &Manifest, snapshot: &Value) -> Result<()> {
+#[derive(Clone, Copy)]
+enum CaseUse {
+    Execution,
+    Archive,
+}
+fn validate_cases(m: &Manifest, snapshot: &Value, usage: CaseUse) -> Result<()> {
     if snapshot.get("catalog_stages").is_some() {
         let sources = snapshot["sources"]
             .as_object()
@@ -208,6 +262,9 @@ fn validate_cases(m: &Manifest, snapshot: &Value) -> Result<()> {
             &Value::Object(case.arguments.clone()),
         )
         .with_context(|| format!("case {} arguments cannot be certified", case.id))?;
+        if matches!(usage, CaseUse::Execution) && tool["help_url"].is_string() {
+            ensure!(case.unsigned, "case {} must request help unsigned", case.id);
+        }
         if case.help_cache.is_some() {
             ensure!(
                 case.unsigned && tool["help_url"].as_str().is_some(),
@@ -311,6 +368,15 @@ async fn freeze_relays(
 pub async fn collect_catalogs(m: &Manifest, state: &Path) -> Result<(Plan, Pins)> {
     collect_catalogs_confined(m, collect(m, state).await?, None, CancellationToken::new()).await
 }
+fn publish_artifact(directory: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    let path = directory.join(name);
+    if name == "deployment.toml" {
+        files::publish(&path, bytes)
+    } else {
+        files::publish_catalog(&path, bytes)
+    }
+}
+
 pub async fn collect_catalogs_confined(
     m: &Manifest,
     inputs: super::Inputs,
@@ -350,7 +416,7 @@ pub async fn collect_catalogs_confined(
     }
     let mut artifacts = BTreeMap::new();
     let mut save = |name: String, bytes: &[u8]| -> Result<()> {
-        files::publish_catalog(&directory.join(&name), bytes)?;
+        publish_artifact(&directory, &name, bytes)?;
         artifacts.insert(name, files::hash(bytes));
         Ok(())
     };
@@ -377,18 +443,12 @@ pub async fn collect_catalogs_confined(
     )
     .await?;
     let snapshot: Value = serde_json::from_slice(&bytes)?;
-    validate_cases(m, &snapshot)?;
+    validate_cases(m, &snapshot, CaseUse::Execution)?;
     let mut config: MetaConfig = serde_json::from_value(snapshot["deployment"].clone())?;
     ensure!(
         config.servers.values().all(|s| !x402_treazury::discovery::policy::EndpointPolicy::from(s).any()),
         "qualification refuses provider management and raw URL calls"
     );
-    for listener in config.servers.values() {
-        ensure!(
-            listener.listen.ip().is_loopback() && listener.listen.port() != 0,
-            "prepared listeners require fixed literal loopback addresses"
-        );
-    }
     if let Some(profile) = profile {
         save("client.sb".into(), profile.as_bytes())?;
     }
@@ -462,12 +522,17 @@ mod help_contract_tests {
         m.cases[0].help_cache = Some(crate::help::ExpectedCache::Hit);
         let case = &m.cases[0];
         let mut snapshot = json!({"version":1,"inventory":[{"server":case.server,"tools":[{"source":case.source,"name":case.tool,"input_schema":{"type":"object"}}]}]});
-        assert!(validate_cases(&m, &snapshot).is_err());
+        assert!(validate_cases(&m, &snapshot, CaseUse::Execution).is_err());
         snapshot["inventory"][0]["tools"][0]["help_url"] =
             json!("https://example.invalid/llms.txt");
-        assert!(validate_cases(&m, &snapshot).is_err());
+        assert!(validate_cases(&m, &snapshot, CaseUse::Execution).is_err());
+        m.cases[0].help_cache = None;
+        validate_cases(&m, &snapshot, CaseUse::Archive).unwrap();
+        assert!(validate_cases(&m, &snapshot, CaseUse::Execution).is_err());
         m.cases[0].unsigned = true;
-        validate_cases(&m, &snapshot).unwrap();
+        validate_cases(&m, &snapshot, CaseUse::Execution).unwrap();
+        m.cases[0].help_cache = Some(crate::help::ExpectedCache::Hit);
+        validate_cases(&m, &snapshot, CaseUse::Execution).unwrap();
     }
 }
 
@@ -476,16 +541,103 @@ mod execution_contract_tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn qualification_requires_servers_and_rejects_each_execution_capability() {
-        let m = crate::tests::manifest();
-        let disabled = json!({"provider_management_local":false,"provider_management_remote":false,"raw_url_calls":false});
+    fn inputs(managed: bool) -> (Manifest, Value) {
+        let mut m = crate::tests::manifest();
+        if !managed {
+            m.start.pools.clear();
+            m.cases[0].unsigned = true;
+        }
+        let mode = if managed { "zcash_rotation" } else { "static" };
+        let disabled = json!({
+            "listen":"127.0.0.1:8765",
+            "provider_management_local":false, "provider_management_remote":false,
+            "raw_url_calls":false, "swap_control":null
+        });
         let config = json!({
-            "resolved_wallets":{"pool":{"mode":"zcash_rotation"}},
+            "resolved_wallets":{"pool":{"mode":mode}},
             "treasury":{"id":m.treasury_id},
             "funding":{"confidentiality":"public"},
             "servers":{"main":disabled,"other":disabled}
         });
+        (m, config)
+    }
+
+    #[test]
+    fn preparation_respects_execution_document_limit() {
+        let (mut m, config) = inputs(true);
+        m.limits.result_bytes = files::DOCUMENT_BYTES;
+        execution_contract(&m, &config, false).unwrap();
+        m.limits.result_bytes += 1;
+        assert!(execution_contract(&m, &config, false).is_err());
+    }
+
+    #[test]
+    fn frozen_deployment_uses_the_execution_document_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("artifacts");
+        files::create_dir(&dir).unwrap();
+        let bytes = vec![b' '; files::DOCUMENT_BYTES + 1];
+        assert!(publish_artifact(&dir, "deployment.toml", &bytes).is_err());
+        assert!(!dir.join("deployment.toml").exists());
+        publish_artifact(&dir, "deployment.toml", &bytes[1..]).unwrap();
+        publish_artifact(&dir, "snapshot.json", &bytes).unwrap();
+    }
+
+    #[test]
+    fn managed_qualification_requires_metadata_get_relays_off() {
+        let (m, mut config) = inputs(true);
+        config["relay_fallback"] = json!({"relays":{"GET":[],"POST":["relay.toml"]}});
+        execution_contract(&m, &config, false).unwrap();
+        config["relay_fallback"]["relays"]["GET"] = json!(["relay.toml"]);
+        assert!(execution_contract(&m, &config, false).is_err());
+
+        let (unsigned, mut keyless) = inputs(false);
+        keyless["relay_fallback"] = config["relay_fallback"].clone();
+        execution_contract(&unsigned, &keyless, false).unwrap();
+        config["relay_fallback"]["provider_metadata"] = json!(false);
+        execution_contract(&m, &config, false).unwrap();
+    }
+
+    #[test]
+    fn listener_must_accept_the_runners_numeric_host() {
+        let (m, mut config) = inputs(true);
+        for (listen, hosts, disabled, accepted) in [
+            ("127.0.0.1:8765", json!(["localhost"]), false, false),
+            ("127.0.0.1:8765", json!(["127.0.0.1:8764"]), false, false),
+            ("127.0.0.1:8765", json!(["127.0.0.1:8765"]), false, true),
+            ("127.0.0.1:80", json!(["127.0.0.1:80"]), false, false),
+            ("127.0.0.2:8765", Value::Null, false, false),
+            ("127.0.0.2:8765", Value::Null, true, true),
+            ("127.0.0.2:8765", json!([]), false, true),
+            ("127.0.0.2:8765", json!(["127.0.0.2"]), false, true),
+            ("[::1]:8765", Value::Null, false, true),
+            ("[::1]:8765", json!(["[::1]:8765"]), false, true),
+            ("[::1]:8765", json!(["[::1]:8764"]), false, false),
+            ("127.0.0.1:0", Value::Null, false, false),
+            ("0.0.0.0:8765", Value::Null, true, false),
+        ] {
+            config["servers"]["other"] = json!({
+                "listen":listen, "allowed_hosts":hosts, "disable_host_check":disabled
+            });
+            assert_eq!(execution_contract(&m, &config, false).is_ok(), accepted, "{listen} {hosts}");
+        }
+    }
+
+    #[test]
+    fn qualification_refuses_even_status_only_swap_control() {
+        for managed in [false, true] {
+            let (m, mut config) = inputs(managed);
+            execution_contract(&m, &config, false).unwrap();
+            for receive in [false, true] {
+                config["servers"]["other"]["swap_control"] = json!({"receive":receive,"send":false});
+                assert!(execution_contract(&m, &config, false).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn qualification_requires_servers_and_rejects_each_execution_capability() {
+        let (m, config) = inputs(true);
         execution_contract(&m, &config, false).unwrap();
         for listener in ["main", "other"] {
             for permission in ["provider_management_local", "provider_management_remote", "raw_url_calls"] {

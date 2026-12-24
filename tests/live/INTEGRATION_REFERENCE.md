@@ -105,6 +105,10 @@ atomic ($0.01) flag:
 
 ## Help cache assertions
 
+Declare every help case as unsigned, even without a cache assertion.
+Managed qualification disables paid metadata relays, so a help read cannot
+supply the debit required for paid success.
+
 Unsigned help cases may declare `help_cache = "fetch"`, `"hit"`, or `"shared"`,
 observing the production `OnceCell` initializer directly (`fetch` ran the
 initializer, `hit` found a ready cache, `shared` waited on another caller).
@@ -186,8 +190,9 @@ target/release/examples/live_integration report --state-dir /private/state \
 ## Execution and existing-pool adoption
 
 `tests/live/live_integration.rs` plans offline, freezes complete catalogs
-(128 MiB capture cap; 16 MiB evidence cap), and supervises the pinned
-`x402_treazury` executable.
+(128 MiB capture cap), and supervises the pinned `x402_treazury` executable.
+Preparation rejects `result_bytes` or a frozen `deployment.toml` above
+the 16 MiB evidence limit before registering the run.
 
 - **Settlement observation:** MCP results leave settlement `PENDING`. The
   runner observes canonical Base `USED` or `EXPIRED_UNUSED` outcomes after
@@ -310,6 +315,11 @@ target/release/examples/live_integration authorize-registry \
   sidecars can be absent or have zero links during concurrent removal.
   The supervised process checks live registry paths without opening extra
   descriptors that could release another transaction's SQLite locks.
+- Omit `swap_control` on every qualification listener, including status-only
+  tables. For managed runs with a nonempty `relays.GET` list, set
+  `provider_metadata = false` under `[relay_fallback]`. Managed startup
+  cannot pay for catalog discovery. Preparation checks both restrictions
+  before it freezes the catalogs.
 - `prepare` pins binary build identity and SHA-256, fetches and hashes full
   catalogs (up to 128 MiB), validates tools and arguments, reloads the frozen
   catalogs to verify exact parity, and writes an immutable `prepared` record.
