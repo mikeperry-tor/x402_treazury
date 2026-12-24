@@ -674,6 +674,25 @@ async fn supported_paid_cli_refresh(state: &PaidImport) {
         "treasury":{"state_dir":dir.path().join("untouched-state"),"key_file":dir.path().join("untouched-key")},
         "servers":{"writer":{"listen":"127.0.0.1:0","auth":false,"provider_management_local":true,"provider_management_remote":false,"raw_url_calls":false,"remote_provider_directories":["x402-list"],"wallet":"selected","source_registry_file":registry}}
     });
+    // Keep the registry outside the config parent so alias rejection cannot
+    // mask a state directory that resolves to the parent by mistake.
+    let nested_dir = dir.path().join("deployment");
+    std::fs::create_dir(&nested_dir).unwrap();
+    let bad_path = nested_dir.canonicalize().unwrap().join("invalid.toml");
+    let mut bad = value.clone();
+    bad["treasury"]["state_dir"] = json!("");
+    std::fs::write(&bad_path, toml::to_string(&bad).unwrap()).unwrap();
+    let before = std::fs::read(&registry).unwrap();
+    let signers = state.signers.lock().unwrap().len();
+    assert!(
+        crate::deployment::Deployment::show_config(&bad_path)
+            .await
+            .is_err()
+    );
+    assert!(refresh_with_logs(&bad_path, &id).await.0.is_err());
+    assert_eq!(state.signers.lock().unwrap().len(), signers);
+    assert!(!state.calls.lock().unwrap().contains_key("cli-paid"));
+    assert_eq!(std::fs::read(&registry).unwrap(), before);
     std::fs::write(&config, toml::to_string(&value).unwrap()).unwrap();
     // Disabled or policy-invalid records must not gain a paid refresh.
     let saved = store::Store::open(&registry, &[]).unwrap();
@@ -729,7 +748,11 @@ async fn supported_paid_cli_refresh(state: &PaidImport) {
             &value,
             |record: &mut Record| {
                 record.disabled = Some("policy_or_catalog_invalid".into());
-                record.candidate.selection.exclude_tools.push(String::new());
+                record
+                    .candidate
+                    .selection_mut()
+                    .exclude_tools
+                    .push(String::new());
             },
             "empty tool selector",
         ),
@@ -755,12 +778,21 @@ async fn supported_paid_cli_refresh(state: &PaidImport) {
         if case_cfg["servers"].get("reader").is_some() {
             assert!(maintain_cli(&config, "writer", &id, false).await.is_err());
             assert!(inspect_cli(&config).await.is_err());
+            assert!(remove_all_cli(&config, "writer").await.is_err());
             assert_eq!(std::fs::read(&registry).unwrap(), before);
             std::fs::write(&config, toml::to_string(&value).unwrap()).unwrap();
+        } else {
+            let report = inspect_registries(&config).await.unwrap();
+            let source = &report["writer"]["sources"][0];
+            assert_eq!(source["tools_error"], "saved_catalog_invalid");
+            assert!(source["tools"].is_null());
+            assert_eq!(std::fs::read(&registry).unwrap(), before);
+            assert_eq!(state.signers.lock().unwrap().len(), signers);
+            assert!(!state.calls.lock().unwrap().contains_key("cli-paid"));
         }
         maintain_cli(&config, "writer", &id, false).await.unwrap();
         let mut saved = store::Store::open(&registry, &[]).unwrap();
-        assert!(saved.load().unwrap().records[&id].removed);
+        assert!(saved.load().unwrap().records[&id].removed());
         saved.save(&original).unwrap();
         drop(saved);
     }

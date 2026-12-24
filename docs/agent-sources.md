@@ -339,7 +339,10 @@ so live `sources inspect` works before the first write.
    `exclude_tools` in `candidate.selection` for generic sources, using
    names under `dyn_<name>__`. For bundled sources, keep these fields in
    `candidate.provider.settings` with canonical provider names. Filtering
-   runs before the bundled tools receive the registration prefix.
+   runs before the bundled tools receive the registration prefix. An active
+   bundled source with generic selectors or a separate specification URL
+   makes the registry unreadable for startup, refresh and removal. Inspection
+   reports `saved_record_invalid`. Repair the working copy before reuse.
    Keep exclusions on original uncollapsed names.
    If you skip the repair, re-register each wanted source, including
    unrelated generic sources. Starting with an empty registry leaves all
@@ -352,6 +355,10 @@ an owner-only SQLite database separate from wallet state (no wallet encryption
 key is needed). Each record stores the owning listener name, source UUID,
 revision, readable name, canonical `provider_id` or `spec_url`, accepted schema
 bytes, and (for bundled imports) the accepted provider configuration.
+
+Registration results and inspection show a bundled schema reference only
+when the registration is enabled and the saved reference matches the public
+provider catalog. A changed reference stays private.
 
 On startup, a listener restores its persisted registrations only when at least
 one of `provider_management_local` or `provider_management_remote` is enabled.
@@ -374,8 +381,9 @@ x402_treazury sources remove --server toolbox --source NAME --config deployment.
 - `sources inspect`: works while `serve` is running (even when both management
   flags are disabled) without unlocking wallets. It lists saved tools before
   listener filtering and reports the stored `disabled` and `removed` fields.
-  Current availability can differ from this inventory. An invalid saved
-  catalog reports `tools: null` and `tools_error: "saved_catalog_invalid"`
+  Inspection checks endpoint ownership, reserved names, selectors and
+  catalog validity. Current availability can differ from this inventory.
+  A failed check reports `tools: null` and `tools_error: "saved_catalog_invalid"`
   without hiding sibling sources. A record that cannot be decoded or has an
   invalid ID or lifetime reports `saved_record_invalid` with its UUID when
   available. Inspection shows a saved revision of zero even though startup

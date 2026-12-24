@@ -66,7 +66,7 @@ fn curated_candidate(name: &str) -> Candidate {
 #[test]
 fn accepted_remote_advertisements_keep_acquisition_age_after_restore() {
     let mut candidate = curated_candidate("priced");
-    let settings = &mut candidate.provider.as_mut().unwrap().settings;
+    let settings = &mut candidate.provider_mut().settings;
     settings.spec = "https://api.example.com/openapi.json".into();
     settings.pricing = toml::from_str::<Config>(
         r#"
@@ -96,12 +96,7 @@ fn accepted_remote_advertisements_keep_acquisition_age_after_restore() {
             Some(alloy_primitives::U256::from(10_000)),
         ),
     ] {
-        candidate
-            .provider
-            .as_mut()
-            .unwrap()
-            .settings
-            .catalog_cache_ttl_seconds = lifetime;
+        candidate.provider_mut().settings.catalog_cache_ttl_seconds = lifetime;
         let mut record = curated_record(candidate.clone(), &document, acquired);
         record.prepare().unwrap();
         let amount = |record: &Record| {
@@ -200,12 +195,7 @@ async fn external_advertisements_keep_parent_expiry_on_initial_load_and_restore(
             "lifetime":"persistent",
         }))
         .unwrap();
-        candidate
-            .provider
-            .as_mut()
-            .unwrap()
-            .settings
-            .catalog_cache_ttl_seconds = lifetime;
+        candidate.provider_mut().settings.catalog_cache_ttl_seconds = lifetime;
         let mut record = curated_record(candidate, &document, acquired);
         if restore {
             record = serde_json::from_value(serde_json::to_value(&record).unwrap()).unwrap();
@@ -330,15 +320,10 @@ fn curated_registration_uses_provider_settings_and_publishes_registered_ids() {
     );
     assert_eq!(
         built.instructions,
-        candidate
-            .provider
-            .as_ref()
-            .unwrap()
-            .settings
-            .instructions_text
+        candidate.provider().unwrap().settings.instructions_text
     );
     assert_eq!(
-        import::saved_tools(&candidate, document().to_string().as_bytes())
+        import::build(&candidate, document().to_string().as_bytes())
             .unwrap()
             .tools
             .iter()
@@ -355,12 +340,7 @@ fn curated_registration_uses_provider_settings_and_publishes_registered_ids() {
 #[test]
 fn curated_operation_urls_survive_restore_and_validate_actual_public_destinations() {
     let mut candidate = curated_candidate("direct");
-    candidate
-        .provider
-        .as_mut()
-        .unwrap()
-        .settings
-        .operation_url_extension = Some("x-direct-url".into());
+    candidate.provider_mut().settings.operation_url_extension = Some("x-direct-url".into());
     let mut document = document();
     document["paths"]["/v1/read"]["post"]["x-direct-url"] = json!("https://read.example.com/read");
     let bytes = serde_json::to_vec(&document).unwrap();
@@ -391,13 +371,7 @@ fn curated_operation_urls_survive_restore_and_validate_actual_public_destination
     let mut unrelated = document.clone();
     unrelated["paths"]["https://other.example.com/unrelated"] = json!({"get":{}});
     let mut unfiltered = candidate.clone();
-    unfiltered
-        .provider
-        .as_mut()
-        .unwrap()
-        .settings
-        .include
-        .clear();
+    unfiltered.provider_mut().settings.include.clear();
     assert!(
         import::build(&unfiltered, &serde_json::to_vec(&unrelated).unwrap())
             .unwrap_err()
@@ -484,7 +458,7 @@ fn listener_projection_preserves_selection_and_validates_hidden_operations() {
             .is_err()
     );
     assert_eq!(
-        import::saved_tools(&candidate, &bytes).unwrap().tools.len(),
+        import::build(&candidate, &bytes).unwrap().tools.len(),
         4,
         "saved inspection stays unfiltered"
     );
@@ -508,9 +482,9 @@ fn provider_acquisition_settings_apply_and_generic_imports_use_shared_defaults()
 
     let mut candidate = curated_candidate("bounds");
     let bytes = document().to_string().into_bytes();
-    candidate.provider.as_mut().unwrap().settings.max_spec_bytes = bytes.len();
+    candidate.provider_mut().settings.max_spec_bytes = bytes.len();
     import::build(&candidate, &bytes).unwrap();
-    candidate.provider.as_mut().unwrap().settings.max_spec_bytes = bytes.len() - 1;
+    candidate.provider_mut().settings.max_spec_bytes = bytes.len() - 1;
     assert!(
         import::build(&candidate, &bytes)
             .unwrap_err()
@@ -522,7 +496,7 @@ fn provider_acquisition_settings_apply_and_generic_imports_use_shared_defaults()
 #[test]
 fn authored_cross_origin_help_uses_its_declared_documentation_origin() {
     let mut candidate = curated_candidate("origins");
-    let provider = candidate.provider.as_mut().unwrap();
+    let provider = candidate.provider_mut();
     provider.settings.help_url = Some("https://docs.example.com/help".into());
     let bytes = document().to_string().into_bytes();
     let built = import::build(&candidate, &bytes).unwrap();
@@ -533,10 +507,10 @@ fn authored_cross_origin_help_uses_its_declared_documentation_origin() {
             .any(|tool| tool.help_url.as_deref() == Some("https://docs.example.com/help"))
     );
     assert_eq!(
-        import::help_origins(candidate.provider.as_ref()).unwrap(),
+        import::help_origins(candidate.provider()).unwrap(),
         vec!["https://docs.example.com"]
     );
-    candidate.provider.as_mut().unwrap().settings.help_url = Some("https://127.0.0.1/help".into());
+    candidate.provider_mut().settings.help_url = Some("https://127.0.0.1/help".into());
     assert!(import::build(&candidate, &bytes).is_err());
 }
 
@@ -551,8 +525,8 @@ fn every_local_bundled_schema_passes_dynamic_destination_and_import_validation()
             json!({"name":"local","provider":accepted,"lifetime":"process"}),
         )
         .unwrap();
-        let bytes = crate::discovery::curated::local_document(candidate.provider.as_ref().unwrap())
-            .unwrap();
+        let bytes =
+            crate::discovery::curated::local_document(candidate.provider().unwrap()).unwrap();
         import::build(&candidate, &bytes)
             .unwrap_or_else(|error| panic!("{}: {error:#}", provider.id));
     }
@@ -594,7 +568,7 @@ async fn accepted_curated_catalog_restores_offline_without_bundle_reresolution()
     );
     let saved = restored.inner.lock().unwrap().state.records[&id].clone();
     assert_eq!(
-        saved.candidate.provider.unwrap().id,
+        saved.candidate.provider().unwrap().id,
         "retired-provider-not-in-bundle"
     );
     assert!(saved.disabled.is_none());
@@ -679,10 +653,10 @@ async fn operator_removal_clears_curated_guidance_and_saved_catalog() {
             .is_empty()
     );
     let record = restored.inner.lock().unwrap().state.records[&id].clone();
-    assert!(record.removed);
+    assert!(record.removed());
     assert!(record.document.is_empty());
     assert!(
-        record.candidate.provider.is_none(),
+        record.candidate.provider().is_none(),
         "removed records clear accepted catalog settings"
     );
     drop(restored);
@@ -709,6 +683,54 @@ fn saved_curated_state(path: &std::path::Path) -> State {
 }
 
 #[tokio::test]
+async fn conflicting_saved_sources_require_repair_and_inspect_safely() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("registry.sqlite");
+    let deployment = operator_config(directory.path(), &file);
+    let m = manager(Some(file.clone())).await;
+    let mut provider = authored();
+    provider.id = "relayshield-phone-reputation".into();
+    let id = commit_curated_with(&m, "custom", provider).await;
+    drop(m);
+    let state = serde_json::to_value(saved_curated_state(&file)).unwrap();
+    for patch in [
+        json!({"selection":{"exclude_tools":["dyn_custom__read"]}}),
+        json!({"spec_url":"https://stale.example.com/openapi.json"}),
+        json!({"provider":null}),
+    ] {
+        let mut invalid = state.clone();
+        invalid["records"][&id]["candidate"]
+            .as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        rusqlite::Connection::open(&file)
+            .unwrap()
+            .execute(
+                "UPDATE snapshot SET json=?1 WHERE id=1",
+                [invalid.to_string()],
+            )
+            .unwrap();
+        let before = std::fs::read(&file).unwrap();
+        assert!(store::Store::open_and_load(&file, &[]).is_err());
+        for refresh in [true, false] {
+            assert!(
+                maintain_cli(&deployment, "writer", &id, refresh)
+                    .await
+                    .is_err()
+            );
+        }
+        let inspected = store::inspect(&file).unwrap();
+        assert_eq!(inspected["sources"][0]["id"], id);
+        assert_eq!(inspected["sources"][0]["tools"], serde_json::Value::Null);
+        assert_eq!(
+            inspected["sources"][0]["tools_error"],
+            "saved_record_invalid"
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+    }
+}
+
+#[tokio::test]
 async fn curated_cli_refresh_atomically_adopts_current_local_bundle_and_preserves_identity() {
     let directory = tempfile::tempdir().unwrap();
     let file = directory.path().join("registry.sqlite");
@@ -726,12 +748,6 @@ async fn curated_cli_refresh_atomically_adopts_current_local_bundle_and_preserve
     );
     assert!(m.fetches.lock().unwrap().is_empty());
     drop(m);
-    let mut store = store::Store::open(&file, &[]).unwrap();
-    let mut seeded = store.load().unwrap();
-    seeded.records.get_mut(&id).unwrap().candidate.spec_url =
-        "https://stale.example.com/openapi.json".into();
-    store.save(&seeded).unwrap();
-    drop(store);
     let before = saved_curated_state(&file).records[&id].clone();
 
     maintain_cli(&deployment, "writer", &id, true)
@@ -741,17 +757,17 @@ async fn curated_cli_refresh_atomically_adopts_current_local_bundle_and_preserve
     let state = saved_curated_state(&file);
     assert_eq!(state.records.len(), 1);
     let refreshed = &state.records[&id];
-    assert!(refreshed.candidate.spec_url.is_empty());
+    assert!(refreshed.candidate.provider().is_some());
     assert_eq!(refreshed.id, before.id);
     assert_eq!(refreshed.owner, before.owner);
     assert_eq!(refreshed.candidate.name, before.candidate.name);
     assert_eq!(refreshed.targets, before.targets);
     assert_eq!(refreshed.revision, before.revision + 1);
     assert_eq!(refreshed.accepted_at, before.accepted_at);
-    assert!(!refreshed.removed);
+    assert!(!refreshed.removed());
     assert!(refreshed.disabled.is_none());
     let shipped = crate::providers::get("relayshield-phone-reputation").unwrap();
-    let accepted = refreshed.candidate.provider.as_ref().unwrap();
+    let accepted = refreshed.candidate.provider().unwrap();
     assert_eq!(accepted.id, "relayshield-phone-reputation");
     assert_eq!(accepted.settings.base_url, shipped.config.base_url);
     assert_eq!(accepted.settings.prefix, shipped.config.prefix);
@@ -760,8 +776,7 @@ async fn curated_cli_refresh_atomically_adopts_current_local_bundle_and_preserve
     assert_ne!(refreshed.document, before.document);
     assert_eq!(refreshed.hash, hash(refreshed.document.as_bytes()));
     assert_ne!(refreshed.hash, before.hash);
-    let inventory =
-        import::saved_tools(&refreshed.candidate, refreshed.document.as_bytes()).unwrap();
+    let inventory = import::build(&refreshed.candidate, refreshed.document.as_bytes()).unwrap();
     assert_eq!(
         inventory
             .tools
@@ -876,7 +891,6 @@ fn curated_record(candidate: Candidate, document: &str, acquired: u64) -> Record
         format: FORMAT,
         accepted_at: acquired,
         updated_at: acquired,
-        removed: false,
         disabled: None,
         built: None,
     }
