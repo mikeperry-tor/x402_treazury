@@ -278,7 +278,12 @@ async fn run_command(command: cli::Command, matches: &clap::ArgMatches) -> Resul
     let mut env: BTreeMap<String, String> = std::env::vars().collect();
     if let Some(path) = &args.env_file {
         for item in dotenvy::from_path_iter(path)? {
-            let (k, v) = item?;
+            let (k, v) = item.map_err(|error| match error {
+                dotenvy::Error::LineParse(_, index) => {
+                    anyhow::anyhow!("invalid environment file entry at index {index}")
+                }
+                other => other.into(),
+            })?;
             env.insert(k, v);
         }
     }

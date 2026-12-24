@@ -2234,6 +2234,30 @@ async fn network_override_routes_catalog_warming_and_serving_through_the_selecte
 }
 
 #[tokio::test]
+async fn invalid_env_file_never_prints_configuration_values() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("invalid.env"),
+        "TOKEN=PRIVATE_VALUE broken\n",
+    )
+    .unwrap();
+    let error = bad(run(
+        dir.path(),
+        &[
+            "serve",
+            "--config",
+            "missing.toml",
+            "--env-file",
+            "invalid.env",
+        ],
+        &[],
+    )
+    .await);
+    assert!(!error.contains("PRIVATE_VALUE"));
+    assert!(!error.contains("missing.toml"));
+}
+
+#[tokio::test]
 async fn invalid_toml_never_prints_configuration_values() {
     let dir = tempfile::tempdir().unwrap();
     for setting in ["indexer_urll", "confirmations"] {

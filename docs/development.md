@@ -257,7 +257,8 @@ Core severity rules:
   commands emit `WARN`, alongside the human-readable `error:` cause chain on
   stderr. Both the application and the live integration runner show a
   fixed TOML error category and the byte offset when available. Source
-  lines and rejected values can contain credentials.
+  lines and rejected values can contain credentials. A malformed
+  `--env-file` entry reports the parse position without its contents.
   Forced second-signal shutdown emits `WARN` with unknown-outcome
   guidance.
 - **Structural-budget exception:** Catalog structural-budget rejection always
