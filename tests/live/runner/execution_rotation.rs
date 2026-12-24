@@ -50,6 +50,7 @@ pub(super) async fn tick(
         "rotation observation deadline reached; retained evidence is incomplete"
     );
     tokio::select! {
+        biased;
         _ = stop.cancelled() => anyhow::bail!("rotation cancelled; accepted work remains durable"),
         _ = child.fault.cancelled() => anyhow::bail!("rotation application evidence failed"),
         _ = tokio::time::sleep_until(deadline) => anyhow::bail!("rotation observation deadline reached"),
@@ -70,7 +71,7 @@ fn untouched(registry: &Registry, m: &Manifest, round: &RotationRound) -> Result
     Ok(pending != 0)
 }
 
-async fn await_baseline(
+pub(super) async fn await_baseline(
     registry: &Registry,
     m: &Manifest,
     phase: &Phase,
@@ -82,6 +83,7 @@ async fn await_baseline(
     let mut progress = Instant::now() - Duration::from_secs(15);
     loop {
         if let Some(observation) = registry.pool_observation(&m.run_id, request)? {
+            check_stop(stop)?;
             return Ok(observation);
         }
         if progress.elapsed() >= Duration::from_secs(15) {
@@ -208,6 +210,7 @@ impl Controller {
             .as_str()
             .context("rotation pool ID missing")?
             .to_owned();
+        check_stop(stop)?;
         let request = registry.request_pool_observation(&m.run_id, &pool, &round.pool, now()?)?;
         let observation =
             await_baseline(registry, m, phase, &request, child, deadline, stop).await?;

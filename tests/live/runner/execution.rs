@@ -302,6 +302,7 @@ async fn execute(
         stop,
     };
     for phase in &m.phases {
+        check_stop(stop)?;
         let Some(phase_deadline) = phase_deadline(m, phase, deadline)? else {
             continue;
         };
@@ -408,6 +409,7 @@ impl ExecutionContext<'_> {
         child: &mut session::Application<'_>,
         phase_deadline: Instant,
     ) -> Result<()> {
+        check_stop(self.stop)?;
         let mut rotation = rotation::Controller::start(
             registry,
             self.manifest,
@@ -429,6 +431,7 @@ impl ExecutionContext<'_> {
         }
         if let Some(controller) = rotation {
             if round_index == 0 && matches!(phase.scenario, Scenario::Lifecycle { .. }) {
+                check_stop(self.stop)?;
                 restart::perform(
                     registry,
                     self.manifest,
@@ -490,6 +493,7 @@ impl ExecutionContext<'_> {
         let batch = format!("batch_{}", files::hash(ids.join(":")));
         // Refusal stops this round's batches, but the controller still finalizes.
         if let Err(error) = registry.reserve_at(&m.run_id, &batch, ids, ||{ ensure!(Instant::now()<phase_deadline&&!self.stop.is_cancelled(),"phase closed before reservation"); now() }) {
+            check_stop(self.stop)?;
             eprintln!("phase {} cannot dispatch: {error:#}", phase.id);
             return Ok(BatchOutcome::StopRound);
         }
