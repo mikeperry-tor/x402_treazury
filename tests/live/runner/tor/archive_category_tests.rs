@@ -180,6 +180,23 @@ fn offline_audit_rejects_retired_relay_fields_across_scopes() {
     let baseline: Value = serde_json::from_slice(&std::fs::read(baseline_output).unwrap()).unwrap();
 
     assert_eq!(baseline["status"], "stream_evidence_verified");
+    // An archive without a scope file must still bind claims to registered sessions.
+    let database_path = state.join("live-integration/registry.sqlite");
+    let db = rusqlite::Connection::open(&database_path).unwrap();
+    db.execute(
+        "INSERT INTO events(run,kind,detail,at) VALUES(?1,'application_claim',?2,1)",
+        rusqlite::params![manifest.run_id, json!({"case":"call","session":"unknown"}).to_string()],
+    )
+    .unwrap();
+    let seq = db.last_insert_rowid();
+    drop(db);
+    let output = manifest.evidence_dir.join("unknown-session.json");
+    assert!(audit_run(&state, &manifest.run_id, &output).is_err());
+    assert!(!output.exists());
+    rusqlite::Connection::open(&database_path)
+        .unwrap()
+        .execute("DELETE FROM events WHERE seq=?1", [seq])
+        .unwrap();
     #[cfg(unix)]
     {
         let scope = directory.join("session-scope.json");

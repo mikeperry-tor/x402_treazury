@@ -49,14 +49,11 @@ pub(super) async fn wait(
             _ = ticks.tick() => {},
         }
         let state = state.to_owned();
+        let treasury=manifest.treasury_id.clone();
         let snapshot = tokio::task::spawn_blocking(move || {
-            x402_treazury::rotation::store::qualification_state(&state)
+            x402_treazury::rotation::store::qualification_state(&state,x402_treazury::rotation::store::ExpectedIdentity::MustMatch(&treasury))
         })
         .await??;
-        ensure!(
-            snapshot["treasury_status"]["treasury_id"] == manifest.treasury_id,
-            "bootstrap treasury mismatch"
-        );
         funding_reason = if snapshot["treasury_status"]["funding_jobs"].as_array().is_some_and(|jobs| jobs.iter().any(|job|
             job["last_error"].as_str().is_some_and(|error| error.starts_with("treasury_insufficient_spendable_funds")))) {
             "the treasury has insufficient spendable ZEC for funding or its funds could not yet be assessed"

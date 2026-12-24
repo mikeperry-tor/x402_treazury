@@ -433,6 +433,11 @@ Configure owned Tor inside the manifest's `[network]` table with
     --socks-port SOCKS_PORT --mcp-port MCP_PORT
   ```
 
+- Live and archived audits use the help URL for help tools. For other
+  tools, the audit uses the operation's `request_url`, then an absolute
+  HTTP or HTTPS path, then the source base URL. A payment requires a
+  successful stream to that destination under the payer's identity.
+  Discovery traffic to a catalog gateway cannot satisfy this requirement.
 - **API relays** remain subject to the wallet destination audit. Freezing
   a relay configuration does not add its host to the allowed tool origins.
   A distinct relay destination can cause the audit to fail after dispatch.
@@ -494,6 +499,9 @@ target/release/examples/live_integration audit-tor \
   preserve the original identity map, including discovery destinations.
   The audit never adds missing discovery identities or strips retired
   relay fields.
+- One paid case can require multiple wallet streams. Each signed attempt
+  needs its own attempt ID, the same session claim, and the exact wallet
+  ID from the treasury.
 - Control logs must be private and end on a complete line. The runner
   checks the retained bytes against the observed events before publishing
   a completion marker. Each session interval requires a matching

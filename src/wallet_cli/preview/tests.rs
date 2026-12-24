@@ -37,7 +37,10 @@ impl Fixture {
         let parsed: MetaConfig = serde_json::from_value(config.clone()).unwrap();
         let path = self.dir.path().join("preview.toml");
         std::fs::write(&path, toml::to_string(&parsed).unwrap()).unwrap();
-        report(&path, None)
+        report(
+            &path,
+            MetaConfig::parse_with_network(&std::fs::read_to_string(&path)?, None)?,
+        )
     }
     fn declare(&mut self, name: &str) -> String {
         self.store

@@ -14,11 +14,13 @@ pub(super) struct Controller {
     job: Option<String>,
     consumed: bool,
     state: PathBuf,
+    treasury_id:String,
 }
-pub(super) async fn snapshot(state: &Path) -> Result<Value> {
+pub(super) async fn snapshot(state: &Path,treasury:&str) -> Result<Value> {
     let state = state.to_owned();
+    let treasury=treasury.to_owned();
     let snapshot = tokio::task::spawn_blocking(move || {
-        x402_treazury::rotation::store::qualification_state(&state)
+        x402_treazury::rotation::store::qualification_state(&state,x402_treazury::rotation::store::ExpectedIdentity::MustMatch(&treasury))
     })
     .await??;
     Ok(snapshot["lifecycle"].clone())
@@ -120,7 +122,7 @@ impl Controller {
         if super::orchestration_tests::active() {
             super::orchestration_tests::start_round(round_index, deadline, child, stop)?;
             return Ok(Some(Self {
-                phase: phase.clone(),
+                phase: phase.clone(),treasury_id:m.treasury_id.clone(),
                 round,
                 round_index,
                 before: json!({}),
@@ -154,7 +156,7 @@ impl Controller {
             None
         };
         let state = config_state(&registry.pins(&m.run_id)?.resolved_config)?;
-        let initial = snapshot(&state).await?;
+        let initial = snapshot(&state,&m.treasury_id).await?;
         let pool = initial["pools"]
             .as_array()
             .context("rotation pools missing")?
@@ -212,7 +214,7 @@ impl Controller {
             "pool generation changed between rotation rounds"
         );
         Ok(Some(Self {
-            phase: phase.clone(),
+            phase: phase.clone(),treasury_id:m.treasury_id.clone(),
             round,
             round_index,
             before: observation["state"].clone(),
@@ -234,7 +236,7 @@ impl Controller {
             "restart requires observed reserve consumption"
         );
         loop {
-            let state = snapshot(&self.state).await?;
+            let state = snapshot(&self.state,&self.treasury_id).await?;
             if let Some(job) = x402_treazury::qualification::lifecycle::consumed_reserve(
                 &self.before,
                 &state,
@@ -289,7 +291,7 @@ impl Controller {
             self.consumed = true;
             return Ok(());
         }
-        let after = snapshot(&self.state).await?;
+        let after = snapshot(&self.state,&self.treasury_id).await?;
         let changed = self.payer_changed(&after)?;
         if self.consumed {
             let observed = x402_treazury::qualification::lifecycle::consumed_reserve(
@@ -354,7 +356,7 @@ impl Controller {
         }
         let mut progress = Instant::now() - Duration::from_secs(15);
         loop {
-            let state = snapshot(&self.state).await?;
+            let state = snapshot(&self.state,&self.treasury_id).await?;
             let Some(job) = x402_treazury::qualification::lifecycle::consumed_reserve(
                 &self.before,
                 &state,
@@ -394,7 +396,7 @@ mod tests {
     fn dispatch_switches_from_depletion_to_separate_service_without_extra_calls() {
         let phase = crate::tests::manifest().phases.remove(0);
         let mut controller = Controller {
-            phase,
+            treasury_id:crate::tests::manifest().treasury_id,phase,
             round: RotationRound {
                 pool: "pool".into(),
                 expected_price_usdc: "0.01".into(),

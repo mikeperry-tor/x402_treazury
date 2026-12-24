@@ -180,9 +180,12 @@ mod tests {
         assert!(evidence.compatible);
         assert!(evidence.unavailable_reason.is_none());
         assert!(
-            crate::rotation::store::status(&dir.path().join("state"))
-                .unwrap()
-                .pools[0]
+            crate::rotation::store::status(
+                &dir.path().join("state"),
+                crate::rotation::store::ExpectedIdentity::Unbound
+            )
+            .unwrap()
+            .pools[0]
                 .addresses[0]
                 .runtime_balance_evidence
                 .is_none()

@@ -527,9 +527,12 @@ async fn held_archived_success_stops_private_replacement_but_preserves_disclosed
         drop(worker);
         drop(store);
         actor.await.unwrap();
-        let identity = crate::rotation::store::status(&dir.path().join("state"))
-            .unwrap()
-            .treasury_id;
+        let identity = crate::rotation::store::status(
+            &dir.path().join("state"),
+            crate::rotation::store::ExpectedIdentity::Unbound,
+        )
+        .unwrap()
+        .treasury_id;
         let reopened = Store::open(
             &dir.path().join("state"),
             &dir.path().join("key"),

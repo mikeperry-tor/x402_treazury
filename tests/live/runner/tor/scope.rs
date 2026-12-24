@@ -90,8 +90,7 @@ impl Sessions {
             .context("session events missing")?;
         let mut claims = BTreeMap::new();
         let mut payments = Vec::new();
-        let mut paid = BTreeSet::new();
-        let mut all_claimed = BTreeSet::new();
+        let mut attempts = BTreeSet::new();
         for event in events.iter().filter(|e| {
             matches!(
                 e["kind"].as_str(),
@@ -114,15 +113,6 @@ impl Sessions {
                 .context("network event names an undeclared case")?;
             if event["kind"] == "application_claim" {
                 ensure!(
-                    all_claimed.insert(id),
-                    "case replayed across application sessions"
-                );
-            }
-            if self.prior.contains(session) {
-                continue;
-            }
-            if event["kind"] == "application_claim" {
-                ensure!(
                     detail["server"] == case.server
                         && detail["source"] == case.source
                         && detail["tool"] == case.tool,
@@ -130,20 +120,29 @@ impl Sessions {
                 );
                 ensure!(
                     claims.insert(id, session).is_none(),
-                    "case claimed twice during supervision"
+                    "case replayed across application sessions"
                 );
             } else {
                 ensure!(
-                    !case.unsigned && claims.get(id).copied() == Some(session) && paid.insert(id),
+                    !case.unsigned && claims.get(id).copied() == Some(session),
                     "payment lacks a unique same-session paid claim"
                 );
-                payments.push(detail.clone());
+                let attempt = detail["attempt_id"]
+                    .as_str()
+                    .context("payment attempt missing")?;
+                ensure!(
+                    !attempt.is_empty() && attempts.insert(attempt),
+                    "invalid or duplicate payment attempt"
+                );
+                if current.contains(session) {
+                    payments.push(detail.clone());
+                }
             }
         }
         let mut scoped = manifest.clone();
-        scoped
-            .cases
-            .retain(|case| claims.contains_key(case.id.as_str()));
+        scoped.cases.retain(|case| {
+            claims.get(case.id.as_str()).is_some_and(|id| current.contains(*id))
+        });
         Ok(Projection {
             manifest: scoped,
             payments,
@@ -157,7 +156,25 @@ mod tests {
     use super::*;
     use serde_json::json;
     fn event(kind: &str, session: &str) -> Value {
-        json!({"kind":kind,"detail":{"session":session,"case":"call","server":"main","source":"api","tool":"api_read","success":true,"forced_kill":false,"valid_output":true}})
+        json!({"kind":kind,"detail":{"session":session,"case":"call","attempt_id":format!("attempt_{session}"),"server":"main","source":"api","tool":"api_read","success":true,"forced_kill":false,"valid_output":true}})
+    }
+    #[test]
+    fn one_claim_can_require_multiple_distinct_wallet_attempts() {
+        let m = crate::tests::manifest();
+        let payment = |id: &str| {
+            let mut payment = event("application_payment", "new");
+            payment["detail"]["wallet"] = json!(id);
+            payment["detail"]["attempt_id"] = json!(format!("attempt_{id}"));
+            payment
+        };
+        let mut r = json!({"runtime_events":[event("application_session","new"),
+            event("application_claim","new"),payment("first"),payment("second")]});
+        let projection = Sessions::default().project(&m, &r).unwrap();
+        assert_eq!(projection.manifest.cases.len(), 1);
+        assert_eq!(projection.payments[0]["wallet"], "first");
+        assert_eq!(projection.payments[1]["wallet"], "second");
+        r["runtime_events"][3]["detail"]["attempt_id"] = json!("attempt_first");
+        assert!(Sessions::default().project(&m, &r).is_err());
     }
     #[test]
     fn old_wallet_payments_cannot_satisfy_new_session_requirements() {
@@ -184,6 +201,8 @@ mod tests {
         assert_eq!(result.payments[0]["session"], "new");
         assert_eq!(result.manifest.cases.len(), 1);
         assert_eq!(result.sessions, BTreeSet::from(["new".into()]));
+        r["runtime_events"][6]["detail"]["attempt_id"] = json!("attempt_old");
+        assert!(scope.project(&m, &r).is_err());
     }
     #[test]
     fn missing_failed_duplicate_or_unknown_process_evidence_refuses_continuation() {

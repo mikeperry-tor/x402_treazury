@@ -1,4 +1,9 @@
 -- Shared by the schema transaction and writable opens of earlier schema-23 layouts.
+CREATE TRIGGER IF NOT EXISTS instance_singleton
+BEFORE INSERT ON instance WHEN EXISTS (SELECT 1 FROM instance)
+BEGIN
+ SELECT RAISE(ABORT, 'ambiguous state identity');
+END;
 CREATE TABLE IF NOT EXISTS bootstrap_demand(pool_id TEXT PRIMARY KEY REFERENCES pools(id));
 CREATE INDEX IF NOT EXISTS funding_initial_credit ON funding_jobs(pool_id) WHERE readiness_requirement IS NOT NULL;
 CREATE TABLE IF NOT EXISTS quarantined_sources(operation_id TEXT PRIMARY KEY REFERENCES outgoing(id));

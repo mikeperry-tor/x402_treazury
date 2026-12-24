@@ -9,11 +9,8 @@ impl Registry {
             .parent()
             .context("registry state directory missing")?;
         let owner = files::lock(&state.join("owner.lock"))?;
-        let snapshot = x402_treazury::rotation::store::qualification_state_owned(state, &owner)?;
-        ensure!(
-            snapshot["treasury_status"]["treasury_id"] == self.manifest(run)?.treasury_id,
-            "accounting treasury mismatch"
-        );
+        let snapshot = x402_treazury::rotation::store::qualification_state_owned(state, &owner, x402_treazury::rotation::store::ExpectedIdentity::MustMatch(&self.manifest(run)?.treasury_id))?;
+
         let data = crate::accounting::capture(&snapshot)?;
         let attempts = self.source_attribution_rows(run)?;
         crate::accounting_attribution::source(&data, &attempts)?;

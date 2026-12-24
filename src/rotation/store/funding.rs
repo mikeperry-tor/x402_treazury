@@ -4742,7 +4742,14 @@ mod completion_tests {
         let key = dir.path().join("key");
         drop(store);
         store = Store::open(&state, &key, &identity).unwrap();
-        assert!(!super::super::status(&state).unwrap().outgoing_pending);
+        assert!(
+            !super::super::status(
+                &state,
+                crate::rotation::store::ExpectedIdentity::MustMatch(&identity)
+            )
+            .unwrap()
+            .outgoing_pending
+        );
         store.require_preparation_available().unwrap();
         assert_eq!(
             store

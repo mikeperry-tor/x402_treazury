@@ -1324,7 +1324,13 @@ async fn static_startup_ignores_unrelated_financial_reports_but_retains_identity
         [],
     )
     .unwrap();
-    assert!(status(&state).is_err());
+    assert!(
+        status(
+            &state,
+            x402_treazury::rotation::store::ExpectedIdentity::Unbound
+        )
+        .is_err()
+    );
     let treasury: TreasuryConfig = toml::from_str(&format!("state_dir={:?}", state)).unwrap();
     assert_eq!(treasury.runtime_id().unwrap(), id);
     for name in ["alpha", "beta"] {
@@ -1354,7 +1360,13 @@ async fn static_startup_ignores_unrelated_financial_reports_but_retains_identity
     task.await.unwrap().unwrap();
     // Neither successful discovery nor identity resolution repairs or discards
     // the malformed financial observation.
-    assert!(status(&state).is_err());
+    assert!(
+        status(
+            &state,
+            x402_treazury::rotation::store::ExpectedIdentity::Unbound
+        )
+        .is_err()
+    );
     db.execute("UPDATE pools SET name='shared'", []).unwrap();
     let deployment = Deployment::load(&path).await.unwrap();
     let error = deployment.bind(&env()).await.err().unwrap();

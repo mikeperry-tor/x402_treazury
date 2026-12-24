@@ -50,7 +50,10 @@ fn unsafe_files_are_rejected_without_touching_sentinels() {
             }
             assert!(Store::open(&dir, &key, &id).is_err(), "{name} {kind}");
             if name.starts_with("state.sqlite") {
-                assert!(status(&dir).is_err(), "read-only {name} {kind}");
+                assert!(
+                    status(&dir, crate::rotation::store::ExpectedIdentity::Unbound).is_err(),
+                    "read-only {name} {kind}"
+                );
             }
             assert_eq!(fs::read(&sentinel).unwrap(), b"untouched");
             assert!(!missing.exists());

@@ -220,11 +220,17 @@ fn status_displays_receive_address_while_owned_and_keeps_metadata_without_a_key(
         )
         .unwrap();
         let status = wallet(&config, &["status"]);
-        assert!(status.status.success());
-        let status = String::from_utf8(status.stdout).unwrap();
-        assert!(status.contains("Zcash wallet status"));
-        assert!(status.contains("Primary shielded ZEC receive address: unavailable"));
-        assert!(!status.contains(address));
+        if key_name == "missing.key" {
+            assert!(status.status.success());
+            let status = String::from_utf8(status.stdout).unwrap();
+            assert!(status.contains("Zcash wallet status"));
+            assert!(status.contains("Primary shielded ZEC receive address: unavailable"));
+            assert!(!status.contains(address));
+        } else {
+            assert!(!status.status.success());
+            assert!(status.stdout.is_empty());
+        }
+        assert!(!wallet(&config, &["addresses"]).status.success());
         assert_eq!(
             success(wallet(&config, &["status", "--json"])),
             serde_json::to_value(owner.status().unwrap()).unwrap()

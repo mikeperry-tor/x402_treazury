@@ -372,7 +372,9 @@ impl Treasury {
         key: PathBuf,
         expected_id: Option<String>,
     ) -> Result<serde_json::Value> {
-        let (state, addresses, _) = Self::inspect_status(dir, key, expected_id).await?;
+        let (state, addresses, _) = Self::inspect_status(dir, key, expected_id)
+            .await?
+            .context("wallet key file is missing")?;
         Ok(serde_json::json!({"state": state, "receive_addresses": addresses}))
     }
     /// Read saved status and receive addresses from one authenticated, offline snapshot.
@@ -380,11 +382,14 @@ impl Treasury {
         dir: PathBuf,
         key: PathBuf,
         expected_id: Option<String>,
-    ) -> Result<(Status, serde_json::Value, Option<SnapshotBalances>)> {
-        let (state, bytes) = tokio::task::spawn_blocking(move || -> Result<_> {
+    ) -> Result<Option<(Status, serde_json::Value, Option<SnapshotBalances>)>> {
+        let Some((state, bytes)) = tokio::task::spawn_blocking(move || -> Result<_> {
             crate::rotation::store::inspect_wallet_snapshot(&dir, &key, expected_id.as_deref())
         })
-        .await??;
+        .await??
+        else {
+            return Ok(None);
+        };
         let scratch = crate::private_fs::tempdir()?;
         let client = LightClient::from_reader(
             bytes.as_slice(),
@@ -397,7 +402,7 @@ impl Treasury {
             "offline treasury must not connect to an indexer"
         );
         let balances = SnapshotBalances::read(&*client.wallet().read().await);
-        Ok((state, address_info(&client).await?, Some(balances)))
+        Ok(Some((state, address_info(&client).await?, Some(balances))))
     }
     pub(crate) async fn snapshot_balances(&self) -> Result<SnapshotBalances> {
         ensure!(self.healthy, "saved treasury snapshot unavailable");
