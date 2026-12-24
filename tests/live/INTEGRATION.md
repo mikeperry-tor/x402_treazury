@@ -70,6 +70,8 @@ target/release/examples/live_integration authorize-registry \
   runs) charge each potentially payable API authorization atomically before
   admission commits; wallet funding is bounded separately by reviewed job
   counts, reserve sizes, and spendable ZEC.
+- If previous runs have exhausted the cumulative API budget, the runner
+  refuses a paid run before marking it started or launching the application.
 - Existing charges and liabilities cannot be erased by reauthorizing. See
   [authorization details](INTEGRATION_REFERENCE.md#registry-authorization-and-preparation).
 

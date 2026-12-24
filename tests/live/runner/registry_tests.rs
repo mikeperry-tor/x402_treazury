@@ -543,6 +543,47 @@ sources=["api"]
 }
 
 #[test]
+fn exhausted_cumulative_budget_preserves_unstarted_paid_runs() {
+    let mut f = Fixture::new();
+    let mut r = f.open();
+    f.prepare(&mut r);
+    for id in ["partial", "exhausted"] {
+        f.manifest.run_id = id.into();
+        f.prepare(&mut r);
+    }
+    f.manifest.run_id = "unsigned".into();
+    f.manifest.start.pools.clear();
+    f.manifest.phases[0].pools.clear();
+    f.manifest.phases[0].scenario = crate::manifest::Scenario::Unsigned {};
+    f.manifest.cases[0].unsigned = true;
+    f.manifest.cases[0].reserve_usdc = "0".into();
+    f.manifest.limits.total_test_budget_usdc = "0".into();
+    f.pins.resolved_config["resolved_wallets"] = json!({"pool":{"mode":"static"}});
+    f.prepare(&mut r);
+
+    r.begin_execution("test_run", 3).unwrap();
+    for (id, at) in [("test_run", 4), ("partial", 6)] {
+        r.event(
+            id,
+            "application_payment",
+            &json!({"case":"call","amount":"20000","attempt_id":id}),
+            at,
+        )
+        .unwrap();
+        if id == "test_run" {
+            r.begin_execution("partial", 5).unwrap();
+        }
+    }
+    assert!(r.begin_execution("exhausted", 7).is_err());
+    r.require_unstarted("exhausted").unwrap();
+    assert_eq!(
+        r.execution_state("exhausted", "call").unwrap(),
+        "UNATTEMPTED"
+    );
+    r.begin_execution("unsigned", 7).unwrap();
+}
+
+#[test]
 fn execution_is_single_use_even_at_the_same_timestamp() {
     let f = Fixture::new();
     let mut r = f.open();

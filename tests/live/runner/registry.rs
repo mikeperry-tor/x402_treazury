@@ -354,10 +354,10 @@ impl Registry {
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let auth: String = tx.query_row(
-            "SELECT id FROM authorizations ORDER BY seq DESC LIMIT 1",
+        let (auth, budget): (String, i64) = tx.query_row(
+            "SELECT id,budget FROM authorizations ORDER BY seq DESC LIMIT 1",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         ensure!(
             auth == m.registry_authorization,
@@ -378,6 +378,14 @@ impl Registry {
             |r| r.get(0),
         )?;
         ensure!(start.is_none(), "run already started; observation only");
+        // A previous run may have exhausted this authority since preparation.
+        // Do not consume the single start or launch funding for an impossible run.
+        if m.cases.iter().any(|case| !case.unsigned) {
+            ensure!(
+                x402_treazury::qualification::budget::used(&tx, None)? < budget.try_into()?,
+                "paid run cannot start with an exhausted cumulative API budget"
+            );
+        }
         let start = now;
         let end = start
             .checked_add(i64::try_from(m.limits.run_seconds)?)
