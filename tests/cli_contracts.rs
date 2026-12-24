@@ -2234,6 +2234,38 @@ async fn network_override_routes_catalog_warming_and_serving_through_the_selecte
 }
 
 #[tokio::test]
+async fn invalid_toml_never_prints_configuration_values() {
+    let dir = tempfile::tempdir().unwrap();
+    for setting in ["indexer_urll", "confirmations"] {
+        std::fs::write(
+            dir.path().join("broken.toml"),
+            format!("version=1\nservers={{}}\n[treasury]\nstate_dir='state'\n{setting}='https://example.invalid/PRIVATE_VALUE'\n"),
+        ).unwrap();
+        for command in [["wallet", "status"], ["config", "show"]] {
+            let mut args = command.to_vec();
+            args.extend(["--config", "broken.toml"]);
+            let error = bad(run(dir.path(), &args, &[]).await);
+            assert!(!error.contains("PRIVATE_VALUE"));
+        }
+    }
+    for setting in ["max_response_bytes", "use_recommended_tools"] {
+        std::fs::write(
+            dir.path().join("provider.toml"),
+            format!("spec='local.json'\n{setting}='PRIVATE_VALUE'\n"),
+        )
+        .unwrap();
+        let error = bad(run(
+            dir.path(),
+            &["config", "show", "--provider", "provider.toml"],
+            &[],
+        )
+        .await);
+        assert!(!error.contains("PRIVATE_VALUE"));
+    }
+    assert!(!dir.path().join("state").exists());
+}
+
+#[tokio::test]
 async fn invalid_network_overrides_and_unpinned_qualification_fail_before_side_effects() {
     let dir = tempfile::tempdir().unwrap();
     network_override_fixture(dir.path(), "");
