@@ -3,6 +3,10 @@ use super::*;
 
 struct NoReplay;
 impl TransactionSubmission for NoReplay {
+    async fn preflight(&mut self, _: &PreparedTransaction, rebroadcast: bool) -> Result<()> {
+        assert!(!rebroadcast, "unexpected rebroadcast preflight");
+        Ok(())
+    }
     async fn submit(&mut self, _: BroadcastTransaction) -> Result<SubmissionOutcome> {
         panic!("refund recovery must never replay the original deposit");
     }
@@ -35,6 +39,89 @@ async fn save_refund_quote(owner: &mut Treasury, job: &FundingJob, deadline: u64
         .await
         .unwrap();
     refund
+}
+
+#[tokio::test]
+async fn transparent_refund_in_saved_quote_blocks_rebroadcast_but_preserves_confirmation()
+-> Result<()> {
+    let (_dir, net, mut owner, endpoint) = funded_fixture(2).await;
+    let stop = CancellationToken::new();
+    crate::rotation::test_capacity::treasury_pair(&owner, "refund", "5", None, 0).await?;
+    let job = owner
+        .store
+        .call(|s| Ok(s.funding_jobs()?.remove(0)))
+        .await?;
+    let deadline = now()? + 7200;
+    let refund = save_refund_quote(&mut owner, &job, deadline).await;
+    let prepared = owner.prepare(request(&job, deadline)).await?;
+    let mut sender = submission::GrpcSubmission::with_network(
+        endpoint.clone(),
+        endpoint,
+        TreasuryNetwork::Synthetic,
+    )?;
+    let id = job.operation_id.clone();
+    assert_eq!(
+        owner
+            .submit_prepared(id.clone(), &mut sender, false, &stop)
+            .await?,
+        SubmissionOutcome::Accepted
+    );
+    let reserved = owner
+        .store
+        .call(move |s| {
+            let notes = s.input_exclusions()?.notes;
+            assert!(!notes.is_empty());
+            PreparedTransaction::load(s, &job.operation_id)?.network_identity()?;
+            crate::rotation::store::test_support::replace_quote_refund_receiver(s, &job, DEPOSIT)?;
+            assert_eq!(s.refund_address(&job.id)?, Some(refund));
+            assert!(
+                PreparedTransaction::load(s, &job.operation_id)?
+                    .network_identity()
+                    .is_err()
+            );
+            Ok(notes)
+        })
+        .await?;
+    assert!(
+        owner
+            .submit_prepared(id.clone(), &mut NoReplay, true, &stop)
+            .await
+            .is_err()
+    );
+    let operation = id.clone();
+    owner
+        .store
+        .call(move |s| {
+            assert_eq!(s.operation(&operation)?.attempts, 1);
+            assert_eq!(
+                PreparedTransaction::load(s, &operation)?.bytes(),
+                prepared.bytes()
+            );
+            assert_eq!(s.input_exclusions()?.notes, reserved);
+            Ok(())
+        })
+        .await?;
+    {
+        let mut chain = net.chain.write().await;
+        assert_eq!(chain.mempool_len(), 1);
+        chain.mine_mempool();
+        chain.mine_empty_blocks(1);
+    }
+    owner
+        .reconcile_prepared(id.clone(), &mut NoReplay, &stop)
+        .await?;
+    owner
+        .store
+        .call(move |s| {
+            let operation = s.operation(&id)?;
+            assert_eq!(operation.submission, "CONFIRMED");
+            assert_eq!(operation.attempts, 1);
+            assert!(s.input_exclusions()?.notes.is_empty());
+            Ok(())
+        })
+        .await?;
+    assert!(net.chain.read().await.taddr_request_log().is_empty());
+    owner.close().await
 }
 
 #[tokio::test]
