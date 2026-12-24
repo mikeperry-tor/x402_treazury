@@ -131,8 +131,7 @@ pub(crate) fn assess(
     );
     let pool = requested["pool"].as_str().context("restart pool missing")?;
     let job = requested["job"].as_str().context("restart job missing")?;
-    let snapshot: x402_treazury::qualification::state::LifecycleSnapshot =
-        x402_treazury::config_io::decode_json(&requested["state"])?;
+    let snapshot = x402_treazury::qualification::lifecycle::snapshot(&requested["state"])?;
     let selected = snapshot
         .pools
         .iter()
@@ -315,6 +314,88 @@ mod tests {
         crate::rotation_report::apply_restart(&mut generations, &phase, &missing);
         assert!(generations.is_empty());
     }
+    #[test]
+    fn positional_drained_records_cannot_prove_reopening() {
+        let (m, phase, events) = fixture();
+        assert!(assess(&events, &m, &phase).unwrap().reopened);
+        let state = &events[6]["detail"]["state"];
+        let recipient = &state["funding_jobs"][0]["recipient"];
+        for (pointer, tuple) in [
+            (
+                "",
+                json!([
+                    2,
+                    23,
+                    "t",
+                    state["pools"],
+                    state["funding_jobs"],
+                    state["source_operations"],
+                    []
+                ]),
+            ),
+            (
+                "/funding_jobs/0",
+                json!([
+                    "j",
+                    "p",
+                    "pool",
+                    "c",
+                    recipient,
+                    "100",
+                    "op",
+                    true,
+                    "BROADCAST",
+                    false,
+                    false,
+                    null,
+                    false
+                ]),
+            ),
+            (
+                "/source_operations/0",
+                json!([
+                    "op",
+                    "BROADCAST",
+                    1,
+                    state["source_operations"][0]["facts"],
+                    "ab".repeat(32)
+                ]),
+            ),
+            (
+                "/source_operations/0/facts",
+                json!(["tx", 200, 100, 10, 5000]),
+            ),
+            (
+                "/pools/0/reserve_claims/0",
+                json!(["small", true, 1, "c", "100", "2000000", false, null]),
+            ),
+            (
+                "/pools/0/addresses/2",
+                json!([
+                    "c",
+                    recipient,
+                    "ALLOCATED",
+                    "100",
+                    "0",
+                    false,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    false,
+                    null,
+                    null,
+                    null
+                ]),
+            ),
+        ] {
+            let mut wrong = events.clone();
+            *wrong[6]["detail"]["state"].pointer_mut(pointer).unwrap() = tuple;
+            assert!(assess(&wrong, &m, &phase).is_err(), "{pointer}");
+        }
+    }
+
     #[test]
     fn authenticated_ordered_sessions_and_clean_drain_prove_restart_continuity() {
         let (m, phase, events) = fixture();

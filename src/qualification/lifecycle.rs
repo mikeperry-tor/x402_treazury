@@ -24,7 +24,7 @@ fn index<T>(items: &[T], id: impl Fn(&T) -> &str) -> Result<BTreeMap<&str, &T>> 
     Ok(map)
 }
 
-fn snapshot(raw: &Value) -> Result<LifecycleSnapshot> {
+pub fn snapshot(raw: &Value) -> Result<LifecycleSnapshot> {
     decode_snapshot(raw)
 }
 
@@ -32,7 +32,7 @@ fn decode_snapshot<Job: serde::de::DeserializeOwned>(
     raw: &Value,
 ) -> Result<LifecycleSnapshot<Job>> {
     let state: LifecycleSnapshot<Job> =
-        crate::config_io::decode_json(raw).context("invalid lifecycle snapshot")?;
+        super::records::decode(raw).context("invalid lifecycle snapshot")?;
     ensure!(
         state.schema_version == 2 && !state.treasury_id.is_empty(),
         "unsupported lifecycle evidence version"
@@ -381,7 +381,7 @@ impl CurrentJob {
 /// Parse required current-schema funding-job fields without defaulting omitted keys.
 pub fn parse_job(job: &Value) -> Result<CurrentJob> {
     let status =
-        CurrentJob::deserialize(job).context("lifecycle job evidence missing or malformed")?;
+        super::records::decode(job).context("lifecycle job evidence missing or malformed")?;
     validate_status(status)
 }
 impl LifecycleJob {
@@ -477,9 +477,9 @@ pub fn refill_service(
     debit: &Value,
     job: &str,
 ) -> Result<Option<Value>> {
-    let payment: Admission = crate::config_io::decode_json(payment)?;
-    let receipt: Receipt = crate::config_io::decode_json(receipt)?;
-    let debit: Debit = crate::config_io::decode_json(debit)?;
+    let payment: Admission = super::records::decode(payment)?;
+    let receipt: Receipt = super::records::decode(receipt)?;
+    let debit: Debit = super::records::decode(debit)?;
     let key = payment.key;
     ensure!(
         !key.case.is_empty()
@@ -562,6 +562,30 @@ pub fn refill_service(
 mod tests {
     use super::*;
     include!("lifecycle_capacity_tests.rs");
+    #[test]
+    fn positional_status_and_allocations_do_not_establish_consumption() {
+        assert!(parse_job(&json!([false, false, true, false, "BROADCAST", null])).is_err());
+        let (before, mut after) = capacity_fixture();
+        let job = &after["funding_jobs"][0];
+        let positional = json!([
+            job["id"],
+            job["pool_id"],
+            job["wallet_id"],
+            job["recipient"],
+            job["target"],
+            job["pool_name"],
+            job["operation_id"],
+            job["quoted"],
+            job["source_status"],
+            job["provider_outcome"],
+            job["credit_recorded"],
+            job["complete"],
+            job["timed_out"]
+        ]);
+        after["funding_jobs"][0] = positional;
+        assert!(consumed_reserve(&before, &after, "p").is_err());
+    }
+
     #[test]
     fn capacity_consumption_uses_exact_slot_and_destination_not_source_completion() {
         let (before, mut after) = capacity_fixture();

@@ -39,7 +39,7 @@ pub fn depletion_estimate(
 ) -> Result<Value> {
     let price = number(expected_price_atomic)?;
     ensure!(price > U256::ZERO, "depletion price must be positive");
-    let observation: Observation = crate::config_io::decode_json(observation)?;
+    let observation: Observation = super::records::decode(observation)?;
     ensure!(
         !observation.pool.is_empty() && !observation.pool_name.is_empty(),
         "depletion observation pool binding missing"
@@ -143,7 +143,7 @@ fn available_balance(balances: &Balances, wallet: &AddressStatus) -> Result<U256
         .wallets
         .get(&wallet.id)
         .context("balance missing")?;
-    let anchor: Anchor = crate::config_io::decode_json(evidence)?;
+    let anchor: Anchor = super::records::decode(evidence)?;
     ensure!(
         anchor.block_height == balances.block_height && anchor.block_hash == balances.block_hash,
         "wallet balance lacks the observed pool anchor"

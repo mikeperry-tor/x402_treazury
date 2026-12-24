@@ -1243,6 +1243,23 @@ fn rotation_boundary_durably_skips_only_unused_tail_without_refunding_attempts()
     assert_eq!(skipped["reservation_atomic"], 20000);
     assert_eq!(skipped["charged_reservation_atomic"], 0);
     assert_eq!(skipped["semantic"], "NOT_EXECUTED");
+    // A malformed saved promotion cannot authorize service or charge its budget.
+    let db = report_db(&f);
+    let original: String = db
+        .query_row("SELECT detail FROM events WHERE kind='rotation_promotion'", [], |row| row.get(0))
+        .unwrap();
+    let mut malformed: Value = x402_treazury::config_io::parse_json(original.as_bytes()).unwrap();
+    malformed["after"]["funding_jobs"][0] = json!([
+        "job","p","c",format!("0x{:040x}",3),"2000000","pool","op",false,null,null,false,false,false
+    ]);
+    let replace = |detail: &str| {
+        assert_eq!(db.execute("UPDATE events SET detail=?1 WHERE kind='rotation_promotion'", [detail]).unwrap(), 1);
+    };
+    replace(&malformed.to_string());
+    assert!(r.reserve_batch(run, "service_batch", &["service".into()], 11).is_err());
+    assert_eq!(r.execution_state(run, "service").unwrap(), "UNATTEMPTED");
+    replace(&original);
+    assert_eq!(reserved(&r), 20000);
     r.reserve_batch(run, "service_batch", &["service".into()], 11)
         .unwrap();
     assert_eq!(reserved(&r), 40000);

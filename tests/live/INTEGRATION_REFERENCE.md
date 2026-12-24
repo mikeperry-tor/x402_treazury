@@ -329,6 +329,11 @@ independent reserve-slot generations, `ACTIVE`, `READY`, `RETAINED`, and
 order, and SHA-256 digests of exact encrypted prepared records (no keys, signed
 bytes, quotes, or upstream prose).
 
+Current lifecycle records require named JSON fields, including each job,
+wallet, claim, and source operation in a list. Positional arrays cannot
+establish restart continuity or satisfy a dependent phase. Historical
+reports retain their recorded evidence.
+
 - Each rotation round requires a fresh pool observation in its registered
   session before the round starts. A promotion must follow that start.
 - **Natural `READY` consumption:** Stops depletion when a payment journal
