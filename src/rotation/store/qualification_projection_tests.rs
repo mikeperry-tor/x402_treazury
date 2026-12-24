@@ -485,10 +485,17 @@ fn all_collections_use_the_passed_pinned_sql_snapshot_after_another_writer_commi
         change.commit().unwrap();
     }
     assert_eq!(
-        read_lifecycle(
-            StoreSnapshot::verified(&tx, store.network, ExpectedIdentity::MustMatch(store.id()))
+        serde_json::to_value(
+            read_lifecycle(
+                StoreSnapshot::verified(
+                    &tx,
+                    store.network,
+                    ExpectedIdentity::MustMatch(store.id())
+                )
                 .unwrap(),
-            None
+                None
+            )
+            .unwrap()
         )
         .unwrap(),
         before,

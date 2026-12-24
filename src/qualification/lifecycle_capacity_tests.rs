@@ -1,18 +1,18 @@
 fn wallet(id: &str, n: u64, role: &str) -> Value {
-    json!({"id":id,"address":format!("0x{n:040x}"),"role":role,"target":"2000000"})
+    json!({"id":id,"address":format!("0x{n:040x}"),"balance_estimate_atomic":"0","low_balance":false,"destination_disputed":null,"destination_recorded":false,"role":role,"target":"2000000"})
 }
 fn capacity_fixture() -> (Value, Value) {
-    let before = json!({"schema_version":2,"treasury_id":"treasury","pools":[{
-        "id":"p","name":"pool","generation":0,
+    let before = json!({"schema_version":2,"state_schema_version":23,"treasury_id":"treasury","source_operations":[],"pools":[{
+        "id":"p","name":"pool","enabled":true,"retirement_accounting":{"historical_unknown_count":0},"serving_ready":true,"inventory_ready":true,"retained_wallets":0,"retired_wallets":0,"funding_degraded":false,"generation":0,
         "addresses":[wallet("old",1,"ACTIVE"),
-            {"id":"ready","address":format!("0x{:040x}",2),"role":"READY","target":"2000000","destination_recorded":true}],
-        "reserve_claims":[{"slot":"small","enabled":true,"generation":4,"wallet_id":"ready","destination_ready":true}]
+            {"id":"ready","address":format!("0x{:040x}",2),"balance_estimate_atomic":"0","low_balance":false,"destination_disputed":null,"role":"READY","target":"2000000","destination_recorded":true}],
+        "reserve_claims":[{"slot":"small","target_atomic":"100","maximum_output_atomic":"2000000","enabled":true,"generation":4,"wallet_id":"ready","destination_ready":true}]
     }],"funding_jobs":[]});
-    let after = json!({"schema_version":2,"treasury_id":"treasury","pools":[{
-        "id":"p","name":"pool","generation":0,
+    let after = json!({"schema_version":2,"state_schema_version":23,"treasury_id":"treasury","source_operations":[],"pools":[{
+        "id":"p","name":"pool","enabled":true,"retirement_accounting":{"historical_unknown_count":0},"serving_ready":true,"inventory_ready":true,"retained_wallets":0,"retired_wallets":0,"funding_degraded":false,"generation":0,
         "addresses":[wallet("old",1,"RETAINED"),wallet("ready",2,"ACTIVE"),wallet("new",3,"ALLOCATED")],
-        "reserve_claims":[{"slot":"small","enabled":true,"generation":5,"wallet_id":"new","destination_ready":false}]
-    }],"funding_jobs":[{"id":"replacement","pool_id":"p","wallet_id":"new","recipient":format!("0x{:040x}",3),"target":"2000000","operation_id":"op","complete":false,"quoted":false,"source_status":null,"credit_recorded":false,"provider_outcome":null,"timed_out":false}]});
+        "reserve_claims":[{"slot":"small","target_atomic":"100","maximum_output_atomic":"2000000","enabled":true,"generation":5,"wallet_id":"new","destination_ready":false}]
+    }],"funding_jobs":[{"id":"replacement","pool_id":"p","pool_name":"pool","wallet_id":"new","recipient":format!("0x{:040x}",3),"target":"2000000","operation_id":"op","complete":false,"quoted":false,"source_status":null,"credit_recorded":false,"provider_outcome":null,"timed_out":false}]});
     (before, after)
 }
 
@@ -31,13 +31,13 @@ fn capacity_group_claim_and_inventory_rejections_keep_exact_errors() {
             0,
             "/schema_version",
             json!(1),
-            "capacity lifecycle schema/treasury mismatch",
+            "unsupported lifecycle evidence version",
         ),
         (
             1,
             "/schema_version",
             Value::Null,
-            "capacity lifecycle schema/treasury mismatch",
+            "invalid lifecycle snapshot",
         ),
         (
             1,
@@ -87,13 +87,13 @@ fn capacity_group_claim_and_inventory_rejections_keep_exact_errors() {
             0,
             "/pools/0/reserve_claims",
             Value::Null,
-            "reserve claims missing",
+            "invalid lifecycle snapshot",
         ),
         (
             1,
             "/pools/0/reserve_claims",
             Value::Null,
-            "reserve claims missing",
+            "invalid lifecycle snapshot",
         ),
         (
             0,
@@ -129,19 +129,19 @@ fn capacity_group_claim_and_inventory_rejections_keep_exact_errors() {
             0,
             "/pools/0/reserve_claims/0/generation",
             json!(u64::MAX),
-            "replacement claim generation mismatch",
+            "invalid lifecycle snapshot",
         ),
         (
             0,
             "/pools/0/reserve_claims/0/generation",
             Value::Null,
-            "replacement claim generation mismatch",
+            "invalid lifecycle snapshot",
         ),
         (
             1,
             "/pools/0/reserve_claims/0/generation",
             Value::Null,
-            "replacement claim generation mismatch",
+            "invalid lifecycle snapshot",
         ),
         (
             1,
@@ -212,7 +212,7 @@ fn capacity_group_claim_and_inventory_rejections_keep_exact_errors() {
 #[test]
 fn capacity_preserves_unrelated_claims() {
     let (mut before, mut after) = capacity_fixture();
-    let other = json!({"slot":"large","enabled":false,"generation":7,"wallet_id":null,"destination_ready":false});
+    let other = json!({"slot":"large","target_atomic":"100","maximum_output_atomic":"2000000","enabled":false,"generation":7,"wallet_id":null,"destination_ready":false});
     after["pools"][0]["reserve_claims"]
         .as_array_mut()
         .unwrap()
@@ -256,13 +256,14 @@ fn capacity_requires_a_proven_generation_advance() {
             (json!(u64::MAX), Value::Null),
             (json!(i64::MAX), json!(1u64 << 63)),
         ] {
+            let error=if generation==json!(-1){"replacement claim generation mismatch"}else{"invalid lifecycle snapshot"};
             before["pools"][0]["reserve_claims"][0]["generation"] = generation;
             after["pools"][0]["reserve_claims"][0]["generation"] = replacement;
             assert_eq!(
                 consumed_reserve(&before, &after, "p")
                     .unwrap_err()
                     .to_string(),
-                "replacement claim generation mismatch"
+                error
             );
         }
         before["pools"][0]["reserve_claims"][0]["generation"] = json!(i64::MAX - 1);
@@ -282,7 +283,7 @@ fn capacity_retirement_requires_exact_bounded_remainder_evidence() {
         "retirement support missing"
     );
     for (confirmed, latest) in [("2", "3"), ("3", "2"), ("3", "3")] {
-        after["pools"][0]["addresses"][0]["retirement"] = json!({"confirmed_amount":confirmed,"latest_amount":latest,"observed_bound":"3","accepted_maximum":"3"});
+        after["pools"][0]["addresses"][0]["retirement"] = json!({"confirmed_height":1,"latest_height":1,"confirmed_hash":"c","latest_hash":"l","recorded_at":1,"confirmed_amount":confirmed,"latest_amount":latest,"observed_bound":"3","accepted_maximum":"3"});
         assert_eq!(
             consumed_reserve(&before, &after, "p").unwrap(),
             Some("replacement".into())
@@ -300,7 +301,7 @@ fn capacity_retirement_requires_exact_bounded_remainder_evidence() {
             consumed_reserve(&before, &bad, "p")
                 .unwrap_err()
                 .to_string(),
-            "retirement support missing"
+            "invalid lifecycle snapshot"
         );
         bad["pools"][0]["addresses"][0]["retirement"][field] = json!("invalid");
         assert!(consumed_reserve(&before, &bad, "p").is_err());
@@ -325,7 +326,7 @@ fn capacity_vacant_and_allocated_preserve_funding_history_and_scope() {
         } else {
             capacity_fixture()
         };
-        let history = json!({"id":"history","pool_id":"other","wallet_id":"historic","recipient":"opaque","target":"17","complete":true,"timed_out":false});
+        let history = json!({"id":"history","pool_id":"other","pool_name":"other","operation_id":"old","quoted":true,"source_status":"CONFIRMED","provider_outcome":null,"credit_recorded":true,"wallet_id":"historic","recipient":"opaque","target":"17","complete":true,"timed_out":false});
         before["funding_jobs"]
             .as_array_mut()
             .unwrap()
@@ -370,7 +371,7 @@ fn capacity_vacant_and_allocated_preserve_funding_history_and_scope() {
         after["funding_jobs"]
             .as_array_mut()
             .unwrap()
-            .push(json!({"id":"unrelated","pool_id":"other"}));
+            .push(json!({"id":"unrelated","pool_id":"other","pool_name":"other","operation_id":"other","quoted":false,"source_status":null,"provider_outcome":null,"credit_recorded":false,"target":"1","recipient":"x","wallet_id":"y","complete":false,"timed_out":false}));
         assert_eq!(consumed_reserve(&before, &after, "p").unwrap(), expected);
         after["funding_jobs"]
             .as_array_mut()
@@ -411,7 +412,7 @@ fn capacity_replacement_identity_correlation_and_readiness_matrix() {
         (
             "/pools/0/reserve_claims/0/wallet_id",
             json!(7),
-            "replacement not yet allocated",
+            "invalid lifecycle snapshot",
         ),
         (
             "/pools/0/reserve_claims/0/wallet_id",
@@ -426,7 +427,7 @@ fn capacity_replacement_identity_correlation_and_readiness_matrix() {
         (
             "/pools/0/addresses/2/address",
             Value::Null,
-            "replacement address missing",
+            "invalid lifecycle snapshot",
         ),
         (
             "/funding_jobs",
@@ -518,7 +519,7 @@ fn capacity_competing_failures_preserve_validation_order() {
         consumed_reserve(&before, &after, "p")
             .unwrap_err()
             .to_string(),
-        "capacity lifecycle schema/treasury mismatch"
+        "unsupported lifecycle evidence version"
     );
     let (mut before, mut after) = capacity_fixture();
     before["pools"][0]["reserve_claims"][0]["enabled"] = json!(false);
@@ -541,7 +542,7 @@ fn capacity_competing_failures_preserve_validation_order() {
     before["pools"]
         .as_array_mut()
         .unwrap()
-        .push(json!({"id":"other","addresses":[wallet("history",3,"RETIRED")]}));
+        .push(json!({"id":"other","name":"other","generation":1,"reserve_claims":[],"enabled":true,"retirement_accounting":{"historical_unknown_count":0},"serving_ready":true,"inventory_ready":true,"retained_wallets":0,"retired_wallets":0,"funding_degraded":false,"addresses":[wallet("history",3,"RETIRED")]}));
     after["funding_jobs"][0]["recipient"] = json!("wrong");
     after["pools"][0]["addresses"][2]["role"] = json!("READY");
     assert_eq!(

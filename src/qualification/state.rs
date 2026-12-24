@@ -21,12 +21,12 @@ pub struct QualificationState {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct LifecycleSnapshot {
+pub struct LifecycleSnapshot<Job = LifecycleJob> {
     pub schema_version: u32,
     pub state_schema_version: u32,
     pub treasury_id: String,
     pub pools: Vec<PoolStatus>,
-    pub funding_jobs: Vec<LifecycleJob>,
+    pub funding_jobs: Vec<Job>,
     pub source_operations: Vec<SourceOperation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reserve_releases: Vec<ReserveRelease>,

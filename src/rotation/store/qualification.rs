@@ -44,7 +44,7 @@ impl Store {
             Some(self),
         )?;
         tx.commit()?;
-        Ok(value)
+        Ok(serde_json::to_value(value)?)
     }
     pub fn qualification_state(&self) -> Result<QualificationState> {
         let tx = self.db.unchecked_transaction()?;
@@ -72,6 +72,7 @@ pub(super) fn payment_evidence(snapshot: StoreSnapshot<'_>, attempt: &str) -> Re
     payment["ownership_evidence_version"] = json!(1);
     crate::qualification::validate_admission_balance(&payment)?;
     payment["lifecycle"] = read_lifecycle(snapshot, None)
+        .and_then(|state| Ok(serde_json::to_value(state)?))
         .unwrap_or_else(|_| json!({"available":false,"reason":"status_observation_unavailable"}));
     Ok(payment)
 }
@@ -202,7 +203,7 @@ fn lifecycle_jobs(db: &Connection) -> Result<Vec<LifecycleJob>> {
 fn read_lifecycle(
     StoreSnapshot { db, id }: StoreSnapshot<'_>,
     runtime: Option<&Store>,
-) -> Result<Value> {
+) -> Result<LifecycleSnapshot> {
     let version = 23;
     let mut pools = reporting::read_pools(db)?;
     let jobs = lifecycle_jobs(db)?;
@@ -230,7 +231,7 @@ fn read_lifecycle(
     if let Some(store) = runtime {
         reporting::enrich_runtime_pools(store, &mut pools)?;
     }
-    Ok(serde_json::to_value(lifecycle_parts(
+    lifecycle_parts(
         db,
         version,
         &id,
@@ -238,7 +239,7 @@ fn read_lifecycle(
         &jobs,
         &reporting::read_operations(db)?,
         &reserve_releases,
-    )?)?)
+    )
 }
 
 fn prepared_record_hashes(db: &Connection) -> Result<std::collections::BTreeMap<String, String>> {
