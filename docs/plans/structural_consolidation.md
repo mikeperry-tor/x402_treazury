@@ -1,8 +1,12 @@
 # Pre-merge structural consolidation
 
-**Status** - In progress on `structural_consolidation`, branched from
-`deadcode_pruning` at `508f97c8`. Slices A through D and the complete
-offline branch review passed. Continue on the separate pruning branch.
+**Status** - Implementation, qualification, and pruning passed on
+`structural_consolidation_pruned`. Finish documentation cleanup and final
+review here. The original implementation remains at `c6e578ff` on
+`structural_consolidation`. The checkpoint rows use the pruned history.
+Checks in earlier rows refer to the original boundaries. Historical
+baselines and the fix inventory below retain their original identifiers
+for comparison.
 
 The starting baseline for this plan is
 `5b6b64381bc6a501bb15076782f183b22d32c867` (following retirement of the dead
@@ -51,48 +55,48 @@ handoff.
 | Phase or item | Target | Commit or ref | Validation | Review | Status |
 | --- | --- | --- | --- | --- | --- |
 | [D](#slices-and-phase-commit-boundaries) | Lock plan scope, invariants, and squash mapping | Plan commit | Links, anchors, ASCII, diff, 66/66 partition | Design clean | Done |
-| [A1](#a1-unified-private-sqlite-opener-and-path-aliasing) | Shared `private_fs::sqlite` opener, aliasing checks, and audit | `a40419b5` | Static, Clippy, 181 library and 377 integration passes | Reviewed UTF-8 byte limits, recovery and registry aliases | Done |
-| [A2](#a2-strict-untrusted-json-decoder-and-audit) | Shared `strict_json` decoder across network and storage boundaries | `1bf06bb5` | Formatting, Clippy, 560 library and 173 integration passes | Reviewed exact numbers, duplicate keys and malformed challenge tokens | Done |
-| [A3](#a3-parse-boundary-redaction-for-config-and-env-files) | Shared `config_io` parse-boundary redaction and audit | `8de36409` | Formatting, Clippy, 328 library and 428 integration passes after redesign | Reviewed identifier validation before policy errors, patch keys and saved registry diagnostics | Done |
-| IA | Integration boundary A (A1 through A3) | `6a19b649`, `a17ed261`, `79c36050`, `a3d2dffd`, `9ce3afb4`, `4b278aed` | Static, Clippy, 32 compatibility, 1763 library and 573 integration passes. Logs in `target/structural-ia-*` | Reviewed trace isolation, qualification evidence, transaction facts, cache metadata and quote deadlines. Tree matched `e6b04d7b` after autosquash. Combined review passed | Done |
-| [B1](#b1-typed-payment-error-model-and-method-retry-policy) | Typed `ExchangeError`, single `MethodRetryPolicy`, relay pre-check | `61c6dd9a` | Clippy, compatibility, 1766 library and 179 integration passes. Final relay phase tests passed 205 cases | Reviewed phase and charge risk, attribution, signer fallback, refresh, warnings and relay advancement | Done |
-| [B2](#b2-unified-single-pass-challenge-to-offer-pipeline) | Single challenge-to-offer pipeline for static and managed payers | `09ce6a21` | Clippy, compatibility, 208 library and 356 integration passes before the final amount and pin tests in IB | Reviewed signing domains, original offers, extension forwarding, receipt Unicode, native amounts and padded observations | Done |
-| IB | Integration boundary B (B1 through B2) | `09ce6a21` | Static, Clippy, 32 compatibility, 1775 library and 473 integration passes in `target/structural-ib-final-*` | Consolidation and combined reviews passed. Tree matched `2568bc9d` after autosquash | Done |
-| [C1](#c1-store-identity-snapshots-and-single-parse-wallet-cli) | `StoreSnapshot` with singleton `instance` and `wallet_cli` `ConfigTier` | `4e5885b1` | Clippy, 32 compatibility, 581 library and 459 integration passes | Reviewed identity modes, keyed evidence, retry bindings and key errors | Done |
-| [C2](#c2-discovery-candidate-sum-type-and-unified-validation) | `Candidate` sum type and shared listener record validation | `83b4fa53` | Clippy, 241 library and 110 integration passes before the path fix in IC | Reviewed tombstones, aliases and schema reference disclosure in inspection and MCP results | Done |
-| [C3](#c3-rotation-store-disposition-and-ownership-consolidation) | Shared disposition CTE helper, operation-scoped health, self-keyed `ChainView` | `842e2683` | Clippy, 585 library, 415 integration and 92 lifecycle passes | Reviewed legacy schema 23, late confirmations, archived callbacks, rekeyed balances and diagnostic isolation | Done |
-| IC | Integration boundary C (C1 through C3) | `842e2683` | Static, Clippy, 32 compatibility, 450 library, 393 integration, 19 proving, 92 lifecycle and one codec pass in `target/structural-ic-verified-*` | Reviewed rejection of empty treasury paths before resolution. Tree matched `bb103110` after autosquash. Combined review passed | Done |
-| [D1](#d1-shared-qualification-contract-and-host-predicate) | Shared `QualificationContract`, `HostPolicy::allows_address`, env list | `40d71301`, `34f9af95`, `83cc6dad`, `d2dac308` | Clippy, 304 library, 336 integration passes and 290 runner passes after port checks | Reviewed owned Tor ports and child mode | Done |
-| [D2a](#d2-typed-qualification-events-and-lifecycle-snapshots) | Typed registry queries, Store output and archive adapter | `84af703b`, `918610e8`, `432cf6f8`, `5bb72800` | Clippy, 106 library and 291 runner passes | Reviewed event shapes, claim ownership, verified attempts and nonce conflicts | Done |
-| [D2b](#d2-typed-qualification-events-and-lifecycle-snapshots) | Typed lifecycle consumers and continuity checks | `db69f21d` | Clippy, 106 library and 292 runner passes | Reviewed missing health, changed bindings and restart continuity | Done |
-| [D3](#d3-deterministic-event-projection-and-controller-split) | Transactional dispatch and settlement checks | `fc47b1c3` | Clippy and 297 runner passes. Controller start scored 4 cognitive and 28 cyclomatic | Three rounds covered atomic reservations, restart order and polling. Completed in D3a | Done |
-| [D4](#d4-content-bound-execution-and-unified-tor-auditing) | Child connection, frozen inputs, executable checks, Tor identities and interval seals | `e37ddfe3`, `824f6e99`, `41459d1a` | Clippy, 225 library, one failover, 299 runner and 45 focused Tor passes. See `target/structural-seal*-*.log` | Reviewed contention, aliases, launch windows, control log privacy, early EOF and diagnostics. Completed in D4a | Done |
-| [D3a](#d3a-typed-qualification-decisions) | Typed decisions and polling | `12337455` | Clippy and 304 runner passes before ID | Reviewed reopening, readiness, reservation races, and original deadlines | Done |
-| [D4a](#d4a-cancellation-and-admission) | Start transaction, launches and fault notification | `7417c08c` | Clippy, 225 library, 306 runner, and one failover pass | Reviewed outage deadlines and forced cleanup with broken diagnostics | Done |
-| [D2c](#d2c-named-lifecycle-records) | Shared current lifecycle decoder | `d00480ec` | Clippy, 158 library, 307 runner, and one failover pass | Reviewed named lifecycle records, restart continuity, and service reservation rollback | Done |
-| ID | Integration boundary D | `d00480ec` | Static checks and complexity against both bases | Reviewed attempt ownership, typed projections, and lifecycle records. Combined and standalone reviews passed. Tree matched `e161c085` after autosquash from published `d2dac308` | Done |
-| F | Whole-branch combined review (`c074f313..HEAD`) | `da947944` | Static, Clippy, 32 compatibility, 2581 default, 19 proving, 92 lifecycle, and one codec pass | Reviewed job and operation agreement within each restart snapshot. Combined review passed | Done |
-| [S](#pre-merge-branch-squash-mapping) | Authorized pre-merge squash of superseded `fix(...)` commits | Pending | Tree parity (`git diff` empty) and invalidated checks | Post-squash review | Pending |
+| [A1](#a1-unified-private-sqlite-opener-and-path-aliasing) | Shared `private_fs::sqlite` opener, aliasing checks, and audit | `d0c6c846` | Static, Clippy, 181 library and 377 integration passes | Reviewed UTF-8 byte limits, recovery and registry aliases | Done |
+| [A2](#a2-strict-untrusted-json-decoder-and-audit) | Shared `strict_json` decoder across network and storage boundaries | `70965a8c` | Formatting, Clippy, 560 library and 173 integration passes | Reviewed exact numbers, duplicate keys and malformed challenge tokens | Done |
+| [A3](#a3-parse-boundary-redaction-for-config-and-env-files) | Shared `config_io` parse-boundary redaction and audit | `98f66618` | Formatting, Clippy, 328 library and 428 integration passes after redesign | Reviewed identifier validation before policy errors, patch keys and saved registry diagnostics | Done |
+| IA | Integration boundary A (A1 through A3) | `fe8aff2b`, `ba93de87`, `8212f678`, `65880658`, `5dcc0dff`, `08ecf6c3` | Static, Clippy, 32 compatibility, 1763 library and 573 integration passes. Logs in `target/structural-ia-*` | Reviewed trace isolation, qualification evidence, transaction facts, cache metadata and quote deadlines. Tree matched `e6b04d7b` after autosquash. Combined review passed | Done |
+| [B1](#b1-typed-payment-error-model-and-method-retry-policy) | Typed `ExchangeError`, single `MethodRetryPolicy`, relay pre-check | `b5a0fb61` | Clippy, compatibility, 1766 library and 179 integration passes. Final relay phase tests passed 205 cases | Reviewed phase and charge risk, attribution, signer fallback, refresh, warnings and relay advancement | Done |
+| [B2](#b2-unified-single-pass-challenge-to-offer-pipeline) | Single challenge-to-offer pipeline for static and managed payers | `451687e7` | Clippy, compatibility, 208 library and 356 integration passes before the final amount and pin tests in IB | Reviewed signing domains, original offers, extension forwarding, receipt Unicode, native amounts and padded observations | Done |
+| IB | Integration boundary B (B1 through B2) | `451687e7` | Static, Clippy, 32 compatibility, 1775 library and 473 integration passes in `target/structural-ib-final-*` | Consolidation and combined reviews passed. Tree matched `2568bc9d` after autosquash | Done |
+| [C1](#c1-store-identity-snapshots-and-single-parse-wallet-cli) | `StoreSnapshot` with singleton `instance` and `wallet_cli` `ConfigTier` | `56aba1b0` | Clippy, 32 compatibility, 581 library and 459 integration passes | Reviewed identity modes, keyed evidence, retry bindings and key errors | Done |
+| [C2](#c2-discovery-candidate-sum-type-and-unified-validation) | `Candidate` sum type and shared listener record validation | `8c892d14` | Clippy, 241 library and 110 integration passes before the path fix in IC | Reviewed tombstones, aliases and schema reference disclosure in inspection and MCP results | Done |
+| [C3](#c3-rotation-store-disposition-and-ownership-consolidation) | Shared disposition CTE helper, operation-scoped health, self-keyed `ChainView` | `05edf0b0` | Clippy, 585 library, 415 integration and 92 lifecycle passes | Reviewed legacy schema 23, late confirmations, archived callbacks, rekeyed balances and diagnostic isolation | Done |
+| IC | Integration boundary C (C1 through C3) | `05edf0b0` | Static, Clippy, 32 compatibility, 450 library, 393 integration, 19 proving, 92 lifecycle and one codec pass in `target/structural-ic-verified-*` | Reviewed rejection of empty treasury paths before resolution. Tree matched `bb103110` after autosquash. Combined review passed | Done |
+| [D1](#d1-shared-qualification-contract-and-host-predicate) | Shared `QualificationContract`, `HostPolicy::allows_address`, env list | `b9c25d49`, `3e1baa10`, `dc50b77b`, `dddef264` | Clippy, 304 library, 336 integration passes and 290 runner passes after port checks | Reviewed owned Tor ports and child mode | Done |
+| [D2a](#d2-typed-qualification-events-and-lifecycle-snapshots) | Typed registry queries, Store output and archive adapter | `0fd36d9c`, `8db7838a`, `0e762023`, `aaabee61` | Clippy, 106 library and 291 runner passes | Reviewed event shapes, claim ownership, verified attempts and nonce conflicts | Done |
+| [D2b](#d2-typed-qualification-events-and-lifecycle-snapshots) | Typed lifecycle consumers and continuity checks | `071205ce` | Clippy, 106 library and 292 runner passes | Reviewed missing health, changed bindings and restart continuity | Done |
+| [D3](#d3-deterministic-event-projection-and-controller-split) | Transactional dispatch and settlement checks | `aaf5cd7d` | Clippy and 297 runner passes. Controller start scored 4 cognitive and 28 cyclomatic | Three rounds covered atomic reservations, restart order and polling. Completed in D3a | Done |
+| [D4](#d4-content-bound-execution-and-unified-tor-auditing) | Child connection, frozen inputs, executable checks, Tor identities and interval seals | `e24962e1`, `8aa2ea7e`, `bb86218d` | Clippy, 225 library, one failover, 299 runner and 45 focused Tor passes. See `target/structural-seal*-*.log` | Reviewed contention, aliases, launch windows, control log privacy, early EOF and diagnostics. Completed in D4a | Done |
+| [D3a](#d3a-typed-qualification-decisions) | Typed decisions and polling | `4207bbb4` | Clippy and 304 runner passes before ID | Reviewed reopening, readiness, reservation races, and original deadlines | Done |
+| [D4a](#d4a-cancellation-and-admission) | Start transaction, launches and fault notification | `01a896e5` | Clippy, 225 library, 306 runner, and one failover pass | Reviewed outage deadlines and forced cleanup with broken diagnostics | Done |
+| [D2c](#d2c-named-lifecycle-records) | Shared current lifecycle decoder | `ff8f60cf` | Clippy, 158 library, 307 runner, and one failover pass | Reviewed named lifecycle records, restart continuity, and service reservation rollback | Done |
+| ID | Integration boundary D | `ff8f60cf` | Static checks and complexity against both bases | Reviewed attempt ownership, typed projections, and lifecycle records. Combined and standalone reviews passed. Tree matched `e161c085` after autosquash from published `d2dac308` | Done |
+| F | Whole-branch combined review (`c074f313..HEAD`) | `2c47c830` | Static, Clippy, 32 compatibility, 2581 default, 19 proving, 92 lifecycle, and one codec pass | Reviewed job and operation agreement within each restart snapshot. Combined review passed | Done |
+| [S](#pre-merge-branch-squash-mapping) | Fold only eligible standalone fixes | `f61d93a7` | Tree matches `c6e578ff`. Full offline checks passed again | Reviewed 41 folds, 85 retained commits in order, and unchanged existing refs | Done |
 | C | Remove completed plan and review final plan-free branch | Pending | Links, anchors, `git diff --check` | Cleanup review | Pending |
 
 #### Open findings and next action
 
-- **Next action** - Create `structural_consolidation_pruned` from the
-  implementation branch. Fold eligible Tier 1 fixes only on the new branch,
-  verify tree parity and retained commits, and review before cleanup.
+- **Next action** - Carry the offline qualification result into the testing
+  guide, update module links, remove this plan, and review the clean diff.
 - **B1** - Payment and relay decisions share typed exchange facts.
   Original diagnostics and acquisition errors retain internal `anyhow`
   values to preserve source details. This differs from the edge-only target.
-- **Validation** - The ordered checks passed in
-  `target/structural-f-restart.log`. Linux, Docker consensus, and live
-  qualification remain unverified.
-- **History** - Preserve the retired pruning plan and all checkpoint commits.
-  Fold only eligible standalone fixes on `structural_consolidation_pruned`.
-  Keep the implementation branch and every other existing ref unchanged
-  during Phase S. Some Tier 1 fixes overlap earlier consumers than the
-  original target table indicates. Check the first consuming commit before
-  folding, especially JSON decoding in A2 and A3 and lifecycle evidence in
-  D2. Keep dependent changes together so intermediate commits still build.
+- **Validation** - See `target/structural-s-complete.log`. The ordered run
+  passed static checks, Clippy, 32 compatibility, 2581 default, 19 proving,
+  92 lifecycle, and one codec test. Linux, Docker consensus, and live
+  qualification remain unverified. The host ran Rust 1.100.1. The release
+  toolchain check requires Rust 1.99.1 and failed on this host.
+- **History** - The retained sequence from `92b2c5e7` keeps both published
+  D1 fixups and all plan and companion commits. The local mapping in
+  `target/structural-pruned-map.txt` lists the original, rewritten, and
+  folded commits per row. Twelve intermediate compile and Clippy checks
+  used the same code before aligning documentation with implementation.
+  See `target/structural-s-first-map.txt` and `target/structural-s-*.log`.
 
 ## Preserved invariants, pinned dependencies, and authority limits
 
@@ -917,9 +921,9 @@ through D, and are not depended on by kept refactors or Tier 3 commits:
 | **A1** (4 fixes) | `f11497a2`, `1d8b2ea9`, `bafce9f6`, `153c44c1` | All follow kept `52a386fa` |
 | **A2** (1 fix) | `4a0b4463` | - |
 | **A3** (3 fixes) | `a66d194a`, `52ccad35`, `42d4d543` | - |
-| **B1** (5 fixes) | `c632669f`, `a36d5ef8`, `b7ce0218`, `1123738b`, `83e31757` | Optional companion: `2e19ce9a` |
+| **B1** (5 fixes) | `c632669f`, `a36d5ef8`, `b7ce0218`, `1123738b`, `83e31757` | Retained companion: `2e19ce9a` |
 | **B2** (5 fixes) | `95174b15`, `1fda1ced`, `9c2f40c3`, `83760150`, `6c9d3ffd` | - |
-| **C1** (2 fixes) | `6c347697`, `6962e4f7` | Optional companion: `a410836c` |
+| **C1** (2 fixes) | `6c347697`, `6962e4f7` | Retained companion: `a410836c` |
 | **C2** (1 fix) | `94c2d4a7` | - |
 | **C3** (2 fixes) | `a8478dbe`, `cd5e0c1f` | `a8478dbe` overlaps `52a386fa` on `src/rotation/store.rs` and `34076a46` on `funding.rs`; keep in place if rebase conflicts |
 | **D1** (6 fixes) | `2d8a27b5`, `bcdb2f6a`, `dcf54570`, `4bbdbfdf`, `817bea3a`, `3eaafff5` | - |
