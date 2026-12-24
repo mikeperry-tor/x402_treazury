@@ -121,8 +121,9 @@ target/release/examples/live_integration report \
 - **Payment verification:** Canonical `EXPIRED_UNUSED` and `NOT_SIGNED` stop
   observation with a warning (an MCP success without verified debit cannot pass
   as paid). When a managed call traverses multiple wallets after a structured
-  insufficient-funds `402`, every signed attempt consumes the case permit and
-  retains its own receipt and debit proof.
+  insufficient-funds `402`, each admitted attempt counts against the
+  case permit. Check each attempt for a verified debit or canonical
+  evidence that it expired unused.
 - **Reports:** JSON retains private details; Markdown is sanitized. Neither
   overwrites existing files; omit `--run` to report all runs. Add
   `--eligibility` to inspect windows and run readiness without launching

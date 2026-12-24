@@ -39,8 +39,8 @@ fn report_install_catalogs(f: &mut Fixture) {
         .unwrap();
 }
 
-// Complete expectations are authored here, independently of report generators.
-// Only pin digests derive from the exact synthetic bytes installed by the fixture.
+// Expected evidence is independent of report calculations. The fixture shares
+// the fee explanation and derives pin digests from the installed bytes.
 fn report_expected_base() -> Value {
     json!({"version":2,"authorization":"review_1","api_reserved_atomic":0,
         "total_test_budget_atomic":40000,"test_budget_used_atomic":0,"test_budget_remaining_atomic":40000,
@@ -73,7 +73,7 @@ fn report_expected_selected(pins: &Pins) -> Value {
     report["fee_observations"] = json!({"asset":"Base USDC","threshold_atomic":10000,
         "admissions_status":"invalid_or_incomplete","challenges_status":"invalid_or_incomplete",
         "cases":[{"case":"call","admitted_above_one_cent":null,"admitted_atomic":null,"challenge_observations":[],"verified_debit_above_one_cent":null,"verified_debit_atomic":null}],
-        "meaning":"Observed challenge offers, managed admissions and canonical debits are separate evidence. Offers may be rejected or unselected and grant no payment authority. Admission precedes signing and is not a debit. Missing evidence is not zero; no provider-wide maximum or minimum wallet size is inferred. Headerless legacy body offers are not captured."});
+        "meaning":crate::fees::MEANING});
     report["reliability"] = json!([]);
     report["rotation"] = json!([]);
     report["concurrency"] = json!([]);

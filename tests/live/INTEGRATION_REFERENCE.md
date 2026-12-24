@@ -83,16 +83,20 @@ Single-run reports emit `fee_observations` recording challenge offers, admitted
 Base USDC amounts, and verified canonical debits, each with a strict `> 10000`
 atomic ($0.01) flag:
 
-- Challenge capture records up to 2 observations per case (initial challenge
-  plus an allowed unsigned payer-change retry), up to 65,536 encoded header
-  bytes and 128 offers per observation. Reaching a bound logs a warning and
-  records explicit report evidence rather than a partial list.
-- Retains only amounts, fixed scheme and asset classes, and a header hash (no
-  prose, extensions, or payee addresses). Headerless legacy v1 body offers
-  stay unobserved.
-- Version 2 admission evidence uses `signed_admission_pending` (local signing
-  and validation happened before the separate financial transaction committed);
-  case charges survive failed or uncertain commits without authorizing replay.
+- The application records each challenge it handles, including later
+  wallet attempts. A paid case can normalize a v1 body into a header.
+  Unsigned-only cases and failed normalization use the original headers.
+- Each observation allows up to 65,536 encoded header bytes and 128 offers.
+  Exceeding either limit records a warning and a status with an empty list.
+  The event can retain a header hash. The fee report shows offer amounts,
+  scheme and asset classifications, and timing without seller prose,
+  extensions, or payee addresses.
+- The application records `signed_admission_pending` after local signing
+  and validation, before the wallet transaction commits. The reservation
+  survives a failed or uncertain commit. Only a verified debit establishes
+  spending. A case with multiple attempts needs a debit for every consumed
+  authorization and proof of non-use for the rest before it can report
+  a verified total.
 
 ## Help cache assertions
 
