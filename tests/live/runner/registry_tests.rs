@@ -97,6 +97,8 @@ fn waiting_reservation_rechecks_provider_evidence_after_writer_commit() {
     let response=json!({"result":{"isError":false,"content":[{"type":"text","text":json!({"degraded":false}).to_string()}]}});
     r.finish_unsigned("test_run","call",&serde_json::to_vec(&response).unwrap(),true).unwrap();
     assert!(r.dependencies_ready("test_run","dependent").unwrap());
+    let projection=r.projection(&f.manifest,true).unwrap();
+    assert!(projection.dependencies(&["smoke".into()]));
     let before=reserved(&r);
     let writer=report_db(&f);
     writer.execute_batch("BEGIN IMMEDIATE; UPDATE cases SET result_hash='changed' WHERE id='call'").unwrap();
@@ -677,6 +679,10 @@ fn execution_is_single_use_even_at_the_same_timestamp() {
     f.prepare(&mut r);
     let end = r.begin_execution(&f.manifest.run_id, 10).unwrap();
     assert_eq!(end, 910);
+    let snapshot=r.projection(&f.manifest,true).unwrap();
+    let windows=crate::resumption::eligibility(&f.manifest,&snapshot,10).unwrap();
+    assert_eq!(json!(windows)["original_deadline"],910);
+    assert!(crate::resumption::eligibility(&f.manifest,&snapshot,9).is_err());
     assert!(r.begin_execution(&f.manifest.run_id, 10).is_err());
     assert!(r.require_unstarted(&f.manifest.run_id).is_err());
     let report = r.report(Some(&f.manifest.run_id), 10).unwrap();
@@ -762,7 +768,7 @@ fn managed_application_report_distinguishes_admission_from_settlement_and_refuse
             .unwrap();
         registry.dispatching("test_run", "call").unwrap();
         registry.seed_observation("test_run", "application_claim", &json!({"case":"call","session":"session","server":"main","source":"api","tool":"api_read","mode":"managed","started_micros":0}), 10).unwrap();
-        let mut event = json!({"case":"call","session":"session","stage":"signed_admission_pending","admission_evidence_version":2,"ownership_evidence_version":1,"payer_role":"ACTIVE","reserve_slot":null,"claim_generation":null,"balance_evidence":{"schema_version":3,"estimate_atomic":null},"amount":"1","attempt_id":"attempt"});
+        let mut event = json!({"case":"call","session":"session","pool":"p","pool_name":"pool","wallet":"w","generation":0,"requirements_hash":"hash","address":format!("0x{:040x}",1),"admitted_micros":0,"lifecycle":{"available":false,"reason":"status_observation_unavailable"},"stage":"signed_admission_pending","admission_evidence_version":2,"ownership_evidence_version":1,"payer_role":"ACTIVE","reserve_slot":null,"claim_generation":null,"balance_evidence":{"schema_version":3,"estimate_atomic":null},"amount":"1","attempt_id":"attempt"});
         if version == 0 {
             event["stage"] = json!("admitted_before_signing");
             event
@@ -954,6 +960,24 @@ fn later_success_never_hides_an_earlier_pending_authorization() {
                 assert_eq!(reserved(&r),20000);
                 db.execute("UPDATE events SET detail=?1 WHERE kind='application_receipt'",[receipt.to_string()]).unwrap();
             }
+            let mut positional = proof.clone();
+            let p = &proof["proof"];
+            positional["proof"] = json!([p["transaction"],p["block_height"],p["block_hash"],
+                p["payer"],p["payee"],p["amount_atomic"],p["nonce"]]);
+            db.execute("UPDATE events SET detail=?1 WHERE kind='application_debit_verified'",[positional.to_string()]).unwrap();
+            assert!(r.verified_debits("test_run").is_err());
+            assert!(r.reserve_batch("test_run", "positional", &["next".into()], 12).is_err());
+            assert_eq!(r.execution_state("test_run", "next").unwrap(), "UNATTEMPTED");
+            assert_eq!(reserved(&r), 20000);
+            db.execute("UPDATE events SET detail=?1 WHERE kind='application_debit_verified'",[proof.to_string()]).unwrap();
+            for field in ["$.extra", "$.proof.extra"] {
+                db.execute("UPDATE events SET detail=json_set(detail,?1,1) WHERE kind='application_debit_verified'",[field]).unwrap();
+                assert!(r.verified_debits("test_run").is_err());
+                assert!(r.reserve_batch("test_run", "unknown", &["next".into()], 12).is_err());
+                assert_eq!(r.execution_state("test_run", "next").unwrap(), "UNATTEMPTED");
+                assert_eq!(reserved(&r), 20000);
+                db.execute("UPDATE events SET detail=?1 WHERE kind='application_debit_verified'",[proof.to_string()]).unwrap();
+            }
             let misplaced = json!({"case":"next","outcome":"EXPIRED_UNUSED","owner_closed":true,
                 "attempts":[{"attempt_id":"b","resolution":{"attempt_id":"b","outcome":"EXPIRED_UNUSED","height":12,"hash":"block","block_time":100}}]});
             db.execute("INSERT INTO events(run,kind,detail,at) VALUES('test_run','payment_observed',?1,12)",[misplaced.to_string()]).unwrap();
@@ -1054,7 +1078,7 @@ fn seller_receipts_are_correlated_but_never_promoted_to_chain_evidence() {
         r.verified_debits("test_run").unwrap().is_empty(),
         "later debit cannot hide unresolved earlier charge"
     );
-    let observed = json!({"case":"call","attempts":[{"attempt_id":"earlier","resolution":{"attempt_id":"earlier","outcome":"EXPIRED_UNUSED","height":42,"hash":format!("0x{:064x}",4),"block_time":1000}}]});
+    let observed = json!({"case":"call","owner_closed":true,"outcome":"USED","attempts":[{"attempt_id":"earlier","resolution":{"attempt_id":"earlier","outcome":"EXPIRED_UNUSED","height":42,"hash":format!("0x{:064x}",4),"block_time":1000}}]});
     r.seed_observation("test_run", "payment_observed", &observed, 10)
         .unwrap();
     assert_eq!(r.verified_debits("test_run").unwrap().len(), 1);
@@ -1752,7 +1776,7 @@ fn reliability_dependency_requires_the_earlier_dispatch_only() {
     r.seed_observation(
         "test_run",
         "mcp_dispatch_intent",
-        &json!({"case":"call"}),
+        &json!({"case":"call","server":"main","source":"api"}),
         10,
     )
     .unwrap();

@@ -1,19 +1,63 @@
 //! Offline dispatch eligibility. This does not authorize or launch a paid session.
 use crate::manifest::{Manifest, Scenario};
+use crate::registry::projection::QualificationProjection;
 use anyhow::{Context, Result, ensure};
+#[cfg(test)]
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// `now` is injected so cross-window and clock-change behavior requires no sleeps.
-/// Prior reservations are observed, never turned back into unattempted cases.
-pub fn inspect(manifest: &Manifest, report: &Value, now: u64) -> Result<Value> {
-    let cases = index_cases(&report["cases"])?;
+#[derive(serde::Serialize)]
+pub(crate) struct Eligibility {
+    pub eligible: Vec<String>,
+    waiting_window: Vec<String>,
+    expired_window: Vec<String>,
+    observe_only_count: usize,
+    original_deadline: Option<u64>,
+    scope: &'static str,
+}
+type Cases<'a> = BTreeMap<&'a str, (Option<&'a str>, Option<&'a str>)>;
+pub(crate) fn eligibility(
+    m: &Manifest,
+    p: &QualificationProjection,
+    now: u64,
+) -> Result<Eligibility> {
+    let evaluation = p
+        .evaluation
+        .as_ref()
+        .context("missing eligibility evidence")?;
+    let cases = p
+        .cases
+        .iter()
+        .map(|c| {
+            (
+                c.case.as_str(),
+                (Some(c.execution.as_str()), Some(c.settlement.as_str())),
+            )
+        })
+        .collect();
+    inspect_cases(
+        m,
+        cases,
+        now,
+        Ok(&evaluation.timeline),
+        Ok(p.debits.keys().map(String::as_str).collect()),
+        matches!(evaluation.application, Ok(true)),
+    )
+}
+fn inspect_cases(
+    manifest: &Manifest,
+    cases: Cases<'_>,
+    now: u64,
+    events: Result<&[(bool, Option<u64>)]>,
+    proofs: Result<BTreeSet<&str>>,
+    application_complete: bool,
+) -> Result<Eligibility> {
     let declared: BTreeSet<_> = manifest.cases.iter().map(|c| c.id.as_str()).collect();
     ensure!(
         cases.keys().copied().collect::<BTreeSet<_>>() == declared,
         "resume case inventory differs from manifest"
     );
-    let end = original_deadline(&report["runtime_events"], now, manifest.limits.run_seconds)?;
+    let end = original_deadline(events?, now, manifest.limits.run_seconds)?;
     let scheduled: Vec<_> = manifest
         .phases
         .iter()
@@ -24,29 +68,20 @@ pub fn inspect(manifest: &Manifest, report: &Value, now: u64) -> Result<Value> {
             && scheduled.iter().copied().collect::<BTreeSet<_>>() == declared,
         "resume phase case inventory differs from manifest"
     );
-    let observed = prior_observations(manifest, report, &cases, &declared)?;
+    let observed = prior_observations(manifest, &proofs?, &cases, &declared, application_complete)?;
     eligibility_report(manifest, &cases, now, end, observed)
 }
 
-fn index_cases(rows: &Value) -> Result<BTreeMap<&str, &Value>> {
-    let rows = rows.as_array().context("resume cases missing")?;
-    let mut cases = BTreeMap::new();
-    for row in rows {
-        let id = row["case"].as_str().context("resume case ID missing")?;
-        ensure!(cases.insert(id, row).is_none(), "duplicate resume case");
-    }
-    Ok(cases)
-}
-
-fn original_deadline(events: &Value, now: u64, run_seconds: u64) -> Result<Option<u64>> {
-    let events = events.as_array().context("resume runtime events missing")?;
+fn original_deadline(
+    events: &[(bool, Option<u64>)],
+    now: u64,
+    run_seconds: u64,
+) -> Result<Option<u64>> {
     let mut first = None;
-    for event in events {
-        let at = event["at"]
-            .as_u64()
-            .context("resume event timestamp missing")?;
+    for &(started, at) in events {
+        let at = at.context("resume event timestamp missing")?;
         ensure!(at <= now, "wall clock moved backwards; resume refused");
-        if event["kind"] == "execution_started" {
+        if started {
             ensure!(
                 first.replace(at).is_none(),
                 "duplicate initial execution timestamp"
@@ -65,45 +100,36 @@ fn original_deadline(events: &Value, now: u64, run_seconds: u64) -> Result<Optio
 
 fn prior_observations(
     manifest: &Manifest,
-    report: &Value,
-    cases: &BTreeMap<&str, &Value>,
+    proofs: &BTreeSet<&str>,
+    cases: &Cases<'_>,
     declared: &BTreeSet<&str>,
+    application_complete: bool,
 ) -> Result<usize> {
     // Validate financial state even when there is no eligible window. Missing proof
     // is not permission to use the balance again or to ignore an old liability.
-    let proofs = &report["canonical_api_debits"];
     ensure!(
-        proofs["status"] == "validated",
-        "resume canonical accounting is invalid or incomplete"
-    );
-    let proofs = proofs["cases"]
-        .as_object()
-        .context("resume debit proofs missing")?;
-    ensure!(
-        proofs.keys().all(|id| declared.contains(id.as_str())),
+        proofs.is_subset(declared),
         "resume debit names unknown case"
     );
     let mut observed = 0usize;
     for case in &manifest.cases {
         let row = cases[case.id.as_str()];
-        let state = row["execution"]
-            .as_str()
-            .context("resume execution missing")?;
+        let state = row.0.context("resume execution missing")?;
         match state {
             "UNATTEMPTED" => ensure!(
-                row["settlement"] == "UNOBSERVED" && !proofs.contains_key(&case.id),
+                row.1 == Some("UNOBSERVED") && !proofs.contains(case.id.as_str()),
                 "untouched case has payment evidence"
             ),
             "SKIPPED_TARGET_REACHED" => observed += 1, // Registry validates the immutable skip boundary.
             "COMPLETED" | "TRANSPORT_UNCERTAIN" => {
                 observed += 1;
-                match row["settlement"].as_str() {
+                match row.1 {
                     Some("NOT_SIGNED" | "EXPIRED_UNUSED") => ensure!(
-                        !proofs.contains_key(&case.id),
+                        !proofs.contains(case.id.as_str()),
                         "unused payment has a debit proof"
                     ),
                     Some("USED") => ensure!(
-                        !case.unsigned && proofs.contains_key(&case.id),
+                        !case.unsigned && proofs.contains(case.id.as_str()),
                         "used authorization lacks canonical debit proof"
                     ),
                     _ => anyhow::bail!(
@@ -119,12 +145,8 @@ fn prior_observations(
         }
     }
     if observed > 0 {
-        let evidence = &report["application_evidence"];
         ensure!(
-            evidence["payment_attempts_correlated"].as_u64().is_some()
-                && evidence["without_completion"]
-                    .as_array()
-                    .is_some_and(Vec::is_empty),
+            application_complete,
             "prior application identity/completion evidence is invalid or incomplete"
         );
     }
@@ -133,11 +155,11 @@ fn prior_observations(
 
 fn eligibility_report(
     manifest: &Manifest,
-    cases: &BTreeMap<&str, &Value>,
+    cases: &Cases<'_>,
     now: u64,
     end: Option<u64>,
     observed: usize,
-) -> Result<Value> {
+) -> Result<Eligibility> {
     let expired = end.is_some_and(|end| now >= end);
     let mut eligible = Vec::new();
     let mut waiting = Vec::new();
@@ -151,7 +173,7 @@ fn eligibility_report(
         let untouched: Vec<_> = phase
             .cases
             .iter()
-            .filter(|id| cases[id.as_str()]["execution"] == "UNATTEMPTED")
+            .filter(|id| cases[id.as_str()].0 == Some("UNATTEMPTED"))
             .collect();
         if matches!(
             phase.scenario,
@@ -162,7 +184,7 @@ fn eligibility_report(
                 "partially dispatched rotation/lifecycle remains observation-only"
             );
         }
-        for id in untouched {
+        for id in untouched.into_iter().cloned() {
             if expired || now >= window.not_after {
                 closed.push(id);
             } else if now < window.not_before {
@@ -172,11 +194,57 @@ fn eligibility_report(
             }
         }
     }
-    Ok(
-        json!({"eligible":eligible,"waiting_window":waiting,"expired_window":closed,
-        "observe_only_count":observed,"original_deadline":end,
-        "scope":"offline eligibility only; unchanged provenance, authority, clean prior processes, production state and supervised network qualification must still pass before dispatch"}),
-    )
+    Ok(Eligibility {
+        eligible,
+        waiting_window: waiting,
+        expired_window: closed,
+        observe_only_count: observed,
+        original_deadline: end,
+        scope: "offline eligibility only; unchanged provenance, authority, clean prior processes, production state and supervised network qualification must still pass before dispatch",
+    })
+}
+
+#[cfg(test)]
+fn inspect(manifest: &Manifest, report: &Value, now: u64) -> Result<Value> {
+    let mut cases = Cases::new();
+    for row in report["cases"].as_array().context("resume cases missing")? {
+        let id = row["case"].as_str().context("resume case ID missing")?;
+        ensure!(
+            cases
+                .insert(id, (row["execution"].as_str(), row["settlement"].as_str()))
+                .is_none(),
+            "duplicate resume case"
+        );
+    }
+    let events = report["runtime_events"].as_array().map(|rows| {
+        rows.iter()
+            .map(|e| (e["kind"] == "execution_started", e["at"].as_u64()))
+            .collect::<Vec<_>>()
+    });
+    let proofs = &report["canonical_api_debits"];
+    let proofs = if proofs["status"] == "validated" {
+        proofs["cases"]
+            .as_object()
+            .map(|rows| rows.keys().map(String::as_str).collect())
+            .context("resume debit proofs missing")
+    } else {
+        Err(anyhow::anyhow!(
+            "resume canonical accounting is invalid or incomplete"
+        ))
+    };
+    let app = &report["application_evidence"];
+    let complete = app["payment_attempts_correlated"].as_u64().is_some()
+        && app["without_completion"]
+            .as_array()
+            .is_some_and(Vec::is_empty);
+    Ok(serde_json::to_value(inspect_cases(
+        manifest,
+        cases,
+        now,
+        events.as_deref().context("resume runtime events missing"),
+        proofs,
+        complete,
+    )?)?)
 }
 
 #[cfg(test)]

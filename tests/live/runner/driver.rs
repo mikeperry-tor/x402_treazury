@@ -363,7 +363,7 @@ fn publish_result(registry:&registry::Registry,run:&str,now:i64,directory:&std::
 fn eligibility_status(registry:&registry::Registry,id:&str,now:i64)->serde_json::Value{
                 let unstarted = registry.require_unstarted(id).is_ok();
                 match registry.manifest(id).and_then(|manifest| {
-                    resumption::inspect(&manifest, &registry.projection(&manifest,true)?.evidence, u64::try_from(now)?)
+                    resumption::eligibility(&manifest, &registry.projection(&manifest,true)?, u64::try_from(now)?)
                 }) {
                     Ok(windows) => {
                         serde_json::json!({"status":"observed","run_unstarted":unstarted,"execution_authorized":false,"windows":windows})

@@ -9,7 +9,28 @@ use x402_treazury::qualification::{
     lifecycle::restart::{self, Checkpoint},
 };
 
-pub(crate) fn report(events: &[Value], manifest: &Manifest, phase: &Phase) -> Result<Value> {
+use crate::registry::decisions::{Assessment, Status};
+#[cfg(test)]
+fn report(events: &[Value], m: &Manifest, phase: &Phase) -> Result<Value> {
+    Ok(serde_json::to_value(assess(events, m, phase)?.evidence)?)
+}
+pub(crate) struct RestartOutcome {
+    pub evidence: Assessment,
+    pub reopened: bool,
+}
+impl RestartOutcome {
+    fn incomplete(reason: &str, reopened: bool) -> Self {
+        Self {
+            evidence: Assessment::new(Status::Incomplete, json!({"reason":reason})),
+            reopened,
+        }
+    }
+}
+pub(crate) fn assess(
+    events: &[Value],
+    manifest: &Manifest,
+    phase: &Phase,
+) -> Result<RestartOutcome> {
     let Scenario::Lifecycle {
         restart,
         ref rounds,
@@ -34,13 +55,22 @@ pub(crate) fn report(events: &[Value], manifest: &Manifest, phase: &Phase) -> Re
         }
     }
     let Some(requested_at) = state.requested else {
-        return Ok(json!({"status":"incomplete","reason":"restart checkpoint not observed"}));
+        return Ok(RestartOutcome::incomplete(
+            "restart checkpoint not observed",
+            false,
+        ));
     };
     let Some(drained_at) = state.drained else {
-        return Ok(json!({"status":"incomplete","reason":"graceful drain not verified"}));
+        return Ok(RestartOutcome::incomplete(
+            "graceful drain not verified",
+            false,
+        ));
     };
     let Some(completed_at) = state.completed else {
-        return Ok(json!({"status":"incomplete","reason":"application reopening not verified"}));
+        return Ok(RestartOutcome::incomplete(
+            "application reopening not verified",
+            false,
+        ));
     };
     let [requested, drained, completed] =
         [requested_at, drained_at, completed_at].map(|at| &events[at]["detail"]);
@@ -111,8 +141,9 @@ pub(crate) fn report(events: &[Value], manifest: &Manifest, phase: &Phase) -> Re
     let event = |kind, index| {
         crate::rotation_report::round_event(events, kind, &phase.id, index, rounds.len())
     };
-    let (_, promotion) =
+    let (promoted_at, promotion) =
         event("rotation_promotion", 0)?.context("restart first promotion missing")?;
+    ensure!(promoted_at < requested_at, "restart preceded promotion");
     ensure!(
         rounds.len() == 2
             && selected.name == rounds[0].pool
@@ -122,9 +153,10 @@ pub(crate) fn report(events: &[Value], manifest: &Manifest, phase: &Phase) -> Re
     let Some(original) =
         crate::rotation_report::replacement_job(promotion, pool, events, &rounds[0])?
     else {
-        return Ok(
-            json!({"status":"incomplete","reason":"replacement allocation continuity not observed"}),
-        );
+        return Ok(RestartOutcome::incomplete(
+            "replacement allocation continuity not observed",
+            false,
+        ));
     };
     ensure!(
         original["id"] == job,
@@ -157,9 +189,10 @@ pub(crate) fn report(events: &[Value], manifest: &Manifest, phase: &Phase) -> Re
         let Some((_, observed_at, observation)) =
             round_baseline(events, &phase.id, index, rounds.len())?
         else {
-            return Ok(
-                json!({"status":"incomplete","reason":"rotation round lacks a session baseline"}),
-            );
+            return Ok(RestartOutcome::incomplete(
+                "rotation round lacks a session baseline",
+                index == 1 && ready_at.is_some(),
+            ));
         };
         ensure!(
             observation["session"] == *expected_session,
@@ -172,9 +205,13 @@ pub(crate) fn report(events: &[Value], manifest: &Manifest, phase: &Phase) -> Re
             );
         }
     }
-    Ok(
-        json!({"status":"passed","checkpoint":restart,"from_session":previous.session,"to_session":next.session,"continuity":continuity}),
-    )
+    Ok(RestartOutcome {
+        reopened: true,
+        evidence: Assessment::new(
+            Status::Passed,
+            json!({"checkpoint":restart,"from_session":previous.session,"to_session":next.session,"continuity":continuity}),
+        ),
+    })
 }
 
 #[cfg(test)]
@@ -259,6 +296,24 @@ mod tests {
             ),
         ];
         (m, phase, events)
+    }
+    #[test]
+    fn first_generation_needs_verified_reopening_before_next_observation() {
+        let (m, phase, mut events) = fixture();
+        events.truncate(9);
+        events
+            .push(json!({"kind":"rotation_refill_ready","detail":{"phase":"lifecycle","round":0}}));
+        let reopened = assess(&events, &m, &phase).unwrap();
+        assert!(reopened.reopened);
+        assert_eq!(reopened.evidence.status, Status::Incomplete);
+        let mut generations =
+            crate::rotation_report::PassedRounds::from([((phase.id.clone(), 0), 17)]);
+        crate::rotation_report::apply_restart(&mut generations, &phase, &reopened);
+        assert_eq!(generations.len(), 1);
+        events.remove(8);
+        let missing = assess(&events, &m, &phase).unwrap();
+        crate::rotation_report::apply_restart(&mut generations, &phase, &missing);
+        assert!(generations.is_empty());
     }
     #[test]
     fn authenticated_ordered_sessions_and_clean_drain_prove_restart_continuity() {

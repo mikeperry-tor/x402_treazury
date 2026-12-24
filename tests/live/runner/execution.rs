@@ -81,16 +81,8 @@ async fn run_inner(
             "confinement profile differs from preparation"
         );
     }
-    let inspection = crate::resumption::inspect(
-        &manifest,
-        &registry.projection(&manifest,true)?.evidence,
-        u64::try_from(now()?)?,
-    )?;
-    if inspection["eligible"]
-        .as_array()
-        .context("eligible cases missing")?
-        .is_empty()
-    {
+    let inspection=crate::resumption::eligibility(&manifest,&registry.projection(&manifest,true)?,u64::try_from(now()?)?)?;
+    if inspection.eligible.is_empty(){
         eprintln!(
             "no untouched cases in an open execution window; no child started; prior work remains observation-only"
         );
@@ -203,81 +195,19 @@ fn listener_clients(manifest:&Manifest,config:&MetaConfig,environment:&mut BTree
 }
 fn summarize(registry: &Registry, m: &Manifest) -> Result<u8> {
     let projection=registry.projection(m,true)?;
-    let report=&projection.evidence;
-    registry.application_evidence(&m.run_id)?;
-    let outage_qualified = report["runtime_events"]
-        .as_array()
-        .is_some_and(|events| events.iter().any(|e| e["kind"] == "tor_outage_qualified"));
-    if outage_qualified {
+    use crate::registry::decisions::Outcome;
+    let outcome=projection.summary(m)?;
+    if projection.evaluation.as_ref().is_some_and(|e|e.outage){
         for phase in &m.phases {
             if matches!(phase.scenario, Scenario::TorOutage { .. }) {
                 crate::tor::outage::results(registry, m, phase)?;
             }
         }
     }
-    let cases = report["cases"].as_array().context("report cases missing")?;
-    let skipped = registry.validated_skips(&m.run_id)?;
-    let debits = &projection.debits;
-    let concurrency = report["concurrency"]
-        .as_array()
-        .context("concurrency report missing")?;
-    let concurrency_complete = concurrency
-        .iter()
-        .all(|c| matches!(c["status"].as_str(), Some("passed" | "failed")));
-    let rotation = report["rotation"]
-        .as_array()
-        .context("rotation report missing")?;
-    let rotation_complete = rotation
-        .iter()
-        .all(|r| matches!(r["status"].as_str(), Some("passed" | "failed")));
-    let (provider_complete, provider_passed) = crate::semantics::qualification(report, None)?;
-    let (help_complete, help_passed) = crate::help::qualification(report, None)?;
-    let (reliability_complete, reliability_passed) = crate::reliability::qualification(report)?;
-    let complete = help_complete
-        && reliability_complete
-        && provider_complete
-        && rotation_complete
-        && concurrency_complete
-        && cases.iter().all(|c| {
-            if c["case"].as_str().is_some_and(|id| skipped.contains(id)) {
-                return true;
-            }
-            c["execution"] == "COMPLETED"
-                && matches!(
-                    c["settlement"].as_str(),
-                    Some("NOT_SIGNED" | "USED" | "EXPIRED_UNUSED")
-                )
-                && debit_complete(c, m, debits)
-        });
-    let passed = help_passed
-        && reliability_passed
-        && provider_passed
-        && rotation.iter().all(|r| r["status"] == "passed")
-        && concurrency.iter().all(|c| c["status"] == "passed")
-        && cases.iter().all(|c| {
-            if c["case"].as_str().is_some_and(|id| skipped.contains(id)) {
-                return true;
-            }
-            (c["semantic"] == "PASSED"
-                || (c["case"]
-                    .as_str()
-                    .is_some_and(|id| crate::tor::outage::uncached(m, id))
-                    && c["semantic"] == "FAILED"
-                    && outage_qualified))
-                && matches!(
-                    c["settlement"].as_str(),
-                    Some("NOT_SIGNED" | "USED" | "EXPIRED_UNUSED")
-                )
-        });
     crate::print_run(registry,&m.run_id,now()?)?;
-    Ok(if !complete {
-        3
-    } else if !passed {
-        2
-    } else {
-        0
-    })
+    Ok(match outcome{Outcome::Incomplete=>3,Outcome::Failed=>2,Outcome::Passed=>0})
 }
+#[cfg(test)]
 pub(crate) fn debit_complete(
     case: &Value,
     manifest: &Manifest,
@@ -288,7 +218,7 @@ pub(crate) fn debit_complete(
     };
     has_debit(id,case["settlement"].as_str(),case["semantic"].as_str(),manifest,debits)
 }
-fn has_debit(id:&str,settlement:Option<&str>,semantic:Option<&str>,manifest:&Manifest,debits:&BTreeMap<String,Value>)->bool{
+pub(crate) fn has_debit(id:&str,settlement:Option<&str>,semantic:Option<&str>,manifest:&Manifest,debits:&BTreeMap<String,Value>)->bool{
     let requires_payment = manifest.cases.iter().any(|c| c.id == id && !c.unsigned);
     if settlement==Some("USED")||(requires_payment && semantic==Some("PASSED")){
         settlement==Some("USED") && debits.contains_key(id)
