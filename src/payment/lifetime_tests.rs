@@ -307,6 +307,13 @@ async fn static_upto_requires_facilitator_and_checks_signed_authority() {
     let mut raw = offer(2, "upto", 60);
     raw["extra"] = serde_json::json!({"facilitatorAddress":format!("0x{:040x}",2)});
     let value = challenge(2, vec![raw.clone()]);
+    let mut malformed = value.clone();
+    malformed["extensions"] = serde_json::json!([]);
+    assert!(
+        decode_header(STANDARD.encode(malformed.to_string()).as_bytes())
+            .and_then(|header| header.prepare(&payer.policy, PayerCapabilities::Static))
+            .is_err()
+    );
     let (_, selected, _) = decode_header(STANDARD.encode(value.to_string()).as_bytes())
         .unwrap()
         .prepare(&payer.policy, PayerCapabilities::Static)
