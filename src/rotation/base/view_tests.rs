@@ -86,11 +86,11 @@ fn query(history: bool) -> ChainQuery {
         } else {
             vec![]
         },
-        captures: BTreeMap::new(),
+        captures: BTreeMap::from([("wallet".into(), capture("wallet", None))]),
     }
 }
 
-fn capture(wallet: &str, checkpoint: Option<Anchor>) -> EvidenceCapture {
+pub(super) fn capture(wallet: &str, checkpoint: Option<Anchor>) -> EvidenceCapture {
     EvidenceCapture {
         namespace: uuid::Uuid::new_v4(),
         wallet: wallet.into(),
@@ -191,7 +191,7 @@ async fn historical_resolution_and_compatibility_share_identical_anchors() {
     let view = rpc.view(query).await.unwrap();
     assert_eq!(header_reads(&requests, 88), 2);
     assert!(view.balances.is_empty());
-    assert!(view.observations.is_empty());
+    assert!(view.diagnostic_reads().is_empty());
     assert!(view.balance_certificates.is_empty());
     assert_eq!(view.anchor, anchor(88));
     {
@@ -221,10 +221,25 @@ async fn historical_resolution_and_compatibility_share_identical_anchors() {
 }
 
 #[tokio::test]
+async fn duplicate_wallet_reads_cannot_overwrite_certificates() {
+    let (rpc, _, server, _) = fixture(false).await;
+    let mut request = query(false);
+    request.wallets.push(request.wallets[0].clone());
+    assert!(rpc.view(request).await.is_err());
+    let mut diagnostic = query(false);
+    diagnostic.captures.clear();
+    let view = rpc.view(diagnostic).await.unwrap();
+    assert_eq!(view.balances.len(), 1);
+    assert!(view.balance_certificates.is_empty());
+    assert!(view.validate_balance_bindings().is_err());
+    server.abort();
+}
+
+#[tokio::test]
 async fn balance_only_reads_one_header_pair_and_rechecks_both_anchors() {
     let (rpc, requests, server, _stamp) = fixture(false).await;
     let view = rpc.view(query(false)).await.unwrap();
-    let observation = &view.observations["wallet"];
+    let observation = view.balance_certificates["wallet"].observation();
     assert_eq!(observation.confirmed.anchor.height, 88);
     assert_eq!(observation.latest.anchor.height, 100);
 
@@ -255,7 +270,7 @@ async fn balance_only_reads_one_header_pair_and_rechecks_both_anchors() {
 async fn combined_history_acquires_new_admission_headers_without_relabeling_resolution() {
     let (rpc, requests, server, stamp) = fixture(false).await;
     let view = rpc.view(query(true)).await.unwrap();
-    let observation = &view.observations["wallet"];
+    let observation = view.balance_certificates["wallet"].observation();
     assert_eq!(
         view.resolutions["attempt"].anchor.as_ref().unwrap().height,
         88
@@ -331,7 +346,7 @@ async fn unused_authorization_requires_strictly_later_confirmed_time_for_release
         let view = rpc.view(query).await.unwrap();
         assert!(
             view.balances.is_empty()
-                && view.observations.is_empty()
+                && view.diagnostic_reads().is_empty()
                 && view.balance_certificates.is_empty()
         );
         if offset < 0 {
@@ -403,8 +418,22 @@ async fn old_and_host_future_blocks_do_not_veto_chain_observation() {
     for stamp in [61, now().unwrap() + 3600] {
         let (rpc, _, server, _) = fixture_timestamp(false, 1, stamp).await;
         let view = rpc.view(query(false)).await.unwrap();
-        assert_eq!(view.observations["wallet"].confirmed.anchor.height, 88);
-        assert_eq!(view.observations["wallet"].latest.anchor.height, 100);
+        assert_eq!(
+            view.balance_certificates["wallet"]
+                .observation()
+                .confirmed
+                .anchor
+                .height,
+            88
+        );
+        assert_eq!(
+            view.balance_certificates["wallet"]
+                .observation()
+                .latest
+                .anchor
+                .height,
+            100
+        );
         server.abort();
     }
 }

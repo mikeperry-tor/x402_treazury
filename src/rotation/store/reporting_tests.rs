@@ -173,7 +173,7 @@ fn malformed_exposure_is_unknown_only_for_affected_wallet_without_repair() {
 
 #[test]
 fn confirmed_operation_status_wins_over_stale_expiry_row() {
-    let (_dir, mut store) = current();
+    let (dir, mut store) = current();
     let job_id: String = store
         .db
         .query_row(
@@ -196,9 +196,13 @@ fn confirmed_operation_status_wins_over_stale_expiry_row() {
             [],
         )
         .unwrap();
+    crate::rotation::store::scheduling::restore_legacy_fixture_layout(&store.db).unwrap();
     let revision = store.snapshot().unwrap().0;
     store.save_snapshot(revision, b"later").unwrap();
-    store.db.execute_batch("PRAGMA query_only=ON").unwrap();
+    store
+        .db
+        .execute_batch("DROP TRIGGER instance_singleton; PRAGMA query_only=ON")
+        .unwrap();
     let changes = store.db.total_changes();
     assert!(!store.reserve_expiry_refresh_needed("operation").unwrap());
     let report = read_status(&store.db, store.network).unwrap();
@@ -239,4 +243,15 @@ fn confirmed_operation_status_wins_over_stale_expiry_row() {
         Some("CONFIRMED")
     );
     assert_eq!(store.db.total_changes(), changes);
+    store
+        .db
+        .execute_batch("PRAGMA query_only=OFF; DROP TABLE source_disposition_history")
+        .unwrap();
+    let id = store.id().to_owned();
+    drop(store);
+    let path = dir.path().join("state");
+    let before = std::fs::read(path.join("state.sqlite")).unwrap();
+    let reopened = crate::rotation::store::status(&path, ExpectedIdentity::MustMatch(&id)).unwrap();
+    assert_eq!(reopened.treasury_operations[0].submission, "CONFIRMED");
+    assert_eq!(std::fs::read(path.join("state.sqlite")).unwrap(), before);
 }

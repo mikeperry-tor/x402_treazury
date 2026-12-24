@@ -8,10 +8,12 @@ pub(crate) struct ExpirySource {
     pub(crate) ordinary: bool,
 }
 
-const RESERVE_EXPIRY_CANDIDATES: &str = "
+fn reserve_expiry_candidates() -> String {
+    format!(
+        "
     SELECT e.id,e.revision,a.job_id,p.id AS pool,p.name,w.id AS wallet,
            m.job_id IS NOT NULL AS released
-    FROM expired_operations e
+    FROM {EFFECTIVE_EXPIRY} e
     JOIN outgoing x ON x.id=e.id AND x.state='RESOLVED'
     JOIN (
         SELECT operation_id,job_id FROM funding_progress
@@ -22,8 +24,6 @@ const RESERVE_EXPIRY_CANDIDATES: &str = "
     JOIN wallets w ON w.id=f.wallet_id AND w.pool_id=p.id
     LEFT JOIN reserve_releases m ON m.job_id=f.id
     WHERE NOT EXISTS(SELECT 1 FROM direct_operations d WHERE d.id=e.id)
-      AND NOT EXISTS(SELECT 1 FROM treasury_operations t
-                     WHERE t.id=e.id AND t.submission='CONFIRMED')
       AND (
           (m.job_id IS NOT NULL AND w.role='RETAINED') OR
           (m.job_id IS NULL AND w.role='READY' AND w.balance='0'
@@ -34,7 +34,9 @@ const RESERVE_EXPIRY_CANDIDATES: &str = "
                       AND c.wallet_id=w.id AND c.enabled=1)
            AND NOT EXISTS(SELECT 1 FROM payment_attempts q
                           WHERE q.wallet_id=w.id AND q.state!='RESOLVED'))
-      )";
+      )"
+    )
+}
 
 const OWNED_SOURCE_EXISTS: &str = "(EXISTS(SELECT 1 FROM funding_progress j WHERE j.operation_id=x.id) OR EXISTS(SELECT 1 FROM funding_recovery r WHERE r.operation_id=x.id) OR EXISTS(SELECT 1 FROM direct_operations d WHERE d.id=x.id AND d.kind='send'))";
 
@@ -90,9 +92,8 @@ impl Store {
         Ok(self
             .db
             .prepare(&format!(
-                "WITH reserve AS ({RESERVE_EXPIRY_CANDIDATES}), expired AS (
-                SELECT id FROM expired_operations WHERE id>?1
-                UNION SELECT id FROM source_disposition_history WHERE id>?1 AND submission='EXPIRED'
+                "WITH reserve AS ({}), expired AS (
+                SELECT DISTINCT id FROM {EXPIRY_EVIDENCE} WHERE id>?1
              ), sources AS (
                  SELECT e.id FROM expired e JOIN funding_recovery r ON r.operation_id=e.id
                  JOIN funding_jobs f ON f.id=r.job_id
@@ -121,6 +122,7 @@ impl Store {
              LEFT JOIN funding_progress j ON j.operation_id=s.id
              LEFT JOIN funding_health h ON h.job_id=j.job_id
              ORDER BY s.id LIMIT ?2",
+                reserve_expiry_candidates(),
             ))?
             .query_map(params![after, history::PAGE_SIZE as i64], |row| {
                 Ok(ExpirySource {
@@ -246,16 +248,14 @@ impl Store {
             return Ok(pools);
         }
         let covered = self.funding_expiry_scan_current()?;
-        let mut query = self.db.prepare(
-            "SELECT f.id,p.name,e.id,p.id FROM expired_operations e
+        let mut query = self.db.prepare(&format!(
+            "SELECT f.id,p.name,e.id,p.id FROM {EFFECTIVE_EXPIRY} e
              JOIN funding_progress j ON j.operation_id=e.id
              JOIN funding_jobs f ON f.id=j.job_id
              JOIN pools p ON p.id=f.pool_id
              WHERE f.readiness_requirement IS NULL
-               AND NOT EXISTS(SELECT 1 FROM treasury_operations t
-                              WHERE t.id=e.id AND t.submission='CONFIRMED')
-               AND (e.revision!=(SELECT MAX(revision) FROM snapshots) OR NOT ?1)",
-        )?;
+               AND (e.revision!=(SELECT MAX(revision) FROM snapshots) OR NOT ?1)"
+        ))?;
         let jobs = query.query_map([covered], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -284,9 +284,10 @@ impl Store {
             }
         }
         let mut query = self.db.prepare(&format!(
-            "WITH reserve AS ({RESERVE_EXPIRY_CANDIDATES})
+            "WITH reserve AS ({})
              SELECT id,job_id,pool,name,wallet FROM reserve
-             WHERE NOT released AND (revision!=(SELECT MAX(revision) FROM snapshots) OR NOT ?1)"
+             WHERE NOT released AND (revision!=(SELECT MAX(revision) FROM snapshots) OR NOT ?1)",
+            reserve_expiry_candidates()
         ))?;
         for row in query.query_map([covered], |row| {
             Ok((
@@ -349,9 +350,10 @@ impl Store {
             .db
             .query_row(
                 &format!(
-                    "WITH reserve AS ({RESERVE_EXPIRY_CANDIDATES})
+                    "WITH reserve AS ({})
                       SELECT job_id,pool,wallet,released FROM reserve
-                      WHERE id=?1 AND revision!=(SELECT MAX(revision) FROM snapshots)"
+                      WHERE id=?1 AND revision!=(SELECT MAX(revision) FROM snapshots)",
+                    reserve_expiry_candidates()
                 ),
                 [operation],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
@@ -361,12 +363,13 @@ impl Store {
             let current_stale: Option<String> = self
                 .db
                 .query_row(
-                    "SELECT f.id FROM expired_operations e
+                    &format!(
+                        "SELECT f.id FROM {EFFECTIVE_EXPIRY} e
                      JOIN funding_progress j ON j.operation_id=e.id
                      JOIN funding_jobs f ON f.id=j.job_id
                      WHERE e.id=?1 AND f.readiness_requirement IS NULL
-                       AND NOT EXISTS(SELECT 1 FROM treasury_operations t WHERE t.id=e.id AND t.submission='CONFIRMED')
-                       AND e.revision!=(SELECT MAX(revision) FROM snapshots)",
+                       AND e.revision!=(SELECT MAX(revision) FROM snapshots)"
+                    ),
                     [operation],
                     |row| row.get(0),
                 )

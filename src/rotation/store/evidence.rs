@@ -983,9 +983,9 @@ impl Store {
         }
         // Validate all balance cross-map bindings before any balance comparison
         // or cache insert mutates Store state.
-        validate_balance_bindings(&view)?;
+        view.validate_balance_bindings()?;
         for (wallet, incoming) in &mut view.balance_certificates {
-            let observation = &view.observations[wallet];
+            let observation = incoming.observation();
             check_balance_integrity(&self.db, self.evidence_namespace, incoming)?;
             if claim_retirement && !incoming.take_retirement_attempt() {
                 incompatible.insert(wallet.clone());
@@ -1034,8 +1034,6 @@ impl Store {
                         incompatible.insert(wallet.clone());
                     }
                     *incoming = saved;
-                    view.observations
-                        .insert(wallet.clone(), incoming.observation().clone());
                     view.balances
                         .insert(wallet.clone(), incoming.observation().available());
                 }
@@ -1065,20 +1063,6 @@ impl Store {
         }
         Ok((view, incompatible))
     }
-}
-
-fn validate_balance_bindings(view: &crate::rotation::base::ChainView) -> Result<()> {
-    for (wallet, incoming) in &view.balance_certificates {
-        let observation = view
-            .observations
-            .get(wallet)
-            .context("missing exact balance observation")?;
-        ensure!(
-            observation.wallet == *wallet && incoming.observation() == observation,
-            "balance_certificate_binding_mismatch"
-        );
-    }
-    Ok(())
 }
 
 fn retirement_compatible(

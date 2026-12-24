@@ -384,13 +384,24 @@ async fn tor_base_ownership_child() {
     assert_eq!(f.count("/view-a", "eth_chainId"), 1);
     assert_eq!(f.count("/view-a", "eth_call"), 3);
     assert_eq!(f.count("/view-b", "eth_chainId"), 1);
-    assert_eq!(view.observations[&wallet].endpoint, endpoint_b);
     assert_eq!(
-        view.observations[&wallet].confirmed.anchor.hash,
+        view.balance_certificates[&wallet].observation().endpoint,
+        endpoint_b
+    );
+    assert_eq!(
+        view.balance_certificates[&wallet]
+            .observation()
+            .confirmed
+            .anchor
+            .hash,
         format!("0x{:064x}", 1088)
     );
     assert_eq!(
-        view.observations[&wallet].latest.anchor.hash,
+        view.balance_certificates[&wallet]
+            .observation()
+            .latest
+            .anchor
+            .hash,
         format!("0x{:064x}", 1100)
     );
     assert_eq!(view.balances[&wallet], U256::from(22));

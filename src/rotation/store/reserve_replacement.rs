@@ -181,19 +181,6 @@ fn insert_release(
     Ok(())
 }
 
-fn persist_stall_start(tx: &rusqlite::Transaction<'_>, job: &str, started: u64) -> Result<()> {
-    tx.execute(
-        "INSERT INTO funding_health(job_id,started_at) VALUES (?1,?2)
-         ON CONFLICT(job_id) DO UPDATE SET started_at=CASE
-             WHEN typeof(funding_health.started_at)='integer' AND funding_health.started_at>=0
-             THEN funding_health.started_at
-             ELSE excluded.started_at
-         END",
-        params![job, i64::try_from(started)?],
-    )?;
-    Ok(())
-}
-
 fn occupied_reserves(db: &Connection, pool: &str) -> Result<Vec<OccupiedReserve>> {
     let mut query = db.prepare(
         "SELECT c.wallet_id,c.slot,c.generation,f.id,h.started_at,
@@ -438,14 +425,18 @@ impl Store {
         let proof = view.balance_certificates.get(wallet).cloned();
         let published = self.commit_scoped_view(pool, view, false, ScopedBalance::Latest)?;
         let value = published
-            .observations
+            .balance_certificates
             .get(wallet)
-            .map(|observation| observation.latest.amount)
+            .map(|certificate| certificate.observation().latest.amount)
             .or_else(|| published.balances.get(wallet).copied())
             .context("reserve probe balance missing")?;
         if let Some(proof) = proof
             && proof.observation().remainder() == U256::ZERO
-            && published.observations.get(wallet) == Some(proof.observation())
+            && published
+                .balance_certificates
+                .get(wallet)
+                .map(|cert| cert.observation())
+                == Some(proof.observation())
             && let Some((name, policy)) = self.reserve_recovery_policies.get(pool).cloned()
             && self
                 .release_reserves(
@@ -568,7 +559,7 @@ impl Store {
         }
         let started = reserve.stall_started(ctx.now);
         if reserve.started_at.is_none() {
-            persist_stall_start(tx, &reserve.job, started)?;
+            health::persist_stall_start(tx, &reserve.job, started)?;
         }
         let due = reserve.stall_due(started, ctx.policy);
         if due > ctx.now {

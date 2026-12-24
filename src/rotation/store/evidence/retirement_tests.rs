@@ -268,7 +268,10 @@ async fn retirement_keeps_exact_support_after_reopen_and_never_reactivates_on_di
             .scoped_chain_query(&pool, vec![wallet.clone()], vec![])
             .unwrap();
         let view = rpc.view(query).await.unwrap();
-        assert_eq!(view.observations[&wallet], original_support.observation);
+        assert_eq!(
+            view.balance_certificates[&wallet].observation(),
+            &original_support.observation
+        );
         store.publish_scoped_evidence(&pool, view).unwrap();
         assert_eq!(role(&store, &wallet), "RETIRED");
         let (stored, disputed): (String, bool) = store
@@ -296,7 +299,10 @@ async fn retirement_keeps_exact_support_after_reopen_and_never_reactivates_on_di
         .scoped_chain_query(&pool, vec![wallet.clone()], vec![])
         .unwrap();
     let view = rpc.view(query).await.unwrap();
-    assert_eq!(view.observations[&wallet], original_support.observation);
+    assert_eq!(
+        view.balance_certificates[&wallet].observation(),
+        &original_support.observation
+    );
     store.publish_scoped_evidence(&pool, view).unwrap();
     let (stored, disputed): (Vec<u8>, bool) = store
         .db
