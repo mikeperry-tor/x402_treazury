@@ -265,13 +265,13 @@ make test CARGO_ARGS='--test integration_preparation'
 
 `plan` uses `Deployment::show_config` offline (no catalogs, keys, wallet state,
 or Tor). Concurrency assertions require overlapping MCP and application
-intervals in one session, plus reviewed wallet bindings, distinct payers or
-nonces, canonical debit proofs, admission-time ownership and balance evidence
-(captured in the same Store command as admission while the pool gate is held:
-ownership version 1 with payer role and reserve claim plus advisory balance
-schema 3 `estimate_atomic`, while retaining `remaining == balance - exposure`
-validation for legacy schema-2 records), and admission-to-response and
-signed-request timing (reporting each overlap level separately).
+intervals in one session and reviewed wallet bindings. For paid cases,
+the Store records ownership and advisory balance evidence in the admission
+transaction. Ownership version 1 identifies the payer role and reserve
+claim. Balance schema 3 records an optional `estimate_atomic`. Legacy schema
+2 records still require `remaining == balance - exposure`. The report checks
+distinct payers or nonces and canonical debit proofs after the calls. It
+reports admission-to-response and signed-request overlap separately.
 
 ## Rotation and lifecycle assertions
 
