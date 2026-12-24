@@ -102,6 +102,10 @@ atomic ($0.01) flag:
 
 ## Help cache assertions
 
+Declare every help case as unsigned, even without a cache assertion.
+Managed qualification disables paid metadata relays, so a help read cannot
+supply the debit required for paid success.
+
 Unsigned help cases may declare `help_cache = "fetch"`, `"hit"`, or `"shared"`,
 observing the production `OnceCell` initializer directly (`fetch` ran the
 initializer, `hit` found a ready cache, `shared` waited on another caller).

@@ -36,7 +36,7 @@ impl CatalogPins {
             &pins.resolved_config,
             self.files.contains_key("client.sb"),
         )?;
-        let (snapshot, _) = self.verify_archive(m)?;
+        let (snapshot, _) = self.verify_catalogs(m, CaseUse::Execution)?;
         ensure!(
             files::hash_file(&m.binary)? == pins.binary_sha256,
             "prepared executable changed"
@@ -47,6 +47,9 @@ impl CatalogPins {
     /// Validate immutable retained evidence without granting permission to run a
     /// changed executable. Post-run observers may use a newer implementation.
     pub fn verify_archive(&self, m: &Manifest) -> Result<(Value, Value)> {
+        self.verify_catalogs(m, CaseUse::Archive)
+    }
+    fn verify_catalogs(&self, m: &Manifest, usage: CaseUse) -> Result<(Value, Value)> {
         files::directory(&self.directory)?;
         ensure!(
             self.directory == m.evidence_dir.join(&m.run_id),
@@ -76,9 +79,9 @@ impl CatalogPins {
             }
         }
         let snapshot = self.snapshot("snapshot.json")?;
-        validate_cases(m, &snapshot)?;
+        validate_cases(m, &snapshot, usage)?;
         let frozen = self.snapshot("frozen-snapshot.json")?;
-        validate_cases(m, &frozen)?;
+        validate_cases(m, &frozen, usage)?;
         ensure!(
             snapshot["inventory"] == frozen["inventory"],
             "frozen catalog inventory changed"
@@ -180,7 +183,12 @@ fn verify_build(build: &BuildIdentity, pins: &Pins) -> Result<()> {
     );
     Ok(())
 }
-fn validate_cases(m: &Manifest, snapshot: &Value) -> Result<()> {
+#[derive(Clone, Copy)]
+enum CaseUse {
+    Execution,
+    Archive,
+}
+fn validate_cases(m: &Manifest, snapshot: &Value, usage: CaseUse) -> Result<()> {
     if snapshot.get("catalog_stages").is_some() {
         let sources = snapshot["sources"]
             .as_object()
@@ -219,6 +227,9 @@ fn validate_cases(m: &Manifest, snapshot: &Value) -> Result<()> {
             &Value::Object(case.arguments.clone()),
         )
         .with_context(|| format!("case {} arguments cannot be certified", case.id))?;
+        if matches!(usage, CaseUse::Execution) && tool["help_url"].is_string() {
+            ensure!(case.unsigned, "case {} must request help unsigned", case.id);
+        }
         if case.help_cache.is_some() {
             ensure!(
                 case.unsigned && tool["help_url"].as_str().is_some(),
@@ -388,7 +399,7 @@ pub async fn collect_catalogs_confined(
     )
     .await?;
     let snapshot: Value = serde_json::from_slice(&bytes)?;
-    validate_cases(m, &snapshot)?;
+    validate_cases(m, &snapshot, CaseUse::Execution)?;
     let mut config: MetaConfig = serde_json::from_value(snapshot["deployment"].clone())?;
     ensure!(
         config.servers.values().all(|s| !x402_treazury::discovery::policy::EndpointPolicy::from(s).any()),
@@ -473,12 +484,17 @@ mod help_contract_tests {
         m.cases[0].help_cache = Some(crate::help::ExpectedCache::Hit);
         let case = &m.cases[0];
         let mut snapshot = json!({"version":1,"inventory":[{"server":case.server,"tools":[{"source":case.source,"name":case.tool,"input_schema":{"type":"object"}}]}]});
-        assert!(validate_cases(&m, &snapshot).is_err());
+        assert!(validate_cases(&m, &snapshot, CaseUse::Execution).is_err());
         snapshot["inventory"][0]["tools"][0]["help_url"] =
             json!("https://example.invalid/llms.txt");
-        assert!(validate_cases(&m, &snapshot).is_err());
+        assert!(validate_cases(&m, &snapshot, CaseUse::Execution).is_err());
+        m.cases[0].help_cache = None;
+        validate_cases(&m, &snapshot, CaseUse::Archive).unwrap();
+        assert!(validate_cases(&m, &snapshot, CaseUse::Execution).is_err());
         m.cases[0].unsigned = true;
-        validate_cases(&m, &snapshot).unwrap();
+        validate_cases(&m, &snapshot, CaseUse::Execution).unwrap();
+        m.cases[0].help_cache = Some(crate::help::ExpectedCache::Hit);
+        validate_cases(&m, &snapshot, CaseUse::Execution).unwrap();
     }
 }
 
