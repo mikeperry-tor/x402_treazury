@@ -4,7 +4,7 @@ Rebuild the local series on `structural_consolidation_reviewable` from
 `5f223e50352e75281a3613d9c1dad89f2685f18b`. Preserve the pruning prefix,
 including its retired plan. The source and final tree reference is
 `25de37c073c6d1b432cfd529edd4835811e7ec19` on the preserved
-`structural_consolidation_pruned_squashed` branch. Replay is in progress.
+`structural_consolidation_pruned_squashed` branch. Integration review is in progress.
 
 ## Agent handoff protocol
 
@@ -21,15 +21,15 @@ describe the preserved history. Keep each plan checkpoint and retirement.
 | D | Design | 066cdc8e | Links and source dependencies | Three design reviews passed | Done |
 | A | Split mixed commits through a44819c5 | 89cea2d4..35fbd1e2 | All 15 splits compiled. Provider test passed | Exact commits reviewed | Done |
 | IA | Review split boundaries | 35fbd1e2 | Parity, Clippy, 285 runner, 3 audit and 46 library tests | Combined review passed | Done |
-| B | Structural series through 0c9a25e0 | a44819c5..0c9a25e0 | Pending | Pending | In progress |
-| C | Follow-ups through 25de37c0 | Pending | Tree and compiler checks | Pending | Pending |
-| F | Integration | Pending | Full offline checks | Pending | Pending |
+| B | Structural series through 0c9a25e0 | 5eeac7e9..12bbc557 | Compiler and patch checks | Exact SHAs reviewed | Done |
+| C | Follow-ups through 25de37c0 | c81fcabc..50b36c48 | Compiler and tree parity | Exact SHAs reviewed | Done |
+| F | Integration | 50b36c48 | Pending | Pending | In progress |
 | W | Whole changeset | Pending | History and parity | Pending | Pending |
 | R | Remove this plan | Pending | Exact tree | Pending | Pending |
 
 #### Open findings and next action
 
-- Resume with proof and record consolidation in B.
+- Verify final integration and the whole series, then remove this plan.
 
 ## Split map
 
@@ -41,6 +41,23 @@ fb783710. The source 8212f678 became dbe9222c, 25e34e6b, 37013222 and
 dependency API to a Boolean. Run `make cargo-check CARGO_ARGS=--all-targets`
 at new boundaries. Local logs and the replay map are in
 `target/review-history/`.
+
+The proof checks 27b8132a and 00efdf5b became aeed9845. The admission
+check f3db7b82 remains separate. The recursive reader combines 1c332828
+and ea52566a in e3bf2198. Only this reader differs at the original
+structural and follow-up retirement points outside this plan.
+
+| Responsibility | Originals | Rebuilt |
+| --- | --- | --- |
+| Syntax audit | 96f021f7, e4cd5620 | 91df5c22 |
+| Exchange diagnostics | bfbcb2b8, 79880d48 | da303873 |
+| Launch evidence guidance | 5c5e420b, 41abbe16 | 7738c034 |
+| Preparation and registration | 3554f757, ffc0c213 | 7acfe6a1 |
+| Readiness publication | d168e1c2, b82680be | c709ec4d |
+
+The qualification entry in docs/testing.md identifies dcdfb2e1 in the
+preserved series. The reconstructed decision commit includes earlier
+changes from that series and cannot inherit its test results by name.
 
 ## Design and acceptance
 
