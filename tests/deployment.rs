@@ -133,6 +133,18 @@ include_tools = ["beta_pay"]
 "#
     .into()
 }
+#[tokio::test]
+async fn empty_treasury_path_cannot_select_the_deployment_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_config(
+        &dir.path().canonicalize().unwrap(),
+        &(configuration() + "\n[treasury]\nstate_dir=''\n"),
+    );
+    assert!(Deployment::show_config(&path).await.is_err());
+    assert!(Deployment::load(&path).await.is_err());
+    assert!(!dir.path().join("state.sqlite").exists());
+}
+
 fn write_config(dir: &std::path::Path, text: &str) -> std::path::PathBuf {
     let path = dir.join("servers.toml");
     std::fs::write(&path, text).unwrap();

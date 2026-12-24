@@ -272,7 +272,7 @@ async fn remote_only_exact_bundled_spec_import_retains_provider_settings() {
     assert_eq!(added["provider_id"], "netintel");
     let inner = m.inner.lock().unwrap();
     let accepted = inner.state.records.values().next().unwrap();
-    assert_eq!(accepted.candidate.provider.as_ref().unwrap().id, "netintel");
+    assert_eq!(accepted.candidate.provider().unwrap().id, "netintel");
     assert_eq!(
         m.catalog.read().views["writer"][0].base,
         "https://netintel.dev"
@@ -297,9 +297,9 @@ async fn local_only_restores_existing_generic_registration_with_original_payer()
     let inner = restored.inner.lock().unwrap();
     let record = &inner.state.records[&id];
     assert!(record.disabled.is_none());
-    assert!(record.candidate.provider.is_none());
+    assert!(record.candidate.provider().is_none());
     assert_eq!(
-        record.candidate.spec_url,
+        record.candidate.remote_spec().unwrap(),
         "https://api.example.com/openapi.json"
     );
     assert_eq!(restored.catalog.read().views["writer"].len(), 2);

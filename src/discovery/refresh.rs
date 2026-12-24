@@ -66,9 +66,12 @@ impl Manager {
             .get(id)
             .cloned()
             .context("source_removed")?;
-        if record.removed || record.revision != revision {
+        if record.removed() || record.revision != revision {
             return Ok(());
         }
+        let listener = self.listeners.get(&record.owner).context("owner_removed")?;
+        require_management(listener)?;
+        record.validate_for_listener(&record.owner, listener)?;
         let binding = self.refresh_binding(&record);
         let client = self.document_client(&record.owner)?;
         let owner = client.clone();
@@ -92,15 +95,11 @@ impl Manager {
         // new bytes, while the binding already coalesces this exact revision.
         let document = match record.candidate.remote_spec() {
             Some(url) => {
-                self.fetch_document(url, record.candidate.provider.as_ref(), &client)
+                self.fetch_document(url, record.candidate.provider(), &client)
                     .await?
             }
             None => Document::local(curated::local_document(
-                record
-                    .candidate
-                    .provider
-                    .as_ref()
-                    .context("provider_required")?,
+                record.candidate.provider().context("provider_required")?,
             )?),
         };
         let result = async {
@@ -135,7 +134,7 @@ impl Manager {
                 let Some(current) = inner.state.records.get(&record.id) else {
                     return Ok(());
                 };
-                if current.removed || current.revision != revision {
+                if current.removed() || current.revision != revision {
                     return Ok(());
                 }
                 let mut state = inner.state.clone();
@@ -219,7 +218,6 @@ mod tests {
                     format: FORMAT,
                     accepted_at: epoch(),
                     updated_at: epoch(),
-                    removed: false,
                     disabled: None,
                     built: None,
                 },
@@ -315,21 +313,23 @@ mod tests {
         let mut inner = manager.inner.lock().unwrap();
         let mut state = inner.state.clone();
         let record = state.records.get_mut(id).unwrap();
-        record.candidate.provider = Some(AcceptedProvider::new(
-            "fixture",
-            crate::catalog::Config {
-                spec: "https://api.example.com/spec".into(),
-                prefix: Some("fixture".into()),
-                pricing: Some(crate::pricing::advertised::PricingConfig {
-                    source: "https://api.example.com/prices".into(),
-                    format: crate::pricing::advertised::PricingFormat::X402Resources,
-                    key: None,
-                    unit: Some("call".into()),
-                    usd_as_usdc: false,
-                }),
-                ..Default::default()
-            },
-        ));
+        record.candidate.source = import::CandidateSource::Bundled {
+            provider: Box::new(AcceptedProvider::new(
+                "fixture",
+                crate::catalog::Config {
+                    spec: "https://api.example.com/spec".into(),
+                    prefix: Some("fixture".into()),
+                    pricing: Some(crate::pricing::advertised::PricingConfig {
+                        source: "https://api.example.com/prices".into(),
+                        format: crate::pricing::advertised::PricingFormat::X402Resources,
+                        key: None,
+                        unit: Some("call".into()),
+                        usd_as_usdc: false,
+                    }),
+                    ..Default::default()
+                },
+            )),
+        };
         record.built = None;
         record.prepare().unwrap();
         state.generation += 1;
@@ -412,7 +412,7 @@ mod tests {
                 {
                     let mut inner = manager.inner.lock().unwrap();
                     match refusal {
-                        "removed" => inner.state.records.get_mut(&id).unwrap().removed = true,
+                        "removed" => inner.state.records.get_mut(&id).unwrap().remove(),
                         "newer" => inner.state.records.get_mut(&id).unwrap().revision += 1,
                         "snapshot" => inner.base.views.clear(),
                         "save" => inner.stores["owner"].reject_writes(),
@@ -488,7 +488,7 @@ mod tests {
                     record.document = document.lock().unwrap().to_string();
                     record.hash = hash(record.document.as_bytes());
                     record.updated_at = 0;
-                    record.candidate.provider.as_mut().unwrap().settings.catalog_cache_ttl_seconds = 120.into();
+                    record.candidate.provider_mut().settings.catalog_cache_ttl_seconds = 120.into();
                 }
                 let observed_prices = prices.clone();
                 *manager.catalog.before_publish.lock().unwrap() = Some(Arc::new(move || {
@@ -743,7 +743,9 @@ mod tests {
                 let mut inner = manager.inner.lock().unwrap();
                 let mut state = inner.state.clone();
                 let record = state.records.get_mut(&id).unwrap();
-                record.removed = removed;
+                if removed {
+                    record.remove();
+                }
                 record.document = r#"{"openapi":"3.0.3","servers":[{"url":"https://api.example.com"}],"paths":{"/current":{"get":{}}}}"#.into();
                 record.hash = hash(record.document.as_bytes());
                 record.built = None;

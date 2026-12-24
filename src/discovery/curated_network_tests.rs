@@ -129,7 +129,6 @@ async fn fixture() {
             format: FORMAT,
             accepted_at: epoch(),
             updated_at: epoch(),
-            removed: false,
             disabled: None,
         },
     )
