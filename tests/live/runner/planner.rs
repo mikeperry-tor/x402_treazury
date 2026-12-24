@@ -147,6 +147,7 @@ fn case_bindings(
                     .as_str()
                     .context("wallet cap missing")?,
             )?;
+            ensure!(cap > 0, "case {} requires a positive wallet cap", c.id);
             ensure!(
                 reserve >= cap,
                 "case {} reservation is below effective wallet cap",

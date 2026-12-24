@@ -70,6 +70,8 @@ target/release/examples/live_integration authorize-registry \
   runs) charge each potentially payable API authorization atomically before
   admission commits; wallet funding is bounded separately by reviewed job
   counts, reserve sizes, and spendable ZEC.
+- Each paid case needs a managed wallet with a positive, finite
+  `max_api_payment_usdc` and a reservation at least as large as that cap.
 - Existing charges and liabilities cannot be erased by reauthorizing. See
   [authorization details](INTEGRATION_REFERENCE.md#registry-authorization-and-preparation).
 

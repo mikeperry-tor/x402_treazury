@@ -247,6 +247,13 @@ fn planner_case_bindings_require_current_cap_and_reservation_boundaries() {
         .remove("max_api_payment_usdc");
     cfg["resolved_wallets"]["pool"]["max_price_usd"] = json!("0.02");
     assert_eq!(planner_error(&m,&cfg),"wallet cap missing");
+    cfg["resolved_wallets"]["pool"]["max_api_payment_usdc"] = json!("0.000000");
+    assert!(planner::build(&m, &cfg).is_err());
+    let (unsigned, _, _, _) = planner_scenario("unsigned");
+    planner::build(&unsigned, &cfg).unwrap();
+    cfg["resolved_wallets"]["unused"]["max_api_payment_usdc"] = json!("0");
+    cfg["resolved_wallets"]["pool"]["max_api_payment_usdc"] = json!("0.000001");
+    planner::build(&m, &cfg).unwrap();
     cfg["resolved_wallets"]["pool"]["max_api_payment_usdc"] = json!("0.02");
     let mut equality = m.clone();
     equality.limits.total_test_budget_usdc = "0.02".into();
