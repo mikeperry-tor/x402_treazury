@@ -8,13 +8,17 @@ use serde::{Deserialize, Serialize};
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QualificationState {
+    #[serde(deserialize_with = "current_records")]
     pub wallet_observations: Vec<WalletObservation>,
-    #[serde(deserialize_with = "current_lifecycle")]
+    #[serde(deserialize_with = "current_records")]
     pub lifecycle: LifecycleSnapshot,
     #[serde(deserialize_with = "current_status")]
     pub treasury_status: Status,
+    #[serde(deserialize_with = "current_records")]
     pub payment_attempts: Vec<PaymentAttempt>,
+    #[serde(deserialize_with = "current_records")]
     pub payment_resolutions: Vec<PaymentResolution>,
+    #[serde(deserialize_with = "current_records")]
     pub source_preparations: Vec<Preparation>,
     pub pending_source_operations: Vec<String>,
     pub unprepared_archives: Vec<String>,
@@ -118,9 +122,9 @@ pub struct LifecycleJob {
     pub timed_out: bool,
 }
 
-fn current_lifecycle<'de, D: serde::Deserializer<'de>>(
+fn current_records<'de, T: serde::de::DeserializeOwned, D: serde::Deserializer<'de>>(
     d: D,
-) -> Result<LifecycleSnapshot, D::Error> {
+) -> Result<T, D::Error> {
     let raw = serde_json::Value::deserialize(d)?;
     super::records::decode(&raw).map_err(serde::de::Error::custom)
 }
@@ -160,6 +164,30 @@ mod tests {
         let decoded: QualificationState = crate::config_io::decode_json(&value).unwrap();
         assert_eq!(serde_json::to_value(decoded).unwrap(), value);
         assert!(value["lifecycle"].get("reserve_releases").is_none());
+        for (key, row) in [
+            (
+                "source_preparations",
+                serde_json::json!(["o", "h", null, null, null]),
+            ),
+            (
+                "wallet_observations",
+                serde_json::json!(["w", "p", "ACTIVE", null, null, null, "model"]),
+            ),
+            (
+                "payment_resolutions",
+                serde_json::json!(["a", "USED", 1, "h", 2]),
+            ),
+            (
+                "payment_attempts",
+                serde_json::json!([
+                    "a", "p", "w", 1, "2", "USED", null, null, null, null, null, null
+                ]),
+            ),
+        ] {
+            let mut invalid = value.clone();
+            invalid[key] = serde_json::json!([row]);
+            assert!(crate::config_io::decode_json::<QualificationState>(&invalid).is_err());
+        }
         let mut positional = value.clone();
         positional["lifecycle"] =
             serde_json::json!([2, 23, state.lifecycle.treasury_id, [], [], [], []]);

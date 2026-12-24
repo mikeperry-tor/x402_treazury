@@ -250,6 +250,7 @@ pub trait TransactionSubmission {
 
 /// Public operation facts; signed bytes remain encrypted separately.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TransactionFacts {
     pub txid: String,
     pub expiry_height: u32,

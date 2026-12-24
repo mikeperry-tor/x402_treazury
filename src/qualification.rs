@@ -179,10 +179,10 @@ fn identifier(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
-fn document_column(column: &'static str) -> String {
+pub fn document_column(column: &'static str) -> String {
     sqlite::document_column(column, LIMIT)
 }
-fn row_document(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<String> {
+pub fn row_document(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<String> {
     sqlite::read_document(
         row,
         index,
