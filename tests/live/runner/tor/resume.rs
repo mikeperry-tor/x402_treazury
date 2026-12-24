@@ -157,6 +157,15 @@ mod tests {
     }
     #[test]
     fn unsigned_interval_reaudit_uses_registered_scope_and_keyless_permissions() {
+        unsigned_interval("help.test");
+    }
+
+    #[test]
+    fn unsigned_interval_reaudit_uses_the_lonestar_rates_origin() {
+        unsigned_interval("rates.lonestaroracle.xyz");
+    }
+
+    fn unsigned_interval(host: &str) {
         use serde_json::json;
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
@@ -172,9 +181,12 @@ mod tests {
         m.treasury_id = status.treasury_id.clone();
         m.start.pools.clear();
         m.cases.iter_mut().for_each(|case| case.unsigned = true);
-        let snapshot = json!({"deployment":{"network":{"mode":"tor","socks_endpoint":"127.0.0.1:19050"}},
+        let mut snapshot = json!({"deployment":{"network":{"mode":"tor","socks_endpoint":"127.0.0.1:19050"}},
             "sources":{"api":{"settings":{"help_url":"https://help.test/llms.txt"}}},
             "inventory":[{"server":"main","tools":[{"source":"api","name":"api_read","help_url":"https://help.test/llms.txt"}]}]});
+        if host == "rates.lonestaroracle.xyz" {
+            identities::use_lonestar_rates(&mut m, &mut snapshot);
+        }
         let identities_for = |payments: &[Value]| {
             identities::for_interval_status(&m, &snapshot, &status, |_| None, payments, false)
         };
@@ -182,16 +194,21 @@ mod tests {
         assert!(identities_for(&[json!({"case":m.cases[0].id,"wallet":"w1"})]).is_err());
         let discovery = map
             .values()
-            .find(|identity| identity.targets.contains("help.test:443"))
+            .find(|identity| identity.targets.contains(&format!("{host}:443")))
             .unwrap();
+        assert!(discovery.required);
+        assert!(
+            map.values()
+                .all(|id| !id.targets.contains("lonestaroracle.xyz:443") || !id.required)
+        );
         let scope = x402_treazury::network::ScopeObservation {
             canonical: (discovery.user.clone(), discovery.password.clone()),
             scope: ("scope-user".into(), "public-scope-fixture".into()),
-            origin: "https://help.test".into(),
+            origin: format!("https://{host}"),
         };
         let report = json!({"runtime_events":[
             {"kind":"application_session","detail":{"session":"session"}},
-            {"kind":"application_claim","detail":{"session":"session","case":m.cases[0].id,"server":"main","source":"api","tool":"api_read"}},
+            {"kind":"application_claim","detail":{"session":"session","case":m.cases[0].id,"server":"main","source":"api","tool":m.cases[0].tool}},
             {"kind":"application_network_scope","detail":{"session":"session","observation":scope}}
         ]});
         let evidence = dir.path().join("evidence");
@@ -210,7 +227,9 @@ mod tests {
             json!({"success":true,"valid_output":true,"forced_kill":false}),
         );
         publish("confinement.json", json!({"status":"qualified"}));
-        let events = "650 STREAM 1 NEW 0 help.test:443 PURPOSE=USER SOCKS_USERNAME=scope-user SOCKS_PASSWORD=public-scope-fixture\n650 STREAM 1 SUCCEEDED 11 help.test:443\n";
+        let events = format!(
+            "650 STREAM 1 NEW 0 {host}:443 PURPOSE=USER SOCKS_USERNAME=scope-user SOCKS_PASSWORD=public-scope-fixture\n650 STREAM 1 SUCCEEDED 11 {host}:443\n"
+        );
         files::publish(&evidence.join("tor-events.log"), events.as_bytes()).unwrap();
         publish(
             "control-completion.json",
@@ -220,6 +239,11 @@ mod tests {
             interval(&evidence, &status, &m, &report, &snapshot).unwrap(),
             BTreeSet::from(["session".into()])
         );
+        if host == "rates.lonestaroracle.xyz" {
+            let mut gateway = snapshot.clone();
+            gateway["inventory"][0]["tools"][0]["request_url"] = Value::Null;
+            assert!(interval(&evidence, &status, &m, &report, &gateway).is_err());
+        }
         // Deliberately tamper with this temporary archive; production evidence
         // publication correctly refuses to overwrite any existing file.
         #[cfg(unix)]

@@ -178,15 +178,7 @@ fn add_provider_targets(
             if tool["help_url"].is_string() {
                 continue;
             }
-            let path = tool["path"].as_str().context("tool path missing")?;
-            let url = if path.starts_with("https://") || path.starts_with("http://") {
-                path
-            } else {
-                snapshot["sources"][source]["base_url"]
-                    .as_str()
-                    .context("source base URL missing")?
-            };
-            destinations.insert(target(url)?);
+            destinations.insert(target(tool_url(snapshot, tool)?)?);
         }
     }
     Ok(())
@@ -225,15 +217,8 @@ fn reviewed_payment_url<'a>(
         .iter()
         .find(|t| t["name"] == case.tool && t["source"] == case.source)
         .context("case tool missing")?;
-    let path = tool["path"].as_str().context("paid tool path missing")?;
-    let url = if path.starts_with("https://") || path.starts_with("http://") {
-        path
-    } else {
-        snapshot["sources"][&case.source]["base_url"]
-            .as_str()
-            .context("paid origin missing")?
-    };
-    Ok(url)
+    ensure!(tool["help_url"].is_null(), "payment names a help tool");
+    tool_url(snapshot, tool)
 }
 
 pub(super) fn managed_map_inner(
@@ -322,9 +307,10 @@ pub(super) fn managed_map_inner(
         }
     }
     ensure!(
-        payments.iter().all(|p| status.pools.iter().any(|pool|
-            pool.addresses.iter().any(|wallet| p["wallet"] == wallet.id)
-        )),
+        payments.iter().all(|p| status
+            .pools
+            .iter()
+            .any(|pool| pool.addresses.iter().any(|wallet| p["wallet"] == wallet.id))),
         "payment wallet absent from final identity export"
     );
     Ok(map)
@@ -467,6 +453,50 @@ mod tests {
                 payments,
                 fetched,
             )
+        }
+    }
+
+    #[test]
+    fn lonestar_payment_requires_the_rates_host_and_keeps_the_gateway_for_discovery() {
+        let mut f = Fixture::new();
+        use_lonestar_rates(&mut f.manifest, &mut f.snapshot);
+        let map = for_interval(
+            &f.manifest,
+            &f.snapshot,
+            &f.state,
+            Fixture::lookup,
+            std::slice::from_ref(&f.payment),
+            false,
+        )
+        .unwrap();
+        let id = f.payment["wallet"].as_str().unwrap();
+        let payer = &map[&format!("evm_pool_{id}")];
+        let gateway = &map[&format!("discovery_{}", files::hash("https://lonestaroracle.xyz"))];
+        assert!(!gateway.required && gateway.targets.contains("lonestaroracle.xyz:443"));
+        assert!(!payer.targets.contains("lonestaroracle.xyz:443"));
+        assert!(payer.targets.contains("rates.lonestaroracle.xyz:443"));
+        assert_eq!(
+            payer.required_targets,
+            BTreeSet::from(["rates.lonestaroracle.xyz:443".into()])
+        );
+        let treasury = &map["treasury"];
+        let streams = |destination: &str| {
+            vec![
+                format!(
+                    "650 STREAM 1 NEW 0 indexer.invalid:443 SOCKS_USERNAME=\"{}\" SOCKS_PASSWORD=\"{}\"",
+                    treasury.user, treasury.password
+                ),
+                "650 STREAM 1 SUCCEEDED 1 192.0.2.1:443".into(),
+                format!(
+                    "650 STREAM 2 NEW 0 {destination} SOCKS_USERNAME=\"{}\" SOCKS_PASSWORD=\"{}\"",
+                    payer.user, payer.password
+                ),
+                "650 STREAM 2 SUCCEEDED 2 192.0.2.2:443".into(),
+            ]
+        };
+        crate::tor::audit::verify(&map, &streams("rates.lonestaroracle.xyz:443")).unwrap();
+        for host in ["lonestaroracle.xyz:443", "base.invalid:443"] {
+            assert!(crate::tor::audit::verify(&map, &streams(host)).is_err());
         }
     }
 
