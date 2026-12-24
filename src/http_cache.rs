@@ -614,7 +614,7 @@ impl Slot {
                 [&slot.key],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
-            let metadata: Metadata = match serde_json::from_str(&metadata) {
+            let metadata: Metadata = match crate::strict_json::from_str(&metadata) {
                 Ok(metadata) => metadata,
                 Err(_) => {
                     tracing::debug!("HTTP cache metadata is incompatible; fetching origin");

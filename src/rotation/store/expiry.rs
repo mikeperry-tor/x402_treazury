@@ -502,12 +502,7 @@ impl Store {
     }
 
     fn require_expiry_scan(&self, revision: i64) -> Result<SyncObservation> {
-        let observation: String = self.db.query_row(
-            "SELECT observation FROM treasury_sync WHERE singleton=1",
-            [],
-            |row| row.get(0),
-        )?;
-        let sync: SyncObservation = serde_json::from_str(&observation)?;
+        let sync = self.funding_sync_observation()?;
         let current_revision: i64 = self.db.query_row(
             "SELECT revision FROM snapshots ORDER BY revision DESC LIMIT 1",
             [],

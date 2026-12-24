@@ -641,16 +641,7 @@ impl Store {
         Ok(revision)
     }
     pub fn set_sync_phase(&mut self, phase: SyncPhase) -> Result<()> {
-        let observation: Option<String> = self
-            .db
-            .query_row(
-                "SELECT observation FROM treasury_sync WHERE singleton=1",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(observation) = observation {
-            let mut observation: SyncObservation = serde_json::from_str(&observation)?;
+        if let Some(mut observation) = treasury_reads::sync_observation(&self.db)? {
             observation.phase = phase;
             self.db.execute(
                 "INSERT OR REPLACE INTO treasury_sync VALUES (1,?1)",
@@ -1242,15 +1233,7 @@ fn read_status_with_identity(db: &Connection, id: String) -> Result<Status> {
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let mut pools = reporting::read_pools(db)?;
-    let sync: Option<SyncObservation> = db
-        .query_row(
-            "SELECT observation FROM treasury_sync WHERE singleton=1",
-            [],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()?
-        .map(|s| serde_json::from_str(&s))
-        .transpose()?;
+    let sync = treasury_reads::sync_observation(db)?;
     let outgoing_pending = preparation::outgoing_pending(db)?;
     let sync_complete = sync.as_ref().is_some_and(|observation| {
         observation.phase == SyncPhase::Ready && observation.snapshot_revision == revision
@@ -2001,7 +1984,7 @@ impl Store {
     fn decoded_operation_facts(&self, id: &str, saved: &str) -> Result<TransactionFacts> {
         let transaction = self.signed_source(id)?;
         let mut facts: serde_json::Value =
-            serde_json::from_str(saved).context(scheduling::FundingDecodeFailure)?;
+            crate::strict_json::from_str(saved).context(scheduling::FundingDecodeFailure)?;
         let fields = facts
             .as_object_mut()
             .context("operation facts must be an object")
@@ -2051,7 +2034,7 @@ impl Store {
             )
             .optional()?;
         Ok(saved
-            .and_then(|saved| serde_json::from_str::<serde_json::Value>(&saved).ok())
+            .and_then(|saved| crate::strict_json::from_str::<serde_json::Value>(&saved).ok())
             .and_then(|facts| facts["deadline"].as_u64()))
     }
 

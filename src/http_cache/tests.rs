@@ -293,6 +293,37 @@ async fn pricing_migration_reacquires_a_fresh_direct_catalog_and_retires_prices(
 }
 
 #[tokio::test]
+async fn ambiguous_validators_force_an_unconditional_origin_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path());
+    let (url, origin, task) = fixture().await;
+    catalog(&url, &cfg).await.unwrap();
+    let slot = Slot::new(&cfg, &url, "catalog", cfg.max_spec_bytes).unwrap();
+    let mut metadata = slot.read().await.unwrap().metadata;
+    metadata.expires = 0;
+    let raw = serde_json::to_string(&metadata).unwrap().replacen(
+        r#""etag":"#,
+        r#""etag":"other","etag":"#,
+        1,
+    );
+    assert_eq!(raw.matches(r#""etag":"#).count(), 2);
+    open(&slot.directory)
+        .unwrap()
+        .execute(
+            "UPDATE entries SET metadata=?1 WHERE key=?2",
+            params![raw, slot.key],
+        )
+        .unwrap();
+    assert!(slot.read().await.is_none());
+    assert_eq!(catalog(&url, &cfg).await.unwrap()["value"], 1);
+    let origin = origin.lock().unwrap();
+    assert_eq!(origin.calls.len(), 2);
+    assert!(!origin.calls[1].contains_key("if-none-match"));
+    assert!(!origin.calls[1].contains_key("if-modified-since"));
+    task.abort();
+}
+
+#[tokio::test]
 async fn catalogs_survive_reopen_revalidate_replace_and_never_serve_stale_errors() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = config(dir.path());

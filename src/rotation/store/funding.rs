@@ -1055,15 +1055,6 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn funding_sync_observation(&self) -> Result<SyncObservation> {
-        let observation: String = self.db.query_row(
-            "SELECT observation FROM treasury_sync WHERE singleton=1",
-            [],
-            |r| r.get(0),
-        )?;
-        Ok(serde_json::from_str(&observation)?)
-    }
-
     pub(crate) fn funding_wallet_type(&self, job: &str) -> Result<String> {
         Ok(self.db.query_row(
             "SELECT allocation_kind FROM funding_jobs WHERE id=?1",
