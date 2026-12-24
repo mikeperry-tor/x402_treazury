@@ -144,7 +144,7 @@ fn start(
     // before attaching the task owner, so the commit fence introduces no cycle.
     let publication = outputs[0].1.clone();
     let parent_expires = cfg.catalog_pricing_expires;
-    let source = cfg.discovery_source.clone().or_else(|| cfg.prefix.clone());
+    let source = cfg.diagnostic_source().to_owned();
     let settings = cfg.clone();
     let root = root.clone();
     let base = base.to_owned();

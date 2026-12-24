@@ -925,8 +925,13 @@ async fn smaller_cached_response_bound_keeps_typed_failure_and_payment_warning_w
     assert_eq!(RelayFailure::from_error(&error).status(), Some(200));
     assert_eq!(failure.relay, Some((Format::Curl, 1)));
     assert_eq!(failure.location, "local response policy");
-    log_failure(&Config::default(), "catalog", &error);
+    let config = Config {
+        prefix: Some("https://example.invalid/PRIVATE_PREFIX".into()),
+        ..Default::default()
+    };
+    log_failure(&config, "catalog", &error);
     let logs = std::fs::read_to_string(log.path()).unwrap();
+    assert!(!logs.contains("PRIVATE_PREFIX"));
     for expected in [
         "relay_format=\"curl\"",
         "relay_position=1",

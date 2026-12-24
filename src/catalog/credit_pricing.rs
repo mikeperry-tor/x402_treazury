@@ -252,6 +252,9 @@ impl Diagnostics {
         pricing: &CreditPricing,
         tools: &[super::ToolSpec],
     ) {
+        let provider = crate::catalog::diagnostics::tool_pattern_label(provider);
+        let metadata_key =
+            crate::catalog::diagnostics::tool_pattern_label(&pricing.credit_cost_key);
         let mut categories = std::collections::BTreeMap::<&str, usize>::new();
         let mut affected_operations = 0usize;
         for tool in tools {
@@ -259,9 +262,12 @@ impl Diagnostics {
                 affected_operations += 1;
                 *categories.entry(reason).or_default() += 1;
                 tracing::debug!(
-                    code = "credit_pricing_operation_unrecognized", provider,
-                    tool = %tool.name, method = %tool.method,
-                    metadata_key = %pricing.credit_cost_key, reason,
+                    code = "credit_pricing_operation_unrecognized",
+                    provider,
+                    tool = crate::catalog::diagnostics::tool_pattern_label(&tool.name),
+                    method = super::diagnostics::method_label(&tool.method),
+                    metadata_key,
+                    reason,
                     "Per-call USDC display estimate unavailable for operation"
                 );
             }
@@ -269,7 +275,7 @@ impl Diagnostics {
         if affected_operations > 0 {
             tracing::warn!(
                 code = "credit_pricing_unrecognized", provider,
-                metadata_key = %pricing.credit_cost_key,
+                metadata_key,
                 affected_operations, categories = ?categories,
                 "Some catalog tools omit price estimates because their credit schedules could not be interpreted. Enable DEBUG for the affected tools and reasons"
             );

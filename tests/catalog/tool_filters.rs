@@ -212,4 +212,17 @@ fn unmatched_wildcards_warn_while_other_matches_remain_usable() {
             .lines()
             .any(|line| line.contains("missing_*") && line.contains("WARN"))
     );
+    let unsafe_prefix = Config {
+        exclude_tools: vec!["unused_test_pattern".into()],
+        ..Default::default()
+    };
+    build_tools(
+        &unsafe_prefix,
+        &document(),
+        "https://example.invalid/PRIVATE_PREFIX",
+    )
+    .unwrap();
+    let evidence = std::fs::read_to_string(log.path()).unwrap();
+    assert!(evidence.contains("unused_test_pattern"));
+    assert!(!evidence.contains("PRIVATE_PREFIX"));
 }

@@ -285,6 +285,14 @@ pub struct Config {
 }
 
 impl Config {
+    pub(crate) fn diagnostic_source(&self) -> &str {
+        self.discovery_source
+            .as_deref()
+            .or(self.prefix.as_deref())
+            .and_then(crate::catalog::diagnostics::tool_pattern_label)
+            .unwrap_or("standalone")
+    }
+
     /// Inspect override tables and value types without loading a catalog.
     pub fn override_container_issues(&self) -> Vec<OverrideIssue> {
         overrides::container_issues(&self.overrides)
@@ -559,7 +567,7 @@ impl ToolSpec {
         ensure!(
             !path.contains('{'),
             "missing path parameter for {}",
-            self.name
+            diagnostics::tool_label(&self.name)
         );
         // A template literal and an empty argument can also form a dot
         // segment. Inspect the assembled path, with one URL decoding pass.
@@ -828,7 +836,7 @@ impl RelayContinuation {
         .await
     }
     #[tracing::instrument(name = "catalog_relay", skip_all, fields(
-        source = self.config.discovery_source.as_deref().or(self.config.prefix.as_deref()).unwrap_or("standalone")
+        source = self.config.diagnostic_source()
     ))]
     async fn resume_mode(
         &self,
@@ -2311,14 +2319,17 @@ fn filter_tool_names(
     notices: &mut Vec<SelectionNotice>,
 ) -> Result<Vec<LegacyBinding>> {
     // Every selector sees the same compatible named inventory, including help.
+    let prefix = crate::catalog::diagnostics::tool_pattern_label(prefix);
     let mut compile = |selectors: &[String],
                        advisory: bool,
                        exclusion: bool,
                        setting: &'static str|
      -> Result<Vec<regex::Regex>> {
-        selectors.iter().map(|selector| {
+        selectors.iter().enumerate().map(|(index, selector)| {
             let pattern = crate::deployment::pattern(selector)?;
             if !tools.iter().any(|tool| tool.matches_selector(&pattern, exclusion)) {
+                let wildcard = selector.contains(['*', '?']);
+                let selector = crate::deployment::selector_label(selector, setting, index);
                 if exclusion {
                     tracing::info!(source=cfg.discovery_source.as_deref(), prefix, selector, setting="exclude_tools",
                         "Provider exclusion selector matches no compatible tools; exclusion has no current effect");
@@ -2326,8 +2337,8 @@ fn filter_tool_names(
                     tracing::info!(source=cfg.discovery_source.as_deref(), prefix, selector, setting, advisory,
                         "Unused provider recommendation matches no compatible tools; recommendation has no current effect");
                 } else if cfg.allow_empty_selection {
-                    notices.push(SelectionNotice {setting, selector: selector.clone()});
-                } else if selector.contains(['*', '?']) {
+                    notices.push(SelectionNotice {setting, selector});
+                } else if wildcard {
                     tracing::warn!(source=cfg.discovery_source.as_deref(), prefix, selector, setting, "Provider tool selector matches nothing");
                 } else {
                     if partial {bail!("provider tool selector {selector} matches no compatible tools; inspect omitted operations and operation selections");}

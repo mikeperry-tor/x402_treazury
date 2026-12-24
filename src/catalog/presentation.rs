@@ -91,6 +91,7 @@ impl DescriptionRendering {
         if let Some(max) = self.max_chars
             && rendered.chars().count() > max
         {
+            let tool = super::diagnostics::tool_label(tool);
             tracing::warn!(
                 category = "tool_description_truncated",
                 tool,

@@ -815,11 +815,7 @@ pub(crate) fn slot(
 
 pub(crate) fn log_fallback(cfg: &Config, stage: &str, reason: &str, http_status: Option<u16>) {
     tracing::info!(
-        source = cfg
-            .discovery_source
-            .as_deref()
-            .or(cfg.prefix.as_deref())
-            .unwrap_or("standalone"),
+        source = cfg.diagnostic_source(),
         stage,
         reason,
         http_status,
@@ -847,11 +843,7 @@ pub(crate) fn log_failure(cfg: &Config, stage: &str, error: &anyhow::Error) {
         } else {
             "fallback stopped"
         }),
-        source = cfg
-            .discovery_source
-            .as_deref()
-            .or(cfg.prefix.as_deref())
-            .unwrap_or("standalone"),
+        source = cfg.diagnostic_source(),
         stage,
         reason = failure.kind(),
         cause = failure.explanation(),

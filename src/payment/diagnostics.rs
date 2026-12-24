@@ -124,6 +124,7 @@ pub(crate) async fn scope<T>(work: impl Future<Output = T>) -> T {
 pub(crate) fn span(source: &str, method: &str) -> tracing::Span {
     // Keep correlation on WARN events when the operator filters out INFO.
     // Creating a span does not itself emit an event.
+    let method = crate::catalog::diagnostics::method_label(method);
     tracing::warn_span!("payment_call", call_id = %uuid::Uuid::new_v4(), source, method)
 }
 
@@ -605,6 +606,7 @@ mod tests {
                 .with_writer(log.reopen().unwrap())
                 .finish();
             scope(async {
+                let _span = span("fixture", "PRIVATE_METHOD").entered();
                 // A later output/preparation failure must not blame an earlier 402.
                 OBSERVATION.with(|cell| {
                     cell.set(Observation {
@@ -629,6 +631,8 @@ mod tests {
             .with_subscriber(subscriber)
             .await;
             let logs = std::fs::read_to_string(log.path()).unwrap();
+            assert!(!logs.contains("PRIVATE_METHOD"));
+            assert!(logs.contains("[redacted]"));
             assert_eq!(logs.contains("Payment call completed"), debug, "{logs}");
             assert_eq!(
                 logs.contains("Relay payment attempt failed"),

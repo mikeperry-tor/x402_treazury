@@ -1,6 +1,43 @@
 //! Only fixed, authored explanations and numeric HTTP status may enter logs.
 use super::LoadStage;
 
+pub(crate) fn tool_pattern_label(value: &str) -> Option<&str> {
+    (!value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'*' | b'?')))
+    .then_some(value)
+}
+
+pub(crate) fn tool_label(value: &str) -> &str {
+    tool_pattern_label(value).unwrap_or("[redacted]")
+}
+
+pub(crate) fn conflict_labels(names: &[String]) -> Vec<&str> {
+    names.iter().map(|name| tool_label(name)).collect()
+}
+
+pub(super) fn path_label(path: &str) -> &str {
+    if path.starts_with('/')
+        && !path.starts_with("//")
+        && !path.contains(['?', '#', ':', '@', '\\'])
+        && !path.chars().any(char::is_control)
+    {
+        path
+    } else {
+        "[redacted]"
+    }
+}
+
+pub(crate) fn method_label(method: &str) -> &str {
+    match method {
+        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS" | "TRACE" | "CONNECT" => {
+            method
+        }
+        _ => "[redacted]",
+    }
+}
+
 pub(super) fn report_omissions(issues: &[super::OperationIssue]) {
     if issues.is_empty() {
         return;

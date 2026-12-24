@@ -666,6 +666,7 @@ async fn static_paid_relay(stall: bool, failure_log: Option<&std::path::Path>) {
         .with_test_root(crate::test_tls::CA),
     );
     let mut cfg = config(&url);
+    cfg.prefix = Some("https://example.invalid/PRIVATE_PREFIX".into());
     cfg.relay_fallback = Some(relay.clone());
     let root = Arc::new(schema());
     let mut selected = tools(&cfg, &root);
@@ -697,6 +698,7 @@ async fn static_paid_relay(stall: bool, failure_log: Option<&std::path::Path>) {
             "{logs}"
         );
         assert!(!logs.contains("the catalog is unavailable"), "{logs}");
+        assert!(!logs.contains("PRIVATE_PREFIX"), "{logs}");
         // The same failed relay remains a required-catalog failure when called
         // by that consumer. Its retained failure grants no automatic replay.
         let mut required = cfg.clone();

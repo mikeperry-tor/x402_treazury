@@ -337,7 +337,12 @@ Core severity rules:
   and unblock `wait_for_catalogs` listeners according to
   `allow_catalog_failure`. Catalog failures report source ID, `failure_stage`,
   fixed plain-language `reason`, and numeric `http_status` without URLs or
-  schemas. See
+  schemas. Catalog logs and errors show tool names, prefixes, selector patterns
+  and override or pricing keys only when they contain ASCII letters, digits,
+  underscores, hyphens or the wildcard characters `*` and `?`. Other
+  selectors use their setting and index. Catalog and payment diagnostics
+  redact unrecognized HTTP methods. Strict catalog errors show relative
+  operation paths and omit URLs, query strings and fragments. See
   [catalog startup](configuration.md#catalog-failures-and-strict-inspection)
   for listener selection warnings. Disk cache I/O failures log `WARN` with
   safe OS or SQLite codes while preserving origin responses.
