@@ -185,7 +185,9 @@ keep the case ID and payments keep the attempt ID at the top level so the
 same unique indexes cover older and current rows. New preparation events
 store a `qualification` field. Historical records can contain the plain
 text `configuration_only` or `catalogs_prepared`. Readers preserve the
-original evidence and count charges across all runs.
+original evidence and count charges across all runs. A current payment
+without a valid case ID blocks further admission because the runner cannot
+attribute its charge to a case reservation.
 
 Use Git revision `46a550b5` for offline inspection of schema-1 registries,
 phase-only lifecycle reports, or older Tor exports. Keep the original

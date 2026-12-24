@@ -255,9 +255,10 @@ impl PaymentContext {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let at = now()?;
         let manifest = authority(&tx, &self.guard.binding, at)?;
-        let reviewed = manifest["cases"]
+        let cases = manifest["cases"]
             .as_array()
-            .context("qualification cases missing")?
+            .context("qualification cases missing")?;
+        let reviewed = cases
             .iter()
             .find(|c| c["id"] == self.claim.case)
             .context("unreviewed payment case")?;
@@ -307,7 +308,7 @@ impl PaymentContext {
         )
         .context("qualification payment already recorded or evidence journal unavailable")?;
         let totals =
-            super::budget::admission_totals(&tx, &self.guard.binding.run, &self.claim.case)?;
+            super::budget::admission_totals(&tx, &self.guard.binding.run, &self.claim.case, cases)?;
         ensure!(
             totals.case <= U256::from(u64::try_from(reservation)?),
             "payment exceeds reserved case budget"
@@ -1309,6 +1310,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unassigned_current_payment_rolls_back_another_admission() {
+        for damaged in [
+            "json_remove(detail,'$.case')",
+            "json_set(detail,'$.case',NULL)",
+            "json_set(detail,'$.case','')",
+            "json_set(detail,'$.case','absent')",
+            "json_set(detail,'$.case','free')",
+        ] {
+            let (_dir, guard, db) = fixture(true);
+            let claim = claim(guard).await;
+            db.execute("UPDATE runs SET manifest=json_insert(manifest,'$.cases[#]',json_set(json_extract(manifest,'$.cases[0]'),'$.id','free','$.unsigned',json('true')))",[]).unwrap();
+            claim.invoke(async {
+                let context=payment_context().unwrap().unwrap();
+                context.record(&attempt("20000")).unwrap();
+                assert_eq!(db.execute(&format!("UPDATE events SET detail={damaged} WHERE kind='application_payment'"),[]).unwrap(),1);
+                let mut next=attempt("1");
+                next["attempt_id"]=json!("other");
+                assert!(context.record(&next).is_err());
+                assert_eq!(super::super::budget::used(&db,None).unwrap(),20000);
+                assert_eq!(db.query_row("SELECT COUNT(*) FROM events WHERE kind='application_payment'", [],|row|row.get::<_,i64>(0)).unwrap(),1);
+            }).await;
+        }
+    }
+
+    #[tokio::test]
     async fn historical_plus_domain_depends_on_original_case_scope_and_rolls_back_refusals() {
         for (run, case, accepted) in [
             (Some("run"), "case", false),
@@ -1318,6 +1344,7 @@ mod tests {
         ] {
             let (_dir, guard, db) = fixture(true);
             let claim = claim(guard).await;
+            db.execute("UPDATE runs SET manifest=json_insert(manifest,'$.cases[#]',json_set(json_extract(manifest,'$.cases[0]'),'$.id','other'))",[]).unwrap();
             let history =
                 json!({"case":case,"amount":"+1","attempt_id":"previous","stage":"unknown"});
             db.execute(
