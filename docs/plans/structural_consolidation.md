@@ -1,7 +1,7 @@
 # Pre-merge structural consolidation
 
-**Status** - In progress on `structural_consolidation`, branched from
-`deadcode_pruning` at `508f97c8`. Slices A, B and C passed integration
+**Status** - Blocked on `structural_consolidation`, branched from
+`deadcode_pruning` at `508f97c8`. Slices A, B, and C passed integration
 review. D3a and D4a passed implementation review. Integration review
 stopped before autosquash on positional lifecycle evidence. The D commits
 below remain provisional.
@@ -69,19 +69,20 @@ handoff.
 | [D2b](#d2-typed-qualification-events-and-lifecycle-snapshots) | Typed lifecycle consumers and continuity checks | `4bce0479`, `4e55ceea` | Clippy, 106 library and 292 runner passes | Reviewed missing health, changed bindings and restart continuity | Done |
 | [D3](#d3-deterministic-event-projection-and-controller-split) | Transactional dispatch and settlement checks | `5ef91a37`, `bee27b33`, `233293b5`, `0ad1ab33` | Clippy and 297 runner passes. Controller start scored 4 cognitive and 28 cyclomatic | Three rounds covered atomic reservations, restart order and polling. Completed in D3a | Done |
 | [D4](#d4-content-bound-execution-and-unified-tor-auditing) | Child connection, frozen inputs, executable checks, Tor identities and interval seals | `f27ec520`, `59e3c99d`, `fec6cca4`, `f5559ca0`, `d151302a`, `20d19e33`, `50666616`, `3de0f245` | Clippy, 225 library, one failover, 299 runner and 45 focused Tor passes. See `target/structural-seal*-*.log` | Reviewed contention, aliases, launch windows, control log privacy, early EOF and diagnostics. Completed in D4a | Done |
-| [D3a](#d3a-typed-qualification-decisions) | Typed decisions and polling | `98091f39`, `895c13ac`, `e3a6d9e0`, `f374388a` | Clippy and 304 runner passes before ID | Reviewed reopening, readiness, reservation races and original deadlines | Done |
-| [D4a](#d4a-cancellation-and-admission) | Start transaction, launches and fault notification | `32ee6f6b`, `3a2a72c8`, `8db06c22` | Clippy, 225 library, 306 runner and one failover pass | Reviewed outage deadlines and forced cleanup with broken diagnostics | Done |
-| ID | Integration boundary D | `f374388a` | Static, Clippy, 156 library, 306 runner and one failover pass | Three rounds reviewed attempt ownership, typed projections and nested evidence. Positional lifecycle records remain open | In progress |
+| [D3a](#d3a-typed-qualification-decisions) | Typed decisions and polling | `98091f39`, `895c13ac`, `e3a6d9e0`, `f374388a` | Clippy and 304 runner passes before ID | Reviewed reopening, readiness, reservation races, and original deadlines | Done |
+| [D4a](#d4a-cancellation-and-admission) | Start transaction, launches and fault notification | `32ee6f6b`, `3a2a72c8`, `8db06c22` | Clippy, 225 library, 306 runner, and one failover pass | Reviewed outage deadlines and forced cleanup with broken diagnostics | Done |
+| ID | Integration boundary D | `f374388a` | Static, Clippy, 156 library, 306 runner, and one failover pass | Three rounds reviewed attempt ownership, typed projections, and nested evidence. Positional lifecycle records remain open | Blocked |
 | F | Whole-branch combined review (`c074f313..HEAD`) | Pending | Full `make check COMPLEXITY_BASE_REF=c074f313` | Whole-changeset review | Pending |
 | [S](#pre-merge-branch-squash-mapping) | Authorized pre-merge squash of superseded `fix(...)` commits | Pending | Tree parity (`git diff` empty) and invalidated checks | Post-squash review | Pending |
 | C | Remove completed plan and review final plan-free branch | Pending | Links, anchors, `git diff --check` | Cleanup review | Pending |
 
 #### Open findings and next action
 
-- **Next action** - Resolve the review escalation before autosquash. A
-  positional funding job in `restart_drained.state` can qualify reopening
+- **Next action** - Wait for the user to resolve the third-round escalation
+  before further review or autosquash. A positional funding job in
+  `restart_drained.state` can qualify reopening
   because Serde accepts arrays for structs. The same issue affects nested
-  operations, claims and wallets. Review a shared decoder for named records
+  operations, claims, and wallets. The proposed fix is a shared decoder
   that preserves list fields and historical report display. Verify that
   malformed evidence cannot qualify reopening or dependent dispatch.
 - **B1** - Payment and relay decisions share typed exchange facts.
@@ -89,7 +90,7 @@ handoff.
   values to preserve source details. This differs from the edge-only target.
 - **Validation** - See `target/structural-idnamed-*.log` and
   `target/structural-id-named-*.log`. Neither comparison showed new complexity
-  warnings. Linux, Docker consensus and live qualification remain unverified.
+  warnings. Linux, Docker consensus, and live qualification remain unverified.
 - **History** - Preserve the retired pruning plan and all checkpoint commits.
   Fold only eligible standalone fixes on `structural_consolidation_pruned`.
   Keep the implementation branch and every other existing ref unchanged
