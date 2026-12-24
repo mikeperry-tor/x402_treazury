@@ -276,12 +276,6 @@ and EVM address. `src/network.rs` keys both HTTP/2 connection pools and Tor
 SOCKS isolation on that identity, so rotating wallets always rotates circuits
 and TLS connections.
 
-The [owned Tor audit](../tests/live/INTEGRATION_REFERENCE.md#owned-tor-qualification)
-uses the catalog's routed origin for each tool. Repeated observations of the
-same identity can add destinations only when the credentials and identity
-kind agree. Distinct identities cannot share a credential pair. These rules
-apply to unsigned discovery and managed payment runs.
-
 ### Unsigned x402 requests and POST retries
 
 Protected x402 `POST` endpoints gate execution on payment acceptance rather
@@ -355,26 +349,29 @@ canonical Base mainnet USDC (`0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`).
   `"permit2"`. Managed profiles support
   v1 and v2 `exact` EIP-3009 only, requiring v2 `extra.assetTransferMethod` to
   be absent or `"eip3009"` (rejecting Permit2 and unknown transfer selectors).
-- **Offer selection.** Both payers require a positive amount, a nonzero
-  recipient and a positive timeout. Managed payers require decimal strings
+- **Offer selection:** Both payers require a positive amount, a nonzero
+  recipient, and a positive timeout. Managed payers require decimal strings
   for atomic amounts. Static payers also accept JSON unsigned integers up
   to the maximum `u64` value. Static payers select the first eligible
   `exact` offer, then the first eligible `upto` offer if no exact offer
   qualifies. Managed payers choose the lowest eligible amount and keep
   challenge order on ties. Both check the signed fields against the selected
   offer and payer before sending a payment.
-- **USDC domain.** Both payers skip EIP-3009 offers unless `extra.name` is
-  `"USD Coin"` and `extra.version` is `"2"`. A later valid offer remains
-  eligible. Only v2 uses the transfer selector. Permit2 uses its own signing
-  domain. Ordinary `upto` offers require a nonzero facilitator address and
-  can omit the token domain. The client has no gas sponsorship provider.
+- **Signing domains:** EIP-3009 offers require `extra.name` set to
+  `"USD Coin"` and `extra.version` set to `"2"`. Both payers skip offers
+  with a different domain and continue checking the remaining offers.
+  Permit2 uses its own signing domain, but static v2 `exact` offers still
+  require strings for both fields. Static v2 `upto` offers may omit them.
+  These offers require a nonzero facilitator address and may specify
+  `"permit2"` as the transfer method.
 - **Version selection:** An operator can pin the
   [provider payment version](configuration.md#provider-payment-version).
   The bounded unsigned challenge selects the envelope before either signer
   runs. Each eligible managed wallet uses the same pin on its own challenge.
 - **Top-level challenge extensions:** Static v2 `exact` payments reject
   extensions with numbers that cannot be forwarded exactly. Static `upto`
-  uses only the facilitator address from `extra` and skips sponsorship.
+  requires an object for any supplied `extensions` and omits it before
+  signing because the client has no gas sponsorship provider.
   Managed payments strip top-level
   challenge extensions before validation and signing so unrecognized or
   optional extensions cannot silently alter signing behavior. Stripping

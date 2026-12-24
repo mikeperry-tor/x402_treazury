@@ -55,9 +55,10 @@ provider flags or wallet `--state-dir`, `--key-file`, and `--treasury-id`.
   inheriting from the deployment). If `[relay_fallback]` is present, it
   replaces the deployment's relay table; if omitted, the deployment's relay
   table stays intact. Relative paths inside the file resolve from that file.
-  Standalone provider and wallet commands accept `--network-config` without
-  loading relay providers. [Local wallet commands](wallet-cli.md#one-configuration-for-wallet-commands)
-  ignore the override.
+  Standalone provider and diagnostic commands can use the network override
+  without loading relay providers. See [wallet command settings](wallet-cli.md#one-configuration-for-wallet-commands)
+  for the commands that read each table. Qualification snapshots and
+  supervised commands require policy in the pinned deployment itself.
 
 Example deployments live in `examples/deployments/`, network policies in
 `examples/network/`, and reusable providers in `providers/`. Relative paths
@@ -299,9 +300,9 @@ Version-1 deployment files define top-level `sources`, `wallets`, and
   `include_tools`, `exclude_tools`, `tags`, and `exclude_tags`. Identifiers use
   lowercase letters, digits, and `_`, starting with a letter. Strict deployment
   and assignment validation check source, wallet, wallet template, and server
-  identifiers before other policy checks. An invalid name identifies only its
-  section in diagnostics. Offline wallet inspection can still read its settings
-  independently of unrelated listener errors.
+  identifiers before other policy checks. Diagnostics identify the section that
+  contains an invalid name and omit the rejected value. Offline wallet
+  inspection stays available despite unrelated listener errors.
 
 ### Source selection and tool filters
 
@@ -1205,9 +1206,8 @@ tor_isolation_retries = 2
   total download time. `connect_timeout_seconds` defaults to `15` direct and
   `120` Tor (range `1..=300`). Base RPC reads use these same timeouts with no
   separate total deadline.
-- **`--network-config FILE`:** Overrides `[network]` (and `[relay_fallback]` if
-  present) for `serve`, `catalog`, `config`, `sources refresh`, and `wallet`
-  commands:
+- **Network examples:** See [configuration file roles](#configuration-file-roles)
+  for the override rules used by these commands.
 
 ```sh
 x402_treazury catalog tools --provider providers/socialfetch.toml \
@@ -1216,8 +1216,6 @@ x402_treazury wallet init --state-dir state/public-demo \
   --network-config examples/network/tor.toml
 ```
 
-  Qualification snapshots and supervised serving reject `--network-config`;
-  set `[network]` in their pinned deployment file before preparation.
 - **Identity separation:** Payments, Base balance checks, and NEAR funding use
   the EVM address; treasury sync uses the treasury UUID; catalogs and help use
   discovery-origin identities. See [network egress](network-egress.md).

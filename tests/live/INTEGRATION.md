@@ -70,19 +70,9 @@ target/release/examples/live_integration authorize-registry \
   runs) charge each potentially payable API authorization atomically before
   admission commits; wallet funding is bounded separately by reviewed job
   counts, reserve sizes, and spendable ZEC.
-- Each paid case needs a managed wallet with a positive, finite
-  `max_api_payment_usdc` and a reservation at least as large as that cap.
-  A run with paid cases needs a positive `total_test_budget_usdc`.
-  The sum of reservations can exceed this running budget. If previous
-  runs have exhausted the cumulative API budget, the runner refuses a
-  paid run before marking it started or launching the application.
-- Omit `wallet_bootstrap` and keep managed transport environment names
-  separate from listener credentials. Set `limits.result_bytes` between
-  one byte and 16 MiB.
-- Bind each authenticated listener to a fixed loopback port. For owned Tor,
-  use distinct ports for SOCKS and all listeners across IPv4 and IPv6. The runner
-  connects to the numeric address. If you set `allowed_hosts`, include
-  that IP or the matching authority. HTTP omits the default port 80.
+- Check the [listener, wallet, and budget requirements](INTEGRATION_REFERENCE.md#execution-and-existing-pool-adoption)
+  before preparation. Reserve at least the managed wallet's per-payment
+  cap for each paid case.
 - Existing charges and liabilities cannot be erased by reauthorizing. See
   [authorization details](INTEGRATION_REFERENCE.md#registry-authorization-and-preparation).
 
@@ -126,27 +116,10 @@ target/release/examples/live_integration report \
 
 - **Exit codes:** `0` = qualified success, `2` = completed failures, `3` =
   incomplete work, `4` = safety, configuration, or process-evidence error.
-- **Execution safety:** Each batch reserves atomically before dispatch.
-  The runner rechecks prerequisites inside the reservation transaction,
-  including scenario results, validated skips and settlement evidence.
-  Settlement waits read case and payment records without rebuilding the
-  full report on every poll.
-  Independent provider phases continue after normal provider failures, while
-  unknown payment outcomes or missing safety evidence stop dependent work and
-  retain charges. Each paid prerequisite must have a `USED` settlement
-  and verified debit evidence covering every consumed authorization.
-  A successful unsigned prerequisite needs no debit. Validated depletion
-  skips remain exempt. A failed prerequisite skips its dependent phase
-  before any rotation baseline, restart or planned Tor outage. Failed
-  assertions, invalid evidence or a completed paid case without an
-  observable admission end the dependency wait. Final observation still
-  covers pending payments. If the dependency wait reaches a phase or
-  window deadline while run time remains, the runner skips that phase.
-  Cancellation, application failure, registry errors during readiness
-  and deadlines for the run, rotation rounds or final observation still
-  stop execution.
-  Let graceful drain finish and never replay a reserved,
-  uncertain, or completed case.
+- **Execution safety:** Let the runner drain accepted calls after cancellation.
+  Never replay a reserved, uncertain, or completed case. Check the
+  [prerequisites and deadlines](INTEGRATION_REFERENCE.md#execution-and-existing-pool-adoption)
+  if the runner skips a dependent phase.
 - **Payment verification:** Canonical `EXPIRED_UNUSED` and `NOT_SIGNED` stop
   observation with a warning (an MCP success without verified debit cannot pass
   as paid). When a managed call traverses multiple wallets after a structured

@@ -233,6 +233,18 @@ transport error prose at verbose levels. Do not enable verbose SDK logging when
 handling secrets; see [manual raw headers](agent-sources.md#manual-raw-headers).
 The CLI separately sanitizes stdio initialization failures.
 
+- **Configuration diagnostics:** Redact rejected configuration and environment
+  values when parsing. Use `config_io` for TOML, environment files, and
+  configuration JSON, including conversion from parsed tables or values.
+  Discard parser causes before adding context or logging. The application
+  and integration runner report a fixed TOML category and the byte offset
+  when available. A malformed `--env-file` entry reveals only its position.
+- **JSON decoding:** Use `strict_json` or `config_io::parse_json` before
+  projecting operational documents. `tests/network_audit.rs` checks operational
+  sources for direct serde_json readers. The note exclusion reader frames
+  borrowed entries separately so a damaged entry cannot hide a valid note.
+  Signing still requires a valid preparation.
+
 ### Log severity
 
 Choose log level by the outcome and scope of the owning capability after its
@@ -261,14 +273,8 @@ Core severity rules:
   exceed every funded wallet's balance.
 - **CLI exit diagnostics:** Failed `serve` emits `ERROR`; other failed CLI
   commands emit `WARN`, alongside the human-readable `error:` cause chain on
-  stderr. Redact rejected configuration and environment values at the parse
-  boundary. Use `config_io` for TOML, environment files, and configuration
-  JSON, including conversion from parsed tables or values. Discard parser
-  causes before attaching context or logging. Both the
-  application and the live integration runner show a fixed TOML error category
-  and the byte offset when available, and a malformed `--env-file` entry
-  reports only the parse position without its contents. Forced second-signal
-  shutdown emits `WARN` with unknown-outcome guidance.
+  stderr. Forced second-signal shutdown emits `WARN` with unknown-outcome
+  guidance.
 - **Structural-budget exception:** Catalog structural-budget rejection always
   emits `WARN` with fixed reason and numeric bounds (never catalog text, names,
   or URLs).
