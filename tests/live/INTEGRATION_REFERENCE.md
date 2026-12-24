@@ -77,6 +77,12 @@ value = false
   blocks, 100,000 JSON nodes, and 64 nesting levels. Exceeding a bound marks
   the case unassessed with the limit category rather than clipping.
 
+A phase listed in `depends_on` must pass its scenario checks before the
+runner reserves a dependent batch. Each concurrency batch needs overlapping
+MCP and application intervals. For reliability, only samples in the
+prerequisite phase need to pass. Later samples can depend on earlier ones.
+Rotation and lifecycle phases require a passing report.
+
 ## Offers and fees
 
 Single-run reports emit `fee_observations` recording challenge offers, admitted

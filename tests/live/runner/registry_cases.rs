@@ -13,53 +13,70 @@ impl Registry {
             .iter()
             .find(|p| p.id == phase)
             .context("unknown phase")?;
-        self.rotation_dependencies_ready(run, &phase.depends_on)?;
+        self.scenario_dependencies_ready(run, &m, &phase.depends_on)?;
         self.check_dependencies(run, &m, &phase.depends_on)
     }
-    fn rotation_dependencies_ready(&self, run: &str, dependencies: &[String]) -> Result<()> {
-        let m = self.manifest(run)?;
-        if !dependencies.is_empty() {
-            let cases = m
-                .phases
-                .iter()
-                .filter(|p| dependencies.contains(&p.id))
-                .flat_map(|p| p.cases.clone())
-                .collect::<Vec<_>>();
-            let evidence = self.report(Some(run), 0)?;
-            let (_, provider_passed) = crate::semantics::qualification(&evidence, Some(&cases))?;
-            let (_, help_passed) = crate::help::qualification(&evidence, Some(&cases))?;
-            let passed = provider_passed && help_passed;
-            ensure!(
-                passed,
-                "dependency provider/help assertions failed or require manual review"
-            );
+    fn scenario_dependencies_ready(
+        &self,
+        run: &str,
+        m: &Manifest,
+        dependencies: &[String],
+    ) -> Result<()> {
+        use crate::manifest::Scenario;
+        if dependencies.is_empty() {
+            return Ok(());
         }
         let selected: Vec<_> = m
             .phases
             .iter()
-            .filter(|p| {
-                dependencies.contains(&p.id)
-                    && matches!(
-                        p.scenario,
-                        crate::manifest::Scenario::Rotation { .. }
-                            | crate::manifest::Scenario::RefillService { .. }
-                            | crate::manifest::Scenario::Lifecycle { .. }
-                    )
-            })
+            .filter(|p| dependencies.contains(&p.id))
             .collect();
-        if selected.is_empty() {
-            return Ok(());
-        }
+        let cases = selected
+            .iter()
+            .flat_map(|p| p.cases.clone())
+            .collect::<Vec<_>>();
         let report = self.report(Some(run), 0)?;
-        let results = report["rotation"]
-            .as_array()
-            .context("rotation dependency report missing")?;
+        let (_, provider_passed) = crate::semantics::qualification(&report, Some(&cases))?;
+        let (_, help_passed) = crate::help::qualification(&report, Some(&cases))?;
+        ensure!(
+            provider_passed && help_passed,
+            "dependency provider/help assertions failed or require manual review"
+        );
         for phase in selected {
+            let passed = |row: &Value| row["phase"] == phase.id && row["status"] == "passed";
+            let qualified = match &phase.scenario {
+                Scenario::Rotation { .. }
+                | Scenario::RefillService { .. }
+                | Scenario::Lifecycle { .. } => report["rotation"]
+                    .as_array()
+                    .is_some_and(|rows| rows.iter().any(passed)),
+                Scenario::Concurrency { batches } => {
+                    let rows = report["concurrency"]
+                        .as_array()
+                        .context("concurrency report missing")?;
+                    batches.iter().all(|batch| {
+                        let cases = json!(batch);
+                        rows.iter().any(|row| passed(row) && row["cases"] == cases)
+                    })
+                }
+                // Later observations in the same group may depend on this phase.
+                Scenario::Reliability { .. } => {
+                    let groups = report["reliability"]
+                        .as_array()
+                        .context("reliability report missing")?;
+                    phase.cases.iter().all(|id| {
+                        groups.iter().any(|group| {
+                            group["samples"].as_array().is_some_and(|rows| {
+                                rows.iter().any(|row| passed(row) && row["case"] == *id)
+                            })
+                        })
+                    })
+                }
+                _ => true,
+            };
             ensure!(
-                results
-                    .iter()
-                    .any(|r| r["phase"] == phase.id && r["status"] == "passed"),
-                "dependency {} lacks complete rotation/refill qualification",
+                qualified,
+                "dependency {} lacks passing scenario evidence",
                 phase.id
             );
         }
@@ -101,7 +118,7 @@ impl Registry {
             ids.len() <= m.limits.max_in_flight,
             "batch exceeds max_in_flight"
         );
-        self.rotation_dependencies_ready(run, &p.depends_on)?;
+        self.scenario_dependencies_ready(run, &m, &p.depends_on)?;
         // Registry proof readers must see the same snapshot as the reservation.
         let tx = rusqlite::Transaction::new_unchecked(
             &self.db,

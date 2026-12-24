@@ -1433,6 +1433,126 @@ fn readonly_open_and_baseline_capture_recover_hot_rollback_journals_privately() 
     Ok(())
 }
 
+#[test]
+fn concurrency_dependency_requires_overlap_in_each_batch() {
+    for overlap in [false, true] {
+        let mut f = with_dependent_phase(Fixture::new());
+        let mut case = f.manifest.cases[0].clone();
+        case.unsigned = true;
+        case.reserve_usdc = "0".into();
+        f.manifest.cases[0] = case.clone();
+        for id in ["peer", "third", "last"] {
+            case.id = id.into();
+            f.manifest.cases.push(case.clone());
+        }
+        let batches: Vec<Vec<String>> = vec![
+            vec!["call".into(), "peer".into()],
+            vec!["third".into(), "last".into()],
+        ];
+        let phase = &mut f.manifest.phases[0];
+        phase.pools.clear();
+        phase.cases = batches.concat();
+        phase.scenario = crate::manifest::Scenario::Concurrency {
+            batches: batches.clone(),
+        };
+        let mut r = f.open();
+        f.prepare(&mut r);
+        for batch in batches {
+            r.reserve_batch("test_run", &batch[0], &batch, 10).unwrap();
+            for id in batch {
+                r.dispatching("test_run", &id).unwrap();
+                let start = if !overlap && id == "last" { 2 } else { 0 };
+                r.event("test_run","application_claim",&json!({"case":id,"session":"s","server":"main","source":"api","tool":"api_read","mode":"unsigned","started_micros":start}),10).unwrap();
+                r.event(
+                    "test_run",
+                    "application_finished",
+                    &json!({"case":id,"session":"s","finished_micros":start+2,"is_error":false}),
+                    10,
+                )
+                .unwrap();
+                r.event(
+                    "test_run",
+                    "mcp_finished",
+                    &json!({"case":id,"mcp_started_ms":0,"mcp_finished_ms":1}),
+                    10,
+                )
+                .unwrap();
+                r.finish_unsigned("test_run", &id, b"{}", true).unwrap();
+            }
+        }
+        let report = r.report(Some("test_run"), 11).unwrap();
+        assert_eq!(report["concurrency"][0]["status"], "passed");
+        assert_eq!(
+            report["concurrency"][1]["status"],
+            if overlap { "passed" } else { "failed" }
+        );
+        assert_scenario_dependency(&mut r, overlap);
+    }
+}
+
+#[test]
+fn reliability_dependency_requires_the_earlier_dispatch_only() {
+    let mut f = with_dependent_phase(Fixture::new());
+    let mut case = f.manifest.cases[0].clone();
+    case.unsigned = true;
+    case.reserve_usdc = "0".into();
+    case.checks = vec![crate::semantics::Check::JsonExists {
+        pointer: "/ok".into(),
+    }];
+    f.manifest.cases[0] = case.clone();
+    case.id = "future".into();
+    f.manifest.cases.push(case);
+    f.manifest.windows[0].not_after = 100;
+    f.manifest.windows.push(crate::manifest::Window {
+        id: "later".into(),
+        not_before: 101,
+        not_after: 200,
+    });
+    let phase = &mut f.manifest.phases[0];
+    phase.pools.clear();
+    phase.scenario = crate::manifest::Scenario::Reliability {
+        min_spacing_seconds: 1,
+        later_utc_day: false,
+    };
+    let mut later = phase.clone();
+    later.window = "later".into();
+    later.id = "later".into();
+    later.cases = vec!["future".into()];
+    f.manifest.phases.push(later);
+    let mut r = dispatch_first(&f);
+    let body = json!({"result":{"isError":false,"content":[{"type":"text","text":json!({"ok":true}).to_string()}]}});
+    r.finish_unsigned(
+        "test_run",
+        "call",
+        &serde_json::to_vec(&body).unwrap(),
+        true,
+    )
+    .unwrap();
+    assert_scenario_dependency(&mut r, false);
+    r.event(
+        "test_run",
+        "mcp_dispatch_intent",
+        &json!({"case":"call"}),
+        10,
+    )
+    .unwrap();
+    assert_scenario_dependency(&mut r, true);
+}
+
+fn assert_scenario_dependency(r: &mut Registry, allowed: bool) {
+    assert_eq!(
+        r.dependencies_ready("test_run", "dependent").is_ok(),
+        allowed
+    );
+    let result = r.reserve_batch("test_run", "dependent", &["next".into()], 12);
+    assert_eq!(result.is_ok(), allowed, "{result:?}");
+    assert_eq!(
+        r.execution_state("test_run", "next").unwrap(),
+        if allowed { "RESERVED" } else { "UNATTEMPTED" }
+    );
+    assert_eq!(reserved(r), if allowed { 20000 } else { 0 });
+}
+
 fn unsigned_dependency() -> Fixture {
     let mut f = Fixture::new();
     f.manifest.start.pools.clear();
