@@ -377,6 +377,7 @@ impl PreparedDocument {
                 client.clone(),
                 &self.target,
                 Contract::Document,
+                TargetFailure::error,
                 options.limit,
                 options.setting,
                 Some(client.response_limit()),

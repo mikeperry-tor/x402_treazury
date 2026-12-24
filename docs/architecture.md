@@ -197,8 +197,10 @@ sticky session required) and stdio for standalone providers.
   headers arrive, diagnostics retain the status from that exchange. An
   interrupted or oversized unsigned 402 challenge does not establish payment
   rejection. Errors identify any exceeded limit and advise against repeating
-  the call if an earlier authorization may charge. Internal error chains
-  retain sanitized upstream context and payment receipt error fields
+  the call if an earlier authorization may charge. For API relay fallback,
+  the paid client adds this warning once using the original request method
+  and payment evidence from all attempts. Internal error chains retain
+  sanitized upstream context and payment receipt error fields
   (`errorReason` and `errorMessage`). Logs emit only fixed safe categories
   without upstream prose.
 

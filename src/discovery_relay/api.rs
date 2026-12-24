@@ -94,6 +94,8 @@ impl PreparedApi {
                     } else {
                         Contract::Api
                     },
+                    // PaidClient adds the charge warning with the original method.
+                    super::TargetFailure::diagnostic,
                     client.response_limit(),
                     "max_response_bytes",
                     Some(client.response_limit()),

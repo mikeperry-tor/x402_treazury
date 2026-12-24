@@ -258,7 +258,7 @@ async fn relay(
         signer: signed.clone(),
     });
     if signed.is_none() {
-        if kind == "relay-405" {
+        if kind == "relay-405" || (kind == "paid-then-unsigned" && provider == 1) {
             return StatusCode::METHOD_NOT_ALLOWED.into_response();
         }
         if kind == "relay-reset" {
@@ -289,7 +289,7 @@ async fn relay(
     if kind == "relay-header-stall" && provider == 0 {
         return std::future::pending().await;
     }
-    if kind == "uncertain" {
+    if matches!(kind, "uncertain" | "paid-then-unsigned") {
         return (StatusCode::BAD_GATEWAY, "PRIVATE_RELAY_ERROR").into_response();
     }
     if kind == "malformed-envelope" {
@@ -1102,7 +1102,12 @@ async fn fixture(mode: &str) {
                 progress.possible(),
                 "paid fallback failure retains aggregate financial evidence"
             );
-            assert!(format!("{error:#}").contains("do not automatically repeat"));
+            let facts = error.downcast_ref::<error::ExchangeError>().unwrap();
+            assert!(facts.may_have_charged);
+            assert_eq!(facts.non_read, Some(method == "POST"));
+            let warning = facts.to_string();
+            assert_eq!(error.to_string(), warning);
+            assert_eq!(format!("{error:#}").matches(&warning).count(), 1);
             assert!(!format!("{error:#}").contains("PRIVATE_RELAY_ERROR"));
             let events = fixture.events(&format!("{method}-{kind}"));
             // Curl cannot represent this POST's body; HEAD has its own list.
@@ -1137,6 +1142,22 @@ async fn fixture(mode: &str) {
             }
         }
     }
+
+    let progress = SubmissionProgress::default();
+    let error = client
+        .execute_response_observed(route("GET", "paid-then-unsigned"), &progress)
+        .await
+        .unwrap_err();
+    let facts = error.downcast_ref::<error::ExchangeError>().unwrap();
+    assert!(progress.possible() && facts.may_have_charged);
+    assert_eq!(facts.non_read, Some(false));
+    assert_eq!(format!("{error:#}").matches(&facts.to_string()).count(), 1);
+    let events = fixture.events("GET-paid-then-unsigned");
+    let relay_attempts: Vec<_> = events
+        .iter()
+        .filter_map(|e| e.provider.map(|provider| (provider, e.signer.is_some())))
+        .collect();
+    assert_eq!(relay_attempts, [(0, false), (0, true), (1, false)]);
 
     for method in ["GET", "POST"] {
         let progress = SubmissionProgress::default();

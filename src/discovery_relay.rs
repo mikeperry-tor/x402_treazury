@@ -282,12 +282,15 @@ impl TargetFailure {
         self.location = location;
         self
     }
-    fn error(self, possible: bool) -> anyhow::Error {
-        let error = match self.exchange.cause {
+    fn diagnostic(mut self, possible: bool) -> anyhow::Error {
+        self.exchange.may_have_charged |= possible;
+        match self.exchange.cause {
             Cause::Limit(limit) => anyhow::Error::new(limit).context(self),
             _ => self.into(),
-        };
-        ExchangeError::api(error, false, possible || self.exchange.may_have_charged)
+        }
+    }
+    fn error(self, possible: bool) -> anyhow::Error {
+        ExchangeError::api(self.diagnostic(possible), false, false)
     }
 }
 impl std::fmt::Display for TargetFailure {
@@ -738,6 +741,7 @@ impl Relay {
                 client,
                 &request.target,
                 sequence::Contract::Catalog,
+                TargetFailure::error,
                 request.limit,
                 request.setting,
                 None,
