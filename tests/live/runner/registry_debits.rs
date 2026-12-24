@@ -40,22 +40,10 @@ impl Registry {
         verified(&events)
     }
     pub(super) fn payment_events(&self, run: &str) -> Result<Vec<Value>> {
-        let mut query=self.db.prepare("SELECT kind,detail,at FROM events WHERE run=?1 AND kind IN ('application_payment','application_receipt','application_debit_verified','payment_observed') ORDER BY seq LIMIT 50001")?;
-        let mut rows = query.query([run])?;
-        let mut events = Vec::new();
-        while let Some(row) = rows.next()? {
-            ensure!(
-                events.len() < 50000,
-                "payment evidence exceeds 50000 events"
-            );
-            events.push(x402_treazury::qualification::archive::observation(
-                run.to_owned(),
-                row.get(0)?,
-                &row.get::<_, String>(1)?,
-                row.get(2)?,
-            )?);
-        }
-        Ok(events)
+        self.current_events(run, super::projection::Scope::Payments)?
+            .iter()
+            .map(|event| event.observation(run))
+            .collect()
     }
 }
 pub(super) fn verified(events: &[Value]) -> Result<BTreeMap<String, Value>> {

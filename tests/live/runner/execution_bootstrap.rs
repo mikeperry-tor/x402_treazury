@@ -143,6 +143,10 @@ pub(super) async fn wait_evidence(
     loop {
         registry.observe_settlement(&manifest.run_id, false)?;
         let projection = registry.projection(manifest, check_scenarios)?;
+        #[cfg(test)]
+        if matches!(scope, WaitScope::Dependencies(_)) {
+            super::orchestration_tests::record_poll(projection.evaluation.is_some());
+        }
         for case in &projection.cases {
             if case.execution == "COMPLETED"
                 && case.semantic == "PASSED"
@@ -165,7 +169,7 @@ pub(super) async fn wait_evidence(
                         projection
                             .phases
                             .get(id)
-                            .is_some_and(|phase| phase.scenario != ScenarioStatus::Failed)
+                            .is_some_and(|phase| phase.scenario != Readiness::Failed)
                     }),
                     _ => true,
                 },
@@ -203,7 +207,7 @@ pub(super) async fn wait_evidence(
     }
 }
 
-use crate::registry::projection::{CaseRow, ScenarioStatus};
+use crate::registry::{decisions::Readiness, projection::CaseRow};
 use std::collections::BTreeSet;
 fn terminal_without_debit(case: &CaseRow) -> bool {
     matches!(case.settlement.as_str(), "EXPIRED_UNUSED" | "NOT_SIGNED")
@@ -234,13 +238,12 @@ pub(crate) fn waiting_count(
         .collect();
     let mut eligible = true;
     if let WaitScope::Dependencies(p) = scope {
-        for phase in manifest
+        let checks = crate::registry::decisions::Scenarios::fixture(report)?;
+        eligible = manifest
             .phases
             .iter()
             .filter(|phase| p.depends_on.contains(&phase.id))
-        {
-            eligible &= ScenarioStatus::evaluate(report, phase)? != ScenarioStatus::Failed;
-        }
+            .all(|phase| checks.readiness(phase) != Readiness::Failed);
     }
     waiting_for(&cases, &admitted, eligible, manifest, scope, debits)
 }

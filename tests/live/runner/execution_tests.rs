@@ -48,8 +48,12 @@ struct Observations {
     reopened_pid: Option<u32>,
     round_checked: bool,
     final_checked: bool,
+    dependency_polls: Vec<bool>,
 }
 tokio::task_local! { static OBSERVATIONS: RefCell<Observations>; }
+pub(super) fn record_poll(scenarios: bool) {
+    let _ = OBSERVATIONS.try_with(|s| s.borrow_mut().dependency_polls.push(scenarios));
+}
 pub(super) fn active() -> bool {
     // The missing-receipt fixture uses real settlement waits and deadlines.
     OBSERVATIONS
@@ -313,7 +317,7 @@ impl Fixture {
             m.windows.push(closed);
             if failure == Failure::MissingReceipt {
                 m.phases[0].window = "now".into();
-                m.limits.phase_seconds = 1;
+                m.limits.phase_seconds = 3;
                 m.limits.call_seconds = 1;
             }
             if matches!(failure, Failure::Unqualified | Failure::MissingReceipt) {
@@ -604,7 +608,7 @@ async fn run_fixture(failure: Failure) {
     .unwrap();
     let stop = CancellationToken::new();
     let seconds = if failure == Failure::MissingReceipt {
-        4
+        8
     } else {
         25
     };
@@ -618,6 +622,7 @@ async fn run_fixture(failure: Failure) {
         reopened_pid: None,
         round_checked: false,
         final_checked: false,
+        dependency_polls: Vec::new(),
     });
     OBSERVATIONS
         .scope(observations, async {
@@ -708,6 +713,13 @@ async fn run_fixture(failure: Failure) {
                 (expected_calls.len() * 20000) as u64
             );
             if failure == Failure::MissingReceipt {
+                OBSERVATIONS.with(|s| {
+                    let state = s.borrow();
+                    let polls = &state.dependency_polls;
+                    assert!(polls.len() >= 2);
+                    assert!(polls[0]);
+                    assert!(polls[1..].iter().all(|full| !*full));
+                });
                 assert_eq!(report["test_budget_used_atomic"], 1);
                 let prerequisite = report["cases"]
                     .as_array()

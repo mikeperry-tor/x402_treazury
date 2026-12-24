@@ -91,6 +91,7 @@ pub fn validate(m: &Manifest) -> Result<()> {
     }
     Ok(())
 }
+#[cfg(test)]
 fn indexed<'a>(rows: &'a Value, field: &str) -> Result<BTreeMap<&'a str, &'a Value>> {
     let mut result = BTreeMap::new();
     for row in rows
@@ -111,62 +112,68 @@ fn indexed<'a>(rows: &'a Value, field: &str) -> Result<BTreeMap<&'a str, &'a Val
     }
     Ok(result)
 }
-fn observation(row: &Value, semantic: &Value, debits: &Value, case: &Case) -> &'static str {
-    if row["execution"] != "COMPLETED" {
-        return "incomplete";
+use crate::registry::decisions::{Assessment, Check, Section, Status};
+use crate::registry::projection::CaseRow;
+fn observation(
+    row: &CaseRow,
+    semantic: Status,
+    debits: Option<&BTreeMap<String, Value>>,
+    case: &Case,
+) -> Status {
+    if row.execution != "COMPLETED" {
+        return Status::Incomplete;
     }
-    let settled = match row["settlement"].as_str() {
-        Some("NOT_SIGNED" | "EXPIRED_UNUSED") => true,
-        Some("USED") => debits["status"] == "validated" && debits["cases"].get(&case.id).is_some(),
+    let settled = match row.settlement.as_str() {
+        "NOT_SIGNED" | "EXPIRED_UNUSED" => true,
+        "USED" => debits.is_some_and(|d| d.contains_key(&case.id)),
         _ => false,
     };
     if !settled {
-        return "incomplete";
+        return Status::Incomplete;
     }
-    if row["semantic"] == "FAILED" || semantic["status"] == "failed" {
-        return "failed";
+    if row.semantic == "FAILED" || semantic == Status::Failed {
+        return Status::Failed;
     }
-    if row["semantic"] == "PASSED"
-        && semantic["status"] == "passed"
-        && (case.unsigned || row["settlement"] == "USED")
+    if row.semantic == "PASSED"
+        && semantic == Status::Passed
+        && (case.unsigned || row.settlement == "USED")
     {
-        "passed"
+        Status::Passed
     } else {
-        "incomplete"
+        Status::Incomplete
     }
 }
-pub fn report(m: &Manifest, r: &Value) -> Result<Value> {
+pub(crate) fn assess(
+    m: &Manifest,
+    rows: &[CaseRow],
+    events: &[Value],
+    provider: &[Check],
+    debits: Option<&BTreeMap<String, Value>>,
+) -> Result<Section> {
     validate(m)?;
     let groups = groups(m)?;
     if groups.is_empty() {
-        return Ok(json!([]));
+        return Ok(Section::default());
     }
-    let cases = indexed(&r["cases"], "case")?;
-    let semantics = indexed(&r["provider_semantics"], "case")?;
-    let times = dispatch_times(&r["runtime_events"], &cases)?;
-    let mut result = Vec::new();
+    let cases = rows.iter().map(|row| (row.case.as_str(), row)).collect();
+    let semantics = provider
+        .iter()
+        .map(|c| (c.case.as_str(), c.assessment.status))
+        .collect();
+    let times = dispatch_times(events, &cases)?;
+    let mut result = Section::default();
     for samples in groups.values() {
-        result.push(evaluate_group(
-            samples,
-            &cases,
-            &semantics,
-            &times,
-            &r["canonical_api_debits"],
-        )?);
+        let row = evaluate_group(samples, &cases, &semantics, &times, debits, &mut result)?;
+        result.rows.push(row);
     }
-    Ok(json!(result))
+    Ok(result)
 }
 fn dispatch_times<'a>(
-    events: &'a Value,
-    cases: &BTreeMap<&str, &Value>,
+    events: &'a [Value],
+    cases: &BTreeMap<&str, &CaseRow>,
 ) -> Result<BTreeMap<&'a str, u64>> {
     let mut times = BTreeMap::new();
-    for event in events
-        .as_array()
-        .context("reliability runtime events missing")?
-        .iter()
-        .filter(|e| e["kind"] == "mcp_dispatch_intent")
-    {
+    for event in events.iter().filter(|e| e["kind"] == "mcp_dispatch_intent") {
         let id = event["detail"]["case"]
             .as_str()
             .context("dispatch case missing")?;
@@ -185,11 +192,12 @@ fn dispatch_times<'a>(
 }
 fn evaluate_group(
     samples: &[Sample<'_>],
-    cases: &BTreeMap<&str, &Value>,
-    semantics: &BTreeMap<&str, &Value>,
+    cases: &BTreeMap<&str, &CaseRow>,
+    semantics: &BTreeMap<&str, Status>,
     times: &BTreeMap<&str, u64>,
-    debits: &Value,
-) -> Result<Value> {
+    debits: Option<&BTreeMap<String, Value>>,
+    section: &mut Section,
+) -> Result<Assessment> {
     let mut rows = Vec::new();
     let mut previous = None;
     let mut invalid = false;
@@ -204,10 +212,10 @@ fn evaluate_group(
             .context("reliability semantic evidence missing")?;
         let time = times.get(id).copied();
         let mut category = "observed";
-        let status = if row["execution"] == "UNATTEMPTED" && time.is_some() {
+        let status = if row.execution == "UNATTEMPTED" && time.is_some() {
             invalid = true;
             category = "unattempted_case_has_dispatch";
-            "invalid"
+            Status::Invalid
         } else if let Some(at) = time {
             let in_window = at >= sample.window.not_before && at < sample.window.not_after;
             let spaced = previous.is_none_or(|before: u64| {
@@ -220,47 +228,86 @@ fn evaluate_group(
             if !in_window || !spaced {
                 invalid = true;
                 category = "dispatch_outside_reviewed_window_or_spacing";
-                "invalid"
+                Status::Invalid
             } else {
-                observation(row, semantic, debits, sample.case)
+                observation(row, *semantic, debits, sample.case)
             }
         } else {
             category = "dispatch_not_observed";
-            "incomplete"
+            Status::Incomplete
         };
+        section.record(&sample.phase.id, status);
         match status {
-            "passed" => passed += 1,
-            "failed" => failed += 1,
+            Status::Passed => passed += 1,
+            Status::Failed => failed += 1,
             _ => incomplete += 1,
         }
         rows.push(json!({"case":id,"phase":sample.phase.id,"window":sample.window.id,"dispatch_at":time,"status":status,"category":category,
-            "mcp":row["semantic"],"provider_semantics":semantic["status"],"settlement":row["settlement"]}));
+            "mcp":row.semantic,"provider_semantics":semantic,"settlement":row.settlement}));
     }
     let status = if invalid {
-        "invalid"
+        Status::Invalid
     } else if incomplete > 0 {
-        "incomplete"
+        Status::Incomplete
     } else if failed > 0 {
-        "failed"
+        Status::Failed
     } else {
-        "passed"
+        Status::Passed
     };
-    Ok(
-        json!({"status":status,"planned":samples.len(),"passed":passed,"failed":failed,"incomplete":incomplete,"samples":rows,
+    Ok(Assessment::new(
+        status,
+        json!({"planned":samples.len(),"passed":passed,"failed":failed,"incomplete":incomplete,"samples":rows,
             "scope":"Repeated identical end-to-end cases using driver dispatch-intent wall-clock timestamps, not packet-arrival timing. Failure is not automatically attributed to the provider or Tor; no future reliability guarantee."}),
-    )
-}
-pub fn qualification(r: &Value) -> Result<(bool, bool)> {
-    let rows = r["reliability"]
-        .as_array()
-        .context("reliability report missing")?;
-    Ok((
-        rows.iter()
-            .all(|r| matches!(r["status"].as_str(), Some("passed" | "failed"))),
-        rows.iter().all(|r| r["status"] == "passed"),
     ))
 }
-
+#[cfg(test)]
+fn report(m: &Manifest, r: &Value) -> Result<Value> {
+    validate(m)?;
+    if groups(m)?.is_empty() {
+        return Ok(json!([]));
+    }
+    indexed(&r["cases"], "case")?;
+    let provider = indexed(&r["provider_semantics"], "case")?
+        .into_iter()
+        .map(|(id, v)| {
+            Ok(Check {
+                case: id.into(),
+                required: true,
+                assessment: Assessment::new(
+                    serde_json::from_value(v["status"].clone())?,
+                    json!({}),
+                ),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let debits = (r["canonical_api_debits"]["status"] == "validated")
+        .then(|| serde_json::from_value(r["canonical_api_debits"]["cases"].clone()))
+        .transpose()?;
+    Ok(serde_json::to_value(
+        assess(
+            m,
+            &serde_json::from_value::<Vec<CaseRow>>(r["cases"].clone())?,
+            r["runtime_events"]
+                .as_array()
+                .context("reliability runtime events missing")?,
+            &provider,
+            debits.as_ref(),
+        )?
+        .rows,
+    )?)
+}
+#[cfg(test)]
+fn qualification(r: &Value) -> Result<(bool, bool)> {
+    use crate::registry::decisions::Outcome;
+    let mut result = Outcome::Passed;
+    for row in r["reliability"]
+        .as_array()
+        .context("reliability report missing")?
+    {
+        result.include(serde_json::from_value(row["status"].clone())?);
+    }
+    Ok((result != Outcome::Incomplete, result == Outcome::Passed))
+}
 #[cfg(test)]
 mod tests {
     use super::*;

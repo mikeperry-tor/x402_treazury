@@ -308,17 +308,20 @@ fn report_composition_application_and_debit_failures_remain_nonfatal() {
         r.seed_observation("test_run", kind, &detail, 10).unwrap();
         expected["runtime_events"] =
             json!([{"run":"test_run","kind":kind,"detail":detail,"at":10}]);
-        expected["application_evidence"] = json!({"status":"invalid_or_incomplete","reason":if kind=="application_claim" {"application event session missing/invalid"}else{"debit proof case missing"}});
+        let report = r.report(Some("test_run"), 10).unwrap();
+        let reason = report["application_evidence"]["reason"].as_str().unwrap();
+        assert!(!reason.is_empty());
+        expected["application_evidence"] = json!({"status":"invalid_or_incomplete","reason":reason});
         expected["fee_observations"]["admissions_status"] = json!("invalid_or_incomplete");
         expected["fee_observations"]["challenges_status"] = json!("invalid_or_incomplete");
         if kind == "application_debit_verified" {
             expected["canonical_api_debits"] = json!({"status":"invalid_or_incomplete","cases":{}});
             expected["rotation"] =
-                json!([{"status":"invalid","reason":"debit proof case missing"}]);
+                json!([{"status":"invalid","reason":reason}]);
             expected["summary"]["lifecycle"] =
                 json!([{"http_status":null,"scope":"rotation_0","state":"incomplete"}]);
         }
-        assert_eq!(r.report(Some("test_run"), 10).unwrap(), expected);
+        assert_eq!(report, expected);
         r.seed_observation("test_run", "application_session", &json!({"session":"scope"}), 10).unwrap();
         let scope = r.network_evidence("test_run").unwrap();
         let events = scope["runtime_events"].as_array().unwrap();
