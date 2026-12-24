@@ -352,7 +352,7 @@ fn install_scope_observer(guard: Arc<Guard>) -> Result<()> {
 }
 pub struct Claim {
     guard: Arc<Guard>,
-    case: String,
+    claim: Arc<payment::ApplicationClaim>,
     started: Instant,
     unsigned: bool,
 }
@@ -392,25 +392,66 @@ async fn claim_with(
         .context("qualification admission exceeds 64 concurrent checks")?;
     let work = guard.clone();
     let saved = case.clone();
-    let unsigned = tokio::task::spawn_blocking(move || -> Result<bool> {
-        let _permit=permit;
-        let mut db=connection(&work.binding)?;
-        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let at=now()?;let manifest=authority(&tx,&work.binding,at)?;
-        if !work.managed { require_unsigned(&manifest)?; }
-        let reviewed=manifest["cases"].as_array().context("qualification cases missing")?.iter().find(|c|c["id"]==saved).context("unreviewed qualification case")?;
-        ensure!(reviewed["server"]==server && reviewed["tool"]==tool && reviewed["arguments"]==Value::Object(arguments),"qualification case listener/tool/arguments differ from review");
-        let (state,start,end):(String,i64,i64)=tx.query_row("SELECT execution,window_start,window_end FROM cases WHERE run=?1 AND id=?2",params![work.binding.run,saved],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-        ensure!(state=="DISPATCHING" && at>=start && at<end,"qualification case is not dispatched within its authorized window");
-        let unsigned = reviewed["unsigned"].as_bool().context("qualification case mode missing")?;
-        if !unsigned { payment::reviewed_wallet(&tx, &work.binding, reviewed)?; }
-        let detail=json!({"case":saved,"session":work.binding.session,"server":server,"source":reviewed["source"],"tool":tool,"mode":if unsigned { "unsigned" } else { "managed" },"started_micros":work.origin.elapsed().as_micros()});
-        tx.execute("INSERT INTO events(run,kind,detail,at) VALUES(?1,'application_claim',?2,?3)",params![work.binding.run,detail.to_string(),at]).context("qualification case already claimed or journal unavailable")?;
-        tx.commit()?;Ok(unsigned)
-    }).await??;
+    let (unsigned, claim) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let _permit = permit;
+        let mut db = connection(&work.binding)?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let at = now()?;
+        let manifest = authority(&tx, &work.binding, at)?;
+        if !work.managed {
+            require_unsigned(&manifest)?;
+        }
+        let reviewed = manifest["cases"]
+            .as_array()
+            .context("qualification cases missing")?
+            .iter()
+            .find(|c| c["id"] == saved)
+            .context("unreviewed qualification case")?;
+        ensure!(
+            reviewed["server"] == server
+                && reviewed["tool"] == tool
+                && reviewed["arguments"] == Value::Object(arguments),
+            "qualification case listener/tool/arguments differ from review"
+        );
+        let (state, start, end): (String, i64, i64) = tx.query_row(
+            "SELECT execution,window_start,window_end FROM cases WHERE run=?1 AND id=?2",
+            params![work.binding.run, saved],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        ensure!(
+            state == "DISPATCHING" && at >= start && at < end,
+            "qualification case is not dispatched within its authorized window"
+        );
+        let unsigned = reviewed["unsigned"]
+            .as_bool()
+            .context("qualification case mode missing")?;
+        if !unsigned {
+            payment::reviewed_wallet(&tx, &work.binding, reviewed)?;
+        }
+        let detail = payment::ApplicationClaim {
+            case: saved,
+            session: work.binding.session.clone(),
+            server,
+            tool,
+            source: reviewed["source"]
+                .as_str()
+                .context("claim source missing")?
+                .to_owned(),
+            mode: if unsigned { "unsigned" } else { "managed" }.into(),
+            started_micros: work.origin.elapsed().as_micros().try_into()?,
+        };
+        tx.execute(
+            "INSERT INTO events(run,kind,detail,at) VALUES(?1,'application_claim',?2,?3)",
+            params![work.binding.run, serde_json::to_string(&detail)?, at],
+        )
+        .context("qualification case already claimed or journal unavailable")?;
+        tx.commit()?;
+        Ok((unsigned, Arc::new(detail)))
+    })
+    .await??;
     Ok(Claim {
         guard,
-        case,
+        claim,
         started: Instant::now(),
         unsigned,
     })
@@ -426,7 +467,7 @@ impl Claim {
             // Completion remains permitted after expiry/revocation; this records
             // accepted work and grants no new execution authority.
             let db=connection(&self.guard.binding)?;
-            let detail=json!({"case":self.case,"session":self.guard.binding.session,"is_error":is_error,"failure_category":failure,"elapsed_ms":elapsed,"finished_micros":self.guard.origin.elapsed().as_micros()});
+            let detail=json!({"case":self.claim.case,"session":self.guard.binding.session,"is_error":is_error,"failure_category":failure,"elapsed_ms":elapsed,"finished_micros":self.guard.origin.elapsed().as_micros()});
             db.execute("INSERT INTO events(run,kind,detail,at) VALUES(?1,'application_finished',?2,?3)",params![self.guard.binding.run,detail.to_string(),now()?])?;
             Ok(())
         }).await??;

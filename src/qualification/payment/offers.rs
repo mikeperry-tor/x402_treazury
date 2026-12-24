@@ -86,12 +86,10 @@ pub async fn record(headers: &reqwest::header::HeaderMap) -> Result<()> {
     tokio::task::spawn_blocking(move || {
         let mut db = connection(&context.guard.binding)?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let claim: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE run=?1 AND kind='application_claim' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.case')=?2 AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.session')=?3)",
-            params![context.guard.binding.run,context.case,context.guard.binding.session], |r| r.get(0))?;
-        ensure!(claim,"challenge observation lacks application claim");
+        context.require_claim(&tx)?;
         let count: i64 = tx.query_row("SELECT COUNT(*) FROM events WHERE run=?1 AND kind='application_challenge' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.case')=?2",
-            params![context.guard.binding.run,context.case], |r|r.get(0))?;
-        let event = json!({"case":context.case,"session":context.guard.binding.session,"ordinal":count,
+            params![context.guard.binding.run,context.claim.case], |r|r.get(0))?;
+        let event = json!({"case":context.claim.case,"session":context.guard.binding.session,"ordinal":count,
             "observed_micros":context.elapsed_micros(),"observation":observation});
         tx.execute("INSERT INTO events(run,kind,detail,at) VALUES(?1,'application_challenge',?2,?3)",
             params![context.guard.binding.run,event.to_string(),now()?])?;
