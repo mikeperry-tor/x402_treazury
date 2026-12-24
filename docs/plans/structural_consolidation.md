@@ -2,9 +2,9 @@
 
 **Status** - In progress on `structural_consolidation`, branched from
 `deadcode_pruning` at `508f97c8`. Slices A, B and C passed integration
-review. D1 and D2 passed implementation review. D3 and D4 continue in two
-user-approved consolidation slices.
-The D commits below are provisional until ID.
+review. D3a and D4a passed implementation review. Integration review
+stopped before autosquash on positional lifecycle evidence. The D commits
+below remain provisional.
 
 The starting baseline for this plan is
 `5b6b64381bc6a501bb15076782f183b22d32c867` (following retirement of the dead
@@ -65,29 +65,31 @@ handoff.
 | [C3](#c3-rotation-store-disposition-and-ownership-consolidation) | Shared disposition CTE helper, operation-scoped health, self-keyed `ChainView` | `842e2683` | Clippy, 585 library, 415 integration and 92 lifecycle passes | Reviewed legacy schema 23, late confirmations, archived callbacks, rekeyed balances and diagnostic isolation | Done |
 | IC | Integration boundary C (C1 through C3) | `842e2683` | Static, Clippy, 32 compatibility, 450 library, 393 integration, 19 proving, 92 lifecycle and one codec pass in `target/structural-ic-verified-*` | Reviewed rejection of empty treasury paths before resolution. Tree matched `bb103110` after autosquash. Combined review passed | Done |
 | [D1](#d1-shared-qualification-contract-and-host-predicate) | Shared `QualificationContract`, `HostPolicy::allows_address`, env list | `40d71301`, `34f9af95`, `83cc6dad`, `d2dac308` | Clippy, 304 library, 336 integration passes and 290 runner passes after port checks | Reviewed owned Tor ports and child mode | Done |
-| [D2a](#d2-typed-qualification-events-and-lifecycle-snapshots) | Typed registry queries, Store output and archive adapter | `cf84322d`, `937d02eb`, `a41cfa28`, `681d3321`, `a025b178`, `6a6ee92e` | Clippy, 106 library and 291 runner passes | Reviewed event shapes, claim ownership, verified attempts and nonce conflicts | Done |
+| [D2a](#d2-typed-qualification-events-and-lifecycle-snapshots) | Typed registry queries, Store output and archive adapter | `cf84322d`, `937d02eb`, `a41cfa28`, `681d3321`, `a025b178`, `6a6ee92e`, `461080f3`, `66b1fc9a` | Clippy, 106 library and 291 runner passes | Reviewed event shapes, claim ownership, verified attempts and nonce conflicts | Done |
 | [D2b](#d2-typed-qualification-events-and-lifecycle-snapshots) | Typed lifecycle consumers and continuity checks | `4bce0479`, `4e55ceea` | Clippy, 106 library and 292 runner passes | Reviewed missing health, changed bindings and restart continuity | Done |
-| [D3](#d3-deterministic-event-projection-and-controller-split) | Transactional dispatch and settlement checks | `5ef91a37`, `bee27b33`, `233293b5` | Clippy and 297 runner passes. Controller start scored 4 cognitive and 28 cyclomatic | Three rounds covered atomic reservations, restart order and polling. Continue with D3a | In progress |
-| [D4](#d4-content-bound-execution-and-unified-tor-auditing) | Child connection, frozen inputs, executable checks, Tor identities and interval seals | `f27ec520`, `59e3c99d`, `fec6cca4`, `f5559ca0`, `d151302a`, `20d19e33`, `50666616`, `3de0f245` | Clippy, 225 library, one failover, 299 runner and 45 focused Tor passes. See `target/structural-seal*-*.log` | Reviewed contention, aliases, launch windows, control log privacy, early EOF and diagnostics. Continue with D4a | In progress |
-| [D3a](#d3a-typed-qualification-decisions) | Typed decisions and polling | Pending | Clippy, integration_preparation, complexity | Design reviewed | In progress |
-| [D4a](#d4a-cancellation-and-admission) | Start transaction, launches and fault notification | Pending | Clippy, integration_preparation, failover and complexity | Design reviewed | Pending |
-| ID | Final integration boundary D (D1 through D4a) | Pending | Ordered `make check` stages and complexity | Pre-squash and post-squash | Pending |
+| [D3](#d3-deterministic-event-projection-and-controller-split) | Transactional dispatch and settlement checks | `5ef91a37`, `bee27b33`, `233293b5`, `0ad1ab33` | Clippy and 297 runner passes. Controller start scored 4 cognitive and 28 cyclomatic | Three rounds covered atomic reservations, restart order and polling. Completed in D3a | Done |
+| [D4](#d4-content-bound-execution-and-unified-tor-auditing) | Child connection, frozen inputs, executable checks, Tor identities and interval seals | `f27ec520`, `59e3c99d`, `fec6cca4`, `f5559ca0`, `d151302a`, `20d19e33`, `50666616`, `3de0f245` | Clippy, 225 library, one failover, 299 runner and 45 focused Tor passes. See `target/structural-seal*-*.log` | Reviewed contention, aliases, launch windows, control log privacy, early EOF and diagnostics. Completed in D4a | Done |
+| [D3a](#d3a-typed-qualification-decisions) | Typed decisions and polling | `98091f39`, `895c13ac`, `e3a6d9e0`, `f374388a` | Clippy and 304 runner passes before ID | Reviewed reopening, readiness, reservation races and original deadlines | Done |
+| [D4a](#d4a-cancellation-and-admission) | Start transaction, launches and fault notification | `32ee6f6b`, `3a2a72c8`, `8db06c22` | Clippy, 225 library, 306 runner and one failover pass | Reviewed outage deadlines and forced cleanup with broken diagnostics | Done |
+| ID | Integration boundary D | `f374388a` | Static, Clippy, 156 library, 306 runner and one failover pass | Three rounds reviewed attempt ownership, typed projections and nested evidence. Positional lifecycle records remain open | In progress |
 | F | Whole-branch combined review (`c074f313..HEAD`) | Pending | Full `make check COMPLEXITY_BASE_REF=c074f313` | Whole-changeset review | Pending |
 | [S](#pre-merge-branch-squash-mapping) | Authorized pre-merge squash of superseded `fix(...)` commits | Pending | Tree parity (`git diff` empty) and invalidated checks | Post-squash review | Pending |
 | C | Remove completed plan and review final plan-free branch | Pending | Links, anchors, `git diff --check` | Cleanup review | Pending |
 
 #### Open findings and next action
 
-- **Next action** - Complete D3a and D4a with fresh implementation reviews.
-  The user authorized both designs after three review rounds exposed split
-  decision and cancellation paths. Retain fixups until ID.
+- **Next action** - Resolve the review escalation before autosquash. A
+  positional funding job in `restart_drained.state` can qualify reopening
+  because Serde accepts arrays for structs. The same issue affects nested
+  operations, claims and wallets. Review a shared decoder for named records
+  that preserves list fields and historical report display. Verify that
+  malformed evidence cannot qualify reopening or dependent dispatch.
 - **B1** - Payment and relay decisions share typed exchange facts.
   Original diagnostics and acquisition errors retain internal `anyhow`
   values to preserve source details. This differs from the edge-only target.
-- **Validation** - Static checks at `20d19e33` covered 540 Rust files without
-  new complexity warnings against main or the plan baseline. See
-  `target/structural-id-initial*.log`. Repeat after changes. Linux, Docker
-  consensus and live qualification remain unverified.
+- **Validation** - See `target/structural-idnamed-*.log` and
+  `target/structural-id-named-*.log`. Neither comparison showed new complexity
+  warnings. Linux, Docker consensus and live qualification remain unverified.
 - **History** - Preserve the retired pruning plan and all checkpoint commits.
   Fold only eligible standalone fixes on `structural_consolidation_pruned`.
   Keep the implementation branch and every other existing ref unchanged
