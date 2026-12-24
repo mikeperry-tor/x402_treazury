@@ -49,12 +49,17 @@ impl Registry {
         let receipts=by_attempt(&events,"application_receipt")?;
         let mut proofs = BTreeMap::new();
         let mut authorizations = std::collections::BTreeSet::new();
+        let mut verified_attempts = std::collections::BTreeSet::new();
         for raw in rows {
             let event: Value = parse_json(raw.as_bytes())?;
             let case = event["case"].as_str().context("debit proof case missing")?;
             let attempt = event["attempt_id"]
                 .as_str()
                 .context("debit attempt missing")?;
+            ensure!(
+                event["status"] == "verified" && verified_attempts.insert(attempt.to_owned()),
+                "expected one verified debit per payment attempt"
+            );
             let payment=payments.get(attempt).filter(|p|p["case"]==case).context("missing debit payment")?;
             let receipt=receipts.get(attempt).filter(|r|r["case"]==case).context("missing debit receipt")?;
             let proof=&event["proof"];

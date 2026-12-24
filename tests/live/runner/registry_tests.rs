@@ -887,6 +887,25 @@ fn later_success_never_hides_an_earlier_pending_authorization() {
             "payer":payer,"payee":format!("0x{:040x}",5),"nonce":format!("0x{:064x}",6),"amount_atomic":"1"}});
         r.record_receipt_observations("test_run", &[proof], 12)
             .unwrap();
+        if earlier == Some("EXPIRED_UNUSED") {
+            let db = report_db(&f);
+            for status in ["pending", "duplicate"] {
+                if status == "pending" {
+                    db.execute("UPDATE events SET detail=json_set(detail,'$.status','pending') WHERE kind='application_debit_verified'", []).unwrap();
+                } else {
+                    db.execute("INSERT INTO events(run,kind,detail,at) SELECT run,kind,json_set(detail,'$.proof.nonce',?1),at FROM events WHERE kind='application_debit_verified'", [format!("0x{:064x}", 99)]).unwrap();
+                }
+                assert!(r.verified_debits("test_run").is_err());
+                assert!(r.reserve_batch("test_run", "conflict", &["next".into()], 12).is_err());
+                assert_eq!(r.execution_state("test_run", "next").unwrap(), "UNATTEMPTED");
+                assert_eq!(reserved(&r), 20000);
+                if status == "pending" {
+                    db.execute("UPDATE events SET detail=json_set(detail,'$.status','verified') WHERE kind='application_debit_verified'", []).unwrap();
+                } else {
+                    db.execute("DELETE FROM events WHERE seq=last_insert_rowid()", []).unwrap();
+                }
+            }
+        }
         // One verified debit covers the case only if the other attempt expired unused.
         assert_dependency_reservation(&mut r, earlier == Some("EXPIRED_UNUSED"));
     }
