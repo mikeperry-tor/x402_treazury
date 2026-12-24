@@ -75,6 +75,7 @@ fn semantic_category(value: &Value) -> &'static str {
     match value.as_str() {
         Some("mcp_is_error") => "MCP error",
         Some("nested_is_error") => "nested JSON isError",
+        Some("ambiguous_provider_json") => "ambiguous provider JSON",
         Some("declared_assertions") => "declared assertions",
         Some("no_declared_provider_assertions") => "no declared provider assertions",
         Some("content_block_limit_1000_exceeded") => "1000-content-block limit exceeded",
@@ -706,6 +707,16 @@ mod tests {
             {"case":"secret-case","status":"passed","category":"declared_assertions","required":true}]);
         value["eligibility"] = json!({"status":"refused","run_unstarted":false,"execution_authorized":false,"reason":"secret-reason"});
         value
+    }
+
+    #[test]
+    fn ambiguous_provider_evidence_has_a_public_category() {
+        let mut report = complete_report();
+        report["provider_semantics"][1]["category"] = json!("ambiguous_provider_json");
+        report["provider_semantics"][1]["status"] = json!("invalid");
+        let text = markdown(&report).unwrap();
+        assert!(text.contains("ambiguous provider JSON"));
+        assert!(!text.contains("failed-case"));
     }
 
     #[test]

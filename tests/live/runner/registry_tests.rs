@@ -115,6 +115,27 @@ fn provider_assertions_gate_dependencies_without_rewriting_mcp_or_payment_eviden
     }
 }
 #[test]
+fn duplicate_provider_flags_block_unchecked_dependencies() {
+    let mut f = unsigned_dependency();
+    f.manifest.cases[0].checks.clear();
+    let mut r = dispatch_first(&f);
+    let bytes = serde_json::to_vec(&json!({"result":{"isError":false,"content":[
+        {"type":"text","text":r#"{"isError":true,"isError":false}"#}
+    ]}})).unwrap();
+    r.finish_unsigned("test_run", "call", &bytes, true).unwrap();
+    let report = r.report(Some("test_run"), 11).unwrap();
+    assert_eq!(report["cases"][0]["semantic"], "PASSED");
+    assert_eq!(report["cases"][0]["settlement"], "NOT_SIGNED");
+    assert_eq!(report["provider_semantics"][0]["status"], "invalid");
+    assert_eq!(report["provider_semantics"][0]["required"], true);
+    assert!(!r.dependencies_ready("test_run", "dependent").unwrap());
+    let before = reserved(&r);
+    assert!(r.reserve_batch("test_run", "two", &["next".into()], 12).is_err());
+    assert_eq!(r.execution_state("test_run", "next").unwrap(), "UNATTEMPTED");
+    assert_eq!(reserved(&r), before);
+}
+
+#[test]
 fn help_cache_dependency_cannot_pass_from_mcp_success_alone() {
     let mut f = unsigned_dependency();
     f.manifest.cases[0].help_cache = Some(crate::help::ExpectedCache::Hit);

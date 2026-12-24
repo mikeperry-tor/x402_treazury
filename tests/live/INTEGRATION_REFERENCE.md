@@ -67,6 +67,10 @@ value = false
   unambiguous JSON body (deduplicating identical copies across structured
   content and text blocks); multiple distinct JSON bodies or unsupported
   content yield `manual_review_required`.
+- Plain text remains available for text checks. If a complete JSON document
+  in a text block has duplicate keys, lossy numbers, or invalid scalar values,
+  the case assessment is `invalid`. This blocks dependent phases even without
+  declared assertions. MCP delivery and settlement records remain unchanged.
 - Any JSON object containing boolean `isError: true` anywhere in the parsed
   tree is a semantic failure even when outer MCP succeeded (`error` fields have
   no automatic failure rule).

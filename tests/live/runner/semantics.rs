@@ -90,7 +90,7 @@ pub fn evaluate(response: &Value, checks: &[Check]) -> Result<Value> {
     }
     let content = match collect_provider_content(result) {
         Ok(content) => content,
-        Err(category) => return Ok(outcome("manual_review_required", category)),
+        Err(assessment) => return Ok(assessment),
     };
     match nested_error(&content.json_values) {
         Ok(true) => return Ok(outcome("failed", "nested_is_error")),
@@ -116,12 +116,12 @@ struct ProviderContent<'a> {
     texts: Vec<&'a str>,
 }
 
-fn collect_provider_content(result: &Value) -> Result<ProviderContent<'_>, &'static str> {
+fn collect_provider_content(result: &Value) -> Result<ProviderContent<'_>, Value> {
     let Some(content) = result["content"].as_array() else {
-        return Err("unsupported_mcp_content");
+        return Err(outcome("manual_review_required", "unsupported_mcp_content"));
     };
     if content.len() > 1000 {
-        return Err("content_block_limit_1000_exceeded");
+        return Err(outcome("manual_review_required", "content_block_limit_1000_exceeded"));
     }
     let mut json_values = Vec::new();
     let mut texts = Vec::new();
@@ -132,13 +132,14 @@ fn collect_provider_content(result: &Value) -> Result<ProviderContent<'_>, &'sta
         if block["type"] == "text" {
             if let Some(text) = block["text"].as_str() {
                 texts.push(text);
-                if let Ok(value) = serde_json::from_str::<Value>(text)
+                if let Some(value) = x402_treazury::qualification::provider_json(text)
+                    .map_err(|_| outcome("invalid", "ambiguous_provider_json"))?
                     && !json_values.contains(&value)
                 {
                     json_values.push(value);
                 }
             } else {
-                return Err("malformed_text_content");
+                return Err(outcome("manual_review_required", "malformed_text_content"));
             }
         }
     }
@@ -289,6 +290,25 @@ mod tests {
             "passed"
         );
     }
+    #[test]
+    fn ambiguous_text_cannot_pass_via_a_structured_copy_or_text_assertion() {
+        for text in [
+            r#"{"isError":true,"is\u0045rror":false,"degraded":false}"#,
+            r#"{"degraded":false,"amount":1.00000000000000001}"#,
+            r#"{"degraded":false,"value":"\ud800"}"#,
+        ] {
+            let response = json!({"result":{"structuredContent":{"degraded":false},
+                "content":[{"type":"text","text":text}]}});
+            for check in [
+                Check::JsonEquals { pointer: "/degraded".into(), value: json!(false) },
+                Check::TextContains { text: "degraded".into() },
+            ] {
+                assert_eq!(evaluate(&response, &[check]).unwrap(),
+                    outcome("invalid", "ambiguous_provider_json"));
+            }
+        }
+    }
+
     #[test]
     fn reviewed_pointers_and_text_checks_preserve_degraded_and_unsupported_outcomes() {
         let checks = [
