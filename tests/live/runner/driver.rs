@@ -74,6 +74,13 @@ struct Args {
 enum Command {
     /// Filter reviewed provider cases offline into a new, unauthorised manifest.
     SelectCases(selection::Options),
+    /// Record canonical Store outcomes for a stopped run without replaying calls.
+    ReconcileSettlement {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        run: String,
+    },
     /// Observe recorded seller receipts through owned Tor; no keys, signing or paid retries.
     ReconcileReceipts {
         #[arg(long)]
@@ -208,6 +215,11 @@ async fn execute(command: Command) -> Result<u8> {
                 "{}",
                 serde_json::to_string_pretty(&selection::write(options).await?)?
             );
+        }
+        Command::ReconcileSettlement { state_dir, run } => {
+            let mut registry = registry::Registry::open(&state_dir, false)?;
+            registry.observe_settlement(&run, true)?;
+            println!("Checked recorded Store outcomes. Inspect the run report for pending cases.");
         }
         Command::ReconcileReceipts {
             state_dir,

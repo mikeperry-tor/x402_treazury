@@ -1,5 +1,6 @@
 use super::*;
 use std::collections::BTreeSet;
+#[cfg(test)]
 #[derive(Clone, Copy)]
 pub enum Outcome {
     ResponseSaved,
@@ -129,6 +130,7 @@ impl Registry {
         ensure!(self.db.execute("UPDATE cases SET execution='DISPATCHING' WHERE run=?1 AND id=?2 AND execution='RESERVED'",params![run,id])?==1,"case must be durably reserved before dispatch");
         Ok(())
     }
+    #[cfg(test)]
     pub fn finish(
         &mut self,
         run: &str,
@@ -136,15 +138,33 @@ impl Registry {
         outcome: Outcome,
         body: Option<&[u8]>,
     ) -> Result<()> {
-        let execution = match outcome {
-            Outcome::ResponseSaved => "RESPONSE_SAVED",
-            Outcome::TransportUncertain => "TRANSPORT_UNCERTAIN",
-        };
         ensure!(
             matches!(outcome, Outcome::ResponseSaved) == body.is_some(),
             "result evidence does not match outcome"
         );
+        self.record_result(run, id, body, None, false)
+    }
+
+    fn record_result(
+        &mut self,
+        run: &str,
+        id: &str,
+        body: Option<&[u8]>,
+        passed: Option<bool>,
+        unsigned: bool,
+    ) -> Result<()> {
         let m = self.manifest(run)?;
+        ensure!(
+            m.cases.iter().any(|c| c.id == id && c.unsigned == unsigned),
+            "case payment mode mismatch"
+        );
+        let (execution, semantic) = match (body, passed) {
+            (None, _) => ("TRANSPORT_UNCERTAIN", "UNOBSERVED"),
+            (Some(_), Some(true)) => ("COMPLETED", "PASSED"),
+            (Some(_), Some(false)) => ("COMPLETED", "FAILED"),
+            (Some(_), None) => ("RESPONSE_SAVED", "UNOBSERVED"),
+        };
+        let settlement = if unsigned { "NOT_SIGNED" } else { "PENDING" };
         if let Some(bytes) = body {
             ensure!(
                 bytes.len() <= m.limits.result_bytes,
@@ -157,15 +177,14 @@ impl Registry {
             ));
             files::publish(&path, bytes)?;
         }
-        let tx = self.db.transaction()?;
-        ensure!(tx.execute("UPDATE cases SET execution=?3,result_hash=?4,settlement='PENDING' WHERE run=?1 AND id=?2 AND execution='DISPATCHING'",params![run,id,execution,body.map(files::hash)])?==1,"only dispatched cases can finish; result is immutable");
-        // Settlement is deliberately unknown. A body/error cannot prove debit or unused authorization.
-        tx.commit()?;
+        // Publish durable bytes first. One transition records their hash and
+        // semantic outcome without implying anything about a managed debit.
+        ensure!(self.db.execute("UPDATE cases SET execution=?3,result_hash=?4,semantic=?5,settlement=?6 WHERE run=?1 AND id=?2 AND execution='DISPATCHING'",
+            params![run,id,execution,body.map(files::hash),semantic,settlement])? == 1,
+            "only dispatched cases can finish; result is immutable");
         Ok(())
     }
-}
 
-impl Registry {
     pub fn response(&self, run: &str, id: &str) -> Result<Value> {
         let hash: String = self.db.query_row(
             "SELECT result_hash FROM cases WHERE run=?1 AND id=?2 AND execution='COMPLETED'",
@@ -183,18 +202,7 @@ impl Registry {
         Ok(parse_json(&bytes)?)
     }
     pub fn uncertain_unsigned(&mut self, run: &str, id: &str) -> Result<()> {
-        let manifest = self.manifest(run)?;
-        ensure!(
-            manifest
-                .cases
-                .iter()
-                .find(|c| c.id == id)
-                .is_some_and(|c| c.unsigned),
-            "unsigned result requires an unsigned case"
-        );
-        self.finish(run, id, Outcome::TransportUncertain, None)?;
-        ensure!(self.db.execute("UPDATE cases SET settlement='NOT_SIGNED' WHERE run=?1 AND id=?2 AND execution='TRANSPORT_UNCERTAIN'", params![run,id])? == 1, "unsigned uncertainty state changed");
-        Ok(())
+        self.record_result(run, id, None, None, true)
     }
     pub fn finish_unsigned(
         &mut self,
@@ -203,25 +211,8 @@ impl Registry {
         body: &[u8],
         passed: bool,
     ) -> Result<()> {
-        let manifest = self.manifest(run)?;
-        ensure!(
-            manifest
-                .cases
-                .iter()
-                .find(|c| c.id == id)
-                .is_some_and(|c| c.unsigned),
-            "unsigned result requires an unsigned case"
-        );
-        self.finish(run, id, Outcome::ResponseSaved, Some(body))?;
-        // The keyless executable contract establishes NOT_SIGNED, not the seller body.
-        ensure!(self.db.execute("UPDATE cases SET execution='COMPLETED',semantic=?3,settlement='NOT_SIGNED' WHERE run=?1 AND id=?2 AND execution='RESPONSE_SAVED'",
-            params![run,id,if passed { "PASSED" } else { "FAILED" }])? == 1, "unsigned completion state changed");
-        Ok(())
+        self.record_result(run, id, Some(body), Some(passed), true)
     }
-}
-
-impl Registry {
-    /// MCP completion is not settlement evidence, even when the provider says success.
     pub fn finish_managed(
         &mut self,
         run: &str,
@@ -229,31 +220,6 @@ impl Registry {
         body: Option<&[u8]>,
         passed: bool,
     ) -> Result<()> {
-        ensure!(
-            self.manifest(run)?
-                .cases
-                .iter()
-                .any(|c| c.id == id && !c.unsigned),
-            "managed result requires a paid case"
-        );
-        self.finish(
-            run,
-            id,
-            if body.is_some() {
-                Outcome::ResponseSaved
-            } else {
-                Outcome::TransportUncertain
-            },
-            body,
-        )?;
-        if body.is_some() {
-            ensure!(self.db.execute(
-                "UPDATE cases SET execution='COMPLETED',semantic=?3 WHERE run=?1 AND id=?2 AND execution='RESPONSE_SAVED'",
-                params![run,id,if passed { "PASSED" } else { "FAILED" }])? == 1,
-                "managed completion state changed");
-        }
-        // Retain PENDING until durable application and canonical chain observations
-        // establish whether an authorization escaped and whether it was consumed.
-        Ok(())
+        self.record_result(run, id, body, Some(passed), false)
     }
 }

@@ -8,6 +8,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+pub use state::verify_attempt_ownership;
 
 pub struct RegistryPermits {
     session: std::sync::Arc<qualification::Guard>,

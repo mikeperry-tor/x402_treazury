@@ -139,6 +139,7 @@ impl QualificationProjection {
 }
 
 pub(super) enum Scope {
+    Admissions,
     Payments,
     Claims,
     Dispatch,
@@ -162,7 +163,7 @@ impl Registry {
         let limit = if matches!(scope, Scope::Claims) { 20000 } else { 50000 };
         let mut statement = self.db.prepare(
             &format!("SELECT kind,{},at FROM events WHERE run=?1 AND (
-                (?5 AND kind IN ('application_claim','application_finished'))
+                ((?5 OR ?7) AND kind IN ('application_claim','application_finished'))
                 OR (NOT ?5 AND kind='application_payment') OR (?4 AND kind IN ('application_receipt','application_debit_verified','payment_observed'))
                 OR (?2 AND kind IN ('rotation_started','restart_requested','restart_drained','restart_completed'))
                 OR (?3 AND kind IN ('execution_started','execution_resumed','cover_observed','funding_execution',
@@ -179,7 +180,8 @@ impl Registry {
             matches!(scope, Scope::Scenarios),
             matches!(scope, Scope::Scenarios | Scope::Payments),
             matches!(scope, Scope::Claims),
-            i64::try_from(limit + 1)?
+            i64::try_from(limit + 1)?,
+            matches!(scope, Scope::Admissions)
         ])?;
         let mut records = Vec::new();
         while let Some(row) = rows.next()? {

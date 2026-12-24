@@ -643,6 +643,28 @@ target/release/examples/live_integration audit-tor \
   archives without session scopes, a missing completion marker limits the
   audit to `observed_streams_only` with exit code `3`.
 
+### Offline settlement recovery
+
+After the application stops, use the original state directory and run ID.
+
+```sh
+target/release/examples/live_integration reconcile-settlement \
+  --state-dir /private/treasury/state --run RUN_ID
+```
+
+The command requires exclusive access to the registry and treasury. It
+checks original charged cases and admissions against locally recorded
+Store outcomes without network access, signing, or replay. Missing chain
+resolutions require ordinary wallet reconciliation first. Run the command
+again after those outcomes arrive. Success means the check finished.
+Inspect the report for cases still awaiting evidence.
+
+Recovery records canonical outcomes once, including for interrupted
+requests. It preserves execution uncertainty, semantic results, and
+charges. A conflicting seller claim still fails proof validation but does
+not prevent recording an independent Store outcome. A fresh run still
+requires the original settlement evidence. The report remains read-only.
+
 ### Owned-Tor receipt recovery
 
 To recover missing Base debit proofs for pending authorizations after a run,
