@@ -73,7 +73,9 @@ target/release/examples/live_integration authorize-registry \
 - Each paid case needs a managed wallet with a positive, finite
   `max_api_payment_usdc` and a reservation at least as large as that cap.
   A run with paid cases needs a positive `total_test_budget_usdc`.
-  The sum of reservations can exceed this running budget.
+  The sum of reservations can exceed this running budget. If previous
+  runs have exhausted the cumulative API budget, the runner refuses a
+  paid run before marking it started or launching the application.
 - Bind each authenticated listener to a fixed loopback port. The runner
   connects to the numeric address. If you set `allowed_hosts`, include
   that IP or the matching authority. HTTP omits the default port 80.
