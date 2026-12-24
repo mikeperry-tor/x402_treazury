@@ -93,6 +93,12 @@ pub struct Evidence {
     pub stderr: Output,
 }
 impl Evidence {
+    /// Finite commands must finish before cleanup begins. Long-running
+    /// services use a deliberate shutdown reason instead.
+    pub fn completed_in_time(&self) -> bool {
+        self.reason == "exited" && self.success && !self.forced_kill && self.valid_output()
+    }
+
     pub fn valid_output(&self) -> bool {
         [&self.stdout, &self.stderr]
             .iter()
@@ -522,7 +528,10 @@ mod tests {
         )
         .await;
         assert_eq!(e.stdout.bytes, b"unset");
-        assert!(e.success && e.valid_output());
+        assert!(e.completed_in_time());
+        let mut late = e;
+        late.reason = "deadline".into();
+        assert!(!late.completed_in_time());
         let e = shell("printf '123456789'", 4, Duration::from_secs(2)).await;
         assert_eq!(e.stdout.bytes, b"1234");
         assert!(e.stdout.limit_exceeded);
