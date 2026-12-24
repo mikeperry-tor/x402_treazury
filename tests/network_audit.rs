@@ -83,6 +83,56 @@ fn runtime_egress_constructors_are_centralized() {
     }
 }
 
+// Test items in rustfmt output end with a top-level closing brace or
+// a declaration terminator, which can be indented on continuation lines.
+fn production_source(text: &str) -> String {
+    let mut fixture = false;
+    let mut body = false;
+    let mut production = String::new();
+    for line in text.lines() {
+        fixture |=
+            line == "#[cfg(test)]" || line.starts_with("#[cfg(all(test,") || line == "#[test]";
+        if fixture {
+            // Rustfmt closes a top-level block in column zero. Nested
+            // braces, including those in macros and strings, do not end it.
+            let line = line
+                .match_indices("//")
+                .map(|(offset, _)| line[..offset].trim_end())
+                .find(|code| code.ends_with([';', '{', '}']))
+                .unwrap_or(line);
+            body |= line.ends_with('{') && !line.starts_with(' ');
+            if matches!(line, "}" | "};") || (!body && (line.ends_with(';') || line.ends_with('}')))
+            {
+                fixture = false;
+                body = false;
+            }
+        } else {
+            production.extend(line.split_whitespace());
+        }
+    }
+    production
+}
+
+#[test]
+fn multiline_fixtures_do_not_hide_following_production() {
+    for fixture in [
+        "fn empty() {}",
+        "type Hook =\n    Box<dyn Fn()>; // fixture",
+        "mod tests { // helpers\n    fn fixture() {}\n} // tests",
+        "const ORIGIN: &str = \"https://example.invalid\";",
+        "const ORIGIN: &str = \"https://example.invalid\"; // fixture",
+        "mod tests {\n    fn run() {\n        if ready() {}\n    }\n    fn second() {}\n}",
+        "const ITEMS: &[Item] = &[\n    Item {\n        x: 1,\n    },\n];",
+        "type Hook =\n    Box<dyn Fn()>;",
+        "const NAME: &str =\n    \"{\";",
+        "use crate::{\n    A, B,\n};",
+        "mod tests {\n    fn run() {\n        let _ = { 1 };\n        call();\n    }\n}",
+    ] {
+        let source = format!("#[cfg(test)]\n{fixture}\nfn live() {{ inspect(); }}");
+        assert_eq!(production_source(&source), "fnlive(){inspect();}");
+    }
+}
+
 #[test]
 fn private_storage_and_untrusted_decoders_are_centralized() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -103,20 +153,7 @@ fn private_storage_and_untrusted_decoders_are_centralized() {
             continue;
         }
         let text = std::fs::read_to_string(&path).unwrap();
-        // Skip individual top-level test items, including inline fixture modules.
-        let mut fixture = false;
-        let mut production = String::new();
-        for line in text.lines() {
-            fixture |=
-                line == "#[cfg(test)]" || line.starts_with("#[cfg(all(test,") || line == "#[test]";
-            if fixture {
-                if line == "}" || (!line.starts_with(' ') && line.ends_with(';')) {
-                    fixture = false;
-                }
-            } else {
-                production.extend(line.split_whitespace());
-            }
-        }
+        let mut production = production_source(&text);
         if relative != Path::new("src/config_io.rs") {
             for call in ["toml::from_str", "dotenvy::", "std::env::vars()"] {
                 assert!(
