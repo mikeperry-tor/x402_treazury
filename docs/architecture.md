@@ -165,7 +165,8 @@ sticky session required) and stdio for standalone providers.
   `max_spec_bytes`).
 - **JSON response projection:** Provider `response_mappings` can omit verbose
   JSON object fields locally after the response arrives (never deleting array
-  elements). When a mapping both extracts images and omits fields, image
+  elements). The strict decoder checks the whole document before projection.
+  When a mapping both extracts images and omits fields, image
   extraction runs first on the same parsed response. Result advisories disclose
   every omitted path and removal count.
 - **Structured results:** Built-in dispatch can return JSON in

@@ -131,6 +131,7 @@ fn private_storage_and_untrusted_decoders_are_centralized() {
             Some(
                 "tests/live/runner/execution_mcp.rs"
                     | "tests/live/runner/semantics.rs"
+                    | "src/output.rs"
                     | "src/payment/challenge.rs"
                     | "src/payment/lifetime.rs"
                     | "src/payment/diagnostics.rs"
