@@ -257,7 +257,7 @@ pub async fn warm_cache_with_network(
         let needed: BTreeSet<_> = bindings.values().cloned().collect();
         let initialized = deployment
             .initialize_wallets(
-                &std::env::vars().collect(),
+                &crate::config_io::environment()?,
                 crate::rotation::restriction::FundingRestriction::DenyNewFunding,
                 Some(&needed),
                 &needed,

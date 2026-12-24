@@ -122,9 +122,15 @@ fn resolution_child() {
         Err(error) => {
             category = if let Some(io) = error.downcast_ref::<std::io::Error>() {
                 Some(format!("io:{:?}", io.kind()))
-            } else if error.is::<toml::de::Error>() {
+            } else if matches!(
+                error.downcast_ref::<crate::config_io::ParseError>(),
+                Some(crate::config_io::ParseError::Toml(..))
+            ) {
                 Some("toml".into())
-            } else if error.is::<uuid::Error>() {
+            } else if matches!(
+                error.downcast_ref::<crate::config_io::ParseError>(),
+                Some(crate::config_io::ParseError::Uuid)
+            ) {
                 Some("uuid".into())
             } else {
                 None
@@ -397,6 +403,18 @@ fn init_resolves_paths_and_endpoint_precedence_without_reading_or_creating_state
         ),
         json!({"ok":basic})
     );
+    let invalid = resolved(
+        dir.path(),
+        &[
+            "init",
+            "--state-dir",
+            "missing",
+            "--indexer-url-env",
+            "https://example.invalid/PRIVATE_VALUE",
+        ],
+    );
+    assert!(invalid["error"].is_string());
+    assert!(!invalid.to_string().contains("PRIVATE_VALUE"));
     let base = ["init", "--state-dir", "missing"];
     assert_eq!(
         resolved(dir.path(), &base)["ok"],

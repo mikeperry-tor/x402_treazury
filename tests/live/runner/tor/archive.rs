@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 pub(super) fn document(path: &Path) -> Result<Value> {
-    Ok(serde_json::from_slice(&files::read_private(path)?)?)
+    Ok(x402_treazury::config_io::parse_json(&files::read_private(path)?)?)
 }
 pub(super) fn read_events(directory: &Path) -> Result<(Vec<u8>, Vec<String>)> {
     let event_path = directory.join("tor-events.log");
@@ -73,7 +73,7 @@ pub fn audit_run(state: &Path, run: &str, output: &Path) -> Result<u8> {
         manifest.network.tor_mode == crate::manifest::TorMode::Owned,
         "offline Tor audit requires an originally owned-Tor run"
     );
-    serde_json::from_value::<x402_treazury::deployment::MetaConfig>(snapshot["deployment"].clone())
+    x402_treazury::config_io::decode_json::<x402_treazury::deployment::MetaConfig>(&snapshot["deployment"])
         .context("unsupported archived deployment")?;
     let directory = manifest.evidence_dir.join(format!("{run}-tor-run"));
     files::directory(&directory)?;
@@ -126,7 +126,7 @@ pub fn audit_run(state: &Path, run: &str, output: &Path) -> Result<u8> {
         fetched,
     )?;
     let initial_bytes = files::read_private(&directory.join("identities.json"))?;
-    let initial: audit::Identities = serde_json::from_slice(&initial_bytes)?;
+    let initial: audit::Identities = x402_treazury::config_io::parse_json(&initial_bytes)?;
     initial_identities(&initial, &expected)?;
     let (bytes, events) = read_events(&directory)?;
     let marker_path = directory.join("control-completion.json");

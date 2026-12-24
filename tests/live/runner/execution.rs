@@ -95,7 +95,7 @@ async fn run_inner(
         return summarize(&registry, &manifest);
     }
     let frozen = catalogs.directory.join("deployment.toml");
-    let config: MetaConfig = toml::from_str(std::str::from_utf8(
+    let config: MetaConfig = x402_treazury::config_io::parse_toml(std::str::from_utf8(
         &catalogs.read("deployment.toml", files::DOCUMENT_BYTES)?,
     )?)?;
     let end = registry.begin_execution(run, now()?)?;

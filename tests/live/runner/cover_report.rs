@@ -81,7 +81,8 @@ pub fn collect(config: &MetaConfig, manifest: &Manifest, evidence: &Evidence) ->
                 continue;
             }
             if let Some(table) = source.provider.get("cover_traffic") {
-                let cover: x402_treazury::cover::Config = table.clone().try_into()?;
+                let cover: x402_treazury::cover::Config =
+                    x402_treazury::config_io::decode_toml(table.clone())?;
                 range_requested |= cover.ranges_enabled;
                 padding_requested |= cover.padding.is_some();
             }

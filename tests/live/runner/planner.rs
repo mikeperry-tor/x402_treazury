@@ -52,7 +52,7 @@ pub fn build(m: &Manifest, config: &Value) -> Result<Plan> {
         .map(|(k, _)| k.clone())
         .collect();
     for pool in &m.start.pools {
-        ensure!(declared.contains(pool), "unknown managed pool {pool}");
+        ensure!(declared.contains(pool), "unknown managed pool");
     }
     if !m.start.pools.is_empty() {
         ensure!(
@@ -193,7 +193,7 @@ fn expand_phases(
         for dependency in &p.depends_on {
             ensure!(
                 seen.contains(dependency),
-                "phase {} dependency {dependency} must precede it (no cycles/forward dependencies)",
+                "phase {} dependency must precede it (no cycles/forward dependencies)",
                 p.id
             );
         }
@@ -202,7 +202,7 @@ fn expand_phases(
         for pool in &p.pools {
             ensure!(
                 m.start.pools.contains(pool),
-                "phase {} references unselected pool {pool}",
+                "phase {} references unselected pool",
                 p.id
             );
         }
@@ -215,7 +215,7 @@ fn expand_phases(
         for id in &p.cases {
             let c = cases
                 .get(id.as_str())
-                .with_context(|| format!("unknown phase case {id}"))?;
+                .context("unknown phase case")?;
             ensure!(
                 used.insert(id.clone()),
                 "case {id} appears more than once; expand distinct case IDs explicitly"
@@ -420,7 +420,7 @@ fn validate_batches(m: &Manifest, p: &Phase, batches: &[Vec<String>]) -> Result<
         for id in batch {
             ensure!(
                 p.cases.contains(id) && members.insert(id),
-                "batch contains unknown or repeated case {id}"
+                "batch contains unknown or repeated case"
             );
         }
     }

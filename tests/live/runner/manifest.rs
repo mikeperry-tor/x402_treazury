@@ -192,7 +192,7 @@ pub fn unique<'a>(values: impl IntoIterator<Item = &'a str>, label: &str) -> Res
     for value in values {
         ensure!(
             identifier(value) && seen.insert(value),
-            "invalid/duplicate {label}: {value}"
+            "invalid/duplicate {label}"
         );
     }
     Ok(())
@@ -218,7 +218,7 @@ impl Manifest {
             bytes.len() <= 4 * 1024 * 1024,
             "manifest exceeds 4194304 byte limit"
         );
-        let mut m: Self = toml::from_str(std::str::from_utf8(&bytes)?)?;
+        let mut m: Self = x402_treazury::config_io::parse_toml(std::str::from_utf8(&bytes)?)?;
         let file = std::fs::canonicalize(path)?;
         let parent = file.parent().context("manifest parent missing")?;
         for p in [&mut m.deployment, &mut m.binary, &mut m.evidence_dir] {
@@ -242,7 +242,7 @@ impl Manifest {
             "unsupported version or invalid run/authorization identifier"
         );
         ensure!(
-            !uuid::Uuid::parse_str(&self.treasury_id)?.is_nil(),
+            !x402_treazury::config_io::treasury_id(&self.treasury_id)?.is_nil(),
             "treasury UUID must not be nil"
         );
         unique(self.start.pools.iter().map(String::as_str), "starting pool")?;

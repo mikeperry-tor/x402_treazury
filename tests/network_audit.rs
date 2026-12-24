@@ -117,6 +117,15 @@ fn private_storage_and_untrusted_decoders_are_centralized() {
                 production.extend(line.split_whitespace());
             }
         }
+        if relative != Path::new("src/config_io.rs") {
+            for call in ["toml::from_str", "dotenvy::", "std::env::vars()"] {
+                assert!(
+                    !production.contains(call),
+                    "{} must use config_io for {call}",
+                    relative.display()
+                );
+            }
+        }
         if matches!(
             relative.to_str(),
             Some(

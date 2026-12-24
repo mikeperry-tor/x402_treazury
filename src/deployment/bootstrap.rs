@@ -150,7 +150,9 @@ pub async fn bootstrap_wallets_with_network(
         selection_errors: BTreeMap::new(),
         config_path: path.to_owned(),
     };
-    deployment.bootstrap(&std::env::vars().collect()).await
+    deployment
+        .bootstrap(&crate::config_io::environment()?)
+        .await
 }
 
 impl Deployment {

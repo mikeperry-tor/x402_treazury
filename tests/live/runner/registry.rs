@@ -49,7 +49,7 @@ impl Authorization {
             "invalid authorization version/id"
         );
         ensure!(
-            !uuid::Uuid::parse_str(&self.treasury_id)?.is_nil(),
+            !x402_treazury::config_io::treasury_id(&self.treasury_id)?.is_nil(),
             "nil treasury UUID"
         );
         usdc(&self.cumulative_test_budget_usdc)?;
@@ -399,7 +399,7 @@ impl Registry {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         ensure!(files::hash(&raw) == digest, "registry pin digest mismatch");
-        Ok((serde_json::from_str(&raw)?, digest))
+        Ok((x402_treazury::config_io::parse_json(raw.as_bytes())?, digest))
     }
     pub fn event(&self, run: &str, kind: &str, detail: &Value, now: i64) -> Result<()> {
         ensure!(now >= 0 && identifier(kind), "invalid registry event");
@@ -417,11 +417,12 @@ impl Registry {
         )?)
     }
     pub fn manifest(&self, run: &str) -> Result<Manifest> {
-        Ok(serde_json::from_str(&self.db.query_row::<String, _, _>(
+        let raw = self.db.query_row::<String, _, _>(
             "SELECT manifest FROM runs WHERE id=?1",
             [run],
             |r| r.get(0),
-        )?)?)
+        )?;
+        Ok(x402_treazury::config_io::parse_json(raw.as_bytes())?)
     }
     /// Decode only retained observations. The stored bytes and pins stay intact;
     /// execution continues to use the strict current manifest reader above.
@@ -429,11 +430,11 @@ impl Registry {
         let raw: String =
             self.db
                 .query_row("SELECT manifest FROM runs WHERE id=?1", [run], |r| r.get(0))?;
-        let mut value: Value = serde_json::from_str(&raw)?;
+        let mut value: Value = x402_treazury::config_io::parse_json(raw.as_bytes())?;
         if let Some(fields) = value.as_object_mut() {
             fields.remove("pricing_checks");
         }
-        Ok(serde_json::from_value(value)?)
+        Ok(x402_treazury::config_io::decode_json(&value)?)
     }
     pub fn report(&self, run: Option<&str>, now: i64) -> Result<Value> {
         self.check_report_bounds(run)?;

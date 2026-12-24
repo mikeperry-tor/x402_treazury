@@ -149,7 +149,7 @@ impl Store {
     fn read(db: &Connection) -> Result<State> {
         let data = read_document(db, MAX_REGISTRY_STATE_BYTES)?;
         let state: State = data
-            .map(|s| crate::strict_json::from_str(&s).context("corrupt source registry"))
+            .map(|s| crate::config_io::parse_json(s.as_bytes()).context("corrupt source registry"))
             .unwrap_or_else(|| Ok(State::default()))?;
         for (id, r) in &state.records {
             validate_saved_record(id, r)?;
@@ -241,13 +241,13 @@ fn inspect_connection(db: &Connection, max_bytes: usize) -> Result<serde_json::V
     }
     let state: Snapshot<'_> = data
         .as_deref()
-        .map(|s| crate::strict_json::from_str(s).map_err(anyhow::Error::from))
+        .map(|s| crate::config_io::parse_json(s.as_bytes()).context("corrupt source registry"))
         .transpose()?
         .unwrap_or_default();
     let mut sources = Vec::new();
     for (id, raw) in state.records {
         // Keep unknown settings opaque and omit untrusted document and error text.
-        let source = match crate::strict_json::from_str::<Record>(raw.get()) {
+        let source = match crate::config_io::parse_json::<Record>(raw.get().as_bytes()) {
             Ok(record) if validate_saved_record(&id, &record).is_ok() => inspect_source(&record),
             _ => serde_json::json!({
                 "id": uuid::Uuid::parse_str(&id).ok().map(|_| id),
@@ -448,6 +448,30 @@ mod tests {
                 );
                 assert!(read_document(&db, text.len() - 1).is_err());
             }
+        }
+    }
+
+    #[test]
+    fn corrupt_snapshot_diagnostics_omit_values_on_both_read_paths() {
+        let directory = crate::private_fs::tempdir().unwrap();
+        let path = directory.path().join("registry.sqlite");
+        let store = Store::open(&path, &[]).unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO snapshot VALUES(1,?1)",
+                [r#"{"generation":"PRIVATE_VALUE","records":{}}"#],
+            )
+            .unwrap();
+        drop(store);
+        for error in [
+            inspect(&path).unwrap_err(),
+            Store::open(&path, &[]).err().unwrap(),
+        ] {
+            assert!(error.is::<crate::config_io::ParseError>());
+            assert!(
+                !format!("{error:?} {}", crate::terminal_error(&error)).contains("PRIVATE_VALUE")
+            );
         }
     }
 

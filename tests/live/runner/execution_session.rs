@@ -48,7 +48,7 @@ impl<'a> Application<'a> {
             &self.current.binding.config_sha256,
             files::DOCUMENT_BYTES,
         )?;
-        Ok(toml::from_str(std::str::from_utf8(&bytes)?)?)
+        Ok(x402_treazury::config_io::parse_toml(std::str::from_utf8(&bytes)?)?)
     }
     pub(super) async fn close(
         &mut self,

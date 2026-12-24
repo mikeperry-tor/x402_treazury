@@ -49,8 +49,8 @@ pub(crate) fn report(events: &[Value], manifest: &Manifest, phase: &Phase) -> Re
         requested["checkpoint"] == serde_json::to_value(restart)?,
         "restart checkpoint differs from manifest"
     );
-    let previous: Binding = serde_json::from_value(requested["binding"].clone())?;
-    let next: Binding = serde_json::from_value(completed["binding"].clone())?;
+    let previous: Binding = x402_treazury::config_io::decode_json(&requested["binding"])?;
+    let next: Binding = x402_treazury::config_io::decode_json(&completed["binding"])?;
     ensure!(
         previous.version == 1
             && next.version == 1

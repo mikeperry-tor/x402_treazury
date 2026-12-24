@@ -297,7 +297,11 @@ Version-1 deployment files define top-level `sources`, `wallets`, and
 - **`servers`:** `listen`, `sources`, `bearer_token_env` (required when
   `auth = true`, the default), optional default `wallet`, and optional
   `include_tools`, `exclude_tools`, `tags`, and `exclude_tags`. Identifiers use
-  lowercase letters, digits, and `_`, starting with a letter.
+  lowercase letters, digits, and `_`, starting with a letter. Strict deployment
+  and assignment validation check source, wallet, wallet template, and server
+  identifiers before other policy checks. An invalid name identifies only its
+  section in diagnostics. Offline wallet inspection can still read its settings
+  independently of unrelated listener errors.
 
 ### Source selection and tool filters
 
@@ -738,7 +742,9 @@ whole map or its patch in each source.
 `config show` reports mixed map origins with JSON Pointer keys relative to
 the effective settings. A tool edit origin such as
 `/overrides/example_search/params/query` identifies its declaring file. A
-response mapping origin names the complete operation mapping.
+response mapping origin names the complete operation mapping. Patch errors
+identify entries by their one-based position in each parsed table. Table order
+can differ from file order. Diagnostics omit arbitrary keys and origin paths.
 
 Use patch tables in a deployment source or a standalone configuration file.
 Provider files loaded through `extends` declare `overrides` and

@@ -1,5 +1,5 @@
 //! Deployment-only wallet and treasury settings. Validation never reads secrets.
-use crate::payment::SpendPolicy;
+use crate::{config_io::env_name, payment::SpendPolicy};
 use alloy_primitives::U256;
 use anyhow::{Context, Result, ensure};
 use rand::RngExt;
@@ -394,13 +394,6 @@ pub(crate) fn zatoshis_allow_zero(s: &str) -> Result<i64> {
     ensure!(n <= 2_100_000_000_000_000, "ZEC limit out of range");
     Ok(n)
 }
-fn env_name(s: &str) -> Result<()> {
-    ensure!(
-        regex::Regex::new("^[A-Za-z_][A-Za-z0-9_]*$")?.is_match(s),
-        "invalid environment reference"
-    );
-    Ok(())
-}
 fn nonempty_string<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> std::result::Result<String, D::Error> {
@@ -479,6 +472,7 @@ impl TreasuryConfig {
                 lookup(env)
                     .filter(|v| !v.trim().is_empty())
                     .with_context(|| {
+                        let env = crate::config_io::diagnostic_env_name(env);
                         format!("required endpoint environment variable {env} is missing or empty")
                     })?,
             )
@@ -499,7 +493,7 @@ impl TreasuryConfig {
     }
     pub(crate) fn validate_shared(&self) -> Result<()> {
         if !self.id.is_empty() {
-            uuid::Uuid::parse_str(&self.id)?;
+            crate::config_io::treasury_id(&self.id)?;
         }
         ensure!(
             !self.state_dir.as_os_str().is_empty() && self.state_dir != self.key_file,

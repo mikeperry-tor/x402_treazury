@@ -23,7 +23,7 @@ impl BootstrapPolicy {
         for name in std::iter::once(&self.bootstrap_group).chain(self.deferred_groups.iter()) {
             ensure!(
                 wallets.get(name).is_some_and(WalletConfig::managed),
-                "wallet_bootstrap group {name} must name a resolved managed wallet"
+                "wallet_bootstrap group must name a resolved managed wallet"
             );
         }
         for name in &self.deferred_groups {
@@ -33,7 +33,7 @@ impl BootstrapPolicy {
             );
             ensure!(
                 participants.insert(name),
-                "duplicate wallet_bootstrap participant {name}"
+                "duplicate wallet_bootstrap participant"
             );
         }
         Ok(())
@@ -155,6 +155,7 @@ pub(crate) fn managed_profiles(config: &MetaConfig) -> BTreeMap<String, &WalletC
 }
 
 pub fn resolve(config: &MetaConfig) -> Result<Resolution> {
+    config.validate_identifiers()?;
     resolve_with_bindings(
         config,
         crate::deployment::routing::EffectiveBindings::resolve(config)?,
@@ -183,8 +184,7 @@ pub(crate) fn resolve_with_bindings(
     if let Some(assignment) = &config.wallet_assignment {
         ensure!(
             config.wallet_templates.contains_key(&assignment.template),
-            "unknown wallet template {}",
-            assignment.template
+            "unknown wallet template"
         );
     }
     let mut wallets = config.wallets.clone();
@@ -205,10 +205,7 @@ pub(crate) fn resolve_with_bindings(
                         .map(|w| (w, format!("servers.{server_name}.wallet")))
                 });
             let binding = if let Some((wallet, origin)) = explicit {
-                ensure!(
-                    config.wallets.contains_key(wallet),
-                    "unknown wallet {wallet}"
-                );
+                ensure!(config.wallets.contains_key(wallet), "unknown wallet");
                 WalletBinding {
                     wallet: wallet.clone(),
                     origin,

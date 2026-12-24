@@ -248,7 +248,7 @@ async fn capture_provider(
     evidence: Option<Evidence>,
 ) -> Result<Provider> {
     let raw = std::fs::read(path)?;
-    let table: toml::Table = toml::from_str(std::str::from_utf8(&raw)?)?;
+    let table: toml::Table = x402_treazury::config_io::parse_toml(std::str::from_utf8(&raw)?)?;
     // Bundled definitions cannot extend files; never discover unselected inputs.
     ensure!(
         !table.contains_key("extends"),
@@ -333,7 +333,8 @@ async fn capture(ids: Vec<String>, offline: bool) -> Result<PathBuf> {
         );
     }
     let metadata_raw = std::fs::read("tools/providers/evidence.toml")?;
-    let metadata: BTreeMap<String, Evidence> = toml::from_str(std::str::from_utf8(&metadata_raw)?)?;
+    let metadata: BTreeMap<String, Evidence> =
+        x402_treazury::config_io::parse_toml(std::str::from_utf8(&metadata_raw)?)?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_nanos();

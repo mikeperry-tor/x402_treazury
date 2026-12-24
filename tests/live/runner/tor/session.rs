@@ -310,7 +310,10 @@ async fn supervise(state: &Path, m: &Manifest, allow: bool, prepare_only: bool) 
         &serde_json::to_vec_pretty(&result)?,
     )?;
     if let Err(error) = outcome {
-        eprintln!("Tor qualification execution failed: {error:#}");
+        eprintln!(
+            "Tor qualification execution failed: {}",
+            crate::terminal_error(&error)
+        );
     }
     if let Err(error) = isolation {
         eprintln!("Tor isolation evidence failed: {error:#}");

@@ -220,7 +220,11 @@ async fn catalog_failure_setting_is_explicit_and_old_key_is_rejected() {
         .await
         .err()
         .expect("obsolete field must not be silently ignored");
-    assert!(format!("{error:#}").contains("optional_startup"));
+    assert!(matches!(
+        error.downcast_ref::<crate::config_io::ParseError>(),
+        Some(crate::config_io::ParseError::Toml("unknown field", _))
+    ));
+    assert!(!format!("{error:?}").contains("optional_startup"));
     let default: SourceConfig = toml::from_str("spec='https://api.example/spec'").unwrap();
     assert!(!default.allow_catalog_failure);
 }
