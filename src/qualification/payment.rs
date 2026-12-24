@@ -172,7 +172,7 @@ impl PaymentContext {
     async fn retry_start_at(&self, clock: impl FnOnce() -> Result<i64>) -> Result<()> {
         let context = self.clone();
         let (start, end) = tokio::task::spawn_blocking(move || -> Result<(i64, i64)> {
-            let mut connection = connection(&context.guard.binding)?;
+            let mut connection = context.guard.database()?;
             let db = connection.transaction()?;
             let at = now()?;
             authority(&db, &context.guard.binding, at)?;
@@ -226,7 +226,7 @@ impl PaymentContext {
             .context("receipt evidence worker stopped")?
     }
     fn save_receipt(&self, attempt: &str, receipt: Value) -> Result<()> {
-        let mut db = connection(&self.guard.binding)?;
+        let mut db = self.guard.database()?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let run = &self.guard.binding.run;
         events::require_receipt_target(
@@ -259,7 +259,7 @@ impl PaymentContext {
             !self.unsigned && self.guard.managed,
             "qualification_payment_denied: unsigned case cannot sign"
         );
-        let mut db = connection(&self.guard.binding)?;
+        let mut db = self.guard.database()?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let at = now()?;
         let manifest = authority(&tx, &self.guard.binding, at)?;

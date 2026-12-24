@@ -84,7 +84,7 @@ pub async fn record(headers: &reqwest::header::HeaderMap) -> Result<()> {
     };
     let observation = summary(headers);
     tokio::task::spawn_blocking(move || {
-        let mut db = connection(&context.guard.binding)?;
+        let mut db = context.guard.database()?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         context.require_claim(&tx)?;
         let count=events::count(&tx,&context.guard.binding.run,"application_challenge",|_,e:&events::ApplicationChallenge| e.case==context.claim.case)?;

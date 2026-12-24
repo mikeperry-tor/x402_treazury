@@ -23,7 +23,7 @@ fn index<'a>(rows: &'a [Value], key: &str) -> Result<BTreeMap<&'a str, &'a Value
 }
 pub(super) fn validate(guard: &RegistryPermits, current: &Value) -> Result<()> {
     let status = &current["treasury_status"];
-    let mut db = qualification::connection(&guard.binding)?;
+    let mut db = guard.session.database()?;
     let mut tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let manifest = guard.authority(&tx, name(status, "treasury_id")?)?;
     let (run_limits, _) = guard.limits(&tx, &manifest)?;
@@ -34,7 +34,7 @@ pub(super) fn validate(guard: &RegistryPermits, current: &Value) -> Result<()> {
             "SELECT {} FROM pins WHERE run=?1 ORDER BY revision DESC LIMIT 1",
             crate::qualification::document_column("payload")
         ),
-        [&guard.binding.run],
+        [&guard.session.binding.run],
         |r| crate::qualification::row_document(r, 0),
     )?;
     let pins = qualification::bounded(raw)?;
@@ -47,12 +47,12 @@ pub(super) fn validate(guard: &RegistryPermits, current: &Value) -> Result<()> {
     validate_job_continuity(&jobs, &baseline)?;
     validate_allocations(&tx, &pools, profiles, &old_wallets, &jobs)?;
     validate_incomplete_jobs(&tx, guard, &manifest, &jobs, current, existing_funds_only)?;
-    validate_pending_sources(&tx, &guard.binding.run, current)?;
+    validate_pending_sources(&tx, &guard.session.binding.run, current)?;
     validate_source(&tx, &baseline, current)?;
-    validate_payments(&tx, &guard.binding.run, &baseline, current)?;
+    validate_payments(&tx, &guard.session.binding.run, &baseline, current)?;
     validate_start_readiness(
         &tx,
-        &guard.binding.run,
+        &guard.session.binding.run,
         &manifest,
         &pools,
         &jobs,
@@ -191,7 +191,7 @@ fn validate_incomplete_jobs(
         }
         let owned: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM funding_permits WHERE run=?1 AND job=?2 AND pool=?3)",
-            params![guard.binding.run, id, name(job, "pool_name")?],
+            params![guard.session.binding.run, id, name(job, "pool_name")?],
             |r| r.get(0),
         )?;
         let outside_scope = !array(&manifest["start"], "pools")?
@@ -860,15 +860,18 @@ mod tests {
         pins["resolved_config"]["resolved_wallets"]["other"] =
             pins["resolved_config"]["resolved_wallets"]["pool"].clone();
         let raw = pins.to_string();
-        guard.binding.pin_digest = alloy_primitives::hex::encode(Sha256::digest(raw.as_bytes()));
+        std::sync::Arc::get_mut(&mut guard.session)
+            .unwrap()
+            .binding
+            .pin_digest = alloy_primitives::hex::encode(Sha256::digest(raw.as_bytes()));
         db.execute(
             "UPDATE pins SET payload=?1,digest=?2",
-            params![raw, guard.binding.pin_digest],
+            params![raw, guard.session.binding.pin_digest],
         )
         .unwrap();
         db.execute(
             "UPDATE events SET detail=?1 WHERE kind='application_session'",
-            [serde_json::to_string(&guard.binding).unwrap()],
+            [serde_json::to_string(&guard.session.binding).unwrap()],
         )
         .unwrap();
         db.execute("INSERT INTO funding_permits(intent,run,pool,job,at) VALUES('prior_intent','previous','pool','jc',0)", []).unwrap();
@@ -931,15 +934,18 @@ mod tests {
         pins["resolved_config"]["resolved_wallets"]["second"]["reserves"]["large"] =
             json!({"funding_amount_usdc":"10"});
         let raw = pins.to_string();
-        guard.binding.pin_digest = alloy_primitives::hex::encode(Sha256::digest(raw.as_bytes()));
+        std::sync::Arc::get_mut(&mut guard.session)
+            .unwrap()
+            .binding
+            .pin_digest = alloy_primitives::hex::encode(Sha256::digest(raw.as_bytes()));
         db.execute(
             "UPDATE pins SET payload=?1,digest=?2",
-            params![raw, guard.binding.pin_digest],
+            params![raw, guard.session.binding.pin_digest],
         )
         .unwrap();
         db.execute(
             "UPDATE events SET detail=?1 WHERE kind='application_session'",
-            [serde_json::to_string(&guard.binding).unwrap()],
+            [serde_json::to_string(&guard.session.binding).unwrap()],
         )
         .unwrap();
         let count = || {
@@ -969,7 +975,7 @@ mod tests {
             .reserve_allocations("treasury", "second", &[0, 1])
             .unwrap();
         assert_ne!(first, second);
-        let restarted = RegistryPermits::new(guard.binding.clone());
+        let restarted = RegistryPermits::new(guard.session.binding.clone());
         restarted.validate_state(&state).unwrap();
         assert_eq!(
             restarted
@@ -1047,7 +1053,7 @@ mod tests {
             .reserve_allocations("treasury", "pool", &[2])
             .unwrap()
             .remove(0);
-        let mut binding = first.binding.clone();
+        let mut binding = first.session.binding.clone();
         binding.session = "second".into();
         db.execute(
             "INSERT INTO events(run,kind,detail,at) VALUES('run','application_session',?1,1)",
@@ -1491,15 +1497,18 @@ mod tests {
                 Value::Null;
         }
         let raw = pins.to_string();
-        guard.binding.pin_digest = alloy_primitives::hex::encode(Sha256::digest(raw.as_bytes()));
+        std::sync::Arc::get_mut(&mut guard.session)
+            .unwrap()
+            .binding
+            .pin_digest = alloy_primitives::hex::encode(Sha256::digest(raw.as_bytes()));
         db.execute(
             "UPDATE pins SET payload=?1,digest=?2",
-            params![raw, guard.binding.pin_digest],
+            params![raw, guard.session.binding.pin_digest],
         )
         .unwrap();
         db.execute(
             "UPDATE events SET detail=?1 WHERE kind='application_session'",
-            [serde_json::to_string(&guard.binding).unwrap()],
+            [serde_json::to_string(&guard.session.binding).unwrap()],
         )
         .unwrap();
         (dir, guard, db, state)
