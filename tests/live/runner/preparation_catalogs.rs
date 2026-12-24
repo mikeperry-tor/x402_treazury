@@ -1,9 +1,6 @@
 //! Catalog preparation through the same pinned executable used for serving.
 use super::{Manifest, Pins, Plan, collect, files};
-use crate::{
-    process::Process,
-    schema,
-};
+use crate::{process::Process, schema};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -27,20 +24,37 @@ pub struct CatalogPins {
     pub directory: PathBuf,
     pub files: BTreeMap<String, String>,
 }
+pub struct VerifiedBundle {
+    pub snapshot: std::sync::Arc<Value>,
+    pub config: std::sync::Arc<MetaConfig>,
+    pub binary: files::Executable,
+    pub config_digest: String,
+    pub pins_digest: String,
+}
 impl CatalogPins {
-    pub fn verify(&self, m: &Manifest, pins: &Pins) -> Result<Value> {
+    pub fn verify(&self, m: &Manifest, pins: &Pins) -> Result<VerifiedBundle> {
         execution_contract(
             m,
             &pins.resolved_config,
             self.files.contains_key("client.sb"),
         )?;
         let (snapshot, _) = self.verify_catalogs(m, CaseUse::Execution)?;
+        let binary = files::Executable::load(&m.binary)?;
         ensure!(
-            files::hash_file(&m.binary)? == pins.binary_sha256,
+            binary.digest == pins.binary_sha256,
             "prepared executable changed"
         );
         verify_build(&self.build, pins)?;
-        Ok(snapshot)
+        let deployment = self.read("deployment.toml", files::DOCUMENT_BYTES)?;
+        let config: MetaConfig =
+            x402_treazury::config_io::parse_toml(std::str::from_utf8(&deployment)?)?;
+        Ok(VerifiedBundle {
+            snapshot: snapshot.into(),
+            config: config.into(),
+            binary,
+            config_digest: files::hash(&deployment),
+            pins_digest: files::hash(serde_json::to_vec(pins)?),
+        })
     }
     /// Validate immutable retained evidence without granting permission to run a
     /// changed executable. Post-run observers may use a newer implementation.
@@ -69,7 +83,9 @@ impl CatalogPins {
                 !name.contains(['/', '\\']) && name != "." && name != "..",
                 "invalid artifact name"
             );
-            if !matches!(name.as_str(), "snapshot.json" | "frozen-snapshot.json") {
+            if !matches!(name.as_str(), "snapshot.json" | "frozen-snapshot.json")
+                && !(name == "deployment.toml" && matches!(usage, CaseUse::Execution))
+            {
                 ensure!(
                     files::hash_private(&self.directory.join(name))? == *hash,
                     "prepared artifact changed: {name}"
@@ -87,7 +103,9 @@ impl CatalogPins {
         Ok((snapshot, frozen))
     }
     pub fn snapshot(&self, name: &str) -> Result<Value> {
-        Ok(x402_treazury::config_io::parse_json(&self.read(name, files::CATALOG_BYTES)?)?)
+        Ok(x402_treazury::config_io::parse_json(
+            &self.read(name, files::CATALOG_BYTES)?,
+        )?)
     }
     pub fn read(&self, name: &str, limit: usize) -> Result<Vec<u8>> {
         let digest = self.files.get(name).context("missing prepared artifact")?;
@@ -182,7 +200,7 @@ fn validate_cases(m: &Manifest, snapshot: &Value, usage: CaseUse) -> Result<()> 
     Ok(())
 }
 async fn inspect(
-    m: &Manifest,
+    (m, binary): (&Manifest, &files::Executable),
     directory: &Path,
     label: &str,
     args: Vec<String>,
@@ -195,11 +213,9 @@ async fn inspect(
         "catalog preparation cancelled before {label}"
     );
     eprintln!("qualification inspecting {label} through the pinned executable");
-    let remaining = deadline
-        .checked_duration_since(Instant::now())
-        .context("catalog preparation deadline exceeded")?;
+    let (binary, remaining) = binary.checked_for((&stop, deadline))?;
     let child = Process::launch_confined(
-        &m.binary,
+        binary,
         &args,
         &BTreeMap::new(),
         directory,
@@ -301,9 +317,14 @@ pub async fn collect_catalogs_confined(
     let directory = m.evidence_dir.join(&m.run_id);
     files::create_dir(&directory)?; // Failed preparation evidence is never overwritten.
     let deadline = Instant::now() + Duration::from_secs(m.limits.run_seconds);
+    let binary = files::Executable::load(&m.binary)?;
+    ensure!(
+        binary.digest == pins.binary_sha256,
+        "executable changed since configuration inspection"
+    );
     let build: BuildIdentity = x402_treazury::config_io::parse_json(
         &inspect(
-            m,
+            (m, &binary),
             &directory,
             "build",
             vec!["build-info".into()],
@@ -317,8 +338,9 @@ pub async fn collect_catalogs_confined(
     // Preserve the original declaring paths and consume the settings already
     // resolved for planning, including inherited providers.
     for (id, source) in &mut deployment.sources {
-        let settings: Config =
-            x402_treazury::config_io::decode_json(&pins.resolved_config["sources"][id]["settings"])?;
+        let settings: Config = x402_treazury::config_io::decode_json(
+            &pins.resolved_config["sources"][id]["settings"],
+        )?;
         source.provider = toml::Table::try_from(settings)?;
     }
     let mut artifacts = BTreeMap::new();
@@ -330,17 +352,19 @@ pub async fn collect_catalogs_confined(
     freeze_relays(&mut deployment, &m.deployment, &directory, &mut save).await?;
     let inspection = toml::to_string(&deployment)?;
     save("inspection.toml".into(), inspection.as_bytes())?;
-    let snapshot_args = |name: &str, text: &str| vec![
-        "config".into(),
-        "check".into(),
-        "--config".into(),
-        directory.join(name).to_string_lossy().into_owned(),
-        "--qualification-snapshot".into(),
-        "--qualification-config-sha256".into(),
-        files::hash(text),
-    ];
+    let snapshot_args = |name: &str, text: &str| {
+        vec![
+            "config".into(),
+            "check".into(),
+            "--config".into(),
+            directory.join(name).to_string_lossy().into_owned(),
+            "--qualification-snapshot".into(),
+            "--qualification-config-sha256".into(),
+            files::hash(text),
+        ]
+    };
     let bytes = inspect(
-        m,
+        (m, &binary),
         &directory,
         "catalog",
         snapshot_args("inspection.toml", &inspection),
@@ -353,7 +377,10 @@ pub async fn collect_catalogs_confined(
     validate_cases(m, &snapshot, CaseUse::Execution)?;
     let mut config: MetaConfig = x402_treazury::config_io::decode_json(&snapshot["deployment"])?;
     ensure!(
-        config.servers.values().all(|s| !x402_treazury::discovery::policy::EndpointPolicy::from(s).any()),
+        config
+            .servers
+            .values()
+            .all(|s| !x402_treazury::discovery::policy::EndpointPolicy::from(s).any()),
         "qualification refuses provider management and raw URL calls"
     );
     if let Some(profile) = profile {
@@ -383,7 +410,7 @@ pub async fn collect_catalogs_confined(
     let text = toml::to_string(&config)?;
     save("deployment.toml".into(), text.as_bytes())?;
     let frozen = inspect(
-        m,
+        (m, &binary),
         &directory,
         "frozen-catalog",
         snapshot_args("deployment.toml", &text),
@@ -423,6 +450,39 @@ pub async fn collect_catalogs_confined(
 mod help_contract_tests {
     use super::*;
     use serde_json::json;
+    #[tokio::test]
+    async fn expired_or_cancelled_inspection_cannot_spawn() {
+        let m = crate::tests::manifest();
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("private");
+        files::create_dir(&dir).unwrap();
+        let path = dir.join("fixture");
+        files::publish(&path, b"not executable").unwrap();
+        for cancel in [false, true] {
+            let stop = CancellationToken::new();
+            let mut binary = files::Executable::load(&path).unwrap();
+            let deadline = if cancel {
+                binary.cancel_after_hash = Some(stop.clone());
+                Instant::now() + Duration::from_secs(60)
+            } else {
+                Instant::now()
+            };
+            let error = inspect(
+                (&m, &binary),
+                &dir,
+                "fixture",
+                Vec::new(),
+                deadline,
+                None,
+                stop.clone(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(stop.is_cancelled(), cancel);
+            assert!(error.downcast_ref::<std::io::Error>().is_none());
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        }
+    }
     #[test]
     fn cache_assertions_require_a_reviewed_unsigned_help_tool() {
         let mut m = crate::tests::manifest();
@@ -542,7 +602,11 @@ mod execution_contract_tests {
             config["servers"]["other"] = json!({
                 "listen":listen, "allowed_hosts":hosts, "disable_host_check":disabled
             });
-            assert_eq!(execution_contract(&m, &config, false).is_ok(), accepted, "{listen} {hosts}");
+            assert_eq!(
+                execution_contract(&m, &config, false).is_ok(),
+                accepted,
+                "{listen} {hosts}"
+            );
         }
     }
 
@@ -552,7 +616,8 @@ mod execution_contract_tests {
             let (m, mut config) = inputs(managed);
             execution_contract(&m, &config, false).unwrap();
             for receive in [false, true] {
-                config["servers"]["other"]["swap_control"] = json!({"receive":receive,"send":false});
+                config["servers"]["other"]["swap_control"] =
+                    json!({"receive":receive,"send":false});
                 assert!(execution_contract(&m, &config, false).is_err());
             }
         }
@@ -563,11 +628,19 @@ mod execution_contract_tests {
         let (m, config) = inputs(true);
         execution_contract(&m, &config, false).unwrap();
         for listener in ["main", "other"] {
-            for permission in ["provider_management_local", "provider_management_remote", "raw_url_calls"] {
+            for permission in [
+                "provider_management_local",
+                "provider_management_remote",
+                "raw_url_calls",
+            ] {
                 let mut changed = config.clone();
                 changed["servers"][listener][permission] = json!(true);
-                assert_eq!(execution_contract(&m, &changed, false).unwrap_err().to_string(),
-                    "qualification refuses provider management and raw URL calls");
+                assert_eq!(
+                    execution_contract(&m, &changed, false)
+                        .unwrap_err()
+                        .to_string(),
+                    "qualification refuses provider management and raw URL calls"
+                );
             }
         }
         let mut missing = config;

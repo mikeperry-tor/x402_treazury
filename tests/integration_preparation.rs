@@ -228,7 +228,8 @@ async fn production_catalogs_are_frozen_validated_and_bound_to_registry() {
     assert!(
         artifacts
             .verify(&m, &pins)
-            .unwrap_err()
+            .err()
+            .expect("changed artifact accepted")
             .to_string()
             .contains("artifact changed")
     );

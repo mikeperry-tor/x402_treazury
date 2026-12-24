@@ -95,7 +95,7 @@ pub(super) async fn perform(
         "qualification phase {} restarting application deliberately: draining for transaction safety; the owned Tor instance remains running",
         phase.id
     );
-    let config = application.config()?;
+    let config = application.config();
     let closed = application
         .close(registry, m, &config, "lifecycle_restart")
         .await?;
@@ -116,7 +116,7 @@ pub(super) async fn perform(
         !wait.stop.is_cancelled() && Instant::now() < wait.deadline,
         "restart cancelled or deadline reached after safe drain; no new application started"
     );
-    application.reopen(registry, m)?;
+    application.reopen(registry, m,(wait.stop,wait.deadline))?;
     ready(
         wait.clients,
         wait.snapshot,
