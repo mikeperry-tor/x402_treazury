@@ -316,7 +316,7 @@ impl Fixture {
                 m.cases.push(later);
             }
         }
-        let resolved = json!({"servers":{"main":{"listen":"127.0.0.1:8765","provider_management_local":false,"provider_management_remote":false,"raw_url_calls":false}},"sources":{},"resolved_wallets":{"pool":{"mode":"zcash_rotation","max_api_payment_usdc":"0.02"}},"wallet_bindings":{"main":{"api":{"wallet":"pool"}}},"treasury":{"id":treasury},"funding":{"confidentiality":"public","auto_fund":true},"network":{"mode":"direct"}});
+        let resolved = json!({"servers":{"main":{"listen":"127.0.0.1:8765","provider_management_local":false,"provider_management_remote":false,"raw_url_calls":false}},"sources":{},"resolved_wallets":{"pool":{"mode":"zcash_rotation","max_api_payment_usdc":"0.02"}},"wallet_bindings":{"main":{"api":{"wallet":"pool"}}},"treasury":{"id":treasury,"state_dir":"state"},"funding":{"confidentiality":"public","auto_fund":true},"network":{"mode":"direct"}});
         files::create_dir(&m.evidence_dir).unwrap();
         let directory = m.evidence_dir.join(&m.run_id);
         files::create_dir(&directory).unwrap();

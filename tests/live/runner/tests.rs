@@ -14,12 +14,12 @@ pub(super) fn manifest() -> Manifest {
     })).unwrap()
 }
 fn config() -> Value {
-    json!({"resolved_wallets":{"pool":{"mode":"zcash_rotation","max_api_payment_usdc":"0.02"},"unused":{"mode":"zcash_rotation","max_api_payment_usdc":"0.02"}},"wallet_bindings":{"main":{"api":{"wallet":"pool"}}},"treasury":{"id":"11111111-1111-4111-8111-111111111111"},"funding":{"confidentiality":"public"},"network":{"mode":"direct"}})
+    json!({"servers":{"main":{"listen":"127.0.0.1:8765"}},"resolved_wallets":{"pool":{"mode":"zcash_rotation","max_api_payment_usdc":"0.02"},"unused":{"mode":"zcash_rotation","max_api_payment_usdc":"0.02"}},"wallet_bindings":{"main":{"api":{"wallet":"pool"}}},"treasury":{"id":"11111111-1111-4111-8111-111111111111","state_dir":"state"},"funding":{"confidentiality":"public"},"network":{"mode":"direct"}})
 }
 #[test]
 fn qualification_rejects_explicitly_unauthenticated_listeners() {
     let mut config = config();
-    config["servers"] = json!({"main":{"auth":false}});
+    config["servers"]["main"]["auth"] = json!(false);
     assert!(planner::build(&manifest(), &config).err().unwrap().to_string().contains("authenticated listeners"));
 }
 #[test]
@@ -178,7 +178,7 @@ max_api_payment_usdc="0.02"
 [sources.api]
 spec="https://unreachable.invalid/openapi.json"
 [servers.main]
-listen="127.0.0.1:0"
+listen="127.0.0.1:8765"
 bearer_token_env="UNSET_TOKEN"
 wallet="pool"
 sources=["api"]
@@ -189,6 +189,51 @@ sources=["api"]
     let loaded = Manifest::load(&dir.path().join("run.toml")).await.unwrap();
     assert!(loaded.binary.is_absolute());
     assert!(planner::plan(&loaded).await.unwrap().offline);
+    use x402_treazury::{deployment::Deployment, qualification::contract::QualificationContract};
+    let deployment = Deployment::qualification_inputs(&loaded.deployment)
+        .await
+        .unwrap();
+    let check = |m: &Manifest, accepted: bool| {
+        let inputs = m.inputs(false);
+        let bound =
+            QualificationContract::validate(&deployment.config, &deployment.resolution, &inputs);
+        let prepared = QualificationContract::validate_pins(deployment.inspection(), &inputs);
+        assert_eq!(bound.is_ok(), accepted);
+        assert_eq!(prepared.is_ok(), accepted);
+        assert_eq!(planner::compile(m, &deployment).is_ok(), accepted);
+    };
+    for (bytes, accepted) in [
+        (0, false),
+        (crate::files::DOCUMENT_BYTES, true),
+        (crate::files::DOCUMENT_BYTES + 1, false),
+    ] {
+        let mut m = loaded.clone();
+        m.limits.result_bytes = bytes;
+        check(&m, accepted);
+    }
+    let mut m = loaded.clone();
+    m.catalog.execution = x402_treazury::qualification::contract::CatalogMode::Live;
+    check(&m, false);
+    for changed in [
+        config.replace("UNSET_INDEXER","UNSET_TOKEN"),
+        config.replace("UNSET_SUBMISSION","UNSET_TOKEN"),
+        config.replace("[funding]", "[funding]\nbase_rpc_url_env='UNSET_TOKEN'"),
+        config.replace("[funding]", "[funding]\nbase_rpc_fallback_url_envs=['UNSET_TOKEN']"),
+        config.replace("[funding]", "[funding]\nnear_api_key_env='UNSET_TOKEN'"),
+        config.replace("[funding]", "[funding]\nnear_user_session_env='UNSET_TOKEN'"),
+        config.replace("127.0.0.1:8765","127.0.0.1:0"),
+        config.replace("wallet=\"pool\"", "allowed_hosts=['localhost']\nwallet=\"pool\""),
+        config.replace("[sources.api]","[wallets.other]\nmode='zcash_rotation'\nmax_api_payment_usdc='0.02'\n[wallet_bootstrap]\nbootstrap_group='pool'\ndeferred_groups=['other']\n[sources.api]"),
+    ] {
+        std::fs::write(&loaded.deployment,&changed).unwrap();
+        assert!(planner::plan(&loaded).await.is_err());
+        assert!(crate::preparation::collect(&loaded, dir.path()).await.is_err());
+        if let Ok(changed) = Deployment::qualification_inputs(&loaded.deployment).await {
+            let inputs=loaded.inputs(false);
+            assert!(QualificationContract::validate(&changed.config,&changed.resolution,&inputs).is_err());
+            assert!(QualificationContract::validate_pins(changed.inspection(),&inputs).is_err());
+        }
+    }
     assert!(!dir.path().join("absent_state").exists());
     assert!(!dir.path().join("evidence").exists());
 }
@@ -223,6 +268,10 @@ fn outage_plan_requires_owned_tor_final_phase_and_warm_dependency() {
     m.network.tor_binary = Some("/tor".into());
     let mut cfg = config();
     cfg["network"]["mode"] = json!("tor");
+    cfg["network"]["socks_endpoint"] = json!("127.0.0.1:9050");
+    cfg["funding"]["auto_fund"] = json!(false);
+    m.network.require_isolation_evidence = true;
+    m.network.confinement = Confinement::MacosSandbox;
     let error = planner::build(&m, &cfg).err().unwrap();
     assert!(error.to_string().contains("no managed wallets"));
     cfg["resolved_wallets"] = json!({"pool":{"mode":"static","max_api_payment_usdc":"0.02"}});

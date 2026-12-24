@@ -912,30 +912,7 @@ fn managed_environment(
     environment: &mut BTreeMap<String, String>,
     lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<()> {
-    let treasury = config
-        .treasury
-        .as_ref()
-        .context("managed treasury missing")?;
-    let funding = config.funding.as_ref().context("managed funding missing")?;
-    let mut names = BTreeMap::new();
-    for name in [&treasury.indexer_url_env, &treasury.submission_url_env] {
-        if !name.is_empty() {
-            names.insert(name.as_str(), true);
-        }
-    }
-    names
-        .entry(funding.base_rpc_url_env.as_str())
-        .and_modify(|required| *required |= funding.base_rpc_url_env != "BASE_RPC_URL")
-        .or_insert(funding.base_rpc_url_env != "BASE_RPC_URL");
-    for name in funding
-        .base_rpc_fallback_url_envs
-        .iter()
-        .flatten()
-        .chain(funding.near_api_key_env.iter())
-        .chain(funding.near_user_session_env.iter())
-    {
-        names.insert(name.as_str(), true);
-    }
+    let names = config.managed_transport_env()?;
     for (name, required) in names {
         ensure!(
             !environment.contains_key(name),
