@@ -130,9 +130,9 @@ impl Registry {
     }
 }
 fn validate(db: &Connection, m: &Manifest, run: &str) -> Result<BTreeSet<String>> {
-    let mut query = db.prepare("SELECT detail FROM events WHERE run=?1 AND kind='rotation_promotion' ORDER BY seq LIMIT 10001")?;
+    let mut query = db.prepare(&format!("SELECT {} FROM events WHERE run=?1 AND kind='rotation_promotion' ORDER BY seq LIMIT 10001", document_column("detail")))?;
     let rows = query
-        .query_map([run], |r| r.get::<_, String>(0))?
+        .query_map([run], |r| row_document(r, 0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     ensure!(
         rows.len() <= 10000,

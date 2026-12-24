@@ -14,7 +14,7 @@ use std::{
 };
 use x402_treazury::config_io::parse_json;
 use x402_treazury::private_fs::sqlite::{self, ParentPolicy::*};
-use x402_treazury::qualification::{Binding,events};
+use x402_treazury::qualification::{Binding,events,document_column,row_document};
 #[path = "registry_accounting.rs"]
 mod accounting;
 #[path = "registry_application.rs"]
@@ -409,9 +409,9 @@ impl Registry {
     }
     fn pins_with_digest(&self, run: &str) -> Result<(Pins, String)> {
         let (raw, digest): (String, String) = self.db.query_row(
-            "SELECT payload,digest FROM pins WHERE run=?1 ORDER BY revision DESC LIMIT 1",
+            &format!("SELECT {},digest FROM pins WHERE run=?1 ORDER BY revision DESC LIMIT 1", document_column("payload")),
             [run],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((row_document(r, 0)?, r.get(1)?)),
         )?;
         ensure!(files::hash(&raw) == digest, "registry pin digest mismatch");
         Ok((parse_json(raw.as_bytes())?, digest))
@@ -446,9 +446,9 @@ impl Registry {
     }
     pub fn manifest(&self, run: &str) -> Result<Manifest> {
         let raw = self.db.query_row::<String, _, _>(
-            "SELECT manifest FROM runs WHERE id=?1",
+            &format!("SELECT {} FROM runs WHERE id=?1", document_column("manifest")),
             [run],
-            |r| r.get(0),
+            |r| row_document(r, 0),
         )?;
         Ok(parse_json(raw.as_bytes())?)
     }
@@ -457,7 +457,7 @@ impl Registry {
     pub(super) fn observed_manifest(&self, run: &str) -> Result<Manifest> {
         let raw: String =
             self.db
-                .query_row("SELECT manifest FROM runs WHERE id=?1", [run], |r| r.get(0))?;
+                .query_row(&format!("SELECT {} FROM runs WHERE id=?1", document_column("manifest")), [run], |r| row_document(r, 0))?;
         x402_treazury::qualification::archive::manifest(&raw)
     }
     pub fn report(&self, run: Option<&str>, now: i64) -> Result<Value> {
@@ -481,7 +481,8 @@ impl Registry {
         };
         use decisions::Application;
         let (application_evidence,application) = if execution_available {
-            match self.application_observation(run.context("run missing")?) {
+            let run = run.context("run missing")?;
+            match self.verified_debits(run).and_then(|debits|self.application_observation(run, &debits)) {
                 Ok((value,count,_)) => (value,Application::Verified(count)),
                 Err(error) => (json!({"status":"invalid_or_incomplete","reason":error.to_string()}),Application::Invalid),
             }
@@ -572,12 +573,12 @@ impl Registry {
     }
 
     fn report_runtime_events(&self, run: Option<&str>) -> Result<Vec<Value>> {
-        let mut events = self.db.prepare("SELECT run,kind,detail,at FROM events WHERE (?1 IS NULL OR run=?1) AND kind IN ('execution_started','execution_resumed','cover_observed','funding_execution','bootstrap_wait_started','bootstrap_wait_progress','bootstrap_ready','mcp_dispatch_intent','mcp_finished','mcp_failure','child_finished','application_pricing','application_network_scope','application_claim','application_help','application_challenge','application_payment','application_receipt','application_debit_check','application_debit_verified','application_finished','payment_observed','tor_outage_started','tor_outage_qualified','rotation_promotion','pool_observation_requested','application_pool_observation','rotation_started','rotation_refill_ready','application_session','restart_requested','restart_drained','restart_completed','restart_checkpoint_unobserved','outage_backup_completed') ORDER BY seq LIMIT 50001")?;
+        let mut events = self.db.prepare(&format!("SELECT run,kind,{},at FROM events WHERE (?1 IS NULL OR run=?1) AND kind IN ('execution_started','execution_resumed','cover_observed','funding_execution','bootstrap_wait_started','bootstrap_wait_progress','bootstrap_ready','mcp_dispatch_intent','mcp_finished','mcp_failure','child_finished','application_pricing','application_network_scope','application_claim','application_help','application_challenge','application_payment','application_receipt','application_debit_check','application_debit_verified','application_finished','payment_observed','tor_outage_started','tor_outage_qualified','rotation_promotion','pool_observation_requested','application_pool_observation','rotation_started','rotation_refill_ready','application_session','restart_requested','restart_drained','restart_completed','restart_checkpoint_unobserved','outage_backup_completed') ORDER BY seq LIMIT 50001", document_column("detail")))?;
         let mut rows=events.query([run])?;
         let mut retained=Vec::new();
         while let Some(row)=rows.next()? {
             ensure!(retained.len()<50000,"report exceeds 50000 runtime events; select a single run");
-            retained.push((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,i64>(3)?));
+            retained.push((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row_document(row, 2)?,row.get::<_,i64>(3)?));
         }
         retained.into_iter().map(|(run,kind,raw,at)| {
             x402_treazury::qualification::archive::observation(run,kind,&raw,at)

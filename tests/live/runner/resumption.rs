@@ -41,7 +41,7 @@ pub(crate) fn eligibility(
         now,
         Ok(&evaluation.timeline),
         Ok(p.debits.keys().map(String::as_str).collect()),
-        matches!(evaluation.application, Ok(true)),
+        evaluation.application,
     )
 }
 fn inspect_cases(
