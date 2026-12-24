@@ -2685,3 +2685,21 @@ sources=["api"]
 wallet="web"
 bearer_token_env="UNSET_LISTENER_TOKEN"
 "#;
+
+#[tokio::test]
+async fn strict_inspection_checks_identifiers_before_version_and_registry_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    for version in [1, 2] {
+        std::fs::write(dir.path().join("invalid.toml"), format!(
+            "version={version}\n[servers.'PRIVATE_VALUE']\nlisten='127.0.0.1:0'\nraw_url_calls=true\nsource_registry_file='invalid.toml'\n"
+        )).unwrap();
+        let error = bad(run(
+            dir.path(),
+            &["config", "show", "--config", "invalid.toml"],
+            &[],
+        )
+        .await);
+        assert!(error.contains("invalid identifier in servers"), "{error}");
+        assert!(!error.contains("PRIVATE_VALUE"));
+    }
+}
