@@ -205,6 +205,8 @@ async fn handler(State(state): State<Arc<Mutex<Origin>>>, request: Request) -> R
             "",
         )
             .into_response(),
+        21 => format!("{}0{}", "[".repeat(65), "]".repeat(65)).into_response(),
+        22 => format!("{}0{}", "[".repeat(128), "]".repeat(128)).into_response(),
         _ => (
             axum::http::StatusCode::OK,
             [("cache-control", "max-age=600")],
@@ -1795,7 +1797,17 @@ async fn static_catalog_partial_documents_and_bounds_never_schedule_paid_fallbac
         assert_eq!(observed.calls.load(Ordering::SeqCst), 0);
         assert_eq!(observed.signed.load(Ordering::SeqCst), 0);
     }
-    assert_eq!(origin.lock().unwrap().calls.len(), 4);
+    for mode in [21, 22] {
+        origin.lock().unwrap().mode = mode;
+        let error = catalog::load_and_commit_json_discovery(&cfg, &network)
+            .await
+            .unwrap_err();
+        assert!(error.is::<catalog::expansion::ComplexityLimit>());
+        assert!(!error.is::<catalog::LocalCatalogFailure>());
+    }
+    assert_eq!(origin.lock().unwrap().calls.len(), 6);
+    assert_eq!(observed.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(observed.signed.load(Ordering::SeqCst), 0);
     // Complete malformed remote content retains the authored static fallback rule.
     for mode in [4, 18] {
         origin.lock().unwrap().mode = mode;
