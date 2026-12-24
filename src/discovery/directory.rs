@@ -37,8 +37,9 @@ pub fn tool(path: &str) -> &'static ToolSpec {
     static TOOLS: OnceLock<Vec<ToolSpec>> = OnceLock::new();
     TOOLS
         .get_or_init(|| {
-            let mut config: Config = toml::from_str(include_str!("../../providers/x402-list.toml"))
-                .expect("bundled directory provider is valid");
+            let mut config: Config =
+                crate::config_io::parse_toml(include_str!("../../providers/x402-list.toml"))
+                    .expect("bundled directory provider is valid");
             config.help_url = None;
             config.recommended_tools.clear();
             config.include_operations = vec![

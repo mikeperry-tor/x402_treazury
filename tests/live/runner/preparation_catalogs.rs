@@ -89,7 +89,7 @@ impl CatalogPins {
         Ok((snapshot, frozen))
     }
     pub fn snapshot(&self, name: &str) -> Result<Value> {
-        Ok(serde_json::from_slice(&self.read(name, files::CATALOG_BYTES)?)?)
+        Ok(x402_treazury::config_io::parse_json(&self.read(name, files::CATALOG_BYTES)?)?)
     }
     pub fn read(&self, name: &str, limit: usize) -> Result<Vec<u8>> {
         let digest = self.files.get(name).context("missing prepared artifact")?;
@@ -170,10 +170,10 @@ fn execution_contract(m: &Manifest, config: &Value, confined: bool) -> Result<()
                 && server["raw_url_calls"] != true,
             "qualification refuses provider management and raw URL calls"
         );
-        validate_listener(x402_treazury::deployment::ListenerConfig::deserialize(server)?)?;
+        validate_listener(x402_treazury::config_io::decode_json(server)?)?;
     }
     if managed {
-        let relay = Option::<Policy>::deserialize(&config["relay_fallback"])?;
+        let relay = x402_treazury::config_io::decode_json::<Option<Policy>>(&config["relay_fallback"])?;
         ensure!(
             !relay.is_some_and(|p| p.provider_metadata && p.has_method("GET")),
             "managed qualification with GET relays requires relay_fallback.provider_metadata=false"
@@ -394,7 +394,7 @@ pub async fn collect_catalogs_confined(
     let directory = m.evidence_dir.join(&m.run_id);
     files::create_dir(&directory)?; // Failed preparation evidence is never overwritten.
     let deadline = Instant::now() + Duration::from_secs(m.limits.run_seconds);
-    let build: BuildIdentity = serde_json::from_slice(
+    let build: BuildIdentity = x402_treazury::config_io::parse_json(
         &inspect(
             m,
             &directory,
@@ -411,7 +411,7 @@ pub async fn collect_catalogs_confined(
     // resolved for planning, including inherited providers.
     for (id, source) in &mut deployment.sources {
         let settings: Config =
-            serde_json::from_value(pins.resolved_config["sources"][id]["settings"].clone())?;
+            x402_treazury::config_io::decode_json(&pins.resolved_config["sources"][id]["settings"])?;
         source.provider = toml::Table::try_from(settings)?;
     }
     let mut artifacts = BTreeMap::new();
@@ -442,9 +442,9 @@ pub async fn collect_catalogs_confined(
         stop.clone(),
     )
     .await?;
-    let snapshot: Value = serde_json::from_slice(&bytes)?;
+    let snapshot: Value = x402_treazury::config_io::parse_json(&bytes)?;
     validate_cases(m, &snapshot, CaseUse::Execution)?;
-    let mut config: MetaConfig = serde_json::from_value(snapshot["deployment"].clone())?;
+    let mut config: MetaConfig = x402_treazury::config_io::decode_json(&snapshot["deployment"])?;
     ensure!(
         config.servers.values().all(|s| !x402_treazury::discovery::policy::EndpointPolicy::from(s).any()),
         "qualification refuses provider management and raw URL calls"
@@ -456,7 +456,7 @@ pub async fn collect_catalogs_confined(
     save("snapshot.json".into(), &bytes)?;
     for (name, source) in &mut config.sources {
         let recorded = &snapshot["sources"][name];
-        let mut settings: Config = serde_json::from_value(recorded["settings"].clone())?;
+        let mut settings: Config = x402_treazury::config_io::decode_json(&recorded["settings"])?;
         let filename = format!("source-{name}.json");
         save(
             filename.clone(),
@@ -485,7 +485,7 @@ pub async fn collect_catalogs_confined(
         stop.clone(),
     )
     .await?;
-    let frozen_value: Value = serde_json::from_slice(&frozen)?;
+    let frozen_value: Value = x402_treazury::config_io::parse_json(&frozen)?;
     ensure!(
         snapshot["inventory"] == frozen_value["inventory"],
         "frozen catalog changed tool inventory"

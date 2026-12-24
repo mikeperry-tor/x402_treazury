@@ -237,7 +237,7 @@ pub(super) fn managed_map_inner(
     // This is the actual execution config, not `config show` inspection JSON.
     // Resolve named/generated wallets through production assignment and check
     // the stored inventory against that resolution before granting any identity.
-    let config: MetaConfig = serde_json::from_value(snapshot["deployment"].clone())?;
+    let config: MetaConfig = x402_treazury::config_io::decode_json(&snapshot["deployment"])?;
     let resolution = assignment::resolve(&config)?;
     let context = NetworkContext::new(config.network.clone())?;
     let treasury = config
@@ -647,7 +647,7 @@ mod tests {
         snapshot["deployment"]["wallets"]["static_payer"] = json!({
             "mode":"static","private_key_env":"UNUSED","max_api_payment_usdc":"0.02"});
         snapshot["deployment"]["sources"]["api"]["wallet"] = json!("static_payer");
-        let config: MetaConfig = serde_json::from_value(snapshot["deployment"].clone()).unwrap();
+        let config: MetaConfig = x402_treazury::config_io::decode_json(&snapshot["deployment"]).unwrap();
         snapshot["inventory"][0]["wallet_bindings"] =
             serde_json::to_value(assignment::resolve(&config).unwrap().bindings["main"].clone())
                 .unwrap();

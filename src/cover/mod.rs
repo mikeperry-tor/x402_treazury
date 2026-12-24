@@ -318,8 +318,8 @@ fn automatic_candidate(
 impl Config {
     /// Conservative range-only profile; the endpoint must still qualify at runtime.
     pub fn catalog_default(url: String) -> Self {
-        let mut config: Self =
-            toml::from_str(include_str!("default.toml")).expect("tested built-in cover profile");
+        let mut config: Self = crate::config_io::parse_toml(include_str!("default.toml"))
+            .expect("tested built-in cover profile");
         config.url = url;
         config
     }

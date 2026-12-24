@@ -64,6 +64,7 @@ mod test_log_capture;
 #[path = "../tests/support/ports.rs"]
 pub(crate) mod test_ports;
 
+pub mod config_io;
 pub mod private_fs;
 mod strict_json;
 
@@ -76,16 +77,7 @@ pub fn terminal_error(error: &anyhow::Error) -> String {
     else {
         return format!("{error:#}");
     };
-    let kind = match parse.message() {
-        message if message.starts_with("unknown field") => "unknown field",
-        message if message.ends_with("expected a boolean") => "expected a boolean",
-        network::INVALID_SOCKS_ENDPOINT => network::INVALID_SOCKS_ENDPOINT,
-        _ => "invalid syntax or value",
-    };
-    match parse.span() {
-        Some(span) => format!("TOML {kind} at byte offset {}", span.start),
-        None => format!("TOML {kind}"),
-    }
+    config_io::toml_error(parse).to_string()
 }
 
 #[cfg(test)]

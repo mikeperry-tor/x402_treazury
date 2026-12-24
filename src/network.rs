@@ -289,9 +289,10 @@ pub struct NetworkConfig {
 }
 impl NetworkConfig {
     pub fn load(path: &Path) -> Result<Self> {
-        let mut file: Self =
-            toml::from_str(&std::fs::read_to_string(path).context("reading network config")?)
-                .context("invalid network config")?;
+        let mut file: Self = crate::config_io::parse_toml(
+            &std::fs::read_to_string(path).context("reading network config")?,
+        )
+        .context("invalid network config")?;
         file.network.validate()?;
         if let Some(relay) = &mut file.relay_fallback {
             relay.resolve_paths(path)?;

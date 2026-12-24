@@ -46,7 +46,7 @@ macro_rules! embedded_schema {
 macro_rules! load_providers {
     ($(($id:literal, $path:literal, $kind:ident $(($local:literal))?)),* $(,)?) => {
         vec![$({
-            let config: Config = toml::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/", $path)))
+            let config: Config = crate::config_io::parse_toml(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/", $path)))
                 .expect(concat!("valid bundled provider ", $id));
             let local_schema = embedded_schema!($kind $(($local))?);
             Provider {

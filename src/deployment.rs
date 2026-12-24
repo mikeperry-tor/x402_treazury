@@ -238,7 +238,7 @@ impl MetaConfig {
         text: &str,
         network_override: Option<&crate::network::NetworkConfig>,
     ) -> Result<Self> {
-        let mut config: Self = toml::from_str(text).context("invalid meta-config")?;
+        let mut config: Self = crate::config_io::parse_toml(text).context("invalid meta-config")?;
         if let Some(policy) = network_override {
             config.network = policy.network.clone();
             if let Some(relay) = &policy.relay_fallback {
@@ -251,17 +251,14 @@ impl MetaConfig {
         self.validate_capabilities(false)
     }
     fn validate_capabilities(&self, shared_only: bool) -> Result<Resolution> {
+        self.validate_identifiers()?;
         self.startup.validate()?;
         self.network.validate()?;
         crate::discovery::policy::validate(self)?;
         if let Some(relay) = &self.relay_fallback {
             relay.validate(self)?;
         }
-        ensure!(
-            self.version == 1,
-            "unsupported meta-config version {}",
-            self.version
-        );
+        ensure!(self.version == 1, "unsupported meta-config version");
         ensure!(!self.servers.is_empty(), "at least one server is required");
         self.validate_declarations()?;
         let bindings = EffectiveBindings::resolve(self)?;
@@ -271,20 +268,33 @@ impl MetaConfig {
         Ok(resolution)
     }
 
-    fn validate_declarations(&self) -> Result<()> {
+    // Only strict resolution requires all declarations. Offline maintenance
+    // can still project selected bindings from an otherwise invalid file.
+    pub(crate) fn validate_identifiers(&self) -> Result<()> {
         let identifier = Regex::new("^[a-z][a-z0-9_]*$")?;
-        for name in self
-            .sources
-            .keys()
-            .chain(self.wallets.keys())
-            .chain(self.wallet_templates.keys())
-            .chain(self.servers.keys())
-        {
+        let check = |section: &str, name: &str| {
             ensure!(
                 identifier.is_match(name),
-                "invalid identifier {name}: use lowercase letters, digits and underscores"
+                "invalid identifier in {section}: use lowercase letters, digits and underscores"
             );
+            Ok(())
+        };
+        for name in self.sources.keys() {
+            check("sources", name)?;
         }
+        for name in self.wallets.keys() {
+            check("wallets", name)?;
+        }
+        for name in self.wallet_templates.keys() {
+            check("wallet_templates", name)?;
+        }
+        for name in self.servers.keys() {
+            check("servers", name)?;
+        }
+        Ok(())
+    }
+
+    fn validate_declarations(&self) -> Result<()> {
         for (name, wallet) in &self.wallets {
             wallet
                 .validate()
@@ -294,7 +304,7 @@ impl MetaConfig {
             if let Some(wallet) = &source.wallet {
                 ensure!(
                     self.wallets.contains_key(wallet),
-                    "source {name}: unknown wallet {wallet}"
+                    "source {name}: unknown wallet"
                 );
             }
         }
@@ -327,7 +337,7 @@ impl MetaConfig {
             if let Some(wallet) = &server.wallet {
                 ensure!(
                     self.wallets.contains_key(wallet),
-                    "server {name}: unknown wallet {wallet}"
+                    "server {name}: unknown wallet"
                 );
             }
             ensure!(
@@ -2495,7 +2505,10 @@ fn required_secret(env: &BTreeMap<String, String>, key: &str) -> Result<String> 
     env.get(key)
         .filter(|s| !s.trim().is_empty())
         .cloned()
-        .with_context(|| format!("required environment variable {key} is missing or empty"))
+        .with_context(|| {
+            let key = crate::config_io::diagnostic_env_name(key);
+            format!("required environment variable {key} is missing or empty")
+        })
 }
 
 struct BoundListeners {

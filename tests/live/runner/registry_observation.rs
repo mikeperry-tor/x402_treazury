@@ -15,7 +15,7 @@ impl Registry {
             "observation pool is not selected"
         );
         let session: String = self.db.query_row("SELECT detail FROM events WHERE run=?1 AND kind='application_session' ORDER BY seq DESC LIMIT 1",[run],|r|r.get(0))?;
-        let binding: x402_treazury::qualification::Binding = serde_json::from_str(&session)?;
+        let binding: x402_treazury::qualification::Binding = x402_treazury::config_io::parse_json(session.as_bytes())?;
         ensure!(
             binding.run == run && identifier(&binding.session) && identifier(pool),
             "invalid pool observation session or pool binding"

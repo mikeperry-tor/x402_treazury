@@ -159,7 +159,7 @@ fn row_document(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Strin
     )
 }
 fn bounded(text: String) -> Result<Value> {
-    Ok(crate::strict_json::from_str(&text)?)
+    Ok(crate::config_io::parse_json(text.as_bytes())?)
 }
 fn connection(binding: &Binding) -> Result<Connection> {
     let readonly = sqlite::open_readonly(&binding.registry, StrictPrivateDir)?;
@@ -222,7 +222,7 @@ fn session_authority(db: &Connection, binding: &Binding, at: i64) -> Result<(Val
     );
     let pins = bounded(raw)?;
     let build: crate::build_identity::BuildIdentity =
-        serde_json::from_value(pins["catalogs"]["build"].clone())?;
+        crate::config_io::decode_json(&pins["catalogs"]["build"])?;
     ensure!(
         build == crate::build_identity::current(),
         "qualification executable build binding differs"
@@ -278,18 +278,18 @@ pub fn managed_permits() -> Option<Arc<dyn crate::rotation::restriction::Funding
 
 fn install_mode(path: &Path, config: &Path, managed: bool) -> Result<()> {
     let file = crate::private_fs::open_file(path, false)?;
-    let binding: Binding = crate::strict_json::from_slice(&read_document(file, path, LIMIT)?)?;
+    let binding: Binding = crate::config_io::parse_json(&read_document(file, path, LIMIT)?)?;
     ensure!(
         binding.version == 1 && identifier(&binding.run) && identifier(&binding.session),
         "invalid qualification binding"
     );
     let guard = Guard::new(binding, managed)?;
     let db = connection(&guard.binding)?;
-    let (manifest, mut pins) = session_authority(&db, &guard.binding, now()?)?;
+    let (manifest, pins) = session_authority(&db, &guard.binding, now()?)?;
     let session = Session {
         guard: guard.clone(),
-        directory: serde_json::from_value(pins["catalogs"]["directory"].take())?,
-        files: serde_json::from_value(pins["catalogs"]["files"].take())?,
+        directory: crate::config_io::decode_json(&pins["catalogs"]["directory"])?,
+        files: crate::config_io::decode_json(&pins["catalogs"]["files"])?,
     };
     ensure!(
         config == session.directory.join("deployment.toml")

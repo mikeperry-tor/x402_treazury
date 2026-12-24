@@ -1,8 +1,7 @@
 fn planner_error(m: &Manifest, cfg: &Value) -> String {
-    planner::build(m, cfg)
-        .err()
-        .expect("invalid fixture accepted")
-        .to_string()
+    let error = planner::build(m, cfg).err().expect("invalid fixture accepted");
+    assert!(!format!("{error:?}").contains("PRIVATE_VALUE"));
+    error.to_string()
 }
 fn planner_add_case(m: &mut Manifest, id: &str) {
     let mut case = m.cases[0].clone();
@@ -188,7 +187,7 @@ fn planner_deployment_validation_preserves_exact_first_failures() {
         (
             "/resolved_wallets/pool/mode",
             json!("static"),
-            "unknown managed pool pool",
+            "unknown managed pool",
         ),
         (
             "/treasury/id",
@@ -296,18 +295,18 @@ fn planner_phase_state_and_scenario_errors_keep_order() {
         let mut m = manifest();
         m.phases[0].depends_on = vec!["later".into(), "later".into()];
         m.phases[0].cases.clear();
-        rows.push((m, "invalid/duplicate dependency: later"));
+        rows.push((m, "invalid/duplicate dependency"));
         let mut m = manifest();
         m.phases[0].depends_on = vec!["later".into()];
         m.phases[0].pools.clear();
         rows.push((
             m,
-            "phase smoke dependency later must precede it (no cycles/forward dependencies)",
+            "phase smoke dependency must precede it (no cycles/forward dependencies)",
         ));
         let mut m = manifest();
         m.phases[0].pools.push("pool".into());
         m.phases[0].cases.clear();
-        rows.push((m, "invalid/duplicate phase pool: pool"));
+        rows.push((m, "invalid/duplicate phase pool"));
         let mut m = manifest();
         m.phases[0].cases.clear();
         m.phases[0].pools = vec!["absent".into()];
@@ -315,14 +314,14 @@ fn planner_phase_state_and_scenario_errors_keep_order() {
         let mut m = manifest();
         m.phases[0].pools = vec!["unused".into()];
         m.phases[0].window = "missing".into();
-        rows.push((m, "phase smoke references unselected pool unused"));
+        rows.push((m, "phase smoke references unselected pool"));
         let mut m = manifest();
         m.phases[0].window = "missing".into();
-        m.phases[0].cases = vec!["unknown".into()];
+        m.phases[0].cases = vec!["https://example.invalid/PRIVATE_VALUE".into()];
         rows.push((m, "phase has unknown window"));
         let mut m = manifest();
-        m.phases[0].cases = vec!["unknown".into()];
-        rows.push((m, "unknown phase case unknown"));
+        m.phases[0].cases = vec!["https://example.invalid/PRIVATE_VALUE".into()];
+        rows.push((m, "unknown phase case"));
         let mut m = manifest();
         m.phases[0].cases.push("call".into());
         rows.push((
@@ -352,12 +351,12 @@ fn planner_phase_state_and_scenario_errors_keep_order() {
             "batch size exceeds concurrency or is below two",
         ),
         (
-            vec![vec!["call".into(), "unknown".into()]],
-            "batch contains unknown or repeated case unknown",
+            vec![vec!["call".into(), "https://example.invalid/PRIVATE_VALUE".into()]],
+            "batch contains unknown or repeated case",
         ),
         (
             vec![vec!["call".into(), "call".into()]],
-            "batch contains unknown or repeated case call",
+            "batch contains unknown or repeated case",
         ),
     ] {
         let mut m = base.clone();
@@ -481,7 +480,7 @@ fn planner_scenario_specific_guards_preserve_ordered_rejections() {
     );
     let mut m = outage.clone();
     if let Scenario::TorOutage { warm_case, .. } = &mut m.phases[1].scenario {
-        *warm_case = "unknown".into();
+        *warm_case = "https://example.invalid/PRIVATE_VALUE".into();
     }
     assert_eq!(planner_error(&m, &cfg), "outage warm case missing");
     let mut m = outage.clone();

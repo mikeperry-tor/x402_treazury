@@ -1339,13 +1339,14 @@ fn page(
     Ok(result)
 }
 pub async fn inspect_cli(meta_config: &std::path::Path) -> Result<()> {
-    let mut cfg: crate::deployment::MetaConfig =
-        toml::from_str(&std::fs::read_to_string(meta_config).with_context(|| {
+    let mut cfg: crate::deployment::MetaConfig = crate::config_io::parse_toml(
+        &std::fs::read_to_string(meta_config).with_context(|| {
             format!(
                 "failed to read deployment config file '{}'",
                 meta_config.display()
             )
-        })?)?;
+        })?,
+    )?;
     if let Some(t) = &mut cfg.treasury {
         t.resolve(meta_config);
     }

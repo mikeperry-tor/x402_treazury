@@ -41,7 +41,7 @@ fn present_rpc_env<'de, D: serde::Deserializer<'de>>(
 }
 impl ArchivedBaseSettings {
     fn config(self) -> Result<FundingConfig> {
-        Ok(serde_json::from_value(serde_json::to_value(self)?)?)
+        Ok(x402_treazury::config_io::decode_json(&serde_json::to_value(self)?)?)
     }
 }
 
@@ -137,7 +137,7 @@ fn identities(task: &Task) -> Result<tor::audit::Identities> {
 pub async fn observe(path: &Path, digest: &str) -> Result<u8> {
     let bytes = files::read_private(path)?;
     ensure!(files::hash(&bytes) == digest, "receipt task hash mismatch");
-    let task: Task = serde_json::from_slice(&bytes)?;
+    let task: Task = x402_treazury::config_io::parse_json(&bytes)?;
     ensure!(
         task.version == 1 && task.candidates.len() <= 10000,
         "invalid receipt task version or 10000-candidate limit exceeded"
@@ -268,7 +268,7 @@ pub async fn reconcile(state: &Path, run: &str, evidence: &Path) -> Result<u8> {
         snapshot["treasury_status"]["treasury_id"] == manifest.treasury_id,
         "receipt recovery treasury mismatch"
     );
-    let config: ObservationConfig = serde_json::from_value(archive["deployment"].clone())?;
+    let config: ObservationConfig = x402_treazury::config_io::decode_json(&archive["deployment"])?;
     let funding = config.funding.config()?;
     let candidates = select(&registry.report(Some(run), now()?)?, &snapshot)?;
     if candidates.is_empty() {
@@ -407,6 +407,20 @@ fn now() -> Result<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn receipt_task_rejection_drops_policy_input_after_digest_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("task.json");
+        let bytes = br#"{"version":1,"policy":{"mode":"PRIVATE_VALUE"},"urls":[],"snapshot":{},"candidates":[]}"#;
+        std::io::Write::write_all(&mut files::create_file(&path).unwrap(), bytes).unwrap();
+        let error = observe(&path, &files::hash(bytes)).await.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<x402_treazury::config_io::ParseError>(),
+            Some(x402_treazury::config_io::ParseError::Json(1))
+        ));
+        assert!(!format!("{error:?} {}", x402_treazury::terminal_error(&error)).contains("PRIVATE_VALUE"));
+    }
+
     #[test]
     fn archived_observation_reads_only_network_and_funding_without_live_config_aliases() {
         let network: NetworkPolicy = serde_json::from_value(json!({

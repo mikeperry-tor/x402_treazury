@@ -124,7 +124,7 @@ fn provider_table(config: &MetaConfig, provider: &Path) -> Result<Option<toml::T
         .is_file()
         .then(|| std::fs::read_to_string(provider).ok())
         .flatten()
-        .and_then(|text| toml::from_str(&text).ok()))
+        .and_then(|text| crate::config_io::parse_toml(&text).ok()))
 }
 
 pub fn protected_paths(config: &MetaConfig, path: &Path) -> Result<Vec<PathBuf>> {

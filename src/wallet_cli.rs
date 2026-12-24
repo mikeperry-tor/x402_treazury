@@ -395,10 +395,10 @@ fn resolve_init_endpoint(
     } else if let Some(t) = settings {
         Some(t.indexer_endpoint(|name| std::env::var(name).ok())?)
     } else if let Some(name) = indexer_url_env {
-        Some(
-            std::env::var(name)
-                .with_context(|| format!("missing birthday indexer environment variable {name}"))?,
-        )
+        Some(std::env::var(name).ok().with_context(|| {
+            let name = crate::config_io::diagnostic_env_name(name);
+            format!("missing birthday indexer environment variable {name}")
+        })?)
     } else {
         None
     };
@@ -948,7 +948,7 @@ fn local_treasury(path: &std::path::Path) -> Result<crate::rotation::config::Tre
         treasury: crate::rotation::config::TreasuryConfig,
     }
     let config: OfflineConfig =
-        toml::from_str(&std::fs::read_to_string(path).with_context(|| {
+        crate::config_io::parse_toml(&std::fs::read_to_string(path).with_context(|| {
             format!("failed to read deployment config file '{}'", path.display())
         })?)
         .context("invalid meta-config")?;

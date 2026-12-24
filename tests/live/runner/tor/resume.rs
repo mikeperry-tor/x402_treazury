@@ -74,7 +74,7 @@ fn interval(
         "prior confinement was not qualified"
     );
     let map_path = path.join("identities-final.json");
-    let map: audit::Identities = serde_json::from_slice(&files::read_private(&map_path)?)?;
+    let map: audit::Identities = x402_treazury::config_io::parse_json(&files::read_private(&map_path)?)?;
     validate_identity(&map, &derived)?;
     let (bytes, events) = read_events(path)?;
     let marker = document(&path.join("control-completion.json"))?;
