@@ -45,7 +45,14 @@ fn header_object(
     if values.next().is_some() {
         return Err("duplicate");
     }
-    match crate::payment::decode_payment_header(header.as_bytes()) {
+    let decoded = if names.contains(&"payment-required") {
+        crate::payment::challenge::decode_header(header.as_bytes())
+            .ok()
+            .map(|c| c.view)
+    } else {
+        crate::payment::decode_receipt_header(header.as_bytes())
+    };
+    match decoded {
         Some(Value::Object(value)) => Ok(value),
         _ => Err("malformed"),
     }

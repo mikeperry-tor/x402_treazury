@@ -432,7 +432,7 @@ fn render_challenge_observations(out: &mut String, rows: &[Value]) -> Result<()>
                 Some("duplicate_headers") => "duplicate headers",
                 Some("header_limit_exceeded") => "header limit exceeded (65536 bytes)",
                 Some("offer_limit_exceeded") => "offer limit exceeded (128 offers)",
-                Some("malformed_header" | "malformed_offers") => "malformed",
+                Some("malformed_header" | "ambiguous_json" | "malformed_offers") => "malformed",
                 _ => "unknown (inspect private JSON)",
             };
             if label == "observed" {

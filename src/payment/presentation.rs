@@ -236,7 +236,6 @@ mod tests {
 
     #[tokio::test]
     async fn static_description_repair_is_debug_only() {
-        use base64::{Engine, engine::general_purpose::STANDARD};
         if crate::test_log_capture::run_in_child(
             "payment::presentation::tests::static_description_repair_is_debug_only",
         ) {
@@ -244,23 +243,11 @@ mod tests {
         }
         let challenge =
             serde_json::json!({"x402Version":2,"resource":{"description":"x".repeat(501)}});
-        let mut response: reqwest::Response = axum::http::Response::builder()
-            .status(StatusCode::PAYMENT_REQUIRED)
-            .header("payment-required", STANDARD.encode(challenge.to_string()))
-            .body(Vec::<u8>::new())
-            .unwrap()
-            .into();
-        let (result, logs) = crate::limits::tests::capture(async {
-            super::super::sanitize_challenge(&mut response)
+        let mut adjusted = challenge;
+        let (_, logs) = crate::limits::tests::capture(async {
+            super::super::challenge::truncate_description(&mut adjusted["resource"])
         })
         .await;
-        result.unwrap();
-        let adjusted: serde_json::Value = serde_json::from_slice(
-            &STANDARD
-                .decode(response.headers()["payment-required"].as_bytes())
-                .unwrap(),
-        )
-        .unwrap();
         assert_eq!(
             adjusted["resource"]["description"].as_str().unwrap().len(),
             500

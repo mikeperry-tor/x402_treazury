@@ -46,7 +46,7 @@ fn parse_network(raw: &[u8], network: &str) -> Value {
     }
     let digest = alloy_primitives::hex::encode(Sha256::digest(raw));
     let mut result = json!({"classification":"malformed","header_sha256":digest});
-    let Some(value) = crate::payment::decode_payment_header(raw) else {
+    let Some(value) = crate::payment::decode_receipt_header(raw) else {
         return result;
     };
     let Some(success) = value["success"].as_bool() else {
@@ -185,4 +185,19 @@ mod tests {
             "malformed"
         );
     }
+}
+
+#[test]
+fn wide_receipt_metadata_cannot_mask_duplicate_keys() {
+    let raw = format!(
+        r#"{{"success":true,"network":"eip155:8453","transaction":"0x{:064x}","opaque":1e400}}"#,
+        1
+    );
+    let classify =
+        |value: &str| parse_network(BASE64_STANDARD.encode(value).as_bytes(), "eip155:8453");
+    assert_eq!(classify(&raw)["classification"], "seller_success");
+    assert_eq!(
+        classify(&raw.replace("1e400", r#"1e400,"opaque":1"#))["classification"],
+        "malformed"
+    );
 }

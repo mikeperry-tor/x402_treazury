@@ -38,6 +38,8 @@ impl ManagedPool {
         retry: reqwest::Request,
         challenge: reqwest::Response,
     ) -> Result<PaymentOutcome> {
+        let challenge =
+            crate::payment::bound_challenge(challenge, crate::limits::RESPONSE_BYTES, None).await?;
         self.pay_with_cover_observed(
             http,
             payer,
@@ -153,19 +155,15 @@ async fn managed_payment_binds_the_original_offer_even_with_wide_metadata() {
             .body(Vec::<u8>::new())
             .unwrap()
             .into();
-        let result = match crate::payment::bound_challenge(response, 4096, None).await {
-            Ok(challenge) => {
-                f.pool
-                    .admit_fixture(
-                        &http,
-                        f.payer.clone(),
-                        http.get(&url).build().unwrap(),
-                        challenge,
-                    )
-                    .await
-            }
-            Err(error) => Err(error),
-        };
+        let result = f
+            .pool
+            .admit_fixture(
+                &http,
+                f.payer.clone(),
+                http.get(&url).build().unwrap(),
+                response,
+            )
+            .await;
         assert_eq!(
             matches!(result, Ok(PaymentOutcome::Signed(..))),
             allowed,
