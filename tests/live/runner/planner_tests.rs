@@ -93,7 +93,9 @@ fn planner_scenario(kind: &str) -> (Manifest, Value, u64, u32) {
                 m.phases.push(phase);
                 m.network.tor_mode = TorMode::Owned;
                 m.network.tor_binary = Some("synthetic-tor".into());
-                cfg["network"] = json!({"mode":"tor"});
+                m.network.require_isolation_evidence = true;
+                m.network.confinement = Confinement::MacosSandbox;
+                cfg["network"] = json!({"mode":"tor","socks_endpoint":"127.0.0.1:9050"});
             }
         }
         _ => panic!("unknown fixture"),
@@ -179,15 +181,15 @@ fn planner_deployment_validation_preserves_exact_first_failures() {
     let cfg = config();
     let cases = [
         (
-            "/servers",
-            json!({"main":{"auth":false}}),
+            "/servers/main/auth",
+            json!(false),
             "live qualification requires authenticated listeners",
         ),
-        ("/resolved_wallets", Value::Null, "resolved wallets missing"),
+        ("/resolved_wallets", Value::Null, "invalid JSON"),
         (
             "/resolved_wallets/pool/mode",
             json!("static"),
-            "unknown managed pool",
+            "qualification cannot mix static and managed profiles. Keyless deployments require no managed wallets",
         ),
         (
             "/treasury/id",
@@ -197,7 +199,7 @@ fn planner_deployment_validation_preserves_exact_first_failures() {
         (
             "/funding/confidentiality",
             json!("private"),
-            "initial runner supports public swaps only",
+            "managed qualification requires public swaps",
         ),
         (
             "/network/mode",
@@ -207,11 +209,8 @@ fn planner_deployment_validation_preserves_exact_first_failures() {
     ];
     for (pointer, value, error) in cases {
         let mut c = cfg.clone();
-        if pointer == "/servers" {
-            c["servers"] = value;
-        } else {
-            *c.pointer_mut(pointer).unwrap() = value;
-        }
+        c["servers"]["main"]["auth"] = json!(true);
+        *c.pointer_mut(pointer).unwrap() = value;
         c["wallet_bindings"] = Value::Null;
         assert_eq!(planner_error(&base, &c), error);
     }
@@ -221,19 +220,10 @@ fn planner_deployment_validation_preserves_exact_first_failures() {
         planner_error(&invalid, &Value::Null),
         "unsupported version or invalid run/authorization identifier"
     );
-    let m = base.clone();
-    let c = json!({"servers":{"main":{"auth":false}}});
-    assert_eq!(
-        planner_error(&m, &c),
-        "live qualification requires authenticated listeners"
-    );
-    for auth in [Value::Null, json!("false"), json!(0), json!(true)] {
+    for auth in [Value::Null, json!("false"), json!(0)] {
         let mut c = cfg.clone();
-        c["servers"] = json!({"main":{"auth":auth}});
-        assert_eq!(
-            serde_json::to_value(planner::build(&base, &c).unwrap()).unwrap(),
-            planner_expected(&base, &c, 20000, 40000, 0, 0)
-        );
+        c["servers"]["main"]["auth"] = auth;
+        assert_eq!(planner_error(&base, &c), "invalid JSON");
     }
 }
 #[test]
@@ -249,7 +239,7 @@ fn planner_case_bindings_require_current_cap_and_reservation_boundaries() {
     cfg["resolved_wallets"]["pool"]["max_api_payment_usdc"] = json!("0.000000");
     assert!(planner::build(&m, &cfg).is_err());
     let (unsigned, _, _, _) = planner_scenario("unsigned");
-    planner::build(&unsigned, &cfg).unwrap();
+    assert!(planner::build(&unsigned, &cfg).is_err());
     cfg["resolved_wallets"]["unused"]["max_api_payment_usdc"] = json!("0");
     cfg["resolved_wallets"]["pool"]["max_api_payment_usdc"] = json!("0.000001");
     planner::build(&m, &cfg).unwrap();
@@ -281,7 +271,8 @@ fn planner_case_bindings_require_current_cap_and_reservation_boundaries() {
     );
     let (unsigned, mut c, _, _) = planner_scenario("unsigned");
     c["resolved_wallets"] = json!({"pool":{"mode":"unrecognized","max_api_payment_usdc":null}});
-    // Unsigned bindings bypass paid profile-mode and cap validation.
+    assert!(planner::build(&unsigned, &c).is_err());
+    c["resolved_wallets"]["pool"]["mode"] = json!("static");
     assert_eq!(
         serde_json::to_value(planner::build(&unsigned, &c).unwrap()).unwrap(),
         planner_expected(&unsigned, &c, 0, 40000, 0, 0)
@@ -457,13 +448,15 @@ fn planner_scenario_specific_guards_preserve_ordered_rejections() {
     let mut m = outage.clone();
     m.network.tor_mode = TorMode::External;
     m.network.tor_binary = None;
+    m.network.confinement = Confinement::None;
+    m.network.require_isolation_evidence = false;
     assert_eq!(
-        planner_error(&m, &c),
-        "Tor outage requires a separate keyless deployment with no managed wallets or automatic funding"
+        planner_error(&outage, &c),
+        "qualification cannot mix static and managed profiles. Keyless deployments require no managed wallets"
     );
     assert_eq!(
         planner_error(&m, &cfg),
-        "Tor outage requires owned Tor and unsigned cases"
+        "Tor outage requires owned Tor and a separate keyless deployment with no managed wallets"
     );
     let mut m = outage.clone();
     m.phases[1].cases.reverse();

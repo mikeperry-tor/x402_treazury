@@ -76,7 +76,11 @@ target/release/examples/live_integration authorize-registry \
   The sum of reservations can exceed this running budget. If previous
   runs have exhausted the cumulative API budget, the runner refuses a
   paid run before marking it started or launching the application.
-- Bind each authenticated listener to a fixed loopback port. The runner
+- Omit `wallet_bootstrap` and keep managed transport environment names
+  separate from listener credentials. Set `limits.result_bytes` between
+  one byte and 16 MiB.
+- Bind each authenticated listener to a fixed loopback port. For owned Tor,
+  use distinct ports for SOCKS and all listeners across IPv4 and IPv6. The runner
   connects to the numeric address. If you set `allowed_hosts`, include
   that IP or the matching authority. HTTP omits the default port 80.
 - Existing charges and liabilities cannot be erased by reauthorizing. See

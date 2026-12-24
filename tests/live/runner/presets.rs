@@ -39,7 +39,11 @@ mod tests {
                 window.not_before = 1 + i as u64 * 86400;
                 window.not_after = 100 + i as u64 * 86400;
             }
-            let config = Deployment::show_config(&m.deployment).await.unwrap();
+            let mut config = Deployment::show_config(&m.deployment).await.unwrap();
+            if jobs > 0 {
+                assert!(planner::build(&m, &config).is_err());
+                config["funding"]["auto_fund"] = Value::Bool(true);
+            }
             let plan = planner::build(&m, &config).unwrap_or_else(|e| panic!("{name}: {e:#}"));
             assert_eq!(m.cases.len(), count, "{name}");
             assert_eq!(plan.api_reservation_atomic, reserve, "{name}");

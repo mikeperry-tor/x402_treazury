@@ -1,11 +1,6 @@
 //! Preparation and execution each supervise a separate Tor process.
 use super::{audit, confinement, identities, owned::Tor};
-use crate::{
-    execution, files,
-    manifest::{Confinement, Manifest, TorMode},
-    preparation,
-    registry::Registry,
-};
+use crate::{execution, files, manifest::Manifest, preparation, registry::Registry};
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
 use std::{
@@ -78,31 +73,15 @@ pub async fn run(state: &Path, m: &Manifest, allow: bool) -> Result<u8> {
 // Admission is checked before installing signals, opening the registry or launching Tor.
 fn qualification_policy(m: &Manifest, allow: bool) -> Result<(bool, bool)> {
     m.validate()?;
-    let managed = !m.start.pools.is_empty();
-    let outage_required = m
-        .phases
-        .iter()
-        .any(|p| matches!(p.scenario, crate::manifest::Scenario::TorOutage { .. }));
+    let inputs = m.inputs(true);
+    inputs.validate_mode()?;
+    let managed = !inputs.start.pools.is_empty();
     ensure!(
         m.limits.new_funding_jobs == 0 || allow,
         "positive Tor funding requires --allow-funding"
     );
 
-    ensure!(
-        m.network.tor_mode == TorMode::Owned
-            && m.network.confinement == Confinement::MacosSandbox
-            && m.network.require_isolation_evidence,
-        "owned Tor requires macOS confinement and required isolation evidence"
-    );
-    ensure!(
-        managed || m.cases.iter().all(|c| c.unsigned),
-        "paid Tor qualification requires managed pools"
-    );
-    ensure!(
-        !managed || !outage_required,
-        "managed Tor outage is unsupported; use a separate keyless deployment"
-    );
-    Ok((managed, outage_required))
+    Ok((managed, inputs.outage))
 }
 fn qualification_scope(managed: bool, outage_qualified: bool) -> &'static str {
     if managed {
@@ -137,23 +116,14 @@ async fn supervise(state: &Path, m: &Manifest, allow: bool, prepare_only: bool) 
         Some(snapshot)
     };
     let policy = inputs.deployment.network.clone();
-    let endpoint = policy
-        .socks_endpoint
-        .as_ref()
-        .context("SOCKS endpoint missing")?;
-    ensure!(
-        endpoint.tcp().is_some(),
-        "owned Tor qualification requires a TCP SOCKS endpoint"
-    );
-    let socks: std::net::SocketAddr = endpoint
-        .to_string()
-        .parse()
-        .context("owned Tor qualification requires a literal SOCKS endpoint")?;
-    ensure!(
-        socks.ip().is_loopback(),
-        "owned Tor qualification requires a loopback SOCKS endpoint"
-    );
-    let ports: Vec<_> = inputs.deployment.servers.values().map(|s| s.listen.port()).collect();
+    let socks =
+        x402_treazury::qualification::contract::owned_socks(policy.socks_endpoint.as_ref())?;
+    let ports: Vec<_> = inputs
+        .deployment
+        .servers
+        .values()
+        .map(|s| s.listen.port())
+        .collect();
     let profile = confinement::profile(socks.port(), &ports)?;
     files::directory(&m.evidence_dir)
         .context("Tor evidence root must already exist and be owner-only")?;
@@ -325,7 +295,7 @@ async fn supervise(state: &Path, m: &Manifest, allow: bool, prepare_only: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::manifest::Scenario;
+    use crate::manifest::{Confinement, Scenario, TorMode};
     fn unsigned() -> Manifest {
         let mut m = crate::tests::manifest();
         m.start.pools.clear();

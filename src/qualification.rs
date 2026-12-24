@@ -34,10 +34,15 @@ use std::{
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
-pub(crate) const LIMIT: usize = 16 * 1024 * 1024;
+pub const LIMIT: usize = 16 * 1024 * 1024;
 static ACTIVE: OnceLock<Session> = OnceLock::new();
 
+pub mod contract;
+pub(crate) fn inputs() -> Option<&'static contract::QualificationInputs> {
+    ACTIVE.get().map(|session| &session.inputs)
+}
 struct Session {
+    inputs: contract::QualificationInputs,
     guard: Arc<Guard>,
     directory: PathBuf,
     files: std::collections::BTreeMap<String, String>,
@@ -287,10 +292,18 @@ fn install_mode(path: &Path, config: &Path, managed: bool) -> Result<()> {
     let guard = Guard::new(binding, managed)?;
     let db = connection(&guard.binding)?;
     let (manifest, pins) = session_authority(&db, &guard.binding, now()?)?;
+    let files: std::collections::BTreeMap<String, String> =
+        crate::config_io::decode_json(&pins["catalogs"]["files"])?;
+    let inputs = contract::QualificationInputs::from_binding(
+        &manifest,
+        managed,
+        files.contains_key("client.sb"),
+    )?;
     let session = Session {
+        inputs,
         guard: guard.clone(),
         directory: crate::config_io::decode_json(&pins["catalogs"]["directory"])?,
-        files: crate::config_io::decode_json(&pins["catalogs"]["files"])?,
+        files,
     };
     ensure!(
         config == session.directory.join("deployment.toml")

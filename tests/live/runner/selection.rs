@@ -38,11 +38,13 @@ pub struct Options {
 
 pub async fn write(options: Options) -> Result<Value> {
     let input = Manifest::load(&options.manifest).await?;
-    let config = x402_treazury::deployment::Deployment::show_config(&input.deployment).await?;
-    planner::build(&input, &config)?;
+    let deployment =
+        x402_treazury::deployment::Deployment::qualification_inputs(&input.deployment).await?;
+    planner::compile(&input, &deployment)?;
+    let config = deployment.inspection();
     let input_hash = files::hash(toml::to_string(&input)?);
-    let (selected, omitted) = select(&input, &config, &options)?;
-    let plan = planner::build(&selected, &config)?;
+    let (selected, omitted) = select(&input, config, &options)?;
+    let plan = planner::compile(&selected, &deployment)?;
     let bytes = toml::to_string_pretty(&selected)?;
     if bytes.len() > 4 * 1024 * 1024 {
         eprintln!("selected manifest exceeds 4194304 byte limit; no output published");
@@ -325,7 +327,7 @@ spec="https://must-not-fetch.invalid/openapi.json"
 spec="https://must-not-fetch.invalid/other.json"
 reliability_tags=["slow_pricing"]
 [servers.main]
-listen="127.0.0.1:0"
+listen="127.0.0.1:18481"
 sources=["api","other"]
 wallet="static_wallet"
 bearer_token_env="NEVER_READ_ME_EITHER"

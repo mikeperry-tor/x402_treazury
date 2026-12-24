@@ -247,6 +247,38 @@ pub(crate) fn validate_names<'a>(
     Ok(())
 }
 impl MetaConfig {
+    /// Map managed transport environment references to their required flag.
+    pub fn managed_transport_env(&self) -> Result<BTreeMap<&str, bool>> {
+        let treasury = self.treasury.as_ref().context("managed treasury missing")?;
+        let funding = self.funding.as_ref().context("managed funding missing")?;
+        Ok(Self::transport_env(treasury, funding))
+    }
+    pub(crate) fn transport_env<'a>(
+        treasury: &'a TreasuryConfig,
+        funding: &'a FundingConfig,
+    ) -> BTreeMap<&'a str, bool> {
+        let mut names = BTreeMap::new();
+        for name in [&treasury.indexer_url_env, &treasury.submission_url_env] {
+            if !name.is_empty() {
+                names.insert(name.as_str(), true);
+            }
+        }
+        names
+            .entry(funding.base_rpc_url_env.as_str())
+            .and_modify(|required| *required |= funding.base_rpc_url_env != "BASE_RPC_URL")
+            .or_insert(funding.base_rpc_url_env != "BASE_RPC_URL");
+        for name in funding
+            .base_rpc_fallback_url_envs
+            .iter()
+            .flatten()
+            .chain(funding.near_api_key_env.iter())
+            .chain(funding.near_user_session_env.iter())
+        {
+            names.insert(name.as_str(), true);
+        }
+        names
+    }
+
     /// Apply invocation-local network and relay overrides before deployment validation.
     pub fn parse_with_network(
         text: &str,
@@ -430,7 +462,7 @@ fn configure_metadata_payer(
     bootstrap: Option<&assignment::BootstrapPolicy>,
     wallets: &mut BTreeMap<String, PaidClient>,
 ) {
-    if crate::qualification::active() || catalog_evidence::collecting() {
+    if catalog_evidence::collecting() {
         return;
     }
     let Some(payer) = bootstrap.and_then(|policy| wallets.get(&policy.bootstrap_group)) else {
@@ -520,11 +552,29 @@ fn managed_wallet_policy(
     Ok(policy)
 }
 
+pub struct QualificationDeployment {
+    pub config: MetaConfig,
+    pub resolution: Resolution,
+    inspection: serde_json::Value,
+}
+impl QualificationDeployment {
+    pub fn inspection(&self) -> &serde_json::Value {
+        &self.inspection
+    }
+    pub fn into_parts(self) -> (MetaConfig, serde_json::Value) {
+        (self.config, self.inspection)
+    }
+}
+
 impl Deployment {
-    /// Return the deployment and the plan inputs from the same offline inspection.
-    pub async fn qualification_inputs(path: &Path) -> Result<(MetaConfig, serde_json::Value)> {
-        let (config, _, shown) = Self::inspect_config_with_network(path, None).await?;
-        Ok((config, shown))
+    pub async fn qualification_inputs(path: &Path) -> Result<QualificationDeployment> {
+        let (config, resolution, inspection) =
+            Self::inspect_config_with_network(path, None).await?;
+        Ok(QualificationDeployment {
+            config,
+            resolution,
+            inspection,
+        })
     }
 
     pub async fn show_config(path: &Path) -> Result<serde_json::Value> {
@@ -827,6 +877,13 @@ impl Deployment {
             None
         };
         let wallet_resolution = config.validate_capabilities(scoped_funding)?;
+        if let Some(inputs) = crate::qualification::inputs() {
+            crate::qualification::contract::QualificationContract::validate(
+                &config,
+                &wallet_resolution,
+                inputs,
+            )?;
+        }
         crate::network::install(config.network.clone())?;
         crate::discovery::policy::validate_registry_path(&config, path)?;
         // Validate every configured method/format locally before wallet state or I/O.
@@ -1291,12 +1348,11 @@ impl Deployment {
                     "managed Base configuration unavailable; correct configuration and restart",
                 ))
                 .with_unavailable_group(store.clone(), pool.clone());
-            if !crate::qualification::active()
-                && self
-                    .wallet_resolution
-                    .bootstrap
-                    .as_ref()
-                    .is_some_and(|policy| policy.deferred_groups.iter().any(|g| g == name))
+            if self
+                .wallet_resolution
+                .bootstrap
+                .as_ref()
+                .is_some_and(|policy| policy.deferred_groups.iter().any(|g| g == name))
             {
                 client.with_bootstrap_demand(store.clone(), pool)
             } else {
@@ -1308,9 +1364,7 @@ impl Deployment {
     }
 
     fn attach_bootstrap_wrappers(&self, wallets: &mut BTreeMap<String, PaidClient>) {
-        // Qualification retains named destination authority and reviewed allocations.
-        if !crate::qualification::active()
-            && let Some(policy) = &self.wallet_resolution.bootstrap
+        if let Some(policy) = &self.wallet_resolution.bootstrap
             && let Some(bootstrap) = wallets.get(&policy.bootstrap_group).cloned()
         {
             for name in &policy.deferred_groups {
@@ -1378,9 +1432,7 @@ impl Deployment {
                         && !bootstrap_obstructions.contains(name)
                 });
                 owner.configure_funding_discovery(funding_groups);
-                let bootstrap_policy = (!crate::qualification::active())
-                    .then(|| self.wallet_resolution.bootstrap.clone())
-                    .flatten();
+                let bootstrap_policy = self.wallet_resolution.bootstrap.clone();
                 owner.configure_bootstrap_policy(bootstrap_policy.clone());
                 ManagedRuntime::Treasury(Box::new(TreasuryRuntime {
                     direct,
@@ -1780,7 +1832,7 @@ impl Deployment {
             .wallet_resolution
             .bootstrap
             .as_ref()
-            .filter(|_| !crate::qualification::active() && !catalog_evidence::collecting());
+            .filter(|_| !catalog_evidence::collecting());
         validate_selected_cover(&self.wallet_resolution, bootstrap, &self.sources, &selected)?;
         self.selected = selected;
         self.conflicting_tools = conflicts;

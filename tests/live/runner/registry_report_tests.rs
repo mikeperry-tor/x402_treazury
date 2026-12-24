@@ -89,6 +89,7 @@ fn report_prepared_fixture(managed: bool) -> (Fixture, Registry, Value) {
     f.manifest.evidence_dir = f._dir.path().join("evidence");
     if !managed {
         f.manifest.start.pools.clear();
+        f.pins.resolved_config = crate::tests::planner_scenario("unsigned").1;
         f.manifest.phases[0].pools.clear();
         f.manifest.phases[0].scenario = crate::manifest::Scenario::Unsigned {};
         f.manifest.cases[0].unsigned = true;
