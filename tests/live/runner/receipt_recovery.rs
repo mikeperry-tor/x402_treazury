@@ -50,7 +50,7 @@ impl ArchivedBaseSettings {
 struct Task {
     version: u32,
     policy: NetworkPolicy,
-    urls: Vec<String>,
+    rpc_digest: String,
 
     snapshot: Value,
     candidates: Vec<Candidate>,
@@ -89,10 +89,27 @@ fn select(report: &Value, snapshot: &Value) -> Result<Vec<Candidate>> {
     );
     Ok(candidates)
 }
-fn identities(task: &Task) -> Result<tor::audit::Identities> {
+// Only the confined child receives this packet. A fresh private nonce keeps
+// the public digest from serving as a verifier for guessed endpoint tokens.
+fn rpc_input(urls: &[String]) -> Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(&(uuid::Uuid::new_v4().to_string(), urls))?;
+    ensure!(bytes.len() <= files::DOCUMENT_BYTES, "RPC input exceeds the 16 MiB document limit");
+    Ok(bytes)
+}
+
+fn read_rpc_input(input: impl std::io::Read, digest: &str) -> Result<Vec<String>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    input.take(files::DOCUMENT_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= files::DOCUMENT_BYTES, "RPC input exceeds the 16 MiB document limit");
+    ensure!(files::hash(&bytes) == digest, "receipt RPC input mismatch");
+    let (_, urls): (String, Vec<String>) = x402_treazury::config_io::parse_json(&bytes)?;
+    Ok(urls)
+}
+
+fn identities(task: &Task, urls: &[String]) -> Result<tor::audit::Identities> {
     let context = NetworkContext::new(task.policy.clone())?;
-    let targets: std::collections::BTreeSet<String> = task
-        .urls
+    let targets: std::collections::BTreeSet<String> = urls
         .iter()
         .map(|url| {
             let url = reqwest::Url::parse(url)?;
@@ -126,17 +143,22 @@ fn identities(task: &Task) -> Result<tor::audit::Identities> {
 }
 /// Hidden subprocess entry point: receives public journal facts, no wallet key or registry handle.
 pub async fn observe(path: &Path, digest: &str) -> Result<u8> {
+    observe_with_input(path, digest, std::io::stdin()).await
+}
+
+async fn observe_with_input(path: &Path, digest: &str, input: impl std::io::Read) -> Result<u8> {
     let bytes = files::read_private(path)?;
     ensure!(files::hash(&bytes) == digest, "receipt task hash mismatch");
     let task: Task = x402_treazury::config_io::parse_json(&bytes)?;
     ensure!(
-        task.version == 1 && task.candidates.len() <= 10000,
+        task.version == 2 && task.candidates.len() <= 10000,
         "invalid receipt task version or 10000-candidate limit exceeded"
     );
     ensure!(
         task.policy.mode == network::Mode::Tor,
         "receipt observer requires Tor"
     );
+    let urls = read_rpc_input(input, &task.rpc_digest)?;
     let expected = task
         .candidates
         .iter()
@@ -152,7 +174,7 @@ pub async fn observe(path: &Path, digest: &str) -> Result<u8> {
         Ok(())
     })?;
     network::install(task.policy)?;
-    let rpc = BaseRpc::with_fallbacks(&task.urls)?;
+    let rpc = BaseRpc::with_fallbacks(&urls)?;
     let mut results = Vec::new();
     for (index, expected) in expected.iter().enumerate() {
         eprintln!(
@@ -241,6 +263,32 @@ fn validate_results(
     Ok(result)
 }
 
+fn publish_task(evidence: &Path, runner: &Path, run: &str, snapshot_hash: &str,
+    task: &Task, expected: &tor::audit::Identities) -> Result<(String, [String; 5])> {
+    let bytes = serde_json::to_vec(&task)?;
+    let digest = files::hash(&bytes);
+    let task_path = evidence.join("task.json");
+    files::publish(&task_path, &bytes)?;
+    files::publish(
+        &evidence.join("identities.json"),
+        &serde_json::to_vec_pretty(&expected)?,
+    )?;
+    files::publish(
+        &evidence.join("observer.json"),
+        &serde_json::to_vec_pretty(
+            &json!({"version":1,"run":run,"binary_sha256":files::hash_file(runner)?,"catalog_snapshot_sha256":snapshot_hash,"task_sha256":digest,"read_only":true}),
+        )?,
+    )?;
+    let args = [
+                "observe-receipts".into(),
+                "--task".into(),
+                task_path.to_str().context("task path must be UTF8")?.into(),
+                "--digest".into(),
+                digest.clone(),
+            ];
+    Ok((digest, args))
+}
+
 pub async fn reconcile(state: &Path, run: &str, evidence: &Path) -> Result<u8> {
     let signals = StopSignals::install()?;
     let registry = Registry::open(state, false)?;
@@ -262,10 +310,12 @@ pub async fn reconcile(state: &Path, run: &str, evidence: &Path) -> Result<u8> {
         println!("No unverified successful seller receipts to observe; no requests sent");
         return Ok(0);
     }
+    let urls = funding.base_rpc_urls(|name| std::env::var(name).ok())?;
+    let input = rpc_input(&urls)?;
     let task = Task {
-        version: 1,
+        version: 2,
         policy: config.network,
-        urls: funding.base_rpc_urls(|name| std::env::var(name).ok())?,
+        rpc_digest: files::hash(&input),
 
         snapshot,
         candidates,
@@ -274,24 +324,11 @@ pub async fn reconcile(state: &Path, run: &str, evidence: &Path) -> Result<u8> {
         task.policy.mode == network::Mode::Tor,
         "receipt recovery requires Tor policy"
     );
-    let expected = identities(&task)?;
+    let expected = identities(&task, &urls)?;
     files::create_dir(evidence)?;
     let evidence = evidence.canonicalize()?;
-    let bytes = serde_json::to_vec(&task)?;
-    let digest = files::hash(&bytes);
-    let task_path = evidence.join("task.json");
-    files::publish(&task_path, &bytes)?;
-    files::publish(
-        &evidence.join("identities.json"),
-        &serde_json::to_vec_pretty(&expected)?,
-    )?;
     let runner = std::env::current_exe()?.canonicalize()?;
-    files::publish(
-        &evidence.join("observer.json"),
-        &serde_json::to_vec_pretty(
-            &json!({"version":1,"run":run,"binary_sha256":files::hash_file(&runner)?,"catalog_snapshot_sha256":catalogs.files["snapshot.json"],"task_sha256":digest,"read_only":true}),
-        )?,
-    )?;
+    let (digest, args) = publish_task(&evidence, &runner, run, &catalogs.files["snapshot.json"], &task, &expected)?;
     let profile = tor::confinement::profile(
         task.policy
             .socks_endpoint
@@ -320,13 +357,7 @@ pub async fn reconcile(state: &Path, run: &str, evidence: &Path) -> Result<u8> {
     let outcome = async {
         let child = Process::launch_confined(
             &runner,
-            &[
-                "observe-receipts".into(),
-                "--task".into(),
-                task_path.to_str().context("task path must be UTF8")?.into(),
-                "--digest".into(),
-                digest.clone(),
-            ],
+            &args,
             &BTreeMap::new(),
             &evidence,
             files::DOCUMENT_BYTES,
@@ -334,7 +365,8 @@ pub async fn reconcile(state: &Path, run: &str, evidence: &Path) -> Result<u8> {
             (&signals.stop,None),
         )?;
         let result = child
-            .wait(
+            .wait_with_input(
+                &input,
                 Duration::from_secs(900),
                 Duration::from_secs(10),
                 signals.stop.clone(),
@@ -404,6 +436,70 @@ mod tests {
             Some(x402_treazury::config_io::ParseError::Json(1))
         ));
         assert!(!format!("{error:?} {}", x402_treazury::terminal_error(&error)).contains("PRIVATE_VALUE"));
+    }
+
+    #[test]
+    fn private_rpc_packet_binds_order_and_paths_without_saving_credentials() {
+        let urls = vec!["https://a.example/PATH_MARKER?token=QUERY_MARKER".to_owned(),
+                        "https://b.example/".to_owned()];
+        let bytes = rpc_input(&urls).unwrap();
+        let task = Task { version: 2, policy: NetworkPolicy::default(), rpc_digest: files::hash(&bytes),
+                          candidates: vec![], snapshot: Value::Null };
+        let public = serde_json::to_string(&task).unwrap();
+        assert!(!public.contains("MARKER") && !public.contains("https://"));
+        assert_ne!(rpc_input(&urls).unwrap(), bytes);
+        assert_eq!(read_rpc_input(bytes.as_slice(), &task.rpc_digest).unwrap(), urls);
+        let mut wrong = bytes;
+        let start = wrong.iter().position(|byte| *byte == b'?').unwrap();
+        wrong[start - 1] = b'X';
+        let error = read_rpc_input(wrong.as_slice(), &task.rpc_digest).unwrap_err();
+        assert!(!format!("{error:#}").contains("MARKER"));
+        assert!(read_rpc_input(&[][..], &task.rpc_digest).is_err());
+    }
+
+    #[tokio::test]
+    async fn rpc_evidence_excludes_secrets_on_launch_and_observer_failure() -> Result<()> {
+        let urls = vec!["https://rpc.example/PATH_MARKER?key=QUERY_MARKER".to_owned()];
+        let input = rpc_input(&urls)?;
+        let (report, snapshot) = fixture();
+        let task = Task { version: 2, policy: NetworkPolicy::default(), rpc_digest: files::hash(&input),
+                          candidates: select(&report,&snapshot)?, snapshot };
+        let expected = identities(&task, &urls)?;
+        assert_eq!(expected.len(), 1);
+        let payer = expected.values().next().unwrap();
+        assert_eq!(payer.targets, ["rpc.example:443".to_owned()].into());
+        assert_eq!(payer.kind, "evm");
+        let other = rpc_input(&["https://wrong.example/PATH_MARKER?token=QUERY_MARKER".into()])?;
+        assert!(read_rpc_input(other.as_slice(),&task.rpc_digest).is_err());
+        let mut confined = task;
+        confined.policy.mode = network::Mode::Tor;
+        for exit in [None, Some(1), Some(0)] {
+            let dir = tempfile::tempdir()?;
+            let root = &dir.path().join("private"); files::create_dir(root)?;
+            let (_, args) = publish_task(root, Path::new("/bin/sh"), "fixture", "snapshot", &confined, &expected)?;
+            assert!(args.iter().all(|s| !s.contains("MARKER")));
+            let error = observe_with_input(Path::new(&args[2]), &args[4], other.as_slice()).await.unwrap_err();
+            assert_eq!(error.to_string(), "receipt RPC input mismatch");
+            assert!(!x402_treazury::terminal_error(&error).contains("MARKER"));
+            let stop = tokio_util::sync::CancellationToken::new();
+            let binary = if exit.is_none() { root.join("missing") } else { "/bin/sh".into() };
+            let child = Process::launch(&binary, &["-c".into(), format!("cat >/dev/null && exit {}", exit.unwrap_or(1))],
+                &BTreeMap::new(), root, 1024, (&stop,None));
+            match child {
+                Ok(child) => {
+                    let evidence = child.wait_with_input(&input,Duration::from_secs(5),Duration::from_secs(1),stop).await?;
+                    assert_eq!(evidence.exit_code,exit);
+                    files::publish(&root.join("observer.stdout"), &evidence.stdout.bytes)?;
+                    files::publish(&root.join("observer.stderr"), &evidence.stderr.bytes)?;
+                    files::publish(&root.join("observer.process.json"), &serde_json::to_vec(&evidence)?)?;
+                }
+                Err(error) => assert!(exit.is_none() && !format!("{error:#}").contains("MARKER")),
+            }
+            for entry in std::fs::read_dir(root)? {
+                assert!(!std::fs::read_to_string(entry?.path())?.contains("MARKER"));
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -508,9 +604,9 @@ mod tests {
     fn recovered_proofs_must_match_task_and_journal_in_full() {
         let (report, snapshot) = fixture();
         let task = Task {
-            version: 1,
+            version: 2,
             policy: NetworkPolicy::default(),
-            urls: vec![],
+            rpc_digest: String::new(),
 
             candidates: select(&report, &snapshot).unwrap(),
             snapshot,

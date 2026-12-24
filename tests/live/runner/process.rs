@@ -275,8 +275,34 @@ impl Process {
         cleanup: Duration,
         stop: CancellationToken,
     ) -> Result<Evidence> {
-        self.wait_until(Instant::now() + timeout, cleanup, stop).await
+        self.wait_until(Instant::now() + timeout, cleanup, stop)
+            .await
     }
+    pub async fn wait_with_input(
+        mut self,
+        input: &[u8],
+        timeout: Duration,
+        cleanup: Duration,
+        stop: CancellationToken,
+    ) -> Result<Evidence> {
+        use tokio::io::AsyncWriteExt;
+        let deadline = Instant::now() + timeout;
+        let mut pipe = self.stdin.take().context("observer input pipe missing")?;
+        let sent = tokio::select! {
+            biased;
+            _ = self.fault.cancelled() => Err(anyhow::anyhow!("observer output failure")),
+            _ = stop.cancelled() => Err(anyhow::anyhow!("observer cancelled")),
+            _ = tokio::time::sleep_until(deadline) => Err(anyhow::anyhow!("observer deadline reached")),
+            result = pipe.write_all(input) => result.context("observer input failed"),
+        };
+        drop(pipe);
+        if let Err(error) = sent {
+            self.shutdown("input_failure", cleanup).await?;
+            return Err(error);
+        }
+        self.wait_until(deadline, cleanup, stop).await
+    }
+
     pub async fn wait_until(
         mut self,
         deadline: Instant,
@@ -498,6 +524,65 @@ mod tests {
             assert!(!dir.path().join("unexpected").exists());
         }
     }
+    #[tokio::test]
+    async fn private_input_closes_at_eof_and_cancellation_reaps_a_blocked_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        for cancel in [false, true] {
+            let stop = CancellationToken::new();
+            let child = Process::launch(
+                Path::new("/bin/sh"),
+                &[
+                    "-c".into(),
+                    if cancel {
+                        "exec sleep 30"
+                    } else {
+                        "cat >/dev/null"
+                    }
+                    .into(),
+                ],
+                &BTreeMap::new(),
+                dir.path(),
+                1024,
+                (&stop, None),
+            )
+            .unwrap();
+            let pid = child.pid();
+            let input = vec![b'x'; 4 * 1024 * 1024];
+            let wait = child.wait_with_input(
+                &input,
+                Duration::from_secs(5),
+                Duration::from_secs(1),
+                stop.clone(),
+            );
+            tokio::pin!(wait);
+            if cancel {
+                tokio::select! {
+                    _ = &mut wait => panic!("non-reading child accepted all input"),
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => stop.cancel(),
+                }
+            }
+            let result = wait.await;
+            if cancel {
+                assert!(result.is_err());
+                #[cfg(unix)]
+                {
+                    // The child must already have been reaped by the supervisor.
+                    assert_eq!(
+                        unsafe { libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG) },
+                        -1
+                    );
+                    assert_eq!(
+                        std::io::Error::last_os_error().raw_os_error(),
+                        Some(libc::ECHILD)
+                    );
+                }
+            } else {
+                let evidence = result.unwrap();
+                assert!(evidence.completed_in_time());
+                assert!(evidence.stdout.bytes.is_empty() && evidence.stderr.bytes.is_empty());
+            }
+        }
+    }
     #[test]
     fn cleanup_diagnostics_include_metadata_without_child_prose() {
         let output = Output {
@@ -535,13 +620,21 @@ mod tests {
     async fn late_wait_does_not_restart_the_inspection_budget() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let stop = CancellationToken::new();
-        let mut child = Process::launch(Path::new("/bin/sh"), &["-c".into(), "exit 0".into()],
-            &BTreeMap::new(), dir.path(), 128, (&stop, None))?;
+        let mut child = Process::launch(
+            Path::new("/bin/sh"),
+            &["-c".into(), "exit 0".into()],
+            &BTreeMap::new(),
+            dir.path(),
+            128,
+            (&stop, None),
+        )?;
         let deadline = Instant::now();
         while !child.exited()? {
             tokio::task::yield_now().await;
         }
-        let evidence = child.wait_until(deadline, Duration::from_secs(2), stop).await?;
+        let evidence = child
+            .wait_until(deadline, Duration::from_secs(2), stop)
+            .await?;
         assert!(evidence.success);
         assert_eq!(evidence.reason, "deadline");
         assert!(!evidence.completed_in_time());
