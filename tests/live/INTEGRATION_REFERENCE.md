@@ -67,6 +67,10 @@ value = false
   unambiguous JSON body (deduplicating identical copies across structured
   content and text blocks); multiple distinct JSON bodies or unsupported
   content yield `manual_review_required`.
+- Plain text remains available for text checks. If a complete JSON document
+  in a text block has duplicate keys, lossy numbers, or invalid scalar values,
+  the case assessment is `invalid`. This blocks dependent phases even without
+  declared assertions. MCP delivery and settlement records remain unchanged.
 - Any JSON object containing boolean `isError: true` anywhere in the parsed
   tree is a semantic failure even when outer MCP succeeded (`error` fields have
   no automatic failure rule).
@@ -76,6 +80,12 @@ value = false
 - Bounds: at most 32 checks per case (4,096 serialized bytes each), 1,000 MCP
   blocks, 100,000 JSON nodes, and 64 nesting levels. Exceeding a bound marks
   the case unassessed with the limit category rather than clipping.
+
+A phase listed in `depends_on` must pass its scenario checks before the
+runner reserves a dependent batch. Each concurrency batch needs overlapping
+MCP and application intervals. For reliability, only samples in the
+prerequisite phase need to pass. Later samples can depend on earlier ones.
+Rotation and lifecycle phases require a passing report.
 
 The manifest records `phases[].required` and `catalog.record_live_discovery`
 as metadata. Setting `required = false` leaves the phase in the overall
@@ -279,16 +289,30 @@ independent reserve-slot generations, `ACTIVE`, `READY`, `RETAINED`, and
 order, and SHA-256 digests of exact encrypted prepared records (no keys, signed
 bytes, quotes, or upstream prose).
 
+- Each rotation round requires a fresh pool observation in its registered
+  session before the round starts. A promotion must follow that start.
 - **Natural `READY` consumption:** Stops depletion when a payment journal
   consumes the captured `READY` reserve slot (recording exact slot and
   generation), marking unused suffix cases `SKIPPED_TARGET_REACHED`.
-- **Two-round lifecycle and restart:** Round 1 depletes `test_pool` ->
-  consumes `READY` -> observes queued refill -> gracefully restarts
-  `x402_treazury` while keeping Tor running (verifying exact
-  `prepared_record_sha256` continuity across pre-restart, drained, and
-  post-restart snapshots) -> dispatches service calls from both pools while
-  refill is pending -> verifies independent Base credit and Zcash confirmation.
-  Round 2 repeats without restarting.
+- **Two-round lifecycle and restart.** Round 1 depletes `test_pool` until a
+  payment consumes a `READY` reserve. The runner dispatches service calls
+  for the selected cases before checking for the restart checkpoint.
+  At that checkpoint, it gracefully restarts `x402_treazury` while keeping
+  Tor running. If the selected replacement has a prepared record, the
+  runner checks its `prepared_record_sha256` across the checkpoint, drain,
+  and reopening. It then verifies independent Base credit and Zcash
+  confirmation. After refill readiness, the runner refreshes settlement
+  and waits for canonical debit evidence for successful paid calls in
+  round 1 within the same phase deadline. It checks the round 1 report
+  before taking the round 2 observation. Round 2 has no restart.
+- Promotion advances the consumed slot's generation by one even if the
+  slot remains vacant. Both generations must be nonnegative integers in
+  the Store's signed 64-bit range. The report keeps the
+  promotion snapshot and uses the first allocation it observes at promotion,
+  during service, or at the restart checkpoint. It checks the promoted payer,
+  slot, reserve generation, replacement wallet, funding job, recipient, and
+  operation through readiness. Evidence first seen at readiness cannot
+  establish continuity and leaves the round incomplete.
 - Service during refill requires both observations to record
   `timed_out` as false. Missing or malformed timeout evidence leaves the
   observation incomplete. Source status and provider outcome must be

@@ -390,15 +390,41 @@ async fn execute(
             continue;
         };
         if !m.start.pools.is_empty() && !phase.depends_on.is_empty() {
-            bootstrap::wait_evidence(
+            let outcome = bootstrap::wait_evidence(
                 registry,
                 m,
-                Some(phase),
+                bootstrap::WaitScope::Dependencies(phase),
                 child.running()?,
                 phase_deadline,
                 stop,
             )
             .await?;
+            if matches!(outcome, bootstrap::WaitOutcome::DependencyDeadline)
+                || Instant::now() >= phase_deadline
+            {
+                let process = child.running()?;
+                ensure!(
+                    Instant::now() < deadline
+                        && !stop.is_cancelled()
+                        && !process.fault.is_cancelled()
+                        && !process.exited()?,
+                    "execution ended while awaiting prerequisite evidence"
+                );
+                eprintln!(
+                    "phase {} skipped because its deadline passed while checking prerequisites",
+                    phase.id
+                );
+                continue;
+            }
+        }
+        // Refuse a dependent phase before starting rotation or stopping Tor.
+        // Reservation still checks the evidence for each batch.
+        if !phase.depends_on.is_empty() && !registry.dependencies_ready(&m.run_id, &phase.id)? {
+            eprintln!(
+                "phase {} skipped because prerequisites have not passed",
+                phase.id
+            );
+            continue;
         }
         prepare_outage(
             registry,
@@ -428,7 +454,15 @@ async fn execute(
         }
     }
     if !m.start.pools.is_empty() {
-        bootstrap::wait_evidence(registry, m, None, child.running()?, deadline, stop).await?;
+        bootstrap::wait_evidence(
+            registry,
+            m,
+            bootstrap::WaitScope::All,
+            child.running()?,
+            deadline,
+            stop,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -821,9 +855,6 @@ async fn prepare_outage(
             m.start.pools.is_empty(),
             "refusing Tor outage while a managed application is running; use a separate keyless deployment"
         );
-        registry
-            .dependencies_ready(&m.run_id, &phase.id)
-            .context("outage prerequisites failed; refusing planned Tor shutdown")?;
         let warm = registry.response(&m.run_id, warm_case)?;
         ensure!(
             warm["result"]["isError"] != true,

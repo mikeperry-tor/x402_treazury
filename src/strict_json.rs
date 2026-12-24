@@ -13,6 +13,17 @@ pub(crate) fn from_str<'a, T: Deserialize<'a>>(text: &'a str) -> Result<T> {
     from_slice(text.as_bytes())
 }
 
+/// Plain text is allowed only when the entire input fails JSON framing.
+/// After framing, a rejected field or value invalidates the evidence.
+pub fn provider_json(text: &str) -> Result<Option<Value>> {
+    let document = match Document::parse(text.as_bytes(), Numbers::Exact) {
+        Ok(document) => document,
+        Err(error) if error.is_syntax() || error.is_eof() => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    document.decode().map(Some)
+}
+
 /// For consumers decoding opaque subtrees as RawValue instead of Value.
 pub(crate) fn raw<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T> {
     Document::parse(bytes, Numbers::Raw)?.decode()

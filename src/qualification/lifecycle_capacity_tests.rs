@@ -210,7 +210,7 @@ fn capacity_group_claim_and_inventory_rejections_keep_exact_errors() {
 }
 
 #[test]
-fn capacity_preserves_unrelated_claims_and_existing_generation_option_semantics() {
+fn capacity_preserves_unrelated_claims() {
     let (mut before, mut after) = capacity_fixture();
     let other = json!({"slot":"large","enabled":false,"generation":7,"wallet_id":null,"destination_ready":false});
     after["pools"][0]["reserve_claims"]
@@ -237,16 +237,37 @@ fn capacity_preserves_unrelated_claims_and_existing_generation_option_semantics(
             .to_string(),
         "unrelated reserve changed during measured consumption"
     );
-    let (mut before, mut after) = capacity_fixture();
-    after["pools"][0]["reserve_claims"][0]["generation"] = Value::Null;
-    for generation in [Value::Null, json!(u64::MAX)] {
-        before["pools"][0]["reserve_claims"][0]["generation"] = generation;
-        // Preserve the existing None == None comparison; this refactor does
-        // not tighten schema acceptance.
-        assert_eq!(
-            consumed_reserve(&before, &after, "p").unwrap(),
-            Some("replacement".into())
-        );
+}
+
+#[test]
+fn capacity_requires_a_proven_generation_advance() {
+    for (mut before, mut after) in [capacity_fixture(), capacity_vacant()] {
+        for state in [&mut before, &mut after] {
+            state["pools"][0]["reserve_claims"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("generation");
+        }
+        assert!(consumed_reserve(&before, &after, "p").is_err());
+        for (generation, replacement) in [
+            (Value::Null, Value::Null),
+            (json!("4"), json!("5")),
+            (json!(-1), json!(0)),
+            (json!(u64::MAX), Value::Null),
+            (json!(i64::MAX), json!(1u64 << 63)),
+        ] {
+            before["pools"][0]["reserve_claims"][0]["generation"] = generation;
+            after["pools"][0]["reserve_claims"][0]["generation"] = replacement;
+            assert_eq!(
+                consumed_reserve(&before, &after, "p")
+                    .unwrap_err()
+                    .to_string(),
+                "replacement claim generation mismatch"
+            );
+        }
+        before["pools"][0]["reserve_claims"][0]["generation"] = json!(i64::MAX - 1);
+        after["pools"][0]["reserve_claims"][0]["generation"] = json!(i64::MAX);
+        consumed_reserve(&before, &after, "p").unwrap();
     }
 }
 

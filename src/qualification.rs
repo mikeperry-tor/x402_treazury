@@ -1,6 +1,7 @@
 //! Opt-in keyless qualification admission and private structured events.
 //! The parent owns the registry lock. This child may only claim an already
 //! dispatched case, once, and append its application observations.
+pub use crate::strict_json::provider_json;
 mod balance;
 pub(crate) use balance::{conservative_balance, observed_balance};
 mod observation;

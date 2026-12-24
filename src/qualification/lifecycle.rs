@@ -109,9 +109,13 @@ fn consumed_claim(old: &Value, new: &Value, payer: &Value) -> Result<Value> {
     let replacement_claim = new_claims
         .get(slot)
         .context("consumed reserve slot disappeared")?;
+    let next = claim["generation"]
+        .as_i64()
+        .filter(|g| *g >= 0)
+        .and_then(|g| g.checked_add(1))
+        .context("replacement claim generation mismatch")?;
     ensure!(
-        claim["generation"].as_u64().and_then(|g| g.checked_add(1))
-            == replacement_claim["generation"].as_u64()
+        replacement_claim["generation"].as_i64() == Some(next)
             && replacement_claim["enabled"] == true,
         "replacement claim generation mismatch"
     );

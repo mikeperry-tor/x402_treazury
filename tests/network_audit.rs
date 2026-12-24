@@ -130,6 +130,7 @@ fn private_storage_and_untrusted_decoders_are_centralized() {
             relative.to_str(),
             Some(
                 "tests/live/runner/execution_mcp.rs"
+                    | "tests/live/runner/semantics.rs"
                     | "src/payment/challenge.rs"
                     | "src/payment/lifetime.rs"
                     | "src/payment/diagnostics.rs"

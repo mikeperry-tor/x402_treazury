@@ -29,11 +29,14 @@ enum Failure {
     Finish,
     Restart,
     CancelRestart,
+    RoundSettlement,
     FinalReadiness,
     Settlement,
     BeforeDispatchStop,
     BeforeDispatchFault,
     Dependency,
+    Unqualified,
+    MissingReceipt,
     Reservation,
 }
 struct Observations {
@@ -43,11 +46,15 @@ struct Observations {
     finished: Vec<usize>,
     restarted: bool,
     reopened_pid: Option<u32>,
+    round_checked: bool,
     final_checked: bool,
 }
 tokio::task_local! { static OBSERVATIONS: RefCell<Observations>; }
 pub(super) fn active() -> bool {
-    OBSERVATIONS.try_with(|_| ()).is_ok()
+    // The missing-receipt fixture uses real settlement waits and deadlines.
+    OBSERVATIONS
+        .try_with(|s| s.borrow().failure != Failure::MissingReceipt)
+        .unwrap_or(false)
 }
 fn observe<T>(f: impl FnOnce(&mut Observations) -> Result<T>) -> Result<T> {
     OBSERVATIONS.with(|state| f(&mut state.borrow_mut()))
@@ -76,6 +83,10 @@ pub(super) fn start_round(
         );
         if round > 0 {
             assert!(s.restarted);
+            assert!(
+                s.round_checked,
+                "previous settlement must precede next baseline"
+            );
         }
         Ok(())
     })
@@ -104,12 +115,25 @@ pub(super) fn finish_round(round: usize, child: &mut Process, deadline: Instant)
     })
 }
 pub(super) fn readiness(
-    phase: Option<&Phase>,
-    _child: &mut Process,
+    scope: bootstrap::WaitScope<'_>,
+    child: &mut Process,
     deadline: Instant,
 ) -> Result<()> {
     observe(|s| {
-        if let Some(phase) = phase {
+        if let bootstrap::WaitScope::Round(round) = scope {
+            assert_eq!(round.depletion_cases, ["d0"]);
+            assert_eq!(round.service_cases, ["s0"]);
+            assert_eq!(s.finished, [0]);
+            assert_eq!(s.phase_deadline, Some(deadline));
+            assert_eq!(s.reopened_pid, Some(child.pid()));
+            s.round_checked = true;
+            ensure!(
+                s.failure != Failure::RoundSettlement,
+                "fixture round settlement failed"
+            );
+            return Ok(());
+        }
+        if let bootstrap::WaitScope::Dependencies(phase) = scope {
             assert_eq!(phase.depends_on, ["prerequisite"]);
             assert!(
                 s.phase_deadline.is_none(),
@@ -119,11 +143,15 @@ pub(super) fn readiness(
                 s.failure != Failure::Dependency,
                 "fixture managed prerequisite readiness failed"
             );
-            assert_eq!(s.failure, Failure::Reservation);
+            assert_eq!(s.failure, Failure::Unqualified);
             return Ok(());
         }
         assert_eq!(deadline, s.run_deadline);
-        assert_eq!(s.finished, [0, 1]);
+        if s.failure == Failure::Unqualified {
+            assert!(s.phase_deadline.is_none() && !s.restarted && s.finished.is_empty());
+        } else {
+            assert_eq!(s.finished, [0, 1]);
+        }
         s.final_checked = true;
         ensure!(
             s.failure != Failure::FinalReadiness,
@@ -257,7 +285,7 @@ impl Fixture {
             m.cases.truncate(2);
             m.limits.new_funding_jobs = 1;
         }
-        if failure == Failure::Dependency {
+        if matches!(failure, Failure::Dependency | Failure::Unqualified | Failure::MissingReceipt) {
             let mut prerequisite = m.cases[0].clone();
             prerequisite.id = "prerequisite".into();
             m.cases.push(prerequisite);
@@ -272,6 +300,21 @@ impl Fixture {
             closed.id = "closed".into();
             closed.not_after = now().unwrap() as u64 - 1;
             m.windows.push(closed);
+            if failure == Failure::MissingReceipt {
+                m.phases[0].window = "now".into();
+                m.limits.phase_seconds = 1;
+                m.limits.call_seconds = 1;
+            }
+            if matches!(failure, Failure::Unqualified | Failure::MissingReceipt) {
+                let mut independent = m.phases[0].clone();
+                independent.id = "independent".into();
+                independent.window = "now".into();
+                independent.cases = vec!["later".into()];
+                m.phases.push(independent);
+                let mut later = m.cases[0].clone();
+                later.id = "later".into();
+                m.cases.push(later);
+            }
         }
         let resolved = json!({"servers":{"main":{"listen":"127.0.0.1:8765","provider_management_local":false,"provider_management_remote":false,"raw_url_calls":false}},"sources":{},"resolved_wallets":{"pool":{"mode":"zcash_rotation","max_api_payment_usdc":"0.02"}},"wallet_bindings":{"main":{"api":{"wallet":"pool"}}},"treasury":{"id":treasury},"funding":{"confidentiality":"public","auto_fund":true},"network":{"mode":"direct"}});
         files::create_dir(&m.evidence_dir).unwrap();
@@ -394,16 +437,28 @@ async fn endpoint(
                 }
                 assert!(!calls.iter().any(|prior| prior == id));
                 let session: String = db.query_row("SELECT json_extract(detail,'$.session') FROM events WHERE kind='application_session' ORDER BY seq DESC LIMIT 1", [], |r| r.get(0)).unwrap();
-                for (kind, detail) in [
-                    (
-                        "application_claim",
-                        json!({"case":id,"session":session,"mode":"managed","server":"main","source":"api","tool":"api_read","started_micros":1}),
-                    ),
-                    (
-                        "application_finished",
-                        json!({"case":id,"session":session,"is_error":false,"finished_micros":2}),
-                    ),
-                ] {
+                let mut events = vec![(
+                    "application_claim",
+                    json!({"case":id,"session":session,"mode":"managed","server":"main","source":"api","tool":"api_read","started_micros":1}),
+                )];
+                if id == "prerequisite" {
+                    events.push(("application_payment", json!({
+                        "case":id,"session":session,"stage":"signed_admission_pending",
+                        "admission_evidence_version":2,"ownership_evidence_version":1,
+                        "payer_role":"ACTIVE","reserve_slot":null,"claim_generation":null,
+                        "balance_evidence":{"schema_version":3,"estimate_atomic":null},
+                        "amount":"1","attempt_id":"attempt","pool":"pool","wallet":"w","generation":0
+                    })));
+                    events.push(("application_receipt", json!({
+                        "case":id,"session":session,"attempt_id":"attempt",
+                        "receipt":{"classification":"missing","http_status":200}
+                    })));
+                }
+                events.push((
+                    "application_finished",
+                    json!({"case":id,"session":session,"is_error":false,"finished_micros":2}),
+                ));
+                for (kind, detail) in events {
                     db.execute(
                         "INSERT INTO events(run,kind,detail,at) VALUES(?1,?2,?3,?4)",
                         rusqlite::params![state.run, kind, detail.to_string(), now().unwrap()],
@@ -479,12 +534,23 @@ async fn lifecycle_rounds_use_real_reservations_completion_and_child_restart() {
     run_fixture(Failure::None).await;
 }
 #[tokio::test]
+async fn unqualified_dependency_skips_lifecycle_but_runs_independent_phase() {
+    run_fixture(Failure::Unqualified).await;
+}
+
+#[tokio::test]
+async fn missing_receipt_skips_only_the_dependent_phase_and_keeps_final_observation() {
+    run_fixture(Failure::MissingReceipt).await;
+}
+
+#[tokio::test]
 async fn lifecycle_failures_retain_accepted_work_and_prevent_later_requests() {
     for failure in [
         Failure::AfterCase,
         Failure::Finish,
         Failure::Restart,
         Failure::CancelRestart,
+        Failure::RoundSettlement,
         Failure::FinalReadiness,
         Failure::Settlement,
         Failure::BeforeDispatchStop,
@@ -512,7 +578,12 @@ async fn run_fixture(failure: Failure) {
     };
     let mut application = session::Application::start(launcher, &f.registry, &f.manifest).unwrap();
     let stop = CancellationToken::new();
-    let deadline = Instant::now() + Duration::from_secs(25);
+    let seconds = if failure == Failure::MissingReceipt {
+        4
+    } else {
+        25
+    };
+    let deadline = Instant::now() + Duration::from_secs(seconds);
     let observations = RefCell::new(Observations {
         failure,
         phase_deadline: None,
@@ -520,6 +591,7 @@ async fn run_fixture(failure: Failure) {
         finished: Vec::new(),
         restarted: false,
         reopened_pid: None,
+        round_checked: false,
         final_checked: false,
     });
     OBSERVATIONS
@@ -536,15 +608,28 @@ async fn run_fixture(failure: Failure) {
             .await;
             assert_eq!(
                 result.is_ok(),
-                failure == Failure::None,
+                matches!(failure, Failure::None | Failure::Unqualified),
                 "{failure:?}: {result:?}"
             );
-            if let Err(error) = result {
+            if failure == Failure::MissingReceipt {
+                assert_eq!(*calls.lock().unwrap(), ["prerequisite", "later"]);
+                assert!(
+                    Instant::now() >= deadline,
+                    "final observation stopped early"
+                );
+                assert!(
+                    f.registry
+                        .verified_debits(&f.manifest.run_id)
+                        .unwrap()
+                        .is_empty()
+                );
+            } else if let Err(error) = result {
                 let expected = match failure {
                     Failure::AfterCase => "fixture rotation observation failed",
                     Failure::Finish => "fixture refill readiness failed",
                     Failure::Restart => "fixture restart checkpoint failed after drain",
                     Failure::CancelRestart => "fixture restart cancelled after drain",
+                    Failure::RoundSettlement => "fixture round settlement failed",
                     Failure::FinalReadiness => "fixture final readiness failed",
                     Failure::Settlement => {
                         "post-batch wait cannot fit within remaining phase/run/window deadline"
@@ -556,7 +641,9 @@ async fn run_fixture(failure: Failure) {
                     Failure::Reservation => {
                         "rotation did not occur within reviewed depletion calls"
                     }
-                    Failure::None => unreachable!(),
+                    Failure::None | Failure::Unqualified | Failure::MissingReceipt => {
+                        unreachable!()
+                    }
                 };
                 assert_eq!(error.to_string(), expected);
             }
@@ -565,8 +652,13 @@ async fn run_fixture(failure: Failure) {
                 | Failure::BeforeDispatchFault
                 | Failure::Dependency
                 | Failure::Reservation => vec![],
+                Failure::Unqualified => vec!["later"],
+                Failure::MissingReceipt => vec!["prerequisite", "later"],
                 Failure::AfterCase | Failure::Settlement => vec!["d0"],
-                Failure::Finish | Failure::Restart | Failure::CancelRestart => vec!["d0", "s0"],
+                Failure::Finish
+                | Failure::Restart
+                | Failure::CancelRestart
+                | Failure::RoundSettlement => vec!["d0", "s0"],
                 Failure::None | Failure::FinalReadiness => vec!["d0", "s0", "d1", "s1"],
             };
             assert_eq!(*calls.lock().unwrap(), expected_calls);
@@ -590,6 +682,17 @@ async fn run_fixture(failure: Failure) {
                 report["api_reserved_atomic"],
                 (expected_calls.len() * 20000) as u64
             );
+            if failure == Failure::MissingReceipt {
+                assert_eq!(report["test_budget_used_atomic"], 1);
+                let prerequisite = report["cases"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|case| case["case"] == "prerequisite")
+                    .unwrap();
+                assert_eq!(prerequisite["settlement"], "PENDING");
+                assert!(application.summaries().is_empty());
+            }
             let timings: Vec<_> = report["runtime_events"]
                 .as_array()
                 .unwrap()
@@ -605,7 +708,10 @@ async fn run_fixture(failure: Failure) {
             observe(|s| {
                 assert_eq!(
                     s.final_checked,
-                    matches!(failure, Failure::None | Failure::FinalReadiness)
+                    matches!(
+                        failure,
+                        Failure::None | Failure::FinalReadiness | Failure::Unqualified
+                    )
                 );
                 Ok(())
             })

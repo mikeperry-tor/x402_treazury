@@ -125,7 +125,19 @@ target/release/examples/live_integration report \
 - **Execution safety:** Each batch reserves atomically before dispatch.
   Independent provider phases continue after normal provider failures, while
   unknown payment outcomes or missing safety evidence stop dependent work and
-  retain charges. Let graceful drain finish and never replay a reserved,
+  retain charges. Each paid prerequisite must have a `USED` settlement
+  and verified debit evidence covering every consumed authorization.
+  A successful unsigned prerequisite needs no debit. Validated depletion
+  skips remain exempt. A failed prerequisite skips its dependent phase
+  before any rotation baseline, restart or planned Tor outage. Failed
+  assertions, invalid evidence or a completed paid case without an
+  observable admission end the dependency wait. Final observation still
+  covers pending payments. If the dependency wait reaches a phase or
+  window deadline while run time remains, the runner skips that phase.
+  Cancellation, application failure, registry errors during readiness
+  and deadlines for the run, rotation rounds or final observation still
+  stop execution.
+  Let graceful drain finish and never replay a reserved,
   uncertain, or completed case.
 - **Payment verification:** Canonical `EXPIRED_UNUSED` and `NOT_SIGNED` stop
   observation with a warning (an MCP success without verified debit cannot pass
