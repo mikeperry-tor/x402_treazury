@@ -989,6 +989,36 @@ impl Store {
         Ok(())
     }
 
+    /// Current and archived copies must agree on the exact accepted attempt.
+    pub(super) fn managed_source_quote(
+        &self,
+        operation: &str,
+    ) -> Result<Option<super::super::near::Quote>> {
+        let Some(job) = operation_job(&self.db, operation)? else {
+            return Ok(None);
+        };
+        let (bytes, _) = self.funding_status_request(&job, operation)?;
+        crate::strict_json::from_slice(&bytes)
+            .map(Some)
+            .context(super::scheduling::FundingDecodeFailure)
+    }
+
+    /// Network validity comes from the accepted quote. Canonical observation
+    /// reads signed bytes independently of the quote and its deadline.
+    pub(crate) fn bind_source_deadline(
+        &self,
+        id: &str,
+        facts: &mut TransactionFacts,
+        first_submission: bool,
+    ) -> Result<()> {
+        if let Some(binding) = self.direct_source_binding(id, first_submission)? {
+            facts.deadline = binding.deadline;
+        } else if let Some(quote) = self.managed_source_quote(id)? {
+            facts.deadline = Some(quote.deadline);
+        }
+        Ok(())
+    }
+
     /// Options retained for local evidence cannot grant a network identity.
     pub(crate) fn supports_signed_network_source(&self, operation: &str, raw: &[u8]) -> bool {
         crate::treasury::submission::decode(raw).is_ok_and(|tx| {
@@ -1022,17 +1052,9 @@ impl Store {
             );
             (binding.recipient, binding.principal)
         } else {
-            let job: String = self
-                .db
-                .query_row(
-                    "SELECT job_id FROM funding_progress WHERE operation_id=?1
-                 UNION SELECT job_id FROM funding_recovery WHERE operation_id=?1",
-                    [operation],
-                    |row| row.get(0),
-                )
+            let quote = self
+                .managed_source_quote(operation)?
                 .context("transparent output requires an accepted swap quote")?;
-            let (raw_quote, _) = self.funding_status_request(&job, operation)?;
-            let quote: super::super::near::Quote = serde_json::from_slice(&raw_quote)?;
             super::super::near::require_shielded_refund(
                 &self.network().chain(),
                 quote.request["refundTo"]
@@ -4481,10 +4503,7 @@ mod completion_tests {
                     .unwrap()
                     .status_needed()
             );
-            let quote = serde_json::to_vec(
-                &serde_json::json!({"request":{"amount":"10","recipient":job.recipient}}),
-            )
-            .unwrap();
+            let quote = crate::test_funding_quote::bound("10", &job.recipient, "submission");
             store.save_fixture_quote(&job, &quote).unwrap();
             submit_source_for_status(&mut store, &job);
             store.disable_pool(&job.pool_name).unwrap();
@@ -4544,10 +4563,7 @@ mod completion_tests {
             for credit_first in [true, false] {
                 let (dir, mut store, job) = fixture();
                 let identity = store.id().to_owned();
-                let quote = serde_json::to_vec(
-                    &serde_json::json!({"request":{"amount":"10","recipient":job.recipient}}),
-                )
-                .unwrap();
+                let quote = crate::test_funding_quote::bound("10", &job.recipient, "submission");
                 store.save_fixture_quote(&job, &quote).unwrap();
                 submit_source_for_status(&mut store, &job);
                 let bytes = store.prepared_bytes(&job.operation_id).unwrap();
@@ -4961,10 +4977,7 @@ mod completion_tests {
             store
                 .save_fixture_quote(
                     &job,
-                    &serde_json::to_vec(&serde_json::json!({
-                        "request":{"amount":output,"recipient":job.recipient}
-                    }))
-                    .unwrap(),
+                    &crate::test_funding_quote::bound(output, &job.recipient, "submission"),
                 )
                 .unwrap();
             if stage != "before_acceptance" {
@@ -5200,10 +5213,7 @@ mod completion_tests {
             store
                 .save_fixture_quote(
                     &job,
-                    &serde_json::to_vec(
-                        &serde_json::json!({"request":{"amount":"10","recipient":job.recipient}}),
-                    )
-                    .unwrap(),
+                    &crate::test_funding_quote::bound("10", &job.recipient, "submission"),
                 )
                 .unwrap();
             if stage != "before_acceptance" {
@@ -5356,10 +5366,7 @@ mod completion_tests {
         store
             .save_fixture_quote(
                 &job,
-                &serde_json::to_vec(
-                    &serde_json::json!({"request":{"amount":"10","recipient":job.recipient}}),
-                )
-                .unwrap(),
+                &crate::test_funding_quote::bound("10", &job.recipient, "submission"),
             )
             .unwrap();
         submit_source_for_status(&mut store, &job);
@@ -5483,9 +5490,7 @@ mod completion_tests {
     #[test]
     fn exact_status_continues_while_a_sibling_quote_is_unreadable() -> Result<()> {
         let (_dir, mut store, old) = fixture();
-        let quote = serde_json::to_vec(&serde_json::json!({
-            "request": { "amount": old.target, "recipient": old.recipient }
-        }))?;
+        let quote = crate::test_funding_quote::bound(&old.target, &old.recipient, "submission");
         store.save_fixture_quote(&old, &quote)?;
         store.refresh_unprepared_quote(&old.id)?;
         let current = store.funding_job(&old.id)?.unwrap();
@@ -6312,10 +6317,7 @@ mod completion_tests {
         use crate::rotation::near::SwapStatus;
         for expired in [false, true] {
             let (_dir, mut store, job) = fixture();
-            let quote = serde_json::to_vec(
-                &serde_json::json!({"request":{"amount":"10","recipient":job.recipient}}),
-            )
-            .unwrap();
+            let quote = crate::test_funding_quote::bound("10", &job.recipient, "submission");
             store.save_fixture_quote(&job, &quote).unwrap();
             submit_source_for_status(&mut store, &job);
             if expired {
@@ -6397,10 +6399,7 @@ mod completion_tests {
         store
             .save_fixture_quote(
                 &job,
-                &serde_json::to_vec(
-                    &serde_json::json!({"request":{"amount":"10","recipient":job.recipient}}),
-                )
-                .unwrap(),
+                &crate::test_funding_quote::bound("10", &job.recipient, "submission"),
             )
             .unwrap();
         submit_source_for_status(&mut store, &job);
@@ -6431,10 +6430,7 @@ mod completion_tests {
             store
                 .save_fixture_quote(
                     &job,
-                    &serde_json::to_vec(
-                        &serde_json::json!({"request":{"amount":"10","recipient":job.recipient}}),
-                    )
-                    .unwrap(),
+                    &crate::test_funding_quote::bound("10", &job.recipient, "submission"),
                 )
                 .unwrap();
             submit_source_for_status(&mut store, &job);
@@ -6647,10 +6643,7 @@ mod completion_tests {
                     .select_quote_terms(&job.id, &job.operation_id, &job.target, output)
                     .unwrap();
                 let terms = store.quote_terms_snapshot(&job.id).unwrap();
-                let quote = serde_json::to_vec(&serde_json::json!({
-                    "request":{"amount":output,"recipient":job.recipient}
-                }))
-                .unwrap();
+                let quote = crate::test_funding_quote::bound(output, &job.recipient, "submission");
                 store.save_fixture_quote(&job, &quote).unwrap();
                 submit_source_for_status(&mut store, &job);
                 let raw = store.prepared_bytes(&job.operation_id).unwrap();
@@ -6754,10 +6747,7 @@ mod completion_tests {
         store
             .save_fixture_quote(
                 &job,
-                &serde_json::to_vec(
-                    &serde_json::json!({"request":{"amount":"10","recipient":job.recipient}}),
-                )
-                .unwrap(),
+                &crate::test_funding_quote::bound("10", &job.recipient, "submission"),
             )
             .unwrap();
         submit_source_for_status(&mut store, &job);

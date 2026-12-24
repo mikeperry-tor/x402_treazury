@@ -961,9 +961,11 @@ mod tests {
             .call(move |s| {
                 s.save_fixture_quote(
                     &saved_job,
-                    &serde_json::to_vec(&serde_json::json!({
-                        "request":{"amount":saved_job.target,"recipient":saved_job.recipient}
-                    }))?,
+                    &crate::test_funding_quote::bound(
+                        &saved_job.target,
+                        &saved_job.recipient,
+                        "publication",
+                    ),
                 )?;
                 s.accept_preparation(
                     &saved_job.operation_id,

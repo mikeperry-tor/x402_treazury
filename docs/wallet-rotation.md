@@ -481,7 +481,9 @@ remain available for observation.
 - **Quote refresh:** Requires proof of no accepted calculation and no outgoing
   bytes, archiving the old binding and allocating a fresh operation ID and
   refund receiver. Expired returned quote deadlines block new preparation and
-  first submission (with no extra 5-minute margin).
+  first submission (with no extra 5-minute margin). Scheduling, submission
+  and explicit rebroadcast use the deadline in the authenticated quote for
+  the original operation, even if the plaintext deadline is missing or stale.
 - **Bound NEAR `SUCCESS`:** Validated `SUCCESS` for the exact saved quote and
   deposit binding closes local source work immediately (even if Zcash
   confirmation is pending or later reorgs), without fabricating a Zcash
@@ -552,8 +554,8 @@ Ironwood shortfall.
   an intact signed direct transaction even when its separate swap record is
   unreadable. The unreadable record gives no submission permission.
   Ambiguous saved transaction facts cannot authorize broadcast. Advisory
-  reads omit an ambiguous deadline. Confirmation and signed expiry recovery
-  remain available from the original transaction.
+  reads can still use the authenticated quote deadline. Confirmation and signed
+  expiry recovery remain available from the original transaction.
 - **No unnecessary gates:** Stale projections, provider amount differences, fee
   deductions, and missing optional corroboration never block authorized work or
   reopen completed outcomes. Never add a financial check without naming the

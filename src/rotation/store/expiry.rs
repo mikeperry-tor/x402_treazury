@@ -568,9 +568,7 @@ mod tests {
         let job = s.funding_jobs()?.remove(0);
         s.save_fixture_quote(
             &job,
-            &serde_json::to_vec(
-                &serde_json::json!({"request":{"amount":job.target,"recipient":job.recipient}}),
-            )?,
+            &crate::test_funding_quote::bound(&job.target, &job.recipient, "submission"),
         )?;
         s.accept_preparation(&job.operation_id, Some(&pool), 100, None)?;
         s.prepare_with_facts(
