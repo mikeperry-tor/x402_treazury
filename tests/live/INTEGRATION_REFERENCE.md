@@ -389,6 +389,11 @@ reports retain their recorded evidence.
 - **Natural `READY` consumption:** Stops depletion when a payment journal
   consumes the captured `READY` reserve slot (recording exact slot and
   generation), marking unused suffix cases `SKIPPED_TARGET_REACHED`.
+  The final attempted depletion case must admit the promoted payer
+  between start and promotion, with the original slot and claim generation.
+  A verified debit or canonical non-use must support that attempt.
+  Service admissions must follow promotion. Invalid current application
+  evidence prevents the report from certifying rotation.
 - **Two-round lifecycle and restart:** Round 1 depletes `test_pool` until a
   payment consumes a `READY` reserve. The runner dispatches service calls
   for the selected cases before checking for the restart checkpoint.

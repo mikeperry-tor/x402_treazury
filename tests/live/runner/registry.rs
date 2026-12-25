@@ -656,10 +656,11 @@ impl Registry {
         let claims=match application{decisions::Application::Verified(n)=>Some(n),_=>None};
         let help=crate::help::assess(m,events,claims)?;
         let reliability=crate::reliability::assess(m,cases,events,&provider,payments.ok().map(|p| &p.proofs)).unwrap_or_else(Section::invalid);
+        let admissions=payments.ok().filter(|_| !matches!(application, decisions::Application::Invalid));
         let (rotation,generations)=payments.map_err(|e|anyhow::anyhow!("{e}"))
-            .and_then(|proofs|crate::rotation_report::assess(self,m,events,cases,proofs))
+            .and_then(|_|crate::rotation_report::assess(self,m,events,cases,admissions))
             .unwrap_or_else(|error|(Section::invalid(error),Default::default()));
-        let concurrency=crate::concurrency::assess(m,&self.pins(&m.run_id)?.resolved_config,events,payments.ok().filter(|_| !matches!(application,decisions::Application::Invalid)).map(|p| &p.outcomes)).unwrap_or_else(Section::invalid);
+        let concurrency=crate::concurrency::assess(m,&self.pins(&m.run_id)?.resolved_config,events,admissions.map(|p| &p.outcomes)).unwrap_or_else(Section::invalid);
         Ok(Scenarios{provider,help,reliability,rotation,generations,concurrency})
     }
 }

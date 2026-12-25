@@ -111,7 +111,7 @@ pub(crate) fn assess(
     m: &Manifest,
     events: &[Value],
     cases: &[CaseRow],
-    payments: &crate::registry::VerifiedPayments,
+    payments: Option<&crate::registry::VerifiedPayments>,
 ) -> Result<(Section, PassedRounds)> {
     let mut passed = PassedRounds::new();
     let config = registry.pins(&m.run_id)?.resolved_config;
@@ -124,6 +124,7 @@ pub(crate) fn assess(
             Scenario::Lifecycle { rounds, .. } => (rounds, true),
             _ => continue,
         };
+        let payments = payments.context("invalid application evidence for rotation")?;
         let mut round_results = Vec::new();
         for index in 0..rounds.len() {
             let mut result = match round_baseline(events, &phase.id, index, rounds.len())? {
@@ -214,7 +215,7 @@ fn evaluate_round(
         start["estimate"] == estimate,
         "recorded depletion estimate changed"
     );
-    let Some((_, boundary)) =
+    let Some((promoted_at, boundary)) =
         round_event(events, "rotation_promotion", &phase.id, index, rounds.len())?
     else {
         return Ok((
@@ -233,7 +234,7 @@ fn evaluate_round(
     let pool = observation["pool"]
         .as_str()
         .context("rotation pool ID missing")?;
-    let Some(original) = replacement_job(boundary, pool, events, round)? else {
+    let Some((original, claim)) = replacement_job(boundary, pool, events, round)? else {
         return Ok((
             Assessment::new(
                 Status::Incomplete,
@@ -250,7 +251,12 @@ fn evaluate_round(
         .as_u64()
         .context("promoted generation missing")?;
     let active = active_wallet(promoted)?;
+    let (started_at, _) = round_event(events, "rotation_started", &phase.id, index, rounds.len())?
+        .context("rotation start missing")?;
     let promotion = Promotion {
+        started_at,
+        promoted_at,
+        claim,
         pool,
         generation,
         active,
@@ -347,19 +353,22 @@ fn active_wallet(pool: &Value) -> Result<&Value> {
 
 // Recheck the consumed slot and its generation against the same baseline.
 // Another READY payer could independently satisfy consumed_reserve.
-fn allocation<'a>(boundary: &Value, pool: &str, state: &'a Value) -> Result<Option<&'a Value>> {
-    let job = x402_treazury::qualification::lifecycle::consumed_reserve(
-        &boundary["before"],
-        state,
-        pool,
-    )?;
+use x402_treazury::rotation::store::ReserveClaimStatus;
+
+fn allocation<'a>(
+    boundary: &Value,
+    pool: &str,
+    state: &'a Value,
+) -> Result<(Option<&'a Value>, ReserveClaimStatus)> {
+    let (job, claim) =
+        x402_treazury::qualification::lifecycle::consumption(&boundary["before"], state, pool)?;
     ensure!(
         active_wallet(selected(state, pool)?)?["id"]
             == active_wallet(selected(&boundary["after"], pool)?)?["id"],
         "refill changed the promoted wallet"
     );
     let Some(id) = job else {
-        return Ok(None);
+        return Ok((None, claim));
     };
     state["funding_jobs"]
         .as_array()
@@ -367,7 +376,7 @@ fn allocation<'a>(boundary: &Value, pool: &str, state: &'a Value) -> Result<Opti
         .iter()
         .find(|job| job["id"] == id)
         .context("replacement job disappeared")
-        .map(Some)
+        .map(|job| (Some(job), claim))
 }
 
 fn same_job(original: &Value, observed: &Value) -> Result<()> {
@@ -418,8 +427,8 @@ pub(crate) fn replacement_job<'a>(
     pool: &str,
     events: &'a [Value],
     round: &RotationRound,
-) -> Result<Option<&'a Value>> {
-    let mut original = None;
+) -> Result<Option<(&'a Value, ReserveClaimStatus)>> {
+    let mut original: Option<(&Value, ReserveClaimStatus)> = None;
     let mut checkpoint = false;
     let mut snapshots = events
         .iter()
@@ -438,7 +447,7 @@ pub(crate) fn replacement_job<'a>(
             "service observation follows the restart request"
         );
         checkpoint = kind == "restart_requested";
-        let observed = allocation(boundary, pool, state)?;
+        let (observed, claim) = allocation(boundary, pool, state)?;
         if index == 0 {
             ensure!(
                 kind == "rotation_promotion",
@@ -457,16 +466,19 @@ pub(crate) fn replacement_job<'a>(
         if job["operation_id"].as_str().is_none_or(str::is_empty) {
             return Ok(None);
         }
-        if let Some(first) = original {
+        if let Some((first, _)) = &original {
             same_job(first, job)?;
         } else {
-            original = Some(job);
+            original = Some((job, claim));
         }
     }
     Ok(original)
 }
 
 struct Promotion<'a> {
+    started_at: usize,
+    promoted_at: usize,
+    claim: ReserveClaimStatus,
     pool: &'a str,
     generation: u64,
     active: &'a Value,
@@ -501,6 +513,11 @@ fn case_outcomes(
 ) -> Result<CaseOutcomes> {
     let crate::registry::VerifiedPayments { proofs, outcomes } = payments;
     let job = promotion.job;
+    let trigger = round.depletion_cases.iter().rev().find(|id| {
+        cases
+            .iter()
+            .any(|case| case.case == **id && case.execution != "SKIPPED_TARGET_REACHED")
+    });
     let mut overlap = Vec::new();
     let mut admission_failed = false;
     let mut failures = Vec::new();
@@ -538,11 +555,22 @@ fn case_outcomes(
         }
         let payments: Vec<_> = events
             .iter()
-            .filter(|e| e["kind"] == "application_payment" && e["detail"]["case"] == *id)
-            .map(|e| &e["detail"])
+            .enumerate()
+            .filter(|(_, e)| e["kind"] == "application_payment" && e["detail"]["case"] == *id)
+            .map(|(at, e)| (at, &e["detail"]))
             .collect();
         ensure!(failed || !payments.is_empty(), "rotation admission missing");
-        for payment in payments {
+        if trigger == Some(id)
+            && !proven_consumption(&payments, promotion, round, id, proofs, outcomes)?
+        {
+            unresolved.push(id.clone());
+        }
+        for (at, payment) in payments {
+            ensure!(
+                at > promotion.started_at
+                    && (at > promotion.promoted_at) == round.service_cases.contains(id),
+                "rotation admission outside its phase"
+            );
             if !verify_case_admission(payment, wallet, observation, round, id, promotion)? {
                 admission_failed = true;
                 if !failures.contains(id) {
@@ -571,6 +599,7 @@ fn case_outcomes(
             }
         }
     }
+    ensure!(trigger.is_some(), "promotion without depletion");
     Ok(CaseOutcomes {
         overlap,
         admission_failed,
@@ -612,6 +641,32 @@ fn service_overlap(
     x402_treazury::qualification::lifecycle::refill_service(payment, receipt, debit, job)
 }
 
+// An application intent alone can survive a failed journal commit.
+// A complete case total covers every retry with proof or canonical non-use.
+fn proven_consumption(
+    admissions: &[(usize, &Value)],
+    promotion: &Promotion<'_>,
+    round: &RotationRound,
+    id: &str,
+    proofs: &std::collections::BTreeMap<String, Value>,
+    outcomes: &std::collections::BTreeMap<String, String>,
+) -> Result<bool> {
+    for (_, payment) in admissions {
+        let attempt = payment["attempt_id"].as_str().context("attempt missing")?;
+        if payment["payer_role"] == "READY"
+            && payment["pool_name"] == round.pool
+            && payment["reserve_slot"] == promotion.claim.slot
+            && payment["claim_generation"].as_i64() == Some(promotion.claim.generation)
+            && promoted_payer(payment, promotion)?
+            && (proofs.contains_key(id)
+                || outcomes.get(attempt).is_some_and(|s| s == "EXPIRED_UNUSED"))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn verify_case_admission(
     payment: &Value,
     wallet: &Value,
@@ -620,12 +675,6 @@ fn verify_case_admission(
     id: &str,
     promotion: &Promotion<'_>,
 ) -> Result<bool> {
-    let Promotion {
-        pool,
-        generation,
-        active,
-        ..
-    } = *promotion;
     ensure!(
         payment["session"] == observation["session"]
             && payment["admitted_micros"]
@@ -639,19 +688,29 @@ fn verify_case_admission(
         "rotation payment wallet scope mismatch"
     );
     if round.service_cases.iter().any(|case| case == id) && *wallet == round.pool {
-        return Ok(payment["pool"] == pool
-            && payment["wallet"] == active["id"]
-            && payment["generation"].as_u64() == Some(generation)
-            && payment["address"]
-                .as_str()
-                .context("service payer missing")?
-                .parse::<Address>()?
-                == active["address"]
-                    .as_str()
-                    .context("promoted address missing")?
-                    .parse::<Address>()?);
+        return promoted_payer(payment, promotion);
     }
     Ok(true)
+}
+
+fn promoted_payer(payment: &Value, promotion: &Promotion<'_>) -> Result<bool> {
+    let Promotion {
+        pool,
+        generation,
+        active,
+        ..
+    } = *promotion;
+    Ok(payment["pool"] == pool
+        && payment["wallet"] == active["id"]
+        && payment["generation"].as_u64() == Some(generation)
+        && payment["address"]
+            .as_str()
+            .context("rotation payer missing")?
+            .parse::<Address>()?
+            == active["address"]
+                .as_str()
+                .context("promoted address missing")?
+                .parse::<Address>()?)
 }
 
 fn verify_refill_readiness(
@@ -672,6 +731,7 @@ fn verify_refill_readiness(
     );
     let completed_job = allocation(boundary, pool, &ready["state"])
         .context("refill changed its original funding operation/binding")?
+        .0
         .context("ready reserve does not occupy the consumed slot")?;
     same_job(original, completed_job)?;
     ensure!(
@@ -714,6 +774,7 @@ mod tests {
         ready["funding_jobs"][0]["quoted"] = json!(true);
         ready["source_operations"] = json!([{"operation_id":"op","submission":"CONFIRMED","attempts":1,"facts":{"txid":"tx","expiry_height":200,"amount_zatoshis":100,"fee_zatoshis":10,"deadline":5000},"prepared_record_sha256":"ab".repeat(32)}]);
         let mut events = vec![
+            json!({"kind":"rotation_started","detail":start}),
             json!({"kind":"rotation_promotion","detail":{"phase":"rotation","round":0,"before":before,"after":after,"replacement_job":"j","skipped":[]}}),
         ];
         let mut cases = Vec::new();
@@ -723,7 +784,7 @@ mod tests {
                 json!({"case":id,"execution":"COMPLETED","semantic":"PASSED","settlement":"USED"}),
             );
             events.push(json!({"kind":"application_claim","detail":{"case":id,"server":"main","source":"api","session":"session"}}));
-            let payment = json!({"case":id,"session":"session","attempt_id":id,"pool":"p","pool_name":"pool","wallet":"b","generation":0,"address":format!("0x{:040x}",2),"amount":"10","admitted_micros":20,"lifecycle":after});
+            let payment = json!({"payer_role":if id=="d" {"READY"}else{"ACTIVE"},"reserve_slot":"small","claim_generation":4,"case":id,"session":"session","attempt_id":id,"pool":"p","pool_name":"pool","wallet":"b","generation":0,"address":format!("0x{:040x}",2),"amount":"10","admitted_micros":20,"lifecycle":after});
             let receipt = json!({"case":id,"session":"session","attempt_id":id,"receipt":{"classification":"seller_success","transaction":id,"signed_request_started_micros":30,"response_observed_micros":40,"lifecycle":{"observed_micros":50,"state":after}}});
             let debit = json!({"case":id,"session":"session","attempt_id":id,"status":"verified","proof":{"payer":payment["address"],"amount_atomic":"10","transaction":id}});
             proofs.insert(id.into(), debit["proof"].clone());
@@ -735,6 +796,8 @@ mod tests {
                 events.push(json!({"kind":kind,"detail":detail}));
             }
         }
+        let promotion = events.remove(1);
+        events.insert(5, promotion);
         events.push(json!({"kind":"rotation_refill_ready","detail":{"phase":"rotation","round":0,"job":"j","state":ready}}));
         (
             phase,
@@ -1090,7 +1153,7 @@ mod tests {
                 .is_none()
         );
         let mut invalid = events.clone();
-        invalid.push(events[0].clone());
+        invalid.push(events[5].clone());
         assert!(round_event(&invalid, "rotation_promotion", "rotation", 0, 2).is_err());
         invalid.last_mut().unwrap()["detail"]["round"] = json!(2);
         assert!(round_event(&invalid, "rotation_promotion", "rotation", 0, 2).is_err());
@@ -1099,10 +1162,8 @@ mod tests {
     }
     #[test]
     fn provider_failure_does_not_discard_later_verified_rotation_and_refill() {
-        let (phase, events, mut cases, start, observation, config, mut proofs) = fixture();
+        let (phase, events, mut cases, start, observation, config, proofs) = fixture();
         cases[0]["semantic"] = json!("FAILED");
-        cases[0]["settlement"] = json!("NOT_SIGNED");
-        proofs.remove("d");
         let result = phase_result(
             &phase,
             &events,
@@ -1181,7 +1242,7 @@ mod tests {
                 if !proof {
                     f.6.remove("d");
                 }
-                let unresolved = settlement == "UNKNOWN" || (settlement == "USED") != proof;
+                let unresolved = settlement != "USED" || !proof;
                 let mut expected = assess(&fixture()).unwrap();
                 expected["failed_cases"] = json!(["d"]);
                 expected["status"] = json!(if unresolved { "incomplete" } else { "failed" });
@@ -1196,9 +1257,51 @@ mod tests {
         f.2[0] = json!({"case":"d","execution":"SKIPPED_TARGET_REACHED","semantic":"FAILED"});
         f.1.retain(|e| e["detail"]["case"] != "d");
         f.6.remove("d");
-        assert_eq!(assess(&f).unwrap(), assess(&fixture()).unwrap());
+        assert!(assess(&f).is_err());
         f.2.remove(0);
         assert_eq!(assess(&f).unwrap_err().to_string(), "phase case missing");
+    }
+
+    #[test]
+    fn promotion_requires_the_consumed_ready_admission() {
+        for (key, value) in [
+            ("pool", json!("other")),
+            ("wallet", json!("a")),
+            ("address", json!(format!("0x{:040x}", 1))),
+            ("payer_role", json!("ACTIVE")),
+            ("generation", json!(1)),
+            ("reserve_slot", json!("large")),
+            ("claim_generation", json!(5)),
+        ] {
+            let mut f = fixture();
+            f.1[2]["detail"][key] = value;
+            assert_ne!(assess(&f).unwrap()["rotation_status"], "passed", "{key}");
+        }
+        for at in [0, 5] {
+            let mut f = fixture();
+            f.1.swap(2, at);
+            assert!(assess(&f).is_err());
+        }
+        let mut f = fixture();
+        f.1.push(json!({"kind":"payment_observed","detail":{"case":"d","owner_closed":true,"outcome":"EXPIRED_UNUSED","attempts":[{"attempt_id":"d","resolution":{"attempt_id":"d","outcome":"EXPIRED_UNUSED","height":1,"block_time":1,"hash":format!("0x{:064x}",1)}}]}}));
+        f.6.remove("d");
+        f.2[0]["semantic"] = json!("FAILED");
+        f.2[0]["settlement"] = json!("EXPIRED_UNUSED");
+        assert_eq!(assess(&f).unwrap()["rotation_status"], "passed");
+
+        // An earlier expired authorization can be the consuming attempt,
+        // even if another payer was tried later in the same case.
+        let mut retry = f.1[2].clone();
+        retry["detail"]["attempt_id"] = json!("later");
+        retry["detail"]["payer_role"] = json!("ACTIVE");
+        retry["detail"]["wallet"] = json!("a");
+        retry["detail"]["address"] = json!(format!("0x{:040x}", 1));
+        f.1.insert(3, retry);
+        f.2[0]["settlement"] = json!("USED");
+        f.6.insert("d".into(), json!({"attempts":[{"attempt_id":"later"}]}));
+        assert_eq!(assess(&f).unwrap()["rotation_status"], "passed");
+        f.1[2]["detail"]["reserve_slot"] = json!("large");
+        assert_ne!(assess(&f).unwrap()["rotation_status"], "passed");
     }
 
     #[test]
@@ -1247,7 +1350,7 @@ mod tests {
         ] {
             let mut f = fixture();
             let index = if pointer.starts_with("/0/") {
-                0
+                5
             } else {
                 f.1.len() - 1
             };
@@ -1277,7 +1380,7 @@ mod tests {
 
     fn delayed() -> Fixture {
         let mut f = fixture();
-        let promotion = &mut f.1[0]["detail"];
+        let promotion = &mut f.1[5]["detail"];
         promotion["replacement_job"] = Value::Null;
         let vacant = &mut promotion["after"];
         vacant["pools"][0]["addresses"]
@@ -1371,7 +1474,7 @@ mod tests {
     fn another_valid_promotion_cannot_supply_the_delayed_replacement() {
         let mut f = delayed();
         let mut other = service_state(&mut f, "application_payment").clone();
-        let boundary = &mut f.1[0]["detail"];
+        let boundary = &mut f.1[5]["detail"];
         let large = json!({"slot":"large","target_atomic":"100","maximum_output_atomic":"2000000","enabled":true,"generation":9,"wallet_id":"d","destination_ready":true});
         for state in ["before", "after"] {
             let pool = &mut boundary[state]["pools"][0];
@@ -1397,6 +1500,7 @@ mod tests {
         assert!(
             allocation(boundary, "p", &boundary["after"])
                 .unwrap()
+                .0
                 .is_none()
         );
         assert_eq!(

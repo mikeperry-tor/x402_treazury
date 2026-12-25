@@ -125,6 +125,15 @@ struct Allocation {
 
 /// Verify current reserve consumption. None retains a proven vacant replacement.
 pub fn consumed_reserve(before: &Value, after: &Value, pool: &str) -> Result<Option<String>> {
+    Ok(consumption(before, after, pool)?.0)
+}
+
+/// Return the original claim alongside its replacement job, if allocated.
+pub fn consumption(
+    before: &Value,
+    after: &Value,
+    pool: &str,
+) -> Result<(Option<String>, ReserveClaimStatus)> {
     let before = decode_snapshot::<Allocation>(before)?;
     let after = decode_snapshot::<Allocation>(after)?;
     ensure!(
@@ -153,7 +162,7 @@ pub fn consumed_reserve(before: &Value, after: &Value, pool: &str) -> Result<Opt
         previous.role == "READY" && previous.destination_recorded,
         "new payer did not consume funded reserve inventory"
     );
-    let claim = consumed_claim(old, new, payer)?;
+    let (consumed, claim) = consumed_claim(old, new, payer)?;
     preserve_wallets(&original, &current, payer)?;
     let Some(id) = claim.wallet_id.as_deref() else {
         ensure!(
@@ -161,7 +170,7 @@ pub fn consumed_reserve(before: &Value, after: &Value, pool: &str) -> Result<Opt
             "vacant consumption changed inventory"
         );
         verify_jobs(&before, &after, pool, None)?;
-        return Ok(None);
+        return Ok((None, consumed.clone()));
     };
     let wallet = current.get(id).context("replacement wallet missing")?;
     ensure!(
@@ -187,7 +196,7 @@ pub fn consumed_reserve(before: &Value, after: &Value, pool: &str) -> Result<Opt
             && (!wallet.destination_recorded || claim.destination_ready),
         "replacement readiness lacks exact destination support"
     );
-    Ok(job)
+    Ok((job, consumed.clone()))
 }
 
 fn claims(pool: &PoolStatus) -> Result<BTreeMap<&str, &ReserveClaimStatus>> {
@@ -205,10 +214,10 @@ fn claims(pool: &PoolStatus) -> Result<BTreeMap<&str, &ReserveClaimStatus>> {
     Ok(map)
 }
 fn consumed_claim<'a>(
-    old: &PoolStatus,
+    old: &'a PoolStatus,
     new: &'a PoolStatus,
     payer: &AddressStatus,
-) -> Result<&'a ReserveClaimStatus> {
+) -> Result<(&'a ReserveClaimStatus, &'a ReserveClaimStatus)> {
     let before = claims(old)?;
     let after = claims(new)?;
     let (slot, claim) = before
@@ -232,7 +241,7 @@ fn consumed_claim<'a>(
             "unrelated reserve changed during measured consumption"
         );
     }
-    Ok(replacement)
+    Ok((*claim, replacement))
 }
 fn preserve_wallets(
     before: &Wallets<'_>,

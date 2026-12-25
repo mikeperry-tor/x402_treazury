@@ -297,6 +297,22 @@ fn report_composition_application_wrapper_does_not_hide_later_fatal_help_evidenc
     );
 }
 #[test]
+fn rotation_report_requires_valid_current_application_evidence() {
+    let mut f = rotation_fixture();
+    f.manifest.evidence_dir = f._dir.path().join("evidence");
+    let mut registry = f.open();
+    f.prepare(&mut registry);
+    report_install_catalogs(&mut f);
+    let report = registry.report(Some("test_run"), 10).unwrap();
+    assert_eq!(report["rotation"][0]["status"], "incomplete");
+    registry.seed_observation("test_run", "application_claim", &json!({"case":"call"}), 10).unwrap();
+    let report = registry.report(Some("test_run"), 10).unwrap();
+    assert_eq!(report["application_evidence"]["status"], "invalid_or_incomplete");
+    assert_eq!(report["rotation"][0]["status"], "invalid");
+    assert_eq!(report["canonical_api_debits"]["status"], "validated");
+}
+
+#[test]
 fn report_composition_application_and_debit_failures_remain_nonfatal() {
     for kind in ["application_claim", "application_debit_verified"] {
         let (_f, r, mut expected) = report_prepared_fixture(true);

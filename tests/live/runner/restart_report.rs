@@ -149,7 +149,7 @@ pub(crate) fn assess(
             && snapshot.treasury_id == manifest.treasury_id,
         "restart does not belong to the first rotation pool"
     );
-    let Some(original) =
+    let Some((original, _)) =
         crate::rotation_report::replacement_job(promotion, pool, events, &rounds[0])?
     else {
         return Ok(RestartOutcome::incomplete(
