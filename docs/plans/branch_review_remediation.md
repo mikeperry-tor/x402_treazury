@@ -9,8 +9,10 @@ documentation legibility and ownership overhaul.
 - **Working branch:** `structural_consolidation_reviewable_final`
 - **Starting baseline SHA:** `bba9f848d208295ec3f1d50587806b0f6d6b9c8e`
   (`main`: `c074f3133ea985b45494596a82353536c8a7e301`)
-- **Status:** In progress (Phases 1 and 2 squashed and post-squash reviewed
-  clean at `6c4ec187` and `ba7bcc63`; starting Phase 3A).
+- **Status:** Code, documentation overhaul, and full `make check` complete
+  (Phases 3A, 3B, and 4 squashed at `ca47263d`, `d8466fa9`, and `f9ad6fee`;
+  ready for `branch_review.md` cross-check, whole-changeset review, and plan
+  retirement).
 - **External audit reference:** Untracked `branch_review.md` stays unmodified
   for end-of-plan cross-checking.
 
@@ -49,10 +51,10 @@ match the current checkout. Do not run Cargo feature builds in parallel
 | Phase 1: Core financial, cache, JSON, and audit fixes | `src/rotation/`, `src/private_fs/`, `src/wallet_cli/`, `src/http_cache.rs`, `src/payment/challenge.rs`, `tests/network_audit.rs` | `6c4ec187` | `make fmt-check`, `make clippy`, focused `make test`, `network_audit` | Passed (Round 3 fixup + post-squash clean) | Done |
 | Phase 2: `ExchangeError` consolidation, relay bounds, and provider tools | `src/payment/`, `src/discovery_relay/`, `src/catalog/diagnostics.rs`, `src/discovery/import.rs`, `tools/providers/` | `ba7bcc63` | `make fmt-check`, `make clippy`, focused `make test`, `provider_updates`, complexity vs `main` | Passed (fixup + post-squash clean) | Done |
 | Intermediate integration boundary (Phases 1-2) | Net diff `7fbbb7c0..ba7bcc63`, fixups, and complexity | `6c4ec187`, `ba7bcc63` | `make fmt-check`, `make clippy`, zero-diff tree parity vs `43a0f7c3`, complexity vs `main` (0 warnings) | Passed (pre-squash and post-squash clean) | Done |
-| Phase 3A: Qualification named-record decoding, supervision, exit codes, and scripts | `src/qualification/`, `tests/live/runner/`, `src/discovery/raw.rs`, `tests/network_audit.rs`, `scripts/diagnose-treasury-sync.py` | Pending | `qualification::`, `integration_preparation`, `network_audit`, script tests | Pending | Pending |
-| Phase 3B: Qualification typed event and state flow consolidation | `src/qualification/`, `src/rotation/restriction.rs`, `src/rotation/store.rs`, `tests/live/runner/` | Pending | `qualification::`, `integration_preparation`, complexity vs `main` | Pending | Pending |
-| Phase 4: Documentation ownership, structure, legibility, and provenance | Maintained guides, `AGENTS.md`, `docs/usage/*`, `tests/live/INTEGRATION*.md`, `docs/plans/` | Pending | Link and anchor check, `git diff --check`, `test_agents_md.py` | Pending | Pending |
-| Final integration, `branch_review.md` cross-check, and `make check` | Net branch `main..HEAD`, `docs/testing.md` verified ancestor SHA | Pending | Full `make check` and complexity vs `main` | Pending | Pending |
+| Phase 3A: Qualification named-record decoding, supervision, exit codes, and scripts | `src/qualification/`, `tests/live/runner/`, `src/discovery/raw.rs`, `tests/network_audit.rs`, `scripts/diagnose-treasury-sync.py` | `ca47263d` | `qualification::`, `integration_preparation`, `network_audit`, script tests, full `make check` | Passed (Round 2 fixup + post-squash clean) | Done |
+| Phase 3B: Qualification typed event and state flow consolidation | `src/qualification/`, `src/rotation/restriction.rs`, `src/rotation/store.rs`, `tests/live/runner/` | `d8466fa9` | `qualification::`, `integration_preparation`, complexity vs `main` (0 warnings), full `make check` | Passed (Round 2 fixup + boundary consolidation + post-squash clean) | Done |
+| Phase 4: Documentation ownership, structure, legibility, and provenance | Maintained guides, `AGENTS.md`, `docs/usage/*`, `tests/live/INTEGRATION*.md`, `docs/plans/` | `f9ad6fee` | Link and anchor check (0 broken), `git diff --check`, `test_agents_md.py` | Passed (fixup + post-squash clean) | Done |
+| Final integration, `branch_review.md` cross-check, and `make check` | Net branch `main..HEAD`, `docs/testing.md` verified ancestor SHA (`f9ad6fee`) | `f9ad6fee` | Full `make check` (0 failures) and complexity vs `main` (542 files, 0 warnings) | Pre-squash and post-squash boundary clean; whole-changeset review next | In progress |
 | Plan retirement and plan-free cleanup review | Delete this plan, remove `docs/README.md` link | Pending | Link check, `git diff --check` | Pending | Pending |
 
 #### Open findings and next action
@@ -64,8 +66,9 @@ match the current checkout. Do not run Cargo feature builds in parallel
   (`x402Version`, `resource.{url,description,mimeType}`, `error`) already reject
   projected `0.0` placeholders. Verified clean in Phase 1 and Phases 1-2
   boundary reviews.
-- **Next action:** Implement Phase 3A (qualification named-record decoding,
-  supervision, exit codes, and scripts).
+- **Next action:** Cross-check `branch_review.md` against `HEAD`, run the
+  whole-changeset independent review over `main..HEAD`, then retire this plan
+  and run the final plan-free cleanup review.
 
 ## Guardrails and preserved invariants
 
