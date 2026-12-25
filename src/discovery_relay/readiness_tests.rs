@@ -319,6 +319,18 @@ async fn empty_relay_payer_waits_without_attempts_and_same_owner_resumes_after_e
             .err()
             .unwrap();
         assert!(crate::payment::may_have_charged(&error));
+        if !terminal {
+            Arc::get_mut(&mut relay).unwrap().client =
+                PaidClient::unavailable(crate::rotation::error::AdmissionError::WalletNotReady(
+                    "fixture configuration unavailable",
+                ));
+            let failed = relay.capacity_after_wait(&error).await.unwrap_err();
+            assert!(crate::payment::may_have_charged(&failed));
+            assert_ne!(
+                RetryDisposition::from_error(&failed),
+                RetryDisposition::DependencyWait
+            );
+        }
         assert_eq!(
             RetryDisposition::from_error(&error),
             if terminal {

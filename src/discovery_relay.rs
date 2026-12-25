@@ -475,6 +475,16 @@ impl Response {
     }
 }
 impl Relay {
+    async fn capacity_after_wait(
+        &self,
+        wait: &anyhow::Error,
+    ) -> Result<Vec<Arc<tokio::sync::Notify>>> {
+        document::with_payment_context(
+            crate::payment::may_have_charged(wait),
+            self.client.relay_authority().discovery_changes().await,
+        )
+    }
+
     pub async fn new(policy: &Policy, path: &Path, client: PaidClient) -> Result<Arc<Self>> {
         Self::new_scoped(policy, path, client, Arc::default()).await
     }
@@ -545,7 +555,7 @@ impl Relay {
                     // Subscribe after the cache reports a dependency. The next
                     // pass checks it again with all capacity notices armed.
                     if capacity.is_none() {
-                        capacity = Some(self.client.relay_authority().discovery_changes().await?);
+                        capacity = Some(self.capacity_after_wait(&error).await?);
                         continue;
                     }
                     let running = readiness
