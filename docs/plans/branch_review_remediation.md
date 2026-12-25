@@ -9,8 +9,8 @@ documentation legibility and ownership overhaul.
 - **Working branch:** `structural_consolidation_reviewable_final`
 - **Starting baseline SHA:** `bba9f848d208295ec3f1d50587806b0f6d6b9c8e`
   (`main`: `c074f3133ea985b45494596a82353536c8a7e301`)
-- **Status:** Plan revised after Round 2 pre-implementation design review;
-  awaiting final Round 3 verification before implementing Phase 1.
+- **Status:** Ready to implement (pre-implementation design review passed in
+  Round 3 at `d505c95f` with zero remaining material findings).
 - **External audit reference:** Untracked `branch_review.md` stays unmodified
   for end-of-plan cross-checking.
 
@@ -45,7 +45,7 @@ match the current checkout. Do not run Cargo feature builds in parallel
 
 | Phase or item | Target | Commit or ref | Validation | Review | Status |
 | --- | --- | --- | --- | --- | --- |
-| Plan creation and design review | `docs/plans/branch_review_remediation.md` | `9b17bf72`, `e1c445f3` (revised after Round 2) | Link and `git diff --check` | Rounds 1-2 complete; Round 3 pending | In progress |
+| Plan creation and design review | `docs/plans/branch_review_remediation.md` | `9b17bf72`, `e1c445f3`, `d505c95f` | Link and `git diff --check` | Passed (Round 3 clean) | Done |
 | Phase 1: Core financial, cache, JSON, and audit fixes | `src/rotation/`, `src/private_fs/`, `src/wallet_cli/`, `src/http_cache.rs`, `src/strict_json.rs`, `src/payment/challenge.rs`, `tests/network_audit.rs` | Pending | Focused `make test` and `network_audit` | Pending | Pending |
 | Phase 2: `ExchangeError` consolidation, relay bounds, and provider tools | `src/payment/`, `src/discovery_relay/`, `src/catalog/diagnostics.rs`, `src/discovery/import.rs`, `tools/providers/` | Pending | Focused `make test`, `provider_updates`, and complexity check | Pending | Pending |
 | Intermediate integration boundary (Phases 1-2) | Net diff `bba9f848..HEAD`, fixups, and complexity | Pending | `make fmt-check`, `make clippy`, complexity vs `main` | Pending | Pending |
@@ -57,10 +57,8 @@ match the current checkout. Do not run Cargo feature builds in parallel
 
 #### Open findings and next action
 
-- Commit the Round 2 design-review refinements (Phase 3A `#[serde(flatten)]`
-  removal in `src/qualification/lifecycle.rs` and Phase 3B non-fatal
-  `Registry::report` boundary), then run Round 3 verification to confirm zero
-  remaining material findings before starting Phase 1.
+- Pre-implementation design review passed with zero remaining material
+  findings. Next action: begin Phase 1 upon user go-ahead.
 
 ## Guardrails and preserved invariants
 
@@ -289,14 +287,15 @@ audit enforcement.
     inside child `IMMEDIATE` transactions (`payment.rs:94`,
     `funding/registry.rs:58`, and `funding/registry_state.rs:32`).
   - Replace all production `serde_json::from_value` calls in
-    `src/qualification/`, `tests/live/runner/`, `src/rotation/store/`,
-    `src/direct_swap/refresh.rs`, `src/direct_swap/route.rs`, and
-    `src/discovery/raw.rs` (which can carry `Authorization` headers) with
-    `config_io::decode_json` or `records::decode`, and add scoped
-    `serde_json::from_value` enforcement in `tests/network_audit.rs` covering
-    those modules (leaving a narrow documented audit boundary for MCP
-    tool-argument decoders that intentionally return structured serde field
-    diagnostics to callers).
+    `src/qualification/`, `tests/live/runner/` (including
+    `cover_fixture.rs:93,181,201`, which compiles into the non-test runner),
+    `src/rotation/store/`, `src/direct_swap/refresh.rs`,
+    `src/direct_swap/route.rs`, and `src/discovery/raw.rs` (which can carry
+    `Authorization` headers) with `config_io::decode_json` or
+    `records::decode`, and add scoped `serde_json::from_value` enforcement in
+    `tests/network_audit.rs` covering those modules (leaving a narrow
+    documented audit boundary for MCP tool-argument decoders that intentionally
+    return structured serde field diagnostics to callers).
 - **Supervision, exit codes, redaction, and diagnostics (`tests/live/runner/`):**
   - Route error diagnostics through `crate::terminal_error(&error)` at
     `tor/session.rs:390`, `execution.rs:128`, and `execution.rs:529`.
@@ -339,9 +338,10 @@ preserving legacy schema-2 archive reporting.
 - **Typed event evaluation with non-fatal reporting and legacy archive separation (`tests/live/runner/registry.rs`, `registry_projection.rs`, `*_report.rs`):**
   - Keep `archive::observation` and `archive::manifest` strictly for
     human-readable report serialization (`report["runtime_events"]`), and
-    remove non-scenario display-only kinds (`cover_observed`,
-    `application_pricing`, `outage_backup_completed`) from scenario evaluation
-    so `Scope::Scenarios` contains only events consumed by scenario evaluators.
+    remove `cover_observed` from `Scope::Scenarios`
+    (`tests/live/runner/registry_projection.rs:169`) so `Scope::Scenarios`
+    contains only events consumed by scenario evaluators (`application_pricing`
+    and `outage_backup_completed` are already absent from `Scope::Scenarios`).
   - Keep `Registry::projection` fail-closed on
     `self.current_events(run, Scope::Scenarios)?`.
   - In `Registry::report`, decode scenario event subsets per section through
@@ -353,12 +353,13 @@ preserving legacy schema-2 archive reporting.
     `canonical_api_debits`, and rotation sections non-fatally (keeping
     `rotation: []` on smoke-only runs and keeping `help` fatal on missing
     `case` or malformed `application_help`).
-- **Typed `QualificationState` flow (`src/qualification/debit.rs`, `src/qualification/funding/registry.rs`, `src/qualification/funding/registry_state.rs`, `src/qualification/events.rs`, `src/rotation/restriction.rs`, `src/rotation/store.rs`):**
+- **Typed `QualificationState` flow (`src/qualification/debit.rs`, `src/qualification/funding/registry.rs`, `src/qualification/funding/registry_state.rs`, `src/qualification/events.rs`, `src/rotation/restriction.rs`, `src/rotation/store.rs`, `tests/live/runner/receipt_recovery.rs`):**
   - Update `FundingPermits::validate_state(&self, state: &QualificationState)`
     (alongside its `Store` caller at `src/rotation/store.rs:759`,
     `RegistryPermits`, and its 3 test stubs in `opportunity_tests.rs`,
     `retirement_tests.rs`, and `tests/support/funding_restriction.rs`) and pass
-    `&QualificationState` directly into `receipt_expectation` and
+    `&QualificationState` directly into `receipt_expectation` (updating its
+    callers and `Task.snapshot` in `tests/live/runner/receipt_recovery.rs`) and
     `funding::registry_state::validate`, removing manual `Value` indexing
     helpers (`current["treasury_status"]["pools"]`), updating
     `registry_state.rs` unit fixtures to typed `QualificationState`, and
