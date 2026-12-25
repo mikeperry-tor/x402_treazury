@@ -5,7 +5,7 @@ use crate::rotation::{
 };
 use serde::{Deserialize, Serialize};
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QualificationState {
     #[serde(deserialize_with = "current_records")]
@@ -24,7 +24,7 @@ pub struct QualificationState {
     pub unprepared_archives: Vec<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LifecycleSnapshot<Job = LifecycleJob> {
     pub schema_version: u32,
@@ -37,7 +37,7 @@ pub struct LifecycleSnapshot<Job = LifecycleJob> {
     pub reserve_releases: Vec<ReserveRelease>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceOperation {
     pub operation_id: String,
@@ -47,7 +47,7 @@ pub struct SourceOperation {
     pub prepared_record_sha256: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WalletObservation {
     pub id: String,
@@ -59,7 +59,7 @@ pub struct WalletObservation {
     pub observation_model: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PaymentAttempt {
     pub id: String,
@@ -76,7 +76,7 @@ pub struct PaymentAttempt {
     pub requirements_hash: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PaymentResolution {
     pub attempt_id: String,
@@ -101,7 +101,7 @@ impl PaymentResolution {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Preparation {
     pub operation_id: String,

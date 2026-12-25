@@ -144,7 +144,7 @@ impl FundingPermits for RegistryPermits {
         tx.commit()?;
         Ok(())
     }
-    fn validate_state(&self, snapshot: &Value) -> Result<()> {
+    fn validate_state(&self, snapshot: &qualification::state::QualificationState) -> Result<()> {
         state::validate(self, snapshot)
     }
     fn reserve_allocations(

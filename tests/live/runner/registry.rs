@@ -639,9 +639,10 @@ impl Registry {
         } else {
             Application::Unavailable
         };
-        let cases:Vec<projection::CaseRow>=x402_treazury::config_io::decode_json(&report["cases"])?;
+        let cases: Vec<projection::CaseRow> =
+            x402_treazury::qualification::records::decode(&report["cases"])?;
         let events=report["runtime_events"].as_array().context("missing runtime evidence")?;
-        let decisions=self.evaluate_scenarios(&manifest,&cases,events,application,verified.as_ref())?;
+        let decisions=self.evaluate_scenarios(&manifest,&cases,events,application,verified.as_ref(),false)?;
         report["canonical_api_debits"]=match &verified {
             Ok(payments)=>json!({"status":"validated","cases":payments.proofs.iter().map(|(id,p)|(id,p["verified_total_atomic"].clone())).collect::<std::collections::BTreeMap<_,_>>()}),
             Err(_)=>json!({"status":"invalid_or_incomplete","cases":{}}),
@@ -650,18 +651,103 @@ impl Registry {
         report["fee_observations"]=crate::fees::report(report)?;
         Ok(())
     }
-    fn evaluate_scenarios(&self,m:&Manifest,cases:&[projection::CaseRow],events:&[Value],application:decisions::Application,payments:Result<&VerifiedPayments,&anyhow::Error>)->Result<decisions::Scenarios>{
-        use decisions::{Section,Scenarios};
-        let provider=crate::semantics::assess(self,m,cases)?;
-        let claims=match application{decisions::Application::Verified(n)=>Some(n),_=>None};
-        let help=crate::help::assess(m,events,claims)?;
-        let reliability=crate::reliability::assess(m,cases,events,&provider,payments.ok().map(|p| &p.proofs)).unwrap_or_else(Section::invalid);
-        let admissions=payments.ok().filter(|_| !matches!(application, decisions::Application::Invalid));
-        let (rotation,generations)=payments.map_err(|e|anyhow::anyhow!("{e}"))
-            .and_then(|_|crate::rotation_report::assess(self,m,events,cases,admissions))
-            .unwrap_or_else(|error|(Section::invalid(error),Default::default()));
-        let concurrency=crate::concurrency::assess(m,&self.pins(&m.run_id)?.resolved_config,events,admissions.map(|p| &p.outcomes)).unwrap_or_else(Section::invalid);
-        Ok(Scenarios{provider,help,reliability,rotation,generations,concurrency})
+    fn validate_section_events(events: &[Value], kinds: &[&str]) -> Result<()> {
+        for event in events {
+            if let Some(kind) = event["kind"].as_str()
+                && kinds.contains(&kind)
+            {
+                events::QualificationEvent::decode_value(kind, &event["detail"])?;
+            }
+        }
+        Ok(())
+    }
+    fn evaluate_scenarios(
+        &self,
+        m: &Manifest,
+        cases: &[projection::CaseRow],
+        events: &[Value],
+        application: decisions::Application,
+        payments: Result<&VerifiedPayments, &anyhow::Error>,
+        validated_events: bool,
+    ) -> Result<decisions::Scenarios> {
+        use crate::manifest::Scenario;
+        use decisions::{Scenarios, Section};
+        let provider = crate::semantics::assess(self, m, cases)?;
+        let claims = match application {
+            decisions::Application::Verified(n) => Some(n),
+            _ => None,
+        };
+        if !validated_events {
+            Self::validate_section_events(events, &["application_help", "application_finished"])?;
+        }
+        let help = crate::help::assess(m, events, claims)?;
+        let has_reliability = m
+            .phases
+            .iter()
+            .any(|p| matches!(p.scenario, Scenario::Reliability { .. }));
+        let has_rotation = m.phases.iter().any(|p| {
+            matches!(
+                p.scenario,
+                Scenario::Rotation { .. }
+                    | Scenario::RefillService { .. }
+                    | Scenario::Lifecycle { .. }
+            )
+        });
+        let has_concurrency = m
+            .phases
+            .iter()
+            .any(|p| matches!(p.scenario, Scenario::Concurrency { .. }));
+        let scenario_events =
+            if validated_events || !(has_reliability || has_rotation || has_concurrency) {
+                Ok(())
+            } else {
+                Self::validate_section_events(events, projection::SCENARIO_EVENT_KINDS)
+            };
+        let require_scenario_events = |active: bool| -> Result<()> {
+            if active {
+                scenario_events.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+            }
+            Ok(())
+        };
+        let reliability = require_scenario_events(has_reliability)
+            .and_then(|()| {
+                crate::reliability::assess(
+                    m,
+                    cases,
+                    events,
+                    &provider,
+                    payments.ok().map(|p| &p.proofs),
+                )
+            })
+            .unwrap_or_else(Section::invalid);
+        let admissions = payments
+            .ok()
+            .filter(|_| !matches!(application, decisions::Application::Invalid));
+        let (rotation, generations) = payments
+            .map_err(|e| anyhow::anyhow!("{e}"))
+            .and_then(|_| {
+                require_scenario_events(has_rotation)?;
+                crate::rotation_report::assess(self, m, events, cases, admissions)
+            })
+            .unwrap_or_else(|error| (Section::invalid(error), Default::default()));
+        let concurrency = require_scenario_events(has_concurrency)
+            .and_then(|()| {
+                crate::concurrency::assess(
+                    m,
+                    &self.pins(&m.run_id)?.resolved_config,
+                    events,
+                    admissions.map(|p| &p.outcomes),
+                )
+            })
+            .unwrap_or_else(Section::invalid);
+        Ok(Scenarios {
+            provider,
+            help,
+            reliability,
+            rotation,
+            generations,
+            concurrency,
+        })
     }
 }
 fn bounded_json(value: &impl Serialize) -> Result<String> {

@@ -14,7 +14,10 @@ impl crate::rotation::restriction::FundingPermits for FundingOnlyPermits {
     fn validate_treasury(&self, _: &str) -> anyhow::Result<()> {
         Ok(())
     }
-    fn validate_state(&self, _: &serde_json::Value) -> anyhow::Result<()> {
+    fn validate_state(
+        &self,
+        _: &crate::qualification::state::QualificationState,
+    ) -> anyhow::Result<()> {
         Ok(())
     }
     fn reserve_allocations(&self, _: &str, _: &str, _: &[i64]) -> anyhow::Result<Vec<String>> {

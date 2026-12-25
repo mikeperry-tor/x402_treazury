@@ -158,20 +158,55 @@ impl CurrentEvent {
     }
 }
 
+pub(super) const SCENARIO_EVENT_KINDS: &[&str] = &[
+    "application_payment",
+    "application_receipt",
+    "application_debit_verified",
+    "payment_observed",
+    "rotation_started",
+    "restart_requested",
+    "restart_drained",
+    "restart_completed",
+    "execution_started",
+    "execution_resumed",
+    "funding_execution",
+    "bootstrap_wait_started",
+    "bootstrap_wait_progress",
+    "bootstrap_ready",
+    "mcp_dispatch_intent",
+    "mcp_finished",
+    "mcp_failure",
+    "child_finished",
+    "application_network_scope",
+    "application_claim",
+    "application_help",
+    "application_challenge",
+    "application_debit_check",
+    "application_finished",
+    "tor_outage_started",
+    "tor_outage_qualified",
+    "rotation_promotion",
+    "pool_observation_requested",
+    "application_pool_observation",
+    "rotation_refill_ready",
+    "application_session",
+    "restart_checkpoint_unobserved",
+];
+
 impl Registry {
     pub(super) fn current_events(&self, run: &str, scope: Scope) -> Result<Vec<CurrentEvent>> {
         let limit = if matches!(scope, Scope::Claims) { 20000 } else { 50000 };
+        let scenario_in = SCENARIO_EVENT_KINDS
+            .iter()
+            .map(|kind| format!("'{kind}'"))
+            .collect::<Vec<_>>()
+            .join(",");
         let mut statement = self.db.prepare(
             &format!("SELECT kind,{},at FROM events WHERE run=?1 AND (
                 ((?5 OR ?7) AND kind IN ('application_claim','application_finished'))
                 OR (NOT ?5 AND kind='application_payment') OR (?4 AND kind IN ('application_receipt','application_debit_verified','payment_observed'))
                 OR (?2 AND kind IN ('rotation_started','restart_requested','restart_drained','restart_completed'))
-                OR (?3 AND kind IN ('execution_started','execution_resumed','cover_observed','funding_execution',
-                    'bootstrap_wait_started','bootstrap_wait_progress','bootstrap_ready','mcp_dispatch_intent',
-                    'mcp_finished','mcp_failure','child_finished','application_network_scope','application_claim',
-                    'application_help','application_challenge','application_debit_check','application_finished',
-                    'tor_outage_started','tor_outage_qualified','rotation_promotion','pool_observation_requested',
-                    'application_pool_observation','rotation_refill_ready','application_session','restart_checkpoint_unobserved'))
+                OR (?3 AND kind IN ({scenario_in}))
              ) ORDER BY seq LIMIT ?6", document_column("detail")),
         )?;
         let mut rows = statement.query(params![
@@ -259,13 +294,26 @@ impl Registry {
                 .collect::<Result<Vec<_>>>()?;
             let (_, count, completion) = Self::application_observation(m, &result.cases, &records, &result.payments.proofs)?;
             let claims = decisions::Application::Verified(count);
-            let timeline = events
+            let timeline = records
                 .iter()
-                .map(|e| (e["kind"] == "execution_started", e["at"].as_u64()))
+                .map(|e| {
+                    (
+                        matches!(e.detail, QualificationEvent::ExecutionStarted(_)),
+                        u64::try_from(e.at).ok(),
+                    )
+                })
                 .collect();
-            let outage = events.iter().any(|e| e["kind"] == "tor_outage_qualified");
-            let decisions =
-                self.evaluate_scenarios(m, &result.cases, &events, claims, Ok(&result.payments))?;
+            let outage = records
+                .iter()
+                .any(|e| matches!(e.detail, QualificationEvent::TorOutageQualified(_)));
+            let decisions = self.evaluate_scenarios(
+                m,
+                &result.cases,
+                &events,
+                claims,
+                Ok(&result.payments),
+                true,
+            )?;
             for phase in &m.phases {
                 result
                     .phases

@@ -393,6 +393,16 @@ pub fn parse_job(job: &Value) -> Result<CurrentJob> {
         super::records::decode(job).context("lifecycle job evidence missing or malformed")?;
     validate_status(status)
 }
+pub(crate) fn job_status(job: &crate::rotation::store::funding::FundingJob) -> Result<CurrentJob> {
+    validate_status(CurrentJob {
+        complete: job.complete,
+        quoted: job.quoted,
+        timed_out: job.timed_out,
+        credit_recorded: job.credit_recorded,
+        provider_outcome: job.provider_outcome.clone(),
+        source_status: job.source_status.clone(),
+    })
+}
 impl LifecycleJob {
     fn status(&self) -> Result<CurrentJob> {
         validate_status(CurrentJob {

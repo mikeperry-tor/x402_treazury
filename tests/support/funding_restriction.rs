@@ -243,8 +243,11 @@ impl super::super::restriction::FundingPermits for TestPermits {
         ensure!(treasury == self.treasury, "treasury mismatch");
         Ok(())
     }
-    fn validate_state(&self, state: &serde_json::Value) -> Result<()> {
-        self.validate_treasury(state["treasury_status"]["treasury_id"].as_str().unwrap())
+    fn validate_state(
+        &self,
+        state: &crate::qualification::state::QualificationState,
+    ) -> Result<()> {
+        self.validate_treasury(&state.treasury_status.treasury_id)
     }
     fn reserve_allocations(
         &self,

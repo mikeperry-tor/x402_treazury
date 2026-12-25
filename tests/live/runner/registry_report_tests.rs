@@ -529,3 +529,118 @@ async fn historical_pricing_evidence_is_readable_without_live_manifest_authority
     assert_eq!(db.query_row("SELECT COUNT(*) FROM events WHERE kind IN ('execution_started','application_claim','application_payment','funding_execution')", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
     assert_eq!(before["api_reserved_atomic"], 0);
 }
+
+#[test]
+fn scenarios_exclude_cover_observed_and_report_rejects_positional_scenario_events() {
+    let (f, r, _) = report_prepared_fixture(true);
+    r.seed_observation("test_run", "cover_observed", &json!(["not_an_object"]), 10)
+        .unwrap();
+    // cover_observed is outside Scope::Scenarios, so projection ignores it.
+    assert!(r.projection(&f.manifest, true).is_ok());
+
+    // Unknown field on application_finished is ignored by help::assess alone,
+    // so ParseError proves validate_section_events runs for help in report().
+    r.seed_observation(
+        "test_run",
+        "application_finished",
+        &json!({
+            "case": "call",
+            "session": "s",
+            "is_error": false,
+            "failure_category": null,
+            "elapsed_ms": 1,
+            "finished_micros": 2,
+            "unexpected": true
+        }),
+        10,
+    )
+    .unwrap();
+    let err = r.report(Some("test_run"), 10).unwrap_err();
+    assert!(
+        err.downcast_ref::<x402_treazury::config_io::ParseError>()
+            .is_some(),
+        "expected strict event decode error, got: {err:#}"
+    );
+
+    // Positional rotation_started and schema-invalid application_claim degrade
+    // rotation to invalid in report (even when execution has not started and
+    // read_application does not run) and fail projection closed.
+    for (kind, detail, install_catalogs) in [
+        ("rotation_started", json!(["rotation", 0, "req", {}]), true),
+        (
+            "application_claim",
+            json!({"case": "d0", "server": "main", "source": "api"}),
+            false,
+        ),
+    ] {
+        let mut rf = rotation_fixture();
+        rf.manifest.evidence_dir = rf._dir.path().join("evidence");
+        let mut registry = rf.open();
+        rf.prepare(&mut registry);
+        if install_catalogs {
+            report_install_catalogs(&mut rf);
+        }
+        registry.seed_observation("test_run", kind, &detail, 10).unwrap();
+        assert!(registry.projection(&rf.manifest, true).is_err(), "{kind}");
+        let report = registry.report(Some("test_run"), 10).unwrap();
+        assert_eq!(report["rotation"][0]["status"], "invalid", "{kind}");
+    }
+
+    // Positional application_receipt, schema-invalid application_claim, and
+    // cross-section Scope::Scenarios events (such as application_network_scope)
+    // degrade reliability to invalid in report just as projection fails closed.
+    for (kind, detail) in [
+        ("application_receipt", json!(["call"])),
+        (
+            "application_claim",
+            json!({"case": "call", "server": "main", "source": "api"}),
+        ),
+        (
+            "application_network_scope",
+            json!(["sess", {"scope": "origin"}]),
+        ),
+    ] {
+        let mut uf = Fixture::new();
+        uf.manifest.evidence_dir = uf._dir.path().join("evidence");
+        uf.manifest.start.pools.clear();
+        uf.manifest.phases[0].pools.clear();
+        uf.manifest.phases[0].scenario = crate::manifest::Scenario::Reliability {
+            min_spacing_seconds: 1,
+            later_utc_day: false,
+        };
+        uf.manifest.cases[0].unsigned = true;
+        uf.manifest.cases[0].reserve_usdc = "0".into();
+        let mut second = uf.manifest.cases[0].clone();
+        second.id = "call_2".into();
+        uf.manifest.cases.push(second);
+        uf.manifest.windows[0].not_before = 1;
+        uf.manifest.windows[0].not_after = 10;
+        let mut window = uf.manifest.windows[0].clone();
+        window.id = "later_window".into();
+        window.not_before = 20;
+        window.not_after = 30;
+        uf.manifest.windows.push(window);
+        let mut phase = uf.manifest.phases[0].clone();
+        phase.id = "later_phase".into();
+        phase.window = "later_window".into();
+        phase.cases = vec!["call_2".into()];
+        uf.manifest.phases.push(phase);
+        uf.manifest.limits.new_funding_jobs = 0;
+        uf.manifest.limits.total_test_budget_usdc = "0".into();
+        uf.auth.cumulative_test_budget_usdc = "0".into();
+        uf.pins.resolved_config["resolved_wallets"] = json!({"test": {"mode": "static"}});
+        uf.pins.resolved_config["wallet_bindings"]["main"]["api"]["wallet"] = json!("test");
+        uf.pins
+            .resolved_config
+            .as_object_mut()
+            .unwrap()
+            .remove("funding");
+        let mut registry = uf.open();
+        uf.prepare(&mut registry);
+        report_install_catalogs(&mut uf);
+        registry.seed_observation("test_run", kind, &detail, 10).unwrap();
+        assert!(registry.projection(&uf.manifest, true).is_err(), "{kind}");
+        let report = registry.report(Some("test_run"), 10).unwrap();
+        assert_eq!(report["reliability"][0]["status"], "invalid", "{kind}");
+    }
+}

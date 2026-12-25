@@ -756,7 +756,7 @@ impl Store {
             "funding permits already installed"
         );
         permits.validate_treasury(&self.id)?;
-        permits.validate_state(&serde_json::to_value(self.qualification_state()?)?)?;
+        permits.validate_state(&self.qualification_state()?)?;
         self.funding_permits = Some(permits);
         Ok(())
     }

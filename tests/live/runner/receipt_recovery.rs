@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path, time::Duration};
 use x402_treazury::{
     network::{self, IsolationId, NetworkContext, NetworkPolicy},
-    qualification::receipt_expectation,
+    qualification::{receipt_expectation, state::QualificationState},
     rotation::{base::BaseRpc, config::FundingConfig, store},
 };
 
@@ -52,7 +52,7 @@ struct Task {
     policy: NetworkPolicy,
     rpc_digest: String,
 
-    snapshot: Value,
+    snapshot: QualificationState,
     candidates: Vec<Candidate>,
 }
 #[derive(Serialize, Deserialize)]
@@ -62,7 +62,7 @@ struct Candidate {
     receipt: Value,
 }
 
-fn select(report: &Value, snapshot: &Value) -> Result<Vec<Candidate>> {
+fn select(report: &Value, snapshot: &QualificationState) -> Result<Vec<Candidate>> {
     let events = report["runtime_events"]
         .as_array()
         .context("runtime evidence missing")?;
@@ -301,7 +301,11 @@ pub async fn reconcile(state: &Path, run: &str, evidence: &Path) -> Result<u8> {
     let pins = registry.pins(run)?;
     let catalogs = pins.catalogs.as_ref().context("catalog pins missing")?;
     let (archive, _) = catalogs.verify_archive(&manifest)?;
-    let snapshot = json!(store::qualification_state_owned(state, &owner, x402_treazury::rotation::store::ExpectedIdentity::MustMatch(&manifest.treasury_id))?);
+    let snapshot = store::qualification_state_owned(
+        state,
+        &owner,
+        x402_treazury::rotation::store::ExpectedIdentity::MustMatch(&manifest.treasury_id),
+    )?;
 
     let config: ObservationConfig =
         x402_treazury::qualification::records::decode(&archive["deployment"])?;
@@ -456,7 +460,7 @@ mod tests {
                         "https://b.example/".to_owned()];
         let bytes = rpc_input(&urls).unwrap();
         let task = Task { version: 2, policy: NetworkPolicy::default(), rpc_digest: files::hash(&bytes),
-                          candidates: vec![], snapshot: Value::Null };
+                          candidates: vec![], snapshot: empty_snapshot(vec![]) };
         let public = serde_json::to_string(&task).unwrap();
         assert!(!public.contains("MARKER") && !public.contains("https://"));
         assert_ne!(rpc_input(&urls).unwrap(), bytes);
@@ -582,10 +586,59 @@ mod tests {
         assert_eq!(defaults.base_rpc_fallback_url_envs, None);
     }
 
-    fn fixture() -> (Value, Value) {
+    fn empty_snapshot(
+        attempts: Vec<x402_treazury::qualification::state::PaymentAttempt>,
+    ) -> QualificationState {
+        QualificationState {
+            wallet_observations: Vec::new(),
+            lifecycle: x402_treazury::qualification::state::LifecycleSnapshot {
+                schema_version: 2,
+                state_schema_version: 23,
+                treasury_id: "treasury".into(),
+                pools: Vec::new(),
+                funding_jobs: Vec::new(),
+                source_operations: Vec::new(),
+                reserve_releases: Vec::new(),
+            },
+            treasury_status: x402_treazury::rotation::store::Status {
+                schema_version: 2,
+                state_schema_version: 23,
+                treasury_id: "treasury".into(),
+                birthday: 0,
+                snapshot_revision: 1,
+                pools: Vec::new(),
+                sync: None,
+                outgoing_pending: false,
+                sync_complete: false,
+                treasury_operations: Vec::new(),
+                funding_jobs: Vec::new(),
+                reserve_releases: Vec::new(),
+            },
+            payment_attempts: attempts,
+            payment_resolutions: Vec::new(),
+            source_preparations: Vec::new(),
+            pending_source_operations: Vec::new(),
+            unprepared_archives: Vec::new(),
+        }
+    }
+
+    fn fixture() -> (Value, QualificationState) {
         let payment = json!({"case":"case","session":"session","attempt_id":"attempt","pool":"pool","wallet":"wallet","generation":0,"amount":"7","requirements_hash":"hash","address":format!("0x{:040x}",1)});
         let receipt = json!({"case":"case","session":"session","attempt_id":"attempt","receipt":{"classification":"seller_success","network":"eip155:8453","transaction":format!("0x{:064x}",2)}});
-        let snapshot = json!({"payment_attempts":[{"id":"attempt","pool":"pool","wallet":"wallet","generation":0,"amount":"7","requirements_hash":"hash","state":"RESOLVED","payer":format!("0x{:040x}",1),"payee":format!("0x{:040x}",3),"nonce":format!("0x{:064x}",4)}]});
+        let snapshot = empty_snapshot(vec![x402_treazury::qualification::state::PaymentAttempt {
+            id: "attempt".into(),
+            pool: "pool".into(),
+            wallet: "wallet".into(),
+            generation: 0,
+            amount: "7".into(),
+            requirements_hash: Some("hash".into()),
+            state: "RESOLVED".into(),
+            payer: Some(format!("0x{:040x}", 1)),
+            payee: Some(format!("0x{:040x}", 3)),
+            nonce: Some(format!("0x{:064x}", 4)),
+            valid_after: None,
+            valid_before: None,
+        }]);
         (
             json!({"runtime_events":[{"kind":"application_payment","detail":payment},{"kind":"application_receipt","detail":receipt}]}),
             snapshot,

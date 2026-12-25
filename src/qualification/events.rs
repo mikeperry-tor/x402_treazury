@@ -46,8 +46,12 @@ macro_rules! events {
         }
         impl QualificationEvent {
             pub fn decode(kind:&str,raw:&str)->Result<Self> {
+                let value: Value = crate::config_io::parse_json(raw.as_bytes())?;
+                Self::decode_value(kind, &value)
+            }
+            pub fn decode_value(kind:&str,value:&Value)->Result<Self> {
                 match kind {
-                    $($kind => Ok(Self::$variant(Box::new(object(raw)?))),)+
+                    $($kind => Ok(Self::$variant(Box::new(decode_object(value)?))),)+
                     _=>anyhow::bail!("unknown qualification event")
                 }
             }
@@ -176,7 +180,7 @@ pub struct ChildFinished {
 #[serde(deny_unknown_fields)]
 pub struct ApplicationNetworkScope {
     pub session: String,
-    pub observation: Value,
+    pub observation: crate::network::ScopeObservation,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -614,7 +618,7 @@ mod tests {
             ),
             (
                 "application_network_scope",
-                json!({"session":"example","observation":{}}),
+                json!({"session":"example","observation":{"canonical":["owner","pw"],"scope":["scope","pw2"],"origin":"https://example.invalid"}}),
             ),
             (
                 "application_help",
