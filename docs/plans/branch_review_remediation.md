@@ -9,8 +9,8 @@ documentation legibility and ownership overhaul.
 - **Working branch:** `structural_consolidation_reviewable_final`
 - **Starting baseline SHA:** `bba9f848d208295ec3f1d50587806b0f6d6b9c8e`
   (`main`: `c074f3133ea985b45494596a82353536c8a7e301`)
-- **Status:** Plan revised after Round 1 pre-implementation design review;
-  awaiting Round 2 design review verification before implementing Phase 1.
+- **Status:** Plan revised after Round 2 pre-implementation design review;
+  awaiting final Round 3 verification before implementing Phase 1.
 - **External audit reference:** Untracked `branch_review.md` stays unmodified
   for end-of-plan cross-checking.
 
@@ -45,21 +45,22 @@ match the current checkout. Do not run Cargo feature builds in parallel
 
 | Phase or item | Target | Commit or ref | Validation | Review | Status |
 | --- | --- | --- | --- | --- | --- |
-| Plan creation and design review | `docs/plans/branch_review_remediation.md` | `9b17bf72` (Round 1 reviewed; revision pending) | Link and `git diff --check` | Round 1 complete; Round 2 pending | In progress |
-| Phase 1: Core financial, cache, JSON, and audit fixes | `src/rotation/`, `src/private_fs/`, `src/wallet_cli/`, `src/http_cache.rs`, `src/strict_json.rs`, `src/payment/challenge.rs`, `tests/network_audit.rs` | Pending | Focused `make test` + `network_audit` | Pending | Pending |
-| Phase 2: `ExchangeError` consolidation, relay bounds, and provider tools | `src/payment/`, `src/discovery_relay/`, `src/catalog/diagnostics.rs`, `src/discovery/import.rs`, `tools/providers/` | Pending | Focused `make test` + `provider_updates` + complexity check | Pending | Pending |
+| Plan creation and design review | `docs/plans/branch_review_remediation.md` | `9b17bf72`, `e1c445f3` (revised after Round 2) | Link and `git diff --check` | Rounds 1-2 complete; Round 3 pending | In progress |
+| Phase 1: Core financial, cache, JSON, and audit fixes | `src/rotation/`, `src/private_fs/`, `src/wallet_cli/`, `src/http_cache.rs`, `src/strict_json.rs`, `src/payment/challenge.rs`, `tests/network_audit.rs` | Pending | Focused `make test` and `network_audit` | Pending | Pending |
+| Phase 2: `ExchangeError` consolidation, relay bounds, and provider tools | `src/payment/`, `src/discovery_relay/`, `src/catalog/diagnostics.rs`, `src/discovery/import.rs`, `tools/providers/` | Pending | Focused `make test`, `provider_updates`, and complexity check | Pending | Pending |
 | Intermediate integration boundary (Phases 1-2) | Net diff `bba9f848..HEAD`, fixups, and complexity | Pending | `make fmt-check`, `make clippy`, complexity vs `main` | Pending | Pending |
 | Phase 3A: Qualification named-record decoding, supervision, exit codes, and scripts | `src/qualification/`, `tests/live/runner/`, `src/discovery/raw.rs`, `tests/network_audit.rs`, `scripts/diagnose-treasury-sync.py` | Pending | `qualification::`, `integration_preparation`, `network_audit`, script tests | Pending | Pending |
-| Phase 3B: Qualification typed event and state flow consolidation | `src/qualification/`, `tests/live/runner/` | Pending | `qualification::`, `integration_preparation`, complexity vs `main` | Pending | Pending |
-| Phase 4: Documentation ownership, structure, legibility, and provenance | Maintained guides, `AGENTS.md`, `docs/usage/*`, `tests/live/INTEGRATION*.md`, `docs/plans/` | Pending | Link/anchor check, `git diff --check`, `test_agents_md.py` | Pending | Pending |
-| Final integration, `branch_review.md` cross-check, and `make check` | Net branch `main..HEAD`, `docs/testing.md` verified ancestor SHA | Pending | Full `make check` + complexity vs `main` | Pending | Pending |
+| Phase 3B: Qualification typed event and state flow consolidation | `src/qualification/`, `src/rotation/restriction.rs`, `src/rotation/store.rs`, `tests/live/runner/` | Pending | `qualification::`, `integration_preparation`, complexity vs `main` | Pending | Pending |
+| Phase 4: Documentation ownership, structure, legibility, and provenance | Maintained guides, `AGENTS.md`, `docs/usage/*`, `tests/live/INTEGRATION*.md`, `docs/plans/` | Pending | Link and anchor check, `git diff --check`, `test_agents_md.py` | Pending | Pending |
+| Final integration, `branch_review.md` cross-check, and `make check` | Net branch `main..HEAD`, `docs/testing.md` verified ancestor SHA | Pending | Full `make check` and complexity vs `main` | Pending | Pending |
 | Plan retirement and plan-free cleanup review | Delete this plan, remove `docs/README.md` link | Pending | Link check, `git diff --check` | Pending | Pending |
 
 #### Open findings and next action
 
-- Commit the Round 1 design-review revisions to this plan, then run Round 2
-  pre-implementation design review to confirm all 8 design findings are cleanly
-  resolved before implementing Phase 1.
+- Commit the Round 2 design-review refinements (Phase 3A `#[serde(flatten)]`
+  removal in `src/qualification/lifecycle.rs` and Phase 3B non-fatal
+  `Registry::report` boundary), then run Round 3 verification to confirm zero
+  remaining material findings before starting Phase 1.
 
 ## Guardrails and preserved invariants
 
@@ -147,8 +148,8 @@ AST source-audit tripwire before larger refactors depend on it.
     `state == "reserved" && address.is_none()`; `DirectRoute::Near`:
     `state == "unknown_create" && address.is_some()`).
   - Add a shared `DirectOperation::direct_quote()` accessor (~5 lines) to
-    remove repeated `Option<Value>` re-decoding across `direct_swap/send.rs`
-    and `direct_swap/refresh.rs`.
+    remove repeated `Option<Value>` re-decoding across
+    `src/rotation/store/direct_swap/send.rs` and `src/direct_swap/refresh.rs`.
   - Pass the documented Store busy timeout (5s, `docs/local-resource-limits.md`)
     to `private_fs::sqlite::open_readonly` / `inspect` (`src/private_fs/sqlite.rs`)
     so live read-only inspection does not fail immediately with `SQLITE_BUSY`
@@ -168,8 +169,8 @@ AST source-audit tripwire before larger refactors depend on it.
   - In `Slot::read_primary`, use a `Deferred` read transaction for non-catalog
     reads (`slot.resource != "catalog"`). If an oversized entry is detected,
     drop the `Deferred` read transaction first, then open a fresh `Immediate`
-    transaction to recheck size and run `DELETE` + `commit_cache` (preventing
-    SQLite WAL read-to-write lock-upgrade `SQLITE_BUSY`).
+    transaction to recheck size and run `DELETE` with `commit_cache`
+    (preventing SQLite WAL read-to-write lock-upgrade `SQLITE_BUSY`).
 - **Strict JSON and x402 challenges (`src/strict_json.rs`, `src/payment/challenge.rs`, `docs/architecture.md`):**
   - When `strict_json::challenge` produces a projection, verify every top-level
     field outside `accepts` and `extensions` decodes with exact numbers via
@@ -178,10 +179,12 @@ AST source-audit tripwire before larger refactors depend on it.
     `exact`, Static `upto`, and Managed payers (matching `resource.is_null()`
     at `challenge.rs:295-298` and `x402_types::proto::v2::PaymentRequired`):
     filter out `Value::Null` in `validated_extensions`, remove `"extensions": null`
-    in `strip_extensions` while returning `Ok(false)` so `omitted` stays false,
-    and run `validated_extensions(&challenge)?` uniformly across all three modes
-    so non-object non-null values (`[]`, `123`, `"bad"`, `true`) are rejected.
-    Update `docs/architecture.md#payment-extensions-and-offer-metadata` to match.
+    in `strip_extensions` via `if let Some(obj) = challenge.as_object_mut()`
+    while returning `Ok(false)` so `omitted` stays false and non-object inputs
+    cannot panic, and run `validated_extensions(&challenge)?` uniformly across
+    all three modes so non-object non-null values (`[]`, `123`, `"bad"`, `true`)
+    are rejected. Update `docs/architecture.md#payment-extensions-and-offer-metadata`
+    to match.
 - **AST source-audit consolidation (`tests/network_audit.rs`, `Cargo.toml`):**
   - Enable dev-only `syn` feature `"visit"` in `Cargo.toml` (zero `Cargo.lock`
     change) and move both `runtime_egress_constructors_are_centralized` and
@@ -215,7 +218,7 @@ diagnostic and packet leaks.
     in `discovery_relay/document.rs`, `catalog/diagnostics.rs`, and
     `payment/presentation.rs` with matches on `ExchangeError::capture(error)`.
   - Preserve the single-charge-warning invariant on `document::SharedFailure`
-    (`src/payment/presentation.rs:344-346`) and extract 1-2 cohesive helpers
+    (`src/payment/presentation.rs:340-342`) and extract 1-2 cohesive helpers
     from `payment/presentation.rs::kind` so it stays safely below CogC 20 /
     CycC 40.
 - **Remove artificial 16 MiB relay clamp (`src/discovery_relay/document.rs`, `src/discovery_relay/sequence.rs`, `docs/local-resource-limits.md`):**
@@ -223,8 +226,8 @@ diagnostic and packet leaks.
     bounds (`discovery_relay/api.rs:101`, `sequence.rs:333`), preserving
     `relay-large-challenge` (`src/payment/relay_tests.rs:1286-1320`).
   - Pass `None` from `PreparedDocument::acquire` (`document.rs:396`) to match
-    static catalog `Relay::fetch_owned` (`discovery_relay.rs:647`), and centralize
-    one helper on `Entry`:
+    static catalog `Relay::fetch_owned` (`src/discovery_relay.rs:758`), and
+    centralize one helper on `Entry`:
     `fn outer_limit(&self, limit: usize, outer_limit: Option<usize>) -> usize { outer_limit.unwrap_or_else(|| self.cfg.max_response_bytes.max(limit)) }`
     used in both `Entry::client` (`sequence.rs:75`) and its debug log
     (`sequence.rs:701`).
@@ -263,22 +266,28 @@ across `src/qualification/`, `tests/live/runner/`, `src/discovery/raw.rs`, and
 `scripts/diagnose-treasury-sync.py`, paired with scoped `serde_json::from_value`
 audit enforcement.
 
-- **Single strict named-record + redacted decoder (`src/qualification/records.rs`, `src/config_io.rs`, `tests/live/runner/`):**
+- **Single strict named-record and redacted decoder (`src/qualification/records.rs`, `src/qualification/lifecycle.rs`, `src/config_io.rs`, `tests/live/runner/`):**
   - Route current evidence and authority decoding (`ScopeObservation`,
     `Registry::manifest`, `QualificationInputs::from_binding`,
     `QualificationContract::validate_pins`, `BuildIdentity`,
     `rotation_promotion`, `restart_report` bindings, schema-3 `balance_evidence`,
-    and Tor/receipt/cover records) through one named-record +
+    and Tor, receipt, and cover records) through one named-record and
     parse-boundary-redacted owner.
   - For internally tagged `Scenario` and `semantics::Check`
     (`#[serde(tag = "kind")]`, where Serde's `ContentDeserializer` bypasses
     `Records`), dispatch on `"kind"` from a JSON object and decode each
     variant's payload struct through `records::decode`, with a regression test
     rejecting positional `RotationRound` arrays.
-  - Return `(manifest, pins)` from `qualification::authority` /
+  - In `src/qualification/lifecycle.rs:441,451,470` (`Admission`, `Receipt`,
+    and `Debit`), remove `#[serde(flatten)] key: Correlation` (which also
+    routes through `ContentDeserializer` and bypasses `Records`), inline
+    `case`, `session`, and `attempt_id` with a `.key()` helper, and add a
+    regression test rejecting positional arrays for nested `receipt` and
+    `proof`.
+  - Return `(manifest, pins)` from `qualification::authority` and
     `session_authority` to remove duplicate `pins.payload` queries and parses
     inside child `IMMEDIATE` transactions (`payment.rs:94`,
-    `funding/registry_state.rs:31`).
+    `funding/registry.rs:58`, and `funding/registry_state.rs:32`).
   - Replace all production `serde_json::from_value` calls in
     `src/qualification/`, `tests/live/runner/`, `src/rotation/store/`,
     `src/direct_swap/refresh.rs`, `src/direct_swap/route.rs`, and
@@ -290,12 +299,12 @@ audit enforcement.
     diagnostics to callers).
 - **Supervision, exit codes, redaction, and diagnostics (`tests/live/runner/`):**
   - Route error diagnostics through `crate::terminal_error(&error)` at
-    `tor/session.rs:390`, `execution.rs:124`, and `execution.rs:517`.
+    `tor/session.rs:390`, `execution.rs:128`, and `execution.rs:529`.
   - Fix owned-Tor `tor/session.rs::supervise` exit codes: `4` (or `Err`) on
     `outcome.is_err()` or `isolation.is_err()`, `2` on completed semantic
     failures (`outcome == Ok(2)`) with valid isolation, satisfied outage, and
-    no cancellation, `3` for incomplete/cancelled runs, and `0` only when all
-    checks pass.
+    no cancellation, `3` for incomplete or cancelled runs, and `0` only when
+    all checks pass.
   - In `execution.rs::run_inner` / `publish_completion`, classify valid-output
     cover-sample shortages on cancelled or incomplete runs as exit `3` (keeping
     exit `4` for missing, corrupt, or duplicate cover evidence; check existing
@@ -327,20 +336,33 @@ Eliminate `CurrentEvent -> Value -> re-parse` and `QualificationState -> Value`
 round-trips across `src/qualification/` and `tests/live/runner/` while
 preserving legacy schema-2 archive reporting.
 
-- **Typed event evaluation with legacy archive separation (`tests/live/runner/registry.rs`, `registry_projection.rs`, `*_report.rs`):**
+- **Typed event evaluation with non-fatal reporting and legacy archive separation (`tests/live/runner/registry.rs`, `registry_projection.rs`, `*_report.rs`):**
   - Keep `archive::observation` and `archive::manifest` strictly for
-    human-readable report serialization (`report["runtime_events"]`).
-  - Feed typed `&[CurrentEvent]` into `evaluate_scenarios` (`help`,
-    `reliability`, `rotation_report`, `restart_report`, `concurrency`), skipping
-    known display-only legacy kinds (`application_pricing` and
-    `outage_backup_completed`) in `Registry::report` while strictly decoding all
-    scenario events via `QualificationEvent::decode` so `report` and
-    `projection` cannot disagree.
-- **Typed `QualificationState` flow (`src/qualification/debit.rs`, `src/qualification/funding/registry_state.rs`, `src/qualification/events.rs`):**
-  - Pass `&QualificationState` directly into `receipt_expectation` and
+    human-readable report serialization (`report["runtime_events"]`), and
+    remove non-scenario display-only kinds (`cover_observed`,
+    `application_pricing`, `outage_backup_completed`) from scenario evaluation
+    so `Scope::Scenarios` contains only events consumed by scenario evaluators.
+  - Keep `Registry::projection` fail-closed on
+    `self.current_events(run, Scope::Scenarios)?`.
+  - In `Registry::report`, decode scenario event subsets per section through
+    `QualificationEvent::decode` (never passing raw positional-array `Value`s
+    so `report` can never mark `"passed"` what `projection` rejects) while
+    preserving the tested non-fatal offline reporting contract in
+    `tests/live/runner/registry_report_tests.rs`: malformed `application_claim`
+    or `application_debit_verified` rows still degrade `application_evidence`,
+    `canonical_api_debits`, and rotation sections non-fatally (keeping
+    `rotation: []` on smoke-only runs and keeping `help` fatal on missing
+    `case` or malformed `application_help`).
+- **Typed `QualificationState` flow (`src/qualification/debit.rs`, `src/qualification/funding/registry.rs`, `src/qualification/funding/registry_state.rs`, `src/qualification/events.rs`, `src/rotation/restriction.rs`, `src/rotation/store.rs`):**
+  - Update `FundingPermits::validate_state(&self, state: &QualificationState)`
+    (alongside its `Store` caller at `src/rotation/store.rs:759`,
+    `RegistryPermits`, and its 3 test stubs in `opportunity_tests.rs`,
+    `retirement_tests.rs`, and `tests/support/funding_restriction.rs`) and pass
+    `&QualificationState` directly into `receipt_expectation` and
     `funding::registry_state::validate`, removing manual `Value` indexing
-    helpers (`current["treasury_status"]["pools"]`) and bringing
-    `registry_state.rs::validate_payments` cleanly below CogC 20.
+    helpers (`current["treasury_status"]["pools"]`), updating
+    `registry_state.rs` unit fixtures to typed `QualificationState`, and
+    bringing `registry_state.rs::validate_payments` cleanly below CogC 20.
   - Replace remaining untyped `Value` fields in `src/qualification/events.rs`
     where typed structs from `state.rs` or `events.rs` eliminate re-parsing.
 - **Acceptance evidence:** `make test CARGO_ARGS='--lib' TEST_ARGS='qualification::'`,
