@@ -588,14 +588,10 @@ fn validate_prior_payment(
     let resolution = resolutions
         .get(id)
         .context("earlier payment lacks canonical resolution")?;
-    let outcome = name(resolution, "outcome")?;
-    ensure!(
-        matches!(outcome, "USED" | "EXPIRED_UNUSED")
-            && resolution["height"].as_u64().is_some()
-            && resolution["block_time"].as_u64().is_some(),
-        "earlier payment resolution is unclassified or malformed"
-    );
-    let _: alloy_primitives::B256 = name(resolution, "hash")?.parse()?;
+    crate::qualification::events::decode_object::<crate::qualification::state::PaymentResolution>(
+        resolution,
+    )?
+    .validate(id)?;
     for field in [
         "pool",
         "wallet",

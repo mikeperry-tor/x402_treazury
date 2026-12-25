@@ -1076,11 +1076,48 @@ fn later_success_never_hides_an_earlier_pending_authorization() {
             .unwrap();
         if earlier == Some("EXPIRED_UNUSED") {
             let db = report_db(&f);
-            for (kind,field,bad,original) in [
-                ("application_payment","stage","invalid","signed_admission_pending"),
-                ("application_claim","session","different","s"),
-            ]{
-                let update=|value:&str|db.execute("UPDATE events SET detail=json_set(detail,?1,?2) WHERE kind=?3",rusqlite::params![format!("$.{field}"),value,kind]).unwrap();
+            let old: String = db
+                .query_row(
+                    "SELECT detail FROM events WHERE kind='payment_observed'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let mut invalid: Value = serde_json::from_str(&old).unwrap();
+            let row = invalid["attempts"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|r| r["attempt_id"] == "a")
+                .unwrap();
+            row["resolution"]["hash"] = json!("malformed");
+            db.execute(
+                "UPDATE events SET detail=?1 WHERE kind='payment_observed'",
+                [invalid.to_string()],
+            )
+            .unwrap();
+            assert!(r.verified_debits("test_run").is_err());
+            db.execute(
+                "UPDATE events SET detail=?1 WHERE kind='payment_observed'",
+                [old],
+            )
+            .unwrap();
+            for (kind, field, bad, original) in [
+                (
+                    "application_payment",
+                    "stage",
+                    "invalid",
+                    "signed_admission_pending",
+                ),
+                ("application_claim", "session", "different", "s"),
+            ] {
+                let update = |value: &str| {
+                    db.execute(
+                        "UPDATE events SET detail=json_set(detail,?1,?2) WHERE kind=?3",
+                        rusqlite::params![format!("$.{field}"), value, kind],
+                    )
+                    .unwrap()
+                };
                 update(bad);
                 assert!(r.application_evidence("test_run").is_err());
                 assert!(r.reserve_batch("test_run","invalid_admission",&["next".into()],12).is_err());
@@ -1119,7 +1156,7 @@ fn later_success_never_hides_an_earlier_pending_authorization() {
                 db.execute("UPDATE events SET detail=?1 WHERE kind='application_debit_verified'",[proof.to_string()]).unwrap();
             }
             let misplaced = json!({"case":"next","outcome":"EXPIRED_UNUSED","owner_closed":true,
-                "attempts":[{"attempt_id":"b","resolution":{"attempt_id":"b","outcome":"EXPIRED_UNUSED","height":12,"hash":"block","block_time":100}}]});
+                "attempts":[{"attempt_id":"b","resolution":{"attempt_id":"b","outcome":"EXPIRED_UNUSED","height":12,"hash":format!("0x{:064x}",2),"block_time":100}}]});
             db.execute("INSERT INTO events(run,kind,detail,at) VALUES('test_run','payment_observed',?1,12)",[misplaced.to_string()]).unwrap();
             assert!(r.verified_debits("test_run").is_err());
             assert!(r.reserve_batch("test_run", "misplaced", &["next".into()], 12).is_err());

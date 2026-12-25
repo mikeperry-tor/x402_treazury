@@ -26,17 +26,7 @@ pub(super) fn checked_outcomes<'a>(
                 "canonical observation differs from payment admission"
             );
             let resolution = &row.resolution;
-            ensure!(
-                resolution.attempt_id == row.attempt_id
-                    && resolution.height >= 0
-                    && resolution.block_time >= 0
-                    && !resolution.hash.is_empty(),
-                "canonical attempt observation incomplete"
-            );
-            ensure!(
-                matches!(resolution.outcome.as_str(), "USED" | "EXPIRED_UNUSED"),
-                "unknown canonical authorization outcome"
-            );
+            resolution.validate(&row.attempt_id)?;
             ensure!(
                 result
                     .insert(row.attempt_id.clone(), resolution.outcome.clone())
@@ -248,13 +238,10 @@ impl<'a> Journal<'a> {
             verify_admission(payment, attempt)?;
             if let Some(&resolution) = resolution {
                 ensure!(
-                    attempt.state == "RESOLVED"
-                        && resolution.height >= 0
-                        && resolution.block_time >= 0
-                        && resolution.hash.parse::<alloy_primitives::B256>().is_ok()
-                        && matches!(resolution.outcome.as_str(), "USED" | "EXPIRED_UNUSED"),
-                    "invalid canonical payment resolution"
+                    attempt.state == "RESOLVED",
+                    "resolution lacks resolved attempt"
                 );
+                resolution.validate(&attempt.id)?;
                 attempts.insert(attempt.id.as_str(), resolution);
             } else {
                 pending = true;

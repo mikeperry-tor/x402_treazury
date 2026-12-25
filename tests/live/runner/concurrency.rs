@@ -431,7 +431,7 @@ mod tests {
             report(&m, &config, &evidence).unwrap()[0]["status"],
             "incomplete"
         );
-        evidence["runtime_events"].as_array_mut().unwrap().push(json!({"kind":"payment_observed","detail":{"case":"a","outcome":"EXPIRED_UNUSED","owner_closed":true,"attempts":[{"attempt_id":"a","resolution":{"attempt_id":"a","outcome":"EXPIRED_UNUSED","height":10,"hash":"canonical","block_time":100}}]}}));
+        evidence["runtime_events"].as_array_mut().unwrap().push(json!({"kind":"payment_observed","detail":{"case":"a","outcome":"EXPIRED_UNUSED","owner_closed":true,"attempts":[{"attempt_id":"a","resolution":{"attempt_id":"a","outcome":"EXPIRED_UNUSED","height":10,"hash":format!("0x{:064x}",1),"block_time":100}}]}}));
         let result = report(&m, &config, &evidence).unwrap();
         assert_eq!(result[0]["status"], "passed");
         assert_eq!(result[0]["paid_calls"], 2);

@@ -86,6 +86,21 @@ pub struct PaymentResolution {
     pub block_time: i64,
 }
 
+impl PaymentResolution {
+    pub fn validate(&self, attempt: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !attempt.is_empty()
+                && self.attempt_id == attempt
+                && self.height >= 0
+                && self.block_time >= 0
+                && self.hash.parse::<alloy_primitives::B256>().is_ok()
+                && matches!(self.outcome.as_str(), "USED" | "EXPIRED_UNUSED"),
+            "invalid canonical payment resolution"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Preparation {

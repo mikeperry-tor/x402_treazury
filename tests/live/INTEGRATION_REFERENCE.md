@@ -354,6 +354,9 @@ transaction. Ownership version 1 identifies the payer role and reserve
 claim. Balance schema 3 records an optional `estimate_atomic`. Legacy schema
 2 records still require `remaining == balance - exposure`. The report checks
 distinct payers or nonces and canonical debit proofs after the calls.
+Canonical payment observations require the matching attempt, nonnegative
+height and time, a 32-byte block hash and a known outcome. An invalid
+earlier observation prevents a later debit from certifying a case total.
 The runner checks typed application events for dispatch dependencies and
 execution eligibility, including unsigned cases. Each current registry
 document must fit the 16 MiB evidence limit. The runner checks executable
