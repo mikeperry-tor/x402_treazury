@@ -767,6 +767,25 @@ mod tests {
             "source unavailable: invalid public evidence URL"
         );
         assert!(provider.pricing[0].hash.is_none());
+        let config = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, config.replace("token=x", "token=changed")).unwrap();
+        let current = capture_provider(
+            dir.path(),
+            "demo",
+            path.to_str().unwrap(),
+            provider.evidence.clone(),
+        )
+        .await
+        .unwrap();
+        for (prior, changed) in [(&provider, true), (&current, false)] {
+            let packet =
+                compare::compare_provider(dir.path(), &current, Some((dir.path(), prior))).unwrap();
+            let serialized = packet.to_string();
+            assert!(!serialized.contains("token="));
+            assert_eq!(packet["pricing"]["relocation"]["source_changed"], changed);
+            assert!(packet["pricing"]["external_source"].is_null());
+            assert!(packet["pricing"]["relocation"]["previous_external_source"].is_null());
+        }
     }
 
     #[test]

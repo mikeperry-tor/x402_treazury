@@ -391,6 +391,28 @@ fn pricing_sources(
     facts.compared |= !removed.is_empty();
     (json!({"sources":sources,"removed_sources":removed}), facts)
 }
+fn external_source(provider: &Provider) -> Option<&str> {
+    provider
+        .config
+        .as_ref()?
+        .pricing
+        .as_ref()
+        .map(|p| p.source.as_str())
+        .filter(|s| *s != "catalog")
+}
+
+fn display_source(source: &str) -> Option<&str> {
+    public_source(source).is_ok().then_some(source)
+}
+
+fn comparison_document(raw: &[u8], purpose: &str, hide_config: bool) -> Value {
+    if hide_config && purpose == "provider TOML" {
+        json!({"sha256":hash(raw)})
+    } else {
+        document(raw)
+    }
+}
+
 fn pricing_section(
     run: &Path,
     provider: &Provider,
@@ -401,20 +423,11 @@ fn pricing_section(
         .config
         .as_ref()
         .and_then(|cfg| cfg.pricing.as_ref());
-    let previous = prior
-        .and_then(|(_, provider)| provider.config.as_ref())
-        .and_then(|cfg| cfg.pricing.as_ref());
     let catalog_key = runtime["pricing"]["catalog_key"]
         .as_str()
         .or_else(|| current.and_then(|pricing| pricing.catalog_key()));
-    let external_source = current
-        .as_ref()
-        .filter(|pricing| pricing.source != "catalog")
-        .map(|pricing| pricing.source.clone());
-    let previous_external = previous
-        .as_ref()
-        .filter(|pricing| pricing.source != "catalog")
-        .map(|pricing| pricing.source.clone());
+    let previous_external = prior.and_then(|(_, p)| external_source(p));
+    let external_source = external_source(provider);
     let priced = runtime["pricing"]["pricing_metadata_operations"]
         .as_u64()
         .unwrap_or(0);
@@ -425,12 +438,12 @@ fn pricing_section(
     facts.changed |= source_changed;
     let packet = json!({
         "catalog_key": catalog_key,
-        "external_source": external_source,
+        "external_source": external_source.and_then(display_source),
         "evidence": evidence["sources"],
         "relocation": {
             "catalog_key_absent": catalog_key_absent,
             "source_changed": source_changed,
-            "previous_external_source": previous_external,
+            "previous_external_source": previous_external.and_then(display_source),
             "removed_sources": evidence["removed_sources"],
         },
         "signals": {
@@ -441,11 +454,15 @@ fn pricing_section(
     });
     (packet, facts)
 }
-fn compare_provider(
+pub(super) fn compare_provider(
     run: &Path,
     provider: &Provider,
     prior: Option<(&Path, &Provider)>,
 ) -> Result<Value> {
+    let hide_config = std::iter::once(provider)
+        .chain(prior.map(|(_, p)| p))
+        .filter_map(external_source)
+        .any(|source| display_source(source).is_none());
     let multiple_schemas = provider
         .inputs
         .iter()
@@ -476,7 +493,8 @@ fn compare_provider(
             });
         let comparison = match (read.hash.as_ref(), basis) {
             (Some(_), Some((path, old, label))) if old.hash.is_some() => {
-                let changes = diff(&document(&bytes(path, old)?), &document(&bytes(run, read)?));
+                let display = |raw: &[u8]| comparison_document(raw, &read.purpose, hide_config);
+                let changes = diff(&display(&bytes(path, old)?), &display(&bytes(run, read)?));
                 facts.changed |= !local_input(&read.purpose) && !changes.is_empty();
                 facts.compared |= !local_input(&read.purpose);
                 json!({
