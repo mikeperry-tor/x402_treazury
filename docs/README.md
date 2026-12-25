@@ -51,6 +51,7 @@ CLI walkthroughs.
 requires explicit design decisions, including
 [artifact storage](plans/artifact_storage.md),
 [complexity analyzer update](plans/complexity_analyzer_update.md),
+[convergence review follow-up](plans/convergence.md),
 [custom pricing adapters](plans/custom-pricing-adapters.md),
 [discovery improvements](plans/discovery_improvements.md),
 [OpenAPI authentication](plans/openapi_authentication.md),
