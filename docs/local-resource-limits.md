@@ -36,6 +36,7 @@ responses. Visibility never justifies adding a limit.
 
 | Boundary | Limit | Behavior when exceeded |
 | --- | --- | --- |
+| Incoming MCP stdio line | 16 MiB including newline (rmcp line limit) | Discards the oversized line with a warning and resumes at the next line. |
 | Incoming MCP HTTP body | 4 MiB (`MCP_REQUEST_BYTES` in `src/limits.rs`, enforced in `src/server.rs`) | Rejects with HTTP `413` and `WARN`. |
 | API response body | 16 MiB default (`max_response_bytes`) | Checked on `Content-Length` and stream; rejects whole with `WARN`. |
 | Help and usage documents | 4 MiB default (`max_help_bytes`) | Rejects whole with `WARN` (probes log `DEBUG`). |

@@ -248,10 +248,5 @@ mod tests {
                 assert_eq!(route.body, body);
             }
         }
-        // MCP arguments already are serde_json::Map: exact duplicate keys have
-        // collapsed before raw validation, while case variants remain detectable.
-        let args: Value = serde_json::from_str(r#"{"method":"GET","url":"https://api.example.com","headers":{"x-label":"first","x-label":"last"}}"#).unwrap();
-        let (_, headers) = request(args.as_object().unwrap()).unwrap();
-        assert_eq!(headers.0["x-label"], "last");
     }
 }

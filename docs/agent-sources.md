@@ -263,6 +263,9 @@ Rules for caller-supplied `headers`:
   body-driven POST retries and recover only from pre-dispatch TLS
   connection-establishment failures; see
   [unsigned x402 retries](architecture.md#unsigned-x402-requests-and-post-retries).
+- **JSON arguments:** Use unique keys throughout the request, including
+  headers and nested bodies. Both MCP transports reject duplicates and
+  numbers that would lose precision before calling the tool.
 - **No automatic idempotency:** Unlike generated OpenAPI tools, `raw_call` does
   not synthesize or remember `Idempotency-Key` headers; the caller owns any
   idempotency header it passes.

@@ -67,6 +67,7 @@ pub(crate) mod test_ports;
 pub mod config_io;
 pub mod private_fs;
 mod strict_json;
+pub use strict_json::validate_mcp_message;
 
 /// TOML diagnostics can quote a whole source line or a rejected value.
 /// Preserve the usual CLI cause chain only when it has no TOML parser error.

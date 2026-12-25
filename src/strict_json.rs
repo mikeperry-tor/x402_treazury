@@ -18,6 +18,11 @@ pub(crate) fn from_str<'a, T: Deserialize<'a>>(text: &'a str) -> Result<T> {
     from_slice(text.as_bytes())
 }
 
+/// Check a complete MCP message before rmcp converts arguments to maps.
+pub fn validate_mcp_message(bytes: &[u8]) -> Result<()> {
+    Document::parse(bytes, Numbers::Exact).map(drop)
+}
+
 /// Plain text is allowed only when the entire input fails JSON framing.
 /// After framing, a rejected field or value invalidates the evidence.
 pub fn provider_json(text: &str) -> Result<Option<Value>> {

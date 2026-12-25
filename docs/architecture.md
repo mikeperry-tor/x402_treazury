@@ -140,6 +140,11 @@ and isolation policy, transport flags, timeouts, limits, and resource kind.
 
 `src/server/` serves stateless Streamable HTTP at `/mcp` (no session header or
 sticky session required) and stdio for standalone providers.
+Both transports check complete JSON messages before rmcp constructs maps.
+Duplicate keys and numbers that would lose precision fail before dispatch.
+HTTP checks the body after authentication, Host, Origin, Accept and
+Content-Type checks. Stdio rejects
+ambiguous messages as invalid requests and continues at the next line.
 
 - **Incoming bounds and authentication:** MCP HTTP requests have a 4 MiB body
   limit (returning HTTP `413` with a stderr warning). Bearer authentication

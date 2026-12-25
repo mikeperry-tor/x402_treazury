@@ -422,6 +422,34 @@ impl Server {
     }
 }
 
+// Validate lazily so rmcp can reject headers before polling the body.
+fn strict_mcp_body(body: axum::body::Body) -> axum::body::Body {
+    use axum::body::{Body, Bytes};
+    use futures_util::{StreamExt, stream};
+    Body::from_stream(
+        stream::once(async move {
+            let mut stream = body.into_data_stream();
+            let mut bytes = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                let Ok(chunk) = chunk else {
+                    return vec![Err(std::io::Error::other("MCP body read failed"))];
+                };
+                if chunk.len() > crate::limits::MCP_REQUEST_BYTES - bytes.len() {
+                    // Let rmcp produce its normal 413 without copying the overflow.
+                    return vec![Ok(Bytes::from(bytes)), Ok(chunk)];
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            if crate::validate_mcp_message(&bytes).is_err() {
+                // rmcp reports a malformed body without echoing rejected values.
+                bytes.clear();
+            }
+            vec![Ok(Bytes::from(bytes))]
+        })
+        .flat_map(stream::iter),
+    )
+}
+
 pub fn http_app(server: Server, token: String) -> Result<axum::Router> {
     http_app_with_auth(server, Some(token))
 }
@@ -453,6 +481,11 @@ pub fn http_app_with_auth(server: Server, token: Option<String>) -> Result<axum:
             )
                 .into_response();
         }
+        let request = if request.method() == axum::http::Method::POST {
+            request.map(strict_mcp_body)
+        } else {
+            request
+        };
         let response = next.run(request).await;
         if response.status() == StatusCode::PAYLOAD_TOO_LARGE {
             tracing::warn!(

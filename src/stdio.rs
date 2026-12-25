@@ -17,24 +17,8 @@ pub fn transport() -> io::Result<(Input, tokio::io::Stdout)> {
     std::thread::Builder::new()
         .name("mcp-stdin".into())
         .spawn(move || {
-            use io::Read;
-            let input = io::stdin();
-            let mut input = input.lock();
-            loop {
-                let mut bytes = vec![0; 8192];
-                let result = match input.read(&mut bytes) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        bytes.truncate(n);
-                        Ok(bytes)
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) => Err(e),
-                };
-                let failed = result.is_err();
-                if send.blocking_send(result).is_err() || failed {
-                    break;
-                }
+            if let Err(error) = forward(io::stdin().lock(), &send) {
+                let _ = send.blocking_send(Err(error));
             }
         })?;
     Ok((
@@ -45,6 +29,42 @@ pub fn transport() -> io::Result<(Input, tokio::io::Stdout)> {
         },
         tokio::io::stdout(),
     ))
+}
+
+fn forward(
+    mut input: impl io::BufRead,
+    send: &mpsc::Sender<io::Result<Vec<u8>>>,
+) -> io::Result<()> {
+    use io::{BufRead, Read};
+    use rmcp::transport::async_rw::DEFAULT_MAX_LINE_LENGTH as LIMIT;
+    let mut line = Vec::new();
+    while !send.is_closed() {
+        line.clear();
+        let n = (&mut input)
+            .take(LIMIT as u64)
+            .read_until(b'\n', &mut line)?;
+        if !line.ends_with(b"\n") {
+            if n < LIMIT {
+                break;
+            }
+            tracing::warn!(limit_bytes = LIMIT, "Discarding oversized MCP input line");
+            input.skip_until(b'\n')?;
+            continue;
+        }
+        // Match rmcp's optional single UTF-8 BOM and syntax error handling.
+        let json = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&line);
+        let frame = match x402_treazury::validate_mcp_message(json) {
+            Ok(()) => line.as_slice(),
+            Err(error) if error.is_data() => b"{}\n",
+            Err(_) => continue,
+        };
+        for chunk in frame.chunks(8192) {
+            if send.blocking_send(Ok(chunk.to_vec())).is_err() {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
 }
 
 pub struct Input {

@@ -457,6 +457,14 @@ async fn authenticated_stateless_http_initializes_lists_and_calls() {
     assert!(!refreshed.to_string().contains("Private other listener"));
     assert_eq!(refreshed["result"]["tools"], listed["result"]["tools"]);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+    for arguments in [r#"{"x":1,"\u0078":2}"#, r#"{"x":0.1000000000000000001}"#] {
+        let message = format!(
+            r#"{{"jsonrpc":"2.0","id":91,"method":"tools/call","params":{{"name":"test_hello","arguments":{arguments}}}}}"#
+        );
+        let response = request(json!({})).body(message).send().await.unwrap();
+        assert_eq!(response.status(), 415);
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
     for (name, expected) in [
         ("test_hello", "hello"),
         ("test_help", "vendor documentation"),
