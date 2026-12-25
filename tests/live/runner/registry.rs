@@ -486,7 +486,7 @@ impl Registry {
             [run],
             |r| row_document(r, 0),
         )?;
-        Ok(parse_json(raw.as_bytes())?)
+        Ok(x402_treazury::qualification::records::parse(raw.as_bytes())?)
     }
     /// Decode only retained observations. The stored bytes and pins stay intact;
     /// execution continues to use the strict current manifest reader above.

@@ -131,7 +131,8 @@ pub fn markdown(report: &Value) -> Result<String> {
 
 fn render_provider_stages(out: &mut String, report: &Value) -> Result<()> {
     if let Some(summary) = report.get("summary") {
-        let view: crate::report_model::Report = serde_json::from_value(summary.clone())?;
+        let view: crate::report_model::Report =
+            x402_treazury::qualification::records::decode(summary)?;
         ensure!(view.version == 2, "unsupported summary version");
         ensure!(
             view.providers.len() <= 10000,

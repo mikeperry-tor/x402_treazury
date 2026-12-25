@@ -21,9 +21,9 @@ impl RegistryPermits {
     fn new(binding: qualification::Binding) -> Self {
         Self::shared(qualification::Guard::new(binding, true).unwrap())
     }
-    fn authority(&self, db: &Connection, treasury: &str) -> Result<Value> {
+    fn authority(&self, db: &Connection, treasury: &str) -> Result<(Value, Value)> {
         let at = qualification::now()?;
-        let manifest = qualification::authority(db, &self.session.binding, at)?;
+        let (manifest, pins) = qualification::session_authority(db, &self.session.binding, at)?;
         ensure!(
             manifest["windows"]
                 .as_array()
@@ -41,7 +41,7 @@ impl RegistryPermits {
             manifest["treasury_id"] == treasury,
             "qualification treasury binding differs"
         );
-        Ok(manifest)
+        Ok((manifest, pins))
     }
     fn permit_pool(&self, db: &Connection, job: &str) -> Result<String> {
         db.query_row(
@@ -53,7 +53,7 @@ impl RegistryPermits {
         .context("funding permit missing for preparation")
     }
 
-    fn validate_pool_scope(&self, db: &Connection, manifest: &Value, pool: &str) -> Result<()> {
+    fn validate_pool_scope(&self, manifest: &Value, pins: &Value, pool: &str) -> Result<()> {
         ensure!(
             manifest["start"]["pools"]
                 .as_array()
@@ -62,15 +62,6 @@ impl RegistryPermits {
                 .any(|p| p == pool),
             "qualification funding pool is outside reviewed scope"
         );
-        let raw: String = db.query_row(
-            &format!(
-                "SELECT {} FROM pins WHERE run=?1 ORDER BY revision DESC LIMIT 1",
-                crate::qualification::document_column("payload")
-            ),
-            [&self.session.binding.run],
-            |r| crate::qualification::row_document(r, 0),
-        )?;
-        let pins = qualification::bounded(raw)?;
         ensure!(
             pins["resolved_config"]["resolved_wallets"][pool]["mode"] == "zcash_rotation",
             "qualification funding pool is not managed"
@@ -99,13 +90,14 @@ impl RegistryPermits {
         tx: &mut rusqlite::Transaction<'_>,
         treasury: &str,
         manifest: &Value,
+        pins: &Value,
         allocations: &[(&str, i64)],
     ) -> Result<Vec<String>> {
         let (run_limit, cumulative_limit) = self.limits(tx, manifest)?;
         let mut requests = Vec::new();
         let mut jobs = Vec::new();
         for (pool, sequence) in allocations {
-            self.validate_pool_scope(tx, manifest, pool)?;
+            self.validate_pool_scope(manifest, pins, pool)?;
             ensure!(*sequence >= 0, "invalid allocation sequence");
             // Length-delimited JSON input, domain separated from all payment and
             // network identities. Session/process/quote changes do not change it.
@@ -163,18 +155,18 @@ impl FundingPermits for RegistryPermits {
     ) -> Result<Vec<String>> {
         let mut db = self.session.database()?;
         let mut tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let manifest = self.authority(&tx, treasury)?;
+        let (manifest, pins) = self.authority(&tx, treasury)?;
         let allocations: Vec<_> = sequences.iter().map(|sequence| (pool, *sequence)).collect();
-        let jobs = self.reserve_batch(&mut tx, treasury, &manifest, &allocations)?;
+        let jobs = self.reserve_batch(&mut tx, treasury, &manifest, &pins, &allocations)?;
         tx.commit()?;
         Ok(jobs)
     }
     fn check_preparation(&self, treasury: &str, job: &str) -> Result<()> {
         let mut db = self.session.database()?;
         let tx = db.transaction()?;
-        let manifest = self.authority(&tx, treasury)?;
+        let (manifest, pins) = self.authority(&tx, treasury)?;
         let pool = self.permit_pool(&tx, job)?;
-        self.validate_pool_scope(&tx, &manifest, &pool)?;
+        self.validate_pool_scope(&manifest, &pins, &pool)?;
         tx.commit()?;
         Ok(())
     }
@@ -187,9 +179,9 @@ impl FundingPermits for RegistryPermits {
     ) -> Result<()> {
         let mut db = self.session.database()?;
         let mut tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let manifest = self.authority(&tx, treasury)?;
+        let (manifest, pins) = self.authority(&tx, treasury)?;
         let pool = self.permit_pool(&tx, job)?;
-        self.validate_pool_scope(&tx, &manifest, &pool)?;
+        self.validate_pool_scope(&manifest, &pins, &pool)?;
         super::reserve_source(
             &mut tx,
             &self.session.binding.run,

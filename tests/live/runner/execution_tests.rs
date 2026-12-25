@@ -665,8 +665,11 @@ async fn run_fixture(failure: Failure) {
                     Failure::Settlement => {
                         "post-batch wait cannot fit within remaining phase/run/window deadline"
                     }
-                    Failure::BeforeDispatchStop | Failure::BeforeDispatchFault => {
-                        "phase deadline/cancellation/child failure prevents dispatch"
+                    Failure::BeforeDispatchStop => {
+                        "qualification cancelled, accepted calls remain reserved"
+                    }
+                    Failure::BeforeDispatchFault => {
+                        "application failed during qualification observation"
                     }
                     Failure::Dependency => "fixture managed prerequisite readiness failed",
                     Failure::Reservation => {
@@ -1144,4 +1147,317 @@ async fn completion_time_precedes_collection_and_includes_the_final_poll() {
     assert!(late.late);
     record_completion(&mut f.registry, &f.manifest, peer).unwrap();
     assert!(f.registry.response(run, "d0").is_ok());
+}
+
+#[tokio::test]
+async fn cover_shortage_exits_incomplete_while_corrupt_cover_stays_fatal() {
+    use crate::registry::{Authorization, Pins};
+    use x402_treazury::cover::metrics::{Metrics, REPORT_PREFIX};
+    for valid_zero_sample_cover in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let store = x402_treazury::rotation::store::Store::create(
+            &state,
+            &dir.path().join("key"),
+            1,
+            b"cover shortage fixture",
+        )
+        .unwrap();
+        let mut m = crate::tests::manifest();
+        m.treasury_id = store.id().to_owned();
+        drop(store);
+        m.binary = dir.path().join("child.sh");
+        let report_line = if valid_zero_sample_cover {
+            format!(
+                "printf '{REPORT_PREFIX}{}\\n' >&2\n",
+                json!({
+                    "version": 1,
+                    "connection_affinity": "pooled_best_effort_unobserved",
+                    "metrics": Metrics::default()
+                })
+            )
+        } else {
+            String::new()
+        };
+        std::fs::write(
+            &m.binary,
+            format!("#!/bin/sh\nwhile read line; do :; done\n{report_line}exit 0\n"),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&m.binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        m.evidence_dir = dir.path().join("evidence");
+        files::create_dir(&m.evidence_dir).unwrap();
+        m.start.pools.clear();
+        m.phases[0].pools.clear();
+        m.phases[0].scenario = Scenario::Unsigned {};
+        m.cases[0].unsigned = true;
+        m.cases[0].reserve_usdc = "0".into();
+        m.cases[0].checks = vec![crate::semantics::Check::TextContains { text: "ok".into() }];
+        m.limits.new_funding_jobs = 0;
+        m.limits.total_test_budget_usdc = "0".into();
+        m.windows[0].not_after = now().unwrap() as u64 + 120;
+        let directory = m.evidence_dir.join(&m.run_id);
+        files::create_dir(&directory).unwrap();
+        let frozen = directory.join("deployment.toml");
+        let cover_cfg = crate::cover_fixture::config(
+            crate::cover_fixture::Profile::Ranges,
+            crate::cover_fixture::Distribution::Uniform,
+            1,
+        )
+        .unwrap()
+        .unwrap();
+        let mut config: MetaConfig =
+            x402_treazury::config_io::parse_toml("version = 1\n[servers]\n").unwrap();
+        config.network.cover_traffic_enabled = Some(true);
+        let mut source_table = toml::Table::new();
+        source_table.insert(
+            "cover_traffic".into(),
+            toml::Value::try_from(cover_cfg).unwrap(),
+        );
+        config.sources.insert(
+            m.cases[0].source.clone(),
+            x402_treazury::deployment::SourceConfig {
+                provider: source_table,
+                wallet: None,
+                allow_catalog_failure: false,
+                send_tools: Default::default(),
+            },
+        );
+        files::publish(&frozen, toml::to_string_pretty(&config).unwrap().as_bytes()).unwrap();
+        let build = x402_treazury::build_identity::current();
+        let tool = json!({
+            "name": m.cases[0].tool,
+            "source": m.cases[0].source,
+            "description": "fixture",
+            "input_schema": {"type": "object"},
+            "method": "GET",
+            "path": "/read"
+        });
+        let snapshot = json!({"version": 1, "inventory": [{"server": m.cases[0].server, "tools": [tool]}]});
+        for (name, data) in [
+            ("snapshot.json", serde_json::to_vec(&snapshot).unwrap()),
+            ("frozen-snapshot.json", serde_json::to_vec(&snapshot).unwrap()),
+            ("build.json", serde_json::to_vec(&build).unwrap()),
+        ] {
+            files::publish(&directory.join(name), &data).unwrap();
+        }
+        let pinned_files = [
+            "snapshot.json",
+            "frozen-snapshot.json",
+            "build.json",
+            "deployment.toml",
+        ]
+        .into_iter()
+        .map(|n| (n.into(), files::hash_file(&directory.join(n)).unwrap()))
+        .collect();
+        let resolved = json!({
+            "servers": {"main": {"listen": "127.0.0.1:8765", "provider_management_local": false, "provider_management_remote": false, "raw_url_calls": false}},
+            "sources": {},
+            "resolved_wallets": {"test": {"mode": "static"}},
+            "wallet_bindings": {"main": {"api": {"wallet": "test"}}},
+            "treasury": {"id": m.treasury_id, "state_dir": "state"},
+            "network": {"mode": "direct"}
+        });
+        let pins = Pins {
+            binary_sha256: files::hash_file(&m.binary).unwrap(),
+            cargo_lock_sha256: build.cargo_lock_sha256.clone(),
+            source_revision: build.source_revision.clone(),
+            source_dirty: build.source_dirty,
+            resolved_config: resolved,
+            qualification: "catalogs_prepared".into(),
+            catalogs: Some(crate::preparation::CatalogPins {
+                build,
+                directory: directory.clone(),
+                files: pinned_files,
+            }),
+        };
+        let auth = Authorization {
+            version: 1,
+            id: m.registry_authorization.clone(),
+            treasury_id: m.treasury_id.clone(),
+            cumulative_test_budget_usdc: "0".into(),
+            cumulative_new_jobs: 0,
+        };
+        let mut registry = Registry::authorize(&state, &auth, now().unwrap()).unwrap();
+        let plan = crate::planner::build(&m, &pins.resolved_config).unwrap();
+        registry.prepare(&plan, &pins, now().unwrap()).unwrap();
+        registry.begin_execution(&m.run_id, now().unwrap()).unwrap();
+        let (saved_pins, digest) = registry.pins_with_digest(&m.run_id).unwrap();
+        let bundle = saved_pins
+            .catalogs
+            .as_ref()
+            .unwrap()
+            .verify_with_digest(&m, &saved_pins, digest)
+            .unwrap();
+        let environment = BTreeMap::new();
+        let stop = CancellationToken::new();
+        let mut application = session::Application::start(
+            session::Launcher {
+                directory: &directory,
+                frozen: &frozen,
+                environment: &environment,
+                profile: None,
+                managed: false,
+                new_funding: false,
+                expires_at: now().unwrap() + 60,
+            },
+            &registry,
+            &m,
+            bundle,
+            (&stop, Instant::now() + Duration::from_secs(30)),
+        )
+        .unwrap();
+        let session_id = application.current.binding.session.clone();
+        let case_id = m.cases[0].id.clone();
+        registry
+            .reserve_batch(&m.run_id, "b0", std::slice::from_ref(&case_id), now().unwrap())
+            .unwrap();
+        registry.dispatching(&m.run_id, &case_id).unwrap();
+        registry
+            .event(
+                &m.run_id,
+                "application_claim",
+                &json!({
+                    "case": case_id,
+                    "session": session_id,
+                    "server": m.cases[0].server,
+                    "tool": m.cases[0].tool,
+                    "source": m.cases[0].source,
+                    "mode": "unsigned",
+                    "started_micros": 1
+                }),
+                now().unwrap(),
+            )
+            .unwrap();
+        registry
+            .event(
+                &m.run_id,
+                "application_finished",
+                &json!({
+                    "case": case_id,
+                    "session": session_id,
+                    "is_error": false,
+                    "failure_category": null,
+                    "elapsed_ms": 1,
+                    "finished_micros": 2
+                }),
+                now().unwrap(),
+            )
+            .unwrap();
+        let body = serde_json::to_vec(&json!({
+            "result": {"content": [{"type": "text", "text": "ok"}]}
+        }))
+        .unwrap();
+        registry
+            .record_result(&m.run_id, &case_id, Some(&body), Some(true), true)
+            .unwrap();
+        let cfg = application.config();
+        application
+            .close(&registry, &m, &cfg, "cases_finished")
+            .await
+            .unwrap();
+        // Without cover-shortage handling, summarize() itself would report Passed (0).
+        assert_eq!(summarize(&registry, &m).unwrap(), 0);
+        let published = publish_completion(&mut registry, &m.run_id, false, &application);
+        if valid_zero_sample_cover {
+            let cover = published.expect("valid zero-sample cover must not be fatal");
+            assert_eq!(
+                finalize_run_exit(&registry, &m, Ok(()), &stop, &cover).unwrap(),
+                3
+            );
+            stop.cancel();
+            assert_eq!(
+                finalize_run_exit(&registry, &m, Ok(()), &stop, &cover).unwrap(),
+                3
+            );
+        } else {
+            assert!(
+                published.is_err(),
+                "missing/corrupt cover evidence must fail publish_completion fatally"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn expired_phase_deadline_stops_round_without_failing_execution() {
+    let mut f = Fixture::new(Failure::None);
+    let (clients, calls, server) = endpoint(&f).await;
+    let environment = BTreeMap::new();
+    let expires_at = now().unwrap() + 30;
+    let launcher = session::Launcher {
+        directory: &f.directory,
+        frozen: &f.frozen,
+        environment: &environment,
+        profile: None,
+        managed: true,
+        new_funding: false,
+        expires_at,
+    };
+    let stop = CancellationToken::new();
+    let mut application = session::Application::start(
+        launcher,
+        &f.registry,
+        &f.manifest,
+        f.bundle(),
+        (&stop, Instant::now() + Duration::from_secs(30)),
+    )
+    .unwrap();
+    let snapshot = json!({});
+    let execution = ExecutionContext {
+        manifest: &f.manifest,
+        clients: &clients,
+        snapshot: &snapshot,
+        origin: Instant::now(),
+        stop: &stop,
+    };
+    let phase = f.manifest.phases[0].clone();
+    let mut rotation = None;
+    let expired = Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(Instant::now);
+    let outcome = execution
+        .run_batch(
+            &mut f.registry,
+            &phase,
+            &["d0".into()],
+            &mut rotation,
+            &mut application,
+            expired,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, BatchOutcome::StopRound));
+    // Cancellation/health checks still precede the expired-deadline stop.
+    stop.cancel();
+    assert!(
+        execution
+            .run_batch(
+                &mut f.registry,
+                &phase,
+                &["d0".into()],
+                &mut rotation,
+                &mut application,
+                expired,
+            )
+            .await
+            .is_err()
+    );
+    assert!(calls.lock().unwrap().is_empty());
+    assert_eq!(
+        f.registry
+            .execution_state(&f.manifest.run_id, "d0")
+            .unwrap(),
+        "UNATTEMPTED"
+    );
+    let config = application.config();
+    application
+        .close(&f.registry, &f.manifest, &config, "cases_finished")
+        .await
+        .unwrap();
+    server.abort();
 }

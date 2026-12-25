@@ -25,19 +25,10 @@ pub(super) fn validate(guard: &RegistryPermits, current: &Value) -> Result<()> {
     let status = &current["treasury_status"];
     let mut db = guard.session.database()?;
     let mut tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let manifest = guard.authority(&tx, name(status, "treasury_id")?)?;
+    let (manifest, pins) = guard.authority(&tx, name(status, "treasury_id")?)?;
     let (run_limits, _) = guard.limits(&tx, &manifest)?;
     let existing_funds_only = manifest["start"]["mode"] == "funded_pools" && run_limits.jobs == 0;
     let baseline = verified_baseline(&tx, status)?;
-    let raw: String = tx.query_row(
-        &format!(
-            "SELECT {} FROM pins WHERE run=?1 ORDER BY revision DESC LIMIT 1",
-            crate::qualification::document_column("payload")
-        ),
-        [&guard.session.binding.run],
-        |r| crate::qualification::row_document(r, 0),
-    )?;
-    let pins = qualification::bounded(raw)?;
     let profiles = pins["resolved_config"]["resolved_wallets"]
         .as_object()
         .context("pinned wallet profiles missing")?;
@@ -60,7 +51,13 @@ pub(super) fn validate(guard: &RegistryPermits, current: &Value) -> Result<()> {
     )?;
     let bootstrap = bootstrap_claims(profiles, &pools)?;
     if !bootstrap.is_empty() {
-        guard.reserve_batch(&mut tx, name(status, "treasury_id")?, &manifest, &bootstrap)?;
+        guard.reserve_batch(
+            &mut tx,
+            name(status, "treasury_id")?,
+            &manifest,
+            &pins,
+            &bootstrap,
+        )?;
     }
     tx.commit()?;
     Ok(())

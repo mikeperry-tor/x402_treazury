@@ -8,12 +8,74 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Check {
     JsonEquals { pointer: String, value: Value },
     JsonExists { pointer: String },
     TextContains { text: String },
+}
+impl<'de> Deserialize<'de> for Check {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct JsonEquals {
+            pointer: String,
+            value: Value,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct JsonExists {
+            pointer: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct TextContains {
+            text: String,
+        }
+        let mut map = serde_json::Map::<String, Value>::deserialize(deserializer)?;
+        let kind = map
+            .remove("kind")
+            .ok_or_else(|| D::Error::missing_field("kind"))?;
+        let kind = kind
+            .as_str()
+            .ok_or_else(|| D::Error::custom("provider check kind must be a string"))?;
+        let payload = Value::Object(map);
+        let decode = |allowed: &[&str]| {
+            let has_unknown = payload
+                .as_object()
+                .is_some_and(|obj| obj.keys().any(|key| !allowed.contains(&key.as_str())));
+            move |_| {
+                D::Error::custom(if has_unknown {
+                    "unknown field"
+                } else {
+                    "invalid provider check payload"
+                })
+            }
+        };
+        match kind {
+            "json_equals" => {
+                let v: JsonEquals = x402_treazury::qualification::records::decode(&payload)
+                    .map_err(decode(&["pointer", "value"]))?;
+                Ok(Self::JsonEquals {
+                    pointer: v.pointer,
+                    value: v.value,
+                })
+            }
+            "json_exists" => {
+                let v: JsonExists = x402_treazury::qualification::records::decode(&payload)
+                    .map_err(decode(&["pointer"]))?;
+                Ok(Self::JsonExists { pointer: v.pointer })
+            }
+            "text_contains" => {
+                let v: TextContains = x402_treazury::qualification::records::decode(&payload)
+                    .map_err(decode(&["text"]))?;
+                Ok(Self::TextContains { text: v.text })
+            }
+            _ => Err(D::Error::custom("unknown provider check kind")),
+        }
+    }
 }
 pub fn validate(checks: &[Check]) -> Result<()> {
     ensure!(
@@ -455,6 +517,25 @@ mod tests {
         let mut plain = body(json!({"ok":true}));
         plain["result"]["isError"] = json!(true);
         assert_eq!(evaluate(&plain, &[]).unwrap()["category"], "mcp_is_error");
+        for invalid in [
+            json!(["text_contains", "ok"]),
+            json!({"kind": "text_contains", "text": "ok", "extra": 1}),
+            json!({"kind": "json_exists"}),
+        ] {
+            assert!(
+                x402_treazury::qualification::records::decode::<Check>(&invalid).is_err(),
+                "{invalid}"
+            );
+        }
+        let toml_unknown = x402_treazury::config_io::parse_toml::<Check>(
+            "kind = 'text_contains'\ntext = 'ok'\nextra = 'SECRET_VALUE'\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(toml_unknown.contains("TOML unknown field"), "{toml_unknown}");
+        assert!(!toml_unknown.contains("SECRET_VALUE"));
+        assert!(!toml_unknown.contains("JSON"));
+        assert!(x402_treazury::config_io::parse_toml::<Check>("text = 'ok'\n").is_err());
     }
     include!("semantics_evaluation_tests.rs");
 }

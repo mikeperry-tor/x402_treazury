@@ -93,6 +93,15 @@ impl super::events::ApplicationPayment {
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdvisoryBalanceEvidence {
+    #[allow(dead_code)]
+    schema_version: u64,
+    #[serde(deserialize_with = "super::state::required_nullable")]
+    estimate_atomic: Option<String>,
+}
+
 fn validate(
     version: Option<u64>,
     role: Option<&str>,
@@ -117,7 +126,11 @@ fn validate(
         _ => anyhow::bail!("admission payer role is not payment eligible"),
     }
     let cost: U256 = amount.parse()?;
-    if evidence["schema_version"] == 3 {
+    if evidence.get("schema_version") == Some(&Value::from(3)) {
+        let advisory: AdvisoryBalanceEvidence = super::records::decode(evidence)?;
+        if let Some(estimate) = advisory.estimate_atomic.as_deref() {
+            estimate.parse::<U256>()?;
+        }
         ensure!(cost > U256::ZERO, "zero payment amount");
         return Ok(());
     }
@@ -210,6 +223,17 @@ mod tests {
         validate_admission_balance(&payment).unwrap();
         payment["balance_evidence"]["estimate_atomic"] = json!("0");
         validate_admission_balance(&payment).unwrap();
+        for invalid in [
+            json!([3, null]),
+            json!({"schema_version":3}),
+            json!({"schema_version":3,"estimate_atomic":0}),
+            json!({"schema_version":3,"estimate_atomic":"-1"}),
+            json!({"schema_version":3,"estimate_atomic":null,"extra":1}),
+        ] {
+            let mut wrong = payment.clone();
+            wrong["balance_evidence"] = invalid;
+            assert!(validate_admission_balance(&wrong).is_err());
+        }
         payment["ownership_evidence_version"] = Value::Null;
         assert!(validate_admission_balance(&payment).is_err());
         payment["ownership_evidence_version"] = json!(1);

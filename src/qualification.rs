@@ -43,7 +43,7 @@ pub mod contract;
 pub const REGISTRY_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub mod events;
-mod records;
+pub mod records;
 pub mod state;
 pub(crate) fn inputs() -> Option<&'static contract::QualificationInputs> {
     ACTIVE.get().map(|session| &session.inputs)
@@ -229,9 +229,6 @@ fn check_registry_version(db: &Connection) -> Result<()> {
 fn now() -> Result<i64> {
     Ok(i64::try_from(crate::rotation::base::now()?)?)
 }
-fn authority(db: &Connection, binding: &Binding, at: i64) -> Result<Value> {
-    Ok(session_authority(db, binding, at)?.0)
-}
 fn session_authority(db: &Connection, binding: &Binding, at: i64) -> Result<(Value, Value)> {
     ensure!(
         at < binding.expires_at,
@@ -321,7 +318,7 @@ fn install_mode(path: &Path, config: &Path, managed: bool) -> Result<()> {
     let db = guard.database()?;
     let (manifest, pins) = session_authority(&db, &guard.binding, now()?)?;
     let files: std::collections::BTreeMap<String, String> =
-        crate::config_io::decode_json(&pins["catalogs"]["files"])?;
+        records::decode(&pins["catalogs"]["files"])?;
     let inputs = contract::QualificationInputs::from_binding(
         &manifest,
         managed,
@@ -330,7 +327,7 @@ fn install_mode(path: &Path, config: &Path, managed: bool) -> Result<()> {
     let session = Session {
         inputs,
         guard: guard.clone(),
-        directory: crate::config_io::decode_json(&pins["catalogs"]["directory"])?,
+        directory: records::decode(&pins["catalogs"]["directory"])?,
         files,
     };
     ensure!(
@@ -426,7 +423,7 @@ async fn claim_with(
         let mut db = work.database()?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let at = now()?;
-        let manifest = authority(&tx, &work.binding, at)?;
+        let (manifest, pins) = session_authority(&tx, &work.binding, at)?;
         if !work.managed {
             require_unsigned(contract::all_unsigned(&manifest)?)?;
         }
@@ -455,7 +452,7 @@ async fn claim_with(
             .as_bool()
             .context("qualification case mode missing")?;
         if !unsigned {
-            payment::reviewed_wallet(&tx, &work.binding, reviewed)?;
+            payment::reviewed_wallet(&pins, reviewed)?;
         }
         let detail = payment::ApplicationClaim {
             case: saved,

@@ -430,27 +430,33 @@ fn validate_status(status: CurrentJob) -> Result<CurrentJob> {
     );
     Ok(status)
 }
-#[derive(Deserialize, PartialEq)]
-struct Correlation {
+#[derive(Deserialize)]
+struct Admission {
     case: String,
     session: String,
     attempt_id: String,
-}
-#[derive(Deserialize)]
-struct Admission {
-    #[serde(flatten)]
-    key: Correlation,
     pool: String,
     address: String,
     amount: String,
     admitted_micros: Option<u64>,
     lifecycle: Option<Value>,
 }
+impl Admission {
+    fn key(&self) -> (&str, &str, &str) {
+        (&self.case, &self.session, &self.attempt_id)
+    }
+}
 #[derive(Deserialize)]
 struct Receipt {
-    #[serde(flatten)]
-    key: Correlation,
+    case: String,
+    session: String,
+    attempt_id: String,
     receipt: Response,
+}
+impl Receipt {
+    fn key(&self) -> (&str, &str, &str) {
+        (&self.case, &self.session, &self.attempt_id)
+    }
 }
 #[derive(Deserialize)]
 struct Response {
@@ -467,10 +473,16 @@ struct Observation {
 }
 #[derive(Deserialize)]
 struct Debit {
-    #[serde(flatten)]
-    key: Correlation,
+    case: String,
+    session: String,
+    attempt_id: String,
     status: String,
     proof: Proof,
+}
+impl Debit {
+    fn key(&self) -> (&str, &str, &str) {
+        (&self.case, &self.session, &self.attempt_id)
+    }
 }
 #[derive(Deserialize)]
 struct Proof {
@@ -489,13 +501,12 @@ pub fn refill_service(
     let payment: Admission = super::records::decode(payment)?;
     let receipt: Receipt = super::records::decode(receipt)?;
     let debit: Debit = super::records::decode(debit)?;
-    let key = payment.key;
     ensure!(
-        !key.case.is_empty()
-            && !key.session.is_empty()
-            && !key.attempt_id.is_empty()
-            && key == receipt.key
-            && key == debit.key,
+        !payment.case.is_empty()
+            && !payment.session.is_empty()
+            && !payment.attempt_id.is_empty()
+            && payment.key() == receipt.key()
+            && payment.key() == debit.key(),
         "refill service payment correlation mismatch"
     );
     let response = receipt.receipt;
@@ -563,7 +574,7 @@ pub fn refill_service(
         "refill signed-request interval has no duration"
     );
     Ok(Some(
-        json!({"case":key.case,"job":job,"pool":old.pool_id,"payment_pool":payment.pool,"pending_before":old_status.stage(),"pending_after":new_status.stage(),"scope":"verified paid signed-request future through final headers bracketed by same-job pending observations in one application session"}),
+        json!({"case":payment.case,"job":job,"pool":old.pool_id,"payment_pool":payment.pool,"pending_before":old_status.stage(),"pending_after":new_status.stage(),"scope":"verified paid signed-request future through final headers bracketed by same-job pending observations in one application session"}),
     ))
 }
 
@@ -717,5 +728,17 @@ mod tests {
         let mut wrong = debit.clone();
         wrong["proof"]["amount_atomic"] = json!("8");
         assert!(refill_service(&payment, &receipt, &wrong, "replacement").is_err());
+        let mut positional_receipt = receipt.clone();
+        positional_receipt["receipt"] = json!([
+            "seller_success",
+            "0xtx",
+            [receipt["receipt"]["lifecycle"]["state"], 40],
+            20,
+            30
+        ]);
+        assert!(refill_service(&payment, &positional_receipt, &debit, "replacement").is_err());
+        let mut positional_debit = debit.clone();
+        positional_debit["proof"] = json!([format!("0x{:040x}", 2), "7", "0xtx"]);
+        assert!(refill_service(&payment, &receipt, &positional_debit, "replacement").is_err());
     }
 }

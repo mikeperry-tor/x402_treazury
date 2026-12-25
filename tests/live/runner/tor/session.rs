@@ -297,6 +297,26 @@ pub(crate) fn open_interval(
     Ok(Some((interval, evidence)))
 }
 
+fn supervise_exit_code(
+    outcome: Option<u8>,
+    isolation_ok: bool,
+    outage_satisfied: bool,
+    cancelled: bool,
+) -> u8 {
+    if outcome.is_none() || !isolation_ok {
+        4
+    } else if cancelled || !outage_satisfied {
+        3
+    } else {
+        match outcome {
+            Some(0) => 0,
+            Some(2) => 2,
+            Some(3) => 3,
+            _ => 4,
+        }
+    }
+}
+
 async fn supervise(state: &Path, m: &Manifest, allow: bool, prepare_only: bool) -> Result<u8> {
     // Preparation never allocates or spends, regardless of declared future authority.
     let (managed, outage_required) = qualification_policy(m, allow || prepare_only)?;
@@ -367,14 +387,21 @@ async fn supervise(state: &Path, m: &Manifest, allow: bool, prepare_only: bool) 
     .await;
     let stopped = runtime.stop().await;
     let isolation = stopped.and_then(|_| runtime.verify(m, expected));
-    let passed = outcome.as_ref().is_ok_and(|code| *code == 0)
-        && isolation.is_ok()
-        && (!outage_required || runtime.outage_completed)
-        && !signals.stop.is_cancelled();
+    let exit_code = supervise_exit_code(
+        outcome.as_ref().ok().copied(),
+        isolation.is_ok(),
+        !outage_required || runtime.outage_completed,
+        signals.stop.is_cancelled(),
+    );
+    let qualification = match exit_code {
+        0 => "qualified",
+        2 => "failed",
+        _ => "incomplete",
+    };
     let result = json!({"version":1,"run":m.run_id,"tor_interval":interval,"resumed":false,"confinement":confine,
         "mcp_exit_code":outcome.as_ref().ok(),"isolation":isolation.as_ref().ok(),
         "outage":if runtime.outage_completed {"qualified"}else if outage_required {"incomplete"}else{"not_requested"},
-        "qualification":if passed {"qualified"}else{"incomplete"},
+        "qualification":qualification,
         "scope":qualification_scope(managed, outage_required && runtime.outage_completed)});
     files::publish(
         &evidence.join("qualification.json"),
@@ -387,10 +414,13 @@ async fn supervise(state: &Path, m: &Manifest, allow: bool, prepare_only: bool) 
         );
     }
     if let Err(error) = isolation {
-        diagnostic!("Tor isolation evidence failed: {error:#}");
+        diagnostic!(
+            "Tor isolation evidence failed: {}",
+            crate::terminal_error(&error)
+        );
     }
     output!("{}", serde_json::to_string_pretty(&result)?);
-    Ok(if passed { 0 } else { 3 })
+    Ok(exit_code)
 }
 
 #[cfg(test)]
@@ -410,6 +440,20 @@ mod tests {
         m.network.require_isolation_evidence = true;
         m
     }
+    #[test]
+    fn supervise_exit_codes_distinguish_pass_semantic_failure_incomplete_and_fatal() {
+        assert_eq!(supervise_exit_code(Some(0), true, true, false), 0);
+        assert_eq!(supervise_exit_code(Some(2), true, true, false), 2);
+        assert_eq!(supervise_exit_code(Some(3), true, true, false), 3);
+        assert_eq!(supervise_exit_code(Some(0), true, false, false), 3);
+        assert_eq!(supervise_exit_code(Some(2), true, false, false), 3);
+        assert_eq!(supervise_exit_code(Some(2), true, true, true), 3);
+        assert_eq!(supervise_exit_code(Some(0), false, true, false), 4);
+        assert_eq!(supervise_exit_code(Some(2), false, true, false), 4);
+        assert_eq!(supervise_exit_code(None, true, true, false), 4);
+        assert_eq!(supervise_exit_code(None, true, true, true), 4);
+    }
+
     #[test]
     fn unsigned_owned_tor_admits_without_forcing_outage() {
         let m = unsigned();

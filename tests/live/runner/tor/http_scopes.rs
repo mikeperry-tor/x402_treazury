@@ -37,7 +37,7 @@ pub fn from_report(report: &Value, sessions: &BTreeSet<String>) -> Result<Vec<Sc
         .iter()
         .filter(|event| event["kind"] == "application_network_scope")
     {
-        let detail: Detail = serde_json::from_value(event["detail"].clone())?;
+        let detail: Detail = x402_treazury::qualification::records::decode(&event["detail"])?;
         ensure!(
             registered.contains(&detail.session),
             "HTTP scope belongs to an unregistered application session"

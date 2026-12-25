@@ -90,7 +90,7 @@ pub fn config(
     if matches!(profile, Profile::Padding | Profile::Combined) {
         v["padding"] = json!({"header_name":"x-treazury-cover","on_api_requests":true,"on_cover_requests":false,"max_value_bytes_per_request":512,"max_value_bytes_per_episode":8192,"max_total_header_list_bytes":8192,"size":distribution(family,"bytes",32,512)});
     }
-    let config: x402_treazury::cover::Config = serde_json::from_value(v)?;
+    let config: x402_treazury::cover::Config = x402_treazury::qualification::records::decode(&v)?;
     config.validate()?;
     Ok(Some(config))
 }
@@ -178,7 +178,7 @@ pub fn write(options: Options) -> Result<Value> {
         }
     }
     strip_null(&mut deployment);
-    let deployment: toml::Value = serde_json::from_value(deployment)?;
+    let deployment: toml::Value = x402_treazury::config_io::decode_json(&deployment)?;
     files::publish(
         &root.join("deployment.toml"),
         toml::to_string_pretty(&deployment)?.as_bytes(),
@@ -198,8 +198,8 @@ pub fn write(options: Options) -> Result<Value> {
         cases.push(json!({"id":case,"server":"main","source":source,"tool":format!("{source}_help"),"arguments":{},"reserve_usdc":"0","reviewed_read_only":true,"unsigned":true}));
     }
     let now = x402_treazury::rotation::base::now()?;
-    let manifest: manifest::Manifest = serde_json::from_value(
-        json!({"version":1,"run_id":"cover_unsigned","treasury_id":id,"deployment":root.join("deployment.toml"),"binary":binary,"evidence_dir":root.join("evidence"),"registry_authorization":"zero_spend","start":{"mode":"funded_pools","pools":[]},"network":{"tor_mode":"owned","tor_binary":tor_binary,"confinement":"macos_sandbox","require_isolation_evidence":true},"limits":{"total_test_budget_usdc":"0","new_funding_jobs":0,"max_in_flight":1,"run_seconds":600,"phase_seconds":300,"call_seconds":240,"cleanup_seconds":20,"result_bytes":1048576,"post_batch_wait_ms":10000},"catalog":{"execution":"frozen","record_live_discovery":true},"windows":[{"id":"now","not_before":now,"not_after":now+86400}],"cases":cases,"phases":[{"id":"connected","window":"now","cases":connected,"pools":[],"required":true,"scenario":{"kind":"unsigned"}},{"id":"outage","window":"now","cases":["cached","uncached"],"pools":[],"required":true,"depends_on":["connected"],"scenario":{"kind":"tor_outage","warm_case":"warm","cached_case":"cached","uncached_case":"uncached"}}]}),
+    let manifest: manifest::Manifest = x402_treazury::qualification::records::decode(
+        &json!({"version":1,"run_id":"cover_unsigned","treasury_id":id,"deployment":root.join("deployment.toml"),"binary":binary,"evidence_dir":root.join("evidence"),"registry_authorization":"zero_spend","start":{"mode":"funded_pools","pools":[]},"network":{"tor_mode":"owned","tor_binary":tor_binary,"confinement":"macos_sandbox","require_isolation_evidence":true},"limits":{"total_test_budget_usdc":"0","new_funding_jobs":0,"max_in_flight":1,"run_seconds":600,"phase_seconds":300,"call_seconds":240,"cleanup_seconds":20,"result_bytes":1048576,"post_batch_wait_ms":10000},"catalog":{"execution":"frozen","record_live_discovery":true},"windows":[{"id":"now","not_before":now,"not_after":now+86400}],"cases":cases,"phases":[{"id":"connected","window":"now","cases":connected,"pools":[],"required":true,"scenario":{"kind":"unsigned"}},{"id":"outage","window":"now","cases":["cached","uncached"],"pools":[],"required":true,"depends_on":["connected"],"scenario":{"kind":"tor_outage","warm_case":"warm","cached_case":"cached","uncached_case":"uncached"}}]}),
     )?;
     manifest.validate()?;
     let auth = registry::Authorization {

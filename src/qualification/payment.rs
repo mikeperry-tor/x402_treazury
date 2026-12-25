@@ -86,20 +86,7 @@ impl Claim {
 }
 /// Recheck the effective immutable managed wallet and cap independently of the
 /// supervisor's planner; a valid claim is not authority for a static payer.
-pub(super) fn reviewed_wallet(
-    db: &Connection,
-    binding: &Binding,
-    reviewed: &Value,
-) -> Result<String> {
-    let raw: String = db.query_row(
-        &format!(
-            "SELECT {} FROM pins WHERE run=?1 ORDER BY revision DESC LIMIT 1",
-            crate::qualification::document_column("payload")
-        ),
-        [&binding.run],
-        |r| crate::qualification::row_document(r, 0),
-    )?;
-    let pins = bounded(raw)?;
+pub(super) fn reviewed_wallet(pins: &Value, reviewed: &Value) -> Result<String> {
     let config = &pins["resolved_config"];
     let server = reviewed["server"]
         .as_str()
@@ -175,7 +162,7 @@ impl PaymentContext {
             let mut connection = context.guard.database()?;
             let db = connection.transaction()?;
             let at = now()?;
-            authority(&db, &context.guard.binding, at)?;
+            session_authority(&db, &context.guard.binding, at)?;
             context.require_claim(&db)?;
             let (state, start, end): (String, i64, i64) = db.query_row(
                 "SELECT execution,window_start,window_end FROM cases WHERE run=?1 AND id=?2",
@@ -262,7 +249,7 @@ impl PaymentContext {
         let mut db = self.guard.database()?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let at = now()?;
-        let manifest = authority(&tx, &self.guard.binding, at)?;
+        let (manifest, pins) = session_authority(&tx, &self.guard.binding, at)?;
         let cases = manifest["cases"]
             .as_array()
             .context("qualification cases missing")?;
@@ -274,7 +261,7 @@ impl PaymentContext {
             reviewed["unsigned"] == false,
             "qualification unsigned case cannot pay"
         );
-        let wallet = reviewed_wallet(&tx, &self.guard.binding, reviewed)?;
+        let wallet = reviewed_wallet(&pins, reviewed)?;
         ensure!(
             attempt["pool_name"] == wallet
                 && manifest["start"]["pools"]

@@ -149,7 +149,7 @@ pub async fn observe(path: &Path, digest: &str) -> Result<u8> {
 async fn observe_with_input(path: &Path, digest: &str, input: impl std::io::Read) -> Result<u8> {
     let bytes = files::read_private(path)?;
     ensure!(files::hash(&bytes) == digest, "receipt task hash mismatch");
-    let task: Task = x402_treazury::config_io::parse_json(&bytes)?;
+    let task: Task = x402_treazury::qualification::records::parse(&bytes)?;
     ensure!(
         task.version == 2 && task.candidates.len() <= 10000,
         "invalid receipt task version or 10000-candidate limit exceeded"
@@ -303,7 +303,8 @@ pub async fn reconcile(state: &Path, run: &str, evidence: &Path) -> Result<u8> {
     let (archive, _) = catalogs.verify_archive(&manifest)?;
     let snapshot = json!(store::qualification_state_owned(state, &owner, x402_treazury::rotation::store::ExpectedIdentity::MustMatch(&manifest.treasury_id))?);
 
-    let config: ObservationConfig = x402_treazury::config_io::decode_json(&archive["deployment"])?;
+    let config: ObservationConfig =
+        x402_treazury::qualification::records::decode(&archive["deployment"])?;
     let funding = config.funding.config()?;
     let candidates = select(&registry.receipt_evidence_for_recovery(run)?, &snapshot)?;
     if candidates.is_empty() {
@@ -385,7 +386,7 @@ pub async fn reconcile(state: &Path, run: &str, evidence: &Path) -> Result<u8> {
         );
         let output: Value = x402_treazury::config_io::parse_json(&result.stdout.bytes)?;
         let scopes: Vec<network::ScopeObservation> =
-            serde_json::from_value(output["http_scopes"].clone())?;
+            x402_treazury::qualification::records::decode(&output["http_scopes"])?;
         let observations = validate_results(&task, &digest, &output, &digest)?;
         files::publish(
             &evidence.join("http-scopes.json"),
@@ -433,9 +434,20 @@ mod tests {
         let error = observe(&path, &files::hash(bytes)).await.unwrap_err();
         assert!(matches!(
             error.downcast_ref::<x402_treazury::config_io::ParseError>(),
-            Some(x402_treazury::config_io::ParseError::Json(1))
+            Some(x402_treazury::config_io::ParseError::Json(_))
         ));
         assert!(!format!("{error:?} {}", x402_treazury::terminal_error(&error)).contains("PRIVATE_VALUE"));
+        let positional = br#"[2,{"mode":"tor"},"digest",{},[]]"#;
+        let positional_path = dir.path().join("positional.json");
+        std::io::Write::write_all(&mut files::create_file(&positional_path).unwrap(), positional)
+            .unwrap();
+        let error = observe(&positional_path, &files::hash(positional))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<x402_treazury::config_io::ParseError>(),
+            Some(x402_treazury::config_io::ParseError::Json(_))
+        ));
     }
 
     #[test]

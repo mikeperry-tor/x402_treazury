@@ -325,7 +325,7 @@ pub async fn collect_catalogs_confined(
         binary.digest == pins.binary_sha256,
         "executable changed since configuration inspection"
     );
-    let build: BuildIdentity = x402_treazury::config_io::parse_json(
+    let build: BuildIdentity = x402_treazury::qualification::records::parse(
         &inspect(
             (m, &binary),
             &directory,

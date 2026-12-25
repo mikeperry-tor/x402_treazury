@@ -123,20 +123,41 @@ async fn run_inner(
             },
         )
         .await?;
-    publish_completion(registry, run, managed, &application)?;
-    if let Err(error) = outcome.and_then(|_| check_stop(&stop)) {
-        diagnostic!("qualification incomplete: {error:#}");
-        crate::print_run(registry,run,now()?)?;
+    let cover = publish_completion(registry, run, managed, &application)?;
+    finalize_run_exit(registry, &manifest, outcome, &stop, &cover)
+}
+
+fn finalize_run_exit(
+    registry: &Registry,
+    manifest: &Manifest,
+    outcome: Result<()>,
+    stop: &CancellationToken,
+    cover: &Value,
+) -> Result<u8> {
+    if let Err(error) = outcome.and_then(|_| check_stop(stop)) {
+        diagnostic!(
+            "qualification incomplete: {}",
+            crate::terminal_error(&error)
+        );
+        crate::print_run(registry, &manifest.run_id, now()?)?;
         return Ok(3);
     }
-    summarize(registry, &manifest)
+    if let Err(error) = cover_report::require_samples(cover) {
+        diagnostic!(
+            "qualification incomplete: {}",
+            crate::terminal_error(&error)
+        );
+        crate::print_run(registry, &manifest.run_id, now()?)?;
+        return Ok(3);
+    }
+    summarize(registry, manifest)
 }
 fn publish_completion(
     registry: &mut Registry,
     run: &str,
     managed: bool,
     application: &session::Application<'_>,
-) -> Result<()> {
+) -> Result<Value> {
     let sessions = application.summaries();
     let complete = !sessions.is_empty() && sessions.iter().all(|s| s["complete"] == true);
     let cover = cover_report::combine(&sessions);
@@ -157,8 +178,7 @@ fn publish_completion(
         "child did not finish with complete evidence; see private process record"
     );
     application_evidence?;
-    cover_report::require_samples(&cover?)?;
-    Ok(())
+    cover
 }
 
 fn listener_clients(manifest:&Manifest,config:&MetaConfig,environment:&mut BTreeMap<String,String>)->Result<BTreeMap<String,mcp::Client>>{
@@ -511,13 +531,14 @@ impl ExecutionContext<'_> {
             // No replay, even after a reservation/dispatch crash.
             return Ok(BatchOutcome::Continue);
         }
-        ensure!(
-            Instant::now() < phase_deadline
-                && !self.stop.is_cancelled()
-                && !child.running()?.fault.is_cancelled()
-                && !child.running()?.exited()?,
-            "phase deadline/cancellation/child failure prevents dispatch"
-        );
+        check_application(child.running()?, self.stop)?;
+        if Instant::now() >= phase_deadline {
+            diagnostic!(
+                "phase {} stopped before dispatch because its deadline passed",
+                phase.id
+            );
+            return Ok(BatchOutcome::StopRound);
+        }
         if let Some(controller) = rotation.as_ref() {
             ensure!(ids.len() == 1, "rotation dispatch must be sequential");
             controller.before_case(&ids[0])?;
@@ -526,7 +547,11 @@ impl ExecutionContext<'_> {
         // Refusal stops this round's batches, but the controller still finalizes.
         if let Err(error) = registry.reserve_at(&m.run_id, &batch, ids, ||{ ensure!(Instant::now()<phase_deadline&&!self.stop.is_cancelled(),"phase closed before reservation"); now() }) {
             check_stop(self.stop)?;
-            diagnostic!("phase {} cannot dispatch: {error:#}", phase.id);
+            diagnostic!(
+                "phase {} cannot dispatch: {}",
+                phase.id,
+                crate::terminal_error(&error)
+            );
             return Ok(BatchOutcome::StopRound);
         }
         let mut tasks = dispatch_batch(

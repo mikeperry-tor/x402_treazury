@@ -165,13 +165,28 @@ class TreasuryDiagnosticsTests(unittest.TestCase):
                     "import os, sys\n"
                     "assert sys.argv[1:] == ['--test-threads=8', '--nocapture']\n"
                     "assert os.environ['X402_TEST_SYNC_DIAGNOSTICS'] == '1'\n"
-                    f"print('fixture output', flush=True)\nsys.exit({code})\n",
+                    "print('fixture output', flush=True)\n"
+                    "print('test result: ok. 1 passed; 0 failed', flush=True)\n"
+                    f"sys.exit({code})\n",
                     CAPTURE_AFTER="3",
                 )
                 status = self.result(child, code)
                 self.assertEqual(status["reason"], "completed")
                 self.assertIn("fixture output", (self.output / "test.log").read_text())
                 self.assertFalse((self.output / "processes.json").exists())
+
+    def test_non_lifecycle_drains_slow_console_and_requires_passing_test(self):
+        slow = self.start(
+            "print('test result: ok. 1 passed; 0 failed')",
+            SLOW_OUTPUT="1",
+            CAPTURE_AFTER="3",
+        )
+        self.result(slow, 0)
+        zero = self.start(
+            "print('test result: ok. 0 passed; 1 ignored')",
+            CAPTURE_AFTER="3",
+        )
+        self.result(zero, 1)
 
     def test_timeout_captures_before_terminating_group_and_spares_other_processes(self):
         unrelated = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])

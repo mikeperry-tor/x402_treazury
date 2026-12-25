@@ -33,7 +33,8 @@ pub fn schema() -> Value {
 }
 
 fn request(args: &Map<String, Value>) -> Result<(RoutedRequest, ManualRawHeaders)> {
-    let input: Arguments = serde_json::from_value(Value::Object(args.clone()))?;
+    let input: Arguments = crate::config_io::decode_json(&Value::Object(args.clone()))
+        .context("invalid raw call arguments")?;
     let method =
         reqwest::Method::from_bytes(input.method.as_bytes()).context("invalid HTTP method")?;
     let url = import::endpoint(&input.url)?;

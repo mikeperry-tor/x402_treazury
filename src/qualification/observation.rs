@@ -31,7 +31,7 @@ fn pending(guard: Arc<Guard>, pool: &str) -> Result<Option<PoolObservation>> {
         identifier(&request.request),
         "invalid pool observation request"
     );
-    let manifest = authority(&db, &guard.binding, now()?)?;
+    let (manifest, _) = session_authority(&db, &guard.binding, now()?)?;
     ensure!(
         manifest["start"]["pools"]
             .as_array()

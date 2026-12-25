@@ -286,21 +286,37 @@ impl Process {
         stop: CancellationToken,
     ) -> Result<Evidence> {
         use tokio::io::AsyncWriteExt;
+        enum InputOutcome {
+            Sent,
+            BrokenPipe,
+            Failed(anyhow::Error),
+        }
         let deadline = Instant::now() + timeout;
         let mut pipe = self.stdin.take().context("observer input pipe missing")?;
         let sent = tokio::select! {
             biased;
-            _ = self.fault.cancelled() => Err(anyhow::anyhow!("observer output failure")),
-            _ = stop.cancelled() => Err(anyhow::anyhow!("observer cancelled")),
-            _ = tokio::time::sleep_until(deadline) => Err(anyhow::anyhow!("observer deadline reached")),
-            result = pipe.write_all(input) => result.context("observer input failed"),
+            _ = self.fault.cancelled() => InputOutcome::Failed(anyhow::anyhow!("observer output failure")),
+            _ = stop.cancelled() => InputOutcome::Failed(anyhow::anyhow!("observer cancelled")),
+            _ = tokio::time::sleep_until(deadline) => InputOutcome::Failed(anyhow::anyhow!("observer deadline reached")),
+            result = pipe.write_all(input) => match result {
+                Ok(()) => InputOutcome::Sent,
+                Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {
+                    InputOutcome::BrokenPipe
+                }
+                Err(error) => InputOutcome::Failed(anyhow::Error::new(error).context("observer input failed")),
+            },
         };
         drop(pipe);
-        if let Err(error) = sent {
-            self.shutdown("input_failure", cleanup).await?;
-            return Err(error);
+        match sent {
+            InputOutcome::Sent => self.wait_until(deadline, cleanup, stop).await,
+            // Return captured diagnostics when the child exits before reading stdin;
+            // `reason == "input_failure"` still makes `completed_in_time()` false.
+            InputOutcome::BrokenPipe => self.shutdown("input_failure", cleanup).await,
+            InputOutcome::Failed(error) => {
+                self.shutdown("input_failure", cleanup).await?;
+                Err(error)
+            }
         }
-        self.wait_until(deadline, cleanup, stop).await
     }
 
     pub async fn wait_until(
@@ -739,5 +755,34 @@ mod tests {
             slot.begin_shutdown("again", Duration::from_secs(1))
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn early_broken_pipe_preserves_observer_diagnostics_and_stays_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let process = Process::launch(
+            Path::new("/bin/sh"),
+            &["-c".into(), "printf 'early failure' >&2; exit 2".into()],
+            &BTreeMap::new(),
+            dir.path(),
+            1024,
+            (&CancellationToken::new(), None),
+        )
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let payload = vec![b'x'; 256 * 1024];
+        let evidence = process
+            .wait_with_input(
+                &payload,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(evidence.reason, "input_failure");
+        assert!(!evidence.completed_in_time());
+        assert_eq!(evidence.exit_code, Some(2));
+        assert_eq!(evidence.stderr.bytes, b"early failure");
     }
 }

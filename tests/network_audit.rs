@@ -585,6 +585,27 @@ fn check_egress(audit: &AstAudit) -> Vec<String> {
     violations
 }
 
+/// Modules where untrusted, credential-bearing, or evidence JSON must flow
+/// through `config_io::decode_json` or `qualification::records::decode` rather
+/// than raw `serde_json::from_value`. Narrow MCP tool-argument decoders that
+/// intentionally return structured serde field diagnostics remain outside this
+/// scope.
+fn forbids_from_value(relative: &Path) -> bool {
+    relative.starts_with("src/qualification")
+        || relative.starts_with("tests/live/runner")
+        || relative.starts_with("src/rotation/store")
+        || matches!(
+            relative.to_str(),
+            Some(
+                "src/qualification.rs"
+                    | "src/rotation/store.rs"
+                    | "src/direct_swap/refresh.rs"
+                    | "src/direct_swap/route.rs"
+                    | "src/discovery/raw.rs"
+            )
+        )
+}
+
 fn check_storage_and_decoders(relative: &Path, audit: &AstAudit) -> Vec<String> {
     let mut violations = Vec::new();
     // Guard direct field access patterns that previously bypassed catalog
@@ -663,6 +684,12 @@ fn check_storage_and_decoders(relative: &Path, audit: &AstAudit) -> Vec<String> 
                 if path_ends_with(path, forbidden) {
                     violations.push(format!("bypasses strict JSON via {}", path.join("::")));
                 }
+            }
+            if forbids_from_value(relative) && path_ends_with(path, &["serde_json", "from_value"]) {
+                violations.push(format!(
+                    "bypasses redacted/named-record decoding via {}",
+                    path.join("::")
+                ));
             }
         }
     }
@@ -840,6 +867,26 @@ fn ast_audit_catches_aliased_braced_glob_macro_and_scoped_bypasses() {
             !check_storage_and_decoders(Path::new("src/example.rs"), &audit).is_empty(),
             "storage/decoder audit missed: {sample}"
         );
+    }
+
+    for sample in [
+        "fn f(v: serde_json::Value) { let _ = serde_json::from_value::<()>(v); }",
+        "use serde_json::from_value as decode; fn f(v: serde_json::Value) { let _ = decode::<()>(v); }",
+    ] {
+        let audit = AstAudit::analyze(sample, false);
+        for scoped in [
+            "src/qualification/example.rs",
+            "tests/live/runner/example.rs",
+            "src/rotation/store/example.rs",
+            "src/direct_swap/route.rs",
+            "src/discovery/raw.rs",
+        ] {
+            assert!(
+                !check_storage_and_decoders(Path::new(scoped), &audit).is_empty(),
+                "from_value audit missed {scoped}: {sample}"
+            );
+        }
+        assert!(check_storage_and_decoders(Path::new("src/direct_swap/mod.rs"), &audit).is_empty());
     }
 
     let test_only =

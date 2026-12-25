@@ -123,7 +123,7 @@ pub fn audit_run(state: &Path, run: &str, output: &Path) -> Result<u8> {
         fetched,
     )?;
     let initial_bytes = files::read_private(&directory.join("identities.json"))?;
-    let initial: audit::Identities = x402_treazury::config_io::parse_json(&initial_bytes)?;
+    let initial: audit::Identities = x402_treazury::qualification::records::parse(&initial_bytes)?;
     initial_identities(&initial, &expected)?;
     let (bytes, events) = read_events(&directory)?;
     let marker_path = directory.join("control-completion.json");

@@ -17,7 +17,7 @@ pub struct QuoteTerms {
 fn quote_amounts(value: &serde_json::Value) -> Result<(String, String)> {
     match value["request"]["swapType"].as_str() {
         Some("EXACT_INPUT") => {
-            let quote: crate::rotation::near::Quote = serde_json::from_value(value.clone())?;
+            let quote: crate::rotation::near::Quote = crate::config_io::decode_json(value)?;
             Ok((
                 quote.output_atomic()?.to_string(),
                 quote.sizing_output_atomic()?.to_string(),

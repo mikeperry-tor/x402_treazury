@@ -36,7 +36,7 @@ pub fn collect(config: &MetaConfig, manifest: &Manifest, evidence: &Evidence) ->
         reports.len() == 1,
         "expected exactly one cover shutdown summary; absent/duplicate evidence cannot qualify"
     );
-    let envelope: Envelope = x402_treazury::config_io::parse_json(reports[0])?;
+    let envelope: Envelope = x402_treazury::qualification::records::parse(reports[0])?;
     ensure!(
         envelope.version == 1 && envelope.connection_affinity == "pooled_best_effort_unobserved",
         "unsupported cover evidence version/affinity"
@@ -194,6 +194,12 @@ mod tests {
         };
         evidence.stderr.bytes = format!("{REPORT_PREFIX}{}\n", json!({"version":1,"connection_affinity":"pooled_best_effort_unobserved","metrics":metrics})).into_bytes();
         assert!(collect(&config, &manifest, &evidence).is_err());
+        let positional = format!(
+            "{REPORT_PREFIX}{}\n",
+            json!([1, "pooled_best_effort_unobserved", Metrics::default()])
+        );
+        evidence.stderr.bytes = positional.into_bytes();
+        assert!(collect(&config, &manifest, &evidence).is_err());
         config.network.cover_traffic_enabled = Some(false);
         assert!(collect(&config, &manifest, &evidence).is_err());
         evidence.stderr.bytes.clear();
@@ -208,5 +214,10 @@ mod tests {
         let mut m = serde_json::to_value(Metrics::default()).unwrap();
         m["unverified"] = json!(true);
         assert!(serde_json::from_value::<Metrics>(m).is_err());
+        let positional = json!([1, "pooled_best_effort_unobserved", Metrics::default()]);
+        assert!(x402_treazury::qualification::records::parse::<Envelope>(
+            positional.to_string().as_bytes()
+        )
+        .is_err());
     }
 }

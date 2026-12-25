@@ -2127,7 +2127,7 @@ impl Store {
             "expiry_height".into(),
             u32::from(transaction.expiry_height()).into(),
         );
-        serde_json::from_value(facts).context(scheduling::FundingDecodeFailure)
+        crate::config_io::decode_json(&facts).context(scheduling::FundingDecodeFailure)
     }
 
     pub(crate) fn operation_facts(

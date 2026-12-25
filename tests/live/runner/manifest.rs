@@ -86,9 +86,10 @@ pub struct Phase {
     pub depends_on: Vec<String>,
     pub scenario: Scenario,
 }
-// Nested tagged enum keeps scenario-specific unknown fields strictly rejected.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+// Nested tagged enum keeps scenario-specific unknown fields strictly rejected
+// and routes variant payloads through records::decode so positional arrays fail.
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Scenario {
     Smoke {},
     Unsigned {},
@@ -118,6 +119,130 @@ pub enum Scenario {
         min_spacing_seconds: u64,
         later_utc_day: bool,
     },
+}
+impl<'de> Deserialize<'de> for Scenario {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Empty {}
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct TorOutage {
+            warm_case: String,
+            cached_case: String,
+            uncached_case: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Concurrency {
+            batches: Vec<Vec<String>>,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Rotation {
+            refill_slots: u32,
+            rounds: Vec<RotationRound>,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Lifecycle {
+            refill_slots: u32,
+            restart: Restart,
+            rounds: Vec<RotationRound>,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Reliability {
+            min_spacing_seconds: u64,
+            later_utc_day: bool,
+        }
+        let mut map = Map::<String, Value>::deserialize(deserializer)?;
+        let kind = map
+            .remove("kind")
+            .ok_or_else(|| D::Error::missing_field("kind"))?;
+        let kind = kind
+            .as_str()
+            .ok_or_else(|| D::Error::custom("scenario kind must be a string"))?;
+        let payload = Value::Object(map);
+        let decode = |allowed: &[&str]| {
+            let has_unknown = payload
+                .as_object()
+                .is_some_and(|obj| obj.keys().any(|key| !allowed.contains(&key.as_str())));
+            move |_| {
+                D::Error::custom(if has_unknown {
+                    "unknown field"
+                } else {
+                    "invalid scenario payload"
+                })
+            }
+        };
+        match kind {
+            "smoke" => {
+                let _: Empty = x402_treazury::qualification::records::decode(&payload)
+                    .map_err(decode(&[]))?;
+                Ok(Self::Smoke {})
+            }
+            "unsigned" => {
+                let _: Empty = x402_treazury::qualification::records::decode(&payload)
+                    .map_err(decode(&[]))?;
+                Ok(Self::Unsigned {})
+            }
+            "tor_outage" => {
+                let v: TorOutage = x402_treazury::qualification::records::decode(&payload)
+                    .map_err(decode(&["warm_case", "cached_case", "uncached_case"]))?;
+                Ok(Self::TorOutage {
+                    warm_case: v.warm_case,
+                    cached_case: v.cached_case,
+                    uncached_case: v.uncached_case,
+                })
+            }
+            "provider_sweep" => {
+                let _: Empty = x402_treazury::qualification::records::decode(&payload)
+                    .map_err(decode(&[]))?;
+                Ok(Self::ProviderSweep {})
+            }
+            "concurrency" => {
+                let v: Concurrency = x402_treazury::qualification::records::decode(&payload)
+                    .map_err(decode(&["batches"]))?;
+                Ok(Self::Concurrency { batches: v.batches })
+            }
+            "rotation" => {
+                let v: Rotation = x402_treazury::qualification::records::decode(&payload)
+                    .map_err(decode(&["refill_slots", "rounds"]))?;
+                Ok(Self::Rotation {
+                    refill_slots: v.refill_slots,
+                    rounds: v.rounds,
+                })
+            }
+            "refill_service" => {
+                let v: Rotation = x402_treazury::qualification::records::decode(&payload)
+                    .map_err(decode(&["refill_slots", "rounds"]))?;
+                Ok(Self::RefillService {
+                    refill_slots: v.refill_slots,
+                    rounds: v.rounds,
+                })
+            }
+            "lifecycle" => {
+                let v: Lifecycle = x402_treazury::qualification::records::decode(&payload)
+                    .map_err(decode(&["refill_slots", "restart", "rounds"]))?;
+                Ok(Self::Lifecycle {
+                    refill_slots: v.refill_slots,
+                    restart: v.restart,
+                    rounds: v.rounds,
+                })
+            }
+            "reliability" => {
+                let v: Reliability = x402_treazury::qualification::records::decode(&payload)
+                    .map_err(decode(&["min_spacing_seconds", "later_utc_day"]))?;
+                Ok(Self::Reliability {
+                    min_spacing_seconds: v.min_spacing_seconds,
+                    later_utc_day: v.later_utc_day,
+                })
+            }
+            _ => Err(D::Error::custom("unknown scenario kind")),
+        }
+    }
 }
 /// Each round stops depletion at one observed promotion, then uses separate calls.
 /// Price is a reviewed estimate only; production challenges and caps remain authoritative.
@@ -298,5 +423,56 @@ impl Manifest {
             ),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn scenario_rejects_positional_rotation_rounds_and_unknown_fields() {
+        let valid = json!({
+            "kind": "rotation",
+            "refill_slots": 1,
+            "rounds": [{
+                "pool": "pool",
+                "expected_price_usdc": "0.01",
+                "depletion_cases": ["d0"],
+                "service_cases": ["s0"]
+            }]
+        });
+        assert!(x402_treazury::qualification::records::decode::<Scenario>(&valid).is_ok());
+
+        for invalid in [
+            json!({
+                "kind": "rotation",
+                "refill_slots": 1,
+                "rounds": [["pool", "0.01", ["d0"], ["s0"]]]
+            }),
+            json!({
+                "kind": "smoke",
+                "unexpected": true
+            }),
+            json!(["smoke"]),
+        ] {
+            assert!(
+                x402_treazury::qualification::records::decode::<Scenario>(&invalid).is_err(),
+                "{invalid}"
+            );
+        }
+
+        let toml_unknown = x402_treazury::config_io::parse_toml::<Scenario>(
+            "kind = 'smoke'\nextra = 'SECRET_VALUE'\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(toml_unknown.contains("TOML unknown field"), "{toml_unknown}");
+        assert!(!toml_unknown.contains("SECRET_VALUE"));
+        assert!(!toml_unknown.contains("JSON"));
+        assert!(
+            x402_treazury::config_io::parse_toml::<Scenario>("refill_slots = 1\n").is_err()
+        );
     }
 }

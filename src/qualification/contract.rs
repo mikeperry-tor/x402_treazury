@@ -107,17 +107,17 @@ impl QualificationInputs {
         managed: bool,
         confined: bool,
     ) -> Result<Self> {
-        let start: Start = crate::config_io::decode_json(&manifest["start"])?;
+        let start: Start = super::records::decode(&manifest["start"])?;
         ensure!(
             managed != start.pools.is_empty(),
             "qualification child mode differs from reviewed pools"
         );
         Ok(Self {
-            treasury_id: crate::config_io::decode_json(&manifest["treasury_id"])?,
+            treasury_id: super::records::decode(&manifest["treasury_id"])?,
             start,
-            network: crate::config_io::decode_json(&manifest["network"])?,
-            limits: crate::config_io::decode_json(&manifest["limits"])?,
-            catalog: crate::config_io::decode_json(&manifest["catalog"])?,
+            network: super::records::decode(&manifest["network"])?,
+            limits: super::records::decode(&manifest["limits"])?,
+            catalog: super::records::decode(&manifest["catalog"])?,
             unsigned: all_unsigned(manifest)?,
             outage: manifest["phases"]
                 .as_array()
@@ -360,7 +360,7 @@ struct ResolvedDeployment {
 
 impl QualificationContract {
     pub fn validate_pins(snapshot: &serde_json::Value, inputs: &QualificationInputs) -> Result<()> {
-        let pins: ResolvedDeployment = crate::config_io::decode_json(snapshot)?;
+        let pins: ResolvedDeployment = super::records::decode(snapshot)?;
         Self::check(&pins, inputs)
     }
 }

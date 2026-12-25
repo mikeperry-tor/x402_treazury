@@ -6,8 +6,13 @@ use serde::de::{
 };
 use serde_json::{Error, Value};
 
-pub(super) fn decode<T: DeserializeOwned>(value: &Value) -> Result<T, ParseError> {
+pub fn decode<T: DeserializeOwned>(value: &Value) -> Result<T, ParseError> {
     T::deserialize(Records(value)).map_err(|e| ParseError::Json(e.line()))
+}
+
+pub fn parse<T: DeserializeOwned>(input: &[u8]) -> Result<T, ParseError> {
+    let value: Value = crate::config_io::parse_json(input)?;
+    decode(&value)
 }
 
 struct Records<'a>(&'a Value);

@@ -107,12 +107,12 @@ pub(super) struct Verified {
     pub scopes: Vec<x402_treazury::network::ScopeObservation>,
 }
 pub(super) fn verify(dir: &Path, run: &str) -> Result<Verified> {
-    use x402_treazury::config_io::parse_json;
+    use x402_treazury::{config_io::parse_json, qualification::records};
     let scope = archive::document(&dir.join("session-scope.json"))?;
     let marker = archive::document(&dir.join("control-completion.json"))?;
     let raw = files::read_private(&dir.join(MANIFEST))?;
     let anchor = files::hash(&raw);
-    let ids: BTreeSet<String> = serde_json::from_value(scope["sessions"].clone())?;
+    let ids: BTreeSet<String> = records::decode(&scope["sessions"])?;
     ensure!(
         scope
             == json!({"version":2,"catalogs_fetched":false,"sessions":ids,"interval_sha256":anchor}),
@@ -151,7 +151,7 @@ pub(super) fn verify(dir: &Path, run: &str) -> Result<Verified> {
     Ok(Verified {
         ids,
         events,
-        identities: parse_json(&retained["identities-final.json"])?,
-        scopes: parse_json(&retained["http-scopes.json"])?,
+        identities: records::parse(&retained["identities-final.json"])?,
+        scopes: records::parse(&retained["http-scopes.json"])?,
     })
 }

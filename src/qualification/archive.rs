@@ -35,7 +35,7 @@ pub fn manifest<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T> {
     if let Some(fields) = value.as_object_mut() {
         fields.remove("pricing_checks");
     }
-    Ok(crate::config_io::decode_json(&value)?)
+    Ok(super::records::decode(&value)?)
 }
 
 /// Preserve historical and incomplete evidence for the human report. A valid

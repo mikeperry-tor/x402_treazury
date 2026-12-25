@@ -8,7 +8,7 @@ pub fn project(snapshot: &Value, sources: &BTreeSet<String>, phase: &str) -> Res
     let Some(value) = snapshot.get("catalog_stages") else {
         return Ok(json!({"phase":phase,"status":"unobserved","sources":[]}));
     };
-    let rows: Vec<Observation> = serde_json::from_value(value.clone())?;
+    let rows: Vec<Observation> = x402_treazury::qualification::records::decode(value)?;
     if rows.len() > 10000 {
         diagnostic!("catalog evidence exceeds 10000 sources; no partial report emitted");
         anyhow::bail!("catalog evidence exceeds 10000 sources; no partial report emitted");

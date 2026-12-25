@@ -223,14 +223,15 @@ def monitor(executable, output, after=300, capture_budget=30, grace=1, lifecycle
             kill_group(process.pid, signal.SIGKILL)
             process.wait()
             reader.join(timeout=grace)
-            if lifecycle:
+            if reason == "completed":
                 # A successful child can exit before a slow console drains.
                 while status == 0 and reader.is_alive() and not interrupted:
                     reader.join(timeout=grace)
                 if status == 0 and interrupted:
                     reason = "cancelled"
                     status = 128 + interrupted[0]
-                status = require_passed.check(status, observed)
+                if status == 0:
+                    status = require_passed.check(status, observed)
             (output / "status.json").write_text(json.dumps({
                 "reason": reason,
                 "exit_status": status,

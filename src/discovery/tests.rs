@@ -2610,6 +2610,10 @@ async fn raw_calls_require_endpoint_authority_and_validate_before_io() {
         ),
         (
             raw::NAME,
+            json!({"method":"POST","url":"https://api.example.com/read","query":"secret"}),
+        ),
+        (
+            raw::NAME,
             json!({"method":"bad method","url":"https://api.example.com/read","body":{}}),
         ),
     ] {
@@ -2625,8 +2629,7 @@ async fn raw_calls_require_endpoint_authority_and_validate_before_io() {
                 "destination origin",
                 "body",
                 "query values",
-                "missing field",
-                "unknown field",
+                "invalid raw call arguments",
                 "method",
                 "header"
             ]
@@ -2634,8 +2637,8 @@ async fn raw_calls_require_endpoint_authority_and_validate_before_io() {
             .any(|category| message.contains(category)),
             "unexpected failure (validation must precede I/O): {message}"
         );
-        assert!(!error.to_string().contains("password"));
-        assert!(!error.to_string().contains("secret"));
+        assert!(!format!("{error:#}").contains("password"));
+        assert!(!format!("{error:#}").contains("secret"));
     }
     assert!(manager.inner.lock().unwrap().state.records.is_empty());
     assert!(manager.catalog.read().views["writer"].is_empty());

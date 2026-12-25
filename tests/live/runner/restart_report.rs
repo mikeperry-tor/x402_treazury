@@ -78,8 +78,8 @@ pub(crate) fn assess(
         requested["checkpoint"] == serde_json::to_value(restart)?,
         "restart checkpoint differs from manifest"
     );
-    let previous: Binding = x402_treazury::config_io::decode_json(&requested["binding"])?;
-    let next: Binding = x402_treazury::config_io::decode_json(&completed["binding"])?;
+    let previous: Binding = x402_treazury::qualification::records::decode(&requested["binding"])?;
+    let next: Binding = x402_treazury::qualification::records::decode(&completed["binding"])?;
     ensure!(
         previous.version == 1
             && next.version == 1
@@ -199,7 +199,7 @@ pub(crate) fn assess(
         );
         if index == 1 {
             ensure!(
-                ready_at.unwrap_or(completed_at) < observed_at,
+                ready_at.is_some_and(|at| at < observed_at),
                 "second round observation preceded reopening or first refill readiness"
             );
         }
@@ -286,6 +286,10 @@ mod tests {
                 json!({"phase":"lifecycle","round":0,"previous_binding":old,"binding":new,"state":state,"continuity":continuity}),
             ),
             event(
+                "rotation_refill_ready",
+                json!({"phase":"lifecycle","round":0}),
+            ),
+            event(
                 "application_pool_observation",
                 json!({"request":"q1","session":"new"}),
             ),
@@ -299,9 +303,7 @@ mod tests {
     #[test]
     fn first_generation_needs_verified_reopening_before_next_observation() {
         let (m, phase, mut events) = fixture();
-        events.truncate(9);
-        events
-            .push(json!({"kind":"rotation_refill_ready","detail":{"phase":"lifecycle","round":0}}));
+        events.truncate(10);
         let reopened = assess(&events, &m, &phase).unwrap();
         assert!(reopened.reopened);
         assert_eq!(reopened.evidence.status, Status::Incomplete);
@@ -400,7 +402,7 @@ mod tests {
     fn authenticated_ordered_sessions_and_clean_drain_prove_restart_continuity() {
         let (m, phase, events) = fixture();
         assert_eq!(report(&events, &m, &phase).unwrap()["status"], "passed");
-        for len in [0, 5, 8, 9] {
+        for len in [0, 5, 8, 9, 10] {
             assert_eq!(
                 report(&events[..len], &m, &phase).unwrap()["status"],
                 "incomplete"
@@ -412,7 +414,7 @@ mod tests {
         let (m, phase, mut ordered) = fixture();
         ordered.push(json!({"kind":"rotation_promotion","detail":{"phase":"lifecycle","round":1}}));
         assert_eq!(report(&ordered, &m, &phase).unwrap()["status"], "passed");
-        for at in [0, 1, 2, 9, 10] {
+        for at in [0, 1, 2, 10, 11] {
             let mut swapped = ordered.clone();
             swapped.swap(at, at + 1);
             assert!(
@@ -424,9 +426,9 @@ mod tests {
 
     #[test]
     fn first_refill_readiness_follows_reopening_and_precedes_round_two() {
-        let (m, phase, events) = fixture();
-        let ready =
-            json!({"kind":"rotation_refill_ready","detail":{"phase":"lifecycle","round":0}});
+        let (m, phase, mut events) = fixture();
+        let ready = events.remove(9);
+        assert!(report(&events, &m, &phase).is_err());
         for index in [5, 8, 9, 10, 11] {
             let mut observed = events.clone();
             observed.insert(index, ready.clone());
@@ -487,7 +489,7 @@ mod tests {
             (8, "/detail/binding/pin_digest", json!("changed")),
             (5, "/detail/forced_kill", json!(true)),
             (5, "/detail/valid_output", json!(false)),
-            (9, "/detail/session", json!("old")),
+            (10, "/detail/session", json!("old")),
             (6, "/detail/state/funding_jobs/0/source_status", Value::Null),
             (
                 8,
