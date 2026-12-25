@@ -506,10 +506,17 @@ fn mcp_initialization_error(error: rmcp::service::ServerInitializeError) -> anyh
 async fn serve_standalone_stdio(server: Server) -> Result<()> {
     let mut signals = ShutdownSignals::new()?;
     let work = server.work.clone();
-    let service = server
-        .serve(stdio::transport()?)
-        .await
-        .map_err(mcp_initialization_error)?;
+    let service = tokio::select! {
+        service=server.serve(stdio::transport()?)=>service.map_err(mcp_initialization_error)?,
+        signal=signals.recv()=>{
+            signal?;
+            // A pending handshake has no accepted tool calls.
+            if let Some(engine)=&x402_treazury::network::global().cover {
+                engine.shutdown().await;
+            }
+            return Ok(());
+        }
+    };
     let cancel = service.cancellation_token();
     let waiting = service.waiting();
     tokio::pin!(waiting);

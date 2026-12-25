@@ -232,7 +232,8 @@ On `SIGINT` or `SIGTERM`, serving stops accepting new calls and drains accepted
 work with 10-second stderr progress reports and no fixed drain deadline. A
 second signal forces exit with an unknown-outcome warning while preserving
 reservations and journals. Client disconnects and stdio EOF stop response
-delivery without abandoning accepted calls.
+delivery without abandoning accepted calls. Stdio also handles shutdown
+signals during initialization, even when the client keeps stdin open.
 
 ## Wallet selection and network isolation
 

@@ -34,6 +34,7 @@ unresolved rounds and review of exact commits and any fixups.
 | B2 | 10. Registration isolation | - | Focused cases | Independent | Pending |
 | B3 | 11. Relay charge context | - | Focused cases | Independent | Pending |
 | B4 | 14. Pricing evidence display | - | Focused cases | Independent | Pending |
+| B5 | Stdio initialization signals | - | Focused cases | Independent | Pending |
 | II | Integrate runtime and tools | - | Cumulative | Independent | Pending |
 | C1 | 5. READY promotion proof | - | Focused cases | Independent | Pending |
 | C2 | 6. Settlement hashes | - | Focused cases | Independent | Pending |
@@ -104,6 +105,9 @@ remote changes and the separate deferred plans out of scope.
   and prior display while comparing actual sources and preserving exact
   archived inputs. Check serialization with a synthetic query. Update
   [provider maintenance](../provider-updates.md).
+
+- B5. Poll shutdown during stdio initialization. Test an open pipe after
+  ping, preserving normal drain and cover reporting.
 
 ### C. Qualification and tooling
 
