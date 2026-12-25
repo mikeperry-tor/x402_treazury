@@ -246,28 +246,25 @@ review, squashing mechanics, convergence limits, and review methods;
   intended scope, acceptance evidence, documented deviations, missing portions,
   unsupported completion claims, and unexplained departures. Agreement with the
   plan does not establish correctness.
-- **Simplification and complexity challenge:** Look for simpler alternate
-  designs, especially ones that rely on existing components, sub-components, or
-  dependency guarantees rather than new state, checks, or wrappers, and
-  especially when `--fixup` commits or standalone fixes cluster in one area.
-  Flag over-engineering, double enforcement (re-checking the same property
-  instead of defense in depth; see
-  [writing style](../writing-style.md#approved-terms)), duplicated validation
-  across stages or entry points, untyped `serde_json::Value` internal
-  interfaces, parallel `anyhow` downcast ladders, path re-opens after
-  validation, parallel state, fragile ownership, speculative machinery, or
-  other overly complex behaviors that can be simplified or removed. When
-  callers of a shared trust boundary have legitimate differences (such as
-  access mode, parent-directory policy, method retry rules, or payer
-  capabilities), model them as a small explicit enum or policy struct passed
-  into the single owner rather than splitting into per-caller wrappers,
-  parallel validators, or stage-specific copies. Whenever consolidating a
-  recurring trust boundary (network egress, private SQLite opening, strict
-  untrusted JSON, or parse-boundary secret redaction), pair the single owner
-  with a compile-time witness type or lightweight source-audit test (following
-  `tests/network_audit.rs`) so future bypasses fail CI rather than relying on
-  reviewers to catch drift. Evaluate concrete simplifications against the
-  contracts they must preserve without expanding into speculative redesign.
+- **Simplification and complexity challenge:**
+  - **Prefer existing guarantees:** Look for simpler designs that rely on
+    existing components or dependency guarantees rather than new state,
+    checks, or wrappers, especially when `--fixup` or standalone `fix` commits
+    cluster in one area.
+  - **Collapse split boundaries:** Flag over-engineering, double enforcement
+    (re-checking the same property instead of defense in depth; see
+    [writing style](../writing-style.md#approved-terms)), duplicated validation,
+    untyped `serde_json::Value` internal plumbing, parallel `anyhow` downcast
+    ladders, path re-opens after validation, and speculative machinery. Model
+    legitimate caller differences (access mode, directory policy, method retry
+    rules, or payer capabilities) as a small enum or policy struct passed into
+    one owner rather than parallel wrappers.
+  - **Guard consolidated boundaries:** Pair a consolidated trust boundary
+    (network egress, private SQLite opening, strict untrusted JSON, or
+    parse-boundary secret redaction) with a compile-time witness type or
+    lightweight source-audit test (as in `tests/network_audit.rs`) so future
+    bypasses fail CI. Evaluate concrete simplifications against the contracts
+    they must preserve without expanding into speculative redesign.
 - **Concrete failure scenarios, strict parsing, concurrency, secrets, and test
   boundaries:** Exercise failure scenarios tied to the changed contracts (such
   as concurrent agent calls, competing wallet state resolution, reserve
@@ -280,55 +277,39 @@ review, squashing mechanics, convergence limits, and review methods;
   literal multi-hundred-MiB disk fixtures, unnecessary daemon subprocesses, or
   duplicate regression suites when existing regressions already cover the
   invariant.
-  - Verify that active security, financial, network, and policy configuration
-    parsers reject malformed, ambiguous, or unrecognized fields (for example,
-    `#[serde(deny_unknown_fields)]`) rather than silently ignoring them, and
-    that untrusted network and storage JSON parsers at financial, security, and
-    routing boundaries reject duplicate keys and preserve exact numeric
-    representations rather than silently accepting last-key-wins `Value` or map
-    decoding, so typos or malformed inputs cannot silently weaken security,
-    financial, or network policy, while preserving documented best-effort
-    handling of unsupported external OpenAPI operations and malformed optional
-    history.
-  - For changes touching shared, file-locked, or async state read under a lock,
-    review by enumeration: list every read site, trace where the value is used
-    after releasing the lock, and verify what protects the value between read
-    and use (holding the lock through mutation, atomic write-and-replace, or
-    generation-tagged recheck on commit).
-  - For secret generation, comparison, persistence, and logging, verify CSPRNG
-    generation for keys and tokens, constant-time comparisons for secrets and
-    authentication material, zeroing of secret and ephemeral key material on
-    drop (`zeroize`), atomic restrictive file creation without world-readable
-    windows, macOS inherited-ACL rejection, permission preservation across
-    backup and restore, parse-boundary redaction of rejected configuration and
-    environment values (not only exit-time error downcasting), redaction of
-    credentials and upstream prose from logs, redaction of secrets from wire
-    outputs, and keeping credentials, upstream error prose, and upstream prose
-    that may carry credentials out of caches, previews, and unencrypted state,
-    to prevent predictable keys, timing leaks, lingering key material in
-    memory, world-readable or ACL-inherited secret windows, and credential
-    leaks.
-  - Treat production code bypasses and test helpers as part of the security and
-    correctness boundary so test shortcuts cannot mask regressions or leak into
-    production: production code must not add test-only bypass switches that
-    weaken listener authentication, network isolation, Ironwood-only rules, or
-    payment caps; positive-path cryptographic and signing tests must exercise
-    production verification pathways rather than plaintext or canned success
-    results; and test helpers must not weaken policy checks or mutate shared
-    process-global state without isolation.
-- **Pattern-sweep prior findings and independent bugfixes across the branch:**
-  While individual `--fixup` and standalone fix reviews check the touched
-  module or guide and immediate siblings or callers for the same defect class,
-  integration-boundary reviews and whole-branch combined reviews must inspect
-  both accumulated prior findings (and any remaining unsquashed fixups) and
-  the full log of independent standalone `fix` commits from the starting
-  baseline (`git log <base>..HEAD`). A flattened `git diff <base>..HEAD` hides
-  commit-by-commit fix clusters; grouping all independent `fix` commits by
-  root structural cause surfaces recurring split boundaries, shared invalid
-  assumptions, overly complex or fragile design patterns that can be
-  simplified or removed, regression-coverage gaps elsewhere in the branch, and
-  whether recurring patterns require a consolidation slice or wider audit
-  before completion.
+  - **Strict configuration and JSON parsing:** Verify that active security,
+    financial, network, and policy parsers reject unknown, ambiguous, or
+    malformed fields (`#[serde(deny_unknown_fields)]`) and that untrusted JSON
+    at financial, security, and routing boundaries rejects duplicate keys and
+    preserves exact numbers, while preserving documented best-effort handling
+    of unsupported external OpenAPI operations and malformed optional history
+    (see [AGENTS.md](../../AGENTS.md#financial-and-network-boundaries)).
+  - **Shared and locked state:** For changes touching shared, file-locked, or
+    async state read under a lock, review by enumeration: list every read
+    site, trace where the value is used after releasing the lock, and verify
+    what protects the value between read and use (holding the lock through
+    mutation, atomic write-and-replace, or generation-tagged recheck on commit).
+  - **Secrets, permissions, and redaction:** Verify CSPRNG generation for keys
+    and tokens, constant-time secret comparison, `zeroize` on drop, atomic
+    owner-only file creation, macOS inherited-ACL rejection, and permission
+    preservation across backup and restore. Also verify parse-boundary
+    redaction of rejected config and environment values, redaction of
+    credentials and upstream prose from logs and wire outputs, and exclusion
+    of credentials and upstream error prose from caches, previews, and
+    unencrypted state.
+  - **Production and test boundaries:** Treat production bypasses and test
+    helpers as part of the security boundary: production code must not add
+    test-only bypass switches weakening authentication, network isolation,
+    Ironwood-only rules, or payment caps; cryptographic and signing tests must
+    exercise production verification paths; and test helpers must not weaken
+    policy checks or mutate process-global state without isolation.
+- **Pattern-sweep across the branch:** Individual `--fixup` and standalone fix
+  reviews check the touched module or guide and its immediate siblings;
+  integration-boundary and whole-branch combined reviews also perform the
+  cross-branch standalone `fix` sweep defined in
+  [Integration boundaries and simplification](#integration-boundaries-and-simplification)
+  to catch recurring split boundaries, shared invalid assumptions, and
+  coverage gaps hidden by a flattened diff.
 - **Documentation review (technical first, style last):** Substantive
   documentation and plan changes state operational, security, and financial
   facts, so verify technical accuracy before reviewing prose style. Check each

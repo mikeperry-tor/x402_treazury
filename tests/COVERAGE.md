@@ -38,8 +38,8 @@ percentages, and never load mainnet keys in tests. The
 
 Use `make coverage-condition` for condition-only evaluation, adding
 `make coverage-condition-financial` when financial changes need focused
-proving, balances, fee preview, SDK notes, native outputs, lifecycle, and
-codec coverage.
+`zcash-testutils` coverage (matching the treasury stage selections in
+[default development checks](../docs/testing.md#default-development-checks)).
 
 - **Pinned toolchain:** `cargo-llvm-cov` 0.9.1 with compiler revision
   `92b5b8c87c61b20adc9001b41baf587634a74734` (`1.101.0-nightly`, default
@@ -55,14 +55,13 @@ codec coverage.
   coverage selections use `TEST_THREADS` (default 8; CI sets `$(nproc)`), while
   proving, codec, and consensus selections stay at 1 thread. Condition runs
   publish separately to `target/coverage-condition` and
-  `target/coverage-condition-financial`. The financial supplement runs proving,
-  balances, fee preview, SDK notes, and native outputs with one thread each.
-  Lifecycle uses `TEST_THREADS` and codec isolation uses one thread. The
-  selections run sequentially under `zcash-testutils`. Each filter must run
-  at least one passing test.
-  Keep selections identical across baseline and final runs. Because
-  `tools/protoc` uses a sibling target directory, application Cargo initializes
-  the coverage target root first.
+  `target/coverage-condition-financial`, where the financial supplement runs
+  the sequential `zcash-testutils` treasury selections defined in
+  [default development checks](../docs/testing.md#default-development-checks)
+  and requires at least one passing test per filter. Keep selections
+  identical across baseline and final runs. Because `tools/protoc` uses a
+  sibling target directory, application Cargo initializes the coverage target
+  root first.
 - **Exported JSON views:** `full.json` keeps default exclusions (hiding test
   folders and `*_tests.rs`). Condition modes also export `all-sources.json`
   from the same profiles with defaults disabled so operational runner and tool

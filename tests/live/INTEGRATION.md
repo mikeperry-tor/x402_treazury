@@ -81,7 +81,7 @@ target/release/examples/live_integration authorize-registry \
 Use a fresh `run_id` for each preparation. Keep registered evidence at its
 original path, including completed private ledgers. If an abandoned local
 directory was never registered, move it aside with a `.old` suffix. See
-[retained observations](INTEGRATION_REFERENCE.md#pricing-and-retained-observations)
+[registry schema and historical archives](INTEGRATION_REFERENCE.md#registry-schema-and-historical-archives)
 for older formats.
 
 ```sh
@@ -158,8 +158,8 @@ variable is unset.
   controlled refund experiment.
 - [Offline settlement recovery](INTEGRATION_REFERENCE.md#offline-settlement-recovery):
   after interrupted execution, stop the application and reconcile the
-  original run with the Store before preparing new work. Check the report
-  again for pending payments.
+  original run against local wallet state before preparing new work, then
+  check the report again for pending payments.
 - [Offline Tor re-audit and receipt recovery](INTEGRATION_REFERENCE.md#offline-tor-re-audit):
   re-verify Tor logs or recover missing Base debit proofs without paid calls.
 - [Keyless outage](INTEGRATION_REFERENCE.md#owned-tor-qualification) and

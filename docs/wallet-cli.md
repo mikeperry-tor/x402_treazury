@@ -112,18 +112,18 @@ x402_treazury wallet init --state-dir /private/state/treasury \
   `treasury.key_file` to store the key outside `state_dir`.
   Create an external key directory first. If it is missing, create it and
   retry initialization with the same paths.
-- **New key filenames:** Even in an external directory, `wallet init`
-  reserves `owner.lock`, `backup.json`, `backup.json.tmp`, and the database
-  names `state.sqlite`, `discovery-v1.sqlite` and `registry.sqlite`. Each
-  database name also reserves its `-journal`, `-wal` and `-shm` files.
-  SQLite can replace or delete these files. Keep keys separate from
-  custom source registry paths and their sidecars. Both existing parent
-  directories must allow opening for sync before initialization.
-  Initialization syncs each new parent entry before continuing. A failed
-  sync can leave empty directories behind.
-  Initialization checks filesystem aliases in temporary private directories
-  under the state and key parents. Existing keys still open under their
+- **Reserved key filenames:** Even in an external directory, `wallet init`
+  reserves `owner.lock`, `backup.json`, `backup.json.tmp`, the database names
+  `state.sqlite`, `discovery-v1.sqlite`, and `registry.sqlite`, and each
+  database's `-journal`, `-wal`, and `-shm` sidecars because SQLite can
+  replace or delete those paths. Keep key files separate from custom source
+  registry paths and their sidecars; existing keys still open under their
   original names.
+- **Directory sync and alias checks:** Both existing parent directories must
+  allow opening for sync before initialization, and initialization syncs each
+  new parent entry before continuing (a failed sync can leave empty
+  directories behind). Initialization checks filesystem aliases using
+  temporary private directories under the state and key parents.
 - **Treasury ID:** Generated automatically and stored in state; pass
   `--treasury-id UUID` only to assert an expected existing treasury.
 - **Address format:** New addresses are Unified Addresses containing only the
@@ -288,18 +288,20 @@ wallet require **Zingolib v8 wallet format 45**. Neither format is converted
 automatically. Metadata inspection with `wallet status --json` and Store
 recovery that needs no SDK wallet can proceed without decoding that snapshot.
 
-- **Stopped-state preflight:** Clean stopped databases are read in place.
-  Stopped databases with nonempty SQLite journals are verified in a temporary
-  private copy. Recovery uses the system temporary directory if the wallet
-  directory is read-only. Leave room for the database and its journals.
-  Inspection removes the copy afterward and leaves original files unchanged.
-  Before a writable open, the owner verifies the schema, instance,
-  network, and encryption key against this snapshot. The instance must have
-  exactly one valid treasury UUID. Status, qualification, and address
-  inspection apply the same identity check before reading state or decrypting
-  the snapshot. A wrong key leaves the database and its journals unchanged.
-  An invalid birthday prevents a full status report. It does not prevent
-  identity checks, note inspection, or opening the Store for recovery.
+- **Stopped-state preflight:** Clean stopped databases are read in place,
+  while stopped databases with nonempty SQLite journals are verified in a
+  temporary private copy (falling back to the system temporary directory if
+  the wallet directory is read-only). Leave enough free space for the database
+  and its journals; inspection removes the temporary copy afterward and leaves
+  original files unchanged.
+- **Pre-open identity and key verification:** Before a writable open, the
+  owner verifies schema version, treasury instance (requiring exactly one
+  valid treasury UUID), network, and encryption key against the preflight
+  snapshot; status, qualification, and address inspection run the same
+  identity check before reading state or decrypting. A wrong key leaves the
+  database and its journals unchanged. An invalid birthday blocks a full
+  status report without blocking identity checks, note inspection, or opening
+  the Store for recovery.
 - **Live read-only inspection:** Uses a coherent read transaction so committed
   WAL data stays visible while `serve` holds the exclusive lock (SQLite may
   create or update WAL and SHM reader files without altering financial
@@ -370,8 +372,10 @@ x402_treazury wallet recover-expired --config deployment.toml --operation-id UUI
   original bytes (even if plaintext projections are stale). Confirms via SDK
   scan at configured depth; `--rebroadcast` resubmits only the identical saved
   bytes within expiry.
-- **`wallet recover-expired`:** Requires one completed canonical tip scan
-  beyond signed finite expiry plus configured confirmation depth.
+- **`wallet recover-expired`:** Hidden low-level recovery command that closes
+  a single expired operation only after one completed canonical tip scan
+  beyond signed finite expiry plus configured confirmation depth (never
+  submits or rebroadcasts).
 - **`wallet pool`:** Removed. Declare managed reserves in TOML and run
   `wallet bootstrap --config FILE` or `serve`.
 

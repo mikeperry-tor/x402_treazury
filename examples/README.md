@@ -5,9 +5,11 @@ definitions under `providers/` remain broader and reusable; see
 [provider caveats](../providers/CAVEATS.md) for support boundaries and
 [provider maintenance](../docs/provider-updates.md) for the update workflow.
 
-Before upgrading a private example, back up its `.local.toml` in ignored
-private storage such as `state/`. A `.local.toml.old` file may appear in Git.
-Check the [pricing migration](../docs/configuration.md#pre-release-pricing-migration)
+Before upgrading a private example, back up its `.local.toml` file in an
+ignored directory such as `state/` (`.gitignore` ignores `*.local.toml`, not
+renamed files such as `*.local.toml.old`). If you are upgrading from an
+earlier pre-release config or source registry, see
+[pricing migration](../docs/configuration.md#pre-release-pricing-migration)
 and [saved registries](../docs/agent-sources.md#pre-release-registry-migration).
 
 When updating an example deployment, follow the

@@ -241,11 +241,12 @@ The CLI separately sanitizes stdio initialization failures.
   when available. A malformed `--env-file` entry reveals only its position.
   A provider read or parse error can identify the explicit `--provider`
   argument. Omit filenames supplied through `extends` or relay settings.
-- **JSON decoding:** Use `strict_json` or `config_io::parse_json` before
-  projecting operational documents. `tests/network_audit.rs` checks operational
-  sources for direct serde_json readers. The note exclusion reader frames
-  borrowed entries separately so a damaged entry cannot hide a valid note.
-  Signing still requires a valid preparation.
+- **JSON decoding:** Use `strict_json` before projecting operational documents
+  to reject duplicate keys and lossy numbers, and use `config_io::parse_json`,
+  `config_io::decode_json`, or `qualification::records::decode` where parse
+  errors must also discard rejected values. See
+  [strict JSON decoding](architecture.md#strict-json-decoding) for the
+  decoding contract and `tests/network_audit.rs` enforcement.
 
 ### Log severity
 
@@ -316,38 +317,41 @@ Core severity rules:
 
 ### Diagnostic context
 
-- **Catalogs, caches, and filters:** File reads, origin fetches, cache hits and
-  writes, shared loads, and shadowed `send_tools` rules log at `DEBUG`.
+- **Catalog lifecycle and filters:** File reads, origin fetches, cache hits
+  and writes, shared loads, and shadowed `send_tools` rules log at `DEBUG`.
   Per-source readiness, startup loading summaries, warming progress, unmatched
-  exclusion selectors, and unused recommendations log at `INFO`. When `serve`
-  waits on `wait_for_catalogs` or `catalog warm` goes 30 seconds without a
-  catalog completing, an `INFO` heartbeat (`catalog_startup_waiting` or
+  exclusion selectors, and unused recommendations log at `INFO`.
+- **Startup and warm heartbeats (Tor concurrency):** When `serve` waits on
+  `wait_for_catalogs` or `catalog warm` goes 30 seconds without a catalog
+  completing, an `INFO` heartbeat (`catalog_startup_waiting` or
   `catalog_warm_progress`) reports bounded `downloading` (active origin and
   paid-relay catalog fetches) and `pending` source lists, `pending_stages`
   (counts by wait stage for non-downloading pending sources), and in Tor mode
-  `active_tor_slots` and `tor_slot_limit`. For `serve`, the heartbeat also
-  reports waiting `endpoints`, `awaiting_relay_funds`, and `relay_wallets`. When
-  a 30-second Tor heartbeat sees all slots occupied with sources queued for a
-  slot, `catalog_concurrency_ramped` logs at `INFO` as the slot limit steps up
-  to `min(2 * catalog_concurrency, 64)`. If two consecutive 30-second Tor
-  heartbeats (60 seconds) see `active_tor_slots=0` with no active downloads and
-  pending sources outside `retry_delay`, `awaiting_relay_funds`, and
-  `waiting_for_socks`, `catalog_startup_stalled` or `catalog_warm_stalled` logs
-  at `WARN` every 60 seconds until progress resumes. Relay wallet funding blocks
-  that cannot resolve in-process
-  (`relay_wallet_unavailable` and `relay_wallet_insufficient_zec`) log `WARN`
-  and unblock `wait_for_catalogs` listeners according to
-  `allow_catalog_failure`. Catalog failures report source ID, `failure_stage`,
-  fixed plain-language `reason`, and numeric `http_status` without URLs or
-  schemas. Catalog logs and errors show tool names, prefixes, selector patterns
-  and override or pricing keys only when they contain ASCII letters, digits,
-  underscores, hyphens or the wildcard characters `*` and `?`. Other
-  selectors use their setting and index. Catalog and payment diagnostics
-  redact unrecognized HTTP methods. Strict catalog errors show relative
-  operation paths and omit URLs, query strings and fragments. See
+  `active_tor_slots` and `tor_slot_limit` (plus waiting `endpoints`,
+  `awaiting_relay_funds`, and `relay_wallets` for `serve`). When a 30-second
+  Tor heartbeat sees all slots occupied with sources queued,
+  `catalog_concurrency_ramped` logs at `INFO` as the slot limit steps up to
+  `min(2 * catalog_concurrency, 64)`. If two consecutive 30-second Tor
+  heartbeats (60 seconds) see `active_tor_slots=0` with no active downloads
+  and pending sources outside `retry_delay`, `awaiting_relay_funds`, and
+  `waiting_for_socks`, `catalog_startup_stalled` or `catalog_warm_stalled`
+  logs at `WARN` every 60 seconds until progress resumes.
+- **Catalog failures and relay wallet blocks:** Relay wallet funding blocks
+  that cannot resolve in-process (`relay_wallet_unavailable` and
+  `relay_wallet_insufficient_zec`) log `WARN` and unblock `wait_for_catalogs`
+  listeners according to `allow_catalog_failure`. Catalog failures report
+  source ID, `failure_stage`, fixed plain-language `reason`, and numeric
+  `http_status` without URLs or schemas. See
   [catalog startup](configuration.md#catalog-failures-and-strict-inspection)
-  for listener selection warnings. Disk cache I/O failures log `WARN` with
-  safe OS or SQLite codes while preserving origin responses.
+  for listener selection warnings.
+- **Catalog diagnostic allowlists and cache I/O:** Catalog logs and errors
+  show tool names, prefixes, selector patterns, and override or pricing keys
+  only when they contain ASCII letters, digits, underscores, hyphens, or the
+  wildcard characters `*` and `?`; other selectors report only their setting
+  and index. Catalog and payment diagnostics redact unrecognized HTTP methods,
+  and strict catalog errors show relative operation paths while omitting URLs,
+  query strings, and fragments. Disk cache I/O failures log `WARN` with safe
+  OS or SQLite codes while preserving origin responses.
 - **Acquisition and relay fallback:** Unsigned document fetches carry an
   ephemeral `document_id` and `request_kind`. Entering configured relay
   fallback logs at `INFO`; individual relay exchanges, unsigned relay failures,

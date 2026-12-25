@@ -134,24 +134,23 @@ followed by ordered paid relay fallback (`[relay_fallback.relays]` `GET`,
     (such as an HTML challenge returned with `200`, `302`, or `307`) still
     falls back for static catalogs. Built-in directory reads require
     [complete results](agent-sources.md#external-directory-matching).
-- **Traversal and liability:** Each listed relay runs at most once using its
-  own `relay_format` (`curl`, `agproxy`, `horizonpulse`, `readfetch`) and
-  unsigned Tor retry count, with recursive fallback disabled. Adapters skip
-  requests whose headers or body they cannot preserve before paying. If no
-  adapter can represent the request, the final origin response still supplies
-  its status and recognized error category. A destination policy rejection
-  prevents a catalog refresh even if the origin returned a removal status.
-  A relay service HTTP error (including a final `402`), an eligible transport
-  failure, or a malformed envelope advances to the next entry. Eligible
-  transport failures include interrupted relay response bodies after headers
-  arrive. Advancing to another relay does not authorize a target retry.
-  A local payment refusal stops traversal, including when no eligible
-  managed wallet remains. Receiving a challenge alone cannot override that
-  refusal.
-  Each entry gets its own challenge and any prior authorization remains
-  potentially chargeable. A decoded **target** `402` is
-  terminal and never signed. Any prior signed target attempt suppresses API
-  relay fallback.
+- **Traversal order and adapter skipping:** Each listed relay runs at most
+  once using its own `relay_format` (`curl`, `agproxy`, `horizonpulse`,
+  `readfetch`) and unsigned Tor retry count, with recursive fallback disabled.
+  Adapters skip requests whose headers or body they cannot preserve before
+  paying; if no adapter can represent the request, the final origin response
+  still supplies its status and recognized error category. A destination
+  policy rejection prevents a catalog refresh even when the origin returned a
+  removal status.
+- **Advancing relays and payment liability:** A relay service HTTP error
+  (including a final `402`), an eligible transport failure (including an
+  interrupted relay response body after headers arrive), or a malformed
+  envelope advances to the next entry without authorizing a target retry. A
+  local payment refusal stops traversal, including when no eligible managed
+  wallet remains, and receiving a challenge never overrides that refusal. Each
+  entry receives its own challenge while prior authorizations remain
+  potentially chargeable; a decoded **target** `402` is terminal and never
+  signed, and any prior signed target attempt suppresses API relay fallback.
 - **Locking and concurrency:** Static relay requests serialize per relay
   provider across wallets while holding shared cache and gate locks only
   briefly (never across I/O or waits). Tor catalog and relay requests count

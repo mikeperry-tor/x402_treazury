@@ -89,8 +89,8 @@ extends = "../../providers/otto.toml"
 include_tools = ["otto_equity_intel", "otto_financial_statements"]
 ```
 
-For older developer configurations that used `pricing_key`, see
-[pre-release pricing migration](../configuration.md#pre-release-pricing-migration).
+Upgrading an older config with `pricing_key`? See
+[pricing migration](../configuration.md#pre-release-pricing-migration).
 
 Filters control which generated tools reach the agent, keeping tool lists
 focused and context usage small:
@@ -171,9 +171,9 @@ source_registry_file = "../../state/agent-sources.sqlite"
 - `source_registry_file`: persists agent-added sources across restarts (omit it
   for ephemeral registrations).
 
-For older developer registries created before version 1 fixed defaults, check
-[pre-release registry migration](../agent-sources.md#pre-release-registry-migration)
-before startup.
+Upgrading an older source registry file? See
+[registry migration](../agent-sources.md#pre-release-registry-migration) before
+starting `serve`.
 
 Agent-added APIs use the listener's wallet and payment caps, are visible only
 on the listener that registered them, and cannot modify configured sources,

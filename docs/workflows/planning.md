@@ -241,14 +241,10 @@ deleting the plan unless the
 applies:
 
 1. Have a fresh independent reviewer inspect the **net combined diff from the
-   starting baseline (`git diff <base>..HEAD`) as one unit**, along with the
-   summary of prior findings across phases and an **independent bugfix
-   consolidation pass** over all standalone `fix` commits in
-   `git log <base>..HEAD` (per
-   [review.md](review.md#integration-boundaries-and-simplification) and
-   [review.md](review.md#review-method-and-findings)), verifying the plan's
-   acceptance criteria, unchanged boundaries, recurring structural causes
-   across both fixups and independent bugfixes, complexity discipline for
+   starting baseline (`git diff <base>..HEAD`) as one unit**, including prior
+   findings and the cross-branch standalone `fix` sweep defined in
+   [review.md](review.md#integration-boundaries-and-simplification). Verify
+   acceptance criteria, unchanged boundaries, complexity discipline for
    substantive Rust changes, and maintained guides for factual accuracy,
    consistency with dependent plans, and
    [writing style](../writing-style.md) compliance.

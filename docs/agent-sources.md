@@ -234,10 +234,10 @@ search to the caller.
   `provider_id` or `spec_url` returns the existing registration without
   refreshing it. Concurrent registrations on the same endpoint share one import
   slot and publish complete snapshots atomically.
-- **Restore conflicts:** Conflicting saved identities, names or visible tools disable
-  all affected registrations on that listener. Other registrations remain
-  available. Disabled registrations still count toward the registry
-  document limit.
+- **Restore conflicts:** Conflicting saved identities, names, or visible tools
+  disable all conflicting registrations on that listener while other
+  registrations remain available. Disabled registrations still count toward the
+  registry document limit.
 - Registered providers use bundled descriptions and instructions as authored.
 
 ## Manual raw headers
@@ -315,45 +315,6 @@ centralized factory in `src/network.rs`:
   use discovery-origin identities (or the pinned wallet identity when a paid
   relay or directory fee applies), with no direct fallback.
 
-## Pre-release registry migration
-
-Version 1 stores accepted provider settings with fixed defaults. Earlier
-development builds wrote runtime configuration and extra candidate fields.
-The registry rejects retired candidate fields (`base_url`, `targets`, and
-`visibility`) and missing or nonpersistent lifetimes. A record still has
-its own required `targets` list containing exactly its owner.
-One incompatible record prevents loading the whole file, including generic
-registrations. Startup and operator maintenance check compatibility under
-the owner lock. If recovery is needed, SQLite reads a private copy first.
-Rejection preserves the original database and its journals. Stopped
-`sources inspect` shares the owner lock with other inspectors and recovers
-journals on a private copy. A live writer holds the lock exclusively.
-Inspection uses SQLite's read-only connection for a live registry or a
-standalone database without its lock file. Once all registries pass
-compatibility and ownership checks, startup completes recovery on the originals
-so live `sources inspect` works before the first write.
-
-1. Stop the server and all registry writers. Check each listener's
-   `source_registry_file`. Keep wallet databases in place.
-2. Move the database and every existing sidecar (`-wal`, `-shm`, `-journal`,
-   and `.owner.lock`) together into a new private `.old/` directory, keeping
-   the original filenames so SQLite can pair them. Choose a fresh directory
-   if it already exists. Never overwrite an archive. Verify that no sidecars
-   remain at the original path.
-3. To recover registrations, inspect a working copy of the archive with
-   `SELECT json FROM snapshot WHERE id=1`. Preserve owners, revisions,
-   selectors, and tombstones when repairing a copy. Keep `include_tools` and
-   `exclude_tools` in `candidate.selection` for generic sources, using
-   names under `dyn_<name>__`. For bundled sources, keep these fields in
-   `candidate.provider.settings` with canonical provider names. Filtering
-   runs before the bundled tools receive the registration prefix. Check the
-   [saved record rules](#persistence-and-operator-maintenance)
-   before reusing the working copy.
-   Keep exclusions on original uncollapsed names.
-   If you skip the repair, re-register each wanted source, including
-   unrelated generic sources. Starting with an empty registry leaves all
-   previous registrations out of service.
-
 ## Persistence and operator maintenance
 
 When `source_registry_file` is set on a listener, registrations are stored in
@@ -410,6 +371,49 @@ x402_treazury sources remove --server toolbox --source NAME --config deployment.
   `--all`) while leaving financial records and wallet history intact. For both
   `refresh` and `remove`, `--source` matches an exact saved UUID first and then
   an exact name among non-removed records (ambiguous names fail).
+
+### Pre-release registry migration
+
+Version 1 stores accepted provider settings with fixed defaults, whereas
+earlier development builds wrote runtime configuration and extra candidate
+fields.
+
+- **Compatibility checks:** The registry rejects retired candidate fields
+  (`base_url`, `targets`, and `visibility`) and missing or nonpersistent
+  lifetimes, while each record keeps its own required `targets` list naming
+  only its owner. One incompatible record blocks loading the entire file,
+  including generic registrations.
+- **Locking and journal safety:** Startup and operator maintenance verify
+  compatibility under the owner lock, reading a private recovered copy first
+  when SQLite recovery is needed so rejection leaves the original database and
+  its journals untouched. Stopped `sources inspect` shares the owner lock and
+  recovers journals on a private copy, while a live writer holds the lock
+  exclusively and live inspection (or a standalone database without a lock
+  file) uses a read-only SQLite connection. After all registries pass
+  compatibility and ownership checks, startup completes recovery on the
+  originals so live `sources inspect` works before the first write.
+
+To migrate an incompatible pre-release registry:
+
+1. Stop the server and all registry writers. Check each listener's
+   `source_registry_file`, leaving wallet databases in place.
+2. Move the database and every existing sidecar (`-wal`, `-shm`, `-journal`,
+   and `.owner.lock`) together into a new private `.old/` directory, keeping
+   the original filenames so SQLite can pair them. Choose a fresh directory
+   name if one already exists, never overwrite an archive, and verify no
+   sidecars remain at the original path.
+3. Either repair a working copy of the archive or start fresh:
+   - **Repair a working copy:** Read `SELECT json FROM snapshot WHERE id=1`,
+     preserving owners, revisions, selectors, tombstones, and exclusions on
+     original uncollapsed names. Keep `include_tools` and `exclude_tools` in
+     `candidate.selection` (with `dyn_<name>__` names) for generic sources,
+     and in `candidate.provider.settings` (with canonical provider names,
+     filtered before prefixing) for bundled sources. Verify against the
+     [saved record rules](#persistence-and-operator-maintenance) before
+     reusing the copy.
+   - **Start fresh:** Re-register each desired source (including unrelated
+     generic sources). Starting with an empty registry leaves all prior
+     registrations out of service.
 
 ## Endpoint instruction placement
 

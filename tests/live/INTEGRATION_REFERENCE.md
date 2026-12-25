@@ -81,19 +81,8 @@ value = false
   blocks, 100,000 JSON nodes, and 64 nesting levels. Exceeding a bound marks
   the case unassessed with the limit category. A successful MCP delivery
   requires a complete content scan before dependent work can start, even
-  without declared checks. The scan includes JSON metadata accompanying
-  extracted images.
-
-A phase listed in `depends_on` must pass its scenario checks before the
-runner reserves a dependent batch. Each concurrency batch needs overlapping
-MCP and application intervals. For reliability, only samples in the
-prerequisite phase need to pass. Later samples can depend on earlier ones.
-Rotation and lifecycle phases require a passing report.
-
-The manifest records `phases[].required` and `catalog.record_live_discovery`
-as metadata. Setting `required = false` leaves the phase in the overall
-qualification result. Preparation still captures catalogs when
-`record_live_discovery = false`.
+  without declared checks, including JSON metadata accompanying extracted
+  images.
 
 ## Offers and fees
 
@@ -170,28 +159,11 @@ reader still tolerates it in archived manifests alongside historical
 `application_pricing` events without rewriting saved evidence).
 
 The runner rejects duplicate keys and lossy numbers when decoding JSON
-event details and MCP response envelopes. It checks saved response hashes
+event details and MCP response envelopes, and checks saved response hashes
 before decoding. Ambiguous evidence cannot establish a successful case or
-release a reservation.
-
-Reports and execution require registry schema 2. Opening an unsupported
-registry leaves the database and its journals unchanged. Current runs
-require `max_api_payment_usdc`, explicit job evidence, and preparation
-and archive lists in both the registry baseline and the Store snapshot.
-Original proposal amounts are reporting data. They grant no authority.
-
-The registry stores an event's kind separately from its JSON object. Claims
-keep the case ID and payments keep the attempt ID at the top level so the
-same unique indexes cover older and current rows. New preparation events
-store a `qualification` field. Historical records can contain the plain
-text `configuration_only` or `catalogs_prepared`. Readers preserve the
-original evidence and count charges across all runs. A current payment
-without a valid case ID blocks further admission because the runner cannot
-attribute its charge to a case reservation.
-
-Use Git revision `46a550b5` for offline inspection of schema-1 registries,
-phase-only lifecycle reports, or older Tor exports. Keep the original
-evidence in place. Do not use historical reports as execution authority.
+release a reservation. See
+[registry schema and historical archives](#registry-schema-and-historical-archives)
+for registry schema 2 storage and schema-1 archive inspection.
 
 ## Report output
 
@@ -243,37 +215,47 @@ Keep listener credential names separate from managed transport variables.
   `total_test_budget_usdc`, although reservations can sum to more than this
   running budget. An exhausted cumulative API budget prevents the runner
   from marking a paid run started or launching the application.
-- **Prerequisites:** Before reserving a batch atomically, the runner rechecks
-  scenario results, validated skips, and settlement in the transaction.
-  Each completed prerequisite needs a matching application claim and finish.
-  Paid cases also require `USED` settlement and verified debits covering
-  every consumed authorization. Unsigned cases need no debit. Validated
-  depletion skips remain exempt. A failed prerequisite prevents a dependent
-  rotation baseline, restart, or Tor outage. Independent phases can proceed
-  after provider failures.
+- **Prerequisites and `depends_on`:** Before reserving a dependent batch
+  atomically, the runner rechecks scenario results, validated skips, and
+  settlement inside the transaction. A phase listed in `depends_on` must pass
+  its scenario checks: concurrency batches need overlapping MCP and
+  application intervals, reliability requires prerequisite phase samples to
+  pass (allowing later samples to depend on earlier ones), and rotation or
+  lifecycle phases require a passing report.
+  - Each completed prerequisite requires a matching application claim and
+    finish. Paid cases also require `USED` settlement and verified debits
+    covering every consumed authorization; unsigned cases need no debit, and
+    validated depletion skips stay exempt.
+  - A failed prerequisite blocks dependent rotation baselines, restarts, and
+    Tor outages, while independent phases continue after provider failures.
+- **Manifest metadata:** `phases[].required` and
+  `catalog.record_live_discovery` are recorded as metadata only. Setting
+  `required = false` keeps the phase in the overall qualification result, and
+  preparation still captures complete catalogs when
+  `record_live_discovery = false`.
 - **Output failures:** The supervisor treats stderr diagnostics as best
   effort. A closed report pipe returns an output error. Child shutdown,
   owned Tor cleanup, and saved results survive either failure.
-- **Waits and cancellation:** Settlement polls read case and payment records
-  without rebuilding the report. Failed assertions, invalid evidence, or
-  missing admission for a completed paid case end the dependency wait. A
+- **Dependency and readiness waits:** Settlement polls read case and payment
+  records without rebuilding the report. Failed assertions, invalid evidence,
+  or missing admission for a completed paid case end the dependency wait. A
   phase or window deadline during this wait skips that phase if run time
-  remains. Final observation still covers pending payments. Cancellation,
-  application failure, registry errors during readiness, and deadlines for
-  the run, rotation rounds, or final observation stop execution. The runner
-  preserves fractional seconds when converting the registered run expiry
-  and UTC window end to monotonic deadlines. It rechecks cancellation,
-  child health, and the applicable deadline after
-  reading readiness evidence. Late observations cannot establish readiness,
-  qualify a Tor outage, or mark a post-batch wait complete.
-  The runner checks call completion immediately after decoding, before
-  queuing the result. A response completed at or after the call deadline
-  keeps its bytes and hash as `RESPONSE_SAVED` with no semantic verdict.
-  It cannot qualify a case or satisfy a dependency. Settlement proceeds
-  independently. An on-time response remains valid if collected later.
-  It records answered peers and retains uncertain reservations while it drains
-  the batch. A call cancelled before dispatch has no start time and cannot
-  establish overlap.
+  remains, and final observation still covers pending payments.
+- **Cancellation and deadlines:** Cancellation, application failure, registry
+  errors during readiness, and deadlines for the run, rotation rounds, or
+  final observation stop execution. The runner preserves fractional seconds
+  when converting registered run expiry and UTC window ends to monotonic
+  deadlines, and rechecks cancellation, child health, and the active deadline
+  after reading readiness evidence. Late observations cannot establish
+  readiness, qualify a Tor outage, or complete a post-batch wait.
+- **Call deadlines and draining:** The runner checks call completion
+  immediately after decoding and before queuing the result. A response
+  completed at or after the call deadline keeps its bytes and hash as
+  `RESPONSE_SAVED` with no semantic verdict, cannot qualify a case or satisfy
+  a dependency, and leaves settlement to proceed independently; an on-time
+  response stays valid if collected later. While draining a batch, the runner
+  records answered peers and retains uncertain reservations; a call cancelled
+  before dispatch has no start time and cannot establish overlap.
 - **Settlement observation:** MCP results leave settlement `PENDING`. The
   runner observes canonical Base `USED` or `EXPIRED_UNUSED` outcomes after
   batches and shutdown; `NOT_SIGNED` requires completed application execution
@@ -342,36 +324,39 @@ make test CARGO_ARGS='--test integration_preparation'
 
 ## Planning and concurrency assertions
 
-`plan` uses `Deployment::qualification_inputs` offline (no catalogs, keys, wallet state,
-or Tor). Concurrency assertions require overlapping MCP and application
-intervals in one session and reviewed wallet bindings. Before a retry,
-payment admission, challenge, or help observation, the child requires one
-unambiguous stored claim matching the case it accepted. Before starting
-an unsigned retry it checks both session expiry and the case window
-again after the registry read. For paid cases,
-the Store records ownership and advisory balance evidence in the admission
-transaction. Ownership version 1 identifies the payer role and reserve
-claim. Balance schema 3 records an optional `estimate_atomic`. Legacy schema
-2 records still require `remaining == balance - exposure`. The report checks
-distinct payers or nonces and canonical debit proofs after the calls.
-Canonical payment observations require the matching attempt, nonnegative
-height and time, a 32-byte block hash and a known outcome. An invalid
-earlier observation prevents a later debit from certifying a case total.
-The runner checks typed application events for dispatch dependencies and
-execution eligibility, including unsigned cases. Each current registry
-document must fit the 16 MiB evidence limit. The runner checks executable
-identity and digest before publishing the session binding. The child
-requires a named JSON object in both the binding file and registry.
-Historical reports can display incomplete observations. When a run has
-skipped depletion calls, reports require an unambiguous case identifier
-on each claim, payment, and dispatch to rule out activity on skipped cases.
-Execution still requires complete current records. Each observed
-authorization must match the case that admitted its attempt ID. Each paid
-attempt can contribute at most one proof marked `verified`.
-A verified proof cannot reuse a payer and nonce or contradict a recorded
-`EXPIRED_UNUSED` outcome. Conflicting proofs block dependent reservations.
-The runner reports admission-to-response and signed-request overlap
-separately.
+`plan` uses `Deployment::qualification_inputs` offline (no catalogs, keys,
+wallet state, or Tor). Concurrency assertions require overlapping MCP and
+application intervals in one session and reviewed wallet bindings, reporting
+admission-to-response and signed-request overlap separately.
+
+- **Claim and retry checks:** Before a retry, payment admission, challenge, or
+  help observation, the child requires one unambiguous stored claim matching
+  the accepted case. Before starting an unsigned retry, it rechecks both
+  session expiry and the case window after reading the registry.
+- **Admission ownership and balance evidence:** For paid cases, the Store
+  records ownership and advisory balance evidence inside the admission
+  transaction. Ownership version 1 identifies the payer role and reserve
+  claim; balance schema 3 records an optional `estimate_atomic`, while legacy
+  schema 2 records still require `remaining == balance - exposure`.
+- **Canonical payment proofs:** Reports verify distinct payers or nonces and
+  canonical debit proofs after calls complete. Canonical payment observations
+  require the matching attempt, nonnegative height and time, a 32-byte block
+  hash, and a known outcome; an invalid earlier observation prevents a later
+  debit from verifying a case total. Each observed authorization must match
+  the case that admitted its attempt ID, each paid attempt contributes at most
+  one `verified` proof, and a verified proof cannot reuse a payer and nonce or
+  contradict a recorded `EXPIRED_UNUSED` outcome (conflicting proofs block
+  dependent reservations).
+- **Typed events, bounds, and skipped cases:** The runner validates typed
+  application events for dispatch dependencies and execution eligibility,
+  including unsigned cases, and enforces the 16 MiB evidence limit on each
+  current registry document. Before publishing the session binding, the runner
+  verifies executable identity and digest, and the child requires named JSON
+  objects in both the binding file and the registry. Historical reports can
+  display incomplete observations while execution requires complete current
+  records; when a run skips depletion calls, reports require an unambiguous
+  case identifier on each claim, payment, and dispatch to rule out activity on
+  skipped cases.
 
 ## Rotation and lifecycle assertions
 
@@ -391,27 +376,29 @@ reports retain their recorded evidence.
   session before the round starts. A promotion must follow that start.
 - **Natural `READY` consumption:** Stops depletion when a payment journal
   consumes the captured `READY` reserve slot (recording exact slot and
-  generation), marking unused suffix cases `SKIPPED_TARGET_REACHED`.
-  The final attempted depletion case must admit the promoted payer
-  between start and promotion, with the original slot and claim generation.
-  A verified debit or canonical non-use must support that attempt.
-  Service admissions must follow promotion. Invalid current application
-  evidence prevents the report from certifying rotation.
+  generation), marking unused suffix cases `SKIPPED_TARGET_REACHED`. The final
+  attempted depletion case must admit the promoted payer between start and
+  promotion with the original slot and claim generation, supported by a
+  verified debit or canonical non-use. Service admissions must follow
+  promotion, and invalid current application evidence prevents rotation from
+  passing.
 - **Two-round lifecycle and restart:** Round 1 depletes `test_pool` until a
-  payment consumes a `READY` reserve. The runner dispatches service calls
-  for the selected cases before checking for the restart checkpoint.
-  At that checkpoint, it gracefully restarts `x402_treazury` while keeping
-  Tor running. If the selected replacement has a prepared record, the
-  runner checks its `prepared_record_sha256` across the checkpoint, drain,
-  and reopening. In each snapshot, the selected job and its source
-  operation must agree on submission status. The job can be preparing
-  before the operation exists. Both can advance between snapshots.
-  The runner then verifies independent Base credit and Zcash
-  confirmation. After refill readiness, the runner refreshes settlement
-  and waits for canonical debit evidence for successful paid calls in
-  round 1 within the same phase deadline. The runner requires both verified
-  round 1 readiness and the ordered restart evidence through reopening
-  before taking the round 2 observation. Round 2 has no restart.
+  payment consumes a `READY` reserve, dispatches service calls for the
+  selected cases, and then checks for the restart checkpoint. At that
+  checkpoint, the runner gracefully restarts `x402_treazury` while keeping
+  Tor running.
+  - **Prepared record and submission continuity:** If the selected replacement
+    has a prepared record, the runner verifies its `prepared_record_sha256`
+    across the checkpoint, drain, and reopening. In each snapshot, the
+    selected job and its source operation must agree on submission status (the
+    job may prepare before the operation exists, and both may advance between
+    snapshots).
+  - **Round 1 readiness and round 2 handoff:** After verifying independent
+    Base credit and Zcash confirmation, the runner refreshes settlement and
+    waits for canonical debit evidence for successful round 1 paid calls
+    within the same phase deadline. Round 2 starts only after both round 1
+    readiness and the ordered restart sequence through reopening pass; round 2
+    does not restart.
 - Promotion advances the consumed slot's generation by one even if the
   slot remains vacant. Both generations must be nonnegative integers in
   the Store's signed 64-bit range. The report keeps the
@@ -467,24 +454,47 @@ target/release/examples/live_integration authorize-registry \
   At execution the supervisor verifies the frozen files once. The application
   launcher and owned Tor supervisor share the resulting configuration and
   catalog snapshot. A restart uses the same pins and original deadline.
-- The supervisor resolves the application and Tor executable paths and checks
-  file identity and SHA-256 before version probes and launches. Keep the
-  executables and parent directories under trusted control. macOS lacks
-  portable descriptor-based `fexecve`. A path can still change between the
-  last check and process creation. A command that reaches its deadline
-  cannot supply evidence by exiting successfully during cleanup.
-  The runner writes the planned settings, including inherited provider
-  fields, to private `inspection.toml`. Configured relays use private copies
-  of their resolved settings and validated local bootstrap catalogs.
-  Both catalog inspections check the supplied deployment digest before
-  loading any sources. The frozen reload must reproduce the source documents
-  and inventory.
-  Failed preparations never overwrite prior records. The runner binds each
-  session to the prepared deployment digest. Both the runner and supervised
-  application check the private deployment and catalog bytes they parse
-  against the saved digests, including after a restart. Registered sessions
-  keep their frozen tools after an unsigned 404, 405, or 410. These responses
-  cannot start a new catalog or pricing request.
+- **Executable verification:** The supervisor resolves the application and Tor
+  executable paths and checks file identity and SHA-256 before version probes
+  and launches. Keep the executables and parent directories under trusted
+  control because macOS lacks portable descriptor-based `fexecve`, leaving a
+  narrow window between the final check and process creation. A command that
+  reaches its deadline cannot supply evidence by exiting cleanly during
+  cleanup.
+- **Private inspection and relay copies:** The runner writes planned settings
+  (including inherited provider fields) to private `inspection.toml`, and
+  configured relays use private copies of their resolved settings and
+  validated local bootstrap catalogs. Both catalog inspections verify the
+  supplied deployment digest before loading sources, and the frozen reload
+  must reproduce the source documents and inventory.
+- **Digest binding and frozen tools:** Failed preparations never overwrite
+  prior records. The runner binds each session to the prepared deployment
+  digest, and both the runner and supervised application verify the private
+  deployment and catalog bytes they parse against saved digests, including
+  after a restart. Registered sessions keep their frozen tools after an
+  unsigned HTTP `404`, `405`, or `410` instead of starting a new catalog or
+  pricing fetch.
+
+### Registry schema and historical archives
+
+- **Schema 2 requirement:** Reports and execution require registry schema 2,
+  and opening an unsupported registry leaves the database and its journals
+  unchanged. Current runs require `max_api_payment_usdc`, explicit job
+  evidence, and preparation and archive lists in both the registry baseline
+  and the Store snapshot. Original proposal amounts are reporting data only
+  and never authorize new funding or spending.
+- **Event indexing and preparation history:** The registry stores each event's
+  kind separately from its JSON object, keeping `case` on claims and the
+  attempt ID on payments at the top level so the same unique indexes cover
+  older and current rows. New preparation events store a `qualification`
+  field, while historical records may contain plain-text `configuration_only`
+  or `catalogs_prepared`. Readers preserve original evidence and count charges
+  across all runs; a current payment without a valid case ID blocks further
+  admission because its charge cannot be attributed to a case reservation.
+- **Historical archive inspection:** Use Git revision `46a550b5` for offline
+  inspection of schema-1 registries, phase-only lifecycle reports, or older
+  Tor exports. Keep the original evidence in place, and never use historical
+  reports to authorize new runs.
 
 ## Wallet setup and readiness
 
@@ -677,9 +687,9 @@ target/release/examples/live_integration reconcile-settlement \
 The command requires exclusive access to the registry and treasury. It
 checks original charged cases and admissions against locally recorded
 Store outcomes without network access, signing, or replay. Missing chain
-resolutions require ordinary wallet reconciliation first. Run the command
-again after those outcomes arrive. Success means the check finished.
-Inspect the report for cases still awaiting evidence.
+resolutions require normal wallet reconciliation first; run the command
+again after those outcomes arrive. Success means the check finished;
+inspect the report for cases still awaiting evidence.
 
 Recovery records canonical outcomes once, including for interrupted
 requests. It preserves execution uncertainty, semantic results, and

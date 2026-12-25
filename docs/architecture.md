@@ -136,13 +136,28 @@ and isolation policy, transport flags, timeouts, limits, and resource kind.
   after new sends or receives are disabled. See
   [direct swap control](configuration.md#direct-swap-control).
 
+### Strict JSON decoding
+
+Untrusted network, MCP, storage, and qualification JSON at financial, security,
+and routing boundaries decodes through `src/strict_json.rs` or
+`config_io::parse_json` and `config_io::decode_json` (with
+`qualification::records` enforcing named objects for current qualification
+records). These helpers reject duplicate object keys and preserve exact numeric
+representations instead of last-key-wins `Value` decoding (while `config_io`
+and `qualification::records` also discard parser causes so rejected values
+never leak), preserving documented best-effort handling of unsupported external
+OpenAPI operations and malformed optional history. `tests/network_audit.rs`
+checks production sources via AST inspection to block direct `serde_json`
+readers across audited operational modules and `from_value` bypasses in audited
+financial, security, and evidence modules.
+
 ## MCP and output boundaries
 
 `src/server/` serves stateless Streamable HTTP at `/mcp` (no session header or
 sticky session required) and stdio for standalone providers.
 Both transports check complete JSON messages before rmcp constructs maps.
 Duplicate keys and numbers that would lose precision fail before dispatch.
-HTTP checks the body after authentication, Host, Origin, Accept and
+HTTP checks the body after authentication, Host, Origin, Accept, and
 Content-Type checks. Stdio rejects
 ambiguous messages as invalid requests and continues at the next line.
 
@@ -197,17 +212,17 @@ ambiguous messages as invalid requests and continues at the next line.
   internal body-only helpers skip this block.
 - **Error formatting:** Unsuccessful MCP API errors return a concise failure
   kind, the known HTTP status (distinguishing relay status from reported
-  destination status), and a single warning not to auto-retry potentially
-  chargeable or uncertain write calls. If the response body fails after
-  headers arrive, diagnostics retain the status from that exchange. An
-  interrupted or oversized unsigned 402 challenge does not establish payment
-  rejection. Errors identify any exceeded limit and advise against repeating
-  the call if an earlier authorization may charge. For API relay fallback,
-  the paid client adds this warning once using the original request method
-  and payment evidence from all attempts. Internal error chains retain
-  sanitized upstream context and payment receipt error fields
-  (`errorReason` and `errorMessage`). Logs emit only fixed safe categories
-  without upstream prose.
+  destination status), any exceeded byte limit, and a single warning not to
+  auto-retry potentially chargeable or uncertain write calls. If a response
+  body fails after headers arrive, diagnostics retain the status from that
+  exchange; an interrupted or oversized unsigned `402` challenge does not
+  establish payment rejection.
+- **Error diagnostics and redaction:** For API relay fallback, the paid client
+  attaches the no-retry warning once using the original request method and
+  payment evidence across all attempts. Internal error chains retain sanitized
+  upstream context and payment receipt error fields (`errorReason` and
+  `errorMessage`), while logs emit only fixed safe categories without upstream
+  prose.
 
 ## Financial and network ownership
 

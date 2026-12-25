@@ -1,12 +1,12 @@
 # Agent instructions for x402_treazury
 
-`x402_treazury` is a Rust executable. Its internal library serves the binary,
-repository tools, and tests. There is no supported external Rust API.
-The executable exposes x402-paid HTTP
-APIs as MCP tools, owns payment credentials, and handles payment challenges,
-signing, and retries. TOML providers compose into sources and authenticated
-listeners. An embedded Zcash treasury funds rotating Base USDC wallets through
-NEAR Intents, and optional Tor routes traffic through the same network layer.
+`x402_treazury` is a Rust executable whose internal library serves the binary,
+repository tools, and tests (there is no supported external Rust API). It
+exposes x402-paid HTTP APIs as MCP tools, composes TOML providers into sources
+and authenticated listeners, owns payment credentials, and handles challenges,
+signing, and retries. An embedded Zcash treasury funds rotating Base USDC
+wallets through NEAR Intents, and optional Tor routes traffic through the same
+network layer.
 
 Treat [financial, network, and state-compatibility boundaries](#financial-and-network-boundaries)
 and [authority limits](#authority-limits) as hard non-negotiables; simplicity,
@@ -32,7 +32,7 @@ contracts and defaults live there rather than in copies here. The
 | Provider TOML, OpenAPI schemas, pricing, caching, or relay | [Provider maintenance](docs/provider-updates.md), [configuration](docs/configuration.md), [provider policy](providers/README.md#provider-policy), [provider caveats](providers/CAVEATS.md) | `src/catalog.rs`, `src/config.rs`, `src/pricing.rs`, `src/pricing/`, `src/http_cache.rs`, `src/discovery_relay.rs` |
 | MCP images, binary output, or truncation | [Output boundaries](docs/architecture.md#mcp-and-output-boundaries), [download and display limits](docs/configuration.md#download-and-display-limits) | `src/output.rs`, `src/server.rs`, `src/server/`, `tests/media.rs` |
 | Optional cover traffic | [Cover policy](docs/cover-traffic.md) | `src/cover/` |
-| Private SQLite access, untrusted JSON, or configuration parsing | [Portability](docs/development.md#portability), [logging and diagnostics](docs/development.md#logging-and-diagnostics), [catalog configuration](docs/architecture.md#catalog-configuration-and-execution) | `src/private_fs/sqlite.rs`, `src/strict_json.rs`, `src/config_io.rs`, `tests/network_audit.rs` |
+| Private SQLite access, untrusted JSON, or configuration parsing | [Portability](docs/development.md#portability), [logging and diagnostics](docs/development.md#logging-and-diagnostics), [strict JSON decoding](docs/architecture.md#strict-json-decoding) | `src/private_fs/sqlite.rs`, `src/strict_json.rs`, `src/config_io.rs`, `tests/network_audit.rs` |
 | Live integration, financial evidence, or qualification reports | [Runbook](tests/live/INTEGRATION.md), [technical reference](tests/live/INTEGRATION_REFERENCE.md), [qualification status](docs/testing.md#qualification-status) | `src/qualification/`, `tests/live/runner/`, `tests/integration_preparation.rs` |
 | Builds, dependencies, test infrastructure, or release tooling | [Development](docs/development.md), [testing](docs/testing.md), [scripts](scripts/README.md), [vendor provenance](vendor/README.md) | `scripts/`, `tools/`, `vendor/` |
 | Independent subagent review, fixups, and integration boundaries | [Review workflow](docs/workflows/review.md), [complexity review](tests/COMPLEXITY.md#review-discipline) | `docs/workflows/` |

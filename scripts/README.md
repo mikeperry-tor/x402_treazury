@@ -44,7 +44,6 @@ operational utilities. Run Make from the repository root (or via
 | `make fmt` and `make fmt-check` | Format Rust sources or verify `cargo fmt --check` |
 | `make clippy` | All-target Clippy with `-D warnings` (no Python required) |
 | `make check-clippy` | Production compiler and all-target `zcash-regtest` Clippy via `check_warnings.py` (catches dependency and cached warnings; requires Python) |
-| `scripts/require_passed.py` | Streams a filtered treasury test and fails an empty or ignored-only selection. The lifecycle monitor uses the same summary check. |
 | `make check` and `make check-*` | Ordered full check or individual stages (`check-static`, `check-clippy`, `check-compat`, `check-default`, `check-default-remaining`, `check-proving`, `check-lifecycle`, `check-codec`); see [validation order](../docs/testing.md#validation-order-and-continuation) |
 | `make check-compat` | Pepper verification plus `sdk_compat`, `payments`, `server`, and `crypto_vectors` |
 | `make check-default` | Complete standalone `--all-targets` default suite |
@@ -100,20 +99,24 @@ Select checks using [validation by change](../docs/testing.md#selecting-validati
 stage even under `make -k`, and always execute when invoked (no cached pass
 state).
 
-- **Combined `make check` flow:** Runs static, tooling, complexity, and
-  provenance checks; `check-clippy`; `check-compat`; `check-default-remaining`
-  (deriving remaining targets from locked Cargo metadata so the four compat
-  targets run once). The `zcash-testutils` stages then run proving, balances,
-  fee preview, SDK notes, and native outputs with one thread each. Lifecycle
-  uses `TEST_THREADS` (default 8) and codec uses one thread. These stages use
-  `CARGO_PROFILE_TEST_OPT_LEVEL=2` and reuse the shared `target/debug`
-  dependencies.
-- **Treasury CI experiment** - With `TREASURY_CI_INCREMENTAL=1`, the test
+- **Combined `make check` flow:** Runs `check-static`, `check-clippy`,
+  `check-compat`, `check-default-remaining` (deriving remaining targets from
+  locked Cargo metadata so the four compat targets run once), and the
+  `zcash-testutils` stages (`check-proving`, `check-lifecycle`, and
+  `check-codec`) with `CARGO_PROFILE_TEST_OPT_LEVEL=2` reusing shared
+  `target/debug` dependencies. See
+  [default development checks](../docs/testing.md#default-development-checks)
+  for the stage selection and thread rules.
+- **Treasury CI experiment:** With `TREASURY_CI_INCREMENTAL=1`, the test
   runner clears Cargo's global `CI` and `CARGO_INCREMENTAL` overrides for
-  the test command. Cargo passes `CI=true` to its children and enables
-  incremental compilation only for the application package. The separate
-  `protoc` build keeps its original settings. See the
-  [cache experiment](../docs/testing.md#github-actions-and-coverage).
+  the test command so Cargo passes `CI=true` to its children and enables
+  incremental compilation only for the application package (the separate
+  `protoc` build keeps its original settings). See
+  [GitHub Actions and coverage](../docs/testing.md#github-actions-and-coverage).
+- **Nonempty filtered-test guard (`scripts/require_passed.py`):** Streams a
+  filtered treasury test invocation and fails if zero tests pass (including
+  empty or ignored-only selections); `scripts/diagnose-treasury-sync.py` uses
+  the same summary check.
 - **CI stage wrapper (`scripts/ci-stage.sh CHECK_STAGE`):** Runs one of the
   seven stages, streams combined output, writes logs, elapsed seconds, and exit
   status to `target/ci-checks/`, and appends to `GITHUB_STEP_SUMMARY` when set.

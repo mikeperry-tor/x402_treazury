@@ -92,14 +92,15 @@ x402_treazury wallet status --config deployment.toml
 x402_treazury wallet addresses --config deployment.toml
 ```
 
-`wallet status` reads local state without network calls and works while
-`serve` runs. If a stopped wallet needs SQLite rollback, inspection takes the
-owner lock and recovers a private copy. Human-readable output opens the wallet
-key to report the shielded receive address, Ironwood balances (confirmed, pending,
-and spendable), managed wallet groups, and any funding errors. `wallet status
---json` reads SQLite metadata only without opening the key; use human output or
-`wallet addresses` to verify encrypted snapshot readability. Displayed balances
-reflect the latest recorded sync rather than a live RPC query.
+`wallet status` reads local state without network calls, works while `serve`
+runs, and leaves stopped wallet files untouched during inspection (see
+[wallet administration](../wallet-cli.md#database-schema-and-upgrade-compatibility)).
+Human-readable output opens the wallet key to report the shielded receive
+address, shielded ZEC balances (confirmed, pending, and spendable), managed
+wallet groups, and any funding errors. `wallet status --json` reads metadata
+only without opening the key; use human output or `wallet addresses` to verify
+encrypted snapshot readability. Displayed balances reflect the latest recorded
+sync rather than a live RPC query.
 
 `wallet addresses` prints known receive addresses as JSON. `wallet address`
 derives a new receive address and requires stopping `serve` first.

@@ -241,7 +241,7 @@ Before A01, obtain independent read-only design review of the whole proposal and
 the concrete storage/rotation representation. Resolve material findings before
 building on them. The coordinating author integrates findings and owns completion.
 
-### A01 — Compile OpenAPI authentication requirements
+### A01 -- Compile OpenAPI authentication requirements
 
 Add normalized effective-security metadata to catalog operations and configuration
 bindings. Implement inheritance, alternatives/conjunctions, anonymous overrides,
@@ -257,7 +257,7 @@ alternatives and `security: []`), secret-free inspection and unchanged x402 beha
 Add the implemented
 metadata contract to `docs/authentication.md` and `docs/configuration.md`.
 
-### A02 — Deliver host-managed auth with rotation and response capture
+### A02 -- Deliver host-managed auth with rotation and response capture
 
 Implement credential provision/capture, private persistence, opaque references,
 operation-bound injection, redaction, cancellation ownership and default rotation
@@ -288,7 +288,7 @@ and no hidden credential resurrection. Compare CogC/CycC with the agreed baselin
 review unchanged payment/admission hotspots and concrete simpler representations.
 Exit only after material findings and their regressions are resolved.
 
-### A03 — Expose constrained authenticated raw calls
+### A03 -- Expose constrained authenticated raw calls
 
 Reuse the shared resolver for an explicit source/operation/auth reference on raw
 calls, preserving existing anonymous raw behavior. Carry the same owner, source
@@ -300,7 +300,7 @@ wrong principals, forged references and arbitrary auth headers before I/O. Test
 both direct and on-demand consumers, relay exclusion and secret-free previews.
 Update `docs/agent-sources.md`, configuration and `docs/authentication.md`.
 
-### A04 — Integrate, validate and remove this completed plan
+### A04 -- Integrate, validate, and remove this completed plan
 
 Review provider compatibility policy against the implemented mechanism. Do not
 enable Ausca, agmail or owned-mailbox purchases merely because auth now exists:

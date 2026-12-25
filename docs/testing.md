@@ -148,7 +148,7 @@ under `make -k`), using `check-default-remaining` after `check-compat`:
 | `check-lifecycle` | `zcash-testutils` synthetic-chain treasury lifecycle (`TEST_THREADS`, default 8, `--nocapture`) |
 | `check-codec` | `zcash-testutils` address-codec isolation regression (1 thread) |
 
-- Each filtered treasury invocation in `check-proving`, `check-lifecycle`
+- Each filtered treasury invocation in `check-proving`, `check-lifecycle`,
   and `check-codec` must report at least one passed test. This also
   applies to the lifecycle diagnostics runner after compilation.
 - Default harnesses use 8 threads (`TEST_THREADS=1` runs serially for
@@ -274,10 +274,11 @@ lifecycle coverage to avoid a permission prompt.
 | Live runner offline tests | Registry reservations, budget atomicity, lifecycle schema-2 projection, content assertions, report composition, Tor audit interpretation, and preset parity (`tests/integration_preparation.rs`, `tests/live/runner/`). |
 | Documentation, logs, comments, and advisory/error prose | Do not test exact wording. Assert behavior, status codes, redaction, and structured flags instead. |
 
-The storage and decoder checks in `tests/network_audit.rs` parse Rust items
-and skip top-level test fixtures. They retain conditional code that can run
-outside tests. The checks match token spellings and cannot resolve aliases
-or expand macros. Review those paths separately.
+The outbound-network, storage, config, and decoder audits in
+`tests/network_audit.rs` inspect production Rust AST items via
+`syn::visit::Visit`, skipping `#[cfg(test)]` and `#[test]` items while
+retaining conditional code that can run outside tests. Macros and unusual
+re-exports still warrant direct review.
 
 See [COVERAGE.md](../tests/COVERAGE.md) for the full boundary map and
 condition-analysis workflow. Key testing invariants:
@@ -317,16 +318,16 @@ on `push` to `main` and `ci_coverage` and on `pull_request` to `main`:
   (avoiding repeated `zingolib` build-script reruns while pruning workspace
   artifacts before saving). `publish-badge` runs after `check`, `treasury`, and
   `coverage` succeed on `push` to `main`.
-- **Treasury compiler cache experiment** - A successful treasury job on a
+- **Treasury compiler cache experiment:** A successful treasury job on a
   push to `main` saves the application's incremental compiler state after
   dependency pruning. The key covers the runner OS and architecture, optimized
-  `zcash-testutils` profile, toolchain pin, manifest, lockfile and vendored
-  sources. Compatible commits reuse one immutable entry. Changes to those
-  inputs can leave older entries until GitHub evicts them. Other branches
+  `zcash-testutils` profile, toolchain pin, manifest, lockfile, and vendored
+  sources. Compatible commits reuse one immutable entry, while changes to
+  those inputs leave older entries until GitHub evicts them; other branches
   and pull requests use incremental compilation only on a cache hit.
-  Dependencies keep their existing cache and every test stage still runs.
-  Set the Actions variable `TREASURY_INCREMENTAL` to `off` to disable the
-  experiment without changing the dependency caches.
+  Dependencies keep their existing cache, every test stage still runs, and
+  setting the Actions variable `TREASURY_INCREMENTAL` to `off` disables the
+  experiment without changing dependency caches.
 - **Coverage badge:** `publish-badge` writes `coverage.svg` and
   `source-revision.txt` to the root of the orphan `badges` branch (serializing
   writes via concurrency group `main-coverage-badge` and skipping superseded
@@ -340,7 +341,7 @@ Cargo build duration in `check-proving.log` to separate compilation from
 proving. Compare total job times including cache restore and save. The job
 summary shows the uncompressed size and hit status when incremental compilation
 is active. The cache action logs report transfer size. Compare a first save,
-a later hit and a run with the experiment disabled before assessing the gain.
+a later hit, and a run with the experiment disabled before assessing the gain.
 
 `scripts/ci-stage.sh` records per-stage logs, durations, and exit status under
 `target/ci-checks/`, uploaded on every `check` and `treasury` run
@@ -378,7 +379,8 @@ circuits. Current status across verification layers:
 | Live shielded-refund end-to-end delivery | Unqualified | Dry quotes verify format acceptance; live refund observation requires explicit operator review (`tests/live/INTEGRATION_REFERENCE.md#shielded-refund-evidence-and-qualification`). |
 
 Registry schema 2, refill checkpoint evidence, and Tor archive rejection
-are covered by offline fixtures. See [retained observations](../tests/live/INTEGRATION_REFERENCE.md#pricing-and-retained-observations)
+are covered by offline fixtures. See
+[registry schema and historical archives](../tests/live/INTEGRATION_REFERENCE.md#registry-schema-and-historical-archives)
 for historical readers. These checks do not qualify a funded run.
 
 Before qualifying a run, review the

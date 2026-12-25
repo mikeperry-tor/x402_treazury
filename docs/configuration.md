@@ -876,30 +876,31 @@ send = true
       conflicting terms fail. An uncertain quote creation never authorizes
       another quote.
 - **`x402_treazury_swap_status`:** Accepts `operation_id` or `kind` and
-  `request_id`. Request lookups and retries require the indexed kind and
-  request ID to match the encrypted operation. Reports native SDK receipts (using `receipt_matches_saved_snapshot`
-  when refreshing from a newer snapshot without triggering a scan) or saved
-  foreign quotes, provider outcomes, and separate wallet observations. For a
-  foreign swap, set `refresh_provider = true` to query NEAR for that operation.
-  The result shows the swap outcome and available settlement hashes in
-  recognized formats.
-  If the provider is unavailable or disabled, the tool returns saved status and
-  `provider_refresh: "unavailable"`. For a refunded foreign send, the refresh
-  also checks the saved shielded refund receiver against the completed Zcash
-  snapshot and reports `zec_refund` separately. A confirmed receipt requires
-  the reported refund amount in confirmed Ironwood funds at that receiver.
-  The refresh uses the existing quote and returns without waiting for a Zcash
-  scan. The first provider success for a foreign receive schedules a follow-up
-  scan. Status includes `payment_instructions`, `current_time_utc`, UTC-Z
-  timestamps, and nonnegative
-  `seconds_until_*` countdowns (`deposit_address_cold_at_utc` and
-  `seconds_until_deposit_address_cold` signal slower processing, not expiry).
-  For saved operations with a Zcash address outside the
-  [Ironwood-only policy](zingo-integration.md#ironwood-only-policy), status
-  preserves the operation and source state and omits the unsupported address,
-  quote, provider outcome, and payment instructions.
-  See [native send status](wallet-rotation.md#direct-send-ownership) for how
-  Zcash confirmation appears after a reorg.
+  `request_id`.
+  - **Lookup and saved state:** Request lookups and retries require the
+    indexed kind and request ID to match the encrypted operation. Status
+    reports native SDK receipts (using `receipt_matches_saved_snapshot` when
+    refreshing from a newer snapshot without triggering a scan) or saved
+    foreign quotes, provider outcomes, and separate wallet observations.
+  - **Provider refresh and shielded refunds:** For a foreign swap, set
+    `refresh_provider = true` to query NEAR using the existing quote without
+    waiting for a Zcash scan; results report recognized settlement hashes or
+    `provider_refresh: "unavailable"` alongside saved state if the provider is
+    disabled or unreachable. For a refunded foreign send, the refresh also
+    checks the saved shielded refund receiver against the completed Zcash
+    snapshot and reports `zec_refund` separately (requiring the reported
+    refund amount in confirmed Ironwood funds at that receiver). The first
+    provider success for a foreign receive schedules a follow-up scan.
+  - **Timestamps and policy boundaries:** Status returns
+    `payment_instructions`, `current_time_utc`, UTC-Z timestamps, and
+    nonnegative `seconds_until_*` countdowns (`deposit_address_cold_at_utc`
+    and `seconds_until_deposit_address_cold` signal slower processing, not
+    expiry). For saved operations with a Zcash address outside the
+    [Ironwood-only policy](zingo-integration.md#ironwood-only-policy), status
+    preserves the operation and source state while omitting the unsupported
+    address, quote, provider outcome, and payment instructions. See
+    [native send status](wallet-rotation.md#direct-send-ownership) for how
+    Zcash confirmation appears after a reorg.
 - **`x402_treazury_swap_preview`:** Non-executable (`executable = false`,
   reserves no inputs, creates no proof). Reports principal, `max_send_zec`, and
   `fee_estimate` (advisory spendable Ironwood balance, ZIP-317 fee, total,
@@ -1423,21 +1424,23 @@ SocialFetch uses `0.014` USDC per credit as a fixed display estimate.
 
 ### Pre-release pricing migration
 
-Replace each standalone `pricing_key` with a `[pricing]` table using
-`source = "catalog"`, `format = "payment-info"`, and the old value as `key`.
-For a deployment source use `[sources.NAME.pricing]`. Leave `unit` unset and
-`usd_as_usdc` false. If both forms existed, keep the validated table alone.
-TOML rejects the old key. The standalone `X402_MCP_GENERIC_PRICING_KEY`
-override still replaces the full table and rejects blank keys. `config show`
-reads TOML directly and omits the old JSON field.
+TOML now rejects the retired standalone `pricing_key` field (while
+`X402_MCP_GENERIC_PRICING_KEY` still replaces the full pricing table and
+rejects blank keys, and `config show` omits the old JSON field).
 
-The configuration revision changes even when the old key was null. Expect
-cold catalog caches and discarded observed prices. Reacquisition can require
-Tor or a configured paid relay. Keep historical qualification pins and reports
-unchanged. Prepare and review new inputs when exact configuration equality
-fails. The treasury database and key file are unaffected.
-See [saved source migration](agent-sources.md#pre-release-registry-migration)
-before starting a listener with a registry.
+- **Update TOML files:** Replace each standalone `pricing_key` with a
+  `[pricing]` table (or `[sources.NAME.pricing]` in a deployment file) setting
+  `source = "catalog"`, `format = "payment-info"`, and `key` to the old value,
+  leaving `unit` unset and `usd_as_usdc = false`. If both forms existed, keep
+  only the validated table.
+- **Cache, qualification, and state impact:** Because the configuration
+  revision changes even when `pricing_key` was null, expect cold catalog
+  caches, cleared observed prices, and fresh reacquisition (which may require
+  Tor or a configured paid relay). Keep historical qualification pins and
+  reports unchanged and prepare new inputs when exact configuration equality
+  is required; treasury databases and key files are unaffected. Check
+  [saved source migration](agent-sources.md#pre-release-registry-migration)
+  before starting a listener with a source registry.
 
 ### Observed prices and description overrides
 
