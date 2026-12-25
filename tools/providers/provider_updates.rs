@@ -744,7 +744,11 @@ mod tests {
     #[tokio::test]
     async fn query_bearing_pricing_source_is_unavailable_but_does_not_fail_the_provider() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("spec.json"), "{}").unwrap();
+        std::fs::write(
+            dir.path().join("spec.json"),
+            r#"{"openapi":"3.1.0","info":{"title":"Demo","version":"1.0"},"servers":[{"url":"https://api.example.com"}],"paths":{"/one":{"get":{"responses":{"200":{"description":"ok"}}}}}}"#,
+        )
+        .unwrap();
         std::fs::write(dir.path().join("guide.md"), "guide").unwrap();
         let path = dir.path().join("provider.toml");
         std::fs::write(
@@ -780,12 +784,99 @@ mod tests {
         for (prior, changed) in [(&provider, true), (&current, false)] {
             let packet =
                 compare::compare_provider(dir.path(), &current, Some((dir.path(), prior))).unwrap();
+            assert!(
+                packet["runtime"]["effective"]["GET /one"].is_object(),
+                "fixture must compile so runtime.config is emitted: {packet}"
+            );
             let serialized = packet.to_string();
-            assert!(!serialized.contains("token="));
+            assert!(
+                !serialized.contains("token="),
+                "leaked pricing URL: {serialized}"
+            );
             assert_eq!(packet["pricing"]["relocation"]["source_changed"], changed);
             assert!(packet["pricing"]["external_source"].is_null());
             assert!(packet["pricing"]["relocation"]["previous_external_source"].is_null());
+            assert!(packet["runtime"]["config"]["pricing"]["source"].is_null());
         }
+
+        // Rejected help_url (including uppercase scheme and [overrides.*]) and
+        // rejected remote spec URLs are omitted from packets, overrides, and raw diffs.
+        let help_path = dir.path().join("provider-help.toml");
+        std::fs::write(
+            &help_path,
+            "spec='spec.json'\nprefix='demo'\nhelp_url='HTTPS://example.com/help?help_secret=1'\n[overrides.demo_help]\ndescription='Custom help note'\n",
+        )
+        .unwrap();
+        let help_prior = capture_provider(
+            dir.path(),
+            "demo",
+            help_path.to_str().unwrap(),
+            provider.evidence.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(help_prior.outcome, "source unavailable");
+        std::fs::write(
+            &help_path,
+            "spec='spec.json'\nprefix='demo'\nhelp_url='HTTPS://example.com/help?help_secret=2'\n[overrides.demo_help]\ndescription='Updated help note'\n",
+        )
+        .unwrap();
+        let help_current = capture_provider(
+            dir.path(),
+            "demo",
+            help_path.to_str().unwrap(),
+            provider.evidence.clone(),
+        )
+        .await
+        .unwrap();
+        let help_packet =
+            compare::compare_provider(dir.path(), &help_current, Some((dir.path(), &help_prior)))
+                .unwrap();
+        assert!(help_packet["runtime"]["effective"]["GET /one"].is_object());
+        assert!(help_packet["runtime"]["overrides"][0]["effective"].is_object());
+        let help_serialized = help_packet.to_string();
+        assert!(
+            !help_serialized.contains("help_secret="),
+            "leaked help_url: {help_serialized}"
+        );
+        assert!(help_packet["runtime"]["config"]["help_url"].is_null());
+
+        let spec_path = dir.path().join("provider-spec.toml");
+        std::fs::write(
+            &spec_path,
+            "spec='https://example.com/spec.json?spec_secret=1'\nprefix='demo'\n",
+        )
+        .unwrap();
+        let spec_prior = capture_provider(
+            dir.path(),
+            "demo",
+            spec_path.to_str().unwrap(),
+            provider.evidence.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(spec_prior.outcome, "source unavailable");
+        std::fs::write(
+            &spec_path,
+            "spec='https://example.com/spec.json?spec_secret=2'\nprefix='demo'\n",
+        )
+        .unwrap();
+        let spec_current = capture_provider(
+            dir.path(),
+            "demo",
+            spec_path.to_str().unwrap(),
+            provider.evidence.clone(),
+        )
+        .await
+        .unwrap();
+        let spec_packet =
+            compare::compare_provider(dir.path(), &spec_current, Some((dir.path(), &spec_prior)))
+                .unwrap();
+        let spec_serialized = spec_packet.to_string();
+        assert!(
+            !spec_serialized.contains("spec_secret="),
+            "leaked spec URL: {spec_serialized}"
+        );
     }
 
     #[test]

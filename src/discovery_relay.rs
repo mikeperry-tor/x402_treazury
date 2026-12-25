@@ -240,10 +240,20 @@ pub(crate) fn retained_exchange(error: &anyhow::Error) -> Option<ExchangeError> 
         .downcast_ref::<TargetFailure>()
         .map(|f| f.exchange)
         .or_else(|| {
+            error
+                .downcast_ref::<document::SharedFailure>()
+                .map(|f| f.exchange)
+        })
+        .or_else(|| {
             error.chain().find_map(|cause| {
                 cause
-                    .downcast_ref::<document::SharedFailure>()
+                    .downcast_ref::<TargetFailure>()
                     .map(|f| f.exchange)
+                    .or_else(|| {
+                        cause
+                            .downcast_ref::<document::SharedFailure>()
+                            .map(|f| f.exchange)
+                    })
             })
         })
 }
@@ -1459,7 +1469,7 @@ pub(crate) mod tests {
                 entry.cfg.read_timeout_seconds = Some(0.2);
             }
             let error = relay
-                .fetch(TARGET, 4096, "max_spec_bytes")
+                .fetch(TARGET, limit, "max_spec_bytes")
                 .await
                 .err()
                 .unwrap();
@@ -1470,7 +1480,7 @@ pub(crate) mod tests {
             assert!(!format!("{error:#}").contains("PRIVATE_UPSTREAM_DETAIL"));
             assert!(
                 relay
-                    .fetch("https://example.com/other", 4096, "max_spec_bytes")
+                    .fetch("https://example.com/other", limit, "max_spec_bytes")
                     .await
                     .is_err()
             );

@@ -97,7 +97,9 @@ fn describe(error: &anyhow::Error, exchange: ExchangeError) -> Option<String> {
             destination: Some(destination),
             ..
         }) => {
-            let suffix = if crate::discovery_relay::RelayFailure::retained(error)
+            let suffix = if exchange
+                .relay()
+                .or_else(|| crate::discovery_relay::RelayFailure::retained(error))
                 .is_some_and(|failure| failure.kind() == "partial_response")
             {
                 ": the relay returned an incomplete target response."
@@ -127,13 +129,54 @@ fn describe(error: &anyhow::Error, exchange: ExchangeError) -> Option<String> {
             }
         }
     };
-    if let Some(limit) = error.downcast_ref::<crate::limits::DownloadLimit>() {
+    if let Some(limit) = exchange.limit().or_else(|| {
+        error
+            .downcast_ref::<crate::limits::DownloadLimit>()
+            .copied()
+    }) {
         text.push_str(&format!(" {limit}"));
     }
     if let Some(limit) = error.downcast_ref::<crate::output::OutputLimit>() {
         text.push_str(&format!(" {limit}"));
     }
     Some(text)
+}
+
+fn admission_reason(admission: crate::rotation::error::AdmissionError) -> &'static str {
+    use crate::rotation::error::AdmissionError::*;
+    match admission {
+        UnsupportedPayment(_) => "unsupported payment format",
+        PriceLimit(_) => "price exceeds the per-call limit",
+        WalletNotReady(_) | PayerChanged => "payment wallet temporarily busy",
+        FundingUnavailable(_) => "wallet funding temporarily unavailable",
+        PaymentPending(_) => "payment still pending",
+        FundingRestricted | FundingPermitDenied => "wallet funding is paused",
+        OutcomeUnknown(_) => "payment status uncertain",
+        ChainRecoveryRequired(_) => "wallet syncing",
+    }
+}
+
+fn provider_status_reason(status: StatusCode, cause: Cause) -> &'static str {
+    match status.as_u16() {
+        // Reading a challenge can fail before any authorization.
+        402 if matches!(cause, Cause::Transport(_) | Cause::Limit(_)) => "response unavailable",
+        402 => "payment rejected",
+        403 => "access denied",
+        404 => "not found",
+        429 => "rate limited",
+        500..=599 => "provider unavailable",
+        _ => "response unavailable",
+    }
+}
+
+fn provider_failure_reason(failure: ProviderFailure) -> &'static str {
+    match failure {
+        ProviderFailure::InvalidRequestBody => "invalid arguments; check the tool arguments",
+        ProviderFailure::PaymentSettlementFailed => "payment rejected",
+        ProviderFailure::TemporarilyUnavailable | ProviderFailure::InlineRefreshFailed => {
+            "provider unavailable"
+        }
+    }
 }
 
 fn kind(error: &anyhow::Error, exchange: ExchangeError) -> &'static str {
@@ -164,49 +207,19 @@ fn kind(error: &anyhow::Error, exchange: ExchangeError) -> &'static str {
     if facts.is_some_and(|facts| facts.insufficient_funds) {
         return "insufficient funds";
     }
-    if let Some(facts) = facts {
-        match facts.failure {
-            Some(ProviderFailure::InvalidRequestBody) => {
-                return "invalid arguments; check the tool arguments";
-            }
-            Some(ProviderFailure::PaymentSettlementFailed) => return "payment rejected",
-            Some(
-                ProviderFailure::TemporarilyUnavailable | ProviderFailure::InlineRefreshFailed,
-            ) => return "provider unavailable",
-            None => {}
-        }
+    if let Some(failure) = facts.and_then(|facts| facts.failure) {
+        return provider_failure_reason(failure);
     }
     if let Cause::Admission(admission, _) = exchange.cause {
-        use crate::rotation::error::AdmissionError::*;
-        return match admission {
-            UnsupportedPayment(_) => "unsupported payment format",
-            PriceLimit(_) => "price exceeds the per-call limit",
-            WalletNotReady(_) | PayerChanged => "payment wallet temporarily busy",
-            FundingUnavailable(_) => "wallet funding temporarily unavailable",
-            PaymentPending(_) => "payment still pending",
-            FundingRestricted | FundingPermitDenied => "wallet funding is paused",
-            OutcomeUnknown(_) => "payment status uncertain",
-            ChainRecoveryRequired(_) => "wallet syncing",
-        };
+        return admission_reason(admission);
     }
-    if let Cause::Relay(relay) = exchange.cause
+    if let Some(relay) = exchange.relay()
         && relay.kind() != "http_status"
     {
         return relay.explanation();
     }
     if let Some(status) = facts.and_then(|facts| facts.provider) {
-        return match status.as_u16() {
-            // Reading a challenge can fail before any authorization.
-            402 if matches!(exchange.cause, Cause::Transport(_) | Cause::Limit(_)) => {
-                "response unavailable"
-            }
-            402 => "payment rejected",
-            403 => "access denied",
-            404 => "not found",
-            429 => "rate limited",
-            500..=599 => "provider unavailable",
-            _ => "response unavailable",
-        };
+        return provider_status_reason(status, exchange.cause);
     }
     if matches!(
         exchange.cause,

@@ -862,3 +862,48 @@ async fn supported_paid_cli_refresh(state: &PaidImport) {
     assert!(!dir.path().join("untouched-state").exists());
     assert!(!dir.path().join("untouched-key").exists());
 }
+
+#[test]
+fn reference_rejection_redacts_unsanitized_provider_id_in_logs() {
+    if crate::test_log_capture::run_in_child(
+        "discovery::tests::import_read_tests::reference_rejection_redacts_unsanitized_provider_id_in_logs",
+    ) {
+        return;
+    }
+    let logs = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(logs.reopen().unwrap())
+        .finish();
+    let candidate = import::Candidate {
+        name: "demo".into(),
+        lifetime: import::Lifetime::Process,
+        source: import::CandidateSource::Bundled {
+            provider: Box::new(curated::AcceptedProvider {
+                id: "https://user:SECRET@bad.invalid".into(),
+                settings: crate::catalog::Config {
+                    spec: "https://api.example.com/openapi.json".into(),
+                    base_url: Some("https://api.example.com".into()),
+                    ..Default::default()
+                },
+            }),
+        },
+    };
+    let external_ref =
+        br#"{"openapi":"3.1.0","paths":{"/x":{"$ref":"https://evil.example/ref.json"}}}"#;
+    let result =
+        tracing::subscriber::with_default(subscriber, || import::build(&candidate, external_ref));
+    assert!(result.is_err());
+    let output = std::fs::read_to_string(logs.path()).unwrap();
+    assert!(!output.contains("SECRET"), "leaked provider_id: {output}");
+    assert!(
+        !output.contains("bad.invalid"),
+        "leaked provider_id: {output}"
+    );
+    assert!(
+        output.contains("[redacted]"),
+        "expected redacted label: {output}"
+    );
+}

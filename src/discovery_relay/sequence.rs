@@ -57,10 +57,14 @@ impl Entry {
             fixture: false,
         })
     }
+    fn outer_limit(&self, limit: usize, outer_limit: Option<usize>) -> usize {
+        outer_limit.unwrap_or_else(|| self.cfg.max_response_bytes.max(limit))
+    }
     fn client(
         &self,
         client: PaidClient,
-        limit: Option<usize>,
+        limit: usize,
+        outer_limit: Option<usize>,
         help: usize,
         timeout: Option<Duration>,
     ) -> PaidClient {
@@ -72,7 +76,7 @@ impl Entry {
             .with_timeout(
                 timeout.or_else(|| self.cfg.read_timeout_seconds.map(Duration::from_secs_f64)),
             )
-            .with_download_limits(limit.unwrap_or(self.cfg.max_response_bytes), help);
+            .with_download_limits(self.outer_limit(limit, outer_limit), help);
         #[cfg(test)]
         if self.fixture {
             return client;
@@ -661,7 +665,7 @@ impl Entry {
         help_limit: usize,
         timeout: Option<Duration>,
     ) -> std::result::Result<(Decoded, Duration, bool, Option<StatusCode>), TargetFailure> {
-        let scoped = self.client(client, outer_limit, help_limit, timeout);
+        let scoped = self.client(client, limit, outer_limit, help_limit, timeout);
         let progress = crate::payment::SubmissionProgress::default();
         let started = Instant::now();
         tracing::debug!(
@@ -698,7 +702,7 @@ impl Entry {
                 possible_submission = possible,
                 advance_permitted = failure.exchange.advance,
                 elapsed_seconds = started.elapsed().as_secs_f64(),
-                max_response_bytes = outer_limit.unwrap_or(self.cfg.max_response_bytes),
+                max_response_bytes = self.outer_limit(limit, outer_limit),
                 read_timeout_seconds = crate::network::global()
                     .read_timeout(scoped.timeout())
                     .as_secs_f64(),
@@ -1034,5 +1038,75 @@ mod tests {
             Contract::Catalog.decision(&response),
             Decision::Terminal("target_payment_required")
         ));
+    }
+
+    #[test]
+    fn outer_limit_never_clamps_larger_spec_limit_below_target_limit() {
+        let cfg = Config {
+            base_url: Some("https://relay.example.com".into()),
+            max_response_bytes: 16 * 1024 * 1024,
+            ..Default::default()
+        };
+        let entry = Entry::new("GET", 0, Path::new("relay.toml"), cfg, Format::Curl).unwrap();
+        assert_eq!(entry.outer_limit(32 * 1024 * 1024, None), 32 * 1024 * 1024);
+        assert_eq!(entry.outer_limit(4 * 1024 * 1024, None), 16 * 1024 * 1024);
+        assert_eq!(entry.outer_limit(32 * 1024 * 1024, Some(8)), 8);
+    }
+
+    #[tokio::test]
+    async fn dynamic_document_relay_respects_spec_limit_above_response_limit() {
+        let payload = "x".repeat(4096);
+        let body = serde_json::json!({
+            "url": "https://api.example.com/openapi.json",
+            "method": "GET",
+            "statusCode": 200,
+            "headers": {"content-type": "application/json"},
+            "body": format!(r#"{{"openapi":"3.1.0","pad":"{payload}"}}"#),
+            "redirectChain": [],
+            "error": null,
+        });
+        let app = axum::Router::new().route(
+            "/curl",
+            axum::routing::post(move || {
+                let body = body.clone();
+                async move { axum::Json(body) }
+            }),
+        );
+        let listener = crate::test_tls::listener().await;
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let relay_cfg = Config {
+            max_response_bytes: 1024,
+            ..Default::default()
+        };
+        let relay =
+            SearchRelay::fixture(format!("https://{addr}/curl"), relay_cfg).with_policy(Policy {
+                provider_metadata: true,
+                ..Default::default()
+            });
+        let payer = crate::payment::Payer::new(
+            &format!("{:064x}", 31),
+            crate::payment::SpendPolicy { max_atomic: None },
+        )
+        .unwrap();
+        let client = PaidClient::new(payer).with_download_limits(1024, 1024);
+        let options = document::Options::new(
+            "https://api.example.com/openapi.json",
+            crate::network::IsolationId::bootstrap(),
+            8192,
+            "max_spec_bytes",
+        );
+        let prepared = document::prepare_fallback(&relay, &options)
+            .unwrap()
+            .unwrap();
+        let origin_failure = crate::network::acquisition::Failure::status(
+            anyhow::anyhow!("origin blocked"),
+            StatusCode::FORBIDDEN,
+            &reqwest::header::HeaderMap::new(),
+        );
+        let doc = prepared.acquire(&client, origin_failure).await.unwrap();
+        assert_eq!(doc.status, StatusCode::OK);
+        assert!(doc.body.len() > 4096);
+        server.abort();
     }
 }

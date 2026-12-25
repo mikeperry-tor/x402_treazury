@@ -275,12 +275,51 @@ impl ExchangeError {
         value
     }
 
+    pub(crate) fn limit(self) -> Option<crate::limits::DownloadLimit> {
+        match self.cause {
+            Cause::Limit(limit) => Some(limit),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn incomplete(self) -> Option<IncompleteResponse> {
+        match self.cause {
+            Cause::Incomplete(partial) => Some(partial),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn relay(self) -> Option<RelayFailure> {
+        match self.cause {
+            Cause::Relay(relay) => Some(relay),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn effective_status(self) -> Option<u16> {
+        self.response
+            .and_then(|facts| facts.destination.or(facts.provider))
+            .map(|status| status.as_u16())
+            .or(self.status)
+    }
+
     pub(crate) fn find(error: &anyhow::Error) -> Option<Self> {
+        // `anyhow::Error::downcast_ref` unwraps `.context(Self)` wrappers, while
+        // `error.chain()` reaches concrete `Self` or nested `Failure` wrappers
+        // behind an `Error::source()` boundary.
         error
             .downcast_ref::<Self>()
-            .or_else(|| error.chain().find_map(|cause| cause.downcast_ref::<Self>()))
             .copied()
             .or_else(|| crate::discovery_relay::retained_exchange(error))
+            .or_else(|| {
+                error.chain().find_map(|cause| {
+                    cause.downcast_ref::<Self>().copied().or_else(|| {
+                        cause
+                            .downcast_ref::<Failure>()
+                            .and_then(|f| Self::find(&f.error))
+                    })
+                })
+            })
     }
 
     fn from_source(outer: &anyhow::Error) -> Self {
@@ -420,5 +459,23 @@ mod tests {
             Some(RetryAfter::BeyondClock)
         ));
         assert!(!format!("{exchange:?}").contains("PRIVATE"));
+    }
+
+    #[test]
+    fn find_recovers_context_exchange_inside_acquisition_failure() {
+        let inner = ExchangeError::api(
+            anyhow::Error::new(IncompleteResponse::Relay).context("PRIVATE"),
+            true,
+            true,
+        );
+        let wrapped: anyhow::Error = Failure::body(inner).into();
+        let found = ExchangeError::find(&wrapped).expect("context ExchangeError inside Failure");
+        assert!(found.may_have_charged);
+        assert_eq!(found.non_read, Some(true));
+        assert!(found.incomplete().is_some());
+        let captured = ExchangeError::capture(&wrapped);
+        assert!(captured.may_have_charged);
+        assert_eq!(captured.non_read, Some(true));
+        assert_eq!(captured.cause.code(), found.cause.code());
     }
 }

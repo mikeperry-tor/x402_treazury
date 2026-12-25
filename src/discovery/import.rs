@@ -378,7 +378,7 @@ fn parse_document(c: &Candidate, bytes: &[u8]) -> Result<Value> {
         {
             tracing::warn!(
                 source = %c.name,
-                provider_id = c.provider().map(|p| p.id.as_str()),
+                provider_id = c.provider().map(|p| catalog::diagnostics::tool_label(&p.id)),
                 reason = problem.0,
                 "Source import rejected because a schema reference violates its local reference contract"
             );

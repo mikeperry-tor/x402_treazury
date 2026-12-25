@@ -129,20 +129,23 @@ impl Failure {
             .downcast_ref::<LoadStage>()
             .map(|stage| stage.label())
             .unwrap_or(fallback_stage);
-        let relay = crate::discovery_relay::RelayFailure::retained(error);
         let captured =
             crate::discovery_relay::document::SharedFailure::capture(error, "catalog_unavailable");
+        let exchange = captured.exchange;
+        let relay = exchange
+            .relay()
+            .or_else(|| crate::discovery_relay::RelayFailure::retained(error));
         let http_status = captured.status();
         let mut transport_code = None;
         let reason = if let Some(problem) = error.downcast_ref::<Problem>() {
             problem.0
         } else if let Some(configuration) = error.downcast_ref::<super::ToolConfigurationError>() {
             configuration.reason
-        } else if error.is::<crate::limits::DownloadLimit>() {
+        } else if exchange.limit().is_some() {
             "The catalog exceeds the configured download size limit; no partial catalog was accepted"
         } else if error.is::<super::IncompleteCatalog>() {
             "Selected API operations have unsupported input contracts; complete inspection requires resolving or explicitly excluding the reported operations"
-        } else if error.is::<crate::payment::IncompleteResponse>() {
+        } else if exchange.incomplete().is_some() {
             "The server returned only part of the catalog; a complete document is required"
         } else if let Some(relay) = relay {
             relay.explanation()
@@ -189,8 +192,9 @@ impl Failure {
             http_status,
             retained_code: transport_code.or_else(|| {
                 relay.map(|relay| relay.kind()).or_else(|| {
-                    error
-                        .is::<crate::payment::IncompleteResponse>()
+                    exchange
+                        .incomplete()
+                        .is_some()
                         .then_some("incomplete_document")
                 })
             }),

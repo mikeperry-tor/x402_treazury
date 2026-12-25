@@ -437,7 +437,7 @@ async fn interrupted_downloads_keep_response_status_and_transport_cause() {
         if status == 200 {
             assert!(matches!(failure.kind, acquisition::FailureKind::Transport));
             assert!(shared.transport().is_some());
-            assert!(!failure_reason(&failure.error, shared.status()).contains("unsuccessful"));
+            assert!(!failure_reason(shared.exchange, shared.status()).contains("unsuccessful"));
             let transport = failure.error.downcast_ref::<reqwest::Error>().unwrap();
             assert_eq!(
                 failure.fallback,
