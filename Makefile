@@ -130,20 +130,20 @@ check-default-remaining:
 
 check-proving:
 	@export CARGO_PROFILE_TEST_OPT_LEVEL=2; \
-	$(call application_cargo,test,--features zcash-testutils --lib treasury::send::proving_tests -- --test-threads=1)
+	$(call application_cargo,test,--features zcash-testutils --lib treasury::send::proving_tests -- --test-threads=1,$(PYTHON) scripts/require_passed.py)
 	@export CARGO_PROFILE_TEST_OPT_LEVEL=2; \
-	$(call application_cargo,test,--features zcash-testutils --lib treasury::balances::tests -- --test-threads=1)
+	$(call application_cargo,test,--features zcash-testutils --lib treasury::balances::tests -- --test-threads=1,$(PYTHON) scripts/require_passed.py)
 	@export CARGO_PROFILE_TEST_OPT_LEVEL=2; \
-	$(call application_cargo,test,--features zcash-testutils --lib treasury::fee_preview::tests -- --test-threads=1)
+	$(call application_cargo,test,--features zcash-testutils --lib treasury::fee_preview::tests -- --test-threads=1,$(PYTHON) scripts/require_passed.py)
 	@export CARGO_PROFILE_TEST_OPT_LEVEL=2; \
-	$(call application_cargo,test,--features zcash-testutils --lib treasury::notes::tests::sdk -- --test-threads=1)
+	$(call application_cargo,test,--features zcash-testutils --lib treasury::notes::tests::sdk -- --test-threads=1,$(PYTHON) scripts/require_passed.py)
 	@export CARGO_PROFILE_TEST_OPT_LEVEL=2; \
-	$(call application_cargo,test,--features zcash-testutils --lib treasury::send::native_output_tests -- --test-threads=1)
+	$(call application_cargo,test,--features zcash-testutils --lib treasury::send::native_output_tests -- --test-threads=1,$(PYTHON) scripts/require_passed.py)
 
 check-lifecycle:
 ifeq ($(strip $(LIFECYCLE_DIAGNOSTICS)),)
 	@export CARGO_PROFILE_TEST_OPT_LEVEL=2; \
-	$(call application_cargo,test,--features zcash-testutils --lib treasury::lifecycle_tests -- --test-threads='$(TEST_THREADS)' --nocapture)
+	$(call application_cargo,test,--features zcash-testutils --lib treasury::lifecycle_tests -- --test-threads='$(TEST_THREADS)' --nocapture,$(PYTHON) scripts/require_passed.py)
 else
 	@export CARGO_PROFILE_TEST_OPT_LEVEL=2; \
 	$(call application_cargo,test,--features zcash-testutils --lib --no-run --message-format=json,$(PYTHON) scripts/diagnose-treasury-sync.py --lifecycle '$(LIFECYCLE_DIAGNOSTICS)/build.jsonl' '$(LIFECYCLE_DIAGNOSTICS)' --build-command)
@@ -151,7 +151,7 @@ endif
 
 check-codec:
 	@export CARGO_PROFILE_TEST_OPT_LEVEL=2; \
-	$(call application_cargo,test,--features zcash-testutils --lib synthetic_address_codec_is_scoped_to_its_test_client -- --test-threads=1)
+	$(call application_cargo,test,--features zcash-testutils --lib synthetic_address_codec_is_scoped_to_its_test_client -- --test-threads=1,$(PYTHON) scripts/require_passed.py)
 
 # Complex report publication remains in an internal helper. Nightly branch
 # coverage can select a different toolchain from default coverage.

@@ -17,7 +17,8 @@ operational utilities. Run Make from the repository root (or via
   rustup installation, add them with `rustup component add rustfmt clippy`.
 - **Python:** Not needed for the application or `make test`. Full `make check`,
   `make check-static`, `make check-clippy`, `make check-compat`,
-  `make check-default-remaining`, and complexity scripts require Python 3.11+
+  `make check-default-remaining`, `make check-proving`, `make check-lifecycle`,
+  `make check-codec`, and complexity scripts require Python 3.11+
   (override via `make check PYTHON=python3.13`).
 - **Serial execution:** Targets serialize within one Make invocation even under
   `make -j` because CLI fixtures share `target/debug/x402_treazury`. Coordinate
@@ -43,6 +44,7 @@ operational utilities. Run Make from the repository root (or via
 | `make fmt` and `make fmt-check` | Format Rust sources or verify `cargo fmt --check` |
 | `make clippy` | All-target Clippy with `-D warnings` (no Python required) |
 | `make check-clippy` | Production compiler and all-target `zcash-regtest` Clippy via `check_warnings.py` (catches dependency and cached warnings; requires Python) |
+| `scripts/require_passed.py` | Streams a filtered treasury test and fails an empty or ignored-only selection. The lifecycle monitor uses the same summary check. |
 | `make check` and `make check-*` | Ordered full check or individual stages (`check-static`, `check-clippy`, `check-compat`, `check-default`, `check-default-remaining`, `check-proving`, `check-lifecycle`, `check-codec`); see [validation order](../docs/testing.md#validation-order-and-continuation) |
 | `make check-compat` | Pepper verification plus `sdk_compat`, `payments`, `server`, and `crypto_vectors` |
 | `make check-default` | Complete standalone `--all-targets` default suite |

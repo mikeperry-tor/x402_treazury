@@ -25,7 +25,7 @@ class MakefileTests(unittest.TestCase):
         (self.root / 'bin').mkdir()
         shutil.copy(ROOT / 'Makefile', self.root)
         (self.root / 'scripts').mkdir()
-        for name in ('test-runner.sh', 'test-runner.toml', 'default_targets.py',
+        for name in ('test-runner.sh', 'test-runner.toml', 'default_targets.py', 'require_passed.py',
                      'rust-toolchain-pin.toml', 'ci-toolchain.sh'):
             shutil.copy(ROOT / 'scripts' / name, self.root / 'scripts' / name)
         (self.root / 'Cargo.toml').write_text("""[package]
@@ -69,6 +69,10 @@ bench=false
         mock = f'''#!{sys.executable}
 import json, os, pathlib, sys
 name = pathlib.Path(sys.argv[0]).name
+if sys.argv[1] == 'scripts/require_passed.py':
+    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
+if name == 'cargo' and 'zcash-testutils' in sys.argv:
+    print(os.environ.get('TEST_SUMMARY', 'test result: ok. 1 passed; 0 failed'))
 if os.environ.get('EXPECT_TREASURY_CI') and name == 'cargo':
     assert ('CI' in os.environ) == (sys.argv[1] == 'run')
 if sys.argv[1:] == ['--version']:
@@ -301,6 +305,12 @@ else:
                 _, calls = self.make('-j8', stage, 'CARGO_ARGS=--wrong', 'TEST_ARGS=--wrong',
                                      FAKE_RUSTC_VERSION='999.0.0', FAKE_CARGO_VERSION='999.0.0')
                 self.assertEqual(self.check_commands(calls), expected)
+
+    def test_filtered_treasury_requires_nonempty_passes(self):
+        for stage in ('check-proving', 'check-lifecycle', 'check-codec'):
+            for summary in ('', 'test result: ok. 0 passed; 0 failed; 2 ignored'):
+                with self.subTest(stage=stage, summary=summary):
+                    self.make(stage, success=False, TEST_SUMMARY=summary)
 
     def test_resume_runs_only_requested_remaining_stages(self):
         stages = self.check_stages()

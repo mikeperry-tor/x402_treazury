@@ -148,6 +148,9 @@ under `make -k`), using `check-default-remaining` after `check-compat`:
 | `check-lifecycle` | `zcash-testutils` synthetic-chain treasury lifecycle (`TEST_THREADS`, default 8, `--nocapture`) |
 | `check-codec` | `zcash-testutils` address-codec isolation regression (1 thread) |
 
+- Each filtered treasury invocation in `check-proving`, `check-lifecycle`
+  and `check-codec` must report at least one passed test. This also
+  applies to the lifecycle diagnostics runner after compilation.
 - Default harnesses use 8 threads (`TEST_THREADS=1` runs serially for
   `make test`, `check-compat`, `check-default`, `check-default-remaining`,
   `check-lifecycle`, and parallel coverage suites). `CARGO_ARGS` customizes
