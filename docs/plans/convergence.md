@@ -3,7 +3,7 @@
 Address the 14 findings from review of c074f313..c288fe77 on
 `structural_consolidation_reviewable_squashed`. Start at
 `c288fe774a4d8d3887fd64ccfd577a92e275a067`. These are failure scenarios,
-not reports of lost funds. Status is pending design review.
+not reports of lost funds. See the execution checkpoints for current status.
 
 ## Agent handoff protocol
 
@@ -24,12 +24,12 @@ unresolved rounds and review of exact commits and any fixups.
 
 | Phase or item | Target | Commit or ref | Validation | Review | Status |
 | --- | --- | --- | --- | --- | --- |
-| D | Independent design challenge | - | Source and pins | Independent | Pending |
-| A1 | 1 and 4. Wallet creation and sync | - | Focused cases | Independent | Pending |
-| A2 | 2. Native authority | - | Focused cases | Independent | Pending |
-| A3 | 3. Direct request identity | - | Focused cases | Independent | Pending |
-| A4 | Backup and nested parent durability | - | Focused cases | Independent | Pending |
-| I | Integrate wallet changes | - | Cumulative | Independent | Pending |
+| D | Independent design challenge | `103408fe` | Three design reviews | Independent | Done |
+| A1 | 1 and 4. Wallet creation and sync | `f0d91d21` | 69 library, 10 CLI | Independent | Done |
+| A2 | 2. Native authority | `c36f27d0` | 71 library, 10 CLI | Independent | Done |
+| A3 | 3. Direct request identity | `fad675e6` | 71 library, 10 CLI | Independent | Done |
+| A4 | Backup and nested parent durability | `17c67a20` | 73 library, 10 CLI | Independent | Done |
+| I | Integrate wallet changes | `17c67a20` | 80 library, 10 CLI, parity with 4f11a3ef | Independent | Done |
 | B1 | 9. MCP wire validation | - | Focused cases | Independent | Pending |
 | B2 | 10. Registration isolation | - | Focused cases | Independent | Pending |
 | B3 | 11. Relay charge context | - | Focused cases | Independent | Pending |
@@ -47,7 +47,15 @@ unresolved rounds and review of exact commits and any fixups.
 
 #### Open findings and next action
 
-- Challenge the design against the checkout and pinned dependencies.
+- Continue with B. Default profile logs under `target/structural-review/`
+  include `cv-a1.log`, `cv-a23.log` and `cv-ia{,2,3}.log`. Static checks
+  passed. Fixed a borrow error before Clippy and compatibility passed.
+  One ignored helper runs through SQLite lock tests. Refresh complexity
+  metrics after the directory opener change.
+- A missing request index entry remains indistinguishable from a new
+  request. See [wallet rotation](../wallet-rotation.md). Scanning all
+  encrypted history would penalize new requests and couple unrelated
+  operations to damaged records.
 
 ## Decisions and acceptance
 
