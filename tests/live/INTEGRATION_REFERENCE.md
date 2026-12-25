@@ -527,6 +527,9 @@ Use production wallet commands (`wallet init`, `wallet addresses`,
 - The registry checks cancellation inside the start transaction. Cancellation
   observed before admission leaves the single start unused. Once admitted,
   the start remains recorded even if a later executable check or launch fails.
+  Owned Tor checks for eligible cases before creating run evidence,
+  then checks again before admission. An early invocation with only
+  future cases leaves the run directory available.
   Never reuse a Tor evidence directory created before cancellation.
 - The supervisor checks cancellation at each process launch. Application
   restarts also respect the current phase deadline. Output and Tor control

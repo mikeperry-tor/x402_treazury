@@ -594,6 +594,16 @@ sources=["api"]
         .await
         .unwrap();
     registry.prepare(&plan, &pins, now as i64).unwrap();
+    let mut future = f.manifest.clone();
+    future.evidence_dir = dir.to_path_buf();
+    let interval = dir.join(format!("{}-tor-run", future.run_id));
+    assert!(
+        crate::tor::session::open_interval(&registry, &future, false)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!interval.exists());
+    registry.require_unstarted(&future.run_id).unwrap();
     drop(registry);
     // Historical config-only records remain readable; only complete preparation can run.
     for obsolete in [

@@ -81,11 +81,7 @@ async fn run_inner(
             "confinement profile differs from preparation"
         );
     }
-    let inspection=crate::resumption::eligibility(&manifest,&registry.projection(&manifest,true)?,u64::try_from(now()?)?)?;
-    if inspection.eligible.is_empty(){
-        diagnostic!(
-            "no untouched cases in an open execution window; no child started; prior work remains observation-only"
-        );
+    if !has_eligible_cases(registry, &manifest)? {
         return summarize(registry, &manifest);
     }
     let frozen = catalogs.directory.join("deployment.toml");
@@ -194,7 +190,19 @@ fn listener_clients(manifest:&Manifest,config:&MetaConfig,environment:&mut BTree
     }
     Ok(clients)
 }
-fn summarize(registry: &Registry, m: &Manifest) -> Result<u8> {
+pub(crate) fn has_eligible_cases(registry: &Registry, m: &Manifest) -> Result<bool> {
+    let inspection =
+        crate::resumption::eligibility(m, &registry.projection(m, true)?, u64::try_from(now()?)?)?;
+    if inspection.eligible.is_empty() {
+        diagnostic!(
+            "no untouched cases in an open execution window; no child started; prior work remains observation-only"
+        );
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+pub(crate) fn summarize(registry: &Registry, m: &Manifest) -> Result<u8> {
     let projection=registry.projection(m,true)?;
     use crate::registry::decisions::Outcome;
     let outcome=projection.summary(m)?;

@@ -277,6 +277,26 @@ impl Runtime {
         audit::verify_with_scopes(&expected.map, &expected.scopes, &events.lines)
     }
 }
+pub(crate) fn open_interval(
+    registry: &Registry,
+    m: &Manifest,
+    prepare_only: bool,
+) -> Result<Option<(String, std::path::PathBuf)>> {
+    if !prepare_only && !crate::execution::has_eligible_cases(registry, m)? {
+        return Ok(None);
+    }
+    files::directory(&m.evidence_dir)
+        .context("Tor evidence root must already exist and be owner-only")?;
+    let interval = format!(
+        "{}-tor-{}",
+        m.run_id,
+        if prepare_only { "prepare" } else { "run" }
+    );
+    let evidence = m.evidence_dir.join(&interval);
+    files::create_dir(&evidence)?;
+    Ok(Some((interval, evidence)))
+}
+
 async fn supervise(state: &Path, m: &Manifest, allow: bool, prepare_only: bool) -> Result<u8> {
     // Preparation never allocates or spends, regardless of declared future authority.
     let (managed, outage_required) = qualification_policy(m, allow || prepare_only)?;
@@ -296,15 +316,9 @@ async fn supervise(state: &Path, m: &Manifest, allow: bool, prepare_only: bool) 
         .map(|s| s.listen.port())
         .collect();
     let profile = confinement::profile(socks.port(), &ports)?;
-    files::directory(&m.evidence_dir)
-        .context("Tor evidence root must already exist and be owner-only")?;
-    let interval = format!(
-        "{}-tor-{}",
-        m.run_id,
-        if prepare_only { "prepare" } else { "run" }
-    );
-    let evidence = m.evidence_dir.join(&interval);
-    files::create_dir(&evidence)?;
+    let Some((interval, evidence)) = open_interval(&registry, m, prepare_only)? else {
+        return crate::execution::summarize(&registry, m);
+    };
     files::publish(&evidence.join("client.sb"), profile.as_bytes())?;
     let runner = std::env::current_exe()?.canonicalize()?;
     let confine =
