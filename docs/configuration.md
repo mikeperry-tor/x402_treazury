@@ -876,7 +876,8 @@ send = true
       conflicting terms fail. An uncertain quote creation never authorizes
       another quote.
 - **`x402_treazury_swap_status`:** Accepts `operation_id` or `kind` and
-  `request_id`. Reports native SDK receipts (using `receipt_matches_saved_snapshot`
+  `request_id`. Request lookups and retries require the indexed kind and
+  request ID to match the encrypted operation. Reports native SDK receipts (using `receipt_matches_saved_snapshot`
   when refreshing from a newer snapshot without triggering a scan) or saved
   foreign quotes, provider outcomes, and separate wallet observations. For a
   foreign swap, set `refresh_provider = true` to query NEAR for that operation.

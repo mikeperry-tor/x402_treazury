@@ -201,16 +201,30 @@ impl Store {
         kind: &str,
         request_id: &str,
     ) -> Result<DirectOperation> {
-        let id: String = self
+        self.lookup_direct_request(owner, kind, request_id)?
+            .context("unknown direct operation")
+    }
+    fn lookup_direct_request(
+        &self,
+        owner: &str,
+        kind: &str,
+        request_id: &str,
+    ) -> Result<Option<DirectOperation>> {
+        let existing: Option<String> = self
             .db
             .query_row(
                 "SELECT id FROM direct_operations WHERE owner=?1 AND kind=?2 AND request_id=?3",
                 params![owner, kind, request_id],
-                |row| row.get(0),
+                |r| r.get(0),
             )
-            .optional()?
-            .context("unknown direct operation")?;
-        self.direct_operation(owner, &id)
+            .optional()?;
+        let Some(id) = existing else { return Ok(None) };
+        let record = self.direct_operation(owner, &id)?;
+        ensure!(
+            record.kind == kind && record.request_id == request_id,
+            "direct request identity mismatch"
+        );
+        Ok(Some(record))
     }
     #[cfg(test)]
     pub(crate) fn reserve_direct(
@@ -280,16 +294,7 @@ impl Store {
             matches!(kind, "receive" | "send"),
             "unknown direct operation kind"
         );
-        let existing: Option<String> = self
-            .db
-            .query_row(
-                "SELECT id FROM direct_operations WHERE owner=?1 AND kind=?2 AND request_id=?3",
-                params![owner, kind, request_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(id) = existing {
-            let record = self.direct_operation(owner, &id)?;
+        if let Some(record) = self.lookup_direct_request(owner, kind, request_id)? {
             ensure!(
                 record.terms == terms && record.route == route,
                 "request ID already used with different terms"
@@ -1422,6 +1427,27 @@ mod tests {
         assert_eq!(store.snapshot().unwrap().0, revision);
         assert!(store.funding_jobs().unwrap().is_empty());
         assert!(!store.status().unwrap().outgoing_pending);
+    }
+    #[test]
+    fn indexed_requests_must_match_saved_identity() -> Result<()> {
+        for (kind, request) in [("send", "first"), ("receive", "other")] {
+            let (_dir, mut store) = fixture(b"initial");
+            let terms = json!({"amount":"1"});
+            let (original, _) = store.reserve_native("owner", "receive", "first", terms.clone())?;
+            store.db.execute(
+                "UPDATE direct_operations SET kind=?1,request_id=?2 WHERE id=?3",
+                params![kind, request, original.id],
+            )?;
+            let before = store.db.total_changes();
+            assert!(store.direct_request("owner", kind, request).is_err());
+            assert!(store.reserve_native("owner", kind, request, terms).is_err());
+            assert_eq!(before, store.db.total_changes());
+            assert_eq!(
+                store.direct_operation("owner", &original.id)?.request_id,
+                "first"
+            );
+        }
+        Ok(())
     }
     #[test]
     fn caller_request_lookup_is_scoped_to_owner_and_operation_kind() {

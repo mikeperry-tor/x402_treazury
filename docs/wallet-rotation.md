@@ -104,6 +104,10 @@ signed-byte journal with managed funding.
   exceeds the cap with the minimum fee leaves a saved rejection without a
   deposit quote or spending authority. Status and identical retries report
   the rejection. Applies only to direct sends, never managed funding.
+  Request IDs depend on the saved lookup index. A conflicting lookup
+  fails, but a missing index entry can look like a new request. If you
+  suspect database damage, stop retries and inspect the saved operation
+  by operation ID before considering another send.
   A native retry can supply authority only for a fresh reservation with
   no prior source work. It cannot replace a missing accepted cap with the
   current listener policy.
