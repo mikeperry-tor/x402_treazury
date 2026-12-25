@@ -30,12 +30,12 @@ unresolved rounds and review of exact commits and any fixups.
 | A3 | 3. Direct request identity | `fad675e6` | 71 library, 10 CLI | Independent | Done |
 | A4 | Backup and nested parent durability | `17c67a20` | 73 library, 10 CLI | Independent | Done |
 | I | Integrate wallet changes | `17c67a20` | 80 library, 10 CLI, parity with 4f11a3ef | Independent | Done |
-| B1 | 9. MCP wire validation | - | Focused cases | Independent | Pending |
-| B2 | 10. Registration isolation | - | Focused cases | Independent | Pending |
-| B3 | 11. Relay charge context | - | Focused cases | Independent | Pending |
-| B4 | 14. Pricing evidence display | - | Focused cases | Independent | Pending |
-| B5 | Stdio initialization signals | - | Focused cases | Independent | Pending |
-| II | Integrate runtime and tools | - | Cumulative | Independent | Pending |
+| B1 | 9. MCP wire validation | `c6bbbcc7` | Stdio, HTTP and strict JSON | Independent | Done |
+| B2 | 10. Registration isolation | `6dbe4277` | Restore with peer and identity conflicts | Independent | Done |
+| B3 | 11. Relay charge context | `2400801a` | Readiness and payment evidence | Independent | Done |
+| B4 | 14. Pricing evidence display | `43190595` | 8 pricing tests | Independent | Done |
+| B5 | Stdio initialization signals | `dcd93760` | 6 shutdown tests | Independent | Done |
+| II | Integrate runtime and tools | `dcd93760` | Parity with 95a44764 | Independent | Done |
 | C1 | 5. READY promotion proof | - | Focused cases | Independent | Pending |
 | C2 | 6. Settlement hashes | - | Focused cases | Independent | Pending |
 | C3 | 7. Retry window | - | Focused cases | Independent | Pending |
@@ -48,15 +48,14 @@ unresolved rounds and review of exact commits and any fixups.
 
 #### Open findings and next action
 
-- Continue with B. Default profile logs under `target/structural-review/`
-  include `cv-a1.log`, `cv-a23.log` and `cv-ia{,2,3}.log`. Static checks
-  passed. Fixed a borrow error before Clippy and compatibility passed.
-  One ignored helper runs through SQLite lock tests. Refresh complexity
-  metrics after the directory opener change.
-- A missing request index entry remains indistinguishable from a new
-  request. See [wallet rotation](../wallet-rotation.md). Scanning all
-  encrypted history would penalize new requests and couple unrelated
-  operations to damaged records.
+- Finish C and ordered offline validation. Default profile logs under
+  `target/structural-review/` include `cv-b.log` (19 cases), `cv-ii.log`
+  (335 cases) and `cv-ii2.log` (Clippy and 253 cases, including all
+  five network audits and six download-limit cases). Check final metrics
+  after extracting pricing display policy from the comparison loop.
+- The idle stdin test does not address a blocked stdout writer. A client
+  must continue reading replies through shutdown. The missing request
+  index limitation remains in [wallet rotation](../wallet-rotation.md).
 
 ## Decisions and acceptance
 

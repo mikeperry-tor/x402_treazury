@@ -234,6 +234,8 @@ second signal forces exit with an unknown-outcome warning while preserving
 reservations and journals. Client disconnects and stdio EOF stop response
 delivery without abandoning accepted calls. Stdio also handles shutdown
 signals during initialization, even when the client keeps stdin open.
+Keep reading stdout through shutdown. A blocked reply can hold up runtime
+teardown after the signal handler has stopped listening.
 
 ## Wallet selection and network isolation
 
