@@ -182,13 +182,14 @@ mod tests {
             "provider_management_remote":true,
         }))
         .unwrap();
+        let peer = listener.clone();
         let mut listener = listener;
         listener.source_registry_file = file;
         let manager = Manager::new(
-            BTreeMap::from([("owner".into(), listener)]),
+            BTreeMap::from([("owner".into(), listener), ("peer".into(), peer)]),
             BTreeMap::from([("shared".into(), PaidClient::unsigned())]),
             Arc::new(CatalogState::new(CatalogSnapshot {
-                views: BTreeMap::from([("owner".into(), vec![])]),
+                views: BTreeMap::from([("owner".into(), vec![]), ("peer".into(), vec![])]),
                 ..Default::default()
             })),
             vec![],
@@ -489,6 +490,15 @@ mod tests {
                     record.hash = hash(record.document.as_bytes());
                     record.updated_at = 0;
                     record.candidate.provider_mut().settings.catalog_cache_ttl_seconds = 120.into();
+                    let mut clash=record.clone();
+                    clash.owner="peer".into();
+                    clash.targets=vec!["peer".into()];
+                    clash.id=Uuid::new_v4().to_string();
+                    let mut other=clash.clone();
+                    other.id=Uuid::new_v4().to_string();
+                    other.candidate.name="distinct".into();
+                    inner.state.records.insert(clash.id.clone(),clash);
+                    inner.state.records.insert(other.id.clone(),other);
                 }
                 let observed_prices = prices.clone();
                 *manager.catalog.before_publish.lock().unwrap() = Some(Arc::new(move || {
@@ -498,6 +508,10 @@ mod tests {
                 tokio::task::spawn_blocking(move || owner.restore()).await.unwrap().unwrap();
                 entered.notified().await;
                 manager.catalog.before_publish.lock().unwrap().take();
+                assert!(manager.catalog.read().views["peer"].is_empty());
+                let saved=manager.inner.lock().unwrap().state.records[&id].clone();
+                assert!(manager.existing_registration("peer", saved.candidate.registration_key()).is_err());
+                assert_eq!(manager.inner.lock().unwrap().state.records.values().filter(|r|r.owner=="peer" && r.disabled.is_some()).count(),2);
                 let current = manager.catalog.read().views["owner"][0].clone();
                 assert_eq!(current.tool.path, "/new");
                 assert_eq!(current.invoke_output(&Default::default()).await.unwrap().text, "repaired");

@@ -267,14 +267,17 @@ fn published_registration<'a>(
     snapshot: &'a CatalogSnapshot,
     owner: &str,
     key: import::RegistrationKey<'_>,
-) -> Option<&'a Value> {
-    snapshot
+) -> Result<Option<&'a Value>> {
+    let mut matches = snapshot
         .registrations
         .owners
-        .get(owner)?
-        .iter()
-        .find(|row| row.identity.borrowed() == key)
-        .map(|row| &row.result)
+        .get(owner)
+        .into_iter()
+        .flatten()
+        .filter(|row| row.identity.borrowed() == key);
+    let first = matches.next();
+    ensure!(matches.next().is_none(), "ambiguous registration identity");
+    Ok(first.map(|row| &row.result))
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -623,15 +626,8 @@ impl Manager {
             };
         }
         let generation = state.generation.max(self.catalog.read().generation);
-        let snapshot = match self.snapshot(&state, &inner.base, generation) {
-            Ok(s) => s,
-            Err(_) => {
-                for r in state.records.values_mut().filter(|r| !r.removed()) {
-                    r.disabled = Some("registration_conflict_or_invalid_state".into());
-                }
-                self.snapshot(&state, &inner.base, generation)?
-            }
-        };
+        self.disable_restore_conflicts(&mut state, &inner.base)?;
+        let snapshot = self.snapshot(&state, &inner.base, generation)?;
         inner.state = state;
         self.catalog.publish(snapshot);
         for (id, ready) in pricing {
@@ -647,6 +643,60 @@ impl Manager {
             let _ = prepared.send(record.built.as_ref().unwrap().tools.clone());
         }
     }
+    // Collect all claimants before disabling any of them. A collision
+    // chain must not depend on the order of saved registration IDs.
+    fn disable_restore_conflicts(&self, state: &mut State, base: &CatalogSnapshot) -> Result<()> {
+        let mut conflicts = BTreeSet::new();
+        let mut sources = BTreeMap::new();
+        let mut identities = BTreeMap::new();
+        let mut names: BTreeMap<_, Option<&str>> = base
+            .views
+            .iter()
+            .flat_map(|(owner, tools)| {
+                tools
+                    .iter()
+                    .map(move |tool| ((owner, tool.tool.name.as_str()), None))
+            })
+            .collect();
+        for record in state.records.values().filter(|r| !r.removed()) {
+            let id = record.id.as_str();
+            if let Some(previous) =
+                identities.insert((&record.owner, record.candidate.registration_key()), id)
+            {
+                conflicts.extend([previous, id]);
+            }
+            if let Some(previous) = sources.insert((&record.owner, &record.candidate.name), id) {
+                conflicts.extend([previous, id]);
+            }
+            if record.disabled.is_some() {
+                continue;
+            }
+            let built = record
+                .built
+                .as_ref()
+                .context("registered catalog was not prepared")?;
+            let listener = self
+                .listeners
+                .get(&record.owner)
+                .context("target_missing")?;
+            for tool in import::visible_tools(built, listener)? {
+                if let Some(previous) = names.insert((&record.owner, tool.name.as_str()), Some(id))
+                {
+                    conflicts.insert(id);
+                    conflicts.extend(previous);
+                }
+            }
+        }
+        let conflicts: Vec<_> = conflicts.into_iter().map(str::to_owned).collect();
+        for id in conflicts {
+            let record = state.records.get_mut(&id).context("missing registration")?;
+            record
+                .disabled
+                .get_or_insert_with(|| "registration_conflict_or_invalid_state".into());
+        }
+        Ok(())
+    }
+
     fn snapshot(
         &self,
         state: &State,
@@ -996,9 +1046,9 @@ impl Manager {
         &self,
         owner: &str,
         key: import::RegistrationKey<'_>,
-    ) -> Option<Value> {
+    ) -> Result<Option<Value>> {
         let snapshot = self.catalog.read();
-        published_registration(&snapshot, owner, key).cloned()
+        Ok(published_registration(&snapshot, owner, key)?.cloned())
     }
 
     // Registration identity outlives optional fetch retention and payer replacement.
@@ -1054,7 +1104,7 @@ impl Manager {
         };
         // Preserve accepted generic URL imports and stable provider identities;
         // re-adding never refreshes configuration or schema bytes implicitly.
-        if let Some(result) = self.existing_registration(owner, key) {
+        if let Some(result) = self.existing_registration(owner, key)? {
             return Ok(result);
         }
         let provider = match a.provider_id.as_deref() {
@@ -1091,7 +1141,7 @@ impl Manager {
         let _addition = self
             .addition_owner(owner, candidate.registration_key())
             .await;
-        if let Some(result) = self.existing_registration(owner, candidate.registration_key()) {
+        if let Some(result) = self.existing_registration(owner, candidate.registration_key())? {
             return Ok(result);
         }
         if !generated_name {
@@ -1203,7 +1253,7 @@ impl Manager {
                     && r.candidate.registration_key() == record.candidate.registration_key()
             }) {
                 let snapshot = this.catalog.read();
-                return published_registration(&snapshot, &owner, r.candidate.registration_key())
+                return published_registration(&snapshot, &owner, r.candidate.registration_key())?
                     .cloned()
                     .context("registered source publication missing");
             }
@@ -1255,7 +1305,7 @@ impl Manager {
                 &snapshot,
                 &owner,
                 state.records[&id].candidate.registration_key(),
-            )
+            )?
             .cloned()
             .context("registered source publication missing")?;
             if let Some(store) = inner.stores.get_mut(&owner) {

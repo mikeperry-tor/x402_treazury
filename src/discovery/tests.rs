@@ -4033,6 +4033,7 @@ async fn partial_registration_publishes_visible_issues_with_tools_and_restores_t
             "writer",
             import::RegistrationKey::Specification("https://api.example.com/openapi.json")
         )
+        .unwrap()
         .unwrap()["omitted_operations"][0]["path"],
         "/unsupported"
     );
@@ -4052,6 +4053,7 @@ async fn partial_registration_publishes_visible_issues_with_tools_and_restores_t
             "writer",
             import::RegistrationKey::Specification("https://api.example.com/openapi.json")
         )
+        .unwrap()
         .unwrap()["omitted_operations"][0]["path"],
         "/unsupported"
     );

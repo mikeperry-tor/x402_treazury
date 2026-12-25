@@ -103,6 +103,7 @@ async fn pending_addition_owns_registration_across_eviction_by_another_payer_and
             "writer",
             import::RegistrationKey::Specification(specification)
         )
+        .unwrap()
         .is_none()
     );
     // Poll the actual add body, so Pending proves it reached its own wait rather
@@ -202,10 +203,12 @@ async fn pending_duplicate_miss_waits_before_reacquisition_after_completed_cache
     let actual_miss = tokio::time::timeout(Duration::from_secs(5), recheck).await;
     let reader_owner = m.clone();
     let mut reader = tokio::task::spawn_blocking(move || {
-        let known = reader_owner.existing_registration(
-            "writer",
-            import::RegistrationKey::Specification("https://api.example.com/first.json"),
-        );
+        let known = reader_owner
+            .existing_registration(
+                "writer",
+                import::RegistrationKey::Specification("https://api.example.com/first.json"),
+            )
+            .unwrap();
         let search = reader_owner.search_tools(
             "writer",
             "x402_treazury_tools_search",
@@ -383,6 +386,7 @@ async fn failed_persistence_keeps_registration_metadata_and_tools_on_previous_ar
             "writer",
             import::RegistrationKey::Specification("https://api.example.com/first.json")
         )
+        .unwrap()
         .unwrap(),
         first
     );
@@ -391,6 +395,7 @@ async fn failed_persistence_keeps_registration_metadata_and_tools_on_previous_ar
             "writer",
             import::RegistrationKey::Specification("https://api.example.com/second.json")
         )
+        .unwrap()
         .is_none()
     );
     assert!(

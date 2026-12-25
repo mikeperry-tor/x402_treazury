@@ -234,6 +234,10 @@ search to the caller.
   `provider_id` or `spec_url` returns the existing registration without
   refreshing it. Concurrent registrations on the same endpoint share one import
   slot and publish complete snapshots atomically.
+- **Restore conflicts:** Conflicting saved identities, names or visible tools disable
+  all affected registrations on that listener. Other registrations remain
+  available. Disabled registrations still count toward the registry
+  document limit.
 - Registered providers use bundled descriptions and instructions as authored.
 
 ## Manual raw headers

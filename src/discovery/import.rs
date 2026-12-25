@@ -453,7 +453,7 @@ fn validate_paths(paths: &serde_json::Map<String, Value>) -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum RegistrationKey<'a> {
     Provider(&'a str),
     Specification(&'a str),

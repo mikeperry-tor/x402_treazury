@@ -65,6 +65,7 @@ async fn actual_builds_are_reused_across_unrelated_add_static_publication_and_re
             "writer",
             import::RegistrationKey::Specification("https://api.example.com/first.json"),
         )
+        .unwrap()
         .unwrap();
     assert_eq!(result["omitted_operations"][0]["path"], "/unsupported");
     drop(m);
@@ -80,6 +81,7 @@ async fn actual_builds_are_reused_across_unrelated_add_static_publication_and_re
             "writer",
             import::RegistrationKey::Specification("https://api.example.com/first.json"),
         )
+        .unwrap()
         .unwrap();
     assert_eq!(result["omitted_operations"][0]["path"], "/unsupported");
 }
