@@ -36,26 +36,32 @@ unresolved rounds and review of exact commits and any fixups.
 | B4 | 14. Pricing evidence display | `43190595` | 8 pricing tests | Independent | Done |
 | B5 | Stdio initialization signals | `dcd93760` | 6 shutdown tests | Independent | Done |
 | II | Integrate runtime and tools | `dcd93760` | Parity with 95a44764 | Independent | Done |
-| C1 | 5. READY promotion proof | - | Focused cases | Independent | Pending |
-| C2 | 6. Settlement hashes | - | Focused cases | Independent | Pending |
-| C3 | 7. Retry window | - | Focused cases | Independent | Pending |
-| C4 | 8. Owned Tor preflight | - | Focused cases | Independent | Pending |
-| C5 | 12. Named binding | - | Focused cases | Independent | Pending |
-| C6 | 13. Nonempty treasury tests | - | Focused cases | Independent | Pending |
-| III | Integrate qualification and CI | - | Cumulative | Independent | Pending |
+| C6 | 13. Nonempty treasury tests | `9b706e85` | 43 then 17 Python tests, 7 filters | Independent | Done |
+| C1 | 5. READY promotion proof | `1f6605a1` | 78 report and registry cases, 10 focused | Independent | Done |
+| C2 | 6. Settlement hashes | `7888fcf0` | 10 focused, 330 integration cases | Independent | Done |
+| C3 | 7. Retry window | `8223a030` | 114 library tests | Independent | Done |
+| C4 | 8. Owned Tor preflight | `ecb66cc2` | 19 integration cases | Independent | Done |
+| C5 | 12. Named binding | `546ae725` | 114 library tests | Independent | Done |
+| III | Integrate qualification and CI | `546ae725` | Full offline check, parity with f2b7c691 | Independent | Done |
 | F | Whole changeset | - | Combined diff | Independent | Pending |
 | X | Retire this plan and index link | - | Links | Independent | Pending |
 
 #### Open findings and next action
 
-- Finish C and ordered offline validation. Default profile logs under
-  `target/structural-review/` include `cv-b.log` (19 cases), `cv-ii.log`
-  (335 cases) and `cv-ii2.log` (Clippy and 253 cases, including all
-  five network audits and six download-limit cases). Check final metrics
-  after extracting pricing display policy from the comparison loop.
-- The idle stdin test does not address a blocked stdout writer. A client
-  must continue reading replies through shutdown. The missing request
-  index limitation remains in [wallet rotation](../wallet-rotation.md).
+- Review the combined diff, then retire the plan. Logs under
+  `target/structural-review/` include `cv-c2.log`, `cv-c3.log`,
+  `cv-cf.log`, `cv-python.log` and `cv-py2.log`. After correcting an
+  invalid block hash fixture, `cv-final.log` records a complete
+  `make check COMPLEXITY_BASE_REF=c288fe77`. Default profile counts
+  include 123 Python tests, 10 analyzer tests, 32 compatibility and
+  2,638 remaining Rust cases excluding a nested helper. Optimized
+  `zcash-testutils` counts were 4, 4, 5, 4, 2, 92 and 1. No live,
+  Docker or manual ignored suites.
+- Matched 542 source files. Keep `case_outcomes` (CogC 31 to 35) for
+  ordered admission, skip and overlap checks on one transcript. Keep
+  `compare_provider` (CycC 61 to 64) for paired pricing disclosure.
+  The promotion, overlap and query-bearing pricing cases exercise these.
+- Missing index entries and blocked stdout remain documented limitations.
 
 ## Decisions and acceptance
 
