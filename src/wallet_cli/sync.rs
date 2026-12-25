@@ -88,7 +88,7 @@ pub(super) async fn run(
     let shared = Treasury::open_shared_state(
         settings.state_dir.clone(),
         settings.key_file.clone(),
-        settings.runtime_id()?,
+        settings.runtime_id_on(network)?,
         network,
     )
     .await?;

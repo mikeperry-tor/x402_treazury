@@ -378,16 +378,15 @@ canonical Base mainnet USDC (`0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`).
   [provider payment version](configuration.md#provider-payment-version).
   The bounded unsigned challenge selects the envelope before either signer
   runs. Each eligible managed wallet uses the same pin on its own challenge.
-- **Top-level challenge extensions:** Static v2 `exact` payments reject
-  extensions with numbers that cannot be forwarded exactly. Static `upto`
-  requires an object for any supplied `extensions` and omits it before
-  signing because the client has no gas sponsorship provider.
-  Managed payments strip top-level
-  challenge extensions before validation and signing so unrecognized or
-  optional extensions cannot silently alter signing behavior. Stripping
-  extensions provides neither wallet-ownership authentication (SIWX) nor seller
-  receipts or vendor idempotency keys, so providers requiring them may reject
-  payment; see
+- **Top-level challenge extensions:** All payers treat `"extensions": null` as
+  absent and reject non-object, non-null `extensions` values. Static v2 `exact`
+  payments reject extensions with numbers that cannot be forwarded exactly.
+  Static `upto` omits `extensions` before signing because the client has no gas
+  sponsorship provider. Managed payments strip top-level challenge extensions
+  before validation and signing so unrecognized or optional extensions cannot
+  silently alter signing behavior. Stripping extensions provides neither
+  wallet-ownership authentication (SIWX) nor seller receipts or vendor
+  idempotency keys, so providers requiring them may reject payment; see
   [payment extension boundaries](../providers/CAVEATS.md#payment-extension-and-offer-boundaries).
 - **Opaque offer metadata and amount fields:** `accepts[].outputSchema` and
   informational `extra` fields do not affect payment authority.

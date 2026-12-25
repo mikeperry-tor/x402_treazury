@@ -61,6 +61,9 @@ pub struct MetaConfig {
     pub wallet_bootstrap: Option<assignment::BootstrapPolicy>,
     pub servers: BTreeMap<String, ListenerConfig>,
 }
+pub(crate) const SOURCE_WRAPPER_FIELDS: &[&str] =
+    &["send_tools", "wallet", "allow_catalog_failure"];
+
 #[derive(Deserialize, Serialize)]
 pub struct SourceConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -2085,3 +2085,70 @@ async fn forced_refresh_is_unconditional_staged_and_discards_identical_generatio
     );
     task.abort();
 }
+
+#[test]
+fn matches_validation_rejects_conflicting_duplicate_and_non_utf8_304_validators() {
+    use reqwest::header::{HeaderMap, HeaderValue};
+
+    let mut cached_headers = HeaderMap::new();
+    cached_headers.insert("etag", HeaderValue::from_static("\"v1\""));
+    cached_headers.insert(
+        "last-modified",
+        HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
+    );
+    let metadata =
+        Metadata::from_catalog_headers(&cached_headers, Duration::ZERO, None, 600u64).unwrap();
+
+    let mut matching = HeaderMap::new();
+    matching.append("etag", HeaderValue::from_static("\"v1\""));
+    matching.append("etag", HeaderValue::from_static("\"v1\""));
+    assert!(metadata.matches_validation(&matching));
+
+    let mut conflicting_etag = HeaderMap::new();
+    conflicting_etag.append("etag", HeaderValue::from_static("\"v1\""));
+    conflicting_etag.append("etag", HeaderValue::from_static("\"v2\""));
+    assert!(!metadata.matches_validation(&conflicting_etag));
+
+    let mut non_utf8_etag = HeaderMap::new();
+    non_utf8_etag.append("etag", HeaderValue::from_static("\"v1\""));
+    non_utf8_etag.append("etag", HeaderValue::from_bytes(&[0xFF]).unwrap());
+    assert!(!metadata.matches_validation(&non_utf8_etag));
+
+    let mut lm_only_headers = HeaderMap::new();
+    lm_only_headers.insert(
+        "last-modified",
+        HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
+    );
+    let lm_only =
+        Metadata::from_catalog_headers(&lm_only_headers, Duration::ZERO, None, 600u64).unwrap();
+    let mut conflicting_untracked_etag = HeaderMap::new();
+    conflicting_untracked_etag.append("etag", HeaderValue::from_static("\"a\""));
+    conflicting_untracked_etag.append("etag", HeaderValue::from_static("\"b\""));
+    assert!(!lm_only.matches_validation(&conflicting_untracked_etag));
+}
+
+#[tokio::test]
+async fn non_catalog_oversized_entry_is_deleted_cleanly_after_deferred_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path());
+    let writer = Slot::new(&cfg, "https://api.example.com/help", "help", 1024).unwrap();
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("cache-control", "max-age=600".parse().unwrap());
+    let metadata = Metadata::from_catalog_headers(&headers, Duration::ZERO, None, 600u64).unwrap();
+    writer
+        .write(Some(Entry {
+            metadata,
+            data: vec![b'x'; 256],
+            hints: None,
+        }))
+        .await;
+    assert!(writer.read().await.is_some());
+
+    let mut strict_reader = writer.clone();
+    strict_reader.limit = 64;
+    assert!(strict_reader.read().await.is_none());
+    assert!(
+        writer.read().await.is_none(),
+        "oversized non-catalog entry should be deleted cleanly after deferred read"
+    );
+}

@@ -915,7 +915,7 @@ async fn offline_recovery(
         let mut store = crate::rotation::store::Store::open_with_network(
             &settings.state_dir,
             &settings.key_file,
-            &settings.runtime_id()?,
+            &settings.runtime_id_on(network)?,
             network,
         )?;
         if quarantine_source {
@@ -1078,7 +1078,7 @@ async fn configured(
     let mut treasury = crate::treasury::Treasury::open_with_network(
         settings.state_dir.clone(),
         settings.key_file.clone(),
-        settings.runtime_id()?,
+        settings.runtime_id_on(network)?,
         network,
     )
     .await?;

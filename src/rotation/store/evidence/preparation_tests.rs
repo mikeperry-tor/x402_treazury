@@ -1512,3 +1512,71 @@ async fn reserve_probe_preserves_latest_advisory_balance_while_awaiting_finality
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn unreadable_or_missing_funding_progress_never_vacates_vanished_ready_reserve_uncounted()
+-> Result<()> {
+    for corrupt in [
+        "DELETE FROM funding_progress WHERE job_id=?1",
+        "UPDATE funding_progress SET operation_id=X'FF' WHERE job_id=?1",
+    ] {
+        let mut fixture = Fixture::new().await;
+        let group = fixture.pool.clone();
+        let wallet = fixture.wallets[0].clone();
+        let job_id: String = fixture.store.db.query_row(
+            "SELECT id FROM funding_jobs WHERE wallet_id=?1",
+            [&wallet],
+            |row| row.get(0),
+        )?;
+        fixture
+            .store
+            .finish_balance(&group, &wallet, Some(U256::from(1_000_000)))?;
+        let policy = ReserveRecoveryPolicy {
+            timeout: 1,
+            max_unresolved: 0,
+        };
+        fixture
+            .store
+            .reconcile_refill_with_recovery("preparation", 10, policy)?;
+        fixture.store.db.execute(corrupt, [&job_id])?;
+        fixture
+            .lagging_finality
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        *fixture.chain.lock().unwrap() = (106, 0, None);
+        let query = fixture
+            .store
+            .reserve_probe_query(&group, &wallet, true)?
+            .expect("probe requested for unfinalized reserve");
+        let vanished = fixture.rpc.view(query).await?;
+        assert_eq!(
+            fixture
+                .store
+                .publish_reserve_probe(&group, &wallet, vanished)?,
+            U256::ZERO
+        );
+        assert!(
+            fixture
+                .store
+                .release_stalled_reserves("preparation", &group, 10_000, policy)?
+                .is_none()
+        );
+        let releases: i64 =
+            fixture
+                .store
+                .db
+                .query_row("SELECT COUNT(*) FROM reserve_releases", [], |row| {
+                    row.get(0)
+                })?;
+        assert_eq!(releases, 0);
+        let claimed: bool = fixture.store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM reserve_claims WHERE wallet_id=?1)",
+            [&wallet],
+            |row| row.get(0),
+        )?;
+        assert!(
+            claimed,
+            "corrupt/missing funding_progress must not vacate a vanished READY reserve uncounted"
+        );
+    }
+    Ok(())
+}

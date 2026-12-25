@@ -198,8 +198,8 @@ fn bounded(text: String) -> Result<Value> {
     Ok(crate::config_io::parse_json(text.as_bytes())?)
 }
 fn connection(binding: &Binding) -> Result<Connection> {
-    let readonly = sqlite::open_readonly(&binding.registry, StrictPrivateDir)?;
-    readonly.busy_timeout(REGISTRY_BUSY_TIMEOUT)?;
+    let readonly =
+        sqlite::open_readonly(&binding.registry, StrictPrivateDir, REGISTRY_BUSY_TIMEOUT)?;
     check_registry_version(&readonly)?;
     drop(readonly);
     let db = sqlite::open_shared(&binding.registry, REGISTRY_BUSY_TIMEOUT, None)?;

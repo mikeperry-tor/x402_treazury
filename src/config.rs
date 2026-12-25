@@ -124,6 +124,9 @@ pub fn validate(settings: &Config) -> Result<()> {
     }
     Ok(())
 }
+pub(crate) const COMPOSITION_FIELDS: &[&str] =
+    &["extends", "overrides_patch", "response_mappings_patch"];
+
 pub async fn resolve(mut local: toml::Table, declaring: &Path) -> Result<ResolvedProvider> {
     let declaring = absolute(declaring)?;
     let mut inherited = toml::Table::new();

@@ -275,15 +275,17 @@ impl ParsedChallenge {
         let mut challenge = self.view;
         let omitted = managed && strip_extensions(&mut challenge)?;
         let offer = select_original(&challenge, policy, self.originals, managed)?;
+        if !managed
+            && validated_extensions(&challenge)?.is_none()
+            && let Some(object) = challenge.as_object_mut()
+        {
+            object.remove("extensions");
+        }
         if matches!(offer.transfer, Transfer::Upto(_)) {
-            if !managed {
-                validated_extensions(&challenge)?;
-            }
             // The registered Permit2 client has no gas sponsorship provider.
-            challenge
-                .as_object_mut()
-                .expect("challenge")
-                .remove("extensions");
+            if let Some(object) = challenge.as_object_mut() {
+                object.remove("extensions");
+            }
         } else if !managed {
             ensure!(self.exact_extensions, PinError::AmbiguousJson);
         }
@@ -319,34 +321,33 @@ impl ParsedChallenge {
     }
 }
 fn validated_extensions(challenge: &Value) -> Result<Option<&serde_json::Map<String, Value>>> {
-    challenge
-        .get("extensions")
-        .map(|value| {
-            value
-                .as_object()
-                .context(AdmissionError::UnsupportedPayment(
-                    "malformed extensions: expected an object",
-                ))
-        })
-        .transpose()
+    match challenge.get("extensions") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_object()
+            .map(Some)
+            .context(AdmissionError::UnsupportedPayment(
+                "malformed extensions: expected an object",
+            )),
+    }
 }
 
 fn strip_extensions(challenge: &mut Value) -> Result<bool> {
-    let Some(extensions) = validated_extensions(challenge)? else {
-        return Ok(false);
+    let extensions = validated_extensions(challenge)?;
+    let omitted = match extensions {
+        Some(extensions) if !extensions.is_empty() => {
+            diagnostics::omitted_extensions(extensions);
+            tracing::debug!(
+                stage = "challenge_preparation",
+                "Managed payment omitted advertised extensions; a provider may require them"
+            );
+            true
+        }
+        _ => false,
     };
-    let omitted = !extensions.is_empty();
-    if omitted {
-        diagnostics::omitted_extensions(extensions);
-        tracing::debug!(
-            stage = "challenge_preparation",
-            "Managed payment omitted advertised extensions; a provider may require them"
-        );
+    if let Some(object) = challenge.as_object_mut() {
+        object.remove("extensions");
     }
-    challenge
-        .as_object_mut()
-        .expect("challenge object")
-        .remove("extensions");
     Ok(omitted)
 }
 fn select_original(

@@ -12,6 +12,15 @@ pub struct ReserveRelease {
     pub kind: String,
 }
 
+enum ReserveAttemptState {
+    Closed,
+    Stalled {
+        operation: String,
+        reason: &'static str,
+    },
+    UnreadableWithoutOperation,
+}
+
 fn has_table(db: &Connection, name: &str) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
@@ -471,16 +480,22 @@ impl Store {
         &self,
         reserve: &OccupiedReserve,
         credited: bool,
-    ) -> Result<Option<(String, &'static str)>> {
+    ) -> Result<ReserveAttemptState> {
         match self.stalled_reserve_attempt(&reserve.job, credited) {
-            Ok(stall) => Ok(stall),
+            Ok(Some((operation, reason))) => Ok(ReserveAttemptState::Stalled { operation, reason }),
+            Ok(None) => Ok(ReserveAttemptState::Closed),
             // Liveness policy: a locally unreadable funding row on an occupied
             // slot still routes through bounded automatic detachment with a
             // corruption warning rather than bricking the group.
-            Err(error) if scheduling::is_local_funding_error(&error) => Ok(reserve
-                .operation
-                .clone()
-                .map(|operation| (operation, "corrupt_funding_record"))),
+            Err(error) if scheduling::is_local_funding_error(&error) => {
+                Ok(match reserve.operation.clone() {
+                    Some(operation) => ReserveAttemptState::Stalled {
+                        operation,
+                        reason: "corrupt_funding_record",
+                    },
+                    None => ReserveAttemptState::UnreadableWithoutOperation,
+                })
+            }
             Err(error) => Err(error),
         }
     }
@@ -548,12 +563,19 @@ impl Store {
         else {
             return Ok(());
         };
-        let Some((operation, reason)) = self.stall_for_reserve(&reserve, credited)? else {
-            if reserve.ready && zero_proved && !self.reserve_source_work_pending(&reserve.job)? {
-                retain_and_vacate(tx, &reserve.slot)?;
-                batch.vanished.push(reserve.slot.wallet);
+        let (operation, reason) = match self.stall_for_reserve(&reserve, credited)? {
+            ReserveAttemptState::Stalled { operation, reason } => (operation, reason),
+            ReserveAttemptState::Closed => {
+                if reserve.ready
+                    && zero_proved
+                    && !self.reserve_source_work_pending(&reserve.job)?
+                {
+                    retain_and_vacate(tx, &reserve.slot)?;
+                    batch.vanished.push(reserve.slot.wallet);
+                }
+                return Ok(());
             }
-            return Ok(());
+            ReserveAttemptState::UnreadableWithoutOperation => return Ok(()),
         };
         if !ctx.urgent {
             return Ok(());
@@ -744,7 +766,9 @@ impl Store {
             let Some(credited) = self.reserve_stall_credit(pool, &reserve, true)? else {
                 continue;
             };
-            let Some((operation, _)) = self.stall_for_reserve(&reserve, credited)? else {
+            let ReserveAttemptState::Stalled { operation, .. } =
+                self.stall_for_reserve(&reserve, credited)?
+            else {
                 continue;
             };
             let started = reserve.stall_started(now);

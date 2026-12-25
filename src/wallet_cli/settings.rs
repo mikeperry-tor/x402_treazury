@@ -161,17 +161,12 @@ impl Online {
         ensure!(template.managed(), "wallet template must be managed");
         template.validate()?;
         check_binding_fields::<crate::deployment::ListenerConfig>(&self.servers, &[])?;
-        check_binding_fields::<crate::catalog::Config>(
-            &self.sources,
-            &[
-                "send_tools",
-                "wallet",
-                "allow_catalog_failure",
-                "extends",
-                "overrides_patch",
-                "response_mappings_patch",
-            ],
-        )?;
+        let source_extras: Vec<&str> = crate::deployment::SOURCE_WRAPPER_FIELDS
+            .iter()
+            .chain(crate::config::COMPOSITION_FIELDS.iter())
+            .copied()
+            .collect();
+        check_binding_fields::<crate::catalog::Config>(&self.sources, &source_extras)?;
         let servers: BTreeMap<String, Listener> =
             crate::config_io::decode_toml(toml::Value::Table(self.servers))?;
         let sources: BTreeMap<String, Source> =
@@ -366,5 +361,27 @@ send_tools=[{to="agent"}]
         );
         assert!(pools(&raw.replace("explicit", "auto_v1_invalid")).is_err());
         assert!(pools(&raw.replace("[funding]", "[netwrok]\nmode='tor'\n[funding]")).is_err());
+    }
+
+    #[test]
+    fn source_wrapper_field_list_matches_source_config() {
+        let sample = crate::deployment::SourceConfig {
+            send_tools: Some(Vec::new()),
+            allow_catalog_failure: true,
+            wallet: Some("w".into()),
+            provider: toml::Table::new(),
+        };
+        let table = toml::Value::try_from(sample).unwrap();
+        let actual: BTreeSet<&str> = table
+            .as_table()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let expected: BTreeSet<&str> = crate::deployment::SOURCE_WRAPPER_FIELDS
+            .iter()
+            .copied()
+            .collect();
+        assert_eq!(actual, expected);
     }
 }

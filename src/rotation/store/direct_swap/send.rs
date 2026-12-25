@@ -115,19 +115,20 @@ impl Store {
             record.state != REJECTED_DEBIT_LIMIT,
             "direct send was rejected by the debit limit"
         );
-        if record.route == DirectRoute::Native {
-            ensure!(
-                record.state == "reserved"
-                    && record.source_closure.is_none()
-                    && record.source_error.is_none()
-                    && record.first_disclosure_veto.is_none()
-                    && !record.bound_send_success
-                    && record.address.is_none()
-                    && record.status.is_none()
-                    && !DirectSourceJournal::read(&self.db, id)?.has_any(),
-                "cannot replace missing authority on an existing direct send"
-            );
-        }
+        let fresh_route = match record.route {
+            DirectRoute::Native => record.state == "reserved" && record.address.is_none(),
+            DirectRoute::Near => record.state == "unknown_create" && record.address.is_some(),
+        };
+        ensure!(
+            fresh_route
+                && record.source_closure.is_none()
+                && record.source_error.is_none()
+                && record.first_disclosure_veto.is_none()
+                && !record.bound_send_success
+                && record.status.is_none()
+                && !DirectSourceJournal::read(&self.db, id)?.has_any(),
+            "cannot replace missing authority on an existing direct send"
+        );
         self.require_direct_spending_policy()?;
         ensure!(
             record.quote.is_none(),
@@ -136,12 +137,7 @@ impl Store {
         record.quote = quote;
         record.authority = Some(authority);
         if record.route == DirectRoute::Near {
-            let quote: crate::direct_swap::route::DirectQuote = serde_json::from_value(
-                record
-                    .quote
-                    .clone()
-                    .context("direct source quote missing")?,
-            )?;
+            let quote = record.direct_quote()?;
             let validated = crate::direct_swap::route::validate_quote_on(
                 &self.network.chain(),
                 quote.request,
@@ -183,12 +179,7 @@ impl Store {
                 (destination.to_owned(), native_amount(&record.terms)?, None)
             }
             DirectRoute::Near => {
-                let quote: crate::direct_swap::route::DirectQuote = serde_json::from_value(
-                    record
-                        .quote
-                        .clone()
-                        .context("direct source quote missing")?,
-                )?;
+                let quote = record.direct_quote()?;
                 ensure!(
                     quote.request["dry"] == false
                         && quote.request["swapType"] == "EXACT_OUTPUT"
@@ -1764,5 +1755,75 @@ mod tests {
         assert!(store.direct_pending().unwrap().is_empty());
         assert!(store.request_broadcast(&operation.id, 1, 1, false).is_err());
         assert!(!store.prepared_bytes(&operation.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn near_accept_direct_send_rejects_missing_authority_on_non_fresh_records() {
+        let authority = DirectSendAuthority {
+            max_debit_zatoshis: Some(1_000_000),
+        };
+        for case in [
+            "wrong_state",
+            "missing_address",
+            "source_closure",
+            "source_journal",
+        ] {
+            let (_dir, mut store) = fixture(b"initial");
+            let (mut record, _, ()) = store
+                .reserve_direct_route(
+                    "owner",
+                    "send",
+                    &format!("req-{case}"),
+                    json!({"asset_id": "nep141:usdc", "recipient": "0x1", "amount": "100"}),
+                    DirectRoute::Near,
+                    |_| Ok(()),
+                )
+                .unwrap();
+            if case != "missing_address" {
+                let revision = store.snapshot().unwrap().0;
+                store
+                    .save_direct_address(&record.id, "utest1refund", revision, b"addr")
+                    .unwrap();
+                record = store.direct_by_id(&record.id).unwrap();
+            }
+            match case {
+                "wrong_state" => {
+                    record.state = "accepted".into();
+                    store.save_direct(&record).unwrap();
+                }
+                "missing_address" => {}
+                "source_closure" => {
+                    record.close_source(DirectSourceClosure::InterruptedBeforePublication);
+                    store.save_direct(&record).unwrap();
+                }
+                "source_journal" => {
+                    let accepted = near(&mut store, "req-near-journal");
+                    let binding = store.direct_send_binding(&accepted.id).unwrap().unwrap();
+                    store
+                        .accept_preparation(
+                            &accepted.id,
+                            None,
+                            60,
+                            Some(inputs(&binding.recipient)),
+                        )
+                        .unwrap();
+                    record = accepted;
+                    record.state = "unknown_create".into();
+                    record.authority = None;
+                    record.quote = None;
+                    store.save_direct(&record).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let error = store
+                .accept_direct_send(&record.id, None, authority.clone())
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("cannot replace missing authority on an existing direct send"),
+                "case {case}: {error:#}"
+            );
+        }
     }
 }

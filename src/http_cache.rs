@@ -371,10 +371,25 @@ impl Metadata {
         }
     }
     pub fn matches_validation(&self, headers: &HeaderMap) -> bool {
-        // A validator naming another representation cannot validate these bytes.
+        // A validator naming another representation or conflicting duplicates
+        // cannot validate these bytes.
         for name in ["etag", "last-modified"] {
-            if let (Some(previous), Some(current)) = (self.headers.get(name), headers.get(name))
-                && current.to_str().ok() != Some(previous.as_str())
+            let Some(values) = headers
+                .get_all(name)
+                .iter()
+                .map(|v| v.to_str().ok())
+                .collect::<Option<Vec<_>>>()
+            else {
+                return false;
+            };
+            if values.is_empty() {
+                continue;
+            }
+            if values.iter().any(|v| *v != values[0]) {
+                return false;
+            }
+            if let Some(previous) = self.headers.get(name)
+                && values[0] != previous.as_str()
             {
                 return false;
             }
@@ -624,6 +639,29 @@ impl Slot {
         // and never refresh a direct entry automatically when it expires.
         ordinary
     }
+    fn entry_sizes(&self, db: &rusqlite::Transaction<'_>) -> Result<Option<(i64, i64)>> {
+        Ok(db
+            .query_row(
+                "SELECT length(CAST(metadata AS BLOB)), length(data) FROM entries WHERE key=?1",
+                [&self.key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+    fn entry_exceeds_limit(&self, metadata: i64, data: i64) -> bool {
+        metadata > METADATA_LIMIT as i64 || data > self.limit as i64
+    }
+    fn discard_oversized_deferred(&self, connection: &mut rusqlite::Connection) -> Result<()> {
+        let db = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if self.compatible_revision(&db)?
+            && let Some((metadata, data)) = self.entry_sizes(&db)?
+            && self.entry_exceeds_limit(metadata, data)
+        {
+            db.execute("DELETE FROM entries WHERE key=?1", [&self.key])?;
+            commit_cache(self, db, vec![self.key.clone()], None, None, None)?;
+        }
+        Ok(())
+    }
     async fn read_primary(&self) -> Option<Entry> {
         let slot = self.clone();
         let result = blocking(move || -> Result<Option<Entry>> {
@@ -631,29 +669,34 @@ impl Slot {
                 return Ok(None);
             }
             let mut connection = open(&slot.directory)?;
-            let db =
-                connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let catalog = slot.resource == "catalog";
+            let behavior = if catalog {
+                rusqlite::TransactionBehavior::Immediate
+            } else {
+                rusqlite::TransactionBehavior::Deferred
+            };
+            let db = connection.transaction_with_behavior(behavior)?;
             if !slot.compatible_revision(&db)? {
                 return Ok(None);
             }
-            let size: Option<(i64, i64)> = db
-                .query_row(
-                    "SELECT length(CAST(metadata AS BLOB)), length(data) FROM entries WHERE key=?1",
-                    [&slot.key],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let Some((metadata, data)) = size else {
+            let Some((metadata, data)) = slot.entry_sizes(&db)? else {
                 return Ok(None);
             };
-            if metadata > METADATA_LIMIT as i64 || data > slot.limit as i64 {
+            if slot.entry_exceeds_limit(metadata, data) {
                 tracing::warn!(
                     limit_bytes = slot.limit,
                     limit_metadata_bytes = METADATA_LIMIT,
                     "HTTP cache entry exceeds resource limit; discarded, fetching origin"
                 );
-                db.execute("DELETE FROM entries WHERE key=?1", [&slot.key])?;
-                commit_cache(&slot, db, vec![slot.key.clone()], None, None, None)?;
+                if catalog {
+                    db.execute("DELETE FROM entries WHERE key=?1", [&slot.key])?;
+                    commit_cache(&slot, db, vec![slot.key.clone()], None, None, None)?;
+                } else {
+                    // End the deferred snapshot before opening a write
+                    // transaction so SQLite does not hit lock-upgrade BUSY.
+                    drop(db);
+                    slot.discard_oversized_deferred(&mut connection)?;
+                }
                 return Ok(None);
             }
             let (metadata, data): (String, Vec<u8>) = db.query_row(
@@ -668,7 +711,7 @@ impl Slot {
                     return Ok(None);
                 }
             };
-            let hints = if slot.resource == "catalog" {
+            let hints = if catalog {
                 slot.register_revision(&db)?;
                 let hints = prepare_hints(&slot, &db, &metadata)?;
                 let publish = hints.as_ref().map(|_| &metadata);

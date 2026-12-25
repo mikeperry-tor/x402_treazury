@@ -499,10 +499,13 @@ impl TreasuryConfig {
     }
     /// State inspection is runtime-only. Opening the store still authenticates this ID.
     pub fn runtime_id(&self) -> Result<String> {
+        self.runtime_id_on(super::store::TreasuryNetwork::Mainnet)
+    }
+    pub(crate) fn runtime_id_on(&self, network: super::store::TreasuryNetwork) -> Result<String> {
         if !self.id.is_empty() {
             return Ok(self.id.clone());
         }
-        super::store::treasury_id(&self.state_dir)
+        super::store::treasury_id_on(&self.state_dir, network)
     }
     pub(crate) fn validate_shared(&self) -> Result<()> {
         if !self.id.is_empty() {

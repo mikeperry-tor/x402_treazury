@@ -101,7 +101,7 @@ x402-types = "=2.0.2"
 
 [dev-dependencies]
 quote = "1"
-syn = { version = "3", features = ["full", "parsing"] }
+syn = { version = "3", features = ["full", "parsing", "visit"] }
 incrementalmerkletree = "0.9"
 orchard = { version = "0.16.0", default-features = false }
 tempfile = "3"

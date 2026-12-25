@@ -113,6 +113,11 @@ impl DirectOperation {
                 _ => None,
             })
     }
+
+    pub(crate) fn direct_quote(&self) -> Result<crate::direct_swap::route::DirectQuote> {
+        let value = self.quote.as_ref().context("direct source quote missing")?;
+        Ok(crate::config_io::decode_json(value)?)
+    }
 }
 
 #[derive(Debug)]

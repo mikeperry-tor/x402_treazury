@@ -91,8 +91,16 @@ pub(crate) fn open_shared(
     Ok(db)
 }
 
-pub(crate) fn open_readonly(path: &Path, policy: ParentPolicy) -> Result<Connection> {
-    connect(&checked(path, policy)?, OpenFlags::SQLITE_OPEN_READ_ONLY)
+const INSPECT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(crate) fn open_readonly(
+    path: &Path,
+    policy: ParentPolicy,
+    timeout: Duration,
+) -> Result<Connection> {
+    let db = connect(&checked(path, policy)?, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(timeout)?;
+    Ok(db)
 }
 
 /// Without an owner file a standalone registry can only use live SQLite reads.
@@ -120,7 +128,7 @@ pub(crate) fn inspect<T>(
     if guard.is_some() {
         return read(&snapshot(path, policy)?.db);
     }
-    let mut db = open_readonly(path, policy)?;
+    let mut db = open_readonly(path, policy, INSPECT_BUSY_TIMEOUT)?;
     let tx = db.transaction()?;
     let result = read(&tx)?;
     tx.commit()?;

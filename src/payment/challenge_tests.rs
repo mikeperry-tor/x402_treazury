@@ -254,3 +254,63 @@ async fn missing_challenges_only_name_configured_pins() {
         }
     }
 }
+
+#[tokio::test]
+async fn null_and_non_object_extensions_behave_uniformly_across_payer_modes() {
+    use super::{PayerCapabilities, SpendPolicy};
+    use alloy_primitives::U256;
+
+    let policy = SpendPolicy {
+        max_atomic: Some(U256::from(10_000_000u64)),
+    };
+    let make_challenge = |scheme: &str, extensions: &str| {
+        let extra = if scheme == "upto" {
+            r#"{"assetTransferMethod":"permit2","facilitatorAddress":"0x2222222222222222222222222222222222222222"}"#
+        } else {
+            r#"{"name":"USD Coin","version":"2"}"#
+        };
+        let body = format!(
+            r#"{{"x402Version":2,"resource":{{"url":"https://api.example.com/tool","description":"demo","mimeType":"application/json"}},"accepts":[{{"scheme":"{scheme}","network":"eip155:8453","amount":"100","asset":"0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913","payTo":"0x1111111111111111111111111111111111111111","maxTimeoutSeconds":60,"extra":{extra}}}],"extensions":{extensions}}}"#
+        );
+        axum::http::Response::builder()
+            .status(402)
+            .header("payment-required", STANDARD.encode(body))
+            .body("")
+            .unwrap()
+            .into()
+    };
+
+    for (scheme, caps) in [
+        ("exact", PayerCapabilities::Static),
+        ("exact", PayerCapabilities::Managed),
+        ("upto", PayerCapabilities::Static),
+    ] {
+        let parsed = bound_challenge(make_challenge(scheme, "null"), 8192, Some(X402Version::V2))
+            .await
+            .unwrap();
+        let (_, _, omitted) = parsed.prepare(&policy, caps).unwrap();
+        assert!(
+            !omitted,
+            "null extensions must be treated as absent for {scheme}"
+        );
+
+        for bad in ["[]", "123", "\"bad\"", "true"] {
+            let parsed = bound_challenge(make_challenge(scheme, bad), 8192, Some(X402Version::V2))
+                .await
+                .unwrap();
+            let err = parsed
+                .prepare(&policy, caps)
+                .err()
+                .expect("non-object extensions must fail");
+            assert!(
+                matches!(
+                    err.downcast_ref::<crate::rotation::error::AdmissionError>(),
+                    Some(crate::rotation::error::AdmissionError::UnsupportedPayment(
+                        _
+                    ))
+                ),
+                "non-object extensions {bad} must fail for {scheme}: {err:#}"
+            );
+        }
+    }
+}

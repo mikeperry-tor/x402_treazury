@@ -1206,18 +1206,20 @@ impl<'a> StoreSnapshot<'a> {
         expected: ExpectedIdentity<'_>,
         read: impl FnOnce(StoreSnapshot<'_>) -> Result<T>,
     ) -> Result<T> {
+        Self::open_on(dir, TreasuryNetwork::Mainnet, expected, read)
+    }
+    fn open_on<T>(
+        dir: &Path,
+        network: TreasuryNetwork,
+        expected: ExpectedIdentity<'_>,
+        read: impl FnOnce(StoreSnapshot<'_>) -> Result<T>,
+    ) -> Result<T> {
         directory(dir)?;
         sqlite::inspect(
             &dir.join("state.sqlite"),
             StrictPrivateDir,
             &dir.join("owner.lock"),
-            |db| {
-                read(StoreSnapshot::verified(
-                    db,
-                    TreasuryNetwork::Mainnet,
-                    expected,
-                )?)
-            },
+            |db| read(StoreSnapshot::verified(db, network, expected)?),
         )
     }
     fn open_owned<T>(
@@ -1239,7 +1241,13 @@ impl<'a> StoreSnapshot<'a> {
 }
 
 pub fn treasury_id(dir: &Path) -> Result<String> {
-    StoreSnapshot::open(dir, ExpectedIdentity::Unbound, |snapshot| Ok(snapshot.id))
+    treasury_id_on(dir, TreasuryNetwork::Mainnet)
+}
+
+pub(crate) fn treasury_id_on(dir: &Path, network: TreasuryNetwork) -> Result<String> {
+    StoreSnapshot::open_on(dir, network, ExpectedIdentity::Unbound, |snapshot| {
+        Ok(snapshot.id)
+    })
 }
 
 fn read_identity(db: &Connection, expected_network: TreasuryNetwork) -> Result<String> {
