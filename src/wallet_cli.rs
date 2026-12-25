@@ -1065,16 +1065,7 @@ async fn init(
         None
     };
     tracing::info!("wallet init: preparing state parent directory");
-    if let Some(parent) = state_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(parent)?;
-    }
+    crate::private_fs::create_parents(&state_dir)?;
     crate::treasury::Treasury::create(state_dir, key_file, birthday, seed).await
 }
 

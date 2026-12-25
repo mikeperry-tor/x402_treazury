@@ -119,6 +119,8 @@ x402_treazury wallet init --state-dir /private/state/treasury \
   SQLite can replace or delete these files. Keep keys separate from
   custom source registry paths and their sidecars. Both existing parent
   directories must allow opening for sync before initialization.
+  Initialization syncs each new parent entry before continuing. A failed
+  sync can leave empty directories behind.
   Initialization checks filesystem aliases in temporary private directories
   under the state and key parents. Existing keys still open under their
   original names.
@@ -269,6 +271,8 @@ x402_treazury wallet backup --config deployment.toml --destination secrets/backu
   file (saved as `key` in the backup directory), and journals into a new
   owner-only directory, fsyncs both database and key before atomically
   publishing `backup.json`, and refuses to overwrite an existing path.
+  The destination parent must open before creation. The command syncs
+  that parent after publication, including for a bare destination name.
 - **Restore:** Stop `serve`, point `state_dir` at the backup directory and
   `key_file` at its `key` file with the same treasury ID, and never run the
   original and restored copies at the same time.

@@ -28,6 +28,7 @@ unresolved rounds and review of exact commits and any fixups.
 | A1 | 1 and 4. Wallet creation and sync | - | Focused cases | Independent | Pending |
 | A2 | 2. Native authority | - | Focused cases | Independent | Pending |
 | A3 | 3. Direct request identity | - | Focused cases | Independent | Pending |
+| A4 | Backup and nested parent durability | - | Focused cases | Independent | Pending |
 | I | Integrate wallet changes | - | Cumulative | Independent | Pending |
 | B1 | 9. MCP wire validation | - | Focused cases | Independent | Pending |
 | B2 | 10. Registration isolation | - | Focused cases | Independent | Pending |
@@ -72,6 +73,10 @@ remote changes and the separate deferred plans out of scope.
   with encrypted terms. Share verified lookup between status and reservation.
   Test transposed references with no unrelated instructions or writes.
   Update [wallet rotation](../wallet-rotation.md).
+
+- A4. Review found missing syncs for bare backup destinations and new
+  state ancestors. Open containing directories before creation and sync
+  each new entry. Test nested paths, refusal and retry.
 
 ### B. Inputs and availability
 

@@ -170,6 +170,37 @@ pub fn directory(path: &Path) -> Result<File> {
     }
 }
 
+pub(crate) fn open_parent(path: &Path) -> Result<File> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    sync_directory_handle(parent)
+}
+
+pub(crate) fn create_parents(path: &Path) -> Result<()> {
+    let mut missing = Vec::new();
+    for parent in path.ancestors().skip(1) {
+        if parent.as_os_str().is_empty() || parent.try_exists()? {
+            break;
+        }
+        missing.push(parent);
+    }
+    for dir in missing.into_iter().rev() {
+        let parent = open_parent(dir)?;
+        if let Err(error) = create_dir(dir) {
+            let raced = error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists);
+            if !raced || !dir.is_dir() {
+                return Err(error);
+            }
+        }
+        parent.sync_all()?;
+    }
+    Ok(())
+}
+
 pub fn create_dir(path: &Path) -> Result<()> {
     #[cfg(target_os = "macos")]
     macos::create_dir(path)?;
