@@ -50,7 +50,6 @@ CLI walkthroughs.
 [Active plans](plans/) track unfinished work that spans multiple stages or
 requires explicit design decisions, including
 [artifact storage](plans/artifact_storage.md),
-[branch review remediation](plans/branch_review_remediation.md),
 [complexity analyzer update](plans/complexity_analyzer_update.md),
 [custom pricing adapters](plans/custom-pricing-adapters.md),
 [discovery improvements](plans/discovery_improvements.md),
