@@ -48,6 +48,7 @@ fn status(value: &Value) -> &'static str {
         Some("RESERVED") => "reserved",
         Some("DISPATCHING") => "dispatching",
         Some("COMPLETED") => "completed",
+        Some("RESPONSE_SAVED") => "response saved",
         Some("TRANSPORT_UNCERTAIN") => "transport uncertain",
         Some("SKIPPED_TARGET_REACHED") => "skipped: target reached",
         Some("NOT_EXECUTED" | "not_executed") => "not executed",
@@ -75,6 +76,7 @@ fn semantic_category(value: &Value) -> &'static str {
     match value.as_str() {
         Some("mcp_is_error") => "MCP error",
         Some("nested_is_error") => "nested JSON isError",
+        Some("ambiguous_provider_json") => "ambiguous provider JSON",
         Some("declared_assertions") => "declared assertions",
         Some("no_declared_provider_assertions") => "no declared provider assertions",
         Some("content_block_limit_1000_exceeded") => "1000-content-block limit exceeded",
@@ -94,13 +96,6 @@ fn semantic_category(value: &Value) -> &'static str {
     }
 }
 pub fn markdown(report: &Value) -> Result<String> {
-    if report["historical_registry"] == true {
-        ensure!(report["version"] == 1, "unsupported historical report version");
-        return Ok(format!("# Historical live integration registry\n\nRead-only ZEC-budget evidence; no new execution or USDC budget authority is granted.\n\nHistorical API ceiling: {}; historical source ceiling: {} zatoshis; reviewed job ceiling: {}; cases: {}.\n\nThe original private registry retains the detailed evidence unchanged.\n",
-            dollars(atomics(&report["historical_api_ceiling_atomic"])?),
-            atomics(&report["historical_source_ceiling_zatoshis"])?,
-            atomics(&report["new_job_ceiling"])?, atomics(&report["case_count"])?));
-    }
     ensure!(report["version"] == 2, "unsupported report version");
     let cases = report["cases"].as_array().context("report cases missing")?;
     ensure!(
@@ -136,7 +131,8 @@ pub fn markdown(report: &Value) -> Result<String> {
 
 fn render_provider_stages(out: &mut String, report: &Value) -> Result<()> {
     if let Some(summary) = report.get("summary") {
-        let view: crate::report_model::Report = serde_json::from_value(summary.clone())?;
+        let view: crate::report_model::Report =
+            x402_treazury::config_io::decode_json(summary)?;
         ensure!(view.version == 2, "unsupported summary version");
         ensure!(
             view.providers.len() <= 10000,
@@ -438,7 +434,7 @@ fn render_challenge_observations(out: &mut String, rows: &[Value]) -> Result<()>
                 Some("duplicate_headers") => "duplicate headers",
                 Some("header_limit_exceeded") => "header limit exceeded (65536 bytes)",
                 Some("offer_limit_exceeded") => "offer limit exceeded (128 offers)",
-                Some("malformed_header" | "malformed_offers") => "malformed",
+                Some("malformed_header" | "ambiguous_json" | "malformed_offers") => "malformed",
                 _ => "unknown (inspect private JSON)",
             };
             if label == "observed" {
@@ -511,45 +507,51 @@ fn render_catalog_stages(out: &mut String, report: &Value) -> Result<()> {
     Ok(())
 }
 
+fn help_retrieval_label(result: &Value) -> String {
+    match result["status"].as_str() {
+        Some("succeeded") => "succeeded".to_owned(),
+        Some("failed") => match result["failure_category"].as_str() {
+            Some("http_connect") => "connection failure".to_owned(),
+            Some("http_timeout") => "timeout".to_owned(),
+            Some("http_status") => result["http_status"]
+                .as_u64()
+                .filter(|code| (100..=999).contains(code))
+                .map(|code| format!("HTTP {code}"))
+                .unwrap_or_else(|| "HTTP error".to_owned()),
+            _ => "other failure".to_owned(),
+        },
+        _ => "not observed".to_owned(),
+    }
+}
+
 fn render_help_stages(out: &mut String, report: &Value, cases: &[Value]) -> Result<()> {
-    if let Some(rows) = report["help_stages"].as_array() {
-        out.push_str("\n| Help case | Assessment | Cache path | Retrieval | Required |\n| --- | --- | --- | --- | --- |\n");
-        for (index, case) in cases.iter().enumerate() {
-            if let Some(row) = rows.iter().find(|r| r["case"] == case["case"]) {
-                let cache = match row["cache"].as_str() {
-                    Some("fetch") => "fetch",
-                    Some("hit") => "hit",
-                    Some("shared") => "shared",
-                    _ => "not observed",
-                };
-                let retrieval = match row["result"]["status"].as_str() {
-                    Some("succeeded") => "succeeded",
-                    Some("failed") => match row["result"]["failure_category"].as_str() {
-                        Some("http_connect") => "connection failure",
-                        Some("http_timeout") => "timeout",
-                        Some("http_status") => "HTTP error",
-                        _ => "other failure",
-                    },
-                    _ => "not observed",
-                };
-                let retrieval = if retrieval == "HTTP error" {
-                    row["result"]["http_status"]
-                        .as_u64()
-                        .filter(|code| (100..=999).contains(code))
-                        .map(|code| format!("HTTP {code}"))
-                        .unwrap_or_else(|| retrieval.to_owned())
-                } else {
-                    retrieval.to_owned()
-                };
-                writeln!(
-                    out,
-                    "| {} | {} | {cache} | {retrieval} | {} |",
-                    index + 1,
-                    status(&row["status"]),
-                    if row["required"] == true { "yes" } else { "no" }
-                )?;
-            }
-        }
+    let Some(rows) = report["help_stages"].as_array() else {
+        return Ok(());
+    };
+    out.push_str("\n| Help case | Assessment | Cache path | Retrieval | Required |\n| --- | --- | --- | --- | --- |\n");
+    for (index, case) in cases.iter().enumerate() {
+        let Some(row) = rows.iter().find(|r| r["case"] == case["case"]) else {
+            continue;
+        };
+        let cache = row["cache"]
+            .as_str()
+            .filter(|kind| matches!(*kind, "fetch" | "hit" | "shared"))
+            .unwrap_or("not observed");
+        let retrieval = help_retrieval_label(&row["result"]);
+        writeln!(
+            out,
+            "| {} | {} | {cache} | {retrieval} | {} |",
+            index + 1,
+            status(&row["status"]),
+            if row["required"] == true { "yes" } else { "no" }
+        )?;
+    }
+    for row in rows.iter().filter(|r| r.get("case").is_none()) {
+        writeln!(
+            out,
+            "| section | {} | not observed | not observed | yes |",
+            status(&row["status"])
+        )?;
     }
     Ok(())
 }
@@ -713,6 +715,16 @@ mod tests {
             {"case":"secret-case","status":"passed","category":"declared_assertions","required":true}]);
         value["eligibility"] = json!({"status":"refused","run_unstarted":false,"execution_authorized":false,"reason":"secret-reason"});
         value
+    }
+
+    #[test]
+    fn ambiguous_provider_evidence_has_a_public_category() {
+        let mut report = complete_report();
+        report["provider_semantics"][1]["category"] = json!("ambiguous_provider_json");
+        report["provider_semantics"][1]["status"] = json!("invalid");
+        let text = markdown(&report).unwrap();
+        assert!(text.contains(semantic_category(&report["provider_semantics"][1]["category"])));
+        assert!(!text.contains("failed-case"));
     }
 
     #[test]

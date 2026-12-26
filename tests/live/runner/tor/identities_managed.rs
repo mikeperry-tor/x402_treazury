@@ -15,54 +15,10 @@ fn target(url: &str) -> Result<String> {
     let host = url
         .domain()
         .context("Tor identity target requires a remote hostname")?;
-    Ok(format!(
-        "{}:{}",
-        host,
-        url.port_or_known_default()
-            .context("endpoint port missing")?
-    )
-    .to_ascii_lowercase())
-}
-fn insert(
-    map: &mut Identities,
-    context: &NetworkContext,
-    label: String,
-    id: IsolationId,
-    kind: &str,
-    targets: BTreeSet<String>,
-    permitted: bool,
-) -> Result<()> {
-    let (user, password) = context.credentials(&id);
-    if let Some(existing) = map.get_mut(&label) {
-        ensure!(
-            existing.user == user && existing.password == password && existing.kind == kind,
-            "identity label changed"
-        );
-        existing.targets.extend(targets);
-        existing.permitted |= permitted;
-    } else {
-        ensure!(
-            !map.values()
-                .any(|v| v.user == user && v.password == password),
-            "credential alias across identity labels"
-        );
-        map.insert(
-            label,
-            Identity {
-                user,
-                password,
-                kind: kind.into(),
-                targets,
-                permitted,
-                required: false,
-                required_targets: BTreeSet::new(),
-            },
-        );
-    }
-    Ok(())
+    endpoint(host, &url)
 }
 fn infrastructure_discovery(
-    map: &mut Identities,
+    map: &mut IdentityMap,
     context: &NetworkContext,
     url: &str,
 ) -> Result<()> {
@@ -70,13 +26,13 @@ fn infrastructure_discovery(
     insert(
         map,
         context,
-        format!("discovery_{}", files::hash(&origin)),
+        IdentityKey::Discovery(origin.clone()),
         IsolationId::discovery(&origin)?,
-        "discovery",
         BTreeSet::from([target(url)?]),
         true,
     )
 }
+#[cfg(test)]
 pub fn managed_map(
     m: &Manifest,
     snapshot: &Value,
@@ -84,16 +40,17 @@ pub fn managed_map(
     lookup: impl Fn(&str) -> Option<String>,
     payments: &[Value],
 ) -> Result<Identities> {
-    managed_map_inner(m, snapshot, state, lookup, payments, true)
-}
-pub fn managed_map_frozen(
-    m: &Manifest,
-    snapshot: &Value,
-    state: &std::path::Path,
-    lookup: impl Fn(&str) -> Option<String>,
-    payments: &[Value],
-) -> Result<Identities> {
-    managed_map_inner(m, snapshot, state, lookup, payments, false)
+    managed_map_inner(
+        m,
+        snapshot,
+        &store::status(
+            state,
+            x402_treazury::rotation::store::ExpectedIdentity::MustMatch(&m.treasury_id),
+        )?,
+        lookup,
+        payments,
+        true,
+    )
 }
 fn validate_assignments(
     m: &Manifest,
@@ -123,7 +80,7 @@ fn validate_assignments(
 }
 
 fn infrastructure_targets(
-    map: &mut Identities,
+    map: &mut IdentityMap,
     context: &NetworkContext,
     config: &MetaConfig,
     treasury: &x402_treazury::rotation::config::TreasuryConfig,
@@ -152,13 +109,12 @@ fn infrastructure_targets(
     insert(
         map,
         context,
-        "treasury".into(),
+        IdentityKey::Treasury,
         IsolationId::treasury(treasury_id),
-        "treasury",
         BTreeSet::from([indexer, submission]),
         true,
     )?;
-    map.get_mut("treasury").unwrap().required = true;
+    map.get_mut(&IdentityKey::Treasury).unwrap().required = true;
     Ok(wallet_targets)
 }
 
@@ -186,15 +142,7 @@ fn add_provider_targets(
             if tool["help_url"].is_string() {
                 continue;
             }
-            let path = tool["path"].as_str().context("tool path missing")?;
-            let url = if path.starts_with("https://") || path.starts_with("http://") {
-                path
-            } else {
-                snapshot["sources"][source]["base_url"]
-                    .as_str()
-                    .context("source base URL missing")?
-            };
-            destinations.insert(target(url)?);
+            destinations.insert(target(tool_url(snapshot, tool)?)?);
         }
     }
     Ok(())
@@ -233,30 +181,19 @@ fn reviewed_payment_url<'a>(
         .iter()
         .find(|t| t["name"] == case.tool && t["source"] == case.source)
         .context("case tool missing")?;
-    let path = tool["path"].as_str().context("paid tool path missing")?;
-    let url = if path.starts_with("https://") || path.starts_with("http://") {
-        path
-    } else {
-        snapshot["sources"][&case.source]["base_url"]
-            .as_str()
-            .context("paid origin missing")?
-    };
-    Ok(url)
+    ensure!(tool["help_url"].is_null(), "payment names a help tool");
+    tool_url(snapshot, tool)
 }
 
-fn managed_map_inner(
+pub(super) fn managed_map_inner(
     m: &Manifest,
     snapshot: &Value,
-    state: &std::path::Path,
+    status: &store::Status,
     lookup: impl Fn(&str) -> Option<String>,
     payments: &[Value],
     fetched: bool,
 ) -> Result<Identities> {
     let mut map = discovery_catalogs(m, snapshot, fetched)?;
-    let status = x402_treazury::rotation::store::status(
-        state,
-        x402_treazury::rotation::store::ExpectedIdentity::Unbound,
-    )?;
     ensure!(
         status.treasury_id == m.treasury_id,
         "identity export treasury mismatch"
@@ -264,7 +201,7 @@ fn managed_map_inner(
     // This is the actual execution config, not `config show` inspection JSON.
     // Resolve named/generated wallets through production assignment and check
     // the stored inventory against that resolution before granting any identity.
-    let config: MetaConfig = serde_json::from_value(snapshot["deployment"].clone())?;
+    let config: MetaConfig = x402_treazury::config_io::decode_json(&snapshot["deployment"])?;
     let resolution = assignment::resolve(&config)?;
     let context = NetworkContext::new(config.network.clone())?;
     let treasury = config
@@ -287,7 +224,7 @@ fn managed_map_inner(
         &status.treasury_id,
         &lookup,
     )?;
-    for pool in status.pools {
+    for pool in &status.pools {
         let declared = resolution
             .wallets
             .get(&pool.name)
@@ -306,14 +243,13 @@ fn managed_map_inner(
                 &pool.name,
             )?;
         }
-        for wallet in pool.addresses {
-            let label = format!("evm_{}_{}", pool.name, wallet.id);
+        for wallet in &pool.addresses {
+            let label = IdentityKey::Evm(pool.name.clone(), wallet.id.clone());
             insert(
                 &mut map,
                 &context,
                 label.clone(),
                 IsolationId::evm(&wallet.address)?,
-                "evm",
                 destinations.clone(),
                 declared,
             )?;
@@ -334,12 +270,13 @@ fn managed_map_inner(
         }
     }
     ensure!(
-        payments.iter().all(|p| map.keys().any(|label| p["wallet"]
-            .as_str()
-            .is_some_and(|id| label.ends_with(&format!("_{id}"))))),
+        payments.iter().all(|p| status
+            .pools
+            .iter()
+            .any(|pool| pool.addresses.iter().any(|wallet| p["wallet"] == wallet.id))),
         "payment wallet absent from final identity export"
     );
-    Ok(map)
+    export(map)
 }
 
 #[cfg(test)]
@@ -349,7 +286,7 @@ mod tests {
     #[test]
     fn near_catalog_discovery_is_distinct_and_destination_constrained() {
         let context = NetworkContext::new(NetworkPolicy::default()).unwrap();
-        let mut map = Identities::new();
+        let mut map = IdentityMap::new();
         let origin = x402_treazury::rotation::near::ORIGIN;
         infrastructure_discovery(&mut map, &context, origin).unwrap();
         infrastructure_discovery(&mut map, &context, &format!("{origin}/v0/tokens")).unwrap();
@@ -474,7 +411,10 @@ mod tests {
             managed_map_inner(
                 &self.manifest,
                 &self.snapshot,
-                &self.state,
+                &store::status(
+                    &self.state,
+                    x402_treazury::rotation::store::ExpectedIdentity::Unbound,
+                )?,
                 Self::lookup,
                 payments,
                 fetched,
@@ -483,14 +423,97 @@ mod tests {
     }
 
     #[test]
+    fn identity_collision_rules_hold_for_both_modes() {
+        let f = Fixture::new();
+        let mut status = store::status(&f.state, store::ExpectedIdentity::Unbound).unwrap();
+        let mut snapshot = f.snapshot.clone();
+        snapshot["deployment"]["funding"] = Value::Null;
+        let maps = |s: &store::Status| {
+            [
+                unsigned_map_catalogs(&f.manifest, &snapshot, s, false),
+                managed_map_inner(&f.manifest, &f.snapshot, s, Fixture::lookup, &[], false),
+            ]
+        };
+        let wallet = status.pools[0].addresses[0].clone();
+        let original = maps(&status);
+        status.pools[0].addresses.push(wallet.clone());
+        for (expected, actual) in original.into_iter().zip(maps(&status)) {
+            assert_eq!(
+                serde_json::to_value(expected.unwrap()).unwrap(),
+                serde_json::to_value(actual.unwrap()).unwrap()
+            );
+        }
+        status.pools[0]
+            .addresses
+            .last_mut()
+            .unwrap()
+            .id
+            .push_str("_alias");
+        for result in maps(&status) {
+            assert!(result.is_err());
+        }
+        let changed = status.pools[0].addresses.last_mut().unwrap();
+        changed.id = wallet.id;
+        changed.address = format!("0x{:040x}", 789);
+        for result in maps(&status) {
+            assert!(result.is_err());
+        }
+    }
+    #[test]
+    fn lonestar_payment_requires_the_rates_host_and_keeps_the_gateway_for_discovery() {
+        let mut f = Fixture::new();
+        use_lonestar_rates(&mut f.manifest, &mut f.snapshot);
+        let map = for_interval(
+            &f.manifest,
+            &f.snapshot,
+            &f.state,
+            Fixture::lookup,
+            std::slice::from_ref(&f.payment),
+            false,
+        )
+        .unwrap();
+        let id = f.payment["wallet"].as_str().unwrap();
+        let payer = &map[&format!("evm_pool_{id}")];
+        let gateway = &map[&format!("discovery_{}", files::hash("https://lonestaroracle.xyz"))];
+        assert!(!gateway.required && gateway.targets.contains("lonestaroracle.xyz:443"));
+        assert!(!payer.targets.contains("lonestaroracle.xyz:443"));
+        assert!(payer.targets.contains("rates.lonestaroracle.xyz:443"));
+        assert_eq!(
+            payer.required_targets,
+            BTreeSet::from(["rates.lonestaroracle.xyz:443".into()])
+        );
+        let treasury = &map["treasury"];
+        let streams = |destination: &str| {
+            vec![
+                format!(
+                    "650 STREAM 1 NEW 0 indexer.invalid:443 SOCKS_USERNAME=\"{}\" SOCKS_PASSWORD=\"{}\"",
+                    treasury.user, treasury.password
+                ),
+                "650 STREAM 1 SUCCEEDED 1 192.0.2.1:443".into(),
+                format!(
+                    "650 STREAM 2 NEW 0 {destination} SOCKS_USERNAME=\"{}\" SOCKS_PASSWORD=\"{}\"",
+                    payer.user, payer.password
+                ),
+                "650 STREAM 2 SUCCEEDED 2 192.0.2.2:443".into(),
+            ]
+        };
+        crate::tor::audit::verify(&map, &streams("rates.lonestaroracle.xyz:443")).unwrap();
+        for host in ["lonestaroracle.xyz:443", "base.invalid:443"] {
+            assert!(crate::tor::audit::verify(&map, &streams(host)).is_err());
+        }
+    }
+
+    #[test]
     fn managed_mapping_preserves_exact_destinations_and_historical_prohibition() {
         let f = Fixture::new();
-        let before =
-            serde_json::to_value(x402_treazury::rotation::store::status(
+        let before = serde_json::to_value(
+            x402_treazury::rotation::store::status(
                 &f.state,
                 x402_treazury::rotation::store::ExpectedIdentity::Unbound,
-            ).unwrap())
-                .unwrap();
+            )
+            .unwrap(),
+        )
+        .unwrap();
         let context = NetworkContext::new(NetworkPolicy::default()).unwrap();
         for fetched in [false, true] {
             let map = f
@@ -541,11 +564,14 @@ mod tests {
             assert!(!entry.required && entry.required_targets.is_empty());
         }
         assert_eq!(
-            serde_json::to_value(x402_treazury::rotation::store::status(
-                &f.state,
-                x402_treazury::rotation::store::ExpectedIdentity::Unbound,
-            ).unwrap())
-                .unwrap(),
+            serde_json::to_value(
+                x402_treazury::rotation::store::status(
+                    &f.state,
+                    x402_treazury::rotation::store::ExpectedIdentity::Unbound
+                )
+                .unwrap()
+            )
+            .unwrap(),
             before
         );
     }
@@ -568,6 +594,11 @@ mod tests {
             ("case", json!("missing"), "payment case missing"),
             (
                 "wallet",
+                json!(format!("pool_{}", f.payment["wallet"].as_str().unwrap())),
+                "payment wallet absent from final identity export",
+            ),
+            (
+                "wallet",
                 json!("missing"),
                 "payment wallet absent from final identity export",
             ),
@@ -586,7 +617,11 @@ mod tests {
             let error = managed_map_inner(
                 m,
                 snapshot,
-                &f.state,
+                &store::status(
+                    &f.state,
+                    x402_treazury::rotation::store::ExpectedIdentity::Unbound,
+                )
+                .unwrap(),
                 Fixture::lookup,
                 std::slice::from_ref(&f.payment),
                 false,
@@ -630,7 +665,8 @@ mod tests {
         snapshot["deployment"]["wallets"]["static_payer"] = json!({
             "mode":"static","private_key_env":"UNUSED","max_api_payment_usdc":"0.02"});
         snapshot["deployment"]["sources"]["api"]["wallet"] = json!("static_payer");
-        let config: MetaConfig = serde_json::from_value(snapshot["deployment"].clone()).unwrap();
+        let config: MetaConfig =
+            x402_treazury::config_io::decode_json(&snapshot["deployment"]).unwrap();
         snapshot["inventory"][0]["wallet_bindings"] =
             serde_json::to_value(assignment::resolve(&config).unwrap().bindings["main"].clone())
                 .unwrap();
@@ -647,9 +683,10 @@ mod tests {
             "selected managed pool missing from resolved execution config",
         );
         let status = x402_treazury::rotation::store::status(
-                &f.state,
-                x402_treazury::rotation::store::ExpectedIdentity::Unbound,
-            ).unwrap();
+            &f.state,
+            x402_treazury::rotation::store::ExpectedIdentity::Unbound,
+        )
+        .unwrap();
         let historical = status
             .pools
             .iter()

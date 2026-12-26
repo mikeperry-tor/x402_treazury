@@ -3,16 +3,14 @@
 //! dispatched case, once, and append its application observations.
 pub use crate::strict_json::provider_json;
 mod balance;
-pub(crate) use balance::{conservative_balance, observed_balance};
+pub use balance::conservative_balance;
+pub(crate) use balance::observed_balance;
 mod observation;
 pub(crate) use observation::pool_observation;
-pub mod lifecycle;
-mod lifecycle_estimate;
-pub use balance::validate_admission_balance;
-pub use lifecycle_estimate::depletion_estimate;
 pub mod budget;
 mod debit;
 pub mod funding;
+pub mod lifecycle;
 pub use debit::{receipt_expectation, reconcile_debit};
 mod payment;
 #[cfg(test)]
@@ -37,13 +35,12 @@ use std::{
 pub const LIMIT: usize = 16 * 1024 * 1024;
 static ACTIVE: OnceLock<Session> = OnceLock::new();
 
-pub mod archive;
+mod archive;
 pub mod contract;
 
 pub const REGISTRY_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub mod events;
-pub mod records;
 pub mod state;
 pub(crate) fn inputs() -> Option<&'static contract::QualificationInputs> {
     ACTIVE.get().map(|session| &session.inputs)

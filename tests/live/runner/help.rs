@@ -1,8 +1,15 @@
 //! Help retrieval/cache evidence, independent of outer MCP success.
+use crate::events::QualificationEvent as Event;
 use crate::manifest::Manifest;
+use crate::registry::{
+    decisions::{Assessment, Check, Status},
+    projection::CurrentEvent,
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+#[cfg(test)]
+use serde_json::Value;
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -12,69 +19,64 @@ pub enum ExpectedCache {
     Shared,
 }
 
-pub fn report(m: &Manifest, r: &Value) -> Result<Value> {
+pub(crate) fn assess(
+    m: &Manifest,
+    events: &[CurrentEvent],
+    claim_count: Option<usize>,
+) -> Result<Vec<Check>> {
     let cases: BTreeMap<_, _> = m.cases.iter().map(|c| (c.id.as_str(), c)).collect();
     let mut claims = BTreeMap::new();
     let mut closed = BTreeSet::new();
     let mut starts = BTreeMap::new();
     let mut ends = BTreeMap::new();
-    for event in r["runtime_events"]
-        .as_array()
-        .context("help runtime events missing")?
-    {
-        let e = &event["detail"];
-        match event["kind"].as_str() {
-            Some("application_claim") => {
-                let id = e["case"].as_str().context("help claim identity missing")?;
-                ensure!(claims.insert(id, e).is_none(), "duplicate help claim");
-            }
-            Some("application_finished") => {
-                closed.insert(
-                    e["case"]
-                        .as_str()
-                        .context("help completion identity missing")?,
+    for record in events {
+        match &record.detail {
+            Event::ApplicationClaim(e) => {
+                ensure!(
+                    claims.insert(e.case.as_str(), e.as_ref()).is_none(),
+                    "duplicate help claim"
                 );
             }
-            Some("application_help") => {
-                let id = e["case"].as_str().context("help case missing")?;
+            Event::ApplicationFinished(e) => {
+                closed.insert(e.case.as_str());
+            }
+            Event::ApplicationHelp(e) => {
+                let id = e.case.as_str();
                 ensure!(cases.contains_key(id), "unknown help case");
                 let claim = claims.get(id).context("help observation before claim")?;
                 ensure!(
-                    !closed.contains(id) && claim["session"] == e["session"],
+                    !closed.contains(id) && claim.session == e.session,
                     "help event outside claimed session/interval"
                 );
-                let at = e["observed_micros"]
-                    .as_u64()
-                    .context("help event time missing")?;
+                let at = e.observed_micros;
                 ensure!(
-                    claim["started_micros"].as_u64().is_some_and(|t| t <= at),
+                    claim.started_micros <= at,
                     "help observation precedes claim time"
                 );
-                match e["result"]["status"].as_str() {
+                match e.result["status"].as_str() {
                     Some("started") => {
                         ensure!(
-                            e["cache"].is_null() && starts.insert(id, e).is_none(),
+                            e.cache.is_none() && starts.insert(id, e.as_ref()).is_none(),
                             "invalid/duplicate help start"
                         );
                     }
                     Some("succeeded" | "failed") => {
                         let start = starts.get(id).context("help result lacks start")?;
                         ensure!(
-                            start["observed_micros"].as_u64().is_some_and(|t| t <= at)
-                                && ends.insert(id, e).is_none(),
+                            start.observed_micros <= at && ends.insert(id, e.as_ref()).is_none(),
                             "invalid/duplicate help completion"
                         );
                         ensure!(
-                            matches!(e["cache"].as_str(), Some("fetch" | "hit" | "shared")),
+                            matches!(e.cache.as_deref(), Some("fetch" | "hit" | "shared")),
                             "invalid help cache outcome"
                         );
-                        if e["result"]["status"] == "succeeded" {
-                            ensure!(e["result"]["bytes"].as_u64().is_some(), "help size missing");
+                        if e.result["status"] == "succeeded" {
+                            ensure!(e.result["bytes"].as_u64().is_some(), "help size missing");
                         } else {
                             ensure!(
-                                e["cache"] == "fetch"
+                                e.cache.as_deref() == Some("fetch")
                                     && matches!(
-                                        e["result"]["failure_category"].as_str(),
+                                        e.result["failure_category"].as_str(),
                                         Some(
                                             "http_connect"
                                                 | "http_timeout"
@@ -85,8 +87,8 @@ pub fn report(m: &Manifest, r: &Value) -> Result<Value> {
                                 "invalid help failure outcome"
                             );
                             ensure!(
-                                e["result"]["http_status"].is_null()
-                                    || e["result"]["http_status"]
+                                e.result["http_status"].is_null()
+                                    || e.result["http_status"]
                                         .as_u64()
                                         .is_some_and(|code| (100..=999).contains(&code)),
                                 "invalid help HTTP status code"
@@ -99,41 +101,61 @@ pub fn report(m: &Manifest, r: &Value) -> Result<Value> {
             _ => (),
         }
     }
-    let valid = r["application_evidence"]["claims"].as_u64() == Some(claims.len() as u64);
-    let rows:Vec<_>=m.cases.iter().filter(|c|c.help_cache.is_some() || starts.contains_key(c.id.as_str())).map(|c| {
-        let end=ends.get(c.id.as_str());
-        let expected=c.help_cache.map(|v|serde_json::to_value(v).expect("enum"));
-        let status=match end.filter(|_|valid) {
-            None=>"incomplete",
-            Some(end) if end["result"]["status"]=="failed" || expected.as_ref().is_some_and(|v|*v!=end["cache"])=>"failed",
-            Some(_)=>"passed",
-        };
-        json!({"case":c.id,"required":expected.is_some(),"expected_cache":expected,"status":status,
-            "cache":end.filter(|_|valid).map(|e|e["cache"].clone()),
-            "result":end.filter(|_|valid).map(|e|e["result"].clone()),
-            "meaning":"Application cache-path observation, not proof of Tor stream isolation or same-channel reuse."})
-    }).collect();
-    Ok(json!(rows))
-}
-pub fn qualification(r: &Value, selected: Option<&[String]>) -> Result<(bool, bool)> {
-    let rows = r["help_stages"]
-        .as_array()
-        .context("help stage report missing")?;
-    let required: Vec<_> = rows
+    let valid = claim_count == Some(claims.len());
+    let rows: Vec<_> = m
+        .cases
         .iter()
-        .filter(|r| {
-            r["required"] == true
-                && selected.is_none_or(|ids| ids.iter().any(|id| r["case"] == *id))
+        .filter(|c| c.help_cache.is_some() || starts.contains_key(c.id.as_str()))
+        .map(|c| {
+            let end = ends.get(c.id.as_str()).copied();
+            let expected = c.help_cache.map(|v| serde_json::to_value(v).expect("enum"));
+            let cache_val = end.and_then(|e| e.cache.as_deref()).map(|s| json!(s));
+            let status = match end.filter(|_| valid) {
+                None => Status::Incomplete,
+                Some(end)
+                    if end.result["status"] == "failed"
+                        || expected.as_ref().is_some_and(|v| Some(v) != cache_val.as_ref()) =>
+                {
+                    Status::Failed
+                }
+                Some(_) => Status::Passed,
+            };
+            Check {
+                case: c.id.clone(),
+                required: expected.is_some(),
+                assessment: Assessment::new(
+                    status,
+                    json!({"expected_cache":expected,
+                        "cache":end.filter(|_|valid).map(|e| json!(e.cache)),
+                        "result":end.filter(|_|valid).map(|e| e.result.clone()),
+                        "meaning":"Application cache-path observation, not proof of Tor stream isolation or same-channel reuse."}),
+                ),
+            }
         })
         .collect();
-    Ok((
-        required
-            .iter()
-            .all(|r| matches!(r["status"].as_str(), Some("passed" | "failed"))),
-        required.iter().all(|r| r["status"] == "passed"),
-    ))
+    Ok(rows)
 }
-
+#[cfg(test)]
+fn report(m: &Manifest, r: &Value) -> Result<Value> {
+    let raw = r["runtime_events"]
+        .as_array()
+        .context("help runtime events missing")?;
+    let events = CurrentEvent::from_values(raw)?;
+    Ok(serde_json::to_value(assess(
+        m,
+        &events,
+        r["application_evidence"]["claims"]
+            .as_u64()
+            .map(|n| n as usize),
+    )?)?)
+}
+#[cfg(test)]
+fn qualification(r: &Value, selected: Option<&[String]>) -> Result<(bool, bool)> {
+    let checks = crate::registry::decisions::Scenarios::fixture(
+        &json!({"provider_semantics":[],"help_stages":r["help_stages"]}),
+    )?;
+    Ok(checks.qualification(selected))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,7 +163,7 @@ mod tests {
         let mut m = crate::tests::manifest();
         m.cases[0].help_cache = Some(ExpectedCache::Hit);
         let r = json!({"application_evidence":{"claims":1},"runtime_events":[
-            {"kind":"application_claim","detail":{"case":"call","session":"s","started_micros":1}},
+            {"kind":"application_claim","detail":{"case":"call","session":"s","server":"main","source":"api","tool":"api_read","mode":"unsigned","started_micros":1}},
             {"kind":"application_help","detail":{"case":"call","session":"s","observed_micros":2,"cache":null,"result":{"status":"started"}}},
             {"kind":"application_help","detail":{"case":"call","session":"s","observed_micros":3,"cache":"hit","result":{"status":"succeeded","bytes":100}}}]});
         (m, r)

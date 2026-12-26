@@ -1,8 +1,7 @@
 fn planner_error(m: &Manifest, cfg: &Value) -> String {
-    planner::build(m, cfg)
-        .err()
-        .expect("invalid fixture accepted")
-        .to_string()
+    let error = planner::build(m, cfg).err().expect("invalid fixture accepted");
+    assert!(!format!("{error:?}").contains("PRIVATE_VALUE"));
+    error.to_string()
 }
 fn planner_add_case(m: &mut Manifest, id: &str) {
     let mut case = m.cases[0].clone();
@@ -94,7 +93,9 @@ fn planner_scenario(kind: &str) -> (Manifest, Value, u64, u32) {
                 m.phases.push(phase);
                 m.network.tor_mode = TorMode::Owned;
                 m.network.tor_binary = Some("synthetic-tor".into());
-                cfg["network"] = json!({"mode":"tor"});
+                m.network.require_isolation_evidence = true;
+                m.network.confinement = Confinement::MacosSandbox;
+                cfg["network"] = json!({"mode":"tor","socks_endpoint":"127.0.0.1:9050"});
             }
         }
         _ => panic!("unknown fixture"),
@@ -126,7 +127,7 @@ fn planner_expected(
         "prerequisites":[
             "prepare must pin binaries/config/catalogs and validate selected tool schemas and arguments",
             "registry authorization and immutable treasury baseline required before execution",
-            "reviewed startup inventory required; treasury-only bootstrap waits for enabled reserve claims, while every payment needs eligible single-wallet capacity after liabilities and fresh canonical evidence",
+            "review startup inventory before execution. Treasury-only bootstrap waits for enabled reserve claims. Balance estimates guide payer selection. Paid success requires a verified debit after the call.",
             "the running total test budget bounds API payment authorizations; funding uses reviewed job counts and reserve sizes, current spendable ZEC and SDK-calculated transaction fees",
             "all declared pools must be preserved; unused pools receive no new allocation authority"],
         "case_bindings":bindings,"expanded_phases":phases,"declared_managed_pools":if unsigned {json!([])}else{json!(["pool","unused"])},
@@ -180,15 +181,15 @@ fn planner_deployment_validation_preserves_exact_first_failures() {
     let cfg = config();
     let cases = [
         (
-            "/servers",
-            json!({"main":{"auth":false}}),
+            "/servers/main/auth",
+            json!(false),
             "live qualification requires authenticated listeners",
         ),
-        ("/resolved_wallets", Value::Null, "resolved wallets missing"),
+        ("/resolved_wallets", Value::Null, "invalid JSON"),
         (
             "/resolved_wallets/pool/mode",
             json!("static"),
-            "unknown managed pool pool",
+            "qualification cannot mix static and managed profiles. Keyless deployments require no managed wallets",
         ),
         (
             "/treasury/id",
@@ -198,7 +199,7 @@ fn planner_deployment_validation_preserves_exact_first_failures() {
         (
             "/funding/confidentiality",
             json!("private"),
-            "initial runner supports public swaps only",
+            "managed qualification requires public swaps",
         ),
         (
             "/network/mode",
@@ -208,11 +209,8 @@ fn planner_deployment_validation_preserves_exact_first_failures() {
     ];
     for (pointer, value, error) in cases {
         let mut c = cfg.clone();
-        if pointer == "/servers" {
-            c["servers"] = value;
-        } else {
-            *c.pointer_mut(pointer).unwrap() = value;
-        }
+        c["servers"]["main"]["auth"] = json!(true);
+        *c.pointer_mut(pointer).unwrap() = value;
         c["wallet_bindings"] = Value::Null;
         assert_eq!(planner_error(&base, &c), error);
     }
@@ -222,23 +220,14 @@ fn planner_deployment_validation_preserves_exact_first_failures() {
         planner_error(&invalid, &Value::Null),
         "unsupported version or invalid run/authorization identifier"
     );
-    let m = base.clone();
-    let c = json!({"servers":{"main":{"auth":false}}});
-    assert_eq!(
-        planner_error(&m, &c),
-        "live qualification requires authenticated listeners"
-    );
-    for auth in [Value::Null, json!("false"), json!(0), json!(true)] {
+    for auth in [Value::Null, json!("false"), json!(0)] {
         let mut c = cfg.clone();
-        c["servers"] = json!({"main":{"auth":auth}});
-        assert_eq!(
-            serde_json::to_value(planner::build(&base, &c).unwrap()).unwrap(),
-            planner_expected(&base, &c, 20000, 40000, 0, 0)
-        );
+        c["servers"]["main"]["auth"] = auth;
+        assert_eq!(planner_error(&base, &c), "invalid JSON");
     }
 }
 #[test]
-fn planner_case_bindings_cap_fallback_and_reservation_boundaries() {
+fn planner_case_bindings_require_current_cap_and_reservation_boundaries() {
     let m = manifest();
     let mut cfg = config();
     cfg["resolved_wallets"]["pool"]
@@ -246,6 +235,15 @@ fn planner_case_bindings_cap_fallback_and_reservation_boundaries() {
         .unwrap()
         .remove("max_api_payment_usdc");
     cfg["resolved_wallets"]["pool"]["max_price_usd"] = json!("0.02");
+    assert_eq!(planner_error(&m,&cfg),"wallet cap missing");
+    cfg["resolved_wallets"]["pool"]["max_api_payment_usdc"] = json!("0.000000");
+    assert!(planner::build(&m, &cfg).is_err());
+    let (unsigned, _, _, _) = planner_scenario("unsigned");
+    assert!(planner::build(&unsigned, &cfg).is_err());
+    cfg["resolved_wallets"]["unused"]["max_api_payment_usdc"] = json!("0");
+    cfg["resolved_wallets"]["pool"]["max_api_payment_usdc"] = json!("0.000001");
+    planner::build(&m, &cfg).unwrap();
+    cfg["resolved_wallets"]["pool"]["max_api_payment_usdc"] = json!("0.02");
     let mut equality = m.clone();
     equality.limits.total_test_budget_usdc = "0.02".into();
     assert_eq!(
@@ -273,7 +271,8 @@ fn planner_case_bindings_cap_fallback_and_reservation_boundaries() {
     );
     let (unsigned, mut c, _, _) = planner_scenario("unsigned");
     c["resolved_wallets"] = json!({"pool":{"mode":"unrecognized","max_api_payment_usdc":null}});
-    // Unsigned bindings bypass paid profile-mode and cap validation.
+    assert!(planner::build(&unsigned, &c).is_err());
+    c["resolved_wallets"]["pool"]["mode"] = json!("static");
     assert_eq!(
         serde_json::to_value(planner::build(&unsigned, &c).unwrap()).unwrap(),
         planner_expected(&unsigned, &c, 0, 40000, 0, 0)
@@ -287,18 +286,18 @@ fn planner_phase_state_and_scenario_errors_keep_order() {
         let mut m = manifest();
         m.phases[0].depends_on = vec!["later".into(), "later".into()];
         m.phases[0].cases.clear();
-        rows.push((m, "invalid/duplicate dependency: later"));
+        rows.push((m, "invalid/duplicate dependency"));
         let mut m = manifest();
         m.phases[0].depends_on = vec!["later".into()];
         m.phases[0].pools.clear();
         rows.push((
             m,
-            "phase smoke dependency later must precede it (no cycles/forward dependencies)",
+            "phase smoke dependency must precede it (no cycles/forward dependencies)",
         ));
         let mut m = manifest();
         m.phases[0].pools.push("pool".into());
         m.phases[0].cases.clear();
-        rows.push((m, "invalid/duplicate phase pool: pool"));
+        rows.push((m, "invalid/duplicate phase pool"));
         let mut m = manifest();
         m.phases[0].cases.clear();
         m.phases[0].pools = vec!["absent".into()];
@@ -306,14 +305,14 @@ fn planner_phase_state_and_scenario_errors_keep_order() {
         let mut m = manifest();
         m.phases[0].pools = vec!["unused".into()];
         m.phases[0].window = "missing".into();
-        rows.push((m, "phase smoke references unselected pool unused"));
+        rows.push((m, "phase smoke references unselected pool"));
         let mut m = manifest();
         m.phases[0].window = "missing".into();
-        m.phases[0].cases = vec!["unknown".into()];
+        m.phases[0].cases = vec!["https://example.invalid/PRIVATE_VALUE".into()];
         rows.push((m, "phase has unknown window"));
         let mut m = manifest();
-        m.phases[0].cases = vec!["unknown".into()];
-        rows.push((m, "unknown phase case unknown"));
+        m.phases[0].cases = vec!["https://example.invalid/PRIVATE_VALUE".into()];
+        rows.push((m, "unknown phase case"));
         let mut m = manifest();
         m.phases[0].cases.push("call".into());
         rows.push((
@@ -343,12 +342,12 @@ fn planner_phase_state_and_scenario_errors_keep_order() {
             "batch size exceeds concurrency or is below two",
         ),
         (
-            vec![vec!["call".into(), "unknown".into()]],
-            "batch contains unknown or repeated case unknown",
+            vec![vec!["call".into(), "https://example.invalid/PRIVATE_VALUE".into()]],
+            "batch contains unknown or repeated case",
         ),
         (
             vec![vec!["call".into(), "call".into()]],
-            "batch contains unknown or repeated case call",
+            "batch contains unknown or repeated case",
         ),
     ] {
         let mut m = base.clone();
@@ -375,6 +374,19 @@ fn planner_phase_state_and_scenario_errors_keep_order() {
         "lifecycle requires paid cases, pools and exactly two refill slots"
     );
 }
+#[test]
+fn planner_requires_a_positive_run_budget_only_for_paid_cases() {
+    let (mut paid, config, _, _) = planner_scenario("smoke");
+    paid.limits.total_test_budget_usdc = "0.00".into();
+    assert!(planner::build(&paid, &config).is_err());
+    paid.limits.total_test_budget_usdc = "0.000001".into();
+    planner::build(&paid, &config).unwrap();
+
+    let (mut unsigned, config, _, _) = planner_scenario("unsigned");
+    unsigned.limits.total_test_budget_usdc = "0".into();
+    planner::build(&unsigned, &config).unwrap();
+}
+
 #[test]
 fn planner_allocation_final_guards_and_sum_overflow_remain_distinct() {
     let cfg = config();
@@ -436,13 +448,15 @@ fn planner_scenario_specific_guards_preserve_ordered_rejections() {
     let mut m = outage.clone();
     m.network.tor_mode = TorMode::External;
     m.network.tor_binary = None;
+    m.network.confinement = Confinement::None;
+    m.network.require_isolation_evidence = false;
     assert_eq!(
-        planner_error(&m, &c),
-        "Tor outage requires a separate keyless deployment with no managed wallets or automatic funding"
+        planner_error(&outage, &c),
+        "qualification cannot mix static and managed profiles. Keyless deployments require no managed wallets"
     );
     assert_eq!(
         planner_error(&m, &cfg),
-        "Tor outage requires owned Tor and unsigned cases"
+        "Tor outage requires owned Tor and a separate keyless deployment with no managed wallets"
     );
     let mut m = outage.clone();
     m.phases[1].cases.reverse();
@@ -459,7 +473,7 @@ fn planner_scenario_specific_guards_preserve_ordered_rejections() {
     );
     let mut m = outage.clone();
     if let Scenario::TorOutage { warm_case, .. } = &mut m.phases[1].scenario {
-        *warm_case = "unknown".into();
+        *warm_case = "https://example.invalid/PRIVATE_VALUE".into();
     }
     assert_eq!(planner_error(&m, &cfg), "outage warm case missing");
     let mut m = outage.clone();

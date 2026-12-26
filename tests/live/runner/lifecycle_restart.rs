@@ -1,12 +1,12 @@
 //! Durable checkpoint/identity checks. These do not prove that a process restarted.
 //! The supervisor must separately authenticate sessions and successful drained exit.
-use super::{CurrentJob, index, parse_job, snapshot};
-use crate::{
+use super::{CurrentJob, index, lifecycle_job_status, parse_job, snapshot};
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use x402_treazury::{
     qualification::state::{LifecycleJob, LifecycleSnapshot, SourceOperation},
     rotation::store::{PoolStatus, ReserveClaimStatus},
 };
-use anyhow::{Context, Result, ensure};
-use serde_json::{Value, json};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Checkpoint {
@@ -47,7 +47,7 @@ fn selected<'a>(state: &'a LifecycleSnapshot, pool: &str, job: &str) -> Result<S
         job.pool_id == pool.id,
         "restart job belongs to another pool"
     );
-    let status = job.status()?;
+    let status = lifecycle_job_status(job)?;
     let wallets = index(&pool.addresses, |w| &w.id)?;
     let wallet = wallets
         .get(job.wallet_id.as_str())

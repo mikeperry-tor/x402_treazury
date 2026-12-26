@@ -28,7 +28,7 @@ pub(crate) fn parse_atomic(text: &str) -> Result<U256> {
     Ok(U256::from_str_radix(text, 10)?)
 }
 
-pub(crate) fn conservative_balance(evidence: &Value) -> Result<U256> {
+pub fn conservative_balance(evidence: &Value) -> Result<U256> {
     let amount = |field: &str| -> Result<U256> {
         parse_atomic(evidence[field].as_str().context("balance amount missing")?)
     };
@@ -62,7 +62,8 @@ pub(crate) fn conservative_balance(evidence: &Value) -> Result<U256> {
     Ok(conservative)
 }
 
-pub fn validate_admission_balance(payment: &Value) -> Result<()> {
+#[cfg(test)]
+fn validate_admission_balance(payment: &Value) -> Result<()> {
     let slot = payment
         .get("reserve_slot")
         .context("admission reserve slot missing")?;

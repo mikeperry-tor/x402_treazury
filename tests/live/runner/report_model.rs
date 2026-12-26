@@ -42,6 +42,7 @@ fn state(value: &Value) -> State {
             | "RESERVED"
             | "DISPATCHING"
             | "TRANSPORT_UNCERTAIN"
+            | "RESPONSE_SAVED"
             | "manual_review_required"
             | "invalid"
             | "invalid_or_incomplete",
@@ -164,6 +165,10 @@ fn case_observations(
     semantics: &[Value],
     proofs: &Value,
 ) -> Result<(Vec<Observation>, Vec<CaseOutcome>)> {
+    let help_rows = rows(r, "help_stages")?;
+    let help_degraded = help_rows
+        .iter()
+        .any(|h| h.get("case").is_none() && h["status"] == "invalid");
     let mut help = Vec::new();
     let mut outcomes = Vec::new();
     for case in m.cases.iter().filter(|c| c.source == source) {
@@ -171,10 +176,7 @@ fn case_observations(
             .get(case.id.as_str())
             .context("manifest case missing from report")?;
         let execution = state(&row["execution"]);
-        if let Some(h) = rows(r, "help_stages")?
-            .iter()
-            .find(|h| h["case"] == case.id)
-        {
+        if let Some(h) = help_rows.iter().find(|h| h["case"] == case.id) {
             let mut observed =
                 observation(case.id.clone(), &h["status"], &h["result"]["http_status"])?;
             if execution == State::NotAttempted {
@@ -205,7 +207,13 @@ fn case_observations(
             verified_atomic,
         });
     }
-    if help.is_empty() {
+    if help_degraded {
+        help.push(Observation {
+            scope: "help_stages".into(),
+            state: State::Incomplete,
+            http_status: None,
+        });
+    } else if help.is_empty() {
         let unknown = m.cases.iter().any(|c| {
             c.source == source
                 && c.unsigned

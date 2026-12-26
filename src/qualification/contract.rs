@@ -360,7 +360,7 @@ struct ResolvedDeployment {
 
 impl QualificationContract {
     pub fn validate_pins(snapshot: &serde_json::Value, inputs: &QualificationInputs) -> Result<()> {
-        let pins: ResolvedDeployment = super::records::decode(snapshot)?;
+        let pins: ResolvedDeployment = crate::config_io::decode_json(snapshot)?;
         Self::check(&pins, inputs)
     }
 }

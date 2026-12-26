@@ -38,14 +38,16 @@ pub struct Options {
 
 pub async fn write(options: Options) -> Result<Value> {
     let input = Manifest::load(&options.manifest).await?;
-    let config = x402_treazury::deployment::Deployment::show_config(&input.deployment).await?;
-    planner::build(&input, &config)?;
+    let deployment =
+        x402_treazury::deployment::Deployment::qualification_inputs(&input.deployment).await?;
+    planner::compile(&input, &deployment)?;
+    let config = deployment.inspection();
     let input_hash = files::hash(toml::to_string(&input)?);
-    let (selected, omitted) = select(&input, &config, &options)?;
-    let plan = planner::build(&selected, &config)?;
+    let (selected, omitted) = select(&input, config, &options)?;
+    let plan = planner::compile(&selected, &deployment)?;
     let bytes = toml::to_string_pretty(&selected)?;
     if bytes.len() > 4 * 1024 * 1024 {
-        eprintln!("selected manifest exceeds 4194304 byte limit; no output published");
+        diagnostic!("selected manifest exceeds 4194304 byte limit; no output published");
         anyhow::bail!("selected manifest exceeds 4194304 byte limit; split the reviewed input");
     }
     files::publish(&options.output, bytes.as_bytes())?;
@@ -57,6 +59,37 @@ pub async fn write(options: Options) -> Result<Value> {
         "api_reservation_atomic":plan.api_reservation_atomic,"planned_new_funding_jobs":plan.planned_new_funding_jobs,
         "unchanged_deployment":true,"note":"Only cases were selected. Declared sources still load and declared managed pools remain configured; review plan before preparing or authorizing this new run."}),
     )
+}
+
+fn omission_reasons(
+    case: &crate::manifest::Case,
+    options: &Options,
+    source_tags: &[String],
+) -> Vec<&'static str> {
+    let mut reasons = Vec::new();
+    let include_active = !options.source.is_empty() || !options.cases.is_empty();
+    if include_active
+        && !options.source.contains(&case.source)
+        && !options.cases.contains(&case.id)
+    {
+        reasons.push("not_in_include_set");
+    }
+    if options.exclude_source.contains(&case.source) {
+        reasons.push("excluded_source");
+    }
+    if options.exclude_cases.contains(&case.id) {
+        reasons.push("excluded_case");
+    }
+    if options.exclude_flagged && !source_tags.is_empty() {
+        reasons.push("flagged_source");
+    }
+    if source_tags
+        .iter()
+        .any(|t| options.exclude_reliability_tag.contains(t))
+    {
+        reasons.push("excluded_reliability_tag");
+    }
+    reasons
 }
 
 fn select(
@@ -89,13 +122,13 @@ fn select(
     for source in options.source.iter().chain(&options.exclude_source) {
         ensure!(
             sources.contains(source.as_str()),
-            "unknown source selector {source}"
+            "unknown source selector"
         );
     }
     for case in options.cases.iter().chain(&options.exclude_cases) {
         ensure!(
             cases.contains(case.as_str()),
-            "unknown case selector {case}"
+            "unknown case selector"
         );
     }
     let mut tags: BTreeMap<&str, Vec<String>> = BTreeMap::new();
@@ -106,43 +139,21 @@ fn select(
             if value.is_null() {
                 Vec::new()
             } else {
-                serde_json::from_value(value.clone())?
+                x402_treazury::config_io::decode_json(value)?
             },
         );
     }
     for tag in &options.exclude_reliability_tag {
         ensure!(
             tags.values().any(|v| v.contains(tag)),
-            "unknown reliability tag selector {tag}"
+            "unknown reliability tag selector"
         );
     }
     let mut selected = input.clone();
     selected.run_id = options.run_id.clone();
     let mut omitted = BTreeMap::new();
     selected.cases.retain(|case| {
-        let mut reasons = Vec::new();
-        if !(options.source.is_empty() && options.cases.is_empty()
-            || options.source.contains(&case.source)
-            || options.cases.contains(&case.id))
-        {
-            reasons.push("not_in_include_set");
-        }
-        if options.exclude_source.contains(&case.source) {
-            reasons.push("excluded_source");
-        }
-        if options.exclude_cases.contains(&case.id) {
-            reasons.push("excluded_case");
-        }
-        let source_tags = &tags[case.source.as_str()];
-        if options.exclude_flagged && !source_tags.is_empty() {
-            reasons.push("flagged_source");
-        }
-        if source_tags
-            .iter()
-            .any(|t| options.exclude_reliability_tag.contains(t))
-        {
-            reasons.push("excluded_reliability_tag");
-        }
+        let reasons = omission_reasons(case, options, &tags[case.source.as_str()]);
         if reasons.is_empty() {
             true
         } else {
@@ -325,7 +336,7 @@ spec="https://must-not-fetch.invalid/openapi.json"
 spec="https://must-not-fetch.invalid/other.json"
 reliability_tags=["slow_pricing"]
 [servers.main]
-listen="127.0.0.1:0"
+listen="127.0.0.1:18481"
 sources=["api","other"]
 wallet="static_wallet"
 bearer_token_env="NEVER_READ_ME_EITHER"

@@ -6,15 +6,35 @@ use super::{
 };
 use anyhow::{Context, Result, ensure};
 use std::{path::Path, process::Command};
+pub struct Inputs {
+    pub plan: Plan,
+    pub pins: Pins,
+    pub deployment: x402_treazury::deployment::MetaConfig,
+}
+
+pub async fn prepare_direct(input: &Manifest, state: &Path) -> Result<()> {
+    let signals = crate::process::StopSignals::install()?;
+    let mut registry = crate::registry::Registry::open(state, false)?;
+    let inputs = collect(input, state).await?;
+    let (plan, pins) =
+        collect_catalogs_confined(input, inputs, None, signals.stop.clone()).await?;
+    registry.prepare_with_stop(&plan, &pins, &signals.stop)?;
+    let report = registry.report(Some(&input.run_id), crate::execution::now()?)?;
+    output!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
 /// No executable is launched, no catalog/network/secret is read.
-pub async fn collect(manifest: &Manifest, state: &Path) -> Result<(Plan, Pins)> {
-    let config = x402_treazury::deployment::Deployment::show_config(&manifest.deployment).await?;
-    let plan = planner::build(manifest, &config)?;
-    let configured = Path::new(
-        config["treasury"]["state_dir"]
-            .as_str()
-            .context("preparation requires an existing treasury state reference")?,
-    );
+pub async fn collect(manifest: &Manifest, state: &Path) -> Result<Inputs> {
+    let loaded =
+        x402_treazury::deployment::Deployment::qualification_inputs(&manifest.deployment).await?;
+    let plan = planner::compile(manifest, &loaded)?;
+    let (deployment, config) = loaded.into_parts();
+    let configured = &deployment
+        .treasury
+        .as_ref()
+        .context("preparation requires an existing treasury state reference")?
+        .state_dir;
     ensure!(
         configured.canonicalize()? == state.canonicalize()?,
         "registry state does not match deployment treasury path"
@@ -23,7 +43,7 @@ pub async fn collect(manifest: &Manifest, state: &Path) -> Result<(Plan, Pins)> 
     let revision = git(repo, &["rev-parse", "HEAD"])?;
     let dirty = git(repo, &["status", "--porcelain", "--untracked-files=normal"])?;
     let pins = Pins {
-        binary_sha256: files::hash_file(&manifest.binary)?,
+        binary_sha256: files::Executable::load(&manifest.binary)?.digest,
         cargo_lock_sha256: files::hash_file(&repo.join("Cargo.lock"))?,
         source_revision: String::from_utf8(revision)?.trim().to_owned(),
         source_dirty: !dirty.is_empty(),
@@ -31,7 +51,7 @@ pub async fn collect(manifest: &Manifest, state: &Path) -> Result<(Plan, Pins)> 
         qualification: "configuration_only".into(),
         catalogs: None,
     };
-    Ok((plan, pins))
+    Ok(Inputs { plan, pins, deployment })
 }
 
 fn git(repo: &Path, args: &[&str]) -> Result<Vec<u8>> {
@@ -62,4 +82,6 @@ fn git(repo: &Path, args: &[&str]) -> Result<Vec<u8>> {
 
 #[path = "preparation_catalogs.rs"]
 mod catalogs;
-pub use catalogs::{CatalogPins, collect_catalogs, collect_catalogs_confined};
+pub use catalogs::{VerifiedBundle, CatalogPins, collect_catalogs_confined};
+#[cfg(test)]
+pub use catalogs::collect_catalogs;

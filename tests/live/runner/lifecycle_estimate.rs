@@ -1,17 +1,15 @@
 //! Checked estimates only. Canonical observations and actual challenges remain authoritative.
-use crate::rotation::store::AddressStatus;
+use crate::events::ApplicationPoolObservation;
 use alloy_primitives::{B256, U256};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::collections::BTreeMap;
+use x402_treazury::{
+    config_io,
+    qualification::{conservative_balance, state::LifecycleSnapshot},
+    rotation::store::AddressStatus,
+};
 
-#[derive(Deserialize)]
-struct Observation {
-    pool: String,
-    pool_name: String,
-    state: super::state::LifecycleSnapshot,
-    balances: Balances,
-}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Balances {
@@ -33,18 +31,18 @@ use serde_json::{Value, json};
 /// Caller authenticates the observation and checks freshness before dispatch; this
 /// calculation alone grants no spending or assertion of future provider pricing.
 pub fn depletion_estimate(
-    observation: &Value,
+    observation: &ApplicationPoolObservation,
     expected_price_atomic: &str,
     planned_calls: usize,
 ) -> Result<Value> {
     let price = number(expected_price_atomic)?;
     ensure!(price > U256::ZERO, "depletion price must be positive");
-    let observation: Observation = super::records::decode(observation)?;
     ensure!(
         !observation.pool.is_empty() && !observation.pool_name.is_empty(),
         "depletion observation pool binding missing"
     );
-    let state = &observation.state;
+    let state: LifecycleSnapshot = config_io::decode_json(&observation.state)?;
+    let balances: Balances = config_io::decode_json(&observation.balances)?;
     ensure!(
         state.schema_version == 2,
         "unsupported lifecycle evidence version"
@@ -63,7 +61,6 @@ pub fn depletion_estimate(
         "duplicate wallet role in observation"
     );
     let claims = &pool.reserve_claims;
-    let balances = &observation.balances;
     let mut candidates = wallets
         .iter()
         .filter(|wallet| {
@@ -74,7 +71,7 @@ pub fn depletion_estimate(
                         && claim.wallet_id.as_ref() == Some(&wallet.id)
                 })
         })
-        .map(|wallet| Ok((available_balance(balances, wallet)?, wallet)))
+        .map(|wallet| Ok((available_balance(&balances, wallet)?, wallet)))
         .collect::<Result<Vec<_>>>()?;
     candidates.retain(|(amount, _)| *amount >= price);
     candidates.sort_by_key(|(amount, wallet)| (*amount, wallet.id.as_str()));
@@ -89,10 +86,10 @@ pub fn depletion_estimate(
     ensure!(balances.block_height > 0, "fresh balance block missing");
     balances.block_hash.parse::<B256>()?;
     let available = active
-        .map(|active| available_balance(balances, active))
+        .map(|active| available_balance(&balances, active))
         .transpose()?
         .unwrap_or(U256::ZERO);
-    let standby = available_balance(balances, ready)?;
+    let standby = available_balance(&balances, ready)?;
     ensure!(
         standby >= price,
         "funded standby cannot cover the reviewed depletion price"
@@ -105,7 +102,7 @@ pub fn depletion_estimate(
                 wallet.destination_recorded,
                 "retained readiness support missing"
             );
-            sum.checked_add(available_balance(balances, wallet)? / price)
+            sum.checked_add(available_balance(&balances, wallet)? / price)
                 .context("retained call estimate overflow")
         })?;
     let needed = available
@@ -132,7 +129,11 @@ pub fn depletion_estimate(
     )
 }
 fn number(s: &str) -> Result<U256> {
-    Ok(s.parse()?)
+    ensure!(
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()),
+        "depletion amount must be base-10 ASCII digits"
+    );
+    Ok(U256::from_str_radix(s, 10)?)
 }
 fn available_balance(balances: &Balances, wallet: &AddressStatus) -> Result<U256> {
     ensure!(
@@ -143,12 +144,12 @@ fn available_balance(balances: &Balances, wallet: &AddressStatus) -> Result<U256
         .wallets
         .get(&wallet.id)
         .context("balance missing")?;
-    let anchor: Anchor = super::records::decode(evidence)?;
+    let anchor: Anchor = config_io::decode_json(evidence)?;
     ensure!(
         anchor.block_height == balances.block_height && anchor.block_hash == balances.block_hash,
         "wallet balance lacks the observed pool anchor"
     );
-    let conservative = super::conservative_balance(evidence)?;
+    let conservative = conservative_balance(evidence)?;
     let unresolved = balances
         .unresolved
         .get(&wallet.id)
@@ -167,6 +168,10 @@ fn available_balance(balances: &Balances, wallet: &AddressStatus) -> Result<U256
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn eval(value: &Value, expected_price_atomic: &str, planned_calls: usize) -> Result<Value> {
+        let obs: ApplicationPoolObservation = config_io::decode_json(value)?;
+        depletion_estimate(&obs, expected_price_atomic, planned_calls)
+    }
     fn balance(confirmed: u64, latest: u64) -> Value {
         json!({"schema_version":2,"confirmed_balance_atomic":confirmed.to_string(),
             "latest_balance_atomic":latest.to_string(),"conservative_balance_atomic":confirmed.min(latest).to_string(),
@@ -174,7 +179,7 @@ mod tests {
             "latest_block_height":24,"latest_block_hash":format!("0x{:064x}",2)})
     }
     fn observation() -> Value {
-        json!({"pool":"p","pool_name":"pool","state":{"schema_version":2,"state_schema_version":23,"treasury_id":"t","funding_jobs":[],"source_operations":[],"pools":[{"enabled":true,"retirement_accounting":{"historical_unknown_count":0},"serving_ready":true,"inventory_ready":true,"retained_wallets":0,"retired_wallets":0,"funding_degraded":false,"id":"p","name":"pool","generation":3,
+        json!({"request":"req","session":"sess","query_started_micros":1,"observed_micros":2,"pool":"p","pool_name":"pool","state":{"schema_version":2,"state_schema_version":23,"treasury_id":"t","funding_jobs":[],"source_operations":[],"pools":[{"enabled":true,"retirement_accounting":{"historical_unknown_count":0},"serving_ready":true,"inventory_ready":true,"retained_wallets":0,"retired_wallets":0,"funding_degraded":false,"id":"p","name":"pool","generation":3,
             "addresses":[{"id":"a","address":"addr","balance_estimate_atomic":"0","low_balance":false,"destination_disputed":null,"target":"1","role":"ACTIVE","destination_recorded":true},{"id":"b","address":"addr","balance_estimate_atomic":"0","low_balance":false,"destination_disputed":null,"target":"1","role":"READY","destination_recorded":true}],
             "reserve_claims":[{"slot":"small","generation":3,"enabled":true,"target_atomic":"1","maximum_output_atomic":"2","destination_ready":true,"wallet_id":"b"}]}]},
             "balances":{"schema_version":2,"block_height":12,"block_hash":format!("0x{:064x}",1),
@@ -188,16 +193,16 @@ mod tests {
             .unwrap()
             .remove(0);
         value["state"]["pools"][0]["reserve_claims"] = json!([{"slot":"small","generation":1,"enabled":true,"target_atomic":"1","maximum_output_atomic":"2","destination_ready":true,"wallet_id":"b"}]);
-        let estimate = depletion_estimate(&value, "20", 1).unwrap();
+        let estimate = eval(&value, "20", 1).unwrap();
         assert!(estimate["active"].is_null());
         assert_eq!(estimate["active_available_atomic"], "0");
         assert_eq!(estimate["standby"], "b");
         assert_eq!(estimate["estimated_calls"], 1);
         assert_eq!(estimate["estimated_depletion_fees_atomic"], "20");
-        assert!(depletion_estimate(&value, "20", 0).is_err());
-        assert!(depletion_estimate(&value, "201", 1).is_err());
+        assert!(eval(&value, "20", 0).is_err());
+        assert!(eval(&value, "201", 1).is_err());
         value["state"]["pools"][0]["reserve_claims"][0]["destination_ready"] = json!(false);
-        assert!(depletion_estimate(&value, "20", 1).is_err());
+        assert!(eval(&value, "20", 1).is_err());
     }
 
     #[test]
@@ -205,7 +210,7 @@ mod tests {
         let mut value = observation();
         value["balances"]["wallets"]["a"] = balance(80, 30);
         value["balances"]["wallets"]["b"] = balance(200, 250);
-        let estimate = depletion_estimate(&value, "20", 2).unwrap();
+        let estimate = eval(&value, "20", 2).unwrap();
         assert_eq!(estimate["estimated_calls"], 2);
         assert_eq!(estimate["active_available_atomic"], "30");
         assert_eq!(estimate["standby_available_atomic"], "200");
@@ -221,7 +226,7 @@ mod tests {
         ] {
             let mut invalid = value.clone();
             *invalid.pointer_mut(pointer).unwrap() = replacement;
-            assert!(depletion_estimate(&invalid, "20", 10).is_err(), "{pointer}");
+            assert!(eval(&invalid, "20", 10).is_err(), "{pointer}");
         }
     }
     #[test]
@@ -239,29 +244,20 @@ mod tests {
         value["state"]["pools"][0]["reserve_claims"] = json!([
             {"slot":"small","generation":1,"enabled":true,"target_atomic":"1","maximum_output_atomic":"2","destination_ready":true,"wallet_id":"b"},
             {"slot":"large","generation":1,"enabled":true,"target_atomic":"1","maximum_output_atomic":"2","destination_ready":true,"wallet_id":"large"}]);
-        let estimate = depletion_estimate(&value, "20", 7).unwrap();
+        let estimate = eval(&value, "20", 7).unwrap();
         assert_eq!(estimate["estimated_calls"], 7);
         assert_eq!(estimate["standby"], "b");
-        assert!(depletion_estimate(&value, "20", 6).is_err());
+        assert!(eval(&value, "20", 6).is_err());
     }
     #[test]
     fn estimate_includes_trigger_reservations_and_exact_division_boundary() {
         let value = observation();
-        assert_eq!(
-            depletion_estimate(&value, "20", 5).unwrap()["estimated_calls"],
-            5
-        );
-        assert!(depletion_estimate(&value, "20", 4).is_err());
-        assert_eq!(
-            depletion_estimate(&value, "21", 4).unwrap()["estimated_calls"],
-            4
-        );
+        assert_eq!(eval(&value, "20", 5).unwrap()["estimated_calls"], 5);
+        assert!(eval(&value, "20", 4).is_err());
+        assert_eq!(eval(&value, "21", 4).unwrap()["estimated_calls"], 4);
         let mut empty = value;
         empty["balances"]["wallets"]["a"] = balance(0, 0);
-        assert_eq!(
-            depletion_estimate(&empty, "20", 1).unwrap()["estimated_calls"],
-            1
-        );
+        assert_eq!(eval(&empty, "20", 1).unwrap()["estimated_calls"], 1);
     }
     #[test]
     fn missing_or_inconsistent_balances_cannot_estimate_depletion() {
@@ -278,22 +274,22 @@ mod tests {
         ] {
             let mut o = observation();
             *o.pointer_mut(pointer).unwrap() = value;
-            assert!(depletion_estimate(&o, "20", 10).is_err(), "{pointer}");
+            assert!(eval(&o, "20", 10).is_err(), "{pointer}");
         }
         let mut pending = observation();
         pending["balances"]["unresolved"]["a"] = json!("20");
         assert!(
-            depletion_estimate(&pending, "20", 10)
+            eval(&pending, "20", 10)
                 .unwrap_err()
                 .to_string()
                 .contains("unresolved authorizations")
         );
         pending["balances"]["unresolved"]["a"] = json!("101");
-        assert!(depletion_estimate(&pending, "20", 10).is_err());
-        assert!(depletion_estimate(&observation(), "0", 10).is_err());
+        assert!(eval(&pending, "20", 10).is_err());
+        assert!(eval(&observation(), "0", 10).is_err());
         let mut unsupported = observation();
         unsupported["state"]["schema_version"] = Value::Null;
-        assert!(depletion_estimate(&unsupported, "20", 10).is_err());
+        assert!(eval(&unsupported, "20", 10).is_err());
         let mut huge = observation();
         for field in [
             "confirmed_balance_atomic",
@@ -303,6 +299,6 @@ mod tests {
             huge["balances"]["wallets"]["a"][field] = json!(U256::MAX.to_string());
         }
         huge["balances"]["unresolved"] = json!({});
-        assert!(depletion_estimate(&huge, "1", usize::MAX).is_err());
+        assert!(eval(&huge, "1", usize::MAX).is_err());
     }
 }

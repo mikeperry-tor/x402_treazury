@@ -25,3 +25,5 @@ pub mod scope;
 
 #[path = "tor/resume.rs"]
 mod resume;
+#[path = "tor/seal.rs"]
+mod seal;

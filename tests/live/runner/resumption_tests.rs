@@ -159,7 +159,7 @@ fn inspection_prior_execution_settlement_and_proof_matrix_preserves_observation_
     let missing = "used authorization lacks canonical debit proof";
     let unresolved = "prior payment remains unresolved; observation/reconciliation only";
     // Proof content is deliberately opaque here; upstream report verification owns it.
-    for state in ["COMPLETED", "TRANSPORT_UNCERTAIN"] {
+    for state in ["COMPLETED", "TRANSPORT_UNCERTAIN", "RESPONSE_SAVED"] {
         for (settlement, proof, unsigned, error) in [
             ("NOT_SIGNED", false, false, None),
             ("EXPIRED_UNUSED", false, false, None),
@@ -212,7 +212,6 @@ fn inspection_prior_execution_settlement_and_proof_matrix_preserves_observation_
             json!("DISPATCHING"),
             "prior dispatch remains unresolved; observation/reconciliation only",
         ),
-        (json!("RESPONSE_SAVED"), "unknown resume execution state"),
         (json!("UNKNOWN"), "unknown resume execution state"),
         (Value::Null, "resume execution missing"),
         (json!(false), "resume execution missing"),

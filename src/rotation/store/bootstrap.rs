@@ -1040,13 +1040,9 @@ mod tests {
         assert_eq!(snapshot["lifecycle"]["pools"], value["pools"]);
         let job = &snapshot["lifecycle"]["funding_jobs"][0];
         assert!(
-            crate::qualification::lifecycle::restart::observed(
-                &snapshot["lifecycle"],
-                job["pool_id"].as_str().unwrap(),
-                job["id"].as_str().unwrap(),
-                crate::qualification::lifecycle::restart::Checkpoint::QueuedRefill,
-            )
-            .unwrap()
+            crate::qualification::lifecycle::parse_job(job)
+                .unwrap()
+                .is_pre_preparation()
         );
         let keys: Vec<_> = value["pools"][0]
             .as_object()

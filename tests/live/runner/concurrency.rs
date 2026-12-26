@@ -1,227 +1,336 @@
 //! Distinguish concurrent MCP/application/payment intervals without claiming wire timing.
-use crate::manifest::{Manifest, Scenario};
+use crate::events::{
+    ApplicationClaim, ApplicationDebitCheck, ApplicationFinished, ApplicationPayment,
+    ApplicationReceipt, McpFinished, QualificationEvent as Event,
+};
+use crate::manifest::{Case, Manifest, Scenario};
+use crate::registry::{
+    decisions::{Assessment, Section, Status},
+    projection::CurrentEvent,
+};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 type Interval = (u64, u64);
-fn interval(value: &Value, start: &str, end: &str) -> Result<Interval> {
-    let begin = value[start]
-        .as_u64()
-        .context("concurrency start timestamp missing")?;
-    let finish = value[end]
-        .as_u64()
-        .context("concurrency end timestamp missing")?;
+fn checked_interval(begin: u64, finish: u64) -> Result<Interval> {
     ensure!(finish >= begin, "concurrency interval runs backwards");
     Ok((begin, finish))
 }
 fn overlap(intervals: &[Interval]) -> bool {
     intervals.len() > 1 && intervals.iter().map(|i| i.0).max() < intervals.iter().map(|i| i.1).min()
 }
-fn event<'a>(events: &'a [Value], kind: &str, case: &str) -> Result<Option<&'a Value>> {
-    let mut matches = events
-        .iter()
-        .filter(|e| e["kind"] == kind && e["detail"]["case"] == case);
-    let found = matches.next().map(|e| &e["detail"]);
-    ensure!(
-        matches.next().is_none(),
-        "duplicate concurrency evidence: {kind}"
-    );
+fn unique_match<'a, T>(
+    mut iter: impl Iterator<Item = &'a T>,
+    kind: &str,
+) -> Result<Option<&'a T>> {
+    let found = iter.next();
+    ensure!(iter.next().is_none(), "duplicate concurrency evidence: {kind}");
     Ok(found)
 }
-fn batch(m: &Manifest, config: &Value, events: &[Value], ids: &[String]) -> Result<Value> {
-    let mut mcp = Vec::new();
-    let mut application = Vec::new();
-    let mut payment_work = Vec::new();
-    let mut signed_requests = Vec::new();
-    let mut sessions = BTreeSet::new();
-    let mut wallets = BTreeSet::new();
-    let mut servers = BTreeSet::new();
-    let mut sources = BTreeSet::new();
-    let mut nonces = BTreeSet::new();
-    let mut totals: BTreeMap<String, alloy_primitives::U256> = BTreeMap::new();
+fn mcp_finished<'a>(events: &'a [CurrentEvent], case: &str) -> Result<Option<&'a McpFinished>> {
+    unique_match(
+        events.iter().filter_map(|e| match &e.detail {
+            Event::McpFinished(v) if v.case == case => Some(v.as_ref()),
+            _ => None,
+        }),
+        "mcp_finished",
+    )
+}
+fn claim_event<'a>(events: &'a [CurrentEvent], case: &str) -> Result<Option<&'a ApplicationClaim>> {
+    unique_match(
+        events.iter().filter_map(|e| match &e.detail {
+            Event::ApplicationClaim(v) if v.case == case => Some(v.as_ref()),
+            _ => None,
+        }),
+        "application_claim",
+    )
+}
+fn finished_event<'a>(
+    events: &'a [CurrentEvent],
+    case: &str,
+) -> Result<Option<&'a ApplicationFinished>> {
+    unique_match(
+        events.iter().filter_map(|e| match &e.detail {
+            Event::ApplicationFinished(v) if v.case == case => Some(v.as_ref()),
+            _ => None,
+        }),
+        "application_finished",
+    )
+}
+fn attempt_receipt<'a>(
+    events: &'a [CurrentEvent],
+    id: &str,
+    attempt: &str,
+) -> Result<Option<&'a ApplicationReceipt>> {
+    unique_match(
+        events.iter().filter_map(|e| match &e.detail {
+            Event::ApplicationReceipt(v) if v.case == id && v.attempt_id == attempt => {
+                Some(v.as_ref())
+            }
+            _ => None,
+        }),
+        "application_receipt",
+    )
+}
+fn attempt_debit<'a>(
+    events: &'a [CurrentEvent],
+    id: &str,
+    attempt: &str,
+) -> Result<Option<&'a ApplicationDebitCheck>> {
+    unique_match(
+        events.iter().filter_map(|e| match &e.detail {
+            Event::ApplicationDebitVerified(v) if v.case == id && v.attempt_id == attempt => {
+                Some(v.as_ref())
+            }
+            _ => None,
+        }),
+        "application_debit_verified",
+    )
+}
+fn add_debit(
+    nonces: &mut BTreeSet<(alloy_primitives::Address, alloy_primitives::B256)>,
+    totals: &mut BTreeMap<String, alloy_primitives::U256>,
+    wallet: &str,
+    proof: &x402_treazury::rotation::base::TransferProof,
+) -> Result<()> {
+    let payer = proof.payer.parse::<alloy_primitives::Address>()?;
+    let nonce = proof.nonce.parse::<alloy_primitives::B256>()?;
+    ensure!(
+        nonces.insert((payer, nonce)),
+        "concurrent calls reused an authorization nonce"
+    );
+    let amount = proof.amount_atomic.parse::<alloy_primitives::U256>()?;
+    let total = totals.entry(wallet.to_owned()).or_default();
+    *total = total
+        .checked_add(amount)
+        .context("concurrent debit total overflow")?;
+    Ok(())
+}
+fn payment_intervals(
+    payment: &ApplicationPayment,
+    receipt: &Value,
+    app: Interval,
+) -> Result<Option<(Interval, Interval)>> {
+    let (Some(started), Some(observed)) = (
+        receipt["signed_request_started_micros"].as_u64(),
+        receipt["response_observed_micros"].as_u64(),
+    ) else {
+        return Ok(None);
+    };
+    let paid = checked_interval(payment.admitted_micros, observed)?;
+    let signed = checked_interval(started, observed)?;
+    ensure!(
+        app.0 <= paid.0 && paid.0 <= signed.0 && signed.1 <= app.1,
+        "payment timing lies outside application interval"
+    );
+    Ok(Some((paid, signed)))
+}
+struct BatchState<'a> {
+    sessions: BTreeSet<&'a str>,
+    wallets: BTreeSet<String>,
+    servers: BTreeSet<String>,
+    sources: BTreeSet<String>,
+    mcp: Vec<Interval>,
+    application: Vec<Interval>,
+    payment_work: Vec<Interval>,
+    signed_requests: Vec<Interval>,
+    nonces: BTreeSet<(alloy_primitives::Address, alloy_primitives::B256)>,
+    totals: BTreeMap<String, alloy_primitives::U256>,
+}
+fn evaluate_paid_case(
+    case: &Case,
+    session: &str,
+    app: Interval,
+    config: &Value,
+    events: &[CurrentEvent],
+    outcomes: &BTreeMap<String, String>,
+    state: &mut BatchState<'_>,
+) -> Result<Option<Assessment>> {
+    let payments: Vec<&ApplicationPayment> = events
+        .iter()
+        .filter_map(|e| match &e.detail {
+            Event::ApplicationPayment(p) if p.case == case.id => Some(p.as_ref()),
+            _ => None,
+        })
+        .collect();
+    if payments.is_empty() {
+        return Ok(Some(Assessment::new(
+            Status::Incomplete,
+            json!({"reason":"missing payment admission"}),
+        )));
+    }
+    let wallet = config["wallet_bindings"][&case.server][&case.source]["wallet"]
+        .as_str()
+        .context("reviewed wallet binding missing")?;
+    for payment in payments {
+        let Some(receipt) = attempt_receipt(events, &case.id, &payment.attempt_id)? else {
+            return Ok(Some(Assessment::new(
+                Status::Incomplete,
+                json!({"reason":"missing seller observation for an attempted authorization"}),
+            )));
+        };
+        let debit = attempt_debit(events, &case.id, &payment.attempt_id)?;
+        let unused = outcomes.get(&payment.attempt_id).map(String::as_str)
+            == Some("EXPIRED_UNUSED");
+        if unused {
+            ensure!(debit.is_none(), "unused authorization has a debit proof");
+        } else if debit.is_none() {
+            return Ok(Some(Assessment::new(
+                Status::Incomplete,
+                json!({"reason":"attempt lacks canonical debit or proven non-use"}),
+            )));
+        }
+        ensure!(
+            payment.session == session
+                && receipt.session == session
+                && debit.is_none_or(|d| d.session == session),
+            "concurrent payment correlation mismatch"
+        );
+        ensure!(
+            payment.pool_name == wallet,
+            "concurrent payment used a different wallet binding"
+        );
+        state.wallets.insert(wallet.to_owned());
+        payment.validate_admission_balance()?;
+        if let Some(debit) = debit {
+            let proof = debit.proof.as_ref().context("missing debit proof")?;
+            add_debit(&mut state.nonces, &mut state.totals, wallet, proof)?;
+        }
+        let Some((paid, signed)) = payment_intervals(payment, &receipt.receipt, app)? else {
+            return Ok(Some(Assessment::new(
+                Status::Incomplete,
+                json!({"reason":"payment timing not recorded by this application build"}),
+            )));
+        };
+        state.payment_work.push(paid);
+        state.signed_requests.push(signed);
+    }
+    Ok(None)
+}
+fn batch(
+    m: &Manifest,
+    config: &Value,
+    events: &[CurrentEvent],
+    ids: &[String],
+    outcomes: &BTreeMap<String, String>,
+) -> Result<Assessment> {
+    let mut state = BatchState {
+        sessions: BTreeSet::new(),
+        wallets: BTreeSet::new(),
+        servers: BTreeSet::new(),
+        sources: BTreeSet::new(),
+        mcp: Vec::new(),
+        application: Vec::new(),
+        payment_work: Vec::new(),
+        signed_requests: Vec::new(),
+        nonces: BTreeSet::new(),
+        totals: BTreeMap::new(),
+    };
     for id in ids {
         let case = m
             .cases
             .iter()
             .find(|c| &c.id == id)
             .context("concurrency case missing")?;
-        let Some(driver) = event(events, "mcp_finished", id)? else {
-            return Ok(json!({"status":"incomplete","reason":"missing MCP interval"}));
+        let Some(driver) = mcp_finished(events, id)? else {
+            return Ok(Assessment::new(
+                Status::Incomplete,
+                json!({"reason":"missing MCP interval"}),
+            ));
         };
-        let Some(claim) = event(events, "application_claim", id)? else {
-            return Ok(json!({"status":"incomplete","reason":"missing application acceptance"}));
+        let Some(claim) = claim_event(events, id)? else {
+            return Ok(Assessment::new(
+                Status::Incomplete,
+                json!({"reason":"missing application acceptance"}),
+            ));
         };
-        let Some(done) = event(events, "application_finished", id)? else {
-            return Ok(json!({"status":"incomplete","reason":"missing application completion"}));
+        let Some(done) = finished_event(events, id)? else {
+            return Ok(Assessment::new(
+                Status::Incomplete,
+                json!({"reason":"missing application completion"}),
+            ));
         };
-        let session = claim["session"]
-            .as_str()
-            .context("application session missing")?;
         ensure!(
-            done["session"] == session,
+            done.session == claim.session,
             "application interval session mismatch"
         );
-        sessions.insert(session);
-        mcp.push(interval(driver, "mcp_started_ms", "mcp_finished_ms")?);
-        let app = interval(
-            &json!({"start":claim["started_micros"],"end":done["finished_micros"]}),
-            "start",
-            "end",
-        )?;
-        application.push(app);
-        servers.insert(case.server.clone());
-        sources.insert(case.source.clone());
-        if case.unsigned {
-            continue;
-        }
-        let payments: Vec<_> = events
-            .iter()
-            .filter(|e| e["kind"] == "application_payment" && e["detail"]["case"] == *id)
-            .map(|e| &e["detail"])
-            .collect();
-        if payments.is_empty() {
-            return Ok(json!({"status":"incomplete","reason":"missing payment admission"}));
-        }
-        for payment in payments {
-            let find = |kind: &str| -> Result<Option<&Value>> {
-                let mut rows = events.iter().filter(|e| {
-                    e["kind"] == kind
-                        && e["detail"]["case"] == *id
-                        && e["detail"]["attempt_id"] == payment["attempt_id"]
-                });
-                let found = rows.next().map(|e| &e["detail"]);
-                ensure!(rows.next().is_none(), "duplicate attempt evidence: {kind}");
-                Ok(found)
-            };
-            let Some(receipt) = find("application_receipt")? else {
-                return Ok(
-                    json!({"status":"incomplete","reason":"missing seller observation for an attempted authorization"}),
-                );
-            };
-            let debit = find("application_debit_verified")?;
-            let unused = crate::registry::attempt_outcome(events, id, &payment["attempt_id"])?
-                == Some("EXPIRED_UNUSED");
-            if unused {
-                ensure!(debit.is_none(), "unused authorization has a debit proof");
-            } else if debit.is_none() {
-                return Ok(
-                    json!({"status":"incomplete","reason":"attempt lacks canonical debit or proven non-use"}),
-                );
-            }
-            for correlated in [Some(payment), Some(receipt), debit].into_iter().flatten() {
-                ensure!(
-                    correlated["session"] == session
-                        && correlated["attempt_id"] == payment["attempt_id"],
-                    "concurrent payment correlation mismatch"
-                );
-            }
-            let wallet = config["wallet_bindings"][&case.server][&case.source]["wallet"]
-                .as_str()
-                .context("reviewed wallet binding missing")?;
-            ensure!(
-                payment["pool_name"] == wallet,
-                "concurrent payment used a different wallet binding"
-            );
-            wallets.insert(wallet.to_owned());
-            if payment.get("balance_evidence").is_none() {
-                return Ok(
-                    json!({"status":"incomplete","reason":"admission balance accounting not recorded by this application build"}),
-                );
-            }
-            x402_treazury::qualification::validate_admission_balance(payment)?;
-            if let Some(debit) = debit {
-                let proof = &debit["proof"];
-                let payer = proof["payer"]
-                    .as_str()
-                    .context("proof payer missing")?
-                    .parse::<alloy_primitives::Address>()?;
-                let nonce = proof["nonce"]
-                    .as_str()
-                    .context("proof nonce missing")?
-                    .parse::<alloy_primitives::B256>()?;
-                ensure!(
-                    nonces.insert((payer, nonce)),
-                    "concurrent calls reused an authorization nonce"
-                );
-                let amount = proof["amount_atomic"]
-                    .as_str()
-                    .context("proof amount missing")?
-                    .parse::<alloy_primitives::U256>()?;
-                let total = totals.entry(wallet.to_owned()).or_default();
-                *total = total
-                    .checked_add(amount)
-                    .context("concurrent debit total overflow")?;
-            }
-            let receipt = &receipt["receipt"];
-            // Older evidence is still useful, but cannot prove these interval assertions.
-            if payment.get("admitted_micros").is_none()
-                || receipt.get("signed_request_started_micros").is_none()
-                || receipt.get("response_observed_micros").is_none()
-            {
-                return Ok(
-                    json!({"status":"incomplete","reason":"payment timing not recorded by this application build"}),
-                );
-            }
-            let paid = interval(
-                &json!({"start":payment["admitted_micros"],"end":receipt["response_observed_micros"]}),
-                "start",
-                "end",
-            )?;
-            let signed = interval(
-                receipt,
-                "signed_request_started_micros",
-                "response_observed_micros",
-            )?;
-            ensure!(
-                app.0 <= paid.0 && paid.0 <= signed.0 && signed.1 <= app.1,
-                "payment timing lies outside application interval"
-            );
-            payment_work.push(paid);
-            signed_requests.push(signed);
+        state.sessions.insert(claim.session.as_str());
+        let mcp_start = driver
+            .mcp_started_ms
+            .context("concurrency start timestamp missing")?;
+        state
+            .mcp
+            .push(checked_interval(mcp_start, driver.mcp_finished_ms)?);
+        let app = checked_interval(claim.started_micros, done.finished_micros)?;
+        state.application.push(app);
+        state.servers.insert(case.server.clone());
+        state.sources.insert(case.source.clone());
+        if !case.unsigned
+            && let Some(incomplete) =
+                evaluate_paid_case(case, &claim.session, app, config, events, outcomes, &mut state)?
+        {
+            return Ok(incomplete);
         }
     }
     ensure!(
-        sessions.len() == 1,
+        state.sessions.len() == 1,
         "cannot compare concurrency clocks across application sessions"
     );
-    let mcp_overlap = overlap(&mcp);
-    let app_overlap = overlap(&application);
-    Ok(
-        json!({"status":if mcp_overlap && app_overlap {"passed"} else {"failed"},
+    let mcp_overlap = overlap(&state.mcp);
+    let app_overlap = overlap(&state.application);
+    Ok(Assessment::new(
+        if mcp_overlap && app_overlap {
+            Status::Passed
+        } else {
+            Status::Failed
+        },
+        json!({
         "mcp_overlap":mcp_overlap,"application_overlap":app_overlap,
-        "payment_work_overlap":overlap(&payment_work),"signed_request_future_overlap":overlap(&signed_requests),
-        "paid_calls":signed_requests.len(),"wallets":wallets,"servers":servers,"sources":sources,
+        "payment_work_overlap":overlap(&state.payment_work),"signed_request_future_overlap":overlap(&state.signed_requests),
+        "paid_calls":state.signed_requests.len(),"wallets":state.wallets,"servers":state.servers,"sources":state.sources,
         "balance_accounting":"saved balances are advisory; every attempted authorization retains its own charge and canonical proof requirement",
-        "verified_debits_atomic":totals.into_iter().map(|(k,v)|(k,v.to_string())).collect::<BTreeMap<_,_>>(),
+        "verified_debits_atomic":state.totals.into_iter().map(|(k,v)|(k,v.to_string())).collect::<BTreeMap<_,_>>(),
         "scope":"Interval overlap within one session; signed-request future timing includes connection and final headers, not socket-byte or signature-computation timing"}),
-    )
+    ))
 }
-pub fn report(m: &Manifest, config: &Value, report: &Value) -> Result<Value> {
-    if m.phases
-        .iter()
-        .any(|p| matches!(p.scenario, Scenario::Concurrency { .. }))
-    {
-        ensure!(
-            report["application_evidence"]["status"] != "invalid_or_incomplete",
-            "application/payment evidence failed validation; concurrency cannot qualify"
-        );
-    }
-    let events = report["runtime_events"]
-        .as_array()
-        .context("runtime events missing")?;
-    let mut results = Vec::new();
+pub(crate) fn assess(
+    m: &Manifest,
+    config: &Value,
+    events: &[CurrentEvent],
+    outcomes: Option<&BTreeMap<String, String>>,
+) -> Result<Section> {
+    let mut results = Section::default();
     for phase in &m.phases {
         if let Scenario::Concurrency { batches } = &phase.scenario {
+            let outcomes = outcomes.context("application/payment evidence failed validation; concurrency cannot qualify")?;
             for ids in batches {
-                let mut result = batch(m, config, events, ids)?;
-                result["phase"] = json!(phase.id);
-                result["cases"] = json!(ids);
-                results.push(result);
+                let mut result = batch(m, config, events, ids, outcomes)?;
+                result.detail["phase"] = json!(phase.id);
+                result.detail["cases"] = json!(ids);
+                results.record(&phase.id, result.status);
+                results.rows.push(result);
             }
         }
     }
-    Ok(json!(results))
+    Ok(results)
+}
+#[cfg(test)]
+fn report(m: &Manifest, config: &Value, r: &Value) -> Result<Value> {
+    let raw = r["runtime_events"]
+        .as_array()
+        .context("runtime events missing")?;
+    let events = CurrentEvent::from_values(raw)?;
+    let outcomes = crate::registry::outcomes(raw)?;
+    Ok(serde_json::to_value(
+        assess(
+            m,
+            config,
+            &events,
+            (r["application_evidence"]["status"] != "invalid_or_incomplete").then_some(&outcomes),
+        )?
+        .rows,
+    )?)
 }
 
 #[cfg(test)]
@@ -242,32 +351,33 @@ mod tests {
         let config = json!({"wallet_bindings":{"main":{"api":{"wallet":"pool"}},"other":{"api":{"wallet":"pool"}}}});
         let mut events = Vec::new();
         for (index, case) in ["a", "b"].iter().enumerate() {
-            let common = json!({"case":case,"session":"one","attempt_id":case});
-            for (kind, extra) in [
+            let server = if index == 0 { "main" } else { "other" };
+            for (kind, detail) in [
                 (
                     "mcp_finished",
-                    json!({"mcp_started_ms":index,"mcp_finished_ms":10}),
+                    json!({"case":case,"mcp_started_ms":index,"mcp_finished_ms":10,"scope":"mcp"}),
                 ),
-                ("application_claim", json!({"started_micros":index})),
-                ("application_finished", json!({"finished_micros":100})),
+                (
+                    "application_claim",
+                    json!({"case":case,"session":"one","server":server,"source":"api","tool":"api_read","mode":"managed","started_micros":index}),
+                ),
+                (
+                    "application_finished",
+                    json!({"case":case,"session":"one","is_error":false,"failure_category":null,"elapsed_ms":1,"finished_micros":100}),
+                ),
                 (
                     "application_payment",
-                    json!({"pool_name":"pool","admitted_micros":10,"amount":"7","ownership_evidence_version":1,"payer_role":"ACTIVE","reserve_slot":null,"claim_generation":null,"balance_evidence":{"schema_version":2,"latest_balance_atomic":"20","conservative_balance_atomic":"20","latest_block_height":22,"latest_block_hash":format!("0x{:064x}",2),"confirmed_balance_atomic":"20","reserved_before_atomic":if index==0 {"0"} else {"7"},"reserved_after_atomic":if index==0 {"7"} else {"14"},"available_after_atomic":if index==0 {"13"} else {"6"},"block_height":10,"block_hash":format!("0x{:064x}",1)}}),
+                    json!({"case":case,"session":"one","attempt_id":case,"pool":"pool_id","pool_name":"pool","wallet":"w","generation":0,"requirements_hash":"h","address":format!("0x{:040x}",1),"stage":"signed_admission_pending","admission_evidence_version":2,"admitted_micros":10,"amount":"7","ownership_evidence_version":1,"payer_role":"ACTIVE","reserve_slot":null,"claim_generation":null,"balance_evidence":{"schema_version":2,"latest_balance_atomic":"20","conservative_balance_atomic":"20","latest_block_height":22,"latest_block_hash":format!("0x{:064x}",2),"confirmed_balance_atomic":"20","reserved_before_atomic":if index==0 {"0"} else {"7"},"reserved_after_atomic":if index==0 {"7"} else {"14"},"available_after_atomic":if index==0 {"13"} else {"6"},"block_height":10,"block_hash":format!("0x{:064x}",1)},"lifecycle":{"available":false}}),
                 ),
                 (
                     "application_receipt",
-                    json!({"receipt":{"signed_request_started_micros":20+index,"response_observed_micros":90}}),
+                    json!({"case":case,"session":"one","attempt_id":case,"receipt":{"signed_request_started_micros":20+index,"response_observed_micros":90}}),
                 ),
                 (
                     "application_debit_verified",
-                    json!({"proof":{"payer":format!("0x{:040x}",1),"nonce":format!("0x{:064x}",index+1),"amount_atomic":"7"}}),
+                    json!({"case":case,"session":"one","attempt_id":case,"status":"verified","proof":{"transaction":format!("0x{:064x}",index+10),"block_height":11,"block_hash":format!("0x{:064x}",index+20),"payer":format!("0x{:040x}",1),"payee":format!("0x{:040x}",2),"nonce":format!("0x{:064x}",index+1),"amount_atomic":"7"}}),
                 ),
             ] {
-                let mut detail = common.clone();
-                detail
-                    .as_object_mut()
-                    .unwrap()
-                    .extend(extra.as_object().unwrap().clone());
                 events.push(json!({"kind":kind,"detail":detail}));
             }
         }
@@ -305,10 +415,7 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("balance_evidence");
-        assert_eq!(
-            report(&m, &config, &missing_balance).unwrap()[0]["status"],
-            "incomplete"
-        );
+        assert!(report(&m, &config, &missing_balance).is_err());
         let mut overspent = evidence.clone();
         for field in [
             "confirmed_balance_atomic",
@@ -330,10 +437,10 @@ mod tests {
             "incomplete"
         );
         let mut old = evidence.clone();
-        old["runtime_events"][3]["detail"]
+        old["runtime_events"][4]["detail"]["receipt"]
             .as_object_mut()
             .unwrap()
-            .remove("admitted_micros");
+            .remove("signed_request_started_micros");
         assert_eq!(
             report(&m, &config, &old).unwrap()[0]["status"],
             "incomplete"
@@ -351,7 +458,9 @@ mod tests {
             .iter_mut()
             .skip(6)
         {
-            event["detail"]["session"] = json!("another");
+            if event["detail"].get("session").is_some() {
+                event["detail"]["session"] = json!("another");
+            }
         }
         assert!(report(&m, &config, &mixed).is_err());
         let mut reused = evidence.clone();
@@ -375,7 +484,7 @@ mod tests {
             report(&m, &config, &evidence).unwrap()[0]["status"],
             "incomplete"
         );
-        evidence["runtime_events"].as_array_mut().unwrap().push(json!({"kind":"payment_observed","detail":{"case":"a","attempts":[{"attempt_id":"a","resolution":{"attempt_id":"a","outcome":"EXPIRED_UNUSED","height":10,"hash":"canonical","block_time":100}}]}}));
+        evidence["runtime_events"].as_array_mut().unwrap().push(json!({"kind":"payment_observed","detail":{"case":"a","outcome":"EXPIRED_UNUSED","owner_closed":true,"attempts":[{"attempt_id":"a","resolution":{"attempt_id":"a","outcome":"EXPIRED_UNUSED","height":10,"hash":format!("0x{:064x}",1),"block_time":100}}]}}));
         let result = report(&m, &config, &evidence).unwrap();
         assert_eq!(result[0]["status"], "passed");
         assert_eq!(result[0]["paid_calls"], 2);
@@ -388,6 +497,6 @@ mod tests {
         assert!(!overlap(&[(0, 3), (2, 5), (4, 6)]));
         assert!(!overlap(&[(0, 3)]));
         assert!(!overlap(&[]));
-        assert!(interval(&json!({"s":2,"e":1}), "s", "e").is_err());
+        assert!(checked_interval(2, 1).is_err());
     }
 }

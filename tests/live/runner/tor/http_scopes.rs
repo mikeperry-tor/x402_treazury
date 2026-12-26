@@ -1,33 +1,15 @@
 //! Project application-recorded HTTP scopes into one registered Tor interval.
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use x402_treazury::network::ScopeObservation;
+use x402_treazury::qualification::events::ApplicationNetworkScope;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Detail {
-    session: String,
-    observation: ScopeObservation,
-}
 pub fn from_report(report: &Value, sessions: &BTreeSet<String>) -> Result<Vec<ScopeObservation>> {
     let events = report["runtime_events"]
         .as_array()
         .context("application runtime events missing")?;
-    let mut registered = BTreeSet::new();
-    for event in events
-        .iter()
-        .filter(|event| event["kind"] == "application_session")
-    {
-        let session = event["detail"]["session"]
-            .as_str()
-            .context("application session identity missing")?;
-        ensure!(
-            crate::manifest::identifier(session) && registered.insert(session.to_owned()),
-            "invalid or duplicate application session"
-        );
-    }
+    let registered = super::scope::sessions(report)?;
     ensure!(
         sessions.is_subset(&registered),
         "HTTP scope interval contains unknown sessions"
@@ -37,7 +19,7 @@ pub fn from_report(report: &Value, sessions: &BTreeSet<String>) -> Result<Vec<Sc
         .iter()
         .filter(|event| event["kind"] == "application_network_scope")
     {
-        let detail: Detail = serde_json::from_value(event["detail"].clone())?;
+        let detail: ApplicationNetworkScope = x402_treazury::config_io::decode_json(&event["detail"])?;
         ensure!(
             registered.contains(&detail.session),
             "HTTP scope belongs to an unregistered application session"

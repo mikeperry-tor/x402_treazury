@@ -21,7 +21,7 @@ mod tests {
             ("standard", 4, 800_000, 0, 2),
             ("rotation", 14, 2_800_000, 1, 2),
             ("extended", 28, 5_600_000, 2, 2),
-            ("treasury-only", 28, 5_600_000, 4, 2),
+            ("treasury-only", 26, 5_200_000, 4, 2),
             ("catalog", 3, 0, 0, 0),
             ("reliability", 2, 400_000, 0, 1),
         ] {
@@ -39,7 +39,11 @@ mod tests {
                 window.not_before = 1 + i as u64 * 86400;
                 window.not_after = 100 + i as u64 * 86400;
             }
-            let config = Deployment::show_config(&m.deployment).await.unwrap();
+            let mut config = Deployment::show_config(&m.deployment).await.unwrap();
+            if jobs > 0 {
+                assert!(planner::build(&m, &config).is_err());
+                config["funding"]["auto_fund"] = Value::Bool(true);
+            }
             let plan = planner::build(&m, &config).unwrap_or_else(|e| panic!("{name}: {e:#}"));
             assert_eq!(m.cases.len(), count, "{name}");
             assert_eq!(plan.api_reservation_atomic, reserve, "{name}");
@@ -108,6 +112,19 @@ mod tests {
                 assert_eq!(rounds.len(), 2);
                 for round in rounds {
                     assert_eq!(round.depletion_cases.len(), 12);
+                    if name == "treasury-only" {
+                        assert_eq!(plan.funding_job_headroom, 0);
+                        assert_eq!(plan.total_test_budget_atomic, reserve);
+                        assert_eq!(round.service_cases.len(), 1);
+                        assert!(
+                            round
+                                .service_cases
+                                .iter()
+                                .all(|id| { plan.case_bindings[id]["wallet"] == round.pool }),
+                            "first use of another READY pool would require an extra refill"
+                        );
+                        continue;
+                    }
                     assert_eq!(round.service_cases.len(), 2);
                     assert_ne!(
                         plan.case_bindings[&round.service_cases[0]]["wallet"],
@@ -155,16 +172,7 @@ mod tests {
             let case = manifest.cases.iter().find(|case| case.id == id).unwrap();
             let legacy = reviewed.iter().find(|entry| entry["id"] == id).unwrap();
             assert_eq!(case.source, source);
-            assert_eq!(
-                case.arguments
-                    .keys()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>(),
-                ["body"]
-            );
-            assert_eq!(&case.arguments["body"], &legacy["arguments"]);
-            assert_eq!(case.tool, legacy["tool"].as_str().unwrap());
-            assert_eq!(case.reserve_usdc, legacy["reserve_usdc"].as_str().unwrap());
+            check_request(case, legacy);
             let settings: Config =
                 serde_json::from_value(config["sources"][source]["settings"].clone()).unwrap();
             let document: Value =
@@ -285,23 +293,27 @@ mod tests {
                 .iter()
                 .find(|c| Some(c.id.as_str()) == legacy["id"].as_str())
                 .unwrap();
-            if matches!(case.id.as_str(), "sweep_arkham" | "sweep_agentfund") {
-                assert_eq!(
-                    case.arguments
-                        .keys()
-                        .map(String::as_str)
-                        .collect::<Vec<_>>(),
-                    ["body"]
-                );
-                assert_eq!(&case.arguments["body"], &legacy["arguments"]);
-            } else {
-                assert_eq!(
-                    serde_json::to_value(&case.arguments).unwrap(),
-                    serde_json::to_value(&legacy["arguments"]).unwrap()
-                );
-            }
-            assert_eq!(case.tool, legacy["tool"].as_str().unwrap());
-            assert_eq!(case.reserve_usdc, legacy["reserve_usdc"].as_str().unwrap());
+            check_request(case, legacy);
         }
+    }
+
+    fn check_request(case: &crate::manifest::Case, legacy: &Value) {
+        if matches!(case.id.as_str(), "sweep_arkham" | "sweep_agentfund") {
+            assert_eq!(
+                case.arguments
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                ["body"]
+            );
+            assert_eq!(&case.arguments["body"], &legacy["arguments"]);
+        } else {
+            assert_eq!(
+                serde_json::to_value(&case.arguments).unwrap(),
+                serde_json::to_value(&legacy["arguments"]).unwrap()
+            );
+        }
+        assert_eq!(case.tool, legacy["tool"].as_str().unwrap());
+        assert_eq!(case.reserve_usdc, legacy["reserve_usdc"].as_str().unwrap());
     }
 }

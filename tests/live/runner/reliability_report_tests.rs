@@ -106,11 +106,6 @@ fn report_evidence_errors_preserve_validation_and_index_order() {
         ),
         (
             "/runtime_events/0/detail/case",
-            Value::Null,
-            "dispatch case missing",
-        ),
-        (
-            "/runtime_events/0/detail/case",
             json!("unknown"),
             "dispatch names an unknown case",
         ),
@@ -130,6 +125,13 @@ fn report_evidence_errors_preserve_validation_and_index_order() {
         *r.pointer_mut(pointer).unwrap() = value;
         assert_eq!(report(&m, &r).unwrap_err().to_string(), error, "{pointer}");
     }
+    let mut null_case = r.clone();
+    *null_case.pointer_mut("/runtime_events/0/detail/case").unwrap() = Value::Null;
+    assert!(
+        report(&m, &null_case)
+            .unwrap_err()
+            .is::<x402_treazury::config_io::ParseError>()
+    );
     let mut duplicate = r.clone();
     let event = duplicate["runtime_events"][0].clone();
     duplicate["runtime_events"]
@@ -204,7 +206,7 @@ fn three_samples() -> (Manifest, Value) {
     r["runtime_events"]
         .as_array_mut()
         .unwrap()
-        .push(json!({"kind":"mcp_dispatch_intent","detail":{"case":"third"},"at":210}));
+        .push(json!({"kind":"mcp_dispatch_intent","detail":{"case":"third","server":"main","source":"api"},"at":210}));
     (m, r)
 }
 
