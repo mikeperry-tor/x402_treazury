@@ -11,6 +11,8 @@ import sys
 import threading
 import time
 
+import require_passed
+
 
 def test_executable(build_log, lifecycle=False):
     name, kind = ("x402_treazury", "lib") if lifecycle else ("treasury_sync", "test")
@@ -155,10 +157,14 @@ def monitor(executable, output, after=300, capture_budget=30, grace=1, lifecycle
                 start_new_session=True,
             )
 
+            observed = False
+
             def copy_output():
+                nonlocal observed
                 for line in iter(process.stdout.readline, b""):
                     log.write(line)
                     log.flush()
+                    observed |= require_passed.passed(line)
                     try:
                         sys.stdout.buffer.write(line)
                         sys.stdout.buffer.flush()
@@ -208,15 +214,6 @@ def monitor(executable, output, after=300, capture_budget=30, grace=1, lifecycle
                 status = process.returncode
                 if status < 0:
                     status = 128 - status
-            (output / "status.json").write_text(json.dumps({
-                "reason": reason,
-                "exit_status": status,
-                "elapsed_seconds": round(time.monotonic() - started, 3),
-                "test_pid": process.pid,
-                "test_threads": 8,
-                "lifecycle": lifecycle,
-                "periodic_snapshots": snapshots,
-            }, indent=2) + "\n")
             # Also clean up descendants after a failed/panicking test exits.
             kill_group(process.pid, signal.SIGTERM)
             try:
@@ -226,6 +223,24 @@ def monitor(executable, output, after=300, capture_budget=30, grace=1, lifecycle
             kill_group(process.pid, signal.SIGKILL)
             process.wait()
             reader.join(timeout=grace)
+            if reason == "completed":
+                # A successful child can exit before a slow console drains.
+                while status == 0 and reader.is_alive() and not interrupted:
+                    reader.join(timeout=grace)
+                if status == 0 and interrupted:
+                    reason = "cancelled"
+                    status = 128 + interrupted[0]
+                if status == 0:
+                    status = require_passed.check(status, observed)
+            (output / "status.json").write_text(json.dumps({
+                "reason": reason,
+                "exit_status": status,
+                "elapsed_seconds": round(time.monotonic() - started, 3),
+                "test_pid": process.pid,
+                "test_threads": 8,
+                "lifecycle": lifecycle,
+                "periodic_snapshots": snapshots,
+            }, indent=2) + "\n")
             return status
     finally:
         if process is not None:

@@ -162,6 +162,26 @@ jobs:
             check-deps-v3-${{ runner.os }}-${{ hashFiles('vendor/**') }}-${{ hashFiles('scripts/rust-toolchain-pin.toml', 'Cargo.toml', 'Cargo.lock', 'tools/complexity/Cargo.toml') }}
             treasury-deps-v3-${{ runner.os }}-${{ hashFiles('vendor/**') }}-
             check-deps-v3-${{ runner.os }}-${{ hashFiles('vendor/**') }}-
+      - name: Restore treasury compiler state
+        id: incremental
+        if: ${{ vars.TREASURY_INCREMENTAL != 'off' }}
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/treasury-incremental/x402_treazury-*
+          key: treasury-incremental-v1-${{ runner.os }}-${{ runner.arch }}-zcash-testutils-opt2-${{ hashFiles('scripts/rust-toolchain-pin.toml', 'Cargo.toml', 'Cargo.lock', 'vendor/**') }}
+      - name: Enable treasury incremental compilation on a hit or a main push
+        if: ${{ steps.incremental.outcome == 'success' && steps.incremental.outputs.cache-primary-key != '' &&
+                (steps.incremental.outputs.cache-hit == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) }}
+        continue-on-error: true
+        env:
+          CACHE_HIT: ${{ steps.incremental.outputs.cache-hit }}
+        run: |
+          if [ "$CACHE_HIT" = true ]; then
+            mkdir -p target/debug/incremental
+            mv target/treasury-incremental/x402_treazury-* target/debug/incremental/
+          fi
+          echo 'TREASURY_CI_INCREMENTAL=1' >> "$GITHUB_ENV"
       - name: Proving tests
         id: proving
         run: |
@@ -171,6 +191,20 @@ jobs:
         run: scripts/ci-stage.sh check-lifecycle
       - name: Address codec test
         run: scripts/ci-stage.sh check-codec
+      - name: Measure treasury compiler state and stage a new entry before pruning
+        id: stage-incremental
+        if: ${{ env.TREASURY_CI_INCREMENTAL == '1' }}
+        continue-on-error: true
+        env:
+          CACHE_HIT: ${{ steps.incremental.outputs.cache-hit }}
+        run: |
+          set -o pipefail
+          size=$(du -sch target/debug/incremental/x402_treazury-* | tail -1 | cut -f1)
+          echo "Treasury compiler state uses $size on disk. Cache hit = ${CACHE_HIT:-false}." >> "$GITHUB_STEP_SUMMARY"
+          if [ "$CACHE_HIT" != true ]; then
+            mkdir -p target/treasury-incremental
+            mv target/debug/incremental/x402_treazury-* target/treasury-incremental/
+          fi
       - name: Upload treasury stage diagnostics
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -221,6 +255,14 @@ jobs:
             target/debug/deps
             target/debug/.fingerprint
           key: ${{ steps.deps-cache.outputs.cache-primary-key }}
+      - name: Save treasury compiler state
+        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+                steps.stage-incremental.outcome == 'success' && steps.incremental.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/treasury-incremental/x402_treazury-*
+          key: ${{ steps.incremental.outputs.cache-primary-key }}
 
   coverage:
     name: Default line coverage

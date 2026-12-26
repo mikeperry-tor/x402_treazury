@@ -18,7 +18,8 @@ from unittest import mock
 SCRIPT = Path(__file__).resolve().parents[1] / "diagnose-treasury-sync.py"
 SPEC = importlib.util.spec_from_file_location("treasury_diagnostics", SCRIPT)
 MODULE = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(MODULE)
+with mock.patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]):
+    SPEC.loader.exec_module(MODULE)
 
 
 class TreasuryDiagnosticsTests(unittest.TestCase):
@@ -36,8 +37,13 @@ class TreasuryDiagnosticsTests(unittest.TestCase):
         self.runner = self.root / "run.py"
         self.runner.write_text(
             "import importlib.util, os, pathlib, sys\n"
+            f"sys.path.insert(0, {str(SCRIPT.parent)!r})\n"
             f"spec = importlib.util.spec_from_file_location('monitor', {str(SCRIPT)!r})\n"
             "module = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(module)\n"
+            "if os.environ.get('SLOW_OUTPUT'):\n"
+            " import time, types\n"
+            " def slow_write(data): time.sleep(0.4)\n"
+            " sys.stdout = types.SimpleNamespace(buffer=types.SimpleNamespace(write=slow_write, flush=lambda: None), flush=lambda: None)\n"
             "module.group_members = lambda group: {group: {'state': 'S'}}\n"
             "if os.environ.get('CAPTURE_FAILS') == '1':\n"
             " def fail(*args): raise OSError('synthetic capture failure')\n"
@@ -159,13 +165,28 @@ class TreasuryDiagnosticsTests(unittest.TestCase):
                     "import os, sys\n"
                     "assert sys.argv[1:] == ['--test-threads=8', '--nocapture']\n"
                     "assert os.environ['X402_TEST_SYNC_DIAGNOSTICS'] == '1'\n"
-                    f"print('fixture output', flush=True)\nsys.exit({code})\n",
+                    "print('fixture output', flush=True)\n"
+                    "print('test result: ok. 1 passed; 0 failed', flush=True)\n"
+                    f"sys.exit({code})\n",
                     CAPTURE_AFTER="3",
                 )
                 status = self.result(child, code)
                 self.assertEqual(status["reason"], "completed")
                 self.assertIn("fixture output", (self.output / "test.log").read_text())
                 self.assertFalse((self.output / "processes.json").exists())
+
+    def test_non_lifecycle_drains_slow_console_and_requires_passing_test(self):
+        slow = self.start(
+            "print('test result: ok. 1 passed; 0 failed')",
+            SLOW_OUTPUT="1",
+            CAPTURE_AFTER="3",
+        )
+        self.result(slow, 0)
+        zero = self.start(
+            "print('test result: ok. 0 passed; 1 ignored')",
+            CAPTURE_AFTER="3",
+        )
+        self.result(zero, 1)
 
     def test_timeout_captures_before_terminating_group_and_spares_other_processes(self):
         unrelated = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
@@ -322,10 +343,20 @@ class TreasuryDiagnosticsTests(unittest.TestCase):
         self.assertEqual(status["periodic_snapshots"], 1)
         self.assertTrue((self.output / "snapshot-1/processes.json").exists())
 
+    def test_lifecycle_drains_a_slow_console_before_checking_passes(self):
+        child = self.start("print('test result: ok. 1 passed; 0 failed')",
+                           LIFECYCLE="1", SLOW_OUTPUT="1")
+        self.result(child, 0)
+
+    def test_lifecycle_requires_a_passing_test(self):
+        child = self.start("print('test result: ok. 0 passed; 1 ignored')", LIFECYCLE="1")
+        self.result(child, 1)
+
     def test_lifecycle_continues_after_multiple_capture_errors(self):
         finished = self.root / "finished"
         child = self.start(
-            f"import pathlib, time\ntime.sleep(0.7)\npathlib.Path({str(finished)!r}).touch()\n",
+            f"import pathlib, time\ntime.sleep(0.7)\npathlib.Path({str(finished)!r}).touch()\n"
+            "print('test result: ok. 1 passed; 0 failed')\n",
             LIFECYCLE="1", CAPTURE_AFTER="0.1", CAPTURE_FAILS="1",
         )
         status = self.result(child, 0)
