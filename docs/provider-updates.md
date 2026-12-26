@@ -68,7 +68,10 @@ new candidate so stale proposals never linger.
   never form a baseline.
 - **Raw and compiled diffs:** Packets contain recursive JSON diffs (ignoring
   only object key order), atomic array diffs, exact text and hash diffs for
-  non-JSON files, and production catalog projections. The comparison uses the
+  non-JSON files, and production catalog projections. If either provider
+  TOML contains a rejected pricing URL, the packet compares those files by
+  hash only and omits rejected URL values. The archive retains exact inputs.
+  The comparison uses the
   same operation projection for pricing coverage, unoverridden tools, and
   effective tools. Incomplete catalogs report a compiler error in both tool
   views. The diagnostic inventory lists operation omissions and available
@@ -90,7 +93,11 @@ always govern payment. See
 
 ### Pricing capture
 
-- Freezes `[pricing]` and `pricing_key` from provider TOML and captures
+Archive local capture directories from older builds under unused private
+names before recapturing. Replay requires the pricing reads array even when
+it is empty.
+
+- Freezes `[pricing]` from provider TOML and captures
   configured external `[pricing] source` URLs plus `purpose = "pricing"` entries
   from `tools/providers/evidence.toml` as separate advisory reads.
 - Pricing capture failures never block schema candidates or alter schema

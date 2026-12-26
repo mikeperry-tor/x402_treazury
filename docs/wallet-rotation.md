@@ -95,15 +95,25 @@ serialized actor, accepted-input ownership, encrypted snapshots, and
 signed-byte journal with managed funding.
 
 - **Spending cap (`max_send_zec`):** Optional per-send total debit (principal
-  plus SDK-calculated ZIP-317 network fee) saved with acceptance, verified
+  plus SDK-calculated ZIP-317 network fee) saved at acceptance, verified
   against the proposal and final transaction, and preserved across restarts
-  (omitted or `"none"` is unlimited). Before reserving a new request, the
-  service checks that the cap can cover a positive principal and the minimum
-  SDK fee. It uses the requested principal for native sends. For foreign sends,
-  it checks the quoted principal before accepting the send. A quote that
-  exceeds the cap with the minimum fee leaves a saved rejection without a
-  deposit quote or spending authority. Status and identical retries report
-  the rejection. Applies only to direct sends, never managed funding.
+  (omitted or `"none"` is unlimited; applies only to direct sends, never
+  managed funding). Before reserving a new request, the service verifies that
+  the cap covers a positive principal (requested for native sends, quoted for
+  foreign sends) plus the minimum SDK fee. A quote exceeding that bound saves
+  a rejected operation without a deposit quote or spending permission, and
+  status or identical retries report the rejection.
+- **Saved debit cap and retries:** A native retry can attach a debit cap only
+  for a fresh reservation with no prior source work; it never replaces a
+  missing accepted cap with the current listener policy. A missing or
+  malformed debit field in the saved debit cap blocks preparation and
+  submission, an explicit `null` records an uncapped send, and the retired fee
+  field adds no limit. Signed transactions stay available for chain
+  reconciliation even when the saved debit cap metadata is unreadable.
+- **Request ID lookup index:** Direct-send request IDs depend on the saved
+  lookup index. A conflicting lookup fails, while a missing index entry can
+  appear as a new request; if you suspect database damage, stop retries and
+  inspect the saved operation by operation ID before initiating another send.
 - **Non-executable previews (`swap_preview`):** Request advisory Ironwood
   spendability and ZIP-317 fee via the treasury actor using an unsigned
   proposal (for foreign sends, an internal transparent-output shape and an
@@ -163,7 +173,8 @@ local USD conversion-overhead gate:
 
 - **Supported capital:** Only confirmed owned Ironwood notes count as spendable
   capital. Sapling, legacy Orchard, and transparent outputs never authorize
-  spending, shielding, or fallback.
+  spending, shielding, or fallback. Sync observations report only the
+  Ironwood pool balance when known. An absent balance remains unknown.
 - **Offline calculation:** The SDK selects inputs and calculates ZIP-317 fees;
   the application validates exact outputs and fees, journals accepted inputs,
   and runs `create_proposed_transactions` with NU7-aware consensus expiry in
@@ -189,7 +200,7 @@ local USD conversion-overhead gate:
   and `funding_assessment` severity levels and fields live in
   [diagnostic context](development.md#diagnostic-context).
 - **Structured sync errors:** Interruption reports include `category`, fixed
-  `reason`, numeric `grpc_code` and `grpc_status` (for example, code `4`
+  `reason`, numeric `grpc_code`, and `grpc_status` (for example, code `4`
   `DeadlineExceeded` vs. code `14` `Unavailable`), and on shard-tree errors the
   exact variant (`shard_root_conflict`, `shard_checkpoint_pruned`,
   `shard_checkpoint_out_of_order`, `shard_tree_incomplete`), `pool` (`sapling`,
@@ -342,7 +353,10 @@ swap.
   reserve after `swap_timeout_seconds`. The first broadcast sets the clock in
   `funding_health.started_at`. For older records without that time, the first
   stall check persists the earliest saved provider observation or the current
-  time in `funding_health.started_at` so stall age survives restarts. The group
+  time in `funding_health.started_at` so stall age survives restarts. Only
+  the current operation can clear a completed job's timeout when publishing
+  observation health. A callback for an archived operation leaves the
+  successor unchanged. The group
   can have up to `max_unresolved_stalled_swaps` automatic releases awaiting
   settlement. A late Base credit on an uncredited wallet, conclusive expiry or
   refund of all outstanding attempts, or manual acknowledgment frees room for
@@ -409,16 +423,23 @@ groups).
 
 ## Payment reconciliation
 
-- **Insufficient-funds traversal:** Managed `PaidClient` calls may try each
-  remaining eligible wallet once only after a signed attempt receives a pinned
+- **Insufficient-funds traversal:** For unrestricted `GET`, `HEAD`, and
+  eligible x402 `POST` calls, a managed client may try each remaining
+  eligible wallet once only after a signed attempt receives a pinned
   structured insufficient-funds `402` response (`PAYMENT-REQUIRED` with exact
   `error: insufficient_funds` or failed `PAYMENT-RESPONSE` with that exact
   `errorReason`). Each attempt uses that wallet's own transport and fresh
   challenge; all prior signed authorizations remain potentially chargeable.
   Settlement receipts (`PAYMENT-RESPONSE` and `X-PAYMENT-RESPONSE`) take
-  precedence over simultaneous challenges, and duplicate protocol headers never
-  permit a retry. Other HTTP errors, transport errors, malformed replies, and
-  successful responses never trigger another wallet attempt.
+  precedence over simultaneous challenges. The client does not retry if a
+  protocol header repeats or the record used for the decision contains
+  duplicate JSON keys. For methods outside the retry policy, a recognized
+  rejection still requests balance reconciliation. No wallet retry follows
+  a different HTTP error, a transport error, a malformed reply, or a
+  successful response.
+- **Upstream JSON:** Base RPC and NEAR Intents responses with duplicate
+  object keys or numbers that lose precision on decoding cannot supply
+  balance evidence, quote terms, or bridge minimums.
 - **Canonical Base proofs (`rotation/base.rs`):** Verify chain ID, the
   provider's `finalized` anchor (no separate depth setting), block-pinned USDC
   balances, and EIP-3009 nonce usage. Used nonces or confirmed-chain-time
@@ -449,14 +470,19 @@ remain available for observation.
 - **Journal before disclosure:** Exact selected inputs commit before
   calculation; completed snapshots and signed bytes commit before broadcast
   authority is granted. Each open calculation or signed original reserves its
-  selected inputs until source closure, including after a full SDK rescan.
-  Other preparations can use disjoint Ironwood notes. Each authenticated
-  readable input in a damaged record still reserves its note. Unknown inputs
-  stop new preparation while observation and publication of accepted work
-  continue. An operator can
+  selected inputs until source closure, including after a full SDK rescan;
+  other preparations can use disjoint Ironwood notes. The note-exclusion
+  reader frames borrowed entries separately so a damaged entry cannot hide a
+  valid note, while signing still requires a valid preparation. Each
+  authenticated readable input in a damaged record still reserves its note,
+  and unknown inputs stop new preparation while observation and publication of
+  accepted work continue. An operator can
   [quarantine the exact outgoing source](wallet-cli.md#recovery-commands) to waive
-  its unknown-input fence. Readable reservations, unknown inputs from other
-  operations, and pending SDK reconciliation still constrain preparation.
+  its unknown-input fence, while readable reservations, unknown inputs from
+  other operations, and pending SDK reconciliation still constrain preparation.
+- **Submission preflight:** The sender checks the chain tip before the Store
+  records broadcast intent. Each submission consumes its operation's preflight.
+  Missing or mismatched preflight leaves the outcome unknown without a send.
 - **Unpublished calculation recovery:** After exclusive offline SDK
   reconstruction with no live calculation owned, a calculation without an
   outgoing journal, factual transaction, or prior source disposition closes
@@ -467,7 +493,9 @@ remain available for observation.
 - **Quote refresh:** Requires proof of no accepted calculation and no outgoing
   bytes, archiving the old binding and allocating a fresh operation ID and
   refund receiver. Expired returned quote deadlines block new preparation and
-  first submission (with no extra 5-minute margin).
+  first submission (with no extra 5-minute margin). Scheduling, submission,
+  and explicit rebroadcast use the deadline in the authenticated quote for
+  the original operation, even if the plaintext deadline is missing or stale.
 - **Bound NEAR `SUCCESS`:** Validated `SUCCESS` for the exact saved quote and
   deposit binding closes local source work immediately (even if Zcash
   confirmation is pending or later reorgs), without fabricating a Zcash
@@ -481,12 +509,19 @@ remain available for observation.
   finite inclusive consensus expiry (40 blocks pre-NU7, 120 post-NU7), and one
   completed canonical tip scan beyond expiry plus configured depth; the SDK
   releases expired pending spend links automatically.
+  A saved confirmation takes precedence over an older expiry record. If a
+  reorg removes confirmation for an unresolved source, the Store archives
+  the old expiry evidence and reopens the original transaction unless the new
+  scan proves expiry.
 - **Archived swap observation:** After a replacement attempt opens a fresh
   operation ID, archived accepted NEAR requests retain independent exact-ID
   status polling (`DEBUG` while unresolved). A late `SUCCESS` on an archived
   attempt fulfills the initial claim and prevents undisclosed replacement
   broadcasts without closing an already-disclosed replacement's source
   liability.
+  If Zcash confirms a superseded source after the swap reported `FAILED`,
+  status and credit checks resume even before the Store archives the old
+  expiry record. Pending delivery prevents wallet retirement.
 - **No per-job recovery cutoff:** Replacement requires safe original source
   closure, an unconsumed claim, and enabled funding authority. Malformed
   advisory counters, unknown status labels, or unreadable polling timestamps
@@ -530,6 +565,9 @@ Ironwood shortfall.
   recovery or extend broadcast eligibility. Canonical reconciliation can close
   an intact signed direct transaction even when its separate swap record is
   unreadable. The unreadable record gives no submission permission.
+  Ambiguous saved transaction facts cannot authorize broadcast. Advisory
+  reads can still use the authenticated quote deadline. Confirmation and signed
+  expiry recovery remain available from the original transaction.
 - **No unnecessary gates:** Stale projections, provider amount differences, fee
   deductions, and missing optional corroboration never block authorized work or
   reopen completed outcomes. Never add a financial check without naming the
@@ -577,8 +615,7 @@ Ironwood shortfall.
   USDC credit belongs to the original wallet, and scans requested by other
   work still check its saved refund receivers.
 - **No transparent shielding:** Returned Ironwood receipts become spendable
-  under normal SDK confirmation rules. Transparent-input shielding and
-  `wallet shield-refunds` are unsupported and fail closed.
+  under normal SDK confirmation rules. The wallet cannot shield transparent inputs.
 - **Encrypted storage and backups:** `rotation/store.rs` stores snapshots, EVM
   keys, funding and outgoing journals, roles, calculations, and authorizations
   in one owner-only SQLite database (schema 23), encrypting sensitive records
@@ -590,6 +627,8 @@ Ironwood shortfall.
 ## Wallet observation policy
 
 Observation scope, cadence, and stop rules belong to the work requesting them.
+The Store checks that each certified balance belongs to the wallet being
+updated before caching the observation or recording credit.
 If the managed funding worker is absent or exits on its own, the treasury
 continues direct operations and uses completed Zcash scans to close accepted
 managed source transactions on confirmation or verified signed expiry.
@@ -604,6 +643,7 @@ shortening the cooldown.
 | New initial-funding preparation | One scalar Base check in the credit lane before SDK input selection, reusing a recent check for that wallet | The quoted operation reuses its check while it waits for Ironwood. Positive credit consumes the claim, and an advisory RPC error lets preparation proceed. |
 | Unfilled enabled reserve claim waiting for ZEC | Shared ZEC scans (60s after completion; 90s, 180s, and 300s backoff) | Stops when no enabled claim can advance. Rejected quote authentication pauses the unsigned claim's scans while quote retries continue |
 | Accepted initial funding awaiting Base credit | Shared scalar Base recipient check (60s completion floor). The group balance observer checks accepted recipients when the funding worker stops. It also checks archived deliveries and swaps with bound `SUCCESS` while the worker runs. | First positive credit permanently finishes the credit check |
+| Released reserve with credit recorded before release | The group balance observer checks the retained wallet for current and archived deliveries on the same 60s floor. | A bound `SUCCESS` stops requesting checks while the advisory balance is positive. Other unresolved attempts and queued refreshes keep their own checks. The balance cannot prove a second delivery, permit retirement, or free an automatic release. |
 | Queued refresh after a recognized signed insufficient-funds `402` | Coalesced asynchronous scalar Base refresh per wallet (60s floor) | Success (including zero) finishes the request; errors retain follow-up |
 | `READY` reserves in a group with no healthy payer or refill vacancy | Wallet-scoped finalized and latest Base balance checks (60s completion floor with error backoff); keeps the saved advisory estimate at `latest` while awaiting finality | A healthy `ACTIVE` payer, a `READY` payer with a usable signer, a positive estimate, and compatible positive finalized evidence, or a refill vacancy ends demand |
 | Eligible `RETAINED` retirement | Candidate-scoped canonical authorization pages and dual balance proof (60s floor with error backoff) | Retirement or verified `latest` above tolerance finishes demand; unresolved obligations defer checks |
@@ -638,9 +678,9 @@ invariants:
   parse it, or match it to the saved address, no authorization is journaled
   for that wallet. For unrestricted `GET`, `HEAD`, and x402 `POST`, the
   client tries another eligible wallet from the captured inventory with a
-  fresh challenge on that wallet's transport. Manual headers and direct calls
-  with a bound payer keep their original payer. The client preserves the
-  damaged wallet and its existing liabilities.
+  fresh challenge on that wallet's transport. Calls with nonempty manual
+  headers keep their original payer. The client preserves the damaged
+  wallet and its existing liabilities.
 - **Narrow insufficient-funds fallback:** After signed dispatch, only the
   [pinned x402 insufficient-funds encodings](../tests/fixtures/x402/insufficient-funds.json)
   on a signed `402` earn another wallet attempt (`PAYMENT-REQUIRED` with exact

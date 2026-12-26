@@ -79,7 +79,15 @@ review, squashing mechanics, convergence limits, and review methods;
   fix commit as work progresses. Each `--fixup` or standalone fix review
   verifies the fix (and its regression coverage for code or behavioral defects)
   and checks the touched module or guide and immediate siblings or callers for
-  the same defect class.
+  the same defect class. When a `--fixup` or standalone fix corrects a defect
+  at a split or duplicated boundary (see
+  [Simplification and complexity challenge](#review-method-and-findings)),
+  flag the split boundary itself as a finding so recurring failure classes
+  trigger consolidation rather than another local patch. Treat a **third**
+  `--fixup` or standalone fix for the same failure class or split boundary on
+  the same branch as an immediate stop-and-consolidate trigger: collapse the
+  shared boundary directly (or schedule a focused consolidation slice) instead
+  of landing a fourth local patch.
 - Address review findings for defects introduced by commits in the current
   series with `git commit --fixup=<introducing-SHA>`, including a regression
   test that fails without the fix (for code or behavioral defects). Put each
@@ -99,29 +107,38 @@ review, squashing mechanics, convergence limits, and review methods;
 
 - At each integration boundary, run a fresh independent review over the
   accumulated commits since the previous boundary (or starting baseline), the
-  full unsquashed `--fixup` set, complete call chains, validation evidence, and
-  all prior findings to check for recurring causes, cross-phase interactions,
-  coverage gaps, and complexity, simplification, or alternate-design
-  opportunities.
+  full unsquashed `--fixup` set, complete call chains, validation evidence,
+  and all prior findings, plus an **independent bugfix consolidation pass**
+  over all standalone `fix` commits (pre-existing or unrelated bugs found
+  during testing or review) accumulated in the boundary **and across the
+  branch since the starting baseline (`git log <base>..HEAD`)**. Grouping
+  independent `fix` commits across boundaries catches recurring structural
+  causes that trickle in across phases even when fewer than three land inside
+  one boundary; check for recurring causes, cross-phase interactions, coverage
+  gaps, and complexity, simplification, or alternate-design opportunities.
 - For substantive Rust refactors and architecture boundaries, complete the CogC
   and CycC review in
   [complexity review discipline](../../tests/COMPLEXITY.md#review-discipline)
   and use hotspots to drive simplification.
-- Treat a large or clustered set of fixups as a strong signal that the approach
-  or implementation is too fragile or too complex. When that happens, the
-  reviewer must diagnose the underlying pattern and propose concrete, simpler
-  alternate designs (naming what state, checks, or branches can be removed or
-  collapsed while preserving financial, network, and state-compatibility
-  invariants).
+- Treat a large or clustered set of `--fixup` commits or standalone `fix`
+  commits touching the same boundary or failure class as a strong signal that
+  the approach or implementation is too fragile or too complex. When that
+  happens, the reviewer must diagnose the underlying pattern and propose
+  concrete, simpler alternate designs that collapse the shared boundary
+  (naming what state, checks, or branches can be removed or unified while
+  preserving financial, network, and state-compatibility invariants).
 - When a simpler design removes the recurring failure class, refactor or
-  replace the fragile code (updating the plan if needed) instead of adding more
-  incremental fixups. In each boundary fix round, commit the boundary fixes or
-  refactors as `--fixup` commits targeting the introducing phase commit (or
-  `git commit --fixup=amend:<superseded-SHA>` when replacing an entire phase)
-  and run one fresh boundary re-review covering both the new fixups and the
-  updated boundary diff until zero unresolved material findings remain. If the
-  coordinator declines a proposed alternate design, record why the current
-  design is necessary.
+  replace the fragile code (updating the plan or scheduling a focused
+  consolidation slice if needed) instead of adding more incremental fixups or
+  point fixes. In each boundary fix round, commit fixes or refactors for
+  series-introduced work as `--fixup` commits targeting the introducing phase
+  commit (or `git commit --fixup=amend:<superseded-SHA>` when replacing an
+  entire phase), and land boundary consolidation for clustered pre-existing
+  standalone fixes as a dedicated consolidation commit or slice. Run one fresh
+  boundary re-review covering both the new commits and the updated boundary
+  diff until zero unresolved material findings remain. If the coordinator
+  declines a proposed alternate design, record why the current design is
+  necessary.
 
 ### Local-branch squashing and post-squash review
 
@@ -229,61 +246,70 @@ review, squashing mechanics, convergence limits, and review methods;
   intended scope, acceptance evidence, documented deviations, missing portions,
   unsupported completion claims, and unexplained departures. Agreement with the
   plan does not establish correctness.
-- **Simplification and complexity challenge:** Look for simpler alternate
-  designs, especially ones that rely on existing components, sub-components, or
-  dependency guarantees rather than new state, checks, or wrappers, and
-  especially when fixups cluster in one area. Flag over-engineering, double
-  enforcement (re-checking the same property instead of defense in depth; see
-  [writing style](../writing-style.md#approved-terms)), parallel state, fragile
-  ownership, speculative machinery, or other overly complex behaviors that can
-  be simplified or removed. Evaluate concrete simplifications against the
-  contracts they must preserve without expanding into speculative redesign.
+- **Simplification and complexity challenge:**
+  - **Prefer existing guarantees:** Look for simpler designs that rely on
+    existing components or dependency guarantees rather than new state,
+    checks, or wrappers, especially when `--fixup` or standalone `fix` commits
+    cluster in one area.
+  - **Collapse split boundaries:** Flag over-engineering, double enforcement
+    (re-checking the same property instead of defense in depth; see
+    [writing style](../writing-style.md#approved-terms)), duplicated validation,
+    untyped `serde_json::Value` internal plumbing, parallel `anyhow` downcast
+    ladders, path re-opens after validation, and speculative machinery. Model
+    legitimate caller differences (access mode, directory policy, method retry
+    rules, or payer capabilities) as a small enum or policy struct passed into
+    one owner rather than parallel wrappers.
+  - **Guard consolidated boundaries:** Pair a consolidated trust boundary
+    (network egress, private SQLite opening, strict untrusted JSON, or
+    parse-boundary secret redaction) with a compile-time witness type or
+    lightweight source-audit test (as in `tests/network_audit.rs`) so future
+    bypasses fail CI. Evaluate concrete simplifications against the contracts
+    they must preserve without expanding into speculative redesign.
 - **Concrete failure scenarios, strict parsing, concurrency, secrets, and test
   boundaries:** Exercise failure scenarios tied to the changed contracts (such
   as concurrent agent calls, competing wallet state resolution, reserve
   generation release and replacement, cancellation, crash and restart,
   blockchain reorgs, Tor outages, and offline and online transitions), tracing
   progress, ownership, recovery, forbidden side effects, and regression
-  coverage without demanding unrelated scenarios.
-  - Verify that active security, financial, network, and policy configuration
-    parsers reject malformed, ambiguous, or unrecognized fields (for example,
-    `#[serde(deny_unknown_fields)]`) rather than silently ignoring them, so
-    typos or malformed settings cannot silently weaken security, financial, or
-    network policy, while preserving documented best-effort handling of
-    unsupported external OpenAPI operations and malformed optional history.
-  - For changes touching shared, file-locked, or async state read under a lock,
-    review by enumeration: list every read site, trace where the value is used
-    after releasing the lock, and verify what protects the value between read
-    and use (holding the lock through mutation, atomic write-and-replace, or
-    generation-tagged recheck on commit).
-  - For secret generation, comparison, persistence, and logging, verify CSPRNG
-    generation for keys and tokens, constant-time comparisons for secrets and
-    authentication material, zeroing of secret and ephemeral key material on
-    drop (`zeroize`), atomic restrictive file creation without world-readable
-    windows, macOS inherited-ACL rejection, permission preservation across
-    backup and restore, redaction of credentials and upstream prose from logs,
-    redaction of secrets from wire outputs, and keeping credentials, upstream
-    error prose, and upstream prose that may carry credentials out of caches,
-    previews, and unencrypted state, to prevent predictable keys, timing leaks,
-    lingering key material in memory, world-readable or ACL-inherited secret
-    windows, and credential leaks.
-  - Treat production code bypasses and test helpers as part of the security and
-    correctness boundary so test shortcuts cannot mask regressions or leak into
-    production: production code must not add test-only bypass switches that
-    weaken listener authentication, network isolation, Ironwood-only rules, or
-    payment caps; positive-path cryptographic and signing tests must exercise
-    production verification pathways rather than plaintext or canned success
-    results; and test helpers must not weaken policy checks or mutate shared
-    process-global state without isolation.
-- **Pattern-sweep prior findings across the branch:** While individual
-  `--fixup` and standalone fix reviews check the touched module or guide and
-  immediate siblings or callers for the same defect class, integration-boundary
-  reviews and final combined review trace all accumulated prior findings (and
-  any remaining unsquashed fixups) across the branch as a collection for
-  recurring causes, shared invalid assumptions, overly complex or fragile
-  design patterns that can be simplified or removed, regression-coverage gaps
-  elsewhere in the branch, and whether recurring patterns require a wider
-  audit, simplification, or design change.
+  coverage without demanding unrelated scenarios. Follow
+  [testing efficiency](../testing.md#testing-efficiency): request small
+  parameterized bounds and lightweight offline synthetic fixtures rather than
+  literal multi-hundred-MiB disk fixtures, unnecessary daemon subprocesses, or
+  duplicate regression suites when existing regressions already cover the
+  invariant.
+  - **Strict configuration and JSON parsing:** Verify that active security,
+    financial, network, and policy parsers reject unknown, ambiguous, or
+    malformed fields (`#[serde(deny_unknown_fields)]`) and that untrusted JSON
+    at financial, security, and routing boundaries rejects duplicate keys and
+    preserves exact numbers, while preserving documented best-effort handling
+    of unsupported external OpenAPI operations and malformed optional history
+    (see [AGENTS.md](../../AGENTS.md#financial-and-network-boundaries)).
+  - **Shared and locked state:** For changes touching shared, file-locked, or
+    async state read under a lock, review by enumeration: list every read
+    site, trace where the value is used after releasing the lock, and verify
+    what protects the value between read and use (holding the lock through
+    mutation, atomic write-and-replace, or generation-tagged recheck on commit).
+  - **Secrets, permissions, and redaction:** Verify CSPRNG generation for keys
+    and tokens, constant-time secret comparison, `zeroize` on drop, atomic
+    owner-only file creation, macOS inherited-ACL rejection, and permission
+    preservation across backup and restore. Also verify parse-boundary
+    redaction of rejected config and environment values, redaction of
+    credentials and upstream prose from logs and wire outputs, and exclusion
+    of credentials and upstream error prose from caches, previews, and
+    unencrypted state.
+  - **Production and test boundaries:** Treat production bypasses and test
+    helpers as part of the security boundary: production code must not add
+    test-only bypass switches weakening authentication, network isolation,
+    Ironwood-only rules, or payment caps; cryptographic and signing tests must
+    exercise production verification paths; and test helpers must not weaken
+    policy checks or mutate process-global state without isolation.
+- **Pattern-sweep across the branch:** Individual `--fixup` and standalone fix
+  reviews check the touched module or guide and its immediate siblings;
+  integration-boundary and whole-branch combined reviews also perform the
+  cross-branch standalone `fix` sweep defined in
+  [Integration boundaries and simplification](#integration-boundaries-and-simplification)
+  to catch recurring split boundaries, shared invalid assumptions, and
+  coverage gaps hidden by a flattened diff.
 - **Documentation review (technical first, style last):** Substantive
   documentation and plan changes state operational, security, and financial
   facts, so verify technical accuracy before reviewing prose style. Check each

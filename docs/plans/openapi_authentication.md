@@ -140,10 +140,11 @@ Default behavior must cover both forms of identity change:
 
 1. A committed managed ACTIVE replacement invalidates all pre-rotation reusable
    auth in affected source/listener bindings whose effective option is true,
-   including credentials associated with previously retained payers. Static
-   signer replacement is the corresponding event
-   for static bindings. Reconcile persisted identity/invalidation on restart before
-   any authenticated I/O; missed process-local notifications cannot revive auth.
+   including credentials associated with previously retained payers. For static
+   bindings, replace the client or listener when the signer changes. Existing
+   clients keep their original signer. Invalidate cached credentials for the
+   replaced binding. Reconcile persisted identity and invalidation on restart before
+   any authenticated I/O. Missed notifications cannot revive auth.
 2. A per-call price handoff or insufficient-funds traversal may choose another
    wallet without publishing ACTIVE replacement. Before that wallet's first
    unsigned request, it cannot inherit the prior wallet's auth under the default.
@@ -173,7 +174,7 @@ the original payer. A failed auth response does not authorize switching identiti
 refreshing tokens, replaying signed work or acquiring a replacement resource.
 
 At the first design review choose the smallest durable representation that proves
-these races, including concurrent active promotion, static replacement, late
+these races, including concurrent active promotion, static client replacement, late
 capture and restart. Reuse authoritative wallet transitions where possible; do not
 create a second wallet lifecycle or monetary ledger. If an auth invalidation
 generation is necessary, justify its exact stale-publication invariant and keep it
@@ -240,7 +241,7 @@ Before A01, obtain independent read-only design review of the whole proposal and
 the concrete storage/rotation representation. Resolve material findings before
 building on them. The coordinating author integrates findings and owns completion.
 
-### A01 — Compile OpenAPI authentication requirements
+### A01 -- Compile OpenAPI authentication requirements
 
 Add normalized effective-security metadata to catalog operations and configuration
 bindings. Implement inheritance, alternatives/conjunctions, anonymous overrides,
@@ -256,7 +257,7 @@ alternatives and `security: []`), secret-free inspection and unchanged x402 beha
 Add the implemented
 metadata contract to `docs/authentication.md` and `docs/configuration.md`.
 
-### A02 — Deliver host-managed auth with rotation and response capture
+### A02 -- Deliver host-managed auth with rotation and response capture
 
 Implement credential provision/capture, private persistence, opaque references,
 operation-bound injection, redaction, cancellation ownership and default rotation
@@ -265,7 +266,7 @@ retry/different-payer handoff behavior. Do not land an enabled purchase/capture 
 before its credential use, clearing and recovery boundary exist.
 
 Relevant consumers: `src/payment.rs`, its submission/ownership paths, catalog-bound
-tools, `src/output.rs`, listener ownership, static signer replacement, managed
+tools, `src/output.rs`, listener ownership, static client replacement, managed
 admission and `src/rotation/store/capacity.rs`. Keep requests in `src/network.rs`.
 
 Acceptance: focused synthetic tests cover supported schemes and wire collisions;
@@ -287,7 +288,7 @@ and no hidden credential resurrection. Compare CogC/CycC with the agreed baselin
 review unchanged payment/admission hotspots and concrete simpler representations.
 Exit only after material findings and their regressions are resolved.
 
-### A03 — Expose constrained authenticated raw calls
+### A03 -- Expose constrained authenticated raw calls
 
 Reuse the shared resolver for an explicit source/operation/auth reference on raw
 calls, preserving existing anonymous raw behavior. Carry the same owner, source
@@ -299,7 +300,7 @@ wrong principals, forged references and arbitrary auth headers before I/O. Test
 both direct and on-demand consumers, relay exclusion and secret-free previews.
 Update `docs/agent-sources.md`, configuration and `docs/authentication.md`.
 
-### A04 — Integrate, validate and remove this completed plan
+### A04 -- Integrate, validate, and remove this completed plan
 
 Review provider compatibility policy against the implemented mechanism. Do not
 enable Ausca, agmail or owned-mailbox purchases merely because auth now exists:
@@ -333,7 +334,7 @@ explicit simplification/disposition decisions under the complexity guide. Genera
 reports stay under ignored `target/`; helper extraction alone is not simplification.
 
 Run focused tests through Makefile entrypoints first, selecting socket-capable
-execution before localhost fixtures. Likely owners include `tests/headers.rs`,
+execution before localhost fixtures. Likely owners include `tests/catalog/headers.rs`,
 `tests/config.rs`, `tests/managed_config.rs`, `tests/network_audit.rs`, payment and
 rotation module tests, and discovery raw-call tests. Select exact test names after
 implementation and verify nonzero counts, forbidden side effects and test wiring.

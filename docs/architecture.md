@@ -2,7 +2,8 @@
 
 `x402_treazury` exposes x402-paid HTTP APIs as MCP tools, manages Zcash-funded
 rotating Base USDC wallets, and routes traffic through a centralized network
-layer supporting both direct connections and Tor.
+layer supporting both direct connections and Tor. The executable shares
+`src/lib.rs` with repository tools and tests. Its Rust API is internal.
 
 ## Catalog configuration and execution
 
@@ -20,6 +21,7 @@ across these modules:
 | `src/catalog_state.rs` | Owns live source snapshots, runtime publication, tool-name ambiguity suppression, and on-demand search cursors. |
 | `src/catalog_refresh.rs`, `src/discovery/refresh.rs` | Coalesces automatic catalog refreshes triggered by final unsigned HTTP `404`, `405`, or `410` responses for static and dynamic sources. |
 | `src/payment.rs` | Handles x402 challenges, payment caps, wallet selection, EIP-3009 and Permit2 signing, recognized insufficient-funds wallet traversal, and optional HTTP/2 cover traffic. |
+| `src/strict_json.rs` | Checks decoded object keys and numeric precision before routing, payment, registry, and qualification decisions. Raw offer fields retain their original bytes. |
 | `src/http_cache.rs` | Implements the private owner-only SQLite discovery cache (`http-cache/discovery-v1.sqlite`) for remote catalogs, external pricing, and observed offers. |
 | `src/discovery_relay.rs` | Executes ordered paid relay fallback for catalogs, help documents, directory searches, and opt-in API requests. |
 | `src/providers.rs` | Embeds bundled provider metadata, curated schemas, and offline search support. |
@@ -134,10 +136,30 @@ and isolation policy, transport flags, timeouts, limits, and resource kind.
   after new sends or receives are disabled. See
   [direct swap control](configuration.md#direct-swap-control).
 
+### Strict JSON decoding
+
+Untrusted network, MCP, storage, and qualification JSON at financial, security,
+and routing boundaries decodes through `src/strict_json.rs` or
+`config_io::parse_json` and `config_io::decode_json` (with
+`qualification::records` enforcing named objects for current qualification
+records). These helpers reject duplicate object keys and preserve exact numeric
+representations instead of last-key-wins `Value` decoding (while `config_io`
+and `qualification::records` also discard parser causes so rejected values
+never leak), preserving documented best-effort handling of unsupported external
+OpenAPI operations and malformed optional history. `tests/network_audit.rs`
+checks production sources via AST inspection to block direct `serde_json`
+readers across audited operational modules and `from_value` bypasses in audited
+financial, security, and evidence modules.
+
 ## MCP and output boundaries
 
 `src/server/` serves stateless Streamable HTTP at `/mcp` (no session header or
 sticky session required) and stdio for standalone providers.
+Both transports check complete JSON messages before rmcp constructs maps.
+Duplicate keys and numbers that would lose precision fail before dispatch.
+HTTP checks the body after authentication, Host, Origin, Accept, and
+Content-Type checks. Stdio rejects
+ambiguous messages as invalid requests and continues at the next line.
 
 - **Incoming bounds and authentication:** MCP HTTP requests have a 4 MiB body
   limit (returning HTTP `413` with a stderr warning). Bearer authentication
@@ -163,7 +185,8 @@ sticky session required) and stdio for standalone providers.
   `max_spec_bytes`).
 - **JSON response projection:** Provider `response_mappings` can omit verbose
   JSON object fields locally after the response arrives (never deleting array
-  elements). When a mapping both extracts images and omits fields, image
+  elements). The strict decoder checks the whole document before projection.
+  When a mapping both extracts images and omits fields, image
   extraction runs first on the same parsed response. Result advisories disclose
   every omitted path and removal count.
 - **Structured results:** Built-in dispatch can return JSON in
@@ -186,11 +209,17 @@ sticky session required) and stdio for standalone providers.
   from the shared hint cache so concurrent calls retain their own offer, and
   reflects the latest offer rather than settlement or a sum of authorizations.
   Relay fees and cached help never produce a target `x402_pricing` block, and
-  body-only library helpers skip this block.
+  internal body-only helpers skip this block.
 - **Error formatting:** Unsuccessful MCP API errors return a concise failure
   kind, the known HTTP status (distinguishing relay status from reported
-  destination status), and a single warning not to auto-retry potentially
-  chargeable or uncertain write calls. Internal error chains retain sanitized
+  destination status), any exceeded byte limit, and a single warning not to
+  auto-retry potentially chargeable or uncertain write calls. If a response
+  body fails after headers arrive, diagnostics retain the status from that
+  exchange; an interrupted or oversized unsigned `402` challenge does not
+  establish payment rejection.
+- **Error diagnostics and redaction:** For API relay fallback, the paid client
+  attaches the no-retry warning once using the original request method and
+  payment evidence across all attempts. Internal error chains retain sanitized
   upstream context and payment receipt error fields (`errorReason` and
   `errorMessage`), while logs emit only fixed safe categories without upstream
   prose.
@@ -218,9 +247,16 @@ On `SIGINT` or `SIGTERM`, serving stops accepting new calls and drains accepted
 work with 10-second stderr progress reports and no fixed drain deadline. A
 second signal forces exit with an unknown-outcome warning while preserving
 reservations and journals. Client disconnects and stdio EOF stop response
-delivery without abandoning accepted calls.
+delivery without abandoning accepted calls. Stdio also handles shutdown
+signals during initialization, even when the client keeps stdin open.
+Keep reading stdout through shutdown. A blocked reply can hold up runtime
+teardown after the signal handler has stopped listening.
 
 ## Wallet selection and network isolation
+
+Base reconciliation publishes verified evidence for the captured wallets and
+authorizations. A partial wallet query leaves other balances untouched. Each
+wallet's checkpoint governs compatibility when observations overlap.
 
 ### Bootstrap routing
 
@@ -294,9 +330,16 @@ Method retry boundaries are enforced strictly before any retry or relay:
   method's relay list, before any target signing. Any prior signed target
   attempt suppresses relay fallback. Relayed `402` responses are terminal and
   never signed.
-- **Recognized insufficient-funds traversal (managed profiles only):** After a
-  signed attempt receives a recognized structured insufficient-funds `402`
-  response, selection may visit each remaining eligible wallet in the pool's
+- **Unsigned payer handoff:** A validated price challenge can move an
+  unrestricted request to another eligible payer before signing, for any
+  method. Each payer obtains its own challenge. If a wallet cannot load its
+  signer before journal admission, only an unrestricted `GET`, `HEAD`, or
+  payment-gated `POST` may switch wallets. Private headers stay with the
+  original wallet even when its signer fails.
+- **Recognized insufficient-funds traversal (managed profiles only):** After
+  signing, only unrestricted `GET`, `HEAD`, and eligible x402 `POST` requests
+  can retry. On a structured insufficient-funds `402` response, selection
+  may visit each remaining eligible wallet in the pool's
   current inventory once, fetching a fresh unsigned challenge through each
   wallet's own transport. A failed attempt to queue the asynchronous balance
   read leaves traversal available. Each signed authorization remains
@@ -326,32 +369,56 @@ canonical Base mainnet USDC (`0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`).
 
 - **Supported schemes and mechanism selectors:** Static profiles support x402
   v1 and v2 `exact` and v2 `upto` (Permit2 `upto` requires an externally
-  provisioned allowance and never auto-approves one). Managed profiles support
+  provisioned allowance and never auto-approves one). Static v2 `exact`
+  requires `extra.assetTransferMethod` to be absent, `"eip3009"`, or
+  `"permit2"`. Managed profiles support
   v1 and v2 `exact` EIP-3009 only, requiring v2 `extra.assetTransferMethod` to
   be absent or `"eip3009"` (rejecting Permit2 and unknown transfer selectors).
+- **Offer selection:** Both payers require a positive amount, a nonzero
+  recipient, and a positive timeout. Managed payers require decimal strings
+  for atomic amounts. Static payers also accept JSON unsigned integers up
+  to the maximum `u64` value. Static payers select the first eligible
+  `exact` offer, then the first eligible `upto` offer if no exact offer
+  qualifies. Managed payers choose the lowest eligible amount and keep
+  challenge order on ties. Both check the signed fields against the selected
+  offer and payer before sending a payment.
+- **Signing domains:** EIP-3009 offers require `extra.name` set to
+  `"USD Coin"` and `extra.version` set to `"2"`. Both payers skip offers
+  with a different domain and continue checking the remaining offers.
+  Permit2 uses its own signing domain, but static v2 `exact` offers still
+  require strings for both fields. Static v2 `upto` offers may omit them.
+  These offers require a nonzero facilitator address and may specify
+  `"permit2"` as the transfer method.
 - **Version selection:** An operator can pin the
   [provider payment version](configuration.md#provider-payment-version).
   The bounded unsigned challenge selects the envelope before either signer
   runs. Each eligible managed wallet uses the same pin on its own challenge.
-- **Top-level challenge extensions:** Managed payments strip top-level
-  challenge extensions before validation and signing so unrecognized or
-  optional extensions cannot silently alter signing behavior. Stripping
-  extensions provides neither wallet-ownership authentication (SIWX) nor seller
-  receipts or vendor idempotency keys, so providers requiring them may reject
-  payment; see
+- **Top-level challenge extensions:** All payers treat `"extensions": null` as
+  absent and reject non-object, non-null `extensions` values. Static v2 `exact`
+  payments reject extensions with numbers that cannot be forwarded exactly.
+  Static `upto` omits `extensions` before signing because the client has no gas
+  sponsorship provider. Managed payments strip top-level challenge extensions
+  before validation and signing so unrecognized or optional extensions cannot
+  silently alter signing behavior. Stripping extensions provides neither
+  wallet-ownership authentication (SIWX) nor seller receipts or vendor
+  idempotency keys, so providers requiring them may reject payment; see
   [payment extension boundaries](../providers/CAVEATS.md#payment-extension-and-offer-boundaries).
 - **Opaque offer metadata and amount fields:** `accepts[].outputSchema` and
-  informational `extra` fields are treated as opaque metadata and echoed
-  unchanged without affecting payment authority. On v2 challenges, `amount`
+  informational `extra` fields do not affect payment authority.
+  [Version 1 negotiation](configuration.md#provider-payment-version)
+  compares decoded offers. Both payers preserve the original v2 offer
+  in `accepted`, including numeric annotations outside
+  the range of machine integers and floating-point numbers. Managed payment
+  journals hash that same offer. On v2 challenges, `amount`
   alone governs the atomic payment amount (any legacy `maxAmountRequired` is
   opaque); v1 challenges use `maxAmountRequired`. Per-payment
   `max_api_payment_usdc` is checked in exact atomic micro-USDC before signing,
   and v2 challenge descriptions cap at 500 characters for facilitator
   compatibility.
-- **Offer metadata:** Validated v2 offers populate both the call's
+- **Offer metadata:** Validated managed offers populate both the call's
   `x402_pricing` MCP block and, for managed calls backed by a remote catalog
   cache entry, the shared runtime price-hint cache. Advertised spec prices and
   relay fees remain separate from observed target offers.
-- **Cover traffic:** `ManagedPool::pay_with_cover` accepts an optional cover
+- **Cover traffic:** `PaidClient` applies an optional cover
   profile bound to the same payer transport and origin. See
   [cover traffic](cover-traffic.md).

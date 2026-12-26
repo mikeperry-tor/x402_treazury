@@ -33,7 +33,7 @@ Retain fixtures by responsibility:
   `provider_payment_challenges.json`, consumed by signing tests.
 - **Deployment routing witnesses:** `tests/fixtures/otto_routing_openapi.json`
   reproduces the removed `generate_meme` and `video_gen` selector failure in
-  `research_desk.toml` (`tests/deployment_provider_updates.rs`).
+  `research_desk.toml` (`tests/provider_catalogs/deployment_provider_updates.rs`).
 - **Offline qualification request schemas:** Retain complete path objects and
   transitive local `$ref` closure so `tests/live/runner/presets.rs` validates
   reviewed requests against independently captured schemas (arguments never
@@ -108,9 +108,9 @@ Additional notes:
 | Locus | All 137 free REST objects verifying 135 gateway reads and 2 participation-write exclusions, both public manifests, 4 job and result objects, and paid reports compared against original schemas (minus `$schema` and media examples). |
 | NewsGurus | All 49 raw Bazaar resources compared parameter-by-parameter against `providers/newsgurus/openapi.json`, preserving path templates, required lists, prices, prose, and status routing. |
 
-Refresh these inputs alongside their consumers (`tests/socialfetch.rs`,
-`tests/credit_pricing.rs`, `tests/public_demo_profiles.rs`,
-`tests/provider_contract_repairs.rs`, `tests/deployment_provider_updates.rs`,
+Refresh these inputs alongside their consumers (`tests/provider_catalogs/socialfetch.rs`,
+`tests/catalog/credit_pricing.rs`, `tests/managed_config/public_demo_profiles.rs`,
+`tests/provider_catalogs/provider_contract_repairs.rs`, `tests/provider_catalogs/deployment_provider_updates.rs`,
 embedded-directory tests, and offline live-runner preset tests). Generic
 `snapshot_spec` regressions verify response removal, Unicode, `$ref`
 preservation, and deterministic bytes on synthetic inputs without a vendor

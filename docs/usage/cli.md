@@ -92,13 +92,15 @@ x402_treazury wallet status --config deployment.toml
 x402_treazury wallet addresses --config deployment.toml
 ```
 
-`wallet status` reads local state without network calls or an exclusive lock,
-so it works while `serve` is running. Human-readable output opens the wallet
-key to report the shielded receive address, ZEC balances (confirmed, pending,
-and spendable), managed wallet groups, and any funding errors. `wallet status
---json` reads SQLite metadata only without opening the key; use human output or
-`wallet addresses` to verify encrypted snapshot readability. Displayed balances
-reflect the latest recorded sync rather than a live RPC query.
+`wallet status` reads local state without network calls, works while `serve`
+runs, and leaves stopped wallet files untouched during inspection (see
+[wallet administration](../wallet-cli.md#database-schema-and-upgrade-compatibility)).
+Human-readable output opens the wallet key to report the shielded receive
+address, shielded ZEC balances (confirmed, pending, and spendable), managed
+wallet groups, and any funding errors. `wallet status --json` reads metadata
+only without opening the key; use human output or `wallet addresses` to verify
+encrypted snapshot readability. Displayed balances reflect the latest recorded
+sync rather than a live RPC query.
 
 `wallet addresses` prints known receive addresses as JSON. `wallet address`
 derives a new receive address and requires stopping `serve` first.
@@ -221,7 +223,8 @@ x402_treazury sources remove --server research --source SOURCE --config deployme
 ```
 
 Stop `serve` before refreshing or removing persisted agent-added sources.
-`sources inspect` lists stored source records, their tools, and any load error.
+`sources inspect` lists saved registrations, their tools, and any errors found
+during [inspection](../agent-sources.md#persistence-and-operator-maintenance).
 Removing a source revokes API access while keeping financial records intact.
 
 ## Recovery

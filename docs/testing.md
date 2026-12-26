@@ -82,6 +82,13 @@ together).
   localized fixes. Never add automatic skip caches to Make stages.
 - **Consolidate setup, isolate state:** Share immutable synthetic inputs and
   helpers while keeping fresh mutable Stores, keys, and authorities per test.
+- **Parameterize scale limits and keep fixtures minimal:** Exercise storage,
+  byte, page, row, and journal limits through small parameterized bounds (for
+  example, KiB-scale caps rather than allocating >100 MiB files or journals on
+  disk) and lightweight offline synthetic fixtures rather than spawning
+  external daemons when testing parsing or verification logic. During
+  refactors, preserve existing regression tests rather than writing duplicate
+  suites.
 - **Assert functionality and forbidden side effects:** Check results, exact
   requests, persisted transitions, counts, and absent side effects (no
   signature on refusal, no publication on denial, no send before persistence,
@@ -137,10 +144,13 @@ under `make -k`), using `check-default-remaining` after `check-compat`:
 | `check-compat` | Pepper verification plus `sdk_compat`, `payments`, `server`, and `crypto_vectors` |
 | `check-default-remaining` | All remaining default root targets derived from Cargo metadata after valid `check-compat` |
 | `check-default` (standalone) | Complete `--all-targets` default suite (not repeated inside `make check`) |
-| `check-proving` | `zcash-testutils` treasury proving tests (1 thread) |
+| `check-proving` | `zcash-testutils` proving, balances, fee preview, SDK notes, and native outputs (separate filters, 1 thread) |
 | `check-lifecycle` | `zcash-testutils` synthetic-chain treasury lifecycle (`TEST_THREADS`, default 8, `--nocapture`) |
 | `check-codec` | `zcash-testutils` address-codec isolation regression (1 thread) |
 
+- Each filtered treasury invocation in `check-proving`, `check-lifecycle`,
+  and `check-codec` must report at least one passed test. This also
+  applies to the lifecycle diagnostics runner after compilation.
 - Default harnesses use 8 threads (`TEST_THREADS=1` runs serially for
   `make test`, `check-compat`, `check-default`, `check-default-remaining`,
   `check-lifecycle`, and parallel coverage suites). `CARGO_ARGS` customizes
@@ -196,6 +206,21 @@ application targets only).
    sequentially because CLI fixtures share `target/debug/x402_treazury`.
    Coordinate external Cargo and editor checks manually.
 
+### Selecting integration tests
+
+Related suites share a test binary when their process-wide network and
+tracing settings agree. For a file under `tests/<target>/`, select the
+target with Cargo and the module with the test harness. For example,
+run `tests/deployment/assignment.rs` with
+
+```sh
+make test CARGO_ARGS='--test deployment' TEST_ARGS='assignment::'
+```
+
+Use the full module path for `--exact` and for isolated child tests.
+The four compatibility targets stay separate so `make check-compat`
+can run them before the other default tests.
+
 ### Test executable startup
 
 On macOS, Make test targets run through
@@ -228,7 +253,7 @@ localhost sockets rather than provoking a failure first:
 
 | Target selection | Runtime requirements |
 | --- | --- |
-| `crypto_vectors`, `headers`, `provider_catalogs`, `managed_config`, `network_audit`, `cli_layout` | Socket-free targets (local computation, files, and CLI child processes); run in the normal sandbox. |
+| `crypto_vectors`, `catalog`, `provider_catalogs`, `managed_config`, `network_audit` | Socket-free targets (local computation, files, and CLI child processes); run in the normal sandbox. |
 | `network`, `startup`, `cli_contracts`, `config` | Include localhost socket fixtures; run with localhost socket access. |
 | `make test`, `make check` | Full suites requiring localhost socket access. |
 
@@ -240,14 +265,20 @@ lifecycle coverage to avoid a permission prompt.
 
 | Area | Test scope |
 | --- | --- |
-| Catalog, config, and providers | Schema projection, structural budgets, `prefer_post`, `send_tools`, `response_mappings`, pricing descriptions, cache acceptance, alias refresh, pricing retirement, and pinned local catalogs (`src/catalog.rs`, `tests/provider_catalogs.rs`, `tests/config.rs`, `tests/catalog_selection.rs`). |
-| MCP, deployment, and discovery | Listener auth and Host validation, local, remote, and raw authority, manual raw headers (`discovery::raw::tests`, `TRACE` redaction, header-capacity overflow), directory subsets, immutable invocation snapshots, concurrent registration, deferred startup, foreground drain (`tests/foreground_capacity.rs`, `tests/shutdown.rs`, `tests/supervision.rs`). |
-| Payments and managed rotation | Local EIP-3009 and Permit2 signing, cap and asset checks, journal-before-disclosure, narrow structured insufficient-funds traversal, advisory selection, passive hints, atomic `READY` promotion, early rotation, and automatic retirement (`tests/payments.rs`, `tests/managed.rs`, `tests/base.rs`). |
+| Catalog, config, and providers | Schema projection, structural budgets, `prefer_post`, `send_tools`, `response_mappings`, pricing descriptions, cache acceptance, alias refresh, pricing retirement, and pinned local catalogs (`src/catalog.rs`, `tests/provider_catalogs.rs`, `tests/config.rs`, `tests/catalog/catalog_selection.rs`). |
+| MCP, deployment, and discovery | Listener auth and Host validation, local, remote, and raw authority, manual raw headers (`discovery::raw::tests`, `TRACE` redaction, header-capacity overflow), directory subsets, immutable invocation snapshots, concurrent registration, deferred startup, foreground drain (`tests/media/foreground_capacity.rs`, `tests/shutdown.rs`, `tests/supervision.rs`). |
+| Payments and managed rotation | Local EIP-3009 and Permit2 signing, cap and asset checks, journal-before-disclosure, narrow structured insufficient-funds traversal, advisory selection, passive hints, atomic `READY` promotion, early rotation, and automatic retirement (`tests/payments.rs`, `tests/managed.rs`, `tests/funding/base.rs`). |
 | Treasury, Store, and funding | Encrypted persistence, schema-23 preflight, Ironwood-only proposals, offline calculation ownership, publication retries, synthetic proving, deep reorgs, managed refund replacement, and backups (`tests/funding.rs`, `tests/treasury_sync.rs`, `tests/rotation.rs`, [LIFECYCLE.md](../tests/LIFECYCLE.md)). |
 | Network and Tor isolation | Authenticated fake SOCKS, wire-credential correlation, pre-I/O cache race isolation, TLS retry and post-header corruption (`network::tls_retry_tests`), `Retry-After` waits, HTTP and gRPC inactivity, zero-stream-capacity cancellation, relay fallback, and `tests/network_audit.rs` (`tests/network.rs`, `rotation::base::tor_*`). |
-| Output and resource limits | Exact byte bounds, visible rejections and logs, no partial cache writes, no paid retry on oversized bodies, inline image extraction (`tests/download_limits.rs`, `tests/media.rs`, `tests/confidential_errors.rs`). |
+| Output and resource limits | Exact byte bounds, visible rejections and logs, no partial cache writes, no paid retry on oversized bodies, inline image extraction (`tests/download_limits.rs`, `tests/media.rs`, `tests/media/confidential_errors.rs`). |
 | Live runner offline tests | Registry reservations, budget atomicity, lifecycle schema-2 projection, content assertions, report composition, Tor audit interpretation, and preset parity (`tests/integration_preparation.rs`, `tests/live/runner/`). |
 | Documentation, logs, comments, and advisory/error prose | Do not test exact wording. Assert behavior, status codes, redaction, and structured flags instead. |
+
+The outbound-network, storage, config, and decoder audits in
+`tests/network_audit.rs` inspect production Rust AST items via
+`syn::visit::Visit`, skipping `#[cfg(test)]` and `#[test]` items while
+retaining conditional code that can run outside tests. Macros and unusual
+re-exports still warrant direct review.
 
 See [COVERAGE.md](../tests/COVERAGE.md) for the full boundary map and
 condition-analysis workflow. Key testing invariants:
@@ -287,6 +318,16 @@ on `push` to `main` and `ci_coverage` and on `pull_request` to `main`:
   (avoiding repeated `zingolib` build-script reruns while pruning workspace
   artifacts before saving). `publish-badge` runs after `check`, `treasury`, and
   `coverage` succeed on `push` to `main`.
+- **Treasury compiler cache experiment:** A successful treasury job on a
+  push to `main` saves the application's incremental compiler state after
+  dependency pruning. The key covers the runner OS and architecture, optimized
+  `zcash-testutils` profile, toolchain pin, manifest, lockfile, and vendored
+  sources. Compatible commits reuse one immutable entry, while changes to
+  those inputs leave older entries until GitHub evicts them; other branches
+  and pull requests use incremental compilation only on a cache hit.
+  Dependencies keep their existing cache, every test stage still runs, and
+  setting the Actions variable `TREASURY_INCREMENTAL` to `off` disables the
+  experiment without changing dependency caches.
 - **Coverage badge:** `publish-badge` writes `coverage.svg` and
   `source-revision.txt` to the root of the orphan `badges` branch (serializing
   writes via concurrency group `main-coverage-badge` and skipping superseded
@@ -294,6 +335,13 @@ on `push` to `main` and `ci_coverage` and on `pull_request` to `main`:
   proving, Docker consensus, and live tests).
 
 ### Temporary CI diagnostics
+
+Compare treasury jobs with matching dependency cache hits. Use the first
+Cargo build duration in `check-proving.log` to separate compilation from
+proving. Compare total job times including cache restore and save. The job
+summary shows the uncompressed size and hit status when incremental compilation
+is active. The cache action logs report transfer size. Compare a first save,
+a later hit, and a run with the experiment disabled before assessing the gain.
 
 `scripts/ci-stage.sh` records per-stage logs, durations, and exit status under
 `target/ci-checks/`, uploaded on every `check` and `treasury` run
@@ -320,7 +368,7 @@ circuits. Current status across verification layers:
 
 | Scope | Status | Basis and limits |
 | --- | --- | --- |
-| Offline application suite (`make check`) | Qualified locally and in Linux CI | Unfunded fixtures, localhost sockets, synthetic-chain proving and lifecycle (`tests/LIFECYCLE.md`). |
+| Offline application suite (`make check`) | Qualified on macOS at `f9ad6fee` with host Rust 1.100.1. Linux CI qualification covers earlier revisions. | Full sequential `make check` ran on `f9ad6fee` covering formatting, scripts, complexity, vendor provenance, Clippy, unfunded fixtures, localhost sockets, synthetic-chain proving, and [lifecycle](../tests/LIFECYCLE.md). The [release toolchain](../scripts/rust-toolchain-pin.toml) was not used. |
 | Docker Zcash consensus (`zcash-regtest`) | Opt-in; NU6.3 images predate v8 SDK | Temporary Zebra and Zaino regtest containers (`tests/REGTEST.md`); requires requalification on v8 SDK. |
 | Live Tor circuit isolation and confinement | Qualified on macOS (`scripts/qualify_tor.py`) | Verified on macOS 26.6.2 with Tor 0.4.9.13 using dummy identities and `zec.rocks` reads (`tests/TOR.md`); Linux namespace confinement remains separate. |
 | Reproducible release builds | Qualified on prior 1.99.0 profile; 1.99.1 pending | Same-host network-denied two-build comparison on Apple Silicon macOS (`docs/reproducible-builds.md`). |
@@ -329,6 +377,15 @@ circuits. Current status across verification layers:
 | Automated two-round rotation, restart, and combined cover and payment | Deferred | Tracked in [live integration acceptance](plans/deferred/live_integration_acceptance.md); offline fixtures cover local invariants only. |
 | Confidential Zcash swaps and managed Permit2 `upto` | Outside current scope | Managed pools support public Base USDC v1 and v2 `exact` EIP-3009 only. |
 | Live shielded-refund end-to-end delivery | Unqualified | Dry quotes verify format acceptance; live refund observation requires explicit operator review (`tests/live/INTEGRATION_REFERENCE.md#shielded-refund-evidence-and-qualification`). |
+
+Registry schema 2, refill checkpoint evidence, and Tor archive rejection
+are covered by offline fixtures. See
+[registry schema and historical archives](../tests/live/INTEGRATION_REFERENCE.md#registry-schema-and-historical-archives)
+for historical readers. These checks do not qualify a funded run.
+
+Before qualifying a run, review the
+[launch hazard for scoped Tor audits](../tests/live/INTEGRATION_REFERENCE.md#offline-tor-re-audit)
+and the [deferred launch design](plans/deferred/session_launch_handoff.md).
 
 ## Live runner regression map
 

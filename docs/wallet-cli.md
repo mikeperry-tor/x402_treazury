@@ -25,10 +25,29 @@ x402_treazury wallet sync --config examples/deployments/managed.local.toml
   `wallet addresses`, `wallet notes`, and `wallet preview`.
 - **Exclusive commands (stop `serve` first):** `wallet init`, `wallet address`,
   `wallet sync`, `wallet backup`, `wallet rename`, `wallet bootstrap`,
-  `wallet recover`, `wallet reconcile`, and `wallet recover-expired`.
-- **Network override:** Combine `--config` or standalone options with
-  `--network-config FILE` to replace `[network]` for that command (any
-  `[relay_fallback]` table in that file is ignored by wallet commands).
+  `wallet recover`, `wallet reconcile`, `wallet recover-expired`, and
+  `wallet recover-unprepared`.
+- **Network override:** See [configuration file roles](configuration.md#configuration-file-roles).
+  Preview, bootstrap, and sync parse the full deployment with any overrides.
+  Preview and bootstrap validate relay settings. Sync uses treasury and Base
+  settings without loading providers. Supervised sync rejects the override.
+
+For local state commands, `--config` needs valid TOML, deployment version 1,
+and a valid `[treasury]` table. These commands check the state and key paths
+and any expected treasury ID. They skip endpoint validation, serving settings,
+and `--network-config`. This applies to `init --birthday`, `status`, `notes`,
+`addresses`, `address`, `backup`, `rename`, `recover-unprepared`, and both
+offline [recovery options](#recovery-commands).
+
+Initialization without a birthday, `reconcile`, and `recover-expired` read
+treasury and network settings without interpreting wallet definitions or
+funding policy. Online `wallet recover` also reads retry settings independently
+of listener addresses, authentication, catalogs, and provider settings.
+A new attempt still requires enabled automatic funding and a managed
+profile in the current deployment. Generated profiles follow the effective
+source bindings and explicit wallet overrides. When recovery needs these
+bindings, it rejects unknown listener or source fields so a misspelled
+override cannot authorize another pool.
 
 ## Preview configuration against saved groups
 
@@ -91,6 +110,20 @@ x402_treazury wallet init --state-dir /private/state/treasury \
   permissions (and suppressed inherited ACLs on macOS) are not a password or OS
   keychain; anyone who can read the state directory has both state and key. Set
   `treasury.key_file` to store the key outside `state_dir`.
+  Create an external key directory first. If it is missing, create it and
+  retry initialization with the same paths.
+- **Reserved key filenames:** Even in an external directory, `wallet init`
+  reserves `owner.lock`, `backup.json`, `backup.json.tmp`, the database names
+  `state.sqlite`, `discovery-v1.sqlite`, and `registry.sqlite`, and each
+  database's `-journal`, `-wal`, and `-shm` sidecars because SQLite can
+  replace or delete those paths. Keep key files separate from custom source
+  registry paths and their sidecars; existing keys still open under their
+  original names.
+- **Directory sync and alias checks:** Both existing parent directories must
+  allow opening for sync before initialization, and initialization syncs each
+  new parent entry before continuing (a failed sync can leave empty
+  directories behind). Initialization checks filesystem aliases using
+  temporary private directories under the state and key parents.
 - **Treasury ID:** Generated automatically and stored in state; pass
   `--treasury-id UUID` only to assert an expected existing treasury.
 - **Address format:** New addresses are Unified Addresses containing only the
@@ -108,18 +141,25 @@ x402_treazury wallet init --state-dir /private/state/treasury \
 ### `wallet status`
 
 `wallet status` prints a human-readable summary by default (`--json` emits
-versioned JSON) without network calls or an exclusive lock:
+versioned JSON) without network calls. Both formats verify any expected
+treasury ID in the same transaction that reads the report. Normal status
+reads require no exclusive lock.
 
 - Shows the primary shielded receive address, confirmed, pending, and spendable
   Ironwood ZEC balances (from the last synced snapshot), managed wallet groups
   with non-retired wallet balances, funding jobs, and `treasury_operations`.
+- In JSON, `confirmed_pool_balances_zatoshis` includes `ironwood` when the
+  balance is known. Older observations can also contain unused `orchard` and
+  `sapling` fields. Readers accept these fields and omit them from output.
 - Displayed balances reflect the latest committed sync rather than a live RPC
   check. Human-readable `wallet status` opens the wallet key to authenticate
-  the encrypted snapshot for current ZEC balances (reporting explicitly if
-  unreadable rather than printing zeros). `wallet status --json` reads SQLite
-  metadata only without opening `key_file` or decrypting the snapshot; use
-  human output or `wallet addresses` when you want to verify encrypted snapshot
-  readability.
+  the encrypted snapshot. If the key file is missing, a completed sync
+  still supplies the last confirmed and spendable shielded ZEC balances.
+  The pending balance is unknown and the primary receive address is
+  unavailable. Without a completed sync, balances are unknown.
+  Invalid permissions, a wrong key, or a corrupt snapshot cause the command
+  to fail. `wallet status --json` reads only SQLite metadata. Use human
+  output or `wallet addresses` to check whether the snapshot can be decrypted.
 
 ## Syncing the treasury
 
@@ -149,8 +189,7 @@ x402_treazury wallet notes --config FILE --txid TRANSACTION_ID
 ```
 
 `wallet notes` always prints JSON, authenticating one committed schema-23,
-format-45 snapshot without acquiring an exclusive lock or making network calls
-(safe while `serve` is running).
+format-45 snapshot without making network calls. It works while `serve` runs.
 
 - Reports Ironwood notes only (including historical spent notes) alongside
   spendability limitations.
@@ -232,6 +271,8 @@ x402_treazury wallet backup --config deployment.toml --destination secrets/backu
   file (saved as `key` in the backup directory), and journals into a new
   owner-only directory, fsyncs both database and key before atomically
   publishing `backup.json`, and refuses to overwrite an existing path.
+  The destination parent must open before creation. The command syncs
+  that parent after publication, including for a bare destination name.
 - **Restore:** Stop `serve`, point `state_dir` at the backup directory and
   `key_file` at its `key` file with the same treasury ID, and never run the
   original and restored copies at the same time.
@@ -242,18 +283,33 @@ x402_treazury wallet backup --config deployment.toml --destination secrets/backu
 
 ### Database schema and upgrade compatibility
 
-The application accepts **database schema 23** and **Zingolib v8 wallet format
-45** exclusively for both owner opens and read-only inspection. Older and
-newer versions fail before mutating state without converting files.
+The Store requires **database schema 23**. Operations that decode the SDK
+wallet require **Zingolib v8 wallet format 45**. Neither format is converted
+automatically. Metadata inspection with `wallet status --json` and Store
+recovery that needs no SDK wallet can proceed without decoding that snapshot.
 
-- **Stopped-state preflight:** Clean stopped databases are read in place.
-  Stopped databases with nonempty SQLite journals are verified in a temporary
-  private subdirectory copy that is removed afterward without altering original
-  files.
+- **Stopped-state preflight:** Clean stopped databases are read in place,
+  while stopped databases with nonempty SQLite journals are verified in a
+  temporary private copy (falling back to the system temporary directory if
+  the wallet directory is read-only). Leave enough free space for the database
+  and its journals; inspection removes the temporary copy afterward and leaves
+  original files unchanged.
+- **Pre-open identity and key verification:** Before a writable open, the
+  owner verifies schema version, treasury instance (requiring exactly one
+  valid treasury UUID), network, and encryption key against the preflight
+  snapshot; status, qualification, and address inspection run the same
+  identity check before reading state or decrypting. A wrong key leaves the
+  database and its journals unchanged. An invalid birthday blocks a full
+  status report without blocking identity checks, note inspection, or opening
+  the Store for recovery.
 - **Live read-only inspection:** Uses a coherent read transaction so committed
   WAL data stays visible while `serve` holds the exclusive lock (SQLite may
   create or update WAL and SHM reader files without altering financial
   journals).
+- **Interrupted writes:** When a stopped wallet has a WAL or rollback journal,
+  identity discovery, startup ownership checks, and wallet inspection take
+  the owner lock and read a recovered private copy. The original journal
+  stays in place until the wallet authenticates for writable use.
 - **Interrupted schema-23 initialization:** Empty source-disposition,
   source-quarantine, and payment-resolution tables can finish initialization under
   exclusive ownership without rewriting existing records. Stop serving and take
@@ -307,15 +363,19 @@ x402_treazury wallet recover-expired --config deployment.toml --operation-id UUI
   `already_quarantined`. The SDK may select the unknown inputs again if its
   current wallet snapshot does not track them. See
   [source ownership](wallet-rotation.md#source-ownership-settlement-and-closure).
+- **`wallet recover-unprepared --config FILE --job-id UUID`:** This hidden
+  recovery command closes an interrupted attempt only when the wallet can
+  establish that it accepted no preparation or signed bytes. It preserves
+  the saved bindings. A new attempt requires separate authorization under
+  the current funding policy.
 - **`wallet reconcile`:** Derives txid and signed expiry from authenticated
   original bytes (even if plaintext projections are stale). Confirms via SDK
   scan at configured depth; `--rebroadcast` resubmits only the identical saved
   bytes within expiry.
-- **`wallet recover-expired`:** Requires one completed canonical tip scan
-  beyond signed finite expiry plus configured confirmation depth.
-- **`wallet shield-refunds`:** Unsupported under the
-  [Ironwood-only policy](zingo-integration.md#ironwood-only-policy) and fails
-  before calculation or network I/O.
+- **`wallet recover-expired`:** Hidden low-level recovery command that closes
+  a single expired operation only after one completed canonical tip scan
+  beyond signed finite expiry plus configured confirmation depth (never
+  submits or rebroadcasts).
 - **`wallet pool`:** Removed. Declare managed reserves in TOML and run
   `wallet bootstrap --config FILE` or `serve`.
 

@@ -55,8 +55,10 @@ provider flags or wallet `--state-dir`, `--key-file`, and `--treasury-id`.
   inheriting from the deployment). If `[relay_fallback]` is present, it
   replaces the deployment's relay table; if omitted, the deployment's relay
   table stays intact. Relative paths inside the file resolve from that file.
-  Standalone provider and wallet commands accept `--network-config` without
-  loading relay providers.
+  Standalone provider and diagnostic commands can use the network override
+  without loading relay providers. See [wallet command settings](wallet-cli.md#one-configuration-for-wallet-commands)
+  for the commands that read each table. Qualification snapshots and
+  supervised commands require policy in the pinned deployment itself.
 
 Example deployments live in `examples/deployments/`, network policies in
 `examples/network/`, and reusable providers in `providers/`. Relative paths
@@ -296,7 +298,11 @@ Version-1 deployment files define top-level `sources`, `wallets`, and
 - **`servers`:** `listen`, `sources`, `bearer_token_env` (required when
   `auth = true`, the default), optional default `wallet`, and optional
   `include_tools`, `exclude_tools`, `tags`, and `exclude_tags`. Identifiers use
-  lowercase letters, digits, and `_`, starting with a letter.
+  lowercase letters, digits, and `_`, starting with a letter. Strict deployment
+  and assignment validation check source, wallet, wallet template, and server
+  identifiers before other policy checks. Diagnostics identify the section that
+  contains an invalid name and omit the rejected value. Offline wallet
+  inspection stays available despite unrelated listener errors.
 
 ### Source selection and tool filters
 
@@ -737,14 +743,16 @@ whole map or its patch in each source.
 `config show` reports mixed map origins with JSON Pointer keys relative to
 the effective settings. A tool edit origin such as
 `/overrides/example_search/params/query` identifies its declaring file. A
-response mapping origin names the complete operation mapping.
+response mapping origin names the complete operation mapping. Patch errors
+identify entries by their one-based position in each parsed table. Table order
+can differ from file order. Diagnostics omit arbitrary keys and origin paths.
 
 Use patch tables in a deployment source or a standalone configuration file.
 Provider files loaded through `extends` declare `overrides` and
 `response_mappings` directly.
 
 For standalone serving, `X402_MCP_GENERIC_PRICING_KEY` replaces the file's
-pricing declaration with the legacy catalog key. Standalone `config show`
+pricing declaration with a catalog `payment-info` key. Standalone `config show`
 reports file settings.
 
 ### Source tool distribution
@@ -868,29 +876,31 @@ send = true
       conflicting terms fail. An uncertain quote creation never authorizes
       another quote.
 - **`x402_treazury_swap_status`:** Accepts `operation_id` or `kind` and
-  `request_id`. Reports native SDK receipts (using `receipt_matches_saved_snapshot`
-  when refreshing from a newer snapshot without triggering a scan) or saved
-  foreign quotes, provider outcomes, and separate wallet observations. For a
-  foreign swap, set `refresh_provider = true` to query NEAR for that operation.
-  The result shows the swap outcome and available settlement hashes in
-  recognized formats.
-  If the provider is unavailable or disabled, the tool returns saved status and
-  `provider_refresh: "unavailable"`. For a refunded foreign send, the refresh
-  also checks the saved shielded refund receiver against the completed Zcash
-  snapshot and reports `zec_refund` separately. A confirmed receipt requires
-  the reported refund amount in confirmed Ironwood funds at that receiver.
-  The refresh uses the existing quote and returns without waiting for a Zcash
-  scan. The first provider success for a foreign receive schedules a follow-up
-  scan. Status includes `payment_instructions`, `current_time_utc`, UTC-Z
-  timestamps, and nonnegative
-  `seconds_until_*` countdowns (`deposit_address_cold_at_utc` and
-  `seconds_until_deposit_address_cold` signal slower processing, not expiry).
-  For saved operations with a Zcash address outside the
-  [Ironwood-only policy](zingo-integration.md#ironwood-only-policy), status
-  preserves the operation and source state and omits the unsupported address,
-  quote, provider outcome, and payment instructions.
-  See [native send status](wallet-rotation.md#direct-send-ownership) for how
-  Zcash confirmation appears after a reorg.
+  `request_id`.
+  - **Lookup and saved state:** Request lookups and retries require the
+    indexed kind and request ID to match the encrypted operation. Status
+    reports native SDK receipts (using `receipt_matches_saved_snapshot` when
+    refreshing from a newer snapshot without triggering a scan) or saved
+    foreign quotes, provider outcomes, and separate wallet observations.
+  - **Provider refresh and shielded refunds:** For a foreign swap, set
+    `refresh_provider = true` to query NEAR using the existing quote without
+    waiting for a Zcash scan; results report recognized settlement hashes or
+    `provider_refresh: "unavailable"` alongside saved state if the provider is
+    disabled or unreachable. For a refunded foreign send, the refresh also
+    checks the saved shielded refund receiver against the completed Zcash
+    snapshot and reports `zec_refund` separately (requiring the reported
+    refund amount in confirmed Ironwood funds at that receiver). The first
+    provider success for a foreign receive schedules a follow-up scan.
+  - **Timestamps and policy boundaries:** Status returns
+    `payment_instructions`, `current_time_utc`, UTC-Z timestamps, and
+    nonnegative `seconds_until_*` countdowns (`deposit_address_cold_at_utc`
+    and `seconds_until_deposit_address_cold` signal slower processing, not
+    expiry). For saved operations with a Zcash address outside the
+    [Ironwood-only policy](zingo-integration.md#ironwood-only-policy), status
+    preserves the operation and source state while omitting the unsupported
+    address, quote, provider outcome, and payment instructions. See
+    [native send status](wallet-rotation.md#direct-send-ownership) for how
+    Zcash confirmation appears after a reorg.
 - **`x402_treazury_swap_preview`:** Non-executable (`executable = false`,
   reserves no inputs, creates no proof). Reports principal, `max_send_zec`, and
   `fee_estimate` (advisory spendable Ironwood balance, ZIP-317 fee, total,
@@ -951,6 +961,9 @@ method and original OpenAPI path:
 omit = ["/results/*/figures"]
 ```
 
+- Mapped responses must be unambiguous JSON. Duplicate keys and numbers
+  that would lose precision fail conversion before extraction or omission.
+  Unmapped text is delivered unchanged.
 - Paths use RFC 6901 pointer escaping (`~0` for `~`, `~1` for `/`), with `*`
   traversing array elements (never matching object keys). Only object fields
   can be removed, not array elements. Empty root paths and invalid escapes fail
@@ -1195,9 +1208,8 @@ tor_isolation_retries = 2
   total download time. `connect_timeout_seconds` defaults to `15` direct and
   `120` Tor (range `1..=300`). Base RPC reads use these same timeouts with no
   separate total deadline.
-- **`--network-config FILE`:** Overrides `[network]` (and `[relay_fallback]` if
-  present) for `serve`, `catalog`, `config`, `sources refresh`, and `wallet`
-  commands:
+- **Network examples:** See [configuration file roles](#configuration-file-roles)
+  for the override rules used by these commands.
 
 ```sh
 x402_treazury catalog tools --provider providers/socialfetch.toml \
@@ -1206,8 +1218,6 @@ x402_treazury wallet init --state-dir state/public-demo \
   --network-config examples/network/tor.toml
 ```
 
-  Qualification snapshots and supervised serving reject `--network-config`;
-  set `[network]` in their pinned deployment file before preparation.
 - **Identity separation:** Payments, Base balance checks, and NEAR funding use
   the EVM address; treasury sync uses the treasury UUID; catalogs and help use
   discovery-origin identities. See [network egress](network-egress.md).
@@ -1265,12 +1275,20 @@ trusted_ca_files = ["/absolute/path/private-ca.pem"]
 ## Provider payment version
 
 Set `x402_version = 1` or `x402_version = 2` in a provider TOML or deployment
-source to require that version on paid API calls. Omit the setting to use
-normal negotiation.
+source to require that version on paid API calls. With or without a version
+pin, the client rejects repeated `PAYMENT-REQUIRED` headers, duplicate JSON
+keys, and the reserved JSON key `$serde_json::private::RawValue` before signing.
 
+- **Normal negotiation** applies when you omit the setting. A version 1 body
+  can supply the offer only when the header is absent or also advertises
+  version 1. A malformed version 2 header prevents fallback to a version 1 body.
 - **Version 1:** Uses a version 1 challenge from the response header or JSON
-  body. Two version 1 copies must carry identical offers. A header advertising
-  version 2 can accompany a version 1 body, as in
+  body. Invalid base64 in the header prevents signing even when the body
+  contains a valid offer. If both carry version 1 challenges, the client compares their
+  decoded `accepts` arrays and rejects a mismatch before signing.
+  The client rejects either version 1 copy if decoding could round a
+  numeric annotation or turn a wide integer into a floating-point value.
+  A version 2 header can accompany a version 1 body, as in
   [Carredge](../providers/CAVEATS.md#carredgetoml--carredge).
 - **Version 2:** Requires a version 2 `PAYMENT-REQUIRED` header. The v1 body
   cannot supply a payment when the v2 challenge fails.
@@ -1318,10 +1336,9 @@ usd_as_usdc = true # Opt in to treating reviewed USD tariffs as 1:1 USDC hints.
 ```
 
 - **Catalog formats:** `payment-info` reads structured operation metadata
-  (`pricing_key` is shorthand for `source = "catalog"`,
-  `format = "payment-info"`). `x402` defaults to `x-x402` and parses
-  dollar-prefixed `price` strings. A local `pricing` or `pricing_key` replaces
-  both inherited pricing settings as one unit.
+  under `x-payment-info` by default. `x402` defaults to `x-x402` and parses
+  dollar-prefixed `price` strings. Set `key` for a different operation field.
+  A local `pricing` table replaces the entire inherited table.
   A catalog with a top-level `operations` array can supply a structured
   `pricing` field on each operation. The compiler reads it as `payment-info`
   by default. The configured key selects an OpenAPI field. An operations
@@ -1382,7 +1399,11 @@ for maintaining advertised evidence.
 Providers with structured credit tariffs can display approximate USDC costs:
 
 ```toml
-pricing_key = "x-socialfetch-credits-pricing" # Read vendor billing terms.
+[pricing]
+source = "catalog"
+format = "payment-info"
+key = "x-socialfetch-credits-pricing"
+
 [credit_pricing]
 credit_cost_key = "x-socialfetch-pricing"
 usdc_per_credit = "0.014"
@@ -1400,6 +1421,26 @@ failure charges remain visible. Malformed metadata leaves vendor
 terms in place and logs one `WARN` summary per catalog build. `DEBUG` logs
 per-tool failure reasons without raw metadata.
 SocialFetch uses `0.014` USDC per credit as a fixed display estimate.
+
+### Pre-release pricing migration
+
+TOML now rejects the retired standalone `pricing_key` field (while
+`X402_MCP_GENERIC_PRICING_KEY` still replaces the full pricing table and
+rejects blank keys, and `config show` omits the old JSON field).
+
+- **Update TOML files:** Replace each standalone `pricing_key` with a
+  `[pricing]` table (or `[sources.NAME.pricing]` in a deployment file) setting
+  `source = "catalog"`, `format = "payment-info"`, and `key` to the old value,
+  leaving `unit` unset and `usd_as_usdc = false`. If both forms existed, keep
+  only the validated table.
+- **Cache, qualification, and state impact:** Because the configuration
+  revision changes even when `pricing_key` was null, expect cold catalog
+  caches, cleared observed prices, and fresh reacquisition (which may require
+  Tor or a configured paid relay). Keep historical qualification pins and
+  reports unchanged and prepare new inputs when exact configuration equality
+  is required; treasury databases and key files are unaffected. Check
+  [saved source migration](agent-sources.md#pre-release-registry-migration)
+  before starting a listener with a source registry.
 
 ### Observed prices and description overrides
 
@@ -1472,6 +1513,8 @@ catalog_cache_ttl_seconds = "indefinite" # Default; 0 disables disk caching; pos
   changed bytes, or source config edits discard cached price hints together.
 - **Revalidation and staging:** Expired entries with `ETag` or `Last-Modified`
   use one conditional GET (HTTP `304` reuses the body and starts a new TTL).
+  Ambiguous metadata, including duplicate validator fields, causes a cache
+  miss. The next origin request omits those validators.
   Downloaded or revalidated bytes are staged and committed only after
   generation and `send_tools` validation pass (failed refreshes keep the old
   snapshot on disk while returning the refresh error).
@@ -1482,8 +1525,9 @@ catalog_cache_ttl_seconds = "indefinite" # Default; 0 disables disk caching; pos
   separate URL, network and isolation policy, transport flags, timeouts,
   limits, TTL, and resource kind. Caps: 4,096 entries, 128 MiB payload and
   metadata, 144 MiB SQLite file (oldest entries evict with a log). Cache I/O
-  errors warn and fall back to origin fetches. Treat `http-cache/` as private
-  cache state; stop the app before deleting it.
+  errors warn and fall back to origin fetches. Concurrent cache opens preserve
+  SQLite's writer locks during [file validation](development.md#portability).
+  Treat `http-cache/` as private cache state and stop the app before deleting it.
 - **Bypass and logging:** Live qualification always bypasses disk caching.
   `DEBUG` logs report `miss`, `disk_hit`, `revalidate`, `revalidated`,
   `shared_load`, and `stored` along with response policy labels without raw
@@ -1494,8 +1538,10 @@ catalog_cache_ttl_seconds = "indefinite" # Default; 0 disables disk caching; pos
 Deployment sources and dynamic registrations automatically coalesce a
 background refresh on a final unsigned target HTTP `404`, `405`, or `410` after
 normal retries and relay fallback finish (standalone `serve --provider` loads
-once at startup). Signed target outcomes, relay service errors, `400` and `422`,
-and price changes do not trigger refresh.
+once at startup). If no relay supports the method, headers, or body, the
+original target status is final. A destination policy rejection ends the
+call without a refresh. Signed target outcomes, relay service errors,
+`400` and `422`, and price changes do not trigger refresh.
 
 - Existing tools and price hints stay callable while refresh runs and if
   refresh fails. Accepted calls keep their active definitions and payers.

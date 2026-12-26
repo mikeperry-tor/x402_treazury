@@ -42,7 +42,13 @@ Authority boundaries:
 - **Endpoint isolation:** Dynamic registrations belong only to the listener
   that created them and cannot modify configured sources, wallet settings, or
   spending limits. Persistent listeners must each use a distinct
-  `source_registry_file`; sharing one file across listeners is rejected.
+  `source_registry_file`. Deployment validation and all registry commands
+  check registry and sidecar paths against other listeners, deployment and
+  provider files, local specs, trusted CA files, and treasury paths. These
+  checks reject dangling symlinks. A registry or its sidecar cannot
+  serve as a directory for another registry. Give each listener a separate
+  directory on case-insensitive volumes. For files that do not yet exist,
+  path comparison cannot detect every spelling the volume treats as equal.
 - **No wallet allocation or funding:** Listing, searching, probing, and
   registering APIs never create wallet pools or trigger funding. Registered
   APIs share the listener's explicit wallet and its `max_api_payment_usdc` cap.
@@ -228,6 +234,10 @@ search to the caller.
   `provider_id` or `spec_url` returns the existing registration without
   refreshing it. Concurrent registrations on the same endpoint share one import
   slot and publish complete snapshots atomically.
+- **Restore conflicts:** Conflicting saved identities, names, or visible tools
+  disable all conflicting registrations on that listener while other
+  registrations remain available. Disabled registrations still count toward the
+  registry document limit.
 - Registered providers use bundled descriptions and instructions as authored.
 
 ## Manual raw headers
@@ -257,6 +267,9 @@ Rules for caller-supplied `headers`:
   body-driven POST retries and recover only from pre-dispatch TLS
   connection-establishment failures; see
   [unsigned x402 retries](architecture.md#unsigned-x402-requests-and-post-retries).
+- **JSON arguments:** Use unique keys throughout the request, including
+  headers and nested bodies. Both MCP transports reject duplicates and
+  numbers that would lose precision before calling the tool.
 - **No automatic idempotency:** Unlike generated OpenAPI tools, `raw_call` does
   not synthesize or remember `Idempotency-Key` headers; the caller owns any
   idempotency header it passes.
@@ -289,8 +302,9 @@ centralized factory in `src/network.rs`:
   operations, 256 KiB per generated tool schema, 64 bytes per source name, and
   512 bytes per tool name, and reject external, unresolved, or cyclic `$ref`s
   and per-path or per-operation server overrides. Accepted live dynamic
-  documents cap at 128 MiB in memory, and serialized SQLite registries cap at
-  256 MiB. Usage documents use `max_help_bytes` (4 MiB) and API responses use
+  documents cap at 128 MiB in memory. Each serialized registry snapshot can
+  contain up to 256 MiB of UTF-8 JSON. SQLite pages and recovery journals
+  are separate. Usage documents use `max_help_bytes` (4 MiB) and API responses use
   `max_response_bytes` (16 MiB); bundled imports keep their configured provider
   limits.
 - **Timeouts:** Bundled imports preserve the provider's `read_timeout_seconds`
@@ -309,13 +323,22 @@ key is needed). Each record stores the owning listener name, source UUID,
 revision, readable name, canonical `provider_id` or `spec_url`, accepted schema
 bytes, and (for bundled imports) the accepted provider configuration.
 
+Registration results and inspection show a bundled schema reference only
+when the registration is enabled and the saved reference matches the public
+provider catalog. Both outputs omit references that differ from the catalog.
+
 On startup, a listener restores its persisted registrations only when at least
 one of `provider_management_local` or `provider_management_remote` is enabled.
 Restored sources rebuild from their saved bytes and settings without network
 fetches. Listener [tool filters](configuration.md#source-selection-and-tool-filters)
 apply to the rebuilt inventory under the registration's `dyn_<name>__` prefix.
 Records belonging to a different listener name fail restoration
-without modifying the database.
+without modifying the database. Duplicate JSON keys at any depth,
+including repeated source IDs, make the whole snapshot ambiguous. Startup,
+inspection, refresh, and removal reject it and preserve the registry and
+its recovery journals. An active bundled source with generic selectors or
+a separate specification URL prevents startup, refresh, and removal.
+Inspection marks that source `saved_record_invalid`.
 
 Operator CLI commands (stop `serve` before running `refresh` or `remove`):
 
@@ -326,20 +349,71 @@ x402_treazury sources remove --server toolbox --source NAME --config deployment.
 ```
 
 - `sources inspect`: works while `serve` is running (even when both management
-  flags are disabled) and lists persisted registrations, visible tool counts,
-  enabled status, and any load error without unlocking wallets. An invalid saved
-  catalog reports `tools: null` and `tools_error: "saved_catalog_invalid"`
-  without hiding sibling sources.
+  flags are disabled) without unlocking wallets. It lists saved tools before
+  listener filtering and reports the stored `disabled` and `removed` fields.
+  Inspection checks endpoint ownership, reserved names, selectors, and
+  catalog validity. Current availability can differ from this inventory.
+  A failed check reports `tools: null` and `tools_error: "saved_catalog_invalid"`
+  without hiding sibling sources. A record that cannot be decoded or has an
+  invalid ID or lifetime reports `saved_record_invalid` with its UUID when
+  available. Inspection shows a saved revision of zero even though startup
+  rejects it. Inspection requires a readable snapshot and supported database
+  version.
 - `sources refresh`: requires at least one of `provider_management_local` or
-  `provider_management_remote` to be enabled on the target listener, re-fetches
-  a generic spec (or adopts the current bundled provider settings and schema
-  together), and saves the updated bytes. External pricing enrichment runs on
-  the next load rather than during offline refresh.
+  `provider_management_remote` to be enabled on the target listener. It
+  rejects saved scope outside that listener, invalid saved source names, and
+  names reserved by static sources on that listener before fetching documents
+  or loading a payer. It then fetches a generic spec or adopts the current
+  bundled settings and schema together, and saves the updated bytes.
+  External pricing enrichment runs on the next load.
 - `sources remove`: works even when both management flags are disabled, revoking
   one persisted registration (or every registration on that listener with
   `--all`) while leaving financial records and wallet history intact. For both
   `refresh` and `remove`, `--source` matches an exact saved UUID first and then
   an exact name among non-removed records (ambiguous names fail).
+
+### Pre-release registry migration
+
+Version 1 stores accepted provider settings with fixed defaults, whereas
+earlier development builds wrote runtime configuration and extra candidate
+fields.
+
+- **Compatibility checks:** The registry rejects retired candidate fields
+  (`base_url`, `targets`, and `visibility`) and missing or nonpersistent
+  lifetimes, while each record keeps its own required `targets` list naming
+  only its owner. One incompatible record blocks loading the entire file,
+  including generic registrations.
+- **Locking and journal safety:** Startup and operator maintenance verify
+  compatibility under the owner lock, reading a private recovered copy first
+  when SQLite recovery is needed so rejection leaves the original database and
+  its journals untouched. Stopped `sources inspect` shares the owner lock and
+  recovers journals on a private copy, while a live writer holds the lock
+  exclusively and live inspection (or a standalone database without a lock
+  file) uses a read-only SQLite connection. After all registries pass
+  compatibility and ownership checks, startup completes recovery on the
+  originals so live `sources inspect` works before the first write.
+
+To migrate an incompatible pre-release registry:
+
+1. Stop the server and all registry writers. Check each listener's
+   `source_registry_file`, leaving wallet databases in place.
+2. Move the database and every existing sidecar (`-wal`, `-shm`, `-journal`,
+   and `.owner.lock`) together into a new private `.old/` directory, keeping
+   the original filenames so SQLite can pair them. Choose a fresh directory
+   name if one already exists, never overwrite an archive, and verify no
+   sidecars remain at the original path.
+3. Either repair a working copy of the archive or start fresh:
+   - **Repair a working copy:** Read `SELECT json FROM snapshot WHERE id=1`,
+     preserving owners, revisions, selectors, tombstones, and exclusions on
+     original uncollapsed names. Keep `include_tools` and `exclude_tools` in
+     `candidate.selection` (with `dyn_<name>__` names) for generic sources,
+     and in `candidate.provider.settings` (with canonical provider names,
+     filtered before prefixing) for bundled sources. Verify against the
+     [saved record rules](#persistence-and-operator-maintenance) before
+     reusing the copy.
+   - **Start fresh:** Re-register each desired source (including unrelated
+     generic sources). Starting with an empty registry leaves all prior
+     registrations out of service.
 
 ## Endpoint instruction placement
 

@@ -24,9 +24,17 @@ abstraction with equivalent correctness and security contracts.
     parents reject file-inheriting grants (non-inheriting parent grants remain
     valid). Linux owner-only modes constrain POSIX ACL masks (default ACLs can
     remain), and SQLite copies the private database mode to its sidecars.
-  - The HTTP cache validates unlinked SQLite sidecars with zero links for
-    regular-file type, private mode, and macOS ACLs (rejecting multiple links),
-    while standard private-file opens require one link. See
+  - `private_fs::sqlite` opens existing files with `SQLITE_OPEN_NOFOLLOW`
+    after validating the parent and all three sidecars. Wallet, cache, and
+    qualification directories must be owner-only. Discovery registries may
+    use existing directories subject to the parent ACL rule above.
+    Stopped snapshots copy at most the length of each opened source file
+    and fail on a short read. SQLite reconstructs shared memory privately.
+  - Live SQLite validation checks file metadata and macOS ACLs without
+    opening the database or shared memory file. Closing another descriptor
+    can release the process's SQLite locks. Only optional sidecars can be
+    absent or have zero links during removal. All files must be regular,
+    owned by the effective user, private, and free of additional links. See
     [portability assessments](plans/portability_fixes.md) for remaining Unix
     namespace-authority work.
 - **Platform-specific evidence:** [Release reproducibility](reproducible-builds.md)
@@ -40,10 +48,11 @@ Maintained design decisions that are intentionally left as-is unless concrete
 evidence warrants a focused change:
 
 - **SQL archives, visibility, and loaders:** Archive `INSERT` variants preserve
-  one-time vs. idempotent transitions; public Rust items serve library, test,
-  and tooling consumers without exposing MCP tools; loader differences reflect
-  distinct failure contracts; test-hook attributes stay where concrete
-  responsibilities justify them.
+  one-time and idempotent transitions. Public Rust items serve the executable,
+  tests, and repository tools. They do not define a supported external Rust API
+  or expose MCP tools. Loader differences reflect distinct failure contracts.
+  Funding fixtures use operation-bound quote acceptance and the same
+  scoped evidence publication path as the running application.
 - **Compiler baseline and arithmetic:** The application declares its minimum
   Rust version in [`Cargo.toml`](../Cargo.toml). For local toolchain selection,
   see the [build commands](../scripts/README.md#common-entrypoints). Release
@@ -96,7 +105,7 @@ See [release inputs](reproducible-builds.md#prepare-inputs).
 
 ## Application configuration
 
-Zcash support is always compiled into the binary and library; static-wallet and
+Zcash support is always compiled into the binary and internal library. Static-wallet and
 unsigned deployments simply omit `[treasury]`. Only `zcash-testutils`
 (synthetic proving) and `zcash-regtest` (optional Docker consensus) are Cargo
 feature flags (`--no-default-features` does not select a different binary).
@@ -224,6 +233,21 @@ transport error prose at verbose levels. Do not enable verbose SDK logging when
 handling secrets; see [manual raw headers](agent-sources.md#manual-raw-headers).
 The CLI separately sanitizes stdio initialization failures.
 
+- **Configuration diagnostics:** Redact rejected configuration and environment
+  values when parsing. Use `config_io` for TOML, environment files, and
+  configuration JSON, including conversion from parsed tables or values.
+  Discard parser causes before adding context or logging. The application
+  and integration runner report a fixed TOML category and the byte offset
+  when available. A malformed `--env-file` entry reveals only its position.
+  A provider read or parse error can identify the explicit `--provider`
+  argument. Omit filenames supplied through `extends` or relay settings.
+- **JSON decoding:** Use `strict_json` before projecting operational documents
+  to reject duplicate keys and lossy numbers, and use `config_io::parse_json`,
+  `config_io::decode_json`, or `qualification::records::decode` where parse
+  errors must also discard rejected values. See
+  [strict JSON decoding](architecture.md#strict-json-decoding) for the
+  decoding contract and `tests/network_audit.rs` enforcement.
+
 ### Log severity
 
 Choose log level by the outcome and scope of the owning capability after its
@@ -293,33 +317,41 @@ Core severity rules:
 
 ### Diagnostic context
 
-- **Catalogs, caches, and filters:** File reads, origin fetches, cache hits and
-  writes, shared loads, and shadowed `send_tools` rules log at `DEBUG`.
+- **Catalog lifecycle and filters:** File reads, origin fetches, cache hits
+  and writes, shared loads, and shadowed `send_tools` rules log at `DEBUG`.
   Per-source readiness, startup loading summaries, warming progress, unmatched
-  exclusion selectors, and unused recommendations log at `INFO`. When `serve`
-  waits on `wait_for_catalogs` or `catalog warm` goes 30 seconds without a
-  catalog completing, an `INFO` heartbeat (`catalog_startup_waiting` or
+  exclusion selectors, and unused recommendations log at `INFO`.
+- **Startup and warm heartbeats (Tor concurrency):** When `serve` waits on
+  `wait_for_catalogs` or `catalog warm` goes 30 seconds without a catalog
+  completing, an `INFO` heartbeat (`catalog_startup_waiting` or
   `catalog_warm_progress`) reports bounded `downloading` (active origin and
   paid-relay catalog fetches) and `pending` source lists, `pending_stages`
   (counts by wait stage for non-downloading pending sources), and in Tor mode
-  `active_tor_slots` and `tor_slot_limit`. For `serve`, the heartbeat also
-  reports waiting `endpoints`, `awaiting_relay_funds`, and `relay_wallets`. When
-  a 30-second Tor heartbeat sees all slots occupied with sources queued for a
-  slot, `catalog_concurrency_ramped` logs at `INFO` as the slot limit steps up
-  to `min(2 * catalog_concurrency, 64)`. If two consecutive 30-second Tor
-  heartbeats (60 seconds) see `active_tor_slots=0` with no active downloads and
-  pending sources outside `retry_delay`, `awaiting_relay_funds`, and
-  `waiting_for_socks`, `catalog_startup_stalled` or `catalog_warm_stalled` logs
-  at `WARN` every 60 seconds until progress resumes. Relay wallet funding blocks
-  that cannot resolve in-process
-  (`relay_wallet_unavailable` and `relay_wallet_insufficient_zec`) log `WARN`
-  and unblock `wait_for_catalogs` listeners according to
-  `allow_catalog_failure`. Catalog failures report source ID, `failure_stage`,
-  fixed plain-language `reason`, and numeric `http_status` without URLs or
-  schemas. See
+  `active_tor_slots` and `tor_slot_limit` (plus waiting `endpoints`,
+  `awaiting_relay_funds`, and `relay_wallets` for `serve`). When a 30-second
+  Tor heartbeat sees all slots occupied with sources queued,
+  `catalog_concurrency_ramped` logs at `INFO` as the slot limit steps up to
+  `min(2 * catalog_concurrency, 64)`. If two consecutive 30-second Tor
+  heartbeats (60 seconds) see `active_tor_slots=0` with no active downloads
+  and pending sources outside `retry_delay`, `awaiting_relay_funds`, and
+  `waiting_for_socks`, `catalog_startup_stalled` or `catalog_warm_stalled`
+  logs at `WARN` every 60 seconds until progress resumes.
+- **Catalog failures and relay wallet blocks:** Relay wallet funding blocks
+  that cannot resolve in-process (`relay_wallet_unavailable` and
+  `relay_wallet_insufficient_zec`) log `WARN` and unblock `wait_for_catalogs`
+  listeners according to `allow_catalog_failure`. Catalog failures report
+  source ID, `failure_stage`, fixed plain-language `reason`, and numeric
+  `http_status` without URLs or schemas. See
   [catalog startup](configuration.md#catalog-failures-and-strict-inspection)
-  for listener selection warnings. Disk cache I/O failures log `WARN` with
-  safe OS or SQLite codes while preserving origin responses.
+  for listener selection warnings.
+- **Catalog diagnostic allowlists and cache I/O:** Catalog logs and errors
+  show tool names, prefixes, selector patterns, and override or pricing keys
+  only when they contain ASCII letters, digits, underscores, hyphens, or the
+  wildcard characters `*` and `?`; other selectors report only their setting
+  and index. Catalog and payment diagnostics redact unrecognized HTTP methods,
+  and strict catalog errors show relative operation paths while omitting URLs,
+  query strings, and fragments. Disk cache I/O failures log `WARN` with safe
+  OS or SQLite codes while preserving origin responses.
 - **Acquisition and relay fallback:** Unsigned document fetches carry an
   ephemeral `document_id` and `request_kind`. Entering configured relay
   fallback logs at `INFO`; individual relay exchanges, unsigned relay failures,

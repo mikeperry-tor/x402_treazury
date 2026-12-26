@@ -10,7 +10,7 @@ binary, and future UTC windows before running `plan`.
 | `standard.example.toml` | `managed-deployment.example.toml` | 4 | $0.80 | 0 |
 | `rotation.example.toml` | `managed-deployment.example.toml` | 14 | $2.80 | 1 |
 | `extended.example.toml` | `managed-deployment.example.toml` | 28 | $5.60 | 2 |
-| `treasury-only.example.toml` | `managed-deployment.example.toml` | 28 | $5.60 | 4 |
+| `treasury-only.example.toml` | `managed-deployment.example.toml` | 26 | $5.20 | 4 |
 | `catalog.example.toml` | `unsigned-deployment.example.toml` | 3 unsigned | $0 | 0 |
 | `reliability.example.toml` | `single-deployment.example.toml` | 2 | $0.40 | 0 |
 
@@ -33,8 +33,9 @@ separately by reviewed job counts, reserve sizes, spendable ZEC, and SDK fees.
 
 ## Rotation, service, and restart
 
-- Each rotation round lists twelve $0.20 Arkham depletion calls followed by two
-  SocialFetch service calls (one per wallet). The runner checks fresh balances
+- Each rotation round lists twelve $0.20 Arkham depletion calls followed by
+  SocialFetch service on the rotated pool. The funded rotation and extended
+  presets also exercise listener C. The runner checks fresh balances
   and exposure before depletion, stops on natural `READY` consumption (marking
   unused suffix cases `SKIPPED_TARGET_REACHED`), dispatches service calls while
   refill is pending, and verifies independent credit and source confirmation.
@@ -44,8 +45,12 @@ separately by reviewed job counts, reserve sizes, spendable ZEC, and SDK fees.
   editing balances or stalling funding.
 - `extended.example.toml` rotates `test_pool` twice with one graceful
   application restart at the first `queued_refill` checkpoint while keeping Tor
-  running. `treasury-only.example.toml` runs the same calls starting from empty
-  pools (2 bootstrap jobs plus 2 replacement jobs).
+  running.
+- `treasury-only.example.toml` starts with two empty pools. Its four jobs
+  cover one initial reserve per pool and two replacements for `test_pool`.
+  Only `test_pool` makes payments. A first payment on `independent_pool`
+  would consume its initial reserve and compete for a replacement job.
+  Use the extended preset with funded active wallets for two-pool service.
 - Positive-funding presets require setting `funding.auto_fund = true` in the
   copied deployment, authorizing sufficient cumulative job limits, and passing
   `--allow-funding`. Zero-funding runs install `--qualification-no-new-funding`
