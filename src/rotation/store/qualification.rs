@@ -27,7 +27,10 @@ impl Store {
     }
     pub fn qualification_payment(&self, attempt: &str) -> Result<Value> {
         let tx = self.db.unchecked_transaction()?;
-        let value = payment_evidence(&tx, attempt)?;
+        let value = payment_evidence(
+            StoreSnapshot::verified(&tx, self.network, ExpectedIdentity::MustMatch(&self.id))?,
+            attempt,
+        )?;
         tx.commit()?;
         Ok(value)
     }
@@ -35,18 +38,29 @@ impl Store {
     /// seeds, signatures, quote bodies, upstream error prose or wallet bytes.
     pub fn qualification_lifecycle(&self) -> Result<Value> {
         let tx = self.db.unchecked_transaction()?;
-        let value = read_lifecycle(&tx, Some(self))?;
+        let value = read_lifecycle(
+            StoreSnapshot::verified(&tx, self.network, ExpectedIdentity::MustMatch(&self.id))?,
+            Some(self),
+        )?;
         tx.commit()?;
         Ok(value)
     }
     pub fn qualification_state(&self) -> Result<Value> {
         let tx = self.db.unchecked_transaction()?;
-        let value = read(&tx)?;
+        let value = read(StoreSnapshot::verified(
+            &tx,
+            self.network,
+            ExpectedIdentity::MustMatch(&self.id),
+        )?)?;
         tx.commit()?;
         Ok(value)
     }
 }
-pub(super) fn payment_evidence(db: &Connection, attempt: &str) -> Result<Value> {
+pub(super) fn payment_evidence(
+    snapshot: StoreSnapshot<'_>,
+    attempt: &str,
+) -> Result<Value> {
+    let db = snapshot.db;
     let mut payment: Value = db.query_row("SELECT a.id,a.pool_id,p.name,a.wallet_id,a.generation,a.amount,a.requirements_hash,w.address,e.balance,e.block_height,e.block_hash,e.reserved_before,e.valid_until,e.support,e.payer_role,e.reserve_slot,e.claim_generation FROM payment_attempts a JOIN pools p ON p.id=a.pool_id JOIN wallets w ON w.id=a.wallet_id JOIN payment_admission_evidence e ON e.attempt_id=a.id WHERE a.id=?1 AND a.state='POSSIBLY_SUBMITTED'", [attempt], |r| Ok(json!({"attempt_id":r.get::<_,String>(0)?,"pool":r.get::<_,String>(1)?,"pool_name":r.get::<_,String>(2)?,"wallet":r.get::<_,String>(3)?,"generation":r.get::<_,i64>(4)?,"amount":r.get::<_,String>(5)?,"requirements_hash":r.get::<_,String>(6)?,"address":r.get::<_,String>(7)?,"balance_evidence":{"confirmed_balance_atomic":r.get::<_,Option<String>>(8)?,"block_height":r.get::<_,Option<i64>>(9)?,"block_hash":r.get::<_,Option<String>>(10)?,"reserved_before_atomic":r.get::<_,Option<String>>(11)?,"valid_until":r.get::<_,Option<String>>(12)?,"support":r.get::<_,Option<String>>(13)?},"payer_role":r.get::<_,String>(14)?,"reserve_slot":r.get::<_,Option<String>>(15)?,"claim_generation":r.get::<_,Option<i64>>(16)?})))?;
     if payment["balance_evidence"]["valid_until"].is_null() {
         // New admissions record only an advisory estimate, never a solvency proof.
@@ -114,7 +128,7 @@ pub(super) fn payment_evidence(db: &Connection, attempt: &str) -> Result<Value> 
         payment["ownership_evidence_version"] = json!(1);
         crate::qualification::validate_admission_balance(&payment)?;
     }
-    payment["lifecycle"] = read_lifecycle(db, None)
+    payment["lifecycle"] = read_lifecycle(snapshot, None)
         .unwrap_or_else(|_| json!({"available":false,"reason":"status_observation_unavailable"}));
     Ok(payment)
 }
@@ -202,7 +216,10 @@ fn lifecycle_jobs(db: &Connection) -> Result<Vec<LifecycleJob>> {
 
 // Callers supply the SAME connection's existing transaction. Runtime enrichment
 // uses only this owner's immutable-in-command cache and this physical connection.
-fn read_lifecycle(db: &Connection, runtime: Option<&Store>) -> Result<Value> {
+fn read_lifecycle(
+    StoreSnapshot { db, .. }: StoreSnapshot<'_>,
+    runtime: Option<&Store>,
+) -> Result<Value> {
     let version: u32 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     ensure!(
         version == 23,
@@ -301,21 +318,16 @@ fn lifecycle_parts(
 }
 
 pub fn qualification_state(dir: &Path) -> Result<Value> {
-    directory(dir)?;
-    database_paths(dir)?;
-    // SQLite NOFOLLOW also rejects symlinked parents (e.g. macOS /var).
-    // Parent aliases are supported; the validated database leaf remains protected.
-    let dir = dir.canonicalize()?;
-    let mut db = Connection::open_with_flags(
-        dir.join("state.sqlite"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    let tx = db.transaction()?;
-    let state = read(&tx)?;
-    tx.commit()?;
-    Ok(state)
+    StoreSnapshot::open(dir, ExpectedIdentity::Unbound, read)
 }
-fn read(db: &Connection) -> Result<Value> {
+pub fn qualification_state_owned(
+    dir: &Path,
+    owner: &ExclusiveLock,
+    expected: ExpectedIdentity<'_>,
+) -> Result<Value> {
+    StoreSnapshot::open_owned(dir, owner, expected, read)
+}
+fn read(StoreSnapshot { db, id }: StoreSnapshot<'_>) -> Result<Value> {
     use sha2::{Digest, Sha256};
     for (table, label) in [
         ("payment_attempts", "payment attempts"),
@@ -337,7 +349,7 @@ fn read(db: &Connection) -> Result<Value> {
             "qualification snapshot exceeds 10000 {label}; export/review support required"
         );
     }
-    let status = read_status(db)?;
+    let status = read_status_with_identity(db, id)?;
     let mut stmt = db.prepare(
         "SELECT id,pool_id,wallet_id,generation,amount,state,payer,payee,nonce,valid_after,valid_before,requirements_hash FROM payment_attempts ORDER BY id",
     )?;
@@ -445,7 +457,13 @@ mod tests {
             .with_ansi(false)
             .with_writer(move || sink.clone())
             .finish();
-        let error = tracing::subscriber::with_default(subscriber, || read(&db).unwrap_err());
+        let error = tracing::subscriber::with_default(subscriber, || {
+            read(StoreSnapshot {
+                db: &db,
+                id: "test".to_string(),
+            })
+            .unwrap_err()
+        });
         assert!(error.to_string().contains("10000 wallet observations"));
         let log = String::from_utf8(writer.0.lock().unwrap().clone()).unwrap();
         assert!(log.contains("limit=10000"));
@@ -757,8 +775,8 @@ mod tests {
             operation["prepared_record_sha256"]
         );
     }
-    #[test]
-    fn canonical_resolution_snapshot_is_atomic_idempotent_and_survives_reopen() {
+    #[tokio::test]
+    async fn canonical_resolution_snapshot_is_atomic_idempotent_and_survives_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
         let key = dir.path().join("key");
@@ -773,63 +791,38 @@ mod tests {
         )
         .unwrap();
         let wallets = store.status().unwrap().pools.remove(0).addresses;
-        for (id, wallet) in ["used", "expired"].into_iter().zip(&wallets) {
-            store.db.execute("INSERT INTO payment_attempts(id,pool_id,wallet_id,generation,amount,requirements_hash,state) VALUES(?1,?2,?3,0,'1','hash','POSSIBLY_SUBMITTED')",
-                params![id,pool,wallet.id]).unwrap();
-            super::evidence::add_exposure(&store.db, &wallet.id, U256::from(1)).unwrap();
+        let used = format!("0x{:064x}", 1);
+        for (index, (id, wallet)) in ["used", "expired"].into_iter().zip(&wallets).enumerate() {
+            let nonce = format!("0x{:064x}", index + 1);
+            store.db.execute("INSERT INTO payment_attempts(id,pool_id,wallet_id,generation,amount,requirements_hash,state,payer,nonce,valid_before,reconciliation_sequence) SELECT ?1,?2,id,0,'1','hash','POSSIBLY_SUBMITTED',address,?3,1,?4 FROM wallets WHERE id=?5",
+                params![id, pool, nonce, i64::try_from(index + 1).unwrap(), wallet.id]).unwrap();
         }
-        let view = || ChainView {
-            observations: Default::default(),
-            balance_certificates: Default::default(),
-            resolution_certificates: Default::default(),
-
-            anchor: Anchor {
-                height: 10,
-                hash: "block".into(),
-            },
-            balances: wallets
-                .iter()
-                .map(|w| (w.id.clone(), U256::from(1_000_000)))
-                .collect(),
-            released: vec!["used".into(), "expired".into()],
-            resolutions: [
-                (
-                    "used".into(),
-                    AuthorizationResolution {
-                        anchor: None,
-                        outcome: AuthorizationOutcome::Used,
-                        block_time: 100,
-                    },
-                ),
-                (
-                    "expired".into(),
-                    AuthorizationResolution {
-                        anchor: None,
-                        outcome: AuthorizationOutcome::ExpiredUnused,
-                        block_time: 100,
-                    },
-                ),
-            ]
-            .into(),
-        };
-        let mut incomplete = view();
+        let view = crate::rpc_evidence::acquire_with_used_nonce(
+            store.chain_query(&pool).unwrap(),
+            wallets.iter().map(|w| (w.id.clone(), 1_000_000)).collect(),
+            100,
+            Some(used),
+        )
+        .await;
+        let mut incomplete = view.clone();
         incomplete.balances.clear();
-        assert!(store.reconcile_pool(&pool, incomplete).is_err());
+        assert!(store.publish_scoped_evidence(&pool, incomplete).is_err());
         assert_eq!(
             store.qualification_state().unwrap()["payment_resolutions"],
             json!([])
         );
-        let mut incomplete = view();
+        let mut incomplete = view.clone();
         incomplete.resolutions.remove("expired");
-        assert!(store.reconcile_pool(&pool, incomplete).is_err());
-        store.reconcile_pool(&pool, view()).unwrap();
+        assert!(store.publish_scoped_evidence(&pool, incomplete).is_err());
+        store.publish_scoped_evidence(&pool, view.clone()).unwrap();
         let expected = store.qualification_state().unwrap()["payment_resolutions"].clone();
         assert_eq!(expected[0]["outcome"], "EXPIRED_UNUSED");
         assert_eq!(expected[1]["outcome"], "USED");
-        assert_eq!(expected[1]["height"], 10);
-        // This certificate-free fixture checks qualification publication. Real
-        // certificate conflicts are covered by evidence::preparation_tests.
-        store.reconcile_pool(&pool, view()).unwrap();
+        assert_eq!(
+            expected[1]["height"],
+            view.resolutions["used"].anchor.as_ref().unwrap().height
+        );
+        store.publish_scoped_evidence(&pool, view).unwrap();
         assert_eq!(
             store.qualification_state().unwrap()["payment_resolutions"],
             expected

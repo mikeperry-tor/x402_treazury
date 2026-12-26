@@ -133,8 +133,8 @@ pub struct Serve {
     input: Input,
     #[arg(long)]
     max_api_payment_usdc: Option<String>,
-    #[arg(long, default_value = "stdio", value_parser = ["stdio", "http"])]
-    transport: String,
+    #[arg(long, default_value = "stdio", value_enum)]
+    transport: super::Transport,
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
     #[arg(long, default_value = "8000")]
@@ -236,6 +236,8 @@ pub struct Check {
     explain_routing: bool,
     #[arg(long, hide = true, requires = "meta_config")]
     qualification_snapshot: bool,
+    #[arg(long, hide = true, requires = "qualification_snapshot")]
+    qualification_config_sha256: Option<String>,
 }
 
 impl From<Input> for Args {
@@ -351,6 +353,7 @@ impl From<Configuration> for Args {
                 check: true,
                 explain_routing: check.explain_routing,
                 qualification_snapshot: check.qualification_snapshot,
+                qualification_config_sha256: check.qualification_config_sha256,
                 ..check.input.into()
             },
         }

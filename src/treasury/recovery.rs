@@ -596,11 +596,12 @@ mod tests {
         owner
             .store
             .call(move |s| {
-                s.defer_funding(
+                s.record_funding_observation_health(
                     &id,
+                    &s.funding_job(&id)?.unwrap().operation_id,
                     0,
+                    1,
                     Some("quote_refresh_exhausted; no preparation started"),
-                    false,
                 )
             })
             .await
@@ -875,8 +876,8 @@ mod tests {
             .store
             .call(move |store| {
                 let healthy = store.funding_job(&healthy_id)?.unwrap();
-                store.save_funding_quote(
-                    &healthy_id,
+                store.save_fixture_quote(
+                    &healthy,
                     &crate::test_funding_quote::bound(
                         &healthy.target,
                         &healthy.recipient,
@@ -943,11 +944,13 @@ mod tests {
             owner.revision = owner
                 .store
                 .call(move |s| {
-                    s.save_funding_quote(
-                        &selected.id,
-                        &serde_json::to_vec(&serde_json::json!({
-                            "request":{"amount":selected.target,"recipient":selected.recipient}
-                        }))?,
+                    s.save_fixture_quote(
+                        &selected,
+                        &crate::test_funding_quote::bound(
+                            &selected.target,
+                            &selected.recipient,
+                            "recovery",
+                        ),
                     )?;
                     s.accept_preparation(
                         &selected.operation_id,
@@ -1188,7 +1191,15 @@ mod tests {
             let id = job.id.clone();
             owner
                 .store
-                .call(move |s| s.defer_funding(&id, 0, reason, false))
+                .call(move |s| {
+                    s.record_funding_observation_health(
+                        &id,
+                        &s.funding_job(&id)?.unwrap().operation_id,
+                        0,
+                        1,
+                        reason,
+                    )
+                })
                 .await
                 .unwrap();
             let before = recovery_rows(dir.path(), false);
@@ -1214,8 +1225,8 @@ mod tests {
         owner
             .store
             .call(move |s| {
-                s.save_funding_quote(
-                    &selected.id,
+                s.save_fixture_quote(
+                    &selected,
                     &serde_json::to_vec(&serde_json::json!({
                         "request":{"amount":selected.target,"recipient":selected.recipient}
                     }))?,
@@ -1268,8 +1279,8 @@ mod tests {
             owner
                 .store
                 .call(move |s| {
-                    s.save_funding_quote(
-                        &selected.id,
+                    s.save_fixture_quote(
+                        &selected,
                         &serde_json::to_vec(&serde_json::json!({
                             "request":{"amount":selected.target,"recipient":selected.recipient}
                         }))?,
@@ -1328,7 +1339,7 @@ mod tests {
                     assert!(!facts.credit_needed() && !facts.status_needed());
                     assert!(facts.archived);
                     assert!(s.require_unstarted_preparation(&original).is_err());
-                    let report = s.qualification_state()?;
+                    let report = serde_json::json!(s.qualification_state()?);
                     assert!(
                         !report["pending_source_operations"]
                             .as_array()

@@ -491,9 +491,19 @@ async fn sync_empty_chain_persists_and_resumes_without_broadcast() {
         .as_ref()
         .unwrap();
     assert_eq!(pools.ironwood, Some(0));
-    assert_eq!(pools.orchard, None);
-    assert_eq!(pools.sapling, None);
+    assert_eq!(
+        serde_json::to_value(pools).unwrap(),
+        serde_json::json!({"ironwood":0})
+    );
     let mut legacy = serde_json::to_value(&observation).unwrap();
+    legacy["confirmed_pool_balances_zatoshis"] =
+        serde_json::json!({"ironwood":0, "orchard":null, "sapling":null});
+    let previous: x402_treazury::rotation::store::SyncObservation =
+        serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(
+        previous.confirmed_pool_balances_zatoshis.unwrap().ironwood,
+        Some(0)
+    );
     legacy
         .as_object_mut()
         .unwrap()
@@ -547,7 +557,7 @@ async fn sync_empty_chain_persists_and_resumes_without_broadcast() {
     restored.configure_sync(settings);
     restored.sync_once(&CancellationToken::new()).await.unwrap();
     {
-        use x402_treazury::rotation::transaction::{PrepareRequest, TransactionPreparer};
+        use x402_treazury::rotation::transaction::PrepareRequest;
         let before = calls.lock().unwrap().len();
         let before_revision = restored.status().await.unwrap().snapshot_revision;
         let error = restored
@@ -655,14 +665,7 @@ spec="nonexistent.json"
         )
     );
     assert!(human.contains("Saved pending shielded incoming/change: 0.00000000 ZEC"));
-    assert!(
-        human.contains(
-            "Saved confirmed transparent balance: unknown (snapshot balance unavailable)"
-        )
-    );
-    assert!(
-        human.contains("Saved pending transparent balance: unknown (snapshot balance unavailable)")
-    );
+    assert!(!human.contains("transparent balance"));
     assert!(human.contains("Only Ironwood funds are supported."));
     assert!(human.contains("Primary ZEC address:"));
     assert!(
@@ -737,7 +740,12 @@ async fn interrupted_sync_checkpoints_can_resume_and_stop_network_tasks() {
     });
     let observed = tokio::time::timeout(std::time::Duration::from_secs(40), async {
         loop {
-            let observation = status(&dir.path().join("state")).unwrap().sync;
+            let observation = status(
+                &dir.path().join("state"),
+                x402_treazury::rotation::store::ExpectedIdentity::Unbound,
+            )
+            .unwrap()
+            .sync;
             if let Some(observation) = observation
                 && observation.snapshot_revision >= 3
             {
@@ -1004,31 +1012,6 @@ async fn refund_address_and_derivation_range_survive_encrypted_reopen() {
     ).unwrap()
     };
     let before_rows = rows();
-    for job in &jobs {
-        let error = treasury
-            .shield_refund(job.id.clone(), &CancellationToken::new())
-            .await
-            .err()
-            .expect("transparent-input shielding must be unsupported");
-        assert!(error.to_string().contains("unsupported"));
-    }
-    assert!(
-        calls.lock().unwrap().is_empty(),
-        "no scan, lookup or submission RPC"
-    );
-    let after = treasury.status().await.unwrap();
-    assert_eq!(after.snapshot_revision, before.snapshot_revision);
-    assert_eq!(after.outgoing_pending, before.outgoing_pending);
-    assert_eq!(
-        after.treasury_operations.len(),
-        before.treasury_operations.len()
-    );
-    assert_eq!(after.funding_jobs.len(), before.funding_jobs.len());
-    assert_eq!(
-        rows(),
-        before_rows,
-        "no UUID-backed owner or financial journal created"
-    );
     treasury.close().await.unwrap();
     let config = dir.path().join("refunds.toml");
     std::fs::write(&config, format!("version=1\nservers={{}}\n[treasury]\nstate_dir='state'\nkey_file='key'\nindexer_url='{endpoint}'\n")).unwrap();
@@ -1043,11 +1026,8 @@ async fn refund_address_and_derivation_range_survive_encrypted_reopen() {
         .await
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "{stderr}");
-    assert!(
-        stderr.contains("unsupported") && stderr.contains("Ironwood"),
-        "{stderr}"
-    );
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("shield-refunds"), "{stderr}");
     assert!(
         calls.lock().unwrap().is_empty(),
         "unsupported CLI operation must not contact the indexer"
@@ -1067,6 +1047,7 @@ async fn refund_address_and_derivation_range_survive_encrypted_reopen() {
         before.treasury_operations.len()
     );
     assert!(!status.outgoing_pending);
+    assert_eq!(status.funding_jobs.len(), before.funding_jobs.len());
     reopened.close().await.unwrap();
     server.abort();
 }
@@ -1104,8 +1085,14 @@ async fn init_discovers_new_birthday_but_never_guesses_for_imports() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let value =
-        serde_json::to_value(x402_treazury::rotation::store::status(&state).unwrap()).unwrap();
+    let value = serde_json::to_value(
+        x402_treazury::rotation::store::status(
+            &state,
+            x402_treazury::rotation::store::ExpectedIdentity::Unbound,
+        )
+        .unwrap(),
+    )
+    .unwrap();
     assert_eq!(value["birthday"], TIP - 100);
     assert_eq!(calls.lock().unwrap().len(), 2);
     let rejected = run(vec![]).output().await.unwrap();
@@ -1165,7 +1152,11 @@ spec="nonexistent.json"
             String::from_utf8_lossy(&output.stderr)
         );
         let value = serde_json::to_value(
-            x402_treazury::rotation::store::status(&dir.path().join("wallet")).unwrap(),
+            x402_treazury::rotation::store::status(
+                &dir.path().join("wallet"),
+                x402_treazury::rotation::store::ExpectedIdentity::Unbound,
+            )
+            .unwrap(),
         )
         .unwrap();
         assert_eq!(value["birthday"], TIP - 100);
@@ -1580,10 +1571,13 @@ async fn sync_cli_reports_failed_stage_without_claiming_completion() {
     assert!(!logs.contains("height="), "{logs}");
     assert!(!logs.contains(SEED));
     assert!(!logs.contains(&endpoint));
-    let saved = x402_treazury::rotation::store::status(&dir.path().join("state"))
-        .unwrap()
-        .sync
-        .unwrap();
+    let saved = x402_treazury::rotation::store::status(
+        &dir.path().join("state"),
+        x402_treazury::rotation::store::ExpectedIdentity::Unbound,
+    )
+    .unwrap()
+    .sync
+    .unwrap();
     assert_eq!(saved.phase, SyncPhase::Offline);
     assert!(saved.height.is_none());
     assert_eq!(
@@ -1866,10 +1860,13 @@ async fn actor_startup_is_finite_and_source_commands_share_its_success_or_failur
         };
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
-                if store::status(&dir.path().join("state"))
-                    .unwrap()
-                    .sync
-                    .is_some_and(|sync| sync.phase == expected)
+                if store::status(
+                    &dir.path().join("state"),
+                    x402_treazury::rotation::store::ExpectedIdentity::Unbound,
+                )
+                .unwrap()
+                .sync
+                .is_some_and(|sync| sync.phase == expected)
                 {
                     break;
                 }
@@ -1878,7 +1875,11 @@ async fn actor_startup_is_finite_and_source_commands_share_its_success_or_failur
         })
         .await
         .unwrap();
-        let before = store::status(&dir.path().join("state")).unwrap();
+        let before = store::status(
+            &dir.path().join("state"),
+            x402_treazury::rotation::store::ExpectedIdentity::Unbound,
+        )
+        .unwrap();
         let count = calls.lock().unwrap().len();
         assert!(count > 0, "fresh startup must attempt discovery");
         for _ in 0..3 {
@@ -1905,7 +1906,11 @@ async fn actor_startup_is_finite_and_source_commands_share_its_success_or_failur
             count,
             "commands must share startup observation or its failure cooldown"
         );
-        let after = store::status(&dir.path().join("state")).unwrap();
+        let after = store::status(
+            &dir.path().join("state"),
+            x402_treazury::rotation::store::ExpectedIdentity::Unbound,
+        )
+        .unwrap();
         assert_eq!(before.snapshot_revision, after.snapshot_revision);
         assert_eq!(
             before.sync.unwrap().checked_at,
@@ -2163,19 +2168,32 @@ async fn sync_cli_reports_independent_assets_without_provider_or_near_credential
         let reported: serde_json::Value = serde_json::from_slice(&output.stdout)
             .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&output.stderr)));
         if indexer_mode == "unrelated" {
-            let other_command = tokio::process::Command::new(env!("CARGO_BIN_EXE_x402_treazury"))
-                .env_clear()
-                .envs(std::env::var("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
-                .args(["wallet", "addresses", "--config"])
-                .arg(&config)
-                .output()
-                .await
-                .unwrap();
-            assert!(
-                !other_command.status.success(),
-                "other commands retain full validation"
-            );
-            assert!(other_command.stdout.is_empty());
+            let before = indexer_calls.lock().unwrap().clone();
+            for action in ["addresses", "recover"] {
+                let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_x402_treazury"))
+                    .env_clear()
+                    .envs(std::env::var("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
+                    .args(["wallet", action, "--config"])
+                    .arg(&config)
+                    .output()
+                    .await
+                    .unwrap();
+                if action == "addresses" {
+                    assert!(output.status.success());
+                    let local: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                    assert!(
+                        local["receive_addresses"]
+                            .as_array()
+                            .is_some_and(|a| !a.is_empty())
+                    );
+                    assert_eq!(local["receive_addresses"], reported["receive_addresses"]);
+                } else {
+                    assert!(!output.status.success());
+                    assert!(output.stdout.is_empty());
+                    assert!(!output.stderr.is_empty());
+                }
+                assert_eq!(*indexer_calls.lock().unwrap(), before);
+            }
         }
         let zec = &reported["observations"]["zec"];
         let usdc = &reported["observations"]["usdc"];

@@ -126,7 +126,7 @@ impl PreparedTransaction {
         );
         let mut facts = store.operation_facts(operation_id)?;
         if let Some(facts) = &mut facts {
-            store.bind_direct_source_deadline(operation_id, facts, false)?;
+            store.bind_source_deadline(operation_id, facts, false)?;
         }
         let raw = store.prepared_bytes(operation_id)?;
         let identity = if store.supports_signed_network_source(operation_id, &raw) {
@@ -210,18 +210,9 @@ impl BroadcastTransaction {
     }
 }
 
-pub trait TransactionPreparer {
-    /// Must check actual permission and capture selected input ownership before calculation.
-    /// Calculation never broadcasts. Return only after durable snapshot+bytes commit.
-    fn prepare(
-        &mut self,
-        request: PrepareRequest,
-    ) -> impl Future<Output = Result<PreparedTransaction>> + Send;
-}
 #[derive(Debug, PartialEq, Eq)]
 pub enum SubmissionOutcome {
     Accepted,
-    Rejected,
     Unknown,
 }
 #[derive(Debug, PartialEq, Eq)]
@@ -259,6 +250,7 @@ pub trait TransactionSubmission {
 
 /// Public operation facts; signed bytes remain encrypted separately.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TransactionFacts {
     pub txid: String,
     pub expiry_height: u32,
@@ -335,7 +327,7 @@ mod validity_tests {
         facts.deadline = None;
         assert!(
             facts
-                .require_protocol_validity(|| panic!("shielding does not need wall time"), 9)
+                .require_protocol_validity(|| panic!("native sends do not need wall time"), 9)
                 .is_ok()
         );
         assert!(facts.require_protocol_validity(|| Ok(u64::MAX), 9).is_ok());

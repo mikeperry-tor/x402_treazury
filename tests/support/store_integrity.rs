@@ -36,8 +36,8 @@ fn populated(dir: &Path) -> Store {
             b"refund snapshot",
         )
         .unwrap();
-        s.save_funding_quote(
-            &job.id,
+        s.save_fixture_quote(
+            job,
             &quote_fixture::bound(&job.target, &job.recipient, &format!("quote-{i}")),
         )
         .unwrap();
@@ -71,7 +71,6 @@ fn populated(dir: &Path) -> Store {
     capacity::consume_reserve(&tx, &pool, &wallet.id).unwrap();
     tx.commit().unwrap();
     s.db.execute("INSERT INTO payment_attempts(id,pool_id,wallet_id,generation,amount,requirements_hash,state,payer,payee,nonce,valid_after,valid_before,reconciliation_sequence) VALUES ('payment',?1,?2,0,'7','hash','POSSIBLY_SUBMITTED',?3,?3,?4,0,1000,1)",params![pool,wallet.id,wallet.address,format!("0x{:064x}",1)]).unwrap();
-    evidence::add_exposure(&s.db, &wallet.id, U256::from(7)).unwrap();
     s.db.execute("INSERT INTO funding_recovery(operation_id,job_id,phase,quote,refund) SELECT 'prior-operation',p.job_id,p.phase,p.quote,r.address FROM funding_progress p JOIN funding_refunds r ON r.job_id=p.job_id ORDER BY p.rowid LIMIT 1",[]).unwrap();
     s
 }
@@ -104,9 +103,9 @@ fn unsupported_schema_boundaries_reject_without_mutating_accepted_work() {
             "owner rejection changed state directory entries: {:?}",
             after_owner.keys().collect::<Vec<_>>()
         );
-        assert!(status(&state).is_err());
+        assert!(status(&state, crate::rotation::store::ExpectedIdentity::Unbound).is_err());
         assert!(treasury_id(&state).is_err());
-        assert!(static_ownership(&state).is_err());
+        assert!(static_ownership(&state, ExpectedIdentity::Unbound).is_err());
         assert!(inspect_wallet_snapshot(&state, &dir.path().join("key"), Some(&id)).is_err());
         let after = contents();
         // Live read-only WAL readers may create SQLite coordination files.
@@ -135,6 +134,29 @@ fn unsupported_schema_boundaries_reject_without_mutating_accepted_work() {
 }
 
 #[test]
+fn identity_and_recovery_do_not_depend_on_reporting_birthday() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let key = dir.path().join("key");
+    let store = Store::create(&state, &key, 42, b"original").unwrap();
+    let id = store.id().to_owned();
+    store
+        .db
+        .execute("UPDATE instance SET birthday=-1", [])
+        .unwrap();
+    assert!(store.status().is_err());
+    drop(store);
+
+    assert_eq!(treasury_id(&state).unwrap(), id);
+    let snapshot = inspect_note_snapshot(&state, &key, Some(&id)).unwrap();
+    assert_eq!(snapshot.bytes.as_slice(), b"original");
+    let reopened = Store::open(&state, &key, &id).unwrap();
+    assert_eq!(reopened.snapshot().unwrap().1.as_slice(), b"original");
+    reopened.qualification_lifecycle().unwrap();
+    assert!(reopened.status().is_err());
+}
+
+#[test]
 fn invalid_or_ambiguous_runtime_identity_is_rejected_without_repair() {
     for statement in [
         "UPDATE instance SET id='invalid-uuid'",
@@ -142,12 +164,44 @@ fn invalid_or_ambiguous_runtime_identity_is_rejected_without_repair() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         let store = populated(dir.path());
+        let id = store.id().to_owned();
+        if statement.starts_with("INSERT") {
+            assert!(store.db.execute_batch(statement).is_err());
+            store
+                .db
+                .execute_batch("DROP TRIGGER instance_singleton")
+                .unwrap();
+        }
         store.db.execute_batch(statement).unwrap();
+        assert!(store.qualification_lifecycle().is_err());
+        assert!(store.qualification_state().is_err());
+        assert!(store.status().is_err());
         drop(store);
         let state = dir.path().join("state");
         let before = fs::read(state.join("state.sqlite")).unwrap();
         assert!(treasury_id(&state).is_err());
-        assert!(static_ownership(&state).is_err());
+        for expected in [ExpectedIdentity::Unbound, ExpectedIdentity::MustMatch(&id)] {
+            assert!(static_ownership(&state, expected).is_err());
+            assert!(status(&state, expected).is_err());
+            assert!(qualification_state(&state).is_err());
+        }
+        for expected in [None, Some(id.as_str())] {
+            let key = dir.path().join("key");
+            assert!(inspect_wallet_snapshot(&state, &key, expected).is_err());
+            assert!(inspect_note_snapshot(&state, &key, expected).is_err());
+            assert!(direct_operation_owners(&state, expected).is_err());
+        }
+        let owner = crate::private_fs::ExclusiveLock::acquire(
+            private_file(&state.join("owner.lock"), false).unwrap(),
+            "treasury",
+        )
+        .unwrap();
+        for expected in [ExpectedIdentity::Unbound, ExpectedIdentity::MustMatch(&id)] {
+            assert!(status_owned(&state, &owner, expected).is_err());
+            assert!(qualification_state_owned(&state, &owner, expected).is_err());
+        }
+        drop(owner);
+        assert!(Store::open(&state, &dir.path().join("key"), &id).is_err());
         assert_eq!(fs::read(state.join("state.sqlite")).unwrap(), before);
     }
 }
@@ -257,7 +311,9 @@ fn encrypted_record_damage_and_substitution_reject_at_real_store_boundaries() {
             let s = opened.unwrap();
             let rejected = match field {
                 "wallet" => s.wallet_secret(&status.pools[0].id, &wallet.id).is_err(),
-                "quote" => s.funding_quote(&jobs[1].id).is_err(),
+                "quote" => s
+                    .funding_quote_for_operation(&jobs[1].id, &jobs[1].operation_id)
+                    .is_err(),
                 "outgoing" => s.prepared_bytes(&jobs[1].operation_id).is_err(),
                 _ => s.refund_address(&jobs[1].id).is_err(),
             };
@@ -389,8 +445,8 @@ fn preparation_write_failures_roll_back_through_reopen() {
         )
         .unwrap();
         let job = s.funding_jobs().unwrap().remove(0);
-        s.save_funding_quote(
-            &job.id,
+        s.save_fixture_quote(
+            &job,
             &quote_fixture::bound(&job.target, &job.recipient, "quote"),
         )
         .unwrap();
@@ -440,8 +496,7 @@ fn preparation_write_failures_roll_back_through_reopen() {
 }
 
 #[test]
-fn expired_admission_evidence_preserves_prior_balance_without_role_change_or_reservation() {
-    use crate::rotation::base::{Anchor, ChainView};
+fn advisory_preparation_preserves_payer_and_balance_without_reservation_after_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::create(
         &dir.path().join("state"),
@@ -466,25 +521,8 @@ fn expired_admission_evidence_preserves_prior_balance_without_role_change_or_res
             .unwrap();
     }
     let candidate = store.payment_candidate(&pool).unwrap();
-    let view = ChainView {
-        observations: Default::default(),
-        balance_certificates: Default::default(),
-        resolution_certificates: Default::default(),
-
-        anchor: Anchor {
-            height: 20,
-            hash: "historical".into(),
-        },
-        balances: [
-            (jobs[0].wallet_id.clone(), U256::ZERO),
-            (jobs[1].wallet_id.clone(), U256::from(5_000_000)),
-        ]
-        .into(),
-        released: vec![],
-        resolutions: Default::default(),
-    };
     store
-        .admit_for(&pool, U256::from(1), "offer", view, Some(&candidate))
+        .prepare_advisory_payment(&pool, U256::from(1), "offer", &candidate)
         .unwrap();
     drop(store);
     let store = Store::open(&dir.path().join("state"), &dir.path().join("key"), &id).unwrap();
@@ -588,25 +626,9 @@ async fn accepted_group_job_keeps_ownership_after_waiter_cancellation() {
 
 fn prepared_payment(store: &mut Store) -> PreparedPayment {
     let pool = store.status().unwrap().pools.remove(0);
-    let view = crate::rotation::base::ChainView {
-        observations: Default::default(),
-        balance_certificates: Default::default(),
-        resolution_certificates: Default::default(),
-
-        anchor: crate::rotation::base::Anchor {
-            height: 100,
-            hash: "base-block".into(),
-        },
-        balances: pool
-            .addresses
-            .iter()
-            .map(|w| (w.id.clone(), U256::from(5_000_000)))
-            .collect(),
-        released: vec![],
-        resolutions: Default::default(),
-    };
+    let candidate = store.payment_candidate(&pool.id).unwrap();
     store
-        .prepare_payment(&pool.id, U256::from(11), "atomic-offer", view, None)
+        .prepare_advisory_payment(&pool.id, U256::from(11), "atomic-offer", &candidate)
         .unwrap()
 }
 fn prepared_authorization(prepared: &PreparedPayment) -> Authorization {
@@ -693,12 +715,6 @@ fn atomic_payment_preparation_is_unreserved_and_commit_rechecks_authority() {
             "evidence" => store.db.execute_batch("CREATE TRIGGER fail_evidence BEFORE INSERT ON payment_admission_evidence BEGIN SELECT RAISE(ABORT,'injected support failure'); END;").unwrap(),
             "signature_expiry" => auth.valid_before = 1,
             "ownership" => store.disable_pool("fixture").unwrap(),
-            "capacity" => {
-                let tx = store.db.transaction().unwrap();
-                tx.execute("UPDATE payment_attempts SET amount='4999999' WHERE id='payment'", []).unwrap();
-                evidence::add_exposure(&tx, &prepared.wallet, U256::from(4_999_992)).unwrap();
-                tx.commit().unwrap();
-            },
             "cap" => { store.db.execute("UPDATE pools SET payment_limit='10' WHERE id=?1", [&prepared.pool]).unwrap(); },
             _ => {}
         }
@@ -719,7 +735,7 @@ fn atomic_payment_preparation_is_unreserved_and_commit_rechecks_authority() {
             let error = result.unwrap_err();
             assert_eq!(
                 error.is::<AdmissionExpired>(),
-                matches!(failure, "expiry" | "signature_expiry")
+                failure == "signature_expiry"
             );
             assert_atomic_counts(&store, 1, 0);
         }
@@ -790,7 +806,7 @@ fn atomic_payment_process_child() {
             .unwrap();
     }
     // Neither SQLite nor the owning store/gate receives a destructor here.
-    std::process::exit(0);
+    std::process::exit(17);
 }
 
 #[test]
@@ -811,8 +827,9 @@ fn atomic_payment_survives_process_exit_before_and_after_commit() {
             .env("X402_ATOMIC_FIXTURE_PHASE", phase)
             .output()
             .unwrap();
-        assert!(
-            result.status.success(),
+        assert_eq!(
+            result.status.code(),
+            Some(17),
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
@@ -866,18 +883,11 @@ fn obsolete_capacity_metadata_is_optional_and_never_rewritten() {
         )
         .unwrap();
     assert!(!has_turn);
-    let view = || super::super::base::ChainView {
-        anchor: super::super::base::Anchor {
+    let view = || {
+        super::super::base::ChainView::empty(super::super::base::Anchor {
             height: 200,
             hash: "new-observation".into(),
-        },
-
-        balances: Default::default(),
-        observations: Default::default(),
-        balance_certificates: Default::default(),
-        resolution_certificates: Default::default(),
-        released: vec![],
-        resolutions: Default::default(),
+        })
     };
     store.publish_scoped_evidence(&pool, view()).unwrap();
     drop(store);
@@ -885,4 +895,39 @@ fn obsolete_capacity_metadata_is_optional_and_never_rewritten() {
         Store::open(&dir.path().join("state"), &dir.path().join("key"), &id).unwrap();
     reopened.publish_scoped_evidence(&pool, view()).unwrap();
     assert_eq!(reopened.status().unwrap().state_schema_version, 23);
+}
+
+#[test]
+fn legacy_singleton_is_inspectable_and_protected_on_writable_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let key = dir.path().join("key");
+    let store = populated(dir.path());
+    let id = store.id().to_owned();
+    store
+        .db
+        .execute_batch("DROP TRIGGER instance_singleton")
+        .unwrap();
+    drop(store);
+    let before = fs::read(state.join("state.sqlite")).unwrap();
+    let wrong = ExpectedIdentity::MustMatch("different");
+    assert!(static_ownership(&state, wrong).is_err());
+    assert!(status(&state, wrong).is_err());
+    assert!(qualification_state(&state).is_err());
+    assert_eq!(
+        status(&state, ExpectedIdentity::MustMatch(&id))
+            .unwrap()
+            .treasury_id,
+        id
+    );
+    assert!(fs::read(state.join("state.sqlite")).unwrap() == before);
+    let store = Store::open(&state, &key, &id).unwrap();
+    assert!(store.db.execute_batch("INSERT INTO instance SELECT '00000000-0000-0000-0000-000000000001',version,birthday,network,account FROM instance").is_err());
+    store
+        .db
+        .execute("UPDATE instance SET id=?1", [Uuid::new_v4().to_string()])
+        .unwrap();
+    assert!(store.status().is_err());
+    assert!(store.qualification_state().is_err());
+    assert!(store.qualification_lifecycle().is_err());
 }

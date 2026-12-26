@@ -62,26 +62,6 @@ pub(super) fn exposure(db: &Connection, wallet: &str) -> Result<U256> {
     }
     Ok(total)
 }
-#[cfg(test)]
-pub(super) fn add_exposure(db: &Connection, wallet: &str, value: U256) -> Result<()> {
-    let saved: String = db.query_row(
-        "SELECT unresolved_exposure FROM wallets WHERE id=?1",
-        [wallet],
-        |row| row.get(0),
-    )?;
-    let total = amount(&saved)?
-        .checked_add(value)
-        .context("reservation overflow")?;
-    ensure!(
-        db.execute(
-            "UPDATE wallets SET unresolved_exposure=?2 WHERE id=?1",
-            params![wallet, total.to_string()]
-        )? == 1,
-        "missing liability wallet"
-    );
-    Ok(())
-}
-
 pub(super) fn next_sequence(db: &Connection) -> Result<i64> {
     let previous: i64 = db.query_row(
         "SELECT COALESCE(MAX(reconciliation_sequence),0) FROM payment_attempts",
@@ -200,9 +180,12 @@ mod tests {
         assert!(evidence.compatible);
         assert!(evidence.unavailable_reason.is_none());
         assert!(
-            crate::rotation::store::status(&dir.path().join("state"))
-                .unwrap()
-                .pools[0]
+            crate::rotation::store::status(
+                &dir.path().join("state"),
+                crate::rotation::store::ExpectedIdentity::Unbound
+            )
+            .unwrap()
+            .pools[0]
                 .addresses[0]
                 .runtime_balance_evidence
                 .is_none()
@@ -286,7 +269,6 @@ mod tests {
         let nonce = format!("0x{:064x}", 1);
         let valid_before = now().unwrap() + 100;
         store.db.execute("INSERT INTO payment_attempts(id,pool_id,wallet_id,generation,amount,requirements_hash,state,payer,nonce,valid_before,reconciliation_sequence) VALUES('history-proof',?1,?2,0,'7','fixture','POSSIBLY_SUBMITTED',?3,?4,?5,1)",params![pool,wallet,payer,nonce,i64::try_from(valid_before).unwrap()]).unwrap();
-        add_exposure(&store.db, &wallet, U256::from(7)).unwrap();
         let authorization = crate::rotation::base::PendingAuthorization {
             id: "history-proof".into(),
             wallet: wallet.clone(),
@@ -574,7 +556,6 @@ mod tests {
 }
 
 pub(super) fn initialize_runtime(db: &Connection) -> Result<()> {
-    recovery::initialize_history(db)?;
     db.execute_batch("CREATE TEMP TABLE evidence_generations(kind TEXT NOT NULL,scope TEXT NOT NULL,generation INTEGER NOT NULL,PRIMARY KEY(kind,scope));")?;
     Ok(())
 }
@@ -1000,15 +981,11 @@ impl Store {
             view.resolutions.remove(&attempt);
             view.released.retain(|id| id != &attempt);
         }
+        // Validate all balance cross-map bindings before any balance comparison
+        // or cache insert mutates Store state.
+        view.validate_balance_bindings()?;
         for (wallet, incoming) in &mut view.balance_certificates {
-            let observation = view
-                .observations
-                .get(wallet)
-                .context("missing exact balance observation")?;
-            ensure!(
-                incoming.observation() == observation,
-                "balance_certificate_binding_mismatch"
-            );
+            let observation = incoming.observation();
             check_balance_integrity(&self.db, self.evidence_namespace, incoming)?;
             if claim_retirement && !incoming.take_retirement_attempt() {
                 incompatible.insert(wallet.clone());
@@ -1057,8 +1034,6 @@ impl Store {
                         incompatible.insert(wallet.clone());
                     }
                     *incoming = saved;
-                    view.observations
-                        .insert(wallet.clone(), incoming.observation().clone());
                     view.balances
                         .insert(wallet.clone(), incoming.observation().available());
                 }
@@ -1203,14 +1178,6 @@ impl Store {
         wallet: &str,
         view: crate::rotation::base::ChainView,
     ) -> Result<BalanceSupport> {
-        self.record_verified_funding_credit(wallet, None, view)
-    }
-    pub(crate) fn record_verified_funding_credit(
-        &mut self,
-        wallet: &str,
-        operation: Option<(&str, &str)>,
-        view: crate::rotation::base::ChainView,
-    ) -> Result<BalanceSupport> {
         let view = self.prepare_evidence_view(view)?;
         let certificate = view
             .balance_certificates
@@ -1220,10 +1187,6 @@ impl Store {
             &self.db,
             rusqlite::TransactionBehavior::Immediate,
         )?;
-        if let Some((job, operation)) = operation {
-            let bound: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM funding_jobs f JOIN funding_progress j ON j.job_id=f.id WHERE f.id=?1 AND f.wallet_id=?2 AND j.operation_id=?3)",params![job,wallet,operation],|r|r.get(0))?;
-            ensure!(bound, "funding operation binding changed");
-        }
         let support = check_balance(&tx, self.evidence_namespace, certificate)?;
         let (pool, role, previous, address): (String, String, Option<U256>, Option<String>) = tx
             .query_row(

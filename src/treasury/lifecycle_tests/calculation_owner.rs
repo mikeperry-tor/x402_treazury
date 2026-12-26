@@ -180,12 +180,7 @@ fn store_death_during_accepted_calculation_retains_result_without_disclosure() {
         ])
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::exact::assert_passed(&output);
 }
 
 #[test]
@@ -1134,7 +1129,7 @@ async fn accepted_managed_fixed_and_ranged_quotes_keep_original_authority_after_
                     deposit: Some(DEPOSIT.into()),
                 };
                 let bytes = serde_json::to_vec(&quote)?;
-                s.save_funding_quote(&job.id, &bytes)?;
+                s.save_fixture_quote(job, &bytes)?;
                 let terms = s.quote_terms_snapshot(&job.id)?.unwrap();
                 Ok((s.funding_job(&job.id)?.unwrap(), bytes, terms))
             })
@@ -1158,7 +1153,7 @@ async fn accepted_managed_fixed_and_ranged_quotes_keep_original_authority_after_
             let operation = accepted.clone();
             let before = store
                 .call(move |s| {
-                    let state = s.qualification_state()?;
+                    let state = serde_json::json!(s.qualification_state()?);
                     assert_eq!(state["source_preparations"].as_array().unwrap().len(), 1);
                     assert_eq!(state["source_preparations"][0]["operation_id"], operation);
                     Ok((
@@ -1249,7 +1244,11 @@ async fn accepted_managed_fixed_and_ranged_quotes_keep_original_authority_after_
                 assert_eq!(current.selected_output.as_deref(), Some(preferred));
                 assert_eq!(current.accepted_output.as_deref(), Some(preferred));
                 assert_eq!(s.quote_terms_snapshot(&job.id)?, Some(original_terms));
-                assert_eq!(s.funding_quote(&job.id)?.as_slice(), original_quote);
+                assert_eq!(
+                    s.funding_quote_for_operation(&job.id, &job.operation_id)?
+                        .as_slice(),
+                    original_quote
+                );
                 assert_eq!(s.prepared_inputs(&job.operation_id)?, inputs);
                 assert_eq!(s.prepared_bytes(&job.operation_id)?.as_slice(), raw);
                 assert_eq!(
@@ -1258,7 +1257,7 @@ async fn accepted_managed_fixed_and_ranged_quotes_keep_original_authority_after_
                 );
                 assert_eq!(s.operation(&job.operation_id)?.attempts, 0);
                 assert_eq!(s.operation(&job.operation_id)?.submission, "PREPARED");
-                let state = s.qualification_state()?;
+                let state = serde_json::json!(s.qualification_state()?);
                 assert_eq!(state["source_preparations"].as_array().unwrap().len(), 1);
                 assert_eq!(
                     state["source_preparations"][0]["preparation_sha256"],

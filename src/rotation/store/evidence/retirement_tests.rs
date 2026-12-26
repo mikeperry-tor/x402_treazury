@@ -14,7 +14,10 @@ impl crate::rotation::restriction::FundingPermits for FundingOnlyPermits {
     fn validate_treasury(&self, _: &str) -> anyhow::Result<()> {
         Ok(())
     }
-    fn validate_state(&self, _: &serde_json::Value) -> anyhow::Result<()> {
+    fn validate_state(
+        &self,
+        _: &serde_json::Value,
+    ) -> anyhow::Result<()> {
         Ok(())
     }
     fn reserve_allocations(&self, _: &str, _: &str, _: &[i64]) -> anyhow::Result<Vec<String>> {
@@ -111,16 +114,12 @@ async fn retirement_keeps_exact_support_after_reopen_and_never_reactivates_on_di
     assert_eq!(role(&store, &wallet), "RETAINED");
     state.lock().unwrap().0 = 200;
     store.deny_new_funding();
-    for scoped in [true, false] {
+    {
         let query = store
             .scoped_chain_query(&pool, vec![wallet.clone()], vec![])
             .unwrap();
         let view = rpc.view(query).await.unwrap();
-        if scoped {
-            store.publish_scoped_evidence(&pool, view).unwrap();
-        } else {
-            store.reconcile_pool(&pool, view).unwrap();
-        }
+        store.publish_scoped_evidence(&pool, view).unwrap();
         assert_eq!(
             role(&store, &wallet),
             "RETAINED",
@@ -146,16 +145,12 @@ async fn retirement_keeps_exact_support_after_reopen_and_never_reactivates_on_di
     store
         .install_funding_permits(Arc::new(FundingOnlyPermits))
         .unwrap();
-    for scoped in [true, false] {
+    {
         let query = store
             .scoped_chain_query(&pool, vec![wallet.clone()], vec![])
             .unwrap();
         let view = rpc.view(query).await.unwrap();
-        if scoped {
-            store.publish_scoped_evidence(&pool, view).unwrap();
-        } else {
-            store.reconcile_pool(&pool, view).unwrap();
-        }
+        store.publish_scoped_evidence(&pool, view).unwrap();
         assert_eq!(
             role(&store, &wallet),
             "RETAINED",
@@ -276,7 +271,10 @@ async fn retirement_keeps_exact_support_after_reopen_and_never_reactivates_on_di
             .scoped_chain_query(&pool, vec![wallet.clone()], vec![])
             .unwrap();
         let view = rpc.view(query).await.unwrap();
-        assert_eq!(view.observations[&wallet], original_support.observation);
+        assert_eq!(
+            view.balance_certificates[&wallet].observation(),
+            &original_support.observation
+        );
         store.publish_scoped_evidence(&pool, view).unwrap();
         assert_eq!(role(&store, &wallet), "RETIRED");
         let (stored, disputed): (String, bool) = store
@@ -304,7 +302,10 @@ async fn retirement_keeps_exact_support_after_reopen_and_never_reactivates_on_di
         .scoped_chain_query(&pool, vec![wallet.clone()], vec![])
         .unwrap();
     let view = rpc.view(query).await.unwrap();
-    assert_eq!(view.observations[&wallet], original_support.observation);
+    assert_eq!(
+        view.balance_certificates[&wallet].observation(),
+        &original_support.observation
+    );
     store.publish_scoped_evidence(&pool, view).unwrap();
     let (stored, disputed): (Vec<u8>, bool) = store
         .db

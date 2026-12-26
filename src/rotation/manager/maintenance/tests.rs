@@ -784,8 +784,8 @@ async fn accepted_funding_credit_is_observed_after_startup_without_a_funding_wor
                     .into_iter()
                     .find(|job| job.wallet_id == wallet)
                     .unwrap();
-                s.save_funding_quote(
-                    &job.id,
+                s.save_fixture_quote(
+                    &job,
                     &serde_json::to_vec(&serde_json::json!({
                         "request": {"amount": job.target, "recipient": job.recipient},
                     }))?,
@@ -900,8 +900,8 @@ async fn completed_success_keeps_polling_a_retired_recipient_without_a_funding_w
         .call(move |s| {
             let mut original = None;
             for job in s.funding_jobs()? {
-                s.save_funding_quote(
-                    &job.id,
+                s.save_fixture_quote(
+                    &job,
                     &serde_json::to_vec(&json!({
                         "request": {"amount": job.target, "recipient": job.recipient},
                     }))?,

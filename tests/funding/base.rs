@@ -3,7 +3,7 @@ use alloy_primitives::U256;
 use axum::{Json, Router, routing::post};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
-use x402_treazury::rotation::base::{Anchor, BaseRpc, ChainQuery, PendingAuthorization, now};
+use x402_treazury::rotation::base::{BaseRpc, ChainQuery, PendingAuthorization, now};
 
 #[tokio::test]
 async fn balances_use_the_minimum_and_expiry_requires_a_later_confirmed_block() {
@@ -43,7 +43,7 @@ async fn balances_use_the_minimum_and_expiry_requires_a_later_confirmed_block() 
                 }))).await.unwrap();
             });
             let rpc = BaseRpc::new(&url).unwrap();
-            let query = |anchor| ChainQuery {
+            let query = ChainQuery {
                 captures: Default::default(),
                 wallets: vec![("wallet".into(), format!("0x{:040x}", 1))],
                 pending: vec![PendingAuthorization {
@@ -53,9 +53,8 @@ async fn balances_use_the_minimum_and_expiry_requires_a_later_confirmed_block() 
                     nonce: format!("0x{:064x}", 1),
                     valid_before: stamp.checked_add_signed(offset).unwrap(),
                 }],
-                anchor,
             };
-            let view = rpc.view(query(None)).await.unwrap();
+            let view = rpc.view(query).await.unwrap();
             assert_eq!(view.balances["wallet"], U256::from(2));
             assert_eq!(
                 view.released,
@@ -97,17 +96,7 @@ async fn balances_use_the_minimum_and_expiry_requires_a_later_confirmed_block() 
                     json!({"blockHash":format!("0x{height:064x}"),"requireCanonical":true})
                 );
             }
-            let refreshed = rpc
-                .view(query(Some(Anchor {
-                    height: 89,
-                    hash: format!("0x{:064x}", 89),
-                })))
-                .await
-                .unwrap();
-            assert_eq!(
-                refreshed.anchor.height, 88,
-                "legacy pool anchors do not gate current wallet-scoped evidence"
-            );
+            assert_eq!(view.anchor.height, 88);
             server.abort();
         }
     }

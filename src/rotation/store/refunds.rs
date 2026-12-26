@@ -82,7 +82,7 @@ impl Store {
     ) -> Result<Vec<RefundObservation>> {
         let mut cursor = after.to_owned();
         loop {
-            let page: Vec<RefundObservation> = self.db.prepare("WITH refunds AS (
+            let page: Vec<RefundObservation> = self.db.prepare(&format!("WITH refunds AS (
                 SELECT j.job_id,j.operation_id,0 AS archived,m.job_id IS NOT NULL AS released,EXISTS(
                     SELECT 1 FROM outgoing x JOIN treasury_operations t ON t.id=x.id
                     JOIN funding_jobs f ON f.id=j.job_id
@@ -113,8 +113,7 @@ impl Store {
                   AND ((m.job_id IS NOT NULL AND ?3) OR (m.job_id IS NULL
                   AND ((typeof(r.provider_failed)='integer' AND r.provider_failed!=0) OR (typeof(r.provider_refunded)='integer' AND r.provider_refunded!=0))
                   AND NOT(typeof(r.provider_success)='integer' AND r.provider_success!=0)
-                  AND ((?3 AND (EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=x.id)
-                      OR EXISTS(SELECT 1 FROM source_disposition_history h WHERE h.id=x.id AND h.submission='EXPIRED')))
+                  AND ((?3 AND EXISTS(SELECT 1 FROM {EXPIRY_EVIDENCE} e WHERE e.id=x.id))
                       OR (
                         x.state='RESOLVED' AND source.submission='CONFIRMED'
                         AND f.readiness_requirement IS NULL
@@ -126,11 +125,10 @@ impl Store {
             SELECT r.job_id,r.operation_id,p.name,p.id,r.archived,r.released,r.check_source FROM refunds r
             JOIN funding_jobs f ON f.id=r.job_id JOIN pools p ON p.id=f.pool_id
             WHERE ?3 OR NOT EXISTS (
-                SELECT 1 FROM expired_operations e JOIN outgoing x ON x.id=e.id
+                SELECT 1 FROM {EFFECTIVE_EXPIRY} e JOIN outgoing x ON x.id=e.id
                 WHERE e.id=r.operation_id AND x.state='RESOLVED'
-                  AND NOT EXISTS(SELECT 1 FROM treasury_operations t WHERE t.id=e.id AND t.submission='CONFIRMED')
             )
-            ORDER BY r.operation_id LIMIT ?2")?
+            ORDER BY r.operation_id LIMIT ?2"))?
             .query_map(params![cursor, history::PAGE_SIZE as i64, include_passive], |r| {
                 Ok(RefundObservation {
                     job: r.get(0)?,
@@ -278,7 +276,7 @@ impl Store {
         operation: &str,
     ) -> Result<Option<String>> {
         let (quote, _) = self.funding_status_request(job, operation)?;
-        let quote: super::super::near::Quote = serde_json::from_slice(&quote)?;
+        let quote: super::super::near::Quote = crate::strict_json::from_slice(&quote)?;
         let address = quote.request["refundTo"]
             .as_str()
             .context("saved refund receiver missing")?;
@@ -314,18 +312,18 @@ impl Store {
         source_confirmed: bool,
     ) -> Result<bool> {
         let current: bool = self.db.query_row(
-            "SELECT (SELECT MAX(revision) FROM snapshots)=?3 AND (
+            &format!("SELECT (SELECT MAX(revision) FROM snapshots)=?3 AND (
                 EXISTS(SELECT 1 FROM funding_progress WHERE job_id=?1 AND operation_id=?2)
                 OR EXISTS(SELECT 1 FROM funding_recovery r WHERE r.job_id=?1 AND r.operation_id=?2
                     AND ((EXISTS(SELECT 1 FROM reserve_releases m WHERE m.job_id=r.job_id)
                         AND EXISTS(SELECT 1 FROM outgoing x WHERE x.id=r.operation_id))
                     OR (((typeof(r.provider_failed)='integer' AND r.provider_failed!=0) OR (typeof(r.provider_refunded)='integer' AND r.provider_refunded!=0))
                     AND NOT(typeof(r.provider_success)='integer' AND r.provider_success!=0)
-                    AND (EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=r.operation_id)
+                    AND (EXISTS(SELECT 1 FROM {EXPIRY_EVIDENCE} e WHERE e.id=r.operation_id)
                          OR EXISTS(SELECT 1 FROM outgoing x JOIN treasury_operations t ON t.id=x.id
                                    WHERE x.id=r.operation_id AND x.state='RESOLVED' AND t.submission='CONFIRMED')
-                         OR EXISTS(SELECT 1 FROM source_disposition_history h WHERE h.id=r.operation_id AND h.submission='EXPIRED')))))
-            )",
+                         ))))
+            )"),
             params![job, operation, revision],
             |row| row.get(0),
         )?;

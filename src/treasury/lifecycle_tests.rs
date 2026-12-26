@@ -10,11 +10,11 @@ mod indexer_recovery;
 mod indexer_regression;
 mod ironwood;
 mod managed_refunds;
+mod native_payments;
 mod native_receive;
 mod native_send;
 mod refund_addresses;
 mod scan_bounds;
-mod shielding;
 mod terminal;
 mod worker;
 use super::*;
@@ -23,8 +23,7 @@ use crate::rotation::{
     store::{AllocationKind, funding::FundingJob},
     transaction::{
         BroadcastTransaction, ManagedFundingAuthority, PreparationDeferred, PrepareRequest,
-        PreparedTransaction, SubmissionOutcome, TransactionPreparer, TransactionPresence,
-        TransactionSubmission,
+        PreparedTransaction, SubmissionOutcome, TransactionPresence, TransactionSubmission,
     },
 };
 use zingolib::testutils::mock_indexer::{Fault, LostSendDestination, MockNet, Rejection, Rpc};
@@ -61,7 +60,7 @@ async fn save_quotes(store: &StoreHandle, jobs: Vec<FundingJob>, deadline: u64) 
                     deadline,
                     deposit: Some(DEPOSIT.into()),
                 };
-                s.save_funding_quote(&job.id, &serde_json::to_vec(&quote)?)?;
+                s.save_fixture_quote(&job, &serde_json::to_vec(&quote)?)?;
             }
             Ok(())
         })

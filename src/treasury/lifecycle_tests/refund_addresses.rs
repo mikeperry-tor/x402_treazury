@@ -241,8 +241,8 @@ async fn reopened_discovery_enabled_snapshot_preserves_binding_without_transpare
             .snapshot_balances()
             .await
             .unwrap()
-            .confirmed_transparent,
-        None
+            .spendable_shielded,
+        Some(0)
     );
     let status = restored.status().await.unwrap();
     assert!(status.snapshot_revision > expected_revision);
@@ -325,7 +325,7 @@ async fn refund_binding_failure_returns_no_address_and_reopens_original_snapshot
 }
 
 #[tokio::test]
-async fn saved_mixed_refund_rejects_new_transparent_shielding_without_side_effects() {
+async fn saved_mixed_refund_rejects_reuse_without_side_effects() {
     use zcash_keys::address::UnifiedAddress;
     let (_dir, mut owner) = unfunded_fixture().await;
     let net = MockNet::launch().await;
@@ -367,12 +367,7 @@ async fn saved_mixed_refund_rejects_new_transparent_shielding_without_side_effec
         .await
         .unwrap();
     let before = owner.store.call(|s| Ok(s.snapshot()?.0)).await.unwrap();
-    let error = owner
-        .shield_refund(job.id.clone(), &CancellationToken::new())
-        .await
-        .err()
-        .unwrap();
-    assert!(error.to_string().contains("unsupported"), "{error:#}");
+    assert!(owner.refund_address(job.id.clone()).await.is_err());
     owner
         .store
         .call(move |s| {
@@ -425,12 +420,7 @@ async fn unsupported_refund_binding_is_rejected_before_sync_or_preparation() {
         let before = owner.status().await.unwrap();
         // There is deliberately no indexer configuration. Rejection must happen
         // before a sync attempt, accepted input owner or operation UUID exists.
-        let error = owner
-            .shield_refund(job.id.clone(), &CancellationToken::new())
-            .await
-            .err()
-            .expect("unsupported refund must be rejected");
-        assert!(error.to_string().contains("unsupported"), "{error:#}");
+        assert!(owner.refund_address(job.id.clone()).await.is_err());
         assert!(owner.healthy);
         let after = owner.status().await.unwrap();
         assert_eq!(after.snapshot_revision, before.snapshot_revision);
@@ -445,7 +435,7 @@ async fn unsupported_refund_binding_is_rejected_before_sync_or_preparation() {
                 );
                 s.require_preparation_available()?;
                 assert!(
-                    s.qualification_state()?["pending_source_operations"]
+                    serde_json::json!(s.qualification_state()?)["pending_source_operations"]
                         .as_array()
                         .unwrap()
                         .is_empty()

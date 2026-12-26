@@ -3,30 +3,7 @@ use super::*;
 
 #[tokio::test]
 async fn reorg_before_declared_birthday_keeps_earlier_coverage_through_failure_and_reopen() {
-    let dir = tempfile::tempdir().unwrap();
-    let net = MockNet::launch().await;
-    net.chain.write().await.mine_empty_blocks(100);
-    let mut owner = Treasury::create_with_network(
-        dir.path().join("state"),
-        dir.path().join("key"),
-        100,
-        Some(Zeroizing::new(SEED.into())),
-        TreasuryNetwork::Synthetic,
-    )
-    .await
-    .unwrap();
-    let settings = SyncSettings::new(net.indexer_uri().to_string(), 1).unwrap();
-    owner.configure_sync(settings.clone());
-    owner.sync_once(&CancellationToken::new()).await.unwrap();
-    let address = owner
-        .client
-        .as_ref()
-        .unwrap()
-        .unified_addresses_json()
-        .await[0]["encoded_address"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let (dir, net, mut owner, settings, address) = synced_at(100).await;
     let funding = canonical_funding_transaction(&net, &address, 1_000_000).await;
     {
         let mut chain = net.chain.write().await;
@@ -190,30 +167,7 @@ async fn reorg_before_declared_birthday_keeps_earlier_coverage_through_failure_a
 
 #[tokio::test]
 async fn unknown_deep_fork_rescans_before_birthday_even_when_tip_remains_above_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let net = MockNet::launch().await;
-    net.chain.write().await.mine_empty_blocks(1_250);
-    let mut owner = Treasury::create_with_network(
-        dir.path().join("state"),
-        dir.path().join("key"),
-        100,
-        Some(Zeroizing::new(SEED.into())),
-        TreasuryNetwork::Synthetic,
-    )
-    .await
-    .unwrap();
-    let settings = SyncSettings::new(net.indexer_uri().to_string(), 1).unwrap();
-    owner.configure_sync(settings.clone());
-    owner.sync_once(&CancellationToken::new()).await.unwrap();
-    let address = owner
-        .client
-        .as_ref()
-        .unwrap()
-        .unified_addresses_json()
-        .await[0]["encoded_address"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let (dir, net, mut owner, settings, address) = synced_at(1_250).await;
     let credit = canonical_funding_transaction(&net, &address, 1_000_000).await;
     {
         let mut chain = net.chain.write().await;
@@ -255,30 +209,7 @@ async fn unknown_deep_fork_rescans_before_birthday_even_when_tip_remains_above_i
 
 #[tokio::test]
 async fn same_height_fork_before_birthday_restarts_complete_ranges_after_full_clear() {
-    let dir = tempfile::tempdir().unwrap();
-    let net = MockNet::launch().await;
-    net.chain.write().await.mine_empty_blocks(500);
-    let mut owner = Treasury::create_with_network(
-        dir.path().join("state"),
-        dir.path().join("key"),
-        100,
-        Some(Zeroizing::new(SEED.into())),
-        TreasuryNetwork::Synthetic,
-    )
-    .await
-    .unwrap();
-    let settings = SyncSettings::new(net.indexer_uri().to_string(), 1).unwrap();
-    owner.configure_sync(settings.clone());
-    owner.sync_once(&CancellationToken::new()).await.unwrap();
-    let address = owner
-        .client
-        .as_ref()
-        .unwrap()
-        .unified_addresses_json()
-        .await[0]["encoded_address"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let (dir, net, mut owner, settings, address) = synced_at(500).await;
     let credit = canonical_funding_transaction(&net, &address, 1_000_000).await;
     {
         let mut chain = net.chain.write().await;
@@ -316,4 +247,32 @@ async fn same_height_fork_before_birthday_restarts_complete_ranges_after_full_cl
         "credit90 before declared birthday100 remains visible at replacement tip500"
     );
     owner.close().await.unwrap();
+}
+
+async fn synced_at(height: u32) -> (tempfile::TempDir, MockNet, Treasury, SyncSettings, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let net = MockNet::launch().await;
+    net.chain.write().await.mine_empty_blocks(height);
+    let mut owner = Treasury::create_with_network(
+        dir.path().join("state"),
+        dir.path().join("key"),
+        100,
+        Some(Zeroizing::new(SEED.into())),
+        TreasuryNetwork::Synthetic,
+    )
+    .await
+    .unwrap();
+    let settings = SyncSettings::new(net.indexer_uri().to_string(), 1).unwrap();
+    owner.configure_sync(settings.clone());
+    owner.sync_once(&CancellationToken::new()).await.unwrap();
+    let address = owner
+        .client
+        .as_ref()
+        .unwrap()
+        .unified_addresses_json()
+        .await[0]["encoded_address"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    (dir, net, owner, settings, address)
 }

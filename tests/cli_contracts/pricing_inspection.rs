@@ -69,7 +69,7 @@ async fn inspection_keeps_authored_prices_unknown_cost_and_zero_endpoint_io() {
     .unwrap();
     std::fs::write(
         dir.path().join("provider.toml"),
-        "spec='spec.json'\nprefix='api'\npricing_key='pricing'\n",
+        "spec='spec.json'\nprefix='api'\npricing={source='catalog',format='payment-info',key='pricing'}\n",
     )
     .unwrap();
     let tools = output(
@@ -136,7 +136,7 @@ reserves={small={funding_amount_usdc='2'}}
 [sources.api]
 spec='spec.json'
 prefix='api'
-pricing_key='pricing'
+pricing={source='catalog',format='payment-info',key='pricing'}
 [servers.first]
 listen='127.0.0.1:0'
 bearer_token_env='ABSENT_TOKEN'

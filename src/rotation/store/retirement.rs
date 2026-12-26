@@ -41,7 +41,7 @@ impl Store {
         released: bool,
     ) -> Result<bool> {
         let released_credit = if released {
-            self.released_credit_pending(job)?
+            self.released_balance_needed(job)?
         } else {
             false
         };

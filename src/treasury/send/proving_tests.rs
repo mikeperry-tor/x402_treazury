@@ -232,7 +232,7 @@ async fn qualify_preparation(case: PreparationCase) {
                 "refundTo":crate::rotation::near::test_shielded_refund(&s.network().chain())}),
             response:serde_json::json!({}),input:50_000,deadline,
             deposit:Some("t1XVXWCvpMgBvUaed4XDqWtgQgJSu1Ghz7F".into())};
-        s.save_funding_quote(&quote_job.id,&serde_json::to_vec(&quote)?)
+        s.save_fixture_quote(&quote_job,&serde_json::to_vec(&quote)?)
     }).await.unwrap();
     let request = || PrepareRequest {
         managed_funding: Some(crate::rotation::transaction::ManagedFundingAuthority {

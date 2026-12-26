@@ -315,7 +315,7 @@ async fn retrying_observations_are_debug_and_operator_requirements_warn_without_
         )
         .unwrap();
         let job = raw.funding_jobs().unwrap().remove(0);
-        raw.save_funding_quote(&job.id, &serde_json::to_vec(&quote(&job)).unwrap())
+        raw.save_fixture_quote(&job, &serde_json::to_vec(&quote(&job)).unwrap())
             .unwrap();
         let job = raw.funding_job(&job.id).unwrap().unwrap();
         let condition = funding_condition(&error);
@@ -874,7 +874,7 @@ async fn shared_treasury_notices_deduplicate_across_wallets_and_use_short_catego
         .unwrap()
         .into_iter()
         .map(|job| {
-            raw.save_funding_quote(&job.id, &serde_json::to_vec(&quote(&job)).unwrap())
+            raw.save_fixture_quote(&job, &serde_json::to_vec(&quote(&job)).unwrap())
                 .unwrap();
             raw.funding_job(&job.id).unwrap().unwrap()
         })
@@ -1163,7 +1163,7 @@ async fn shortfall_progress_preserves_address_redaction_across_bootstrap_handoff
         .collect();
     assert_eq!(fin_jobs.len(), 2);
     for job in &fin_jobs {
-        raw.save_funding_quote(&job.id, &serde_json::to_vec(&quote(job)).unwrap())
+        raw.save_fixture_quote(job, &serde_json::to_vec(&quote(job)).unwrap())
             .unwrap();
     }
     let fin_job_1 = raw.funding_job(&fin_jobs[0].id).unwrap().unwrap();

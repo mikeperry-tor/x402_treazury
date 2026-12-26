@@ -23,48 +23,17 @@ pub struct CreditObservation {
 pub trait FundingObservations: Clone + Send + Sync + 'static {
     type QuoteRequest: Clone + Send + Sync + 'static;
     fn quote(&self, request: Self::QuoteRequest) -> impl Future<Output = Result<Quote>> + Send;
-    fn status(&self, quote: Quote) -> impl Future<Output = Result<SwapStatus>> + Send;
     fn status_observation(
         &self,
         quote: Quote,
-    ) -> impl Future<Output = Result<super::near::StatusObservation>> + Send {
-        async move { self.status(quote).await.map(Into::into) }
-    }
-    fn credit(&self, job: FundingJob) -> impl Future<Output = Result<()>> + Send;
-    fn credit_observation(
-        &self,
-        job: FundingJob,
-    ) -> impl Future<Output = CreditObservation> + Send {
-        async move {
-            CreditObservation {
-                result: self.credit(job).await,
-                next_due: None,
-            }
-        }
-    }
-    /// Observe the destination for an accepted source, or check a quote before
-    /// preparation. Backends with an advisory destination reader override the
-    /// preparation check. Other backends can proceed after local claim checks.
+    ) -> impl Future<Output = Result<super::near::StatusObservation>> + Send;
+    /// Check the destination both before preparation and after accepting a source.
     fn credit_observation_until(
         &self,
         job: FundingJob,
         preparing: bool,
         stop: CancellationToken,
-    ) -> impl Future<Output = Option<CreditObservation>> + Send {
-        async move {
-            if preparing {
-                return Some(CreditObservation {
-                    result: Ok(()),
-                    next_due: None,
-                });
-            }
-            tokio::select! {
-                biased;
-                _ = stop.cancelled() => None,
-                observed = self.credit_observation(job) => Some(observed),
-            }
-        }
-    }
+    ) -> impl Future<Output = Option<CreditObservation>> + Send;
 }
 
 pub trait FundingBackend: Send + 'static {
@@ -76,27 +45,13 @@ pub trait FundingBackend: Send + 'static {
     }
     /// Reports whether recovery attempted the ordinary source observation.
     /// The worker reconciles remaining pending work only when it did not.
-    fn recover(
+    fn recover_with_policy(
         &mut self,
         _job: &FundingJob,
+        _allow_new_attempt: bool,
     ) -> impl Future<Output = Result<Option<crate::treasury::recovery::RecoveryObservation>>> + Send
     {
         async { Ok(None) }
-    }
-
-    fn recover_with_policy(
-        &mut self,
-        job: &FundingJob,
-        allow_new_attempt: bool,
-    ) -> impl Future<Output = Result<Option<crate::treasury::recovery::RecoveryObservation>>> + Send
-    {
-        async move {
-            if allow_new_attempt {
-                self.recover(job).await
-            } else {
-                Ok(None)
-            }
-        }
     }
 
     fn swap_timeout_seconds(&self) -> u64 {
@@ -109,13 +64,6 @@ pub trait FundingBackend: Send + 'static {
         &mut self,
         job: &FundingJob,
     ) -> impl Future<Output = Result<<Self::Observations as FundingObservations>::QuoteRequest>> + Send;
-    #[cfg(test)]
-    fn quote(&mut self, job: &FundingJob) -> impl Future<Output = Result<Quote>> + Send {
-        async move {
-            let request = self.quote_prerequisite(job).await?;
-            self.observations().quote(request).await
-        }
-    }
     fn prepare(
         &mut self,
         job: &FundingJob,
@@ -123,18 +71,6 @@ pub trait FundingBackend: Send + 'static {
     ) -> impl Future<Output = Result<()>> + Send;
     fn submit(&mut self, job: &FundingJob) -> impl Future<Output = Result<()>> + Send;
     fn reconcile(&mut self, job: &FundingJob) -> impl Future<Output = Result<bool>> + Send;
-    #[cfg(test)]
-    fn status(&mut self, quote: &Quote) -> impl Future<Output = Result<SwapStatus>> + Send {
-        let reader = self.observations();
-        let quote = quote.clone();
-        async move { reader.status(quote).await }
-    }
-    #[cfg(test)]
-    fn credit(&mut self, job: &FundingJob) -> impl Future<Output = Result<()>> + Send {
-        let reader = self.observations();
-        let job = job.clone();
-        async move { reader.credit(job).await }
-    }
 }
 // Scheduling tests supply an epoch; elapsed work advances that same clock.
 // Every authority decision reads it again after awaited work.
@@ -580,7 +516,7 @@ impl<B: FundingBackend> FundingWorker<B> {
         let operation = job.operation_id.clone();
         self.store
             .call_retrying(move |s| {
-                Ok(serde_json::from_slice(
+                Ok(crate::strict_json::from_slice(
                     &s.funding_quote_for_operation(&id, &operation)?,
                 )?)
             })
@@ -672,13 +608,6 @@ impl FundingBackend for Backend {
             base: self.base.clone(),
         }
     }
-    async fn recover(
-        &mut self,
-        job: &FundingJob,
-    ) -> Result<Option<crate::treasury::recovery::RecoveryObservation>> {
-        self.recover_with_policy(job, true).await
-    }
-
     async fn recover_with_policy(
         &mut self,
         job: &FundingJob,
@@ -751,8 +680,9 @@ impl FundingBackend for Backend {
         let claim = self
             .store
             .call(move |s| {
-                let stored: serde_json::Value =
-                    serde_json::from_slice(&s.funding_quote_for_operation(&id, &operation)?)?;
+                let stored: serde_json::Value = crate::strict_json::from_slice(
+                    &s.funding_quote_for_operation(&id, &operation)?,
+                )?;
                 ensure!(stored == supplied, "persisted funding quote mismatch");
                 ensure!(
                     s.accepted_quote_suits_current_claim(&id, &operation)?,
@@ -804,9 +734,14 @@ impl FundingBackend for Backend {
     async fn submit(&mut self, job: &FundingJob) -> Result<()> {
         self.require_auto_funding()?;
         let job_id = job.id.clone();
+        let operation = job.operation_id.clone();
         let quote: Quote = self
             .store
-            .call(move |s| Ok(serde_json::from_slice(&s.funding_quote(&job_id)?)?))
+            .call(move |s| {
+                Ok(crate::strict_json::from_slice(
+                    &s.funding_quote_for_operation(&job_id, &operation)?,
+                )?)
+            })
             .await?;
         ensure!(
             quote.request["confidentiality"] == self.funding.confidentiality,
@@ -1065,21 +1000,8 @@ impl FundingObservations for Observations {
     async fn quote(&self, request: QuoteRequest) -> Result<Quote> {
         self.quote_with_clock(request, now).await
     }
-    async fn status(&self, quote: Quote) -> Result<SwapStatus> {
-        self.near.status(&quote).await
-    }
     async fn status_observation(&self, quote: Quote) -> Result<super::near::StatusObservation> {
         self.near.status_observation(&quote).await
-    }
-    async fn credit(&self, job: FundingJob) -> Result<()> {
-        self.credit_observation(job).await.result
-    }
-    async fn credit_observation(&self, job: FundingJob) -> CreditObservation {
-        let observation = self
-            .store
-            .observe_balance_scheduled(job.pool_id, job.wallet_id, self.base.clone())
-            .await;
-        funding_credit_observation(observation)
     }
     async fn credit_observation_until(
         &self,

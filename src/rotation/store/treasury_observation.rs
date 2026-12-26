@@ -609,17 +609,7 @@ fn is_settling_claim(path: &super::bootstrap::StartupPath, can_submit: bool) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn fixture() -> (tempfile::TempDir, Store) {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::create(
-            &dir.path().join("state"),
-            &dir.path().join("key"),
-            1,
-            b"fixture",
-        )
-        .unwrap();
-        (dir, store)
-    }
+    use crate::rotation::store::test_support::fixture;
     fn allocate(store: &mut Store) -> funding::FundingJob {
         crate::rotation::test_capacity::declare_and_allocate!(
             store,
@@ -670,10 +660,10 @@ mod tests {
     #[test]
     fn relay_readiness_tracks_released_current_and_archived_delivery() -> Result<()> {
         for archived in [false, true] {
-            let (_dir, mut store) = fixture();
+            let (_dir, mut store) = fixture(b"fixture");
             let job = allocate(&mut store);
             let quote = crate::test_funding_quote::bound(&job.target, &job.recipient, "relay");
-            store.save_funding_quote(&job.id, &quote)?;
+            store.save_fixture_quote(&job, &quote)?;
             prepared(&mut store, &job, true);
             assert_eq!(
                 store.relay_funding_obstruction(&job.pool_id, true)?,
@@ -712,7 +702,7 @@ mod tests {
 
     #[test]
     fn relay_readiness_keeps_advisory_balances_and_skips_damaged_signers() -> Result<()> {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"fixture");
         let job = allocate(&mut store);
         store.record_credit(&job.wallet_id, "5000000", "fixture", 100)?;
         assert!(store.relay_payer_available(&job.pool_id)?);
@@ -741,10 +731,10 @@ mod tests {
     fn relay_readiness_keeps_released_ready_delivery_until_late_credit() -> Result<()> {
         use crate::rotation::near::SwapStatus;
 
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"fixture");
         let job = allocate(&mut store);
         let quote = crate::test_funding_quote::bound(&job.target, &job.recipient, "relay");
-        store.save_funding_quote(&job.id, &quote)?;
+        store.save_fixture_quote(&job, &quote)?;
         prepared(&mut store, &job, true);
         store.request_broadcast(&job.operation_id, 1, 1, false)?;
         store.confirm_spend(&job.operation_id)?;
@@ -769,7 +759,7 @@ mod tests {
 
     #[test]
     fn current_claims_need_configured_authority_but_destination_waiting_does_not_scan_zec() {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"fixture");
         let job = allocate(&mut store);
         let groups = vec!["pool".to_owned()];
         assert!(store.treasury_observation_needed(&groups).unwrap());
@@ -795,7 +785,7 @@ mod tests {
         use crate::rotation::error::FundingCondition::AuthenticationRequired;
         use futures_util::FutureExt;
 
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"fixture");
         let job = allocate(&mut store);
         let group = [job.pool_name.clone()];
         let changed = store.treasury_changes.clone();
@@ -833,8 +823,8 @@ mod tests {
 
         let refund = crate::rotation::near::test_shielded_refund(&store.network().chain());
         store
-            .save_funding_quote(
-                &job.id,
+            .save_fixture_quote(
+                &job,
                 &serde_json::to_vec(&serde_json::json!({
                     "request":{"amount":job.target, "recipient":job.recipient, "refundTo":refund},
                     "response":{}, "input":50, "deadline":1000
@@ -864,7 +854,7 @@ mod tests {
 
     #[test]
     fn completed_uncredited_claims_do_not_scan_but_signed_work_and_new_claims_do() {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"fixture");
         let job = allocate(&mut store);
         let groups = vec!["pool".to_owned()];
         assert!(store.treasury_observation_needed(&groups).unwrap());
@@ -902,7 +892,7 @@ mod tests {
         assert!(store.prepared_bytes(&job.operation_id).is_err());
 
         // A separate old store can have signed work before the upgrade.
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"fixture");
         let job = allocate(&mut store);
         prepared(&mut store, &job, true);
         store
@@ -942,7 +932,7 @@ mod tests {
             "UPDATE reserve_claims SET enabled=0",
             "UPDATE reserve_claims SET slot='large'",
         ] {
-            let (_dir, mut store) = fixture();
+            let (_dir, mut store) = fixture(b"fixture");
             let old = allocate(&mut store);
             store.db.execute_batch(transition).unwrap();
             store
@@ -975,7 +965,7 @@ mod tests {
     }
     #[test]
     fn current_demand_uses_point_lookups_instead_of_funding_history() {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"fixture");
         allocate(&mut store);
         let mut query = store
             .db
@@ -997,7 +987,7 @@ mod tests {
     }
     #[test]
     fn validated_pending_work_survives_credit_stale_phase_and_removed_configuration() {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"fixture");
         let job = allocate(&mut store);
         prepared(&mut store, &job, true);
         store
@@ -1027,7 +1017,7 @@ mod tests {
     #[test]
     fn unreadable_manifests_fence_preparation_without_hiding_other_observation_demand() {
         for publish_invalid in [false, true] {
-            let (_dir, mut store) = fixture();
+            let (_dir, mut store) = fixture(b"fixture");
             let job = allocate(&mut store);
             if publish_invalid {
                 prepared(&mut store, &job, false);
@@ -1064,7 +1054,7 @@ mod tests {
     }
     #[test]
     fn malformed_provider_row_cannot_hide_valid_siblings_or_force_discovery_alone() {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"fixture");
         let malformed = allocate(&mut store);
         store
             .db
@@ -1107,7 +1097,7 @@ mod tests {
 
     #[test]
     fn damaged_current_operation_preserves_sibling_funding_and_signed_observation() {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"fixture");
         let damaged = allocate(&mut store);
         prepared(&mut store, &damaged, true);
         store
@@ -1139,7 +1129,7 @@ mod tests {
     }
     #[tokio::test]
     async fn capacity_notification_retains_a_wakeup_before_the_waiter_registers() {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"fixture");
         let changed = store.treasury_changes.clone();
         allocate(&mut store);
         use futures_util::FutureExt;
@@ -1148,7 +1138,7 @@ mod tests {
     }
     #[test]
     fn observation_demand_reports_reasons_wallets_and_shortfall_priority() {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"fixture");
         let job = allocate(&mut store);
         let groups = vec!["pool".to_owned()];
 
@@ -1298,7 +1288,7 @@ mod tests {
     #[test]
     fn catalog_obstruction_accounts_for_replaceable_completed_reserve() {
         use crate::rotation::error::FundingCondition;
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"fixture");
         let pool = crate::rotation::test_capacity::declare_and_allocate!(
             store,
             "bootstrap",
@@ -1344,12 +1334,12 @@ mod tests {
     }
     #[test]
     fn observation_demand_collects_refund_pools_and_isolates_later_probe_errors() {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"fixture");
         let job = allocate(&mut store);
         let refund = crate::rotation::near::test_shielded_refund(&store.network().chain());
         store
-            .save_funding_quote(
-                &job.id,
+            .save_fixture_quote(
+                &job,
                 &serde_json::to_vec(&serde_json::json!({
                     "request":{"amount":job.target, "recipient":job.recipient, "refundTo":refund},
                     "response":{}, "input":50, "deadline":1000
@@ -1393,7 +1383,7 @@ mod tests {
     #[tokio::test]
     async fn pool_funding_obstruction_tracks_shortfall_and_wakes_waiters() {
         use futures_util::FutureExt;
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"fixture");
         let job = allocate(&mut store);
         assert_eq!(store.pool_funding_obstruction(&job.pool_id).unwrap(), None);
 
@@ -1666,7 +1656,7 @@ mod tests {
 
     #[test]
     fn pool_funding_obstruction_detects_paused_policy_and_incomplete_deposit_blocks() {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"fixture");
         let job = allocate(&mut store);
 
         // Pausing funding (auto_fund = false or store-only mode) obstructs an
@@ -1678,7 +1668,7 @@ mod tests {
         );
 
         // Policy obstructions such as AmountLimit unblock even when auto_fund is on.
-        let (_dir2, mut policy_store) = fixture();
+        let (_dir2, mut policy_store) = fixture(b"fixture");
         let policy_job = allocate(&mut policy_store);
         policy_store
             .observe_funding_condition(
@@ -1696,7 +1686,7 @@ mod tests {
 
         // An already-submitted swap remains Waiting (not obstructed) even when
         // auto_fund is paused, until NEAR reports a terminal/incomplete outcome.
-        let (_dir3, mut settling_store) = fixture();
+        let (_dir3, mut settling_store) = fixture(b"fixture");
         let settling_job = allocate(&mut settling_store);
         prepared(&mut settling_store, &settling_job, true);
         settling_store
@@ -1744,7 +1734,7 @@ mod tests {
 
         // An unprepared quote that observed provider_failed (never disclosed)
         // remains Actionable so automatic quote refresh can recover it.
-        let (_dir3b, mut unprepared_store) = fixture();
+        let (_dir3b, mut unprepared_store) = fixture(b"fixture");
         let unprepared_job = allocate(&mut unprepared_store);
         unprepared_store
             .db
@@ -1773,7 +1763,7 @@ mod tests {
 
         // Monotonic transition from IncompleteDeposit/Failed to Refunded clears
         // the review obstruction so automatic refund recovery can run.
-        let (_dir4, mut refund_store) = fixture();
+        let (_dir4, mut refund_store) = fixture(b"fixture");
         let refund_job = allocate(&mut refund_store);
         prepared(&mut refund_store, &refund_job, true);
         refund_store
@@ -1827,7 +1817,7 @@ mod tests {
 
         // A disabled pool is obstructed even if it still holds a historical
         // funded ACTIVE wallet (matching discovery_ready / default_identity).
-        let (_dir5, mut disabled_store) = fixture();
+        let (_dir5, mut disabled_store) = fixture(b"fixture");
         let disabled_job = allocate(&mut disabled_store);
         disabled_store
             .db
@@ -1852,7 +1842,7 @@ mod tests {
 
         // A READY wallet whose reserve claim is disabled does not count as
         // funded for discovery, so shortfall on an active claim still blocks.
-        let (_dir6, mut ready_store) = fixture();
+        let (_dir6, mut ready_store) = fixture(b"fixture");
         let ready_job = allocate(&mut ready_store);
         ready_store
             .db
@@ -1879,7 +1869,7 @@ mod tests {
         // falsely obstruct an enabled pool that has an enabled vacant small
         // reserve_claim under Ordinary funding, while Paused still reports
         // funding_disabled.
-        let (_dir7, mut mixed_claim_store) = fixture();
+        let (_dir7, mut mixed_claim_store) = fixture(b"fixture");
         let mixed_pool = mixed_claim_store
             .ensure_capacity_group(
                 "mixed_claims",
@@ -1919,7 +1909,7 @@ mod tests {
         // funding_data_requires_review rather than stalling forever; adding a
         // vacant enabled sibling claim clears the block under Ordinary funding
         // while Paused remains obstructed.
-        let (_dir8, mut decode_store) = fixture();
+        let (_dir8, mut decode_store) = fixture(b"fixture");
         let other_job = allocate(&mut decode_store);
         let decode_pool = decode_store
             .ensure_capacity_group(
@@ -1966,7 +1956,7 @@ mod tests {
 
         // Equal floors can yield different selected amounts. The unassessed
         // sibling remains a funding path until it has its own observation.
-        let (_dir9, mut size_store) = fixture();
+        let (_dir9, mut size_store) = fixture(b"fixture");
         let mut two = crate::rotation::test_capacity::two_reserves("5");
         two.small = crate::rotation::config::ReserveConfig {
             funding_amount_usdc: None,
@@ -2022,7 +2012,7 @@ mod tests {
         // Disabled claims with non-settling states (expired or refunded) must
         // not mask an obstructed enabled claim, whereas a disabled claim with
         // an actively settling NEAR swap still keeps the pool waiting.
-        let (_dir11, mut disabled_claim_store) = fixture();
+        let (_dir11, mut disabled_claim_store) = fixture(b"fixture");
         let dc_pool = disabled_claim_store
             .ensure_capacity_group(
                 "dc_pool",
@@ -2111,7 +2101,7 @@ mod tests {
     #[tokio::test]
     async fn provider_success_and_finish_if_proven_clear_stale_shortfall_when_resolving_outgoing() {
         use futures_util::FutureExt;
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"fixture");
         let job = allocate(&mut store);
         store
             .observe_funding_condition(
@@ -2275,7 +2265,7 @@ mod tests {
 
     #[test]
     fn pre_credit_deferred_group_is_not_degraded_while_bootstrap_group_swap_is_settling() {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"fixture");
         let general = crate::rotation::test_capacity::declare_and_allocate!(
             store,
             "general",
@@ -2340,7 +2330,7 @@ mod tests {
 
     #[test]
     fn deferred_group_degradation_respects_bootstrap_handoff() {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"fixture");
         let general = crate::rotation::test_capacity::declare_and_allocate!(
             store,
             "general",

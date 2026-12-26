@@ -1,17 +1,7 @@
 //! Coherent, bounded inventory reads retain exact operation provenance.
 use super::*;
 
-fn fixture() -> (tempfile::TempDir, Store) {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::create(
-        &dir.path().join("state"),
-        &dir.path().join("key"),
-        1,
-        b"fixture",
-    )
-    .unwrap();
-    (dir, store)
-}
+use crate::rotation::store::test_support::fixture;
 
 fn allocate(store: &mut Store, name: &str) {
     super::super::test_support::declare_two_reserves(
@@ -26,7 +16,7 @@ fn allocate(store: &mut Store, name: &str) {
 
 #[test]
 fn missing_attempt_only_obstructs_its_wallet() -> Result<()> {
-    let (_dir, mut store) = fixture();
+    let (_dir, mut store) = fixture(b"fixture");
     allocate(&mut store, "pool");
     let mut jobs = store.funding_jobs()?;
     let broken = jobs.remove(0);
@@ -51,7 +41,7 @@ fn missing_attempt_only_obstructs_its_wallet() -> Result<()> {
 
 #[test]
 fn legacy_write_open_consumes_no_credit_and_never_reclassifies_projection_edits() -> Result<()> {
-    let (dir, mut store) = fixture();
+    let (dir, mut store) = fixture(b"fixture");
     allocate(&mut store, "legacy");
     let mut jobs = store.funding_jobs()?;
     let legacy = jobs.remove(0);
@@ -59,7 +49,7 @@ fn legacy_write_open_consumes_no_credit_and_never_reclassifies_projection_edits(
     let id = store.id().to_owned();
 
     let quote = crate::test_funding_quote::bound(&legacy.target, &legacy.recipient, "legacy");
-    store.save_funding_quote(&legacy.id, &quote)?;
+    store.save_fixture_quote(&legacy, &quote)?;
     store.accept_preparation(&legacy.operation_id, Some(&legacy.pool_id), 60, None)?;
     let revision = store.snapshot()?.0;
     let raw = crate::rotation::store::test_support::transaction_raw(100);
@@ -125,7 +115,7 @@ fn legacy_write_open_consumes_no_credit_and_never_reclassifies_projection_edits(
 
 #[test]
 fn jobless_prepared_owner_stays_observable_when_new_submission_is_disabled() {
-    let (_dir, mut store) = fixture();
+    let (_dir, mut store) = fixture(b"fixture");
     let id = uuid::Uuid::new_v4().to_string();
     store.accept_preparation(&id, None, 60, None).unwrap();
     store
@@ -167,12 +157,12 @@ fn jobless_prepared_owner_stays_observable_when_new_submission_is_disabled() {
 
 #[test]
 fn partial_credit_after_preparation_forbids_first_deposit_and_retains_incoming_owner() {
-    let (_dir, mut store) = fixture();
+    let (_dir, mut store) = fixture(b"fixture");
     allocate(&mut store, "initial");
     let job = store.funding_jobs().unwrap().remove(0);
     store
-        .save_funding_quote(
-            &job.id,
+        .save_fixture_quote(
+            &job,
             &serde_json::to_vec(
                 &serde_json::json!({"request":{"amount":job.target,"recipient":job.recipient}}),
             )
@@ -232,7 +222,7 @@ fn partial_credit_after_preparation_forbids_first_deposit_and_retains_incoming_o
 
 #[test]
 fn pages_keep_bounds_order_and_matching_facts_without_mutation() {
-    let (_dir, mut store) = fixture();
+    let (_dir, mut store) = fixture(b"fixture");
     for i in 0..35 {
         allocate(&mut store, &format!("pool{i}"));
     }
@@ -280,14 +270,14 @@ fn pages_keep_bounds_order_and_matching_facts_without_mutation() {
 
 #[test]
 fn captured_phase_and_facts_survive_rollover_and_reopen() {
-    let (dir, mut store) = fixture();
+    let (dir, mut store) = fixture(b"fixture");
     allocate(&mut store, "pool");
     let old = store.funding_jobs().unwrap().remove(0);
     let quote = serde_json::to_vec(&serde_json::json!({
         "request": {"amount":old.target,"recipient":old.recipient}
     }))
     .unwrap();
-    store.save_funding_quote(&old.id, &quote).unwrap();
+    store.save_fixture_quote(&old, &quote).unwrap();
     let through = store.funding_work_boundary().unwrap();
     let captured = store
         .funding_work_page("", through)
@@ -370,7 +360,7 @@ fn captured_phase_and_facts_survive_rollover_and_reopen() {
 #[test]
 fn optional_provider_and_disclosure_metadata_do_not_block_inventory() {
     for required_source in [false, true] {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"fixture");
         allocate(&mut store, "pool");
         let job = store.funding_jobs().unwrap().remove(0);
         if required_source {
@@ -440,7 +430,7 @@ fn optional_provider_and_disclosure_metadata_do_not_block_inventory() {
 
 #[test]
 fn malformed_phase_routes_recovery_without_releasing_or_replacing_jobs() {
-    let (dir, mut store) = fixture();
+    let (dir, mut store) = fixture(b"fixture");
     for i in 0..35 {
         allocate(&mut store, &format!("pool{i}"));
     }
@@ -590,7 +580,7 @@ fn malformed_health_is_advisory_without_normalizing_values_or_hiding_sql_errors(
         ("funding_progress", "phase", "'invalid'"),
         ("funding_progress", "phase", "x'00'"),
     ] {
-        let (dir, mut store) = fixture();
+        let (dir, mut store) = fixture(b"fixture");
         allocate(&mut store, "pool");
         let job = store.funding_jobs().unwrap().remove(0);
         let treasury = store.id().to_owned();
@@ -691,7 +681,7 @@ fn damaged_disclosure_sequence_is_observe_only_and_never_rewritten() {
         (Value::Text("UNKNOWN".into()), Value::Integer(0)),
         (Value::Blob(vec![0]), Value::Integer(0)),
     ] {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"fixture");
         allocate(&mut store, "observer");
         let job = store.funding_jobs().unwrap().remove(0);
         store
@@ -812,6 +802,96 @@ fn expiry_label_preserves_native_disclosure_evidence() {
 }
 
 #[test]
+fn managed_disclosure_uses_the_accepted_deadline_after_projection_damage() -> Result<()> {
+    use crate::rotation::store::test_support::{transaction_raw, transaction_txid};
+    use crate::rotation::transaction::PreparedTransaction;
+    for projected in [None, Some(1_i64), Some(2_000_000_001)] {
+        let (_dir, mut store) = fixture(b"fixture");
+        allocate(&mut store, "deadline");
+        let job = store.funding_jobs()?.remove(0);
+        let id = &job.operation_id;
+        let quote = crate::test_funding_quote::bound(&job.target, &job.recipient, "deadline");
+        let deadline =
+            crate::strict_json::from_slice::<crate::rotation::near::Quote>(&quote)?.deadline;
+        store.save_fixture_quote(&job, &quote)?;
+        store.accept_preparation(id, Some(&job.pool_id), 60, None)?;
+        let raw = transaction_raw(100);
+        store.prepare_with_facts(
+            id,
+            store.snapshot()?.0,
+            b"calculated",
+            &raw,
+            Some(TransactionFacts {
+                txid: transaction_txid(100),
+                expiry_height: 100,
+                amount_zatoshis: 50,
+                fee_zatoshis: 10,
+                deadline: Some(deadline),
+            }),
+        )?;
+        store.db.execute(
+            "UPDATE treasury_operations SET facts=json_set(facts,'$.deadline',?2) WHERE id=?1",
+            params![id, projected],
+        )?;
+        assert_eq!(store.advisory_source_deadline(id)?, Some(deadline));
+        assert_eq!(
+            PreparedTransaction::load(&store, id)?
+                .facts()
+                .unwrap()
+                .deadline,
+            Some(deadline)
+        );
+        assert!(!store.mark_prepared_quote_window_exhausted(&job.id, id, deadline - 1, "test")?);
+        assert!(store.mark_prepared_quote_window_exhausted(&job.id, id, deadline, "test")?);
+        assert!(store.request_broadcast(id, deadline, 1, false).is_err());
+        assert_eq!(store.operation(id)?.attempts, 0);
+        assert_eq!(store.request_broadcast(id, deadline - 1, 1, false)?, 1);
+        assert!(store.request_broadcast(id, deadline, 1, true).is_err());
+        assert_eq!(store.operation(id)?.attempts, 1);
+        assert_eq!(store.prepared_bytes(id)?.as_slice(), raw);
+    }
+    Ok(())
+}
+
+#[test]
+fn ambiguous_deadline_cannot_admit_a_broadcast_or_block_confirmation() -> Result<()> {
+    let (_dir, mut store) = fixture(b"fixture");
+    let id = "ambiguous-deadline";
+    store.bind_operation_recipient(id, &format!("0x{:040x}", 1))?;
+    store.accept_preparation(id, None, 60, None)?;
+    let raw = crate::rotation::store::test_support::transaction_raw(100);
+    store.prepare_with_facts(
+        id,
+        store.snapshot()?.0,
+        b"calculated",
+        &raw,
+        Some(TransactionFacts {
+            txid: crate::rotation::store::test_support::transaction_txid(100),
+            expiry_height: 100,
+            amount_zatoshis: 50,
+            fee_zatoshis: 10,
+            deadline: Some(10_000),
+        }),
+    )?;
+    assert_eq!(store.advisory_source_deadline(id)?, Some(10_000));
+    let before = store.source_observation(id)?;
+    assert_eq!(before, Some(("PREPARED".into(), 0)));
+    store.db.execute(
+        r#"UPDATE treasury_operations SET facts='{"deadline":0,' || substr(facts,2) WHERE id=?1"#,
+        [id],
+    )?;
+    assert_eq!(store.advisory_source_deadline(id)?, None);
+    let error = store.request_broadcast(id, 1, 1, false).unwrap_err();
+    assert!(error.is::<FundingDecodeFailure>());
+    assert_eq!(store.source_observation(id)?, before);
+    assert_eq!(store.signed_expiry_height(id)?, 100);
+    assert_eq!(store.prepared_bytes(id)?.as_slice(), raw);
+    store.confirm_spend(id)?;
+    assert!(!store.operation_pending(id)?);
+    Ok(())
+}
+
+#[test]
 fn expired_signed_original_cannot_gain_first_disclosure_from_stale_projection() {
     for projected_expiry in [
         serde_json::json!(0),
@@ -819,7 +899,7 @@ fn expired_signed_original_cannot_gain_first_disclosure_from_stale_projection() 
         serde_json::json!(u32::MAX),
         serde_json::json!("invalid"),
     ] {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"fixture");
         let id = "expired-first-disclosure";
         store
             .bind_operation_recipient(id, &format!("0x{:040x}", 1))
@@ -906,7 +986,7 @@ fn expired_signed_original_cannot_gain_first_disclosure_from_stale_projection() 
 #[test]
 fn authoritative_raw_and_required_facts_failures_stay_scoped_to_the_original() {
     for damage in ["ciphertext", "required_object", "required_amount"] {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"fixture");
         let raw = crate::rotation::store::test_support::transaction_raw(100);
         for id in ["damaged", "sibling"] {
             store

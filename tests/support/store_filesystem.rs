@@ -50,7 +50,10 @@ fn unsafe_files_are_rejected_without_touching_sentinels() {
             }
             assert!(Store::open(&dir, &key, &id).is_err(), "{name} {kind}");
             if name.starts_with("state.sqlite") {
-                assert!(status(&dir).is_err(), "read-only {name} {kind}");
+                assert!(
+                    status(&dir, crate::rotation::store::ExpectedIdentity::Unbound).is_err(),
+                    "read-only {name} {kind}"
+                );
             }
             assert_eq!(fs::read(&sentinel).unwrap(), b"untouched");
             assert!(!missing.exists());
@@ -124,12 +127,7 @@ fn ownership_is_exclusive_across_processes() {
         ])
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{} {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::exact::assert_passed(&output);
     let id = store.id.clone();
     drop(store);
     Store::open(&tmp.path().join("state"), &tmp.path().join("key"), &id).unwrap();

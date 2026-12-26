@@ -101,6 +101,46 @@ spec="https://unreachable.invalid/openapi.json"
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("state identity mismatch"));
 }
 #[test]
+fn offline_wallet_commands_ignore_serving_errors_but_check_the_treasury() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("deployment.toml");
+    std::fs::write(
+        &config,
+        "version=1\nservers={}\n[treasury]\nstate_dir='wallet'",
+    )
+    .unwrap();
+    let init = success(wallet(&config, &["init", "--birthday", "1", "--json"]));
+    let id = init["state"]["treasury_id"].as_str().unwrap();
+    let broken = format!(
+        "version=1\n[servers.bad]\nlisten='bad'\n[network]\nmode='tor'\n[treasury]\nstate_dir='wallet'\nid='{id}'\nsubmission_url='invalid'\n"
+    );
+    std::fs::write(&config, &broken).unwrap();
+    let status = success(wallet(
+        &config,
+        &["status", "--json", "--network-config", "missing.toml"],
+    ));
+    assert_eq!(status["treasury_id"], id);
+    assert!(wallet(&config, &["status"]).status.success());
+    success(wallet(&config, &["addresses"]));
+    success(wallet(&config, &["notes"]));
+    let backup = dir.path().join("backup");
+    let args = ["backup", "--destination", backup.to_str().unwrap()];
+    for invalid in [
+        broken.replace(id, "11111111-1111-4111-8111-111111111111"),
+        format!("{broken}unknown_setting=true"),
+        broken.replace("version=1", "version=2"),
+    ] {
+        std::fs::write(&config, invalid).unwrap();
+        assert!(!wallet(&config, &["status", "--json"]).status.success());
+        assert!(!wallet(&config, &args).status.success());
+        assert!(!backup.exists());
+    }
+    std::fs::write(&config, broken).unwrap();
+    success(wallet(&config, &args));
+    assert!(backup.join("backup.json").is_file());
+}
+
+#[test]
 fn status_displays_receive_address_while_owned_and_keeps_metadata_without_a_key() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("deployment.toml");
@@ -180,11 +220,17 @@ fn status_displays_receive_address_while_owned_and_keeps_metadata_without_a_key(
         )
         .unwrap();
         let status = wallet(&config, &["status"]);
-        assert!(status.status.success());
-        let status = String::from_utf8(status.stdout).unwrap();
-        assert!(status.contains("Zcash wallet status"));
-        assert!(status.contains("Primary shielded ZEC receive address: unavailable"));
-        assert!(!status.contains(address));
+        if key_name == "missing.key" {
+            assert!(status.status.success());
+            let status = String::from_utf8(status.stdout).unwrap();
+            assert!(!status.trim().is_empty());
+
+            assert!(!status.contains(address));
+        } else {
+            assert!(!status.status.success());
+            assert!(status.stdout.is_empty());
+        }
+        assert!(!wallet(&config, &["addresses"]).status.success());
         assert_eq!(
             success(wallet(&config, &["status", "--json"])),
             serde_json::to_value(owner.status().unwrap()).unwrap()
@@ -227,6 +273,7 @@ fn wallet_clap_conflicts_and_config_placement_preserve_resolution_boundaries() {
             .args(args)
             .current_dir(dir.path())
             .env_clear()
+            .env("RUST_LOG", "off") // Compare CLI errors without tracing timestamps.
             .envs(std::env::var("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
             .output()
             .unwrap()
@@ -245,19 +292,24 @@ fn wallet_clap_conflicts_and_config_placement_preserve_resolution_boundaries() {
         assert!(error.contains("cannot be used with"), "{error}");
         assert!(!error.contains("panicked"));
     }
-    let output = run(&[
+    let sync = [
         "wallet",
-        "status",
+        "sync",
         "--config",
         "missing.toml",
         "--network-config",
-        "missing-network.toml",
-    ]);
-    assert!(!output.status.success());
-    let error = String::from_utf8_lossy(&output.stderr);
-    assert!(error.contains("reading network config"), "{error}");
-    assert!(!error.contains("cannot be used with"));
-    assert!(!error.contains("panicked"));
+        "network.toml",
+    ];
+    let missing = run(&sync);
+    std::fs::write(dir.path().join("network.toml"), "[").unwrap();
+    let malformed = run(&sync);
+    for output in [&missing, &malformed] {
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(!output.stderr.is_empty());
+    }
+    // Only the network file changed. Sync must read it before deployment.
+    assert_ne!(missing.stderr, malformed.stderr);
     for args in [
         vec![
             "wallet",
@@ -400,4 +452,71 @@ fn init_json_preserves_state_and_address_schema() {
         initial["state"]["treasury_id"],
         success(wallet(&config, &["status", "--json"]))["treasury_id"]
     );
+}
+
+#[test]
+fn reserved_wallet_key_names_fail_before_initialization() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("deployment.toml");
+    std::fs::write(temp.path().join("upper"), b"").unwrap();
+    if temp.path().join("UPPER").exists() {
+        std::fs::write(
+            &config,
+            "version=1\nservers={}\n[treasury]\nstate_dir='wallet'\nkey_file='WALLET'\n",
+        )
+        .unwrap();
+        let out = wallet(&config, &["init", "--birthday", "1"]);
+        assert!(!out.status.success() && out.stdout.is_empty());
+        assert!(!temp.path().join("wallet").exists());
+    }
+    if temp.path().join("UPPER").exists() {
+        std::fs::write(
+            &config,
+            "version=1\nservers={}\n[treasury]\nstate_dir='nested'\nkey_file='NESTED/custom'\n",
+        )
+        .unwrap();
+        assert!(
+            wallet(&config, &["init", "--birthday", "1"])
+                .status
+                .success()
+        );
+        assert!(wallet(&config, &["addresses"]).status.success());
+    }
+    for parent in ["./wallet/.", "."] {
+        for name in [
+            "owner.lock",
+            "state.sqlite",
+            "state.sqlite-journal",
+            "state.sqlite-wal",
+            "state.sqlite-shm",
+            "backup.json",
+            "backup.json.tmp",
+        ] {
+            std::fs::write(&config, format!("version=1\nservers={{}}\n[treasury]\nstate_dir='wallet'\nkey_file='{parent}/{name}'\n")).unwrap();
+            let out = wallet(&config, &["init", "--birthday", "1"]);
+            assert!(!out.status.success() && out.stdout.is_empty());
+            assert!(!temp.path().join("wallet").exists());
+            assert!(!temp.path().join(name).exists());
+        }
+    }
+}
+
+#[test]
+fn missing_external_key_parent_permits_retry_without_state_cleanup() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("deployment.toml");
+    std::fs::write(
+        &config,
+        "version=1\nservers={}\n[treasury]\nstate_dir='wallet'\nkey_file='keys/custom'\n",
+    )
+    .unwrap();
+    let init = || wallet(&config, &["init", "--birthday", "1"]);
+    let first = init();
+    assert!(!first.status.success() && first.stdout.is_empty());
+    assert!(!temp.path().join("wallet").exists());
+    std::fs::create_dir(temp.path().join("keys")).unwrap();
+    assert!(init().status.success());
+    assert!(temp.path().join("keys/custom").is_file());
+    assert!(!init().status.success());
+    assert!(wallet(&config, &["addresses"]).status.success());
 }

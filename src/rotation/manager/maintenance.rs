@@ -472,8 +472,11 @@ impl ManagedPool {
                     "qualification_full_inventory_anchor_changed"
                 );
                 anchor = Some(view.anchor.clone());
-                wallets.extend(view.observations.iter().map(|(id, value)| {
-                    (id.clone(), crate::qualification::observed_balance(value))
+                wallets.extend(view.balance_certificates.iter().map(|(id, value)| {
+                    (
+                        id.clone(),
+                        crate::qualification::observed_balance(value.observation()),
+                    )
                 }));
                 ensure!(
                     serde_json::to_vec(&wallets)?.len() <= crate::qualification::LIMIT,

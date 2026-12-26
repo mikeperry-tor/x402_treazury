@@ -253,7 +253,10 @@ fn managed_map_inner(
     fetched: bool,
 ) -> Result<Identities> {
     let mut map = discovery_catalogs(m, snapshot, fetched)?;
-    let status = x402_treazury::rotation::store::status(state)?;
+    let status = x402_treazury::rotation::store::status(
+        state,
+        x402_treazury::rotation::store::ExpectedIdentity::Unbound,
+    )?;
     ensure!(
         status.treasury_id == m.treasury_id,
         "identity export treasury mismatch"
@@ -483,7 +486,10 @@ mod tests {
     fn managed_mapping_preserves_exact_destinations_and_historical_prohibition() {
         let f = Fixture::new();
         let before =
-            serde_json::to_value(x402_treazury::rotation::store::status(&f.state).unwrap())
+            serde_json::to_value(x402_treazury::rotation::store::status(
+                &f.state,
+                x402_treazury::rotation::store::ExpectedIdentity::Unbound,
+            ).unwrap())
                 .unwrap();
         let context = NetworkContext::new(NetworkPolicy::default()).unwrap();
         for fetched in [false, true] {
@@ -535,7 +541,10 @@ mod tests {
             assert!(!entry.required && entry.required_targets.is_empty());
         }
         assert_eq!(
-            serde_json::to_value(x402_treazury::rotation::store::status(&f.state).unwrap())
+            serde_json::to_value(x402_treazury::rotation::store::status(
+                &f.state,
+                x402_treazury::rotation::store::ExpectedIdentity::Unbound,
+            ).unwrap())
                 .unwrap(),
             before
         );
@@ -637,7 +646,10 @@ mod tests {
             &snapshot,
             "selected managed pool missing from resolved execution config",
         );
-        let status = x402_treazury::rotation::store::status(&f.state).unwrap();
+        let status = x402_treazury::rotation::store::status(
+                &f.state,
+                x402_treazury::rotation::store::ExpectedIdentity::Unbound,
+            ).unwrap();
         let historical = status
             .pools
             .iter()

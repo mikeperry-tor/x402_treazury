@@ -7,7 +7,7 @@ use crate::rotation::{
     store::preparation::InputExclusions,
     transaction::{
         BroadcastTransaction, PrepareRequest, PreparedTransaction, SubmissionOutcome,
-        TransactionFacts, TransactionPreparer, TransactionPresence, TransactionSubmission,
+        TransactionFacts, TransactionPresence, TransactionSubmission,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -329,12 +329,13 @@ fn calculate_deposit(
     .map_err(|_| anyhow::anyhow!("treasury calculation failed"))
 }
 
-impl TransactionPreparer for Treasury {
-    async fn prepare(&mut self, request: PrepareRequest) -> Result<PreparedTransaction> {
+impl Treasury {
+    /// Check permission and capture input ownership before calculation.
+    /// Return after committing the snapshot and signed bytes without broadcasting.
+    pub async fn prepare(&mut self, request: PrepareRequest) -> Result<PreparedTransaction> {
         self.prepare_with_observation(request, None).await
     }
-}
-impl Treasury {
+
     pub(super) async fn source_work_fulfilled(&self, id: &str) -> Result<bool> {
         let id = id.to_owned();
         self.store
@@ -737,7 +738,7 @@ impl Treasury {
         let (prepared, attempt) = self
             .store
             .call(move |s| {
-                // Shielding has no wall deadline. Its timestamp is diagnostic only;
+                // Native sends have no provider deadline. Their timestamp is diagnostic, and
                 // source deposits still require a readable current clock.
                 let instant = now();
                 let instant = if deadline.is_some() {
@@ -1148,7 +1149,7 @@ mod tests {
                         "refundTo":crate::rotation::near::test_shielded_refund(&s.network().chain())}),
                     response:serde_json::json!({}),input:50_000,deadline,
                     deposit:Some("t1XVXWCvpMgBvUaed4XDqWtgQgJSu1Ghz7F".into())};
-                s.save_funding_quote(&saved.id,&serde_json::to_vec(&quote)?)
+                s.save_fixture_quote(&saved,&serde_json::to_vec(&quote)?)
             }).await.unwrap();
             let attempt = PrepareRequest {
                 managed_funding: Some(crate::rotation::transaction::ManagedFundingAuthority {

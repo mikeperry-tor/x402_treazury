@@ -6,15 +6,6 @@ use std::collections::BTreeSet;
 use zcash_protocol::{PoolType, TxId};
 use zingolib::wallet::output::OutputRef;
 
-pub(super) fn initialize(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS quarantined_sources(
-            operation_id TEXT PRIMARY KEY REFERENCES outgoing(id)
-         )",
-    )?;
-    Ok(())
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputPool {
@@ -190,7 +181,7 @@ impl Store {
 
     fn decode_preparation(&self, id: &str, bytes: &[u8]) -> Result<PreparationIntent> {
         let plain = self.unseal_preparation(id, bytes)?;
-        serde_json::from_slice(&plain).context("invalid accepted preparation")
+        crate::strict_json::from_slice(&plain).context("invalid accepted preparation")
     }
 
     fn unseal_preparation(&self, id: &str, bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
@@ -340,7 +331,7 @@ impl Store {
         };
         let mut complete = true;
         for input in calculation.inputs {
-            match serde_json::from_str::<OwnedInput>(input.get())
+            match crate::strict_json::from_str::<OwnedInput>(input.get())
                 .map_err(anyhow::Error::from)
                 .and_then(|input| input.output_ref())
             {
@@ -563,6 +554,17 @@ mod tests {
         let original = manifest(&txid, 0);
         store.accept_preparation("first", None, 60, Some(original.clone()))?;
         store.prepare("first", 1, b"first snapshot", b"original signed bytes")?;
+        let input = serde_json::to_string(&original.inputs[0])?;
+        let duplicate = input.replacen('{', r#"{"extra":1,"extra":2,"#, 1);
+        let damaged = format!(r#"{{"calculation":{{"inputs":[{input},{duplicate}]}}}}"#);
+        let encrypted = seal(
+            &store.key,
+            &format!("v1:{}:{}:preparation:first", store.id, store.network.name()),
+            damaged.as_bytes(),
+        )?;
+        let mut notes = BTreeSet::new();
+        assert!(!store.read_input_manifest(&mut notes, "first", Some(&encrypted)));
+        assert_eq!(notes, BTreeSet::from([original.inputs[0].output_ref()?]));
         let broken = seal_manifest(
             &store,
             "first",
@@ -886,7 +888,7 @@ mod tests {
             }],
         };
         store.accept_preparation("operation", None, 60, Some(manifest.clone()))?;
-        let before = store.qualification_state()?;
+        let before = serde_json::json!(store.qualification_state()?);
         assert_eq!(
             before["pending_source_operations"],
             serde_json::json!(["operation"])
@@ -924,7 +926,7 @@ mod tests {
             2
         );
         assert_eq!(store.prepared_inputs("operation")?, manifest.inputs);
-        let after = store.qualification_state()?;
+        let after = serde_json::json!(store.qualification_state()?);
         assert_eq!(
             before["source_preparations"][0]["preparation_sha256"],
             after["source_preparations"][0]["preparation_sha256"]

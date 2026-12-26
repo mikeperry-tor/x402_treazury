@@ -17,7 +17,7 @@ pub struct QuoteTerms {
 fn quote_amounts(value: &serde_json::Value) -> Result<(String, String)> {
     match value["request"]["swapType"].as_str() {
         Some("EXACT_INPUT") => {
-            let quote: crate::rotation::near::Quote = serde_json::from_value(value.clone())?;
+            let quote: crate::rotation::near::Quote = crate::config_io::decode_json(value)?;
             Ok((
                 quote.output_atomic()?.to_string(),
                 quote.sizing_output_atomic()?.to_string(),
@@ -264,7 +264,7 @@ fn record_initial_credit(
             .optional()?;
         if let Some(operation) = correlation
             && db.execute(
-                "UPDATE funding_jobs SET readiness_operation=?2,readiness_requirement=?3,readiness_capacity=?3
+                "UPDATE funding_jobs SET readiness_operation=?2,readiness_requirement=?3
                  WHERE wallet_id=?1 AND readiness_requirement IS NULL",
                 params![wallet, operation, balance.to_string()],
             )? != 0
@@ -320,7 +320,7 @@ pub(super) fn archive_funding_progress(
 
 fn reset_funding_progress(tx: &rusqlite::Transaction<'_>, job: &str) -> Result<()> {
     tx.execute("DELETE FROM funding_refunds WHERE job_id=?1", [job])?;
-    tx.execute("DELETE FROM funding_health WHERE job_id=?1", [job])?;
+    health::reset_job(tx, job)?;
     tx.execute(
         "UPDATE funding_progress SET operation_id=?2,phase='deprecated',quote=NULL,provider_success=0,provider_failed=0,provider_refunded=0,provider_incomplete=0,provider_observed_at=NULL,quote_target=NULL,quote_ceiling=NULL,accepted_output=NULL,accepted_recipient=NULL,attempts=0,next_poll=0,last_error=NULL WHERE job_id=?1",
         params![job, Uuid::new_v4().to_string()],
@@ -353,12 +353,13 @@ pub(super) fn source_attempt_closed(db: &Connection, job: &str, operation: &str)
 
 pub(super) fn verified_funding_source_expiry(db: &Connection, operation: &str) -> Result<bool> {
     Ok(db.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM expired_operations e JOIN outgoing x ON x.id=e.id
+        &format!(
+            "SELECT EXISTS(
+            SELECT 1 FROM {EFFECTIVE_EXPIRY} e JOIN outgoing x ON x.id=e.id
             WHERE e.id=?1 AND x.state='RESOLVED'
               AND e.revision=(SELECT MAX(revision) FROM snapshots)
-              AND NOT EXISTS(SELECT 1 FROM treasury_operations t WHERE t.id=e.id AND t.submission='CONFIRMED')
-        )",
+        )"
+        ),
         [operation],
         |row| row.get(0),
     )?)
@@ -543,15 +544,15 @@ impl Store {
     ) -> Result<FundingFacts> {
         let (initial_credit_recorded, enabled, source_pending, preparation_accepted, (submission, attempts)) =
             self.db.query_row(
-                "SELECT f.readiness_requirement IS NOT NULL,p.enabled,
+                &format!("SELECT f.readiness_requirement IS NOT NULL,p.enabled,
                         x.state IS 'PREPARED' OR (o.id IS NOT NULL AND x.id IS NULL),
                         EXISTS(SELECT 1 FROM operation_network n WHERE n.operation_id=?2 AND n.preparation IS NOT NULL),
                         o.submission,COALESCE(o.attempts,0),o.id IS NOT NULL OR x.id IS NOT NULL,
-                        EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=?2)
+                        EXISTS(SELECT 1 FROM {EFFECTIVE_EXPIRY} e WHERE e.id=?2)
                  FROM funding_jobs f JOIN wallets w ON w.id=f.wallet_id AND w.pool_id=f.pool_id
                  JOIN pools p ON p.id=f.pool_id
                  LEFT JOIN outgoing x ON x.id=?2 LEFT JOIN treasury_operations o ON o.id=?2
-                 WHERE f.id=?1",
+                 WHERE f.id=?1"),
                 params![job,operation],
                 |row| Ok((|| -> rusqlite::Result<_> {
                     Ok((row.get(0)?,row.get::<_,bool>(1)?,row.get::<_,bool>(2)?,row.get(3)?,
@@ -695,19 +696,38 @@ impl Store {
         damaged.map_or(Ok(None), Err)
     }
 
-    fn released_credit_state(&self, job: &str) -> Result<bool> {
-        Ok(self.db.query_row(
+    pub(super) fn released_credit_pending(&self, job: &str) -> Result<bool> {
+        let first_credit_after_release = self.db.query_row(
             "SELECT (m.prior_credit=0 AND f.readiness_requirement IS NOT NULL)
              FROM reserve_releases m JOIN funding_jobs f ON f.id=m.job_id WHERE f.id=?1",
             [job],
             |row| row.get(0),
-        )?)
+        )?;
+        self.released_attempt_pending(job, first_credit_after_release)
+    }
+
+    /// A positive estimate can pause balance checks for a bound success.
+    /// It cannot attribute a second credit to the swap or permit retirement.
+    pub(super) fn released_balance_needed(&self, job: &str) -> Result<bool> {
+        let credit_visible = self.db.query_row(
+            "SELECT f.readiness_requirement IS NOT NULL,m.prior_credit=0,w.balance
+             FROM reserve_releases m JOIN funding_jobs f ON f.id=m.job_id
+             JOIN wallets w ON w.id=f.wallet_id AND w.pool_id=f.pool_id WHERE f.id=?1",
+            [job],
+            |row| {
+                Ok(row.get::<_, bool>(0)?
+                    && (row.get::<_, bool>(1)?
+                        || balances::advisory_balance(row, 2)?
+                            .is_some_and(|value| value > U256::ZERO)))
+            },
+        )?;
+        self.released_attempt_pending(job, credit_visible)
     }
 
     /// An unsettled or unreadable attempt remains observable after its job
     /// changes current operation or is marked complete.
-    pub(super) fn released_credit_pending(&self, job: &str) -> Result<bool> {
-        match self.stalled_reserve_attempt(job, self.released_credit_state(job)?) {
+    fn released_attempt_pending(&self, job: &str, credit_present: bool) -> Result<bool> {
+        match self.stalled_reserve_attempt(job, credit_present) {
             Ok(attempt) => Ok(attempt.is_some()),
             Err(error)
                 if error.is::<super::scheduling::FundingDecodeFailure>()
@@ -746,7 +766,7 @@ impl Store {
     }
 
     pub(super) fn reserve_source_work_pending(&self, job: &str) -> Result<bool> {
-        let mut query = self.db.prepare(
+        let mut query = self.db.prepare(&format!(
             "WITH attempts AS (
                 SELECT operation_id FROM funding_progress WHERE job_id=?1
                 UNION SELECT operation_id FROM funding_recovery WHERE job_id=?1
@@ -758,11 +778,9 @@ impl Store {
             FROM attempts a
             LEFT JOIN operation_network n ON n.operation_id=a.operation_id
             LEFT JOIN outgoing x ON x.id=a.operation_id
-            LEFT JOIN expired_operations e ON e.id=a.operation_id
-                AND NOT EXISTS(SELECT 1 FROM treasury_operations t
-                               WHERE t.id=a.operation_id AND t.submission='CONFIRMED')
-            WHERE n.preparation IS NOT NULL OR x.id IS NOT NULL OR e.id IS NOT NULL",
-        )?;
+            LEFT JOIN {EFFECTIVE_EXPIRY} e ON e.id=a.operation_id
+            WHERE n.preparation IS NOT NULL OR x.id IS NOT NULL OR e.id IS NOT NULL"
+        ))?;
         for candidate in query.query_map([job], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -839,12 +857,12 @@ impl Store {
         ensure!(attempt.current, FundingAttemptEvidenceError::Missing);
         let (success, _, refunded, incomplete) = attempt.flags;
         let (attempts, confirmed, no_journal, expired, released) = self.db.query_row(
-            "SELECT COALESCE(o.attempts,0),COALESCE(o.submission='CONFIRMED',0),
+            &format!("SELECT COALESCE(o.attempts,0),COALESCE(o.submission='CONFIRMED',0),
                 NOT EXISTS(SELECT 1 FROM outgoing WHERE id=j.operation_id) AND o.id IS NULL,
-                o.submission,o.id IS NOT NULL,EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=j.operation_id),
+                o.submission,o.id IS NOT NULL,EXISTS(SELECT 1 FROM {EFFECTIVE_EXPIRY} e WHERE e.id=j.operation_id),
                 EXISTS(SELECT 1 FROM reserve_releases m WHERE m.job_id=j.job_id)
              FROM funding_progress j LEFT JOIN treasury_operations o ON o.id=j.operation_id
-             WHERE j.job_id=?1 AND j.operation_id=?2",
+             WHERE j.job_id=?1 AND j.operation_id=?2"),
             params![job,operation],
             |r| Ok((observation_disclosure(r,3,0,r.get(4)?,r.get(5)?)?.1,
                 r.get::<_,bool>(1)?,r.get::<_,bool>(2)?,r.get::<_,bool>(5)?,r.get::<_,bool>(6)?)),
@@ -857,7 +875,7 @@ impl Store {
         {
             return Ok(false);
         }
-        if expired && !confirmed {
+        if expired {
             return Ok(self.funding_expiry_scan_current()?
                 && verified_funding_source_expiry(&self.db, operation)?);
         }
@@ -892,7 +910,7 @@ impl Store {
     ) -> Result<bool> {
         let claim = self.current_funding_claim(job)?;
         let quote: serde_json::Value =
-            serde_json::from_slice(&self.funding_quote_for_operation(job, operation)?)?;
+            crate::strict_json::from_slice(&self.funding_quote_for_operation(job, operation)?)?;
         let (_, sizing) = quote_amounts(&quote)?;
         let sizing = amount(&sizing)?;
         Ok(sizing >= claim.target && sizing <= claim.maximum_output)
@@ -951,7 +969,7 @@ impl Store {
             "funding source pool binding mismatch"
         );
         let quote: crate::rotation::near::Quote =
-            serde_json::from_slice(&self.funding_quote_for_operation(&job, operation)?)?;
+            crate::strict_json::from_slice(&self.funding_quote_for_operation(&job, operation)?)?;
         ensure!(
             quote.deposit.as_deref() == Some(recipient)
                 && quote.input == input
@@ -967,6 +985,36 @@ impl Store {
                 .as_str()
                 .context("missing refund binding")?,
         )?;
+        Ok(())
+    }
+
+    /// Current and archived copies must agree on the exact accepted attempt.
+    pub(super) fn managed_source_quote(
+        &self,
+        operation: &str,
+    ) -> Result<Option<super::super::near::Quote>> {
+        let Some(job) = operation_job(&self.db, operation)? else {
+            return Ok(None);
+        };
+        let (bytes, _) = self.funding_status_request(&job, operation)?;
+        crate::strict_json::from_slice(&bytes)
+            .map(Some)
+            .context(super::scheduling::FundingDecodeFailure)
+    }
+
+    /// Network validity comes from the accepted quote. Canonical observation
+    /// reads signed bytes independently of the quote and its deadline.
+    pub(crate) fn bind_source_deadline(
+        &self,
+        id: &str,
+        facts: &mut TransactionFacts,
+        first_submission: bool,
+    ) -> Result<()> {
+        if let Some(binding) = self.direct_source_binding(id, first_submission)? {
+            facts.deadline = binding.deadline;
+        } else if let Some(quote) = self.managed_source_quote(id)? {
+            facts.deadline = Some(quote.deadline);
+        }
         Ok(())
     }
 
@@ -1003,17 +1051,9 @@ impl Store {
             );
             (binding.recipient, binding.principal)
         } else {
-            let job: String = self
-                .db
-                .query_row(
-                    "SELECT job_id FROM funding_progress WHERE operation_id=?1
-                 UNION SELECT job_id FROM funding_recovery WHERE operation_id=?1",
-                    [operation],
-                    |row| row.get(0),
-                )
+            let quote = self
+                .managed_source_quote(operation)?
                 .context("transparent output requires an accepted swap quote")?;
-            let (raw_quote, _) = self.funding_status_request(&job, operation)?;
-            let quote: super::super::near::Quote = serde_json::from_slice(&raw_quote)?;
             super::super::near::require_shielded_refund(
                 &self.network().chain(),
                 quote.request["refundTo"]
@@ -1036,25 +1076,12 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn funding_sync_observation(&self) -> Result<SyncObservation> {
-        let observation: String = self.db.query_row(
-            "SELECT observation FROM treasury_sync WHERE singleton=1",
-            [],
-            |r| r.get(0),
-        )?;
-        Ok(serde_json::from_str(&observation)?)
-    }
-
     pub(crate) fn funding_wallet_type(&self, job: &str) -> Result<String> {
         Ok(self.db.query_row(
             "SELECT allocation_kind FROM funding_jobs WHERE id=?1",
             [job],
             |r| r.get(0),
         )?)
-    }
-
-    pub fn funding_source_ready(&self) -> Result<bool> {
-        Ok(!self.input_exclusions()?.blocks_spendability())
     }
 
     pub(crate) fn funding_preparation_context(&self) -> Result<(String, i64, SyncObservation)> {
@@ -1073,8 +1100,8 @@ impl Store {
     /// A clean saved choice is reused across ordinary failures and restarts when
     /// it remains within the current claim and operation floor. This avoids a
     /// historical mode ledger while still repairing choices below a new floor.
-    #[doc(hidden)]
-    pub fn select_quote_terms(
+    #[cfg(test)]
+    pub(crate) fn select_quote_terms(
         &mut self,
         job: &str,
         operation: &str,
@@ -1086,7 +1113,7 @@ impl Store {
     }
 
     /// Serialized selection for a fresh funding attempt under current permit/claim authority.
-    pub(crate) fn select_quote_terms_for_attempt(
+    pub fn select_quote_terms_for_attempt(
         &mut self,
         job: &str,
         operation: &str,
@@ -1705,12 +1732,12 @@ fn finish_if_proven(
 ) -> Result<FundingCompletion> {
     let (ready, correlated, uncorrelated, flags, attempts, confirmed):
             (bool, bool, bool, rusqlite::Result<ProviderFlags>, rusqlite::Result<i64>, bool) = tx.query_row(
-            "SELECT f.readiness_requirement IS NOT NULL,f.readiness_operation IS ?2,f.readiness_operation IS NULL,
+            &format!("SELECT f.readiness_requirement IS NOT NULL,f.readiness_operation IS ?2,f.readiness_operation IS NULL,
                     j.provider_success,j.provider_failed,j.provider_refunded,j.provider_incomplete,COALESCE(o.attempts,0),
                     EXISTS(SELECT 1 FROM treasury_operations o WHERE o.id=j.operation_id AND o.submission='CONFIRMED'),
-                    o.submission,o.id IS NOT NULL,EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=j.operation_id)
+                    o.submission,o.id IS NOT NULL,EXISTS(SELECT 1 FROM {EFFECTIVE_EXPIRY} e WHERE e.id=j.operation_id)
              FROM funding_jobs f JOIN funding_progress j ON j.job_id=f.id LEFT JOIN treasury_operations o ON o.id=j.operation_id
-             WHERE f.id=?1 AND j.operation_id=?2", params![job,operation], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,provider_flags(r,3),observation_disclosure(r,9,7,r.get(10)?,r.get(11)?).map(|(_,attempts)|attempts),r.get(8)?)))?;
+             WHERE f.id=?1 AND j.operation_id=?2"), params![job,operation], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,provider_flags(r,3),observation_disclosure(r,9,7,r.get(10)?,r.get(11)?).map(|(_,attempts)|attempts),r.get(8)?)))?;
     let (_success, failed, refunded, incomplete) =
         flags.context(super::scheduling::FundingDecodeFailure)?;
     let wallet: String = tx.query_row(
@@ -1877,7 +1904,7 @@ fn destination_obligation_pending_with_evidence(
     {
         return Ok(true);
     }
-    let mut query = db.prepare("WITH operations AS (
+    let mut query = db.prepare(&format!("WITH operations AS (
         SELECT j.job_id,j.operation_id,j.provider_success,j.provider_failed,j.provider_refunded,j.provider_incomplete,j.quote FROM funding_jobs f JOIN funding_progress j ON j.job_id=f.id WHERE f.wallet_id=?1
         UNION ALL SELECT r.job_id,r.operation_id,r.provider_success,r.provider_failed,r.provider_refunded,r.provider_incomplete,r.quote FROM funding_jobs f JOIN funding_recovery r ON r.job_id=f.id WHERE f.wallet_id=?1)
         SELECT o.provider_success,o.provider_failed,o.provider_refunded,o.provider_incomplete,o.quote IS NOT NULL,
@@ -1885,10 +1912,10 @@ fn destination_obligation_pending_with_evidence(
         EXISTS(SELECT 1 FROM outgoing x WHERE x.id=o.operation_id AND x.state='PREPARED'),
         COALESCE(t.attempts,0),COALESCE(t.submission='CONFIRMED',0),
         t.id IS NULL AND (EXISTS(SELECT 1 FROM outgoing x WHERE x.id=o.operation_id)
-             OR EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=o.operation_id)
+             OR EXISTS(SELECT 1 FROM {EFFECTIVE_EXPIRY} e WHERE e.id=o.operation_id)
              OR EXISTS(SELECT 1 FROM source_disposition_history h WHERE h.id=o.operation_id)),
-        o.job_id,o.operation_id,t.submission,t.id IS NOT NULL,EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=o.operation_id)
-        FROM operations o LEFT JOIN treasury_operations t ON t.id=o.operation_id")?;
+        o.job_id,o.operation_id,t.submission,t.id IS NOT NULL,EXISTS(SELECT 1 FROM {EFFECTIVE_EXPIRY} e WHERE e.id=o.operation_id)
+        FROM operations o LEFT JOIN treasury_operations t ON t.id=o.operation_id"))?;
     let mut original = false;
     for obligation in query.query_map([wallet], |r| {
         Ok(ObligationRow {
@@ -1914,13 +1941,15 @@ fn destination_obligation_pending_with_evidence(
 
 fn archived_source_reconfirmed(db: &Connection, operation: &str) -> Result<bool> {
     Ok(db.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM source_disposition_history h
-            JOIN treasury_operations t ON t.id=h.id
-            JOIN funding_recovery r ON r.operation_id=h.id
-            WHERE h.id=?1 AND h.submission='EXPIRED' AND t.submission='CONFIRMED'
-              AND NOT EXISTS(SELECT 1 FROM funding_progress j WHERE j.operation_id=h.id)
-        )",
+        &format!(
+            "SELECT EXISTS(
+            SELECT 1 FROM treasury_operations t
+            JOIN funding_recovery r ON r.operation_id=t.id
+            WHERE t.id=?1 AND t.submission='CONFIRMED'
+              AND EXISTS(SELECT 1 FROM {EXPIRY_EVIDENCE} e WHERE e.id=t.id)
+              AND NOT EXISTS(SELECT 1 FROM funding_progress j WHERE j.operation_id=t.id)
+        )"
+        ),
         [operation],
         |row| row.get(0),
     )?)
@@ -1973,34 +2002,6 @@ impl Store {
             self.note_spendability_changed();
         }
         self.close_unpublished_direct_sources(crate::rotation::base::now().ok())
-    }
-
-    /// Called only after a typed response proving the preparer was never invoked.
-    /// Absence of bytes by itself is not authority to repeat preparation.
-    pub fn defer_unstarted_preparation(&mut self, job: &str) -> Result<()> {
-        let operation: String = self.db.query_row(
-            "SELECT operation_id FROM funding_progress WHERE job_id=?1",
-            [job],
-            |r| r.get(0),
-        )?;
-        self.defer_unstarted_preparation_for_operation(job, &operation)
-    }
-    pub fn defer_unstarted_preparation_for_operation(
-        &mut self,
-        job: &str,
-        expected_operation: &str,
-    ) -> Result<()> {
-        let operation: String = self.db.query_row(
-            "SELECT operation_id FROM funding_progress WHERE job_id=?1 AND operation_id=?2",
-            params![job, expected_operation],
-            |r| r.get(0),
-        )?;
-        let touched: bool = self.db.query_row("SELECT EXISTS(SELECT 1 FROM outgoing WHERE id=?1) OR EXISTS(SELECT 1 FROM treasury_operations WHERE id=?1) OR EXISTS(SELECT 1 FROM operation_network WHERE operation_id=?1 AND preparation IS NOT NULL) OR EXISTS(SELECT 1 FROM expired_operations WHERE id=?1) OR EXISTS(SELECT 1 FROM source_disposition_history WHERE id=?1)", [&operation], |r| r.get(0))?;
-        ensure!(
-            !touched,
-            "preparation has durable effects; recovery required"
-        );
-        Ok(())
     }
 
     /// Archive proven-unprepared work without authorizing another attempt. This
@@ -2216,26 +2217,21 @@ impl Store {
     pub fn funding_jobs(&self) -> Result<Vec<FundingJob>> {
         read_jobs_matching(&self.db, None, false)
     }
-    /// Persist a quote encrypted; it links treasury refunds to destination keys.
-    /// Repeated delivery must match exactly and cannot replace an accepted quote.
-    pub fn save_funding_quote(&mut self, id: &str, quote: &[u8]) -> Result<()> {
-        self.save_quote(id, quote, None, None)
+    /// Seed an unfunded fixture, including historical mode-less requests.
+    #[cfg(test)]
+    pub(crate) fn save_fixture_quote(&mut self, job: &FundingJob, quote: &[u8]) -> Result<()> {
+        let (output, _) = quote_amounts(&crate::strict_json::from_slice(quote)?)?;
+        if !self
+            .funding_job(&job.id)?
+            .context("missing fixture job")?
+            .quoted
+        {
+            self.select_quote_terms_for_attempt(&job.id, &job.operation_id, &job.target)?;
+        }
+        self.save_quote(&job.id, quote, &output, &job.operation_id)
     }
-    /// Persist the accepted bridge output separately from the immutable original
-    /// allocation floor, after validating the current claim's allowed range.
-    pub fn save_funding_quote_with_target(
-        &mut self,
-        id: &str,
-        quote: &[u8],
-        target: &str,
-    ) -> Result<()> {
-        let parsed: crate::rotation::near::Quote = serde_json::from_slice(quote)?;
-        ensure!(
-            parsed.output_atomic()?.to_string() == target,
-            "quote target mismatch"
-        );
-        self.save_quote(id, quote, Some(target), None)
-    }
+
+    /// Repeated delivery must match both the operation and the encrypted quote.
     pub fn save_funding_quote_for_operation(
         &mut self,
         id: &str,
@@ -2243,19 +2239,19 @@ impl Store {
         quote: &[u8],
         target: &str,
     ) -> Result<()> {
-        let parsed: crate::rotation::near::Quote = serde_json::from_slice(quote)?;
+        let parsed: crate::rotation::near::Quote = crate::strict_json::from_slice(quote)?;
         ensure!(
             parsed.output_atomic()?.to_string() == target,
             "quote target mismatch"
         );
-        self.save_quote(id, quote, Some(target), Some(operation))
+        self.save_quote(id, quote, target, operation)
     }
     fn save_quote(
         &mut self,
         id: &str,
         quote: &[u8],
-        target: Option<&str>,
-        expected_operation: Option<&str>,
+        target: &str,
+        expected_operation: &str,
     ) -> Result<()> {
         ensure!(!quote.is_empty(), "empty funding quote");
         let aad = format!("v1:{}:{}:funding:{id}", self.id, self.network.name());
@@ -2267,7 +2263,7 @@ impl Store {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         ensure!(
-            expected_operation.is_none_or(|expected| expected == operation),
+            expected_operation == operation,
             "funding operation correlation mismatch"
         );
         if let Some(previous) = previous {
@@ -2284,13 +2280,13 @@ impl Store {
             self.funding_restriction
                 .require_new_funding("funding_quote_acceptance")?;
             let parsed: serde_json::Value =
-                serde_json::from_slice(quote).context("invalid accepted funding quote")?;
+                crate::strict_json::from_slice(quote).context("invalid accepted funding quote")?;
             let (output, sizing) = quote_amounts(&parsed)?;
             let recipient = parsed["request"]["recipient"]
                 .as_str()
                 .context("accepted recipient missing")?;
             ensure!(
-                amount(&output)? > U256::ZERO && target.is_none_or(|target| target == output),
+                amount(&output)? > U256::ZERO && target == output,
                 "quote target mismatch"
             );
             let (_wallet, address, enabled, ready, pending): (String,String,bool,bool,bool) = tx.query_row(
@@ -2316,7 +2312,7 @@ impl Store {
                 [id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
-            if expected_operation.is_some() || selected.is_some() {
+            {
                 let selected = selected.context("funding quote terms missing")?;
                 let ceiling = ceiling.context("funding quote ceiling missing")?;
                 ensure!(
@@ -2337,13 +2333,20 @@ impl Store {
         id: &str,
         operation: &str,
     ) -> Result<Zeroizing<Vec<u8>>> {
-        let bound: bool = self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM funding_progress WHERE job_id=?1 AND operation_id=?2)",
-            params![id, operation],
-            |r| r.get(0),
-        )?;
-        ensure!(bound, "funding operation binding changed");
-        self.funding_quote(id)
+        let bytes: Vec<u8> = self
+            .db
+            .query_row(
+                "SELECT quote FROM funding_progress WHERE job_id=?1 AND operation_id=?2",
+                params![id, operation],
+                |r| r.get(0),
+            )
+            .optional()?
+            .context("funding operation binding changed")?;
+        unseal(
+            &self.key,
+            &format!("v1:{}:{}:funding:{id}", self.id, self.network.name()),
+            &bytes,
+        )
     }
     #[cfg(test)]
     pub(crate) fn funding_status_quote(
@@ -2369,78 +2372,6 @@ impl Store {
             retained,
         ))
     }
-    pub fn funding_quote(&self, id: &str) -> Result<Zeroizing<Vec<u8>>> {
-        let bytes: Vec<u8> = self.db.query_row(
-            "SELECT quote FROM funding_progress WHERE job_id=?1",
-            [id],
-            |r| r.get(0),
-        )?;
-        unseal(
-            &self.key,
-            &format!("v1:{}:{}:funding:{id}", self.id, self.network.name()),
-            &bytes,
-        )
-    }
-    pub fn mark_funding_timeout(&mut self, id: &str) -> Result<()> {
-        let operation: String = self.db.query_row(
-            "SELECT operation_id FROM funding_progress WHERE job_id=?1",
-            [id],
-            |row| row.get(0),
-        )?;
-        self.mark_funding_operation_timeout(id, &operation)
-    }
-    pub(crate) fn mark_funding_operation_timeout(
-        &mut self,
-        id: &str,
-        operation: &str,
-    ) -> Result<()> {
-        self.db.execute("INSERT INTO funding_health(job_id,timed_out) SELECT ?1,1 WHERE EXISTS(SELECT 1 FROM funding_progress j JOIN funding_jobs f ON f.id=j.job_id WHERE j.job_id=?1 AND j.operation_id=?2 AND f.completion_outcome IS NULL) ON CONFLICT(job_id) DO UPDATE SET timed_out=1",params![id,operation])?;
-        Ok(())
-    }
-    pub fn defer_funding(
-        &mut self,
-        id: &str,
-        next_poll: u64,
-        error: Option<&str>,
-        quote_attempt: bool,
-    ) -> Result<()> {
-        self.defer_funding_result(id, None, next_poll, error, quote_attempt)
-    }
-    pub fn defer_funding_result(
-        &mut self,
-        id: &str,
-        operation: Option<&str>,
-        next_poll: u64,
-        error: Option<&str>,
-        quote_attempt: bool,
-    ) -> Result<()> {
-        let tx = self.db.transaction()?;
-        if let Some(operation) = operation {
-            let current: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM funding_progress WHERE job_id=?1 AND operation_id=?2)",
-                params![id, operation],
-                |r| r.get(0),
-            )?;
-            if !current {
-                return Ok(());
-            }
-        }
-        let complete: bool = tx.query_row(
-            "SELECT completion_outcome IS NOT NULL FROM funding_jobs WHERE id=?1",
-            [id],
-            |r| r.get(0),
-        )?;
-        let error = if complete {
-            completed_error(error)
-        } else {
-            error
-        };
-        ensure!(tx.execute("UPDATE funding_progress SET next_poll=?2,last_error=?3,attempts=attempts+?4 WHERE job_id=?1",params![id,i64::try_from(next_poll)?,error,u32::from(quote_attempt)])? == 1, "unknown funding job");
-        tx.execute("INSERT INTO funding_health(job_id,error_streak) VALUES (?1,?2) ON CONFLICT(job_id) DO UPDATE SET error_streak=CASE WHEN excluded.error_streak=0 THEN 0 ELSE MIN(error_streak+1,32) END",params![id,u32::from(error.is_some())])?;
-        tx.execute("UPDATE funding_health SET timed_out=0 WHERE job_id=?1 AND EXISTS(SELECT 1 FROM funding_jobs f JOIN funding_progress j ON j.job_id=f.id JOIN treasury_operations o ON o.id=j.operation_id WHERE f.id=?1 AND f.completion_outcome IS NOT NULL AND f.readiness_requirement IS NOT NULL AND o.submission='CONFIRMED')",[id])?;
-        tx.commit()?;
-        Ok(())
-    }
 }
 pub(super) fn job_degraded(
     complete: bool,
@@ -2461,7 +2392,9 @@ pub(super) fn read_jobs(db: &Connection) -> Result<Vec<FundingJob>> {
     read_jobs_matching(db, None, true)
 }
 fn read_jobs_matching(db: &Connection, job: Option<&str>, strict: bool) -> Result<Vec<FundingJob>> {
-    let query = "SELECT f.id,w.pool_id,p.name,w.id,w.address,f.target,j.quote IS NOT NULL,j.operation_id,j.attempts,j.next_poll,j.last_error,j.provider_observed_at,j.quote_target,j.accepted_output,j.provider_success,j.provider_failed,j.provider_refunded,j.provider_incomplete,f.readiness_requirement IS NOT NULL,f.completion_outcome IS NOT NULL,CASE WHEN EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=j.operation_id) AND COALESCE((SELECT t.submission FROM treasury_operations t WHERE t.id=j.operation_id),'')!='CONFIRMED' THEN 'EXPIRED' WHEN EXISTS(SELECT 1 FROM treasury_operations t WHERE t.id=j.operation_id) THEN (SELECT t.submission FROM treasury_operations t WHERE t.id=j.operation_id) WHEN EXISTS(SELECT 1 FROM operation_network n WHERE n.operation_id=j.operation_id AND n.preparation IS NOT NULL) THEN 'PREPARING' ELSE NULL END FROM funding_jobs f LEFT JOIN funding_progress j ON j.job_id=f.id JOIN wallets w ON w.id=f.wallet_id AND w.pool_id=f.pool_id JOIN pools p ON p.id=w.pool_id";
+    let query = format!(
+        "SELECT f.id,w.pool_id,p.name,w.id,w.address,f.target,j.quote IS NOT NULL,j.operation_id,j.attempts,j.next_poll,j.last_error,j.provider_observed_at,j.quote_target,j.accepted_output,j.provider_success,j.provider_failed,j.provider_refunded,j.provider_incomplete,f.readiness_requirement IS NOT NULL,f.completion_outcome IS NOT NULL,CASE WHEN EXISTS(SELECT 1 FROM {EFFECTIVE_EXPIRY} e WHERE e.id=j.operation_id) THEN 'EXPIRED' WHEN EXISTS(SELECT 1 FROM treasury_operations t WHERE t.id=j.operation_id) THEN (SELECT t.submission FROM treasury_operations t WHERE t.id=j.operation_id) WHEN EXISTS(SELECT 1 FROM operation_network n WHERE n.operation_id=j.operation_id AND n.preparation IS NOT NULL) THEN 'PREPARING' ELSE NULL END FROM funding_jobs f LEFT JOIN funding_progress j ON j.job_id=f.id JOIN wallets w ON w.id=f.wallet_id AND w.pool_id=f.pool_id JOIN pools p ON p.id=w.pool_id"
+    );
     let query = if job.is_some() {
         format!("{query} WHERE f.id=?1")
     } else {
@@ -2660,8 +2593,8 @@ mod completion_tests {
     fn preparation_phase_and_input_owner_commit_together() {
         let (dir, mut store, job) = fixture();
         store
-            .save_funding_quote(
-                &job.id,
+            .save_fixture_quote(
+                &job,
                 &serde_json::to_vec(
                     &serde_json::json!({"request":{"amount":job.target,"recipient":job.recipient}}),
                 )
@@ -2729,7 +2662,7 @@ mod completion_tests {
         let quote = serde_json::to_vec(&serde_json::json!({
             "request": { "amount": job.target, "recipient": job.recipient }
         }))?;
-        store.save_funding_quote(&job.id, &quote)?;
+        store.save_fixture_quote(&job, &quote)?;
         store.close_unprepared_funding_for_operation(&job.id, operation)?;
         store.db.execute(
             "UPDATE funding_progress SET quote=x'00' WHERE operation_id=?1",
@@ -2815,9 +2748,19 @@ mod completion_tests {
             }
             format!(" \n{value}\n").into_bytes()
         };
-        for rejected in [quote(Some("UNSUPPORTED"), "10"), quote(None, "11")] {
+        store
+            .select_quote_terms_for_attempt(&job.id, &job.operation_id, &job.target)
+            .unwrap();
+        for (rejected, target) in [
+            (quote(Some("UNSUPPORTED"), "10"), "10"),
+            (quote(None, "11"), "11"),
+        ] {
             let changes = store.db.total_changes();
-            assert!(store.save_funding_quote(&job.id, &rejected).is_err());
+            assert!(
+                store
+                    .save_quote(&job.id, &rejected, target, &job.operation_id)
+                    .is_err()
+            );
             assert!(!store.funding_job(&job.id).unwrap().unwrap().quoted);
             let saved: Option<Vec<u8>> = store
                 .db
@@ -2833,7 +2776,7 @@ mod completion_tests {
             assert!(store.preparation_intent(&job.operation_id).is_err());
         }
         let accepted = quote(None, "10");
-        store.save_funding_quote(&job.id, &accepted).unwrap();
+        store.save_fixture_quote(&job, &accepted).unwrap();
         let identity = store.id().to_owned();
         drop(store);
         let mut store = Store::open(
@@ -2842,13 +2785,15 @@ mod completion_tests {
             &identity,
         )
         .unwrap();
-        assert_eq!(store.funding_quote(&job.id).unwrap().as_slice(), accepted);
-        store.save_funding_quote(&job.id, &accepted).unwrap();
-        assert!(
+        assert_eq!(
             store
-                .save_funding_quote(&job.id, &quote(None, "9"))
-                .is_err()
+                .funding_quote_for_operation(&job.id, &job.operation_id)
+                .unwrap()
+                .as_slice(),
+            accepted
         );
+        store.save_fixture_quote(&job, &accepted).unwrap();
+        assert!(store.save_fixture_quote(&job, &quote(None, "9")).is_err());
         assert!(
             store
                 .accepted_quote_suits_current_claim(&job.id, &job.operation_id)
@@ -2866,7 +2811,13 @@ mod completion_tests {
                 .accepted_quote_suits_current_claim(&job.id, &job.operation_id)
                 .unwrap()
         );
-        assert_eq!(store.funding_quote(&job.id).unwrap().as_slice(), accepted);
+        assert_eq!(
+            store
+                .funding_quote_for_operation(&job.id, &job.operation_id)
+                .unwrap()
+                .as_slice(),
+            accepted
+        );
         assert!(store.funding_job(&job.id).unwrap().unwrap().quoted);
         assert!(store.operation(&job.operation_id).is_err());
         assert!(store.preparation_intent(&job.operation_id).is_err());
@@ -2923,7 +2874,13 @@ mod completion_tests {
                 &identity,
             )
             .unwrap();
-            assert_eq!(store.funding_quote(&job.id).unwrap().as_slice(), encoded);
+            assert_eq!(
+                store
+                    .funding_quote_for_operation(&job.id, &job.operation_id)
+                    .unwrap()
+                    .as_slice(),
+                encoded
+            );
             assert!(
                 store
                     .accepted_quote_suits_current_claim(&job.id, &job.operation_id)
@@ -2955,7 +2912,13 @@ mod completion_tests {
                         .unwrap(),
                     "a derived projection cannot veto immutable sizing authority"
                 );
-                assert_eq!(store.funding_quote(&job.id).unwrap().as_slice(), encoded);
+                assert_eq!(
+                    store
+                        .funding_quote_for_operation(&job.id, &job.operation_id)
+                        .unwrap()
+                        .as_slice(),
+                    encoded
+                );
             }
             store
                 .db
@@ -3027,7 +2990,7 @@ mod completion_tests {
             "orphan_disposition",
         ] {
             let (_dir, mut store, job) = fixture();
-            store.save_funding_quote(&job.id, &serde_json::to_vec(&serde_json::json!({"request":{"amount":job.target,"recipient":job.recipient}})).unwrap()).unwrap();
+            store.save_fixture_quote(&job, &serde_json::to_vec(&serde_json::json!({"request":{"amount":job.target,"recipient":job.recipient}})).unwrap()).unwrap();
             store
                 .accept_preparation(&job.operation_id, Some(&job.pool_id), 60, None)
                 .unwrap();
@@ -3193,9 +3156,9 @@ mod completion_tests {
             let sibling = jobs.remove(0);
             let quote =
                 crate::test_funding_quote::bound(&job.target, &job.recipient, "archived status");
-            store.save_funding_quote(&job.id, &quote)?;
-            store.save_funding_quote(
-                &sibling.id,
+            store.save_fixture_quote(&job, &quote)?;
+            store.save_fixture_quote(
+                &sibling,
                 &crate::test_funding_quote::bound(
                     &sibling.target,
                     &sibling.recipient,
@@ -3532,7 +3495,7 @@ mod completion_tests {
                 &serde_json::json!({"request":{"amount":job.target,"recipient":job.recipient}}),
             )
             .unwrap();
-            store.save_funding_quote(&job.id, &quote).unwrap();
+            store.save_fixture_quote(&job, &quote).unwrap();
             let authority = ManagedFundingAuthority {
                 job_id: job.id.clone(),
                 auto_fund: true,
@@ -3666,7 +3629,7 @@ mod completion_tests {
             deposit: Some("deposit".into()),
         };
         store
-            .save_funding_quote(&job.id, &serde_json::to_vec(&quote).unwrap())
+            .save_fixture_quote(&job, &serde_json::to_vec(&quote).unwrap())
             .unwrap();
         store
             .require_preparation_binding(
@@ -3710,7 +3673,13 @@ mod completion_tests {
             UnifiedAddress::from_receivers(shielded.orchard().cloned(), None, Some(t), None, None)
                 .unwrap()
                 .encode(&chain);
-        for refund in [transparent, mixed.as_str()] {
+        let tex = Address::Tex([0; 20]).encode(&chain);
+        for refund in [
+            transparent,
+            mixed.as_str(),
+            tex.as_str(),
+            "invalid refund encoding",
+        ] {
             let (_dir, mut store, job) = fixture();
             let quote = crate::rotation::near::Quote {
                 sizing_preview: None,
@@ -3721,7 +3690,7 @@ mod completion_tests {
                 deposit: Some("deposit".into()),
             };
             let saved = serde_json::to_vec(&quote).unwrap();
-            store.save_funding_quote(&job.id, &saved).unwrap();
+            store.save_fixture_quote(&job, &saved).unwrap();
             store
                 .require_unstarted_preparation(&job.operation_id)
                 .unwrap();
@@ -3748,6 +3717,12 @@ mod completion_tests {
                     .unwrap()
                     .as_slice(),
                 saved.as_slice()
+            );
+            assert_eq!(
+                store
+                    .saved_funding_refund_address(&job.id, &job.operation_id)
+                    .unwrap(),
+                None
             );
             // Model work already accepted under the prior policy; publication and
             // later observation keep its immutable original instead of re-admitting inputs.
@@ -3819,7 +3794,7 @@ mod completion_tests {
             &serde_json::json!({"request":{"amount":job.target,"recipient":job.recipient}}),
         )
         .unwrap();
-        store.save_funding_quote(&job.id, &quote).unwrap();
+        store.save_fixture_quote(&job, &quote).unwrap();
         store
             .require_preparation_authority(&job.operation_id, Some(&authority))
             .unwrap();
@@ -3832,7 +3807,7 @@ mod completion_tests {
                 .is_err()
         );
         let current = store.funding_job(&job.id).unwrap().unwrap();
-        store.save_funding_quote(&current.id, &quote).unwrap();
+        store.save_fixture_quote(&current, &quote).unwrap();
         store
             .require_preparation_authority(&current.operation_id, Some(&authority))
             .unwrap();
@@ -3912,7 +3887,7 @@ mod completion_tests {
             &serde_json::json!({"request":{"amount":"10","recipient":job.recipient}}),
         )
         .unwrap();
-        store.save_funding_quote(&job.id, &quote).unwrap();
+        store.save_fixture_quote(&job, &quote).unwrap();
         assert!(destination_obligation_pending(&store.db, &job.wallet_id).unwrap());
         assert!(
             record_initial_credit(
@@ -3976,7 +3951,7 @@ mod completion_tests {
             &serde_json::json!({"request":{"amount":"20","recipient":job.recipient}}),
         )
         .unwrap();
-        store.save_funding_quote(&job.id, &quote).unwrap();
+        store.save_fixture_quote(&job, &quote).unwrap();
         assert!(
             store
                 .record_destination_readiness(&job.id, "10", "block", 1)
@@ -4062,7 +4037,7 @@ mod completion_tests {
                 &serde_json::json!({"request":{"amount":job.target,"recipient":job.recipient}}),
             )
             .unwrap();
-            store.save_funding_quote(&job.id, &quote).unwrap();
+            store.save_fixture_quote(&job, &quote).unwrap();
             store
                 .finish_balance(&job.pool_id, &job.wallet_id, Some(U256::ONE))
                 .unwrap();
@@ -4111,7 +4086,7 @@ mod completion_tests {
                 &serde_json::json!({"request":{"amount":job.target,"recipient":job.recipient}}),
             )
             .unwrap();
-            store.save_funding_quote(&job.id, &quote).unwrap();
+            store.save_fixture_quote(&job, &quote).unwrap();
             let authority = ManagedFundingAuthority {
                 job_id: job.id.clone(),
                 auto_fund: true,
@@ -4169,7 +4144,7 @@ mod completion_tests {
             &serde_json::json!({"request":{"amount":"10","recipient":job.recipient}}),
         )
         .unwrap();
-        store.save_funding_quote(&job.id, &quote).unwrap();
+        store.save_fixture_quote(&job, &quote).unwrap();
         store
             .record_destination_readiness(&job.id, "10", "block", 1)
             .unwrap();
@@ -4192,7 +4167,7 @@ mod completion_tests {
             &serde_json::json!({"request":{"amount":"10","recipient":"another-wallet"}}),
         )
         .unwrap();
-        assert!(store.save_funding_quote(&job.id, &quote).is_err());
+        assert!(store.save_fixture_quote(&job, &quote).is_err());
         let recorded: bool = store
             .db
             .query_row(
@@ -4211,14 +4186,15 @@ mod completion_tests {
             &serde_json::json!({"request":{"amount":"10","recipient":job.recipient}}),
         )
         .unwrap();
-        store.save_funding_quote(&job.id, quote).unwrap();
+        store.save_fixture_quote(&job, quote).unwrap();
         store.refresh_unprepared_quote(&job.id).unwrap();
         assert!(
             store
-                .save_quote(&job.id, quote, None, Some(&job.operation_id))
+                .save_quote(&job.id, quote, "10", &job.operation_id)
                 .is_err()
         );
-        store.save_funding_quote(&job.id, quote).unwrap();
+        let successor = store.funding_job(&job.id).unwrap().unwrap();
+        store.save_fixture_quote(&successor, quote).unwrap();
         assert!(
             store
                 .refresh_unprepared_quote_for_operation(&job.id, &job.operation_id)
@@ -4226,7 +4202,7 @@ mod completion_tests {
         );
         assert!(
             store
-                .defer_unstarted_preparation_for_operation(&job.id, &job.operation_id)
+                .funding_quote_for_operation(&job.id, &job.operation_id)
                 .is_err()
         );
         assert!(
@@ -4240,12 +4216,12 @@ mod completion_tests {
                 .is_err()
         );
         store
-            .defer_funding_result(
+            .record_funding_observation_health(
                 &job.id,
-                Some(&job.operation_id),
+                &job.operation_id,
                 99999,
+                1,
                 Some("late old-operation error"),
-                false,
             )
             .unwrap();
         let current = store
@@ -4272,14 +4248,40 @@ mod completion_tests {
         assert!(unchanged.quoted && current.quoted);
         assert_eq!(current.next_poll, 0);
         assert!(current.last_error.is_none());
+
+        let before = store.db.total_changes();
+        store
+            .mark_funding_operation_timeout(&job.id, &job.operation_id)
+            .unwrap();
+        let tx = store.db.transaction().unwrap();
+        assert!(!health::broadcast_started(&tx, &job.operation_id, 100).unwrap());
+        tx.commit().unwrap();
+        assert_eq!(store.db.total_changes(), before);
+        assert!(!store.funding_job(&job.id).unwrap().unwrap().timed_out);
+
+        // Completion can precede the current owner's final health publication.
+        store
+            .mark_funding_operation_timeout(&job.id, &current.operation_id)
+            .unwrap();
+        store.db.execute("UPDATE funding_jobs SET state='COMPLETE', completion_outcome='SUCCESS', readiness_requirement='1' WHERE id=?1", [&job.id]).unwrap();
+        let before = store.db.total_changes();
+        store
+            .record_funding_observation_health(&job.id, &job.operation_id, 1, 1, None)
+            .unwrap();
+        assert_eq!(store.db.total_changes(), before);
+        assert!(store.funding_job(&job.id).unwrap().unwrap().timed_out);
+        store
+            .record_funding_observation_health(&job.id, &current.operation_id, 1, 1, None)
+            .unwrap();
+        assert!(!store.funding_job(&job.id).unwrap().unwrap().timed_out);
     }
 
     #[test]
     fn safe_closure_preserves_identity_and_does_not_dispatch_another_attempt() {
         let (_dir, mut store, job) = fixture();
         store
-            .save_funding_quote(
-                &job.id,
+            .save_fixture_quote(
+                &job,
                 &serde_json::to_vec(
                     &serde_json::json!({"request":{"amount":"10","recipient":job.recipient}}),
                 )
@@ -4296,7 +4298,11 @@ mod completion_tests {
             .unwrap();
         assert_eq!(current.operation_id, job.operation_id);
         assert!(current.quoted && !current.complete);
-        assert!(store.funding_quote(&job.id).is_ok());
+        assert!(
+            store
+                .funding_quote_for_operation(&job.id, &job.operation_id)
+                .is_ok()
+        );
         assert!(
             !store
                 .finish_funding_if_proven(&job.id, &job.operation_id)
@@ -4309,8 +4315,8 @@ mod completion_tests {
         use crate::rotation::near::SwapStatus;
         let (_dir, mut store, job) = fixture();
         store
-            .save_funding_quote(
-                &job.id,
+            .save_fixture_quote(
+                &job,
                 &serde_json::to_vec(
                     &serde_json::json!({"request":{"amount":"10","recipient":job.recipient}}),
                 )
@@ -4433,8 +4439,8 @@ mod completion_tests {
         use crate::rotation::near::SwapStatus;
         let (_dir, mut store, job) = fixture();
         store
-            .save_funding_quote(
-                &job.id,
+            .save_fixture_quote(
+                &job,
                 &serde_json::to_vec(
                     &serde_json::json!({"request":{"amount":"10","recipient":job.recipient}}),
                 )
@@ -4504,11 +4510,8 @@ mod completion_tests {
                     .unwrap()
                     .status_needed()
             );
-            let quote = serde_json::to_vec(
-                &serde_json::json!({"request":{"amount":"10","recipient":job.recipient}}),
-            )
-            .unwrap();
-            store.save_funding_quote(&job.id, &quote).unwrap();
+            let quote = crate::test_funding_quote::bound("10", &job.recipient, "submission");
+            store.save_fixture_quote(&job, &quote).unwrap();
             submit_source_for_status(&mut store, &job);
             store.disable_pool(&job.pool_name).unwrap();
             for (n, status) in [SwapStatus::Processing, SwapStatus::IncompleteDeposit]
@@ -4567,11 +4570,8 @@ mod completion_tests {
             for credit_first in [true, false] {
                 let (dir, mut store, job) = fixture();
                 let identity = store.id().to_owned();
-                let quote = serde_json::to_vec(
-                    &serde_json::json!({"request":{"amount":"10","recipient":job.recipient}}),
-                )
-                .unwrap();
-                store.save_funding_quote(&job.id, &quote).unwrap();
+                let quote = crate::test_funding_quote::bound("10", &job.recipient, "submission");
+                store.save_fixture_quote(&job, &quote).unwrap();
                 submit_source_for_status(&mut store, &job);
                 let bytes = store.prepared_bytes(&job.operation_id).unwrap();
                 store
@@ -4660,7 +4660,10 @@ mod completion_tests {
                 );
                 assert_eq!(store.operation(&job.operation_id).unwrap().attempts, 1);
                 assert_eq!(
-                    store.funding_quote(&job.id).unwrap().as_slice(),
+                    store
+                        .funding_quote_for_operation(&job.id, &job.operation_id)
+                        .unwrap()
+                        .as_slice(),
                     quote.as_slice()
                 );
                 assert_eq!(store.funding_jobs().unwrap().len(), 2);
@@ -4689,8 +4692,8 @@ mod completion_tests {
         let (dir, mut store, job) = fixture();
         let identity = store.id().to_owned();
         store
-            .save_funding_quote(
-                &job.id,
+            .save_fixture_quote(
+                &job,
                 &serde_json::to_vec(&serde_json::json!({
                     "request":{"amount":job.target,"recipient":job.recipient}
                 }))
@@ -4748,7 +4751,14 @@ mod completion_tests {
         let key = dir.path().join("key");
         drop(store);
         store = Store::open(&state, &key, &identity).unwrap();
-        assert!(!super::super::status(&state).unwrap().outgoing_pending);
+        assert!(
+            !super::super::status(
+                &state,
+                crate::rotation::store::ExpectedIdentity::MustMatch(&identity)
+            )
+            .unwrap()
+            .outgoing_pending
+        );
         store.require_preparation_available().unwrap();
         assert_eq!(
             store
@@ -4889,8 +4899,7 @@ mod completion_tests {
 
     fn expire_disclosed_source(store: &mut Store, old: &FundingJob) -> i64 {
         store
-            .save_funding_quote(
-                &old.id,
+            .save_fixture_quote(old,
                 &serde_json::to_vec(&serde_json::json!({
                     "request":{"amount":old.target,"recipient":old.recipient,"refundTo":crate::rotation::near::test_shielded_refund(&store.network().chain())},
                     "response":{}, "input":50, "deadline":1000, "deposit":"saved-deposit"
@@ -4980,12 +4989,9 @@ mod completion_tests {
             }
             let terms = store.quote_terms_snapshot(&job.id).unwrap();
             store
-                .save_funding_quote(
-                    &job.id,
-                    &serde_json::to_vec(&serde_json::json!({
-                        "request":{"amount":output,"recipient":job.recipient}
-                    }))
-                    .unwrap(),
+                .save_fixture_quote(
+                    &job,
+                    &crate::test_funding_quote::bound(output, &job.recipient, "submission"),
                 )
                 .unwrap();
             if stage != "before_acceptance" {
@@ -5169,8 +5175,8 @@ mod completion_tests {
         );
         assert!(
             store
-                .save_funding_quote(
-                    &job.id,
+                .save_fixture_quote(
+                    &job,
                     &serde_json::to_vec(&serde_json::json!({
                         "request":{"amount":"17","recipient":job.recipient}
                     }))
@@ -5219,12 +5225,9 @@ mod completion_tests {
         ] {
             let (_dir, mut store, job) = fixture();
             store
-                .save_funding_quote(
-                    &job.id,
-                    &serde_json::to_vec(
-                        &serde_json::json!({"request":{"amount":"10","recipient":job.recipient}}),
-                    )
-                    .unwrap(),
+                .save_fixture_quote(
+                    &job,
+                    &crate::test_funding_quote::bound("10", &job.recipient, "submission"),
                 )
                 .unwrap();
             if stage != "before_acceptance" {
@@ -5375,12 +5378,9 @@ mod completion_tests {
         let (dir, mut store, job) = fixture();
         let identity = store.id().to_owned();
         store
-            .save_funding_quote(
-                &job.id,
-                &serde_json::to_vec(
-                    &serde_json::json!({"request":{"amount":"10","recipient":job.recipient}}),
-                )
-                .unwrap(),
+            .save_fixture_quote(
+                &job,
+                &crate::test_funding_quote::bound("10", &job.recipient, "submission"),
             )
             .unwrap();
         submit_source_for_status(&mut store, &job);
@@ -5481,7 +5481,7 @@ mod completion_tests {
     fn rollover_preserves_the_only_authenticated_quote() -> Result<()> {
         let (_dir, mut store, job) = fixture();
         expire_disclosed_source(&mut store, &job);
-        let quote = store.funding_quote(&job.id)?;
+        let quote = store.funding_quote_for_operation(&job.id, &job.operation_id)?;
         store.db.execute(
             "UPDATE funding_recovery SET quote=x'00' WHERE operation_id=?1",
             [&job.operation_id],
@@ -5504,13 +5504,11 @@ mod completion_tests {
     #[test]
     fn exact_status_continues_while_a_sibling_quote_is_unreadable() -> Result<()> {
         let (_dir, mut store, old) = fixture();
-        let quote = serde_json::to_vec(&serde_json::json!({
-            "request": { "amount": old.target, "recipient": old.recipient }
-        }))?;
-        store.save_funding_quote(&old.id, &quote)?;
+        let quote = crate::test_funding_quote::bound(&old.target, &old.recipient, "submission");
+        store.save_fixture_quote(&old, &quote)?;
         store.refresh_unprepared_quote(&old.id)?;
         let current = store.funding_job(&old.id)?.unwrap();
-        store.save_funding_quote(&current.id, &quote)?;
+        store.save_fixture_quote(&current, &quote)?;
         submit_source_for_status(&mut store, &current);
         store.db.execute(
             "UPDATE funding_recovery SET quote=x'00',provider_success=1 WHERE operation_id=?1",
@@ -5709,6 +5707,11 @@ mod completion_tests {
 
     #[test]
     fn reconfirmed_failed_archive_resumes_status_and_credit_observation() -> Result<()> {
+        check_reconfirmed_failed_archive(false)?;
+        check_reconfirmed_failed_archive(true)
+    }
+
+    fn check_reconfirmed_failed_archive(stale_expiry: bool) -> Result<()> {
         use crate::rotation::near::SwapStatus;
 
         let (_dir, mut store, original) = fixture();
@@ -5739,9 +5742,16 @@ mod completion_tests {
         };
         assert!(store.retirement_eligible(&original.pool_id, &original.wallet_id)?);
         assert!(!observe_credit(&mut store)?);
-        store.confirm_spend(&original.operation_id)?;
-        assert!(observe_credit(&mut store)?);
+        if stale_expiry {
+            store.db.execute(
+                "UPDATE treasury_operations SET submission='CONFIRMED' WHERE id=?1",
+                [&original.operation_id],
+            )?;
+        } else {
+            store.confirm_spend(&original.operation_id)?;
+        }
         assert!(!store.retirement_eligible(&original.pool_id, &original.wallet_id)?);
+        assert!(observe_credit(&mut store)?);
         store.db.execute(
             "UPDATE pools SET name=X'FF' WHERE id=?1",
             [&original.pool_id],
@@ -5774,7 +5784,9 @@ mod completion_tests {
             let (dir, mut store, job) = fixture();
             let revision = expire_disclosed_source(&mut store, &job);
             let raw = store.prepared_bytes(&job.operation_id).unwrap();
-            let quote = store.funding_quote(&job.id).unwrap();
+            let quote = store
+                .funding_quote_for_operation(&job.id, &job.operation_id)
+                .unwrap();
             if before_replacement {
                 store
                     .record_provider_outcome(&job.id, &job.operation_id, &outcome, 2)
@@ -5944,8 +5956,7 @@ mod completion_tests {
     fn unsupported_saved_refund_receiver_creates_no_scan_demand() {
         let (_dir, mut store, job) = fixture();
         let transparent = "t1XVXWCvpMgBvUaed4XDqWtgQgJSu1Ghz7F";
-        store.save_funding_quote(
-            &job.id,
+        store.save_fixture_quote(&job,
             &serde_json::to_vec(&serde_json::json!({
                 "request":{"amount":job.target,"recipient":job.recipient,"refundTo":transparent},
                 "response":{}, "input":50, "deadline":1000, "deposit":"saved-deposit"
@@ -5989,7 +6000,7 @@ mod completion_tests {
             "request": {"amount":job.target,"recipient":job.recipient,"refundTo":PUBLIC_REFUND_UA},
             "response": {}, "input": 50, "deadline": 1000, "deposit": "saved-deposit"
         }))?;
-        store.save_funding_quote(&job.id, &quote)?;
+        store.save_fixture_quote(&job, &quote)?;
         submit_source_for_status(&mut store, &job);
         store.confirm_spend(&job.operation_id)?;
         store.record_provider_outcome(&job.id, &job.operation_id, &SwapStatus::Refunded, 4)?;
@@ -6071,7 +6082,12 @@ mod completion_tests {
                 .funding_facts(&job.id, &job.operation_id)?
                 .credit_needed()
         );
-        assert_eq!(store.funding_quote(&job.id)?.as_slice(), quote);
+        assert_eq!(
+            store
+                .funding_quote_for_operation(&job.id, &job.operation_id)?
+                .as_slice(),
+            quote
+        );
         Ok(())
     }
 
@@ -6084,7 +6100,7 @@ mod completion_tests {
             "request": {"amount":job.target,"recipient":job.recipient,"refundTo":PUBLIC_REFUND_UA},
             "response": {}, "input": 50, "deadline": 1000, "deposit": "saved-deposit"
         }))?;
-        store.save_funding_quote(&job.id, &quote)?;
+        store.save_fixture_quote(&job, &quote)?;
         submit_source_for_status(&mut store, &job);
         store.confirm_spend(&job.operation_id)?;
         store.db.execute(
@@ -6221,8 +6237,8 @@ mod completion_tests {
     fn never_disclosed_expired_original_can_complete_from_external_credit_without_status_polling() {
         let (_dir, mut store, job) = fixture();
         store
-            .save_funding_quote(
-                &job.id,
+            .save_fixture_quote(
+                &job,
                 &serde_json::to_vec(&serde_json::json!({
                     "request":{"amount":job.target,"recipient":job.recipient}
                 }))
@@ -6315,11 +6331,8 @@ mod completion_tests {
         use crate::rotation::near::SwapStatus;
         for expired in [false, true] {
             let (_dir, mut store, job) = fixture();
-            let quote = serde_json::to_vec(
-                &serde_json::json!({"request":{"amount":"10","recipient":job.recipient}}),
-            )
-            .unwrap();
-            store.save_funding_quote(&job.id, &quote).unwrap();
+            let quote = crate::test_funding_quote::bound("10", &job.recipient, "submission");
+            store.save_fixture_quote(&job, &quote).unwrap();
             submit_source_for_status(&mut store, &job);
             if expired {
                 let revision = store.snapshot().unwrap().0;
@@ -6398,12 +6411,9 @@ mod completion_tests {
     fn destination_guard_does_not_invent_missing_original_provenance() {
         let (_dir, mut store, job) = fixture();
         store
-            .save_funding_quote(
-                &job.id,
-                &serde_json::to_vec(
-                    &serde_json::json!({"request":{"amount":"10","recipient":job.recipient}}),
-                )
-                .unwrap(),
+            .save_fixture_quote(
+                &job,
+                &crate::test_funding_quote::bound("10", &job.recipient, "submission"),
             )
             .unwrap();
         submit_source_for_status(&mut store, &job);
@@ -6432,12 +6442,9 @@ mod completion_tests {
         for known_success in [false, true] {
             let (_dir, mut store, job) = fixture();
             store
-                .save_funding_quote(
-                    &job.id,
-                    &serde_json::to_vec(
-                        &serde_json::json!({"request":{"amount":"10","recipient":job.recipient}}),
-                    )
-                    .unwrap(),
+                .save_fixture_quote(
+                    &job,
+                    &crate::test_funding_quote::bound("10", &job.recipient, "submission"),
                 )
                 .unwrap();
             submit_source_for_status(&mut store, &job);
@@ -6481,7 +6488,7 @@ mod completion_tests {
                 &serde_json::json!({"request":{"amount":"10","recipient":job.recipient}}),
             )
             .unwrap();
-            store.save_funding_quote(&job.id, &quote).unwrap();
+            store.save_fixture_quote(&job, &quote).unwrap();
             store
                 .record_provider_outcome(&job.id, &job.operation_id, &outcome, 1)
                 .unwrap();
@@ -6511,7 +6518,7 @@ mod completion_tests {
                 "response":{}, "input":50, "deadline":1000
             }))
             .unwrap();
-            store.save_funding_quote(&job.id, &quote).unwrap();
+            store.save_fixture_quote(&job, &quote).unwrap();
             submit_source_for_status(&mut store, &job);
             if veto != "pending_source" {
                 store.confirm_spend(&job.operation_id).unwrap();
@@ -6593,7 +6600,11 @@ mod completion_tests {
                 let current = store.funding_job(&job.id).unwrap().unwrap();
                 assert_ne!(current.operation_id, job.operation_id);
                 assert!(!current.quoted && !current.complete);
-                assert!(store.funding_quote(&job.id).is_err());
+                assert!(
+                    store
+                        .funding_quote_for_operation(&current.id, &current.operation_id)
+                        .is_err()
+                );
                 assert!(
                     !store
                         .observe_funding_refund(&job.id, &job.operation_id, revision, true)
@@ -6646,11 +6657,8 @@ mod completion_tests {
                     .select_quote_terms(&job.id, &job.operation_id, &job.target, output)
                     .unwrap();
                 let terms = store.quote_terms_snapshot(&job.id).unwrap();
-                let quote = serde_json::to_vec(&serde_json::json!({
-                    "request":{"amount":output,"recipient":job.recipient}
-                }))
-                .unwrap();
-                store.save_funding_quote(&job.id, &quote).unwrap();
+                let quote = crate::test_funding_quote::bound(output, &job.recipient, "submission");
+                store.save_fixture_quote(&job, &quote).unwrap();
                 submit_source_for_status(&mut store, &job);
                 let raw = store.prepared_bytes(&job.operation_id).unwrap();
                 store.confirm_spend(&job.operation_id).unwrap();
@@ -6703,7 +6711,13 @@ mod completion_tests {
                     assert_eq!(current.target, job.target);
                     assert_eq!(current.accepted_output.as_deref(), Some(output));
                     assert_eq!(store.quote_terms_snapshot(&job.id).unwrap(), terms);
-                    assert_eq!(store.funding_quote(&job.id).unwrap().as_slice(), quote);
+                    assert_eq!(
+                        store
+                            .funding_quote_for_operation(&job.id, &job.operation_id)
+                            .unwrap()
+                            .as_slice(),
+                        quote
+                    );
                     assert_eq!(store.prepared_bytes(&job.operation_id).unwrap(), raw);
                     assert_eq!(
                         store.operation(&job.operation_id).unwrap().submission,
@@ -6745,12 +6759,9 @@ mod completion_tests {
         use crate::rotation::near::SwapStatus;
         let (_dir, mut store, job) = fixture();
         store
-            .save_funding_quote(
-                &job.id,
-                &serde_json::to_vec(
-                    &serde_json::json!({"request":{"amount":"10","recipient":job.recipient}}),
-                )
-                .unwrap(),
+            .save_fixture_quote(
+                &job,
+                &crate::test_funding_quote::bound("10", &job.recipient, "submission"),
             )
             .unwrap();
         submit_source_for_status(&mut store, &job);
@@ -6827,16 +6838,18 @@ mod recovery_classification_tests {
             Some("funding_quote_failed; forged"),
             Some("funding_attempt_closed; forged"),
         ] {
-            store.defer_funding(&unknown.id, 0, diagnostic, false)?;
+            store.record_funding_observation_health(
+                &unknown.id,
+                &unknown.operation_id,
+                0,
+                1,
+                diagnostic,
+            )?;
             let job = store.funding_job(&unknown.id)?.unwrap();
             let facts = store.funding_facts(&job.id, &job.operation_id)?;
             assert!(!can_recover_facts(&facts));
             assert!(!facts.archived && facts.preparation_accepted);
             assert!(store.close_unprepared_funding(&job.id).is_err());
-            assert_eq!(
-                store.funding_job(&job.id).unwrap().unwrap().operation_id,
-                job.operation_id
-            );
             assert_eq!(
                 store.funding_job(&job.id)?.unwrap().operation_id,
                 job.operation_id
@@ -7066,7 +7079,7 @@ mod quote_selection_tests {
                 "request": {"amount":"3500000", "recipient":job.recipient}
             }))
             .unwrap();
-            store.save_funding_quote(&job.id, &quote).unwrap();
+            store.save_fixture_quote(&job, &quote).unwrap();
             store.close_unprepared_funding(&job.id).unwrap();
             if attempt % 2 == 0 {
                 // Older archives lack the optional nondisclosure classification.
@@ -7320,7 +7333,7 @@ mod quote_selection_tests {
             "request":{"amount":"3000000","recipient":job.recipient}
         }))
         .unwrap();
-        store.save_funding_quote(&job.id, &quote).unwrap();
+        store.save_fixture_quote(&job, &quote).unwrap();
         assert!(
             store
                 .reselect_quote_terms(&job.id, &job.operation_id, "4000000", "4500000")
@@ -7342,7 +7355,7 @@ mod quote_selection_tests {
             "request":{"amount":"3000000","recipient":job.recipient}
         }))
         .unwrap();
-        store.save_funding_quote(&job.id, &quote).unwrap();
+        store.save_fixture_quote(&job, &quote).unwrap();
         store.refresh_unprepared_quote(&job.id).unwrap();
         assert!(
             store

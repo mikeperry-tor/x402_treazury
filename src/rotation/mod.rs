@@ -12,4 +12,5 @@ pub mod near;
 pub mod funding;
 
 #[cfg(test)]
+#[path = "../../tests/support/capacity.rs"]
 pub(crate) mod test_capacity;

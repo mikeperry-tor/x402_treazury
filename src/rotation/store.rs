@@ -9,7 +9,7 @@ pub mod direct_swap;
 #[cfg(test)]
 mod io_failure_tests;
 pub(crate) mod observation;
-mod preflight;
+pub(crate) mod preflight;
 #[cfg(test)]
 mod query_tests;
 mod refunds;
@@ -43,6 +43,7 @@ mod group_health;
 pub(crate) use group_health::{FundingService, HealthTrigger};
 mod expiry;
 pub mod funding;
+mod health;
 pub(crate) mod history;
 pub(crate) mod inventory;
 mod reporting;
@@ -55,6 +56,7 @@ pub(crate) mod scheduling;
 pub(crate) mod selection;
 use super::error::AdmissionError;
 use super::transaction::{OperationStatus, TransactionFacts};
+use crate::private_fs::sqlite::{self, ParentPolicy::*};
 use crate::{payment::signer::EvmSigner, private_fs::ExclusiveLock};
 use alloy_primitives::U256;
 use anyhow::{Context, Result, ensure};
@@ -62,7 +64,7 @@ use chacha20poly1305::{
     ChaCha20Poly1305, KeyInit, Nonce,
     aead::{Aead, Generate, Payload},
 };
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
@@ -73,11 +75,15 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 mod qualification;
-pub use qualification::qualification_state;
+pub use qualification::{qualification_state, qualification_state_owned};
 pub use reserve_replacement::ReserveRelease;
 
-const SCHEMA: &str = include_str!("store/schema.sql");
-#[derive(Serialize)]
+const SCHEMA: &str = concat!(
+    include_str!("store/schema.sql"),
+    include_str!("store/extensions.sql")
+);
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct Status {
     pub schema_version: u32,
     pub state_schema_version: u32,
@@ -130,11 +136,11 @@ impl SyncObservation {
                 .is_some_and(|(height, tip)| height >= tip)
     }
 }
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
 pub struct PoolBalances {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ironwood: Option<u64>,
-    pub orchard: Option<u64>,
-    pub sapling: Option<u64>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -150,7 +156,8 @@ impl SyncObservation {
         self.height.is_some() && self.height == self.observed_tip_height
     }
 }
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct PoolStatus {
     pub id: String,
     pub name: String,
@@ -169,7 +176,8 @@ pub struct PoolStatus {
     pub funding_degraded: bool,
     pub addresses: Vec<AddressStatus>,
 }
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct ReserveClaimStatus {
     pub slot: String,
     pub enabled: bool,
@@ -183,7 +191,8 @@ pub struct ReserveClaimStatus {
     /// Completed initial funding still occupies an uncredited reserve slot.
     pub blocked_funding_job_id: Option<String>,
 }
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct RetirementStatus {
     pub confirmed_amount: String,
     pub latest_amount: String,
@@ -196,7 +205,8 @@ pub struct RetirementStatus {
     pub disputed: Option<String>,
     pub recorded_at: i64,
 }
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct AddressStatus {
     pub id: String,
     pub address: String,
@@ -281,30 +291,6 @@ pub struct Store {
     key: Zeroizing<[u8; 32]>,
     id: String,
 }
-fn existing_private_path(path: &Path) -> Result<()> {
-    match crate::private_fs::open_file(path, false) {
-        Ok(_) => Ok(()),
-        Err(error)
-            if error
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            Ok(())
-        }
-        Err(error) => Err(error),
-    }
-}
-fn database_paths(dir: &Path) -> Result<()> {
-    for name in [
-        "state.sqlite",
-        "state.sqlite-wal",
-        "state.sqlite-shm",
-        "state.sqlite-journal",
-    ] {
-        existing_private_path(&dir.join(name))?;
-    }
-    Ok(())
-}
 fn private_file(path: &Path, create: bool) -> Result<File> {
     if create {
         crate::private_fs::create_file(path)
@@ -375,8 +361,10 @@ fn unseal(key: &[u8; 32], aad: &str, bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>>
     ))
 }
 fn read_key(path: &Path) -> Result<Zeroizing<[u8; 32]>> {
+    decode_key(crate::private_fs::open_file(path, false)?)
+}
+fn decode_key(mut file: File) -> Result<Zeroizing<[u8; 32]>> {
     use std::io::Read;
-    let mut file = crate::private_fs::open_file(path, false)?;
     let mut key = Zeroizing::new([0u8; 32]);
     file.read_exact(key.as_mut())?;
     let mut extra = [0u8; 1];
@@ -406,6 +394,79 @@ fn read_snapshot(
         )?,
     ))
 }
+// Probe names in an empty private directory on the destination filesystem.
+// Case folding and Unicode equivalence vary even between volumes on one host.
+fn check_new_key(dir: &Path, key: &Path) -> Result<(File, Option<File>)> {
+    let name = key.file_name().context("missing encryption key filename")?;
+    ensure!(
+        key.as_os_str()
+            .as_encoded_bytes()
+            .ends_with(name.as_encoded_bytes())
+            && !key.is_symlink(),
+        "key must be a new file"
+    );
+    let key = std::path::absolute(key)?;
+    let parent = key.parent().context("missing key parent")?;
+    let dir = std::path::absolute(dir)?;
+    let base = dir
+        .parent()
+        .context("missing state parent")?
+        .canonicalize()?;
+    let state_parent = crate::private_fs::sync_directory_handle(&base)?;
+    let state = dir.file_name().context("invalid state directory")?;
+    let probe = crate::private_fs::tempdir_in(&base)?;
+    private_file(&probe.path().join(state), true)?;
+    if parent.is_dir() {
+        let same_parent = parent.canonicalize()? == base;
+        ensure!(
+            !same_parent || !probe.path().join(name).try_exists()?,
+            "key cannot be the state directory"
+        );
+        let key_parent = crate::private_fs::sync_directory_handle(parent)?;
+        check_wallet_filename(parent, name)?;
+        Ok((state_parent, Some(key_parent)))
+    } else {
+        ensure!(
+            parent
+                .parent()
+                .context("missing external key directory")?
+                .canonicalize()?
+                == base
+                && probe
+                    .path()
+                    .join(parent.file_name().context("invalid key directory")?)
+                    .try_exists()?,
+            "create the external key directory before initialization"
+        );
+        check_wallet_filename(&base, name)?;
+        Ok((state_parent, None))
+    }
+}
+
+// Reserve these names even outside state. An empty external directory
+// may belong to a concurrent wallet or backup creator.
+fn check_wallet_filename(base: &Path, name: &std::ffi::OsStr) -> Result<()> {
+    let probe = crate::private_fs::tempdir_in(base)?;
+    private_file(&probe.path().join(name), true)?;
+    let databases = ["state.sqlite", "discovery-v1.sqlite", "registry.sqlite"];
+    let files = ["owner.lock", "backup.json", "backup.json.tmp"];
+    for reserved in files.into_iter().chain(databases) {
+        ensure!(
+            !probe.path().join(reserved).try_exists()?,
+            "choose a different encryption key name: reserved wallet or backup filename"
+        );
+    }
+    for db in databases {
+        for suffix in sqlite::SIDECARS {
+            ensure!(
+                !sqlite::sibling(&probe.path().join(db), suffix).try_exists()?,
+                "choose a different encryption key name: reserved SQLite sidecar"
+            );
+        }
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn create(dir: &Path, key_file: &Path, birthday: u32, snapshot: &[u8]) -> Result<Self> {
         Self::create_with_network(dir, key_file, birthday, snapshot, TreasuryNetwork::Mainnet)
@@ -420,7 +481,9 @@ impl Store {
         ensure!(!snapshot.is_empty(), "treasury snapshot cannot be empty");
         ensure!(!dir.exists(), "refusing to overwrite state directory");
         ensure!(!key_file.exists(), "refusing to overwrite encryption key");
+        let (state_parent, key_parent) = check_new_key(dir, key_file)?;
         crate::private_fs::create_dir(dir)?;
+        let state_directory = crate::private_fs::sync_directory_handle(dir)?;
         let owner = lock(dir)?;
         let mut key = Zeroizing::new([0u8; 32]);
         rand::fill(key.as_mut());
@@ -428,11 +491,9 @@ impl Store {
         use std::io::Write;
         file.write_all(key.as_ref())?;
         file.sync_all()?;
-        if let Some(parent) = key_file.parent().filter(|p| !p.as_os_str().is_empty()) {
-            File::open(parent)?.sync_all()?;
-        }
+        key_parent.as_ref().unwrap_or(&state_directory).sync_all()?;
         private_file(&dir.join("state.sqlite"), true)?.sync_all()?;
-        let mut db = Connection::open(dir.join("state.sqlite"))?;
+        let mut db = sqlite::open_exclusive(&dir.join("state.sqlite"), StrictPrivateDir, &owner)?;
         configure(&db)?;
         let id = Uuid::new_v4().to_string();
         let encrypted = seal(
@@ -451,18 +512,21 @@ impl Store {
         )?;
         tx.execute("INSERT INTO snapshots VALUES (1,?1)", [encrypted])?;
         tx.commit()?;
-        evidence::initialize_runtime(&db)?;
-        source_reconciliation::initialize(&db)?;
-        preparation::initialize(&db)?;
-        bootstrap_demand::initialize(&db)?;
-        scheduling::initialize(&db)?;
-        direct_swap::initialize(&db)?;
-        reserve_replacement::initialize(&db)?;
-        File::open(dir)?.sync_all()?;
-        if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
-            File::open(parent)?.sync_all()?;
-        }
-        Ok(Self {
+        let store = Self::initialize(db, owner, key, id, network)?;
+        state_directory.sync_all()?;
+        state_parent.sync_all()?;
+        Ok(store)
+    }
+
+    fn initialize(
+        db: Connection,
+        owner: ExclusiveLock,
+        key: Zeroizing<[u8; 32]>,
+        id: String,
+        network: TreasuryNetwork,
+    ) -> Result<Self> {
+        // Store field order keeps ownership through SQLite close on setup errors too.
+        let store = Self {
             funding_restriction: Default::default(),
             funding_permits: None,
             evidence_namespace: Uuid::new_v4(),
@@ -489,7 +553,11 @@ impl Store {
             key,
             id,
             network,
-        })
+        };
+        evidence::initialize_runtime(&store.db)?;
+        reserve_replacement::initialize(&store.db)?;
+        scheduling::initialize(&store.db)?;
+        Ok(store)
     }
     pub(crate) fn network(&self) -> TreasuryNetwork {
         self.network
@@ -507,72 +575,21 @@ impl Store {
         let owner =
             ExclusiveLock::acquire(private_file(&dir.join("owner.lock"), false)?, "treasury")
                 .context("state_in_use")?;
-        database_paths(dir)?;
-        private_file(&dir.join("state.sqlite"), false)?;
-        {
+        let (id, key) = {
             let preflight = preflight::snapshot(dir)?;
-            let version: u32 = preflight
-                .db
-                .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            let id = read_identity(&preflight.db, expected_network)?;
             ensure!(
-                version == 23,
-                "unsupported state schema; stopped-service conversion required"
+                id == expected_id,
+                "treasury ID does not match this wallet; use the treasury_id from `wallet status --state-dir PATH` (it is a UUID, not an account number)"
             );
-        }
-        let key = read_key(key_file)?;
-        let db = Connection::open_with_flags(
-            dir.join("state.sqlite"),
-            OpenFlags::SQLITE_OPEN_READ_WRITE,
-        )?;
-        let (id, version, network, account): (String, u32, String, u32) =
-            db.query_row("SELECT id,version,network,account FROM instance", [], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })?;
-        ensure!(
-            id == expected_id,
-            "treasury ID does not match this wallet; use the treasury_id from `wallet status --state-dir PATH` (it is a UUID, not an account number)"
-        );
-        ensure!(
-            version == 1 && network == expected_network.name() && account == 0,
-            "state identity/network/schema mismatch"
-        );
-        let mut store = Self {
-            funding_restriction: Default::default(),
-            funding_permits: None,
-            evidence_namespace: Uuid::new_v4(),
-            evidence_cache: Default::default(),
-            evidence_order: 0,
-            source_input_reconciliation: Some(Default::default()),
-            funding_conditions: Default::default(),
-            bootstrap_selection: None,
-            group_health: Default::default(),
-            refund_observations: Default::default(),
-            reserve_recovery_policies: Default::default(),
-            retirement_work: Default::default(),
-            #[cfg(test)]
-            inventory_failure: Default::default(),
-            group_gates: Default::default(),
-            treasury_changes: Default::default(),
-            funding_changes: Default::default(),
-            pending_bootstrap_demand: Default::default(),
-            active_insufficient_funds: Default::default(),
-            deferred_balance_refreshes: Default::default(),
-            direct_changes: Default::default(),
-            db,
-            _lock: std::sync::Arc::new(owner),
-            key,
-            id,
-            network: expected_network,
+            let key = read_key(key_file)?;
+            read_snapshot(&preflight.db, &key, &id, expected_network)?;
+            (id, key)
         };
-        store.snapshot()?;
-        configure(&store.db)?;
-        evidence::initialize_runtime(&store.db)?;
-        source_reconciliation::initialize(&store.db)?;
-        preparation::initialize(&store.db)?;
-        bootstrap_demand::initialize(&store.db)?;
-        scheduling::initialize(&store.db)?;
-        direct_swap::initialize(&store.db)?;
-        reserve_replacement::initialize(&store.db)?;
+        let db = sqlite::open_exclusive(&dir.join("state.sqlite"), StrictPrivateDir, &owner)?;
+        configure(&db)?;
+        db.execute_batch(include_str!("store/extensions.sql"))?;
+        let mut store = Self::initialize(db, owner, key, id, expected_network)?;
         if store.has_confirmed_source_for_reconciliation()? {
             store.record_source_input_reconciliation(None);
         }
@@ -607,7 +624,7 @@ impl Store {
         }
     }
     /// Commit encrypted wallet and its observation under the same revision CAS.
-    pub fn save_sync_status(
+    pub(crate) fn save_sync_status(
         &mut self,
         expected: i64,
         bytes: &[u8],
@@ -703,16 +720,7 @@ impl Store {
         Ok(revision)
     }
     pub fn set_sync_phase(&mut self, phase: SyncPhase) -> Result<()> {
-        let observation: Option<String> = self
-            .db
-            .query_row(
-                "SELECT observation FROM treasury_sync WHERE singleton=1",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(observation) = observation {
-            let mut observation: SyncObservation = serde_json::from_str(&observation)?;
+        if let Some(mut observation) = treasury_reads::sync_observation(&self.db)? {
             observation.phase = phase;
             self.db.execute(
                 "INSERT OR REPLACE INTO treasury_sync VALUES (1,?1)",
@@ -1162,25 +1170,85 @@ fn allocation_jobs(
     }
     Ok(jobs)
 }
-fn inspect_state<T>(dir: &Path, read: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-    directory(dir)?;
-    database_paths(dir)?;
-    let path = dir.join("state.sqlite");
-    private_file(&path, false)?;
-    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let tx = db.unchecked_transaction()?;
-    let result = read(&tx)?;
-    tx.commit()?;
-    Ok(result)
+#[derive(Clone, Copy)]
+pub enum ExpectedIdentity<'a> {
+    MustMatch(&'a str),
+    Unbound,
+}
+impl<'a> From<Option<&'a str>> for ExpectedIdentity<'a> {
+    fn from(value: Option<&'a str>) -> Self {
+        value.map_or(Self::Unbound, Self::MustMatch)
+    }
 }
 
-/// Runtime identity discovery reads no financial history and grants no spending
-/// authority. Opening the owner still authenticates the encrypted snapshot.
+/// Borrow the caller's transaction or the serialized runtime owner's connection.
+/// Verify identity before reading financial state.
+struct StoreSnapshot<'a> {
+    db: &'a Connection,
+    id: String,
+}
+impl<'a> StoreSnapshot<'a> {
+    fn verified(
+        db: &'a Connection,
+        network: TreasuryNetwork,
+        expected: ExpectedIdentity<'_>,
+    ) -> Result<Self> {
+        let id = read_identity(db, network)?;
+        if let ExpectedIdentity::MustMatch(expected) = expected {
+            ensure!(id == expected, "state identity mismatch");
+        }
+        Ok(Self { db, id })
+    }
+    fn open<T>(
+        dir: &Path,
+        expected: ExpectedIdentity<'_>,
+        read: impl FnOnce(StoreSnapshot<'_>) -> Result<T>,
+    ) -> Result<T> {
+        Self::open_on(dir, TreasuryNetwork::Mainnet, expected, read)
+    }
+    fn open_on<T>(
+        dir: &Path,
+        network: TreasuryNetwork,
+        expected: ExpectedIdentity<'_>,
+        read: impl FnOnce(StoreSnapshot<'_>) -> Result<T>,
+    ) -> Result<T> {
+        directory(dir)?;
+        sqlite::inspect(
+            &dir.join("state.sqlite"),
+            StrictPrivateDir,
+            &dir.join("owner.lock"),
+            |db| read(StoreSnapshot::verified(db, network, expected)?),
+        )
+    }
+    fn open_owned<T>(
+        dir: &Path,
+        _owner: &ExclusiveLock,
+        expected: ExpectedIdentity<'_>,
+        read: impl FnOnce(StoreSnapshot<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let snapshot = preflight::snapshot(dir)?;
+        read(StoreSnapshot::verified(
+            &snapshot.db,
+            TreasuryNetwork::Mainnet,
+            expected,
+        )?)
+    }
+    fn status(self) -> Result<Status> {
+        read_status_with_identity(self.db, self.id)
+    }
+}
+
 pub fn treasury_id(dir: &Path) -> Result<String> {
-    inspect_state(dir, read_runtime_identity)
+    treasury_id_on(dir, TreasuryNetwork::Mainnet)
 }
 
-fn read_runtime_identity(db: &Connection) -> Result<String> {
+pub(crate) fn treasury_id_on(dir: &Path, network: TreasuryNetwork) -> Result<String> {
+    StoreSnapshot::open_on(dir, network, ExpectedIdentity::Unbound, |snapshot| {
+        Ok(snapshot.id)
+    })
+}
+
+fn read_identity(db: &Connection, expected_network: TreasuryNetwork) -> Result<String> {
     let schema: u32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     ensure!(
         schema == 23,
@@ -1194,7 +1262,7 @@ fn read_runtime_identity(db: &Connection) -> Result<String> {
     let network: String = row.get(2)?;
     let account: u32 = row.get(3)?;
     ensure!(
-        version == 1 && network == "mainnet" && account == 0,
+        version == 1 && network == expected_network.name() && account == 0,
         "state identity/network/schema mismatch"
     );
     ensure!(!Uuid::parse_str(&id)?.is_nil(), "invalid state identity");
@@ -1204,56 +1272,47 @@ fn read_runtime_identity(db: &Connection) -> Result<String> {
 
 /// Identity and managed profile bindings from one coherent read transaction.
 /// Pool names remain reserved even when their financial reports cannot decode.
-pub fn static_ownership(dir: &Path) -> Result<(String, Vec<String>)> {
-    inspect_state(dir, |db| {
-        let id = read_runtime_identity(db)?;
-        let names = db
+pub fn static_ownership(dir: &Path, expected: ExpectedIdentity<'_>) -> Result<Vec<String>> {
+    StoreSnapshot::open(dir, expected, |snapshot| {
+        Ok(snapshot
+            .db
             .prepare("SELECT name FROM pools ORDER BY name")?
             .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<Vec<String>>>()?;
-        Ok((id, names))
+            .collect::<rusqlite::Result<Vec<String>>>()?)
     })
 }
 
-/// Public saved metadata and identity assertion from one read-only snapshot.
-/// This neither authenticates the encrypted wallet nor acquires its owner.
-pub(crate) fn preview_status(dir: &Path, expected_id: Option<&str>) -> Result<Status> {
-    inspect_state(dir, |db| {
-        let id = read_runtime_identity(db)?;
-        ensure!(
-            expected_id.is_none_or(|expected| expected == id),
-            "state identity mismatch"
-        );
-        read_status(db)
-    })
+pub fn status(dir: &Path, expected: ExpectedIdentity<'_>) -> Result<Status> {
+    StoreSnapshot::open(dir, expected, |s| s.status())
 }
-
-pub fn status(dir: &Path) -> Result<Status> {
-    inspect_state(dir, read_status)
+pub fn status_owned(
+    dir: &Path,
+    owner: &ExclusiveLock,
+    expected: ExpectedIdentity<'_>,
+) -> Result<Status> {
+    StoreSnapshot::open_owned(dir, owner, expected, |s| s.status())
 }
-/// Authenticate one committed wallet snapshot without acquiring treasury ownership.
+/// Authenticate one committed wallet snapshot without opening a writable Store.
 pub(crate) fn inspect_wallet_snapshot(
     dir: &Path,
     key_file: &Path,
     expected_id: Option<&str>,
-) -> Result<(Status, Zeroizing<Vec<u8>>)> {
-    let key = read_key(key_file)?;
-    inspect_state(dir, |db| {
-        let status = read_status(db)?;
-        ensure!(
-            expected_id.is_none_or(|id| id == status.treasury_id),
-            "state identity mismatch"
-        );
-        let (network, account): (String, u32) =
-            db.query_row("SELECT network,account FROM instance", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })?;
-        ensure!(
-            network == TreasuryNetwork::Mainnet.name() && account == 0,
-            "state identity/network/schema mismatch"
-        );
-        let (_, bytes) = read_snapshot(db, &key, &status.treasury_id, TreasuryNetwork::Mainnet)?;
-        Ok((status, bytes))
+) -> Result<Option<(Status, Zeroizing<Vec<u8>>)>> {
+    let key = match crate::private_fs::open_file(key_file, false) {
+        Ok(file) => decode_key(file)?,
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    StoreSnapshot::open(dir, expected_id.into(), |StoreSnapshot { db, id }| {
+        let status = read_status_with_identity(db, id.clone())?;
+        let (_, bytes) = read_snapshot(db, &key, &id, TreasuryNetwork::Mainnet)?;
+        Ok(Some((status, bytes)))
     })
 }
 /// A single authenticated committed SDK snapshot, without financial-history decoding.
@@ -1271,43 +1330,39 @@ pub(crate) fn inspect_note_snapshot(
     expected_id: Option<&str>,
 ) -> Result<InspectedWalletSnapshot> {
     let key = read_key(key_file)?;
-    inspect_state(dir, |db| {
-        let treasury_id = read_runtime_identity(db)?;
-        ensure!(
-            expected_id.is_none_or(|expected| expected == treasury_id),
-            "state identity mismatch"
-        );
-        let (revision, bytes) = read_snapshot(db, &key, &treasury_id, TreasuryNetwork::Mainnet)?;
-        Ok(InspectedWalletSnapshot {
-            treasury_id,
-            revision,
-            bytes,
-        })
-    })
+    StoreSnapshot::open(
+        dir,
+        expected_id.into(),
+        |StoreSnapshot {
+             db,
+             id: treasury_id,
+         }| {
+            let (revision, bytes) =
+                read_snapshot(db, &key, &treasury_id, TreasuryNetwork::Mainnet)?;
+            Ok(InspectedWalletSnapshot {
+                treasury_id,
+                revision,
+                bytes,
+            })
+        },
+    )
 }
 
-fn read_status(db: &Connection) -> Result<Status> {
-    let version: u32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    ensure!(
-        version == 23,
-        "unsupported state schema; stopped-service conversion required"
-    );
-    let (id, birthday, instance_version): (String, u32, u32) =
-        db.query_row("SELECT id,birthday,version FROM instance", [], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })?;
-    ensure!(instance_version == 1, "unsupported state schema");
-    let revision = db.query_row("SELECT MAX(revision) FROM snapshots", [], |r| r.get(0))?;
+#[cfg(test)]
+fn read_status(db: &Connection, expected_network: TreasuryNetwork) -> Result<Status> {
+    let id = read_identity(db, expected_network)?;
+    read_status_with_identity(db, id)
+}
+
+fn read_status_with_identity(db: &Connection, id: String) -> Result<Status> {
+    let version = 23;
+    let (birthday, revision) = db.query_row(
+        "SELECT birthday, (SELECT MAX(revision) FROM snapshots) FROM instance WHERE id=?1",
+        [&id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
     let mut pools = reporting::read_pools(db)?;
-    let sync: Option<SyncObservation> = db
-        .query_row(
-            "SELECT observation FROM treasury_sync WHERE singleton=1",
-            [],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()?
-        .map(|s| serde_json::from_str(&s))
-        .transpose()?;
+    let sync = treasury_reads::sync_observation(db)?;
     let outgoing_pending = preparation::outgoing_pending(db)?;
     let sync_complete = sync.as_ref().is_some_and(|observation| {
         observation.phase == SyncPhase::Ready && observation.snapshot_revision == revision
@@ -1691,8 +1746,6 @@ impl Store {
         Ok(super::base::ChainQuery {
             wallets,
             pending,
-            // Legacy pool anchors remain audit data. Verification is wallet scoped.
-            anchor: None,
             captures,
         })
     }
@@ -1704,34 +1757,6 @@ impl Store {
             && self.funding_permits.is_none()
     }
 
-    /// Chain-only reconciliation. Never admits a payment or promotes a payer.
-    pub fn reconcile_pool(&mut self, pool: &str, view: super::base::ChainView) -> Result<()> {
-        let retirement_allowed = self.automatic_retirement_allowed();
-        let (view, incompatible) = self.prepare_scoped_evidence(view, false, retirement_allowed)?;
-        let tx = rusqlite::Transaction::new_unchecked(
-            &self.db,
-            rusqlite::TransactionBehavior::Immediate,
-        )?;
-        let depleted = apply_chain_view(
-            &tx,
-            pool,
-            &view,
-            self,
-            true,
-            ScopedBalance::Available,
-            retirement_allowed.then_some(&incompatible),
-        )?;
-        commit_chain_view(tx, pool, &view, &depleted, &mut self.retirement_work)?;
-        for wallet in &depleted.restored_payers {
-            self.note_restored_payer(pool, wallet);
-        }
-        self.note_refill_balance_change(
-            pool,
-            depleted.reserve_became_ready,
-            depleted.refill_balance_changed,
-        );
-        Ok(())
-    }
     /// Capture a bounded explicit wallet or authorization page. Historical work
     /// carries no unrelated balance inventory or pool-wide chain dependency.
     pub(crate) fn scoped_chain_query(
@@ -1779,12 +1804,11 @@ impl Store {
         Ok(super::base::ChainQuery {
             wallets,
             pending,
-            anchor: None,
             captures,
         })
     }
 
-    pub(crate) fn publish_scoped_evidence(
+    pub fn publish_scoped_evidence(
         &mut self,
         pool: &str,
         view: super::base::ChainView,
@@ -1822,7 +1846,6 @@ impl Store {
             pool,
             &view,
             self,
-            false,
             balance_mode,
             retirement_allowed.then_some(&incompatible),
         )?;
@@ -1887,6 +1910,7 @@ impl Store {
         }
         Ok(address.map(|a| a.to_string()))
     }
+    #[cfg(test)]
     pub(crate) fn payment_candidate(
         &self,
         pool: &str,
@@ -1908,33 +1932,6 @@ impl Store {
                 },
             )
             .map_err(Into::into)
-    }
-    #[cfg(test)]
-    pub(crate) fn admit_for(
-        &mut self,
-        pool: &str,
-        cost: U256,
-        requirements_hash: &str,
-        view: super::base::ChainView,
-        expected: Option<&super::manager::PaymentCandidateHandle>,
-    ) -> Result<PreparedPayment> {
-        self.prepare_payment(pool, cost, requirements_hash, view, expected)
-    }
-    #[cfg(test)]
-    pub(crate) fn prepare_payment(
-        &mut self,
-        pool: &str,
-        cost: U256,
-        requirements_hash: &str,
-        view: super::base::ChainView,
-        expected: Option<&super::manager::PaymentCandidateHandle>,
-    ) -> Result<PreparedPayment> {
-        let _ = view;
-        let expected = match expected {
-            Some(value) => value.clone(),
-            None => self.payment_candidate(pool)?,
-        };
-        self.prepare_advisory_payment(pool, cost, requirements_hash, &expected)
     }
     pub(crate) fn prepare_advisory_payment(
         &self,
@@ -2019,8 +2016,10 @@ impl Store {
             // The separate qualification journal claims this case before the
             // financial commit can dispatch. A crash between databases keeps
             // the case charged, never grants permission to retry it.
-            let qualification_deadline =
-                context.record(&qualification::payment_evidence(&tx, &admission.id)?)?;
+            let qualification_deadline = context.record(&qualification::payment_evidence(
+                StoreSnapshot::verified(&tx, self.network, ExpectedIdentity::MustMatch(&self.id))?,
+                &admission.id,
+            )?)?;
             let clock = super::base::now()?;
             ensure!(
                 clock < auth.valid_before && clock < u64::try_from(qualification_deadline)?,
@@ -2050,6 +2049,16 @@ fn sql_u64(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {
         )
     })
 }
+
+// Preserve raw journals for reconciliation. Only current disposition queries
+// mask an expiry after confirmation, including on read-only schema 23.
+const EFFECTIVE_EXPIRY: &str = "(SELECT e.id,e.revision FROM expired_operations e
+    WHERE NOT EXISTS (SELECT 1 FROM treasury_operations t
+                      WHERE t.id=e.id AND t.submission='CONFIRMED'))";
+// Superseded attempts still need polling after a later confirmation, even
+// before reconciliation moves the original expiry into history.
+const EXPIRY_EVIDENCE: &str = "(SELECT id FROM expired_operations
+    UNION ALL SELECT id FROM source_disposition_history WHERE submission='EXPIRED')";
 
 /// Conservative read-only disclosure projection. Invalid local sequencing data
 /// can withhold first-send authority, but cannot veto canonical observation.
@@ -2106,7 +2115,7 @@ impl Store {
     fn decoded_operation_facts(&self, id: &str, saved: &str) -> Result<TransactionFacts> {
         let transaction = self.signed_source(id)?;
         let mut facts: serde_json::Value =
-            serde_json::from_str(saved).context(scheduling::FundingDecodeFailure)?;
+            crate::strict_json::from_str(saved).context(scheduling::FundingDecodeFailure)?;
         let fields = facts
             .as_object_mut()
             .context("operation facts must be an object")
@@ -2116,7 +2125,7 @@ impl Store {
             "expiry_height".into(),
             u32::from(transaction.expiry_height()).into(),
         );
-        serde_json::from_value(facts).context(scheduling::FundingDecodeFailure)
+        crate::config_io::decode_json(&facts).context(scheduling::FundingDecodeFailure)
     }
 
     pub(crate) fn operation_facts(
@@ -2138,7 +2147,7 @@ impl Store {
 
     pub(crate) fn source_observation(&self, id: &str) -> Result<Option<(String, i64)>> {
         Ok(self.db.query_row(
-            "SELECT submission,attempts,EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=o.id) FROM treasury_operations o WHERE id=?1",
+            &format!("SELECT submission,attempts,EXISTS(SELECT 1 FROM {EFFECTIVE_EXPIRY} e WHERE e.id=o.id) FROM treasury_operations o WHERE id=?1"),
             [id],
             |row| observation_disclosure(row, 0, 1, true, row.get(2)?),
         ).optional()?.map(|(submission, attempts)| {
@@ -2147,6 +2156,12 @@ impl Store {
     }
 
     pub(crate) fn advisory_source_deadline(&self, id: &str) -> Result<Option<u64>> {
+        match self.managed_source_quote(id) {
+            Ok(Some(quote)) => return Ok(Some(quote.deadline)),
+            Err(error) if scheduling::is_local_funding_error(&error) => return Ok(None),
+            Err(error) => return Err(error),
+            Ok(None) => {}
+        }
         let saved: Option<String> = self
             .db
             .query_row(
@@ -2156,7 +2171,7 @@ impl Store {
             )
             .optional()?;
         Ok(saved
-            .and_then(|saved| serde_json::from_str::<serde_json::Value>(&saved).ok())
+            .and_then(|saved| crate::strict_json::from_str::<serde_json::Value>(&saved).ok())
             .and_then(|facts| facts["deadline"].as_u64()))
     }
 
@@ -2172,7 +2187,7 @@ impl Store {
     #[cfg(test)]
     pub(crate) fn observation_operation(&self, id: &str) -> Result<OperationStatus> {
         let (facts, (submission, attempts)) = self.db.query_row(
-            "SELECT facts,submission,attempts,EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=o.id) FROM treasury_operations o WHERE id=?1",
+            &format!("SELECT facts,submission,attempts,EXISTS(SELECT 1 FROM {EFFECTIVE_EXPIRY} e WHERE e.id=o.id) FROM treasury_operations o WHERE id=?1"),
             [id], |row| Ok((row.get::<_,String>(0)?, observation_disclosure(row,1,2,true,row.get(3)?)?)),
         ).optional()?.context("operation metadata missing")?;
         Ok(OperationStatus {
@@ -2184,10 +2199,15 @@ impl Store {
     }
 
     pub fn operation(&self, id: &str) -> Result<OperationStatus> {
-        let (facts, submission, attempts): (String, String, i64) = self.db.query_row(
-            "SELECT facts,CASE WHEN EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=o.id) THEN 'EXPIRED' ELSE submission END,attempts FROM treasury_operations o WHERE id=?1",
-            [id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
-        ).optional()?.context("operation metadata missing")?;
+        let (facts, submission, attempts, expired): (String, String, i64, bool) = self
+            .db
+            .query_row(
+                &format!("SELECT facts,submission,attempts,EXISTS(SELECT 1 FROM {EFFECTIVE_EXPIRY} e WHERE e.id=o.id) FROM treasury_operations o WHERE id=?1"),
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?
+            .context("operation metadata missing")?;
         ensure!(attempts >= 0, "invalid source disclosure count");
         ensure!(
             matches!(
@@ -2201,6 +2221,11 @@ impl Store {
             ),
             "invalid source disclosure status"
         );
+        let submission = if expired {
+            "EXPIRED".into()
+        } else {
+            submission
+        };
         Ok(OperationStatus {
             operation_id: id.to_owned(),
             facts: self.decoded_operation_facts(id, &facts)?,
@@ -2265,7 +2290,7 @@ impl Store {
             retry || !self.source_previously_closed(id)?,
             "explicit_rebroadcast_required"
         );
-        self.bind_direct_source_deadline(id, &mut operation.facts, operation.attempts == 0)?;
+        self.bind_source_deadline(id, &mut operation.facts, operation.attempts == 0)?;
         operation
             .facts
             .require_protocol_validity(|| Ok(now), height)?;
@@ -2318,7 +2343,7 @@ impl Store {
             .context("attempt overflow")?;
         let tx = self.db.transaction()?;
         tx.execute("UPDATE treasury_operations SET submission='BROADCAST_REQUESTED',attempts=?1 WHERE id=?2", params![attempt,id])?;
-        let managed = tx.execute("INSERT INTO funding_health(job_id,started_at) SELECT job_id,?2 FROM funding_progress WHERE operation_id=?1 ON CONFLICT(job_id) DO UPDATE SET started_at=COALESCE(started_at,excluded.started_at)",params![id,i64::try_from(now)?])? != 0;
+        let managed = health::broadcast_started(&tx, id, now)?;
         tx.commit()?;
         if managed && attempt == 1 {
             self.funding_changes.notify_one();
@@ -2382,29 +2407,12 @@ fn apply_chain_view(
     pool: &str,
     view: &super::base::ChainView,
     store: &Store,
-    complete: bool,
     balance_mode: ScopedBalance,
     retirement: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<ChainPublication> {
     validate_chain_balances(tx, pool, view, store.evidence_namespace)?;
     apply_chain_resolutions(tx, pool, view, store.evidence_namespace)?;
-    let rows: Vec<(String, String, String)> = if complete {
-        tx.prepare("SELECT id,role,target FROM wallets WHERE pool_id=?1 ORDER BY sequence")?
-            .query_map([pool], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-            .collect::<rusqlite::Result<_>>()?
-    } else {
-        view.balances
-            .keys()
-            .map(|wallet| {
-                tx.query_row(
-                    "SELECT id,role,target FROM wallets WHERE pool_id=?1 AND id=?2",
-                    params![pool, wallet],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-            })
-            .collect::<rusqlite::Result<_>>()?
-    };
-    publish_chain_balances(tx, pool, view, store, balance_mode, retirement, &rows)
+    publish_chain_balances(tx, pool, view, store, balance_mode, retirement)
 }
 
 fn validate_chain_balances(
@@ -2413,30 +2421,13 @@ fn validate_chain_balances(
     view: &super::base::ChainView,
     namespace: Uuid,
 ) -> Result<()> {
-    #[cfg(not(test))]
     ensure!(
-        view.observations.len() == view.balances.len()
-            && view.balance_certificates.len() == view.balances.len()
-            && view.resolution_certificates.len() == view.resolutions.len(),
+        view.resolution_certificates.len() == view.resolutions.len(),
         "missing verified evidence certificates"
     );
-    if !view.observations.is_empty() {
-        ensure!(
-            view.observations.len() == view.balances.len()
-                && view.balance_certificates.len() == view.observations.len(),
-            "missing verified balance certificates"
-        );
-    }
-    for (wallet, observation) in &view.observations {
-        observation.validate()?;
-        let certificate = view
-            .balance_certificates
-            .get(wallet)
-            .context("missing verified balance certificate")?;
-        ensure!(
-            certificate.observation() == observation,
-            "balance_certificate_binding_mismatch"
-        );
+    view.validate_balance_bindings()?;
+    for (wallet, certificate) in &view.balance_certificates {
+        let observation = certificate.observation();
         evidence::check_balance(tx, namespace, certificate)?;
         let address: String = tx.query_row(
             "SELECT address FROM wallets WHERE id=?1 AND pool_id=?2",
@@ -2444,10 +2435,8 @@ fn validate_chain_balances(
             |row| row.get(0),
         )?;
         ensure!(
-            observation.wallet == *wallet
-                && observation.address.parse::<alloy_primitives::Address>()?
-                    == address.parse::<alloy_primitives::Address>()?
-                && view.balances.get(wallet) == Some(&observation.available()),
+            observation.address.parse::<alloy_primitives::Address>()?
+                == address.parse::<alloy_primitives::Address>()?,
             super::base::evidence::EvidenceFailure::ScopeMismatch
         );
     }
@@ -2485,19 +2474,17 @@ fn apply_chain_resolutions(
             super::base::AuthorizationOutcome::Used => "USED",
             super::base::AuthorizationOutcome::ExpiredUnused => "EXPIRED_UNUSED",
         };
-        let support = view
+        let certificate = view
             .resolution_certificates
             .get(id)
-            .map(|certificate| {
-                ensure!(
-                    certificate.anchor() == anchor
-                        && certificate.outcome() == &resolution.outcome
-                        && certificate.block_time() == resolution.block_time,
-                    "resolution_certificate_binding_mismatch"
-                );
-                evidence::check_resolution(tx, namespace, certificate)
-            })
-            .transpose()?;
+            .context("missing verified resolution certificate")?;
+        ensure!(
+            certificate.anchor() == anchor
+                && certificate.outcome() == &resolution.outcome
+                && certificate.block_time() == resolution.block_time,
+            "resolution_certificate_binding_mismatch"
+        );
+        let support = evidence::check_resolution(tx, namespace, certificate)?;
         let changed = tx.execute("UPDATE payment_attempts SET state='RESOLVED' WHERE id=?1 AND pool_id=?2 AND state='POSSIBLY_SUBMITTED'",params![id,pool])?;
         if changed == 1 {
             let wallet: String = tx.query_row(
@@ -2507,9 +2494,7 @@ fn apply_chain_resolutions(
             )?;
             tx.execute("INSERT INTO payment_resolutions(attempt_id,outcome,height,hash,block_time,support) VALUES(?1,?2,?3,?4,?5,?6)",
                 params![id,outcome,i64::try_from(anchor.height)?,anchor.hash,i64::try_from(resolution.block_time)?,support])?;
-            if support.is_some() {
-                evidence::advance_checkpoint(tx, &wallet, anchor, outcome == "USED")?;
-            }
+            evidence::advance_checkpoint(tx, &wallet, anchor, outcome == "USED")?;
         }
     }
     Ok(())
@@ -2522,123 +2507,75 @@ fn publish_chain_balances(
     store: &Store,
     balance_mode: ScopedBalance,
     retirement: Option<&std::collections::BTreeSet<String>>,
-    rows: &[(String, String, String)],
 ) -> Result<ChainPublication> {
     let mut depleted = ChainPublication::default();
     let track_restoration = store.has_group_health_incident(pool);
-    for (id, role, _target) in rows {
-        let Some(balance) = view.balances.get(id) else {
-            ensure!(role == "RETIRED", "incomplete Base view");
-            continue;
-        };
-        let observation = view.observations.get(id);
+    for (id, balance) in &view.balances {
+        let observation = view.balance_certificates[id].observation();
         let advisory = match balance_mode {
             ScopedBalance::Available => *balance,
-            ScopedBalance::Latest => observation.map_or(*balance, |obs| obs.latest.amount),
+            ScopedBalance::Latest => observation.latest.amount,
         };
-        let previous = tx.query_row("SELECT balance FROM wallets WHERE id=?1", [id], |row| {
-            balances::advisory_balance(row, 0)
-        })?;
+        let (role, previous) = tx.query_row(
+            "SELECT role,balance FROM wallets WHERE pool_id=?1 AND id=?2",
+            params![pool, id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    balances::advisory_balance(row, 1)?,
+                ))
+            },
+        )?;
         depleted.refill_balance_changed |=
             matches!(role.as_str(), "ACTIVE" | "READY") && previous != Some(advisory);
-        if track_restoration && balances::positive_capacity_restored(role, previous, advisory) {
+        if track_restoration && balances::positive_capacity_restored(&role, previous, advisory) {
             depleted.restored_payers.push(id.clone());
         }
         if advisory == U256::ZERO && previous.is_some_and(|value| value > U256::ZERO) {
             depleted.depleted.push(id.clone());
         }
-        store.write_chain_balance(
+        store.write_chain_balance(tx, id, advisory, &observation.confirmed.anchor)?;
+        let support =
+            evidence::check_balance(tx, store.evidence_namespace, &view.balance_certificates[id])?;
+        if funding::publish_observed_credit(
             tx,
             id,
-            advisory,
-            observation.map_or(&view.anchor, |observation| &observation.confirmed.anchor),
-        )?;
-        if let Some(certificate) = view.balance_certificates.get(id) {
-            let support = evidence::check_balance(tx, store.evidence_namespace, certificate)?;
-            if funding::publish_observed_credit(
-                tx,
-                id,
-                support.observation.available(),
-                &store.funding_changes,
-            )? {
-                depleted.refill_balance_changed = true;
-                let address: Option<String> = tx
-                    .query_row("SELECT address FROM wallets WHERE id=?1", [id], |row| {
-                        Ok(row.get_ref(0)?.as_str().ok().map(str::to_owned))
-                    })
-                    .optional()?
-                    .flatten();
-                if store.usable_managed_signer(pool, id, address.as_deref())? {
-                    depleted.reserve_became_ready = true;
-                }
-            }
-            if let Some(incompatible) = retirement
-                && !incompatible.contains(id)
-                && capacity::retire_with_verified_delivery(
-                    tx,
-                    pool,
-                    id,
-                    &support,
-                    super::base::now()?,
-                    || store.wallet_retirement_delivery_pending(id),
-                )?
-            {
-                let tolerance: String = tx.query_row(
-                    "SELECT retirement_tolerance FROM pools WHERE id=?1",
-                    [pool],
-                    |r| r.get(0),
-                )?;
-                depleted.retired_remainders.push((
-                    id.clone(),
-                    support.observation.confirmed.amount,
-                    support.observation.latest.amount,
-                    amount(&tolerance)?,
-                ));
+            support.observation.available(),
+            &store.funding_changes,
+        )? {
+            depleted.refill_balance_changed = true;
+            let address: Option<String> = tx
+                .query_row("SELECT address FROM wallets WHERE id=?1", [id], |row| {
+                    Ok(row.get_ref(0)?.as_str().ok().map(str::to_owned))
+                })
+                .optional()?
+                .flatten();
+            if store.usable_managed_signer(pool, id, address.as_deref())? {
+                depleted.reserve_became_ready = true;
             }
         }
-        #[cfg(test)]
-        if view.balance_certificates.is_empty()
-            && role == "ALLOCATED"
-            && *balance >= amount(_target)?
-        {
-            // Legacy unsigned unit views exercise role mechanics only. Production
-            // reaches readiness exclusively through the verified branch above.
-            let address: String =
-                tx.query_row("SELECT address FROM wallets WHERE id=?1", [id], |r| {
-                    r.get(0)
-                })?;
-            let point = super::base::evidence::BalancePoint {
-                anchor: super::base::Anchor {
-                    height: view.anchor.height,
-                    hash: format!("0x{:064x}", view.anchor.height),
-                },
-                amount: *balance,
-            };
-            let support = evidence::BalanceSupport {
-                checkpoint: None,
-                observation: super::base::evidence::BalanceObservation {
-                    wallet: id.clone(),
-                    address,
-                    network: "eip155:8453".into(),
-                    asset: crate::payment::USDC.into(),
-                    endpoint: "a".repeat(64),
-                    confirmed: point.clone(),
-                    latest: super::base::evidence::BalancePoint {
-                        anchor: super::base::Anchor {
-                            height: view.anchor.height + 1,
-                            hash: format!("0x{:064x}", view.anchor.height + 1),
-                        },
-                        amount: point.amount,
-                    },
-                    confirmations: 1,
-                },
-            };
-            depleted.reserve_became_ready |= funding::publish_observed_credit(
+        if let Some(incompatible) = retirement
+            && !incompatible.contains(id)
+            && capacity::retire_with_verified_delivery(
                 tx,
+                pool,
                 id,
-                support.observation.available(),
-                &store.funding_changes,
+                &support,
+                super::base::now()?,
+                || store.wallet_retirement_delivery_pending(id),
+            )?
+        {
+            let tolerance: String = tx.query_row(
+                "SELECT retirement_tolerance FROM pools WHERE id=?1",
+                [pool],
+                |r| r.get(0),
             )?;
+            depleted.retired_remainders.push((
+                id.clone(),
+                support.observation.confirmed.amount,
+                support.observation.latest.amount,
+                amount(&tolerance)?,
+            ));
         }
     }
     Ok(depleted)

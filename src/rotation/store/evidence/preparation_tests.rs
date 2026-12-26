@@ -119,7 +119,6 @@ impl Fixture {
         let nonce = format!("0x{:064x}", 1);
         let valid_before = now().unwrap() + 100;
         self.store.db.execute("INSERT INTO payment_attempts(id,pool_id,wallet_id,generation,amount,requirements_hash,state,payer,nonce,valid_before,reconciliation_sequence) VALUES('proof',?1,?2,0,'7','fixture','POSSIBLY_SUBMITTED',?3,?4,?5,1)",params![self.pool,wallet,payer,nonce,i64::try_from(valid_before).unwrap()]).unwrap();
-        add_exposure(&self.store.db, wallet, U256::from(7)).unwrap();
         PendingAuthorization {
             id: "proof".into(),
             wallet: wallet.clone(),
@@ -188,15 +187,14 @@ async fn older_valid_observation_reuses_cached_certificate_without_relabeling() 
     fixture.store.prepare_evidence_view(newer.clone()).unwrap();
     let prepared = fixture.store.prepare_evidence_view(old).unwrap();
     for wallet in &fixture.wallets {
-        assert_eq!(prepared.observations[wallet], newer.observations[wallet]);
         assert_eq!(
             prepared.balance_certificates[wallet].observation(),
-            &newer.observations[wallet]
+            newer.balance_certificates[wallet].observation()
         );
         assert_eq!(prepared.balances[wallet], U256::from(80));
         assert_eq!(
             fixture.store.evidence_cache[wallet].1.observation(),
-            &newer.observations[wallet]
+            newer.balance_certificates[wallet].observation()
         );
         assert_eq!(generation(&fixture.store.db, "wallet", wallet).unwrap(), 0);
     }
@@ -216,7 +214,7 @@ async fn cached_replacement_invalidates_only_its_saved_anchor_and_wallet() {
             let captured = fixture.query();
             let saved = fixture.rpc.view(captured.clone()).await.unwrap();
             fixture.store.prepare_evidence_view(saved.clone()).unwrap();
-            let observation = &saved.observations[&fixture.wallets[0]];
+            let observation = saved.balance_certificates[&fixture.wallets[0]].observation();
             let anchor = if (height == 88) == dependent {
                 &observation.confirmed.anchor
             } else {
@@ -226,13 +224,17 @@ async fn cached_replacement_invalidates_only_its_saved_anchor_and_wallet() {
             *fixture.chain.lock().unwrap() = (100, 100, Some(height));
             // Use a capture from before cache publication, so this specifically
             // exercises the store comparison rather than acquisition's recheck.
-            let mut changed = fixture.rpc.view(captured).await.unwrap();
-            changed
-                .balance_certificates
-                .retain(|wallet, _| wallet == &fixture.wallets[0]);
+            let mut scoped = captured;
+            scoped
+                .wallets
+                .retain(|(wallet, _)| wallet == &fixture.wallets[0]);
+            let changed = fixture.rpc.view(scoped).await.unwrap();
             let error = fixture.store.prepare_evidence_view(changed).err().unwrap();
             assert_eq!(error.downcast_ref::<EvidenceFailure>(), Some(&failure));
-            fixture.assert_local_invalidation(&saved.observations[&fixture.wallets[1]], dependent);
+            fixture.assert_local_invalidation(
+                saved.balance_certificates[&fixture.wallets[1]].observation(),
+                dependent,
+            );
         }
     }
 }
@@ -286,7 +288,7 @@ async fn conflicting_resolution_rejects_each_changed_field_before_balance_public
             .unwrap();
         // Malformed balance binding would fail if balance processing preceded
         // the resolution conflict or if processing continued after its error.
-        incoming.observations.clear();
+        incoming.balances.clear();
         let order = fixture.store.evidence_order;
         let error = fixture.store.prepare_evidence_view(incoming).err().unwrap();
         assert_eq!(
@@ -295,7 +297,10 @@ async fn conflicting_resolution_rejects_each_changed_field_before_balance_public
             "{field}"
         );
         assert_eq!(fixture.store.evidence_order, order);
-        fixture.assert_local_invalidation(&saved.observations[&fixture.wallets[1]], true);
+        fixture.assert_local_invalidation(
+            saved.balance_certificates[&fixture.wallets[1]].observation(),
+            true,
+        );
         for wallet in &fixture.wallets {
             let dispute: Option<String> = fixture
                 .store
@@ -355,6 +360,32 @@ fn publication_rows(store: &Store) -> Vec<Vec<Vec<rusqlite::types::Value>>> {
 }
 
 #[tokio::test]
+async fn unsigned_publication_cannot_change_balances_claims_roles_or_resolutions() {
+    for missing_balance in [true, false] {
+        let mut fixture = Fixture::new().await;
+        fixture.chain.lock().unwrap().1 = 1_000_000;
+        fixture.authorization();
+        let query = fixture.store.chain_query(&fixture.pool).unwrap();
+        let mut view = fixture.rpc.view(query).await.unwrap();
+        assert_eq!(view.resolution_certificates.len(), 1);
+        assert_eq!(view.balance_certificates.len(), 2);
+        if missing_balance {
+            view.balance_certificates.clear();
+        } else {
+            view.resolution_certificates.clear();
+        }
+        let before = publication_rows(&fixture.store);
+        assert!(
+            fixture
+                .store
+                .publish_scoped_evidence(&fixture.pool, view)
+                .is_err()
+        );
+        assert_eq!(publication_rows(&fixture.store), before);
+    }
+}
+
+#[tokio::test]
 async fn publication_rolls_back_resolution_and_first_balance_after_late_failure() {
     let mut fixture = Fixture::new().await;
     fixture.chain.lock().unwrap().1 = 1_000_000;
@@ -365,16 +396,18 @@ async fn publication_rolls_back_resolution_and_first_balance_after_late_failure(
         .unwrap();
     let view = fixture.rpc.view(query).await.unwrap();
     let before = publication_rows(&fixture.store);
-    let sibling = &fixture.wallets[1];
+    let mut order = view.balances.keys();
+    let first = order.next().unwrap();
+    let sibling = order.next().unwrap();
     fixture.store.db.execute_batch(&format!(
         "CREATE TEMP TRIGGER reject_late_publication BEFORE UPDATE OF balance ON wallets
          WHEN NEW.id='{sibling}' AND EXISTS(SELECT 1 FROM payment_resolutions WHERE attempt_id='proof')
-         AND EXISTS(SELECT 1 FROM wallets WHERE id='{}' AND balance='1000000')
+         AND EXISTS(SELECT 1 FROM wallets WHERE id='{first}' AND balance='1000000')
          AND EXISTS(SELECT 1 FROM funding_jobs WHERE readiness_requirement IS NOT NULL)
-         BEGIN SELECT RAISE(ABORT,'fixture_late_publication'); END;", fixture.wallets[0])).unwrap();
+         BEGIN SELECT RAISE(ABORT,'fixture_late_publication'); END;")).unwrap();
     let error = fixture
         .store
-        .reconcile_pool(&fixture.pool, view.clone())
+        .publish_scoped_evidence(&fixture.pool, view.clone())
         .unwrap_err();
     assert_eq!(error.to_string(), "fixture_late_publication");
     assert_eq!(publication_rows(&fixture.store), before);
@@ -393,7 +426,7 @@ async fn publication_rolls_back_resolution_and_first_balance_after_late_failure(
         .unwrap();
     fixture
         .store
-        .reconcile_pool(&fixture.pool, view.clone())
+        .publish_scoped_evidence(&fixture.pool, view.clone())
         .unwrap();
     assert_eq!(
         exposure(&fixture.store.db, &fixture.wallets[0]).unwrap(),
@@ -409,12 +442,64 @@ async fn publication_rolls_back_resolution_and_first_balance_after_late_failure(
         )
     );
     let after = publication_rows(&fixture.store);
-    fixture.store.reconcile_pool(&fixture.pool, view).unwrap();
+    fixture
+        .store
+        .publish_scoped_evidence(&fixture.pool, view)
+        .unwrap();
     assert_eq!(publication_rows(&fixture.store), after);
 }
 
 #[tokio::test]
-async fn scoped_publication_leaves_sibling_untouched_and_complete_requires_it() {
+async fn rekeyed_balance_cannot_credit_or_cache_a_sibling_wallet() {
+    let mut fixture = Fixture::new().await;
+    // Order source before sibling lexicographically so BTreeMap iteration always
+    // visits the valid entry before the malformed sibling entry.
+    let (source, sibling) = if fixture.wallets[0] < fixture.wallets[1] {
+        (&fixture.wallets[0], &fixture.wallets[1])
+    } else {
+        (&fixture.wallets[1], &fixture.wallets[0])
+    };
+    let query = fixture
+        .store
+        .scoped_chain_query(&fixture.pool, vec![source.clone()], vec![])
+        .unwrap();
+    let mut view = fixture.rpc.view(query).await.unwrap();
+    let balance = view.balances.remove(source).unwrap();
+    let certificate = view.balance_certificates.remove(source).unwrap();
+    view.balances.insert(sibling.clone(), balance);
+    view.balance_certificates
+        .insert(sibling.clone(), certificate.clone());
+    let mut mixed = view.clone();
+    mixed.balances.insert(source.clone(), balance);
+    mixed
+        .balance_certificates
+        .insert(source.clone(), certificate);
+    let before = publication_rows(&fixture.store);
+    assert!(
+        fixture
+            .store
+            .record_verified_credit(sibling, view.clone())
+            .is_err()
+    );
+    assert!(
+        fixture
+            .store
+            .publish_scoped_evidence(&fixture.pool, view)
+            .is_err()
+    );
+    assert!(
+        fixture
+            .store
+            .publish_scoped_evidence(&fixture.pool, mixed)
+            .is_err()
+    );
+    assert!(!fixture.store.evidence_cache.contains_key(source));
+    assert!(!fixture.store.evidence_cache.contains_key(sibling));
+    assert_eq!(publication_rows(&fixture.store), before);
+}
+
+#[tokio::test]
+async fn scoped_publication_leaves_sibling_untouched() {
     let mut fixture = Fixture::new().await;
     let query = fixture
         .store
@@ -422,15 +507,6 @@ async fn scoped_publication_leaves_sibling_untouched_and_complete_requires_it() 
         .unwrap();
     let view = fixture.rpc.view(query).await.unwrap();
     let before = publication_rows(&fixture.store);
-    assert_eq!(
-        fixture
-            .store
-            .reconcile_pool(&fixture.pool, view.clone())
-            .unwrap_err()
-            .to_string(),
-        "incomplete Base view"
-    );
-    assert_eq!(publication_rows(&fixture.store), before);
     fixture
         .store
         .publish_scoped_evidence(&fixture.pool, view)
@@ -441,7 +517,10 @@ async fn scoped_publication_leaves_sibling_untouched_and_complete_requires_it() 
     assert_eq!(after[1], before[1]);
     assert_eq!(after[2], before[2]);
     let next = fixture.rpc.view(fixture.query()).await.unwrap();
-    fixture.store.reconcile_pool(&fixture.pool, next).unwrap();
+    fixture
+        .store
+        .publish_scoped_evidence(&fixture.pool, next)
+        .unwrap();
     let balance: String = fixture
         .store
         .db
@@ -649,7 +728,7 @@ async fn historical_balance_support_is_audit_only_and_cannot_veto_canonical_proo
     fixture.store.db.execute("INSERT INTO payment_attempts(id,pool_id,wallet_id,generation,amount,requirements_hash,state,payer,nonce,valid_before,reconciliation_sequence) SELECT 'later-proof',pool_id,wallet_id,generation,amount,requirements_hash,state,payer,?1,valid_before,2 FROM payment_attempts WHERE id='proof'", [format!("0x{:064x}", 2)]).unwrap();
     let wallet = original.wallet.clone();
     let initial = fixture.rpc.view(fixture.query()).await.unwrap();
-    let observation = initial.observations[&wallet].clone();
+    let observation = initial.balance_certificates[&wallet].observation().clone();
     let mut contradiction = BalanceSupport {
         observation: observation.clone(),
         checkpoint: None,
@@ -689,7 +768,10 @@ async fn historical_balance_support_is_audit_only_and_cannot_veto_canonical_proo
     fixture.store.db.execute("UPDATE funding_jobs SET readiness_support='{broken funding history',readiness_hash=?2,readiness_latest_hash=?3 WHERE wallet_id=?1", params![wallet,observation.confirmed.anchor.hash,observation.latest.anchor.hash]).unwrap();
     for _ in 0..2 {
         let view = fixture.rpc.view(fixture.query()).await.unwrap();
-        assert_eq!(view.observations[&wallet], observation);
+        assert_eq!(
+            view.balance_certificates[&wallet].observation(),
+            &observation
+        );
         fixture
             .store
             .publish_scoped_evidence(&fixture.pool, view)
@@ -805,11 +887,18 @@ async fn newer_latest_credit_prevents_retirement_during_finality_lag_and_late_pu
         .unwrap();
     let newer = f.rpc.view(refreshed).await.unwrap();
     assert_eq!(
-        old.observations[&job.wallet_id].confirmed,
-        newer.observations[&job.wallet_id].confirmed
+        old.balance_certificates[&job.wallet_id]
+            .observation()
+            .confirmed,
+        newer.balance_certificates[&job.wallet_id]
+            .observation()
+            .confirmed
     );
     assert_eq!(
-        newer.observations[&job.wallet_id].latest.amount,
+        newer.balance_certificates[&job.wallet_id]
+            .observation()
+            .latest
+            .amount,
         U256::from(7)
     );
     f.store
@@ -817,8 +906,8 @@ async fn newer_latest_credit_prevents_retirement_during_finality_lag_and_late_pu
         .unwrap();
     let published = f.store.publish_scoped_view(&f.pool, old).unwrap();
     assert_eq!(
-        published.observations[&job.wallet_id],
-        newer.observations[&job.wallet_id]
+        published.balance_certificates[&job.wallet_id].observation(),
+        newer.balance_certificates[&job.wallet_id].observation()
     );
     assert_eq!(
         f.store
@@ -881,7 +970,6 @@ async fn retirement_defers_when_concurrent_proofs_do_not_establish_lineage() -> 
         );
         // Shared publishers can still apply balances and resolutions.
         f.store.publish_scoped_evidence(&f.pool, earlier.clone())?;
-        f.store.reconcile_pool(&f.pool, earlier.clone())?;
         f.store.evidence_cache.remove(&job.wallet_id);
         f.store.publish_scoped_evidence(&f.pool, earlier)?;
         assert_eq!(
@@ -938,11 +1026,7 @@ async fn committed_retirement_discards_demand_from_each_publisher_and_late_compl
         };
         let view = f.rpc.view(query).await.unwrap();
         f.store.db.execute_batch("CREATE TRIGGER reject_retirement BEFORE INSERT ON wallet_retirements BEGIN SELECT RAISE(ABORT,'fixture retirement commit failure'); END;").unwrap();
-        let failed = if scoped {
-            f.store.publish_scoped_evidence(&f.pool, view.clone())
-        } else {
-            f.store.reconcile_pool(&f.pool, view.clone())
-        };
+        let failed = f.store.publish_scoped_evidence(&f.pool, view.clone());
         assert!(failed.is_err());
         assert!(f.store.retirement_work.contains_key(&wallet));
         assert_eq!(
@@ -958,11 +1042,7 @@ async fn committed_retirement_discards_demand_from_each_publisher_and_late_compl
             .db
             .execute_batch("DROP TRIGGER reject_retirement")
             .unwrap();
-        if scoped {
-            f.store.publish_scoped_evidence(&f.pool, view).unwrap();
-        } else {
-            f.store.reconcile_pool(&f.pool, view).unwrap();
-        }
+        f.store.publish_scoped_evidence(&f.pool, view).unwrap();
         assert_eq!(
             f.store.db_retirement_status(&f.pool, &wallet).unwrap().0,
             "RETAINED"
@@ -975,11 +1055,7 @@ async fn committed_retirement_discards_demand_from_each_publisher_and_late_compl
             f.store.chain_query(&f.pool).unwrap()
         };
         let fresh = f.rpc.view(query).await.unwrap();
-        if scoped {
-            f.store.publish_scoped_evidence(&f.pool, fresh).unwrap();
-        } else {
-            f.store.reconcile_pool(&f.pool, fresh).unwrap();
-        }
+        f.store.publish_scoped_evidence(&f.pool, fresh).unwrap();
         assert_eq!(
             f.store
                 .db
@@ -1058,6 +1134,10 @@ async fn ready_reorg_uses_dual_zero_and_counts_only_post_release_credit() -> Res
             .find(|job| job.wallet_id == wallet)
             .unwrap();
         if unresolved {
+            fixture.store.save_fixture_quote(
+                &original,
+                &crate::test_funding_quote::bound(&original.target, &original.recipient, "reserve"),
+            )?;
             fixture
                 .store
                 .accept_preparation(&original.operation_id, Some(&group), 60, None)?;
@@ -1163,7 +1243,10 @@ async fn ready_reorg_uses_dual_zero_and_counts_only_post_release_credit() -> Res
                     .scoped_chain_query(&group, vec![wallet.clone()], vec![])?,
             )
             .await?;
-        assert_eq!(zero.observations[&wallet].remainder(), U256::ZERO);
+        assert_eq!(
+            zero.balance_certificates[&wallet].observation().remainder(),
+            U256::ZERO
+        );
         let pending = fixture.authorization();
         fixture.store.publish_reserve_probe(&group, &wallet, zero)?;
         assert!(
@@ -1303,14 +1386,25 @@ async fn reserve_probe_preserves_latest_advisory_balance_while_awaiting_finality
         .expect("unfinalized READY reserve requests probe");
     let unfinalized = fixture.rpc.view(query).await?;
     assert_eq!(
-        unfinalized.observations[&wallet].confirmed.amount,
+        unfinalized.balance_certificates[&wallet]
+            .observation()
+            .confirmed
+            .amount,
         U256::ZERO
     );
     assert_eq!(
-        unfinalized.observations[&wallet].latest.amount,
+        unfinalized.balance_certificates[&wallet]
+            .observation()
+            .latest
+            .amount,
         U256::from(1_000_000)
     );
-    assert_eq!(unfinalized.observations[&wallet].available(), U256::ZERO);
+    assert_eq!(
+        unfinalized.balance_certificates[&wallet]
+            .observation()
+            .available(),
+        U256::ZERO
+    );
 
     let advisory = fixture
         .store
@@ -1360,7 +1454,9 @@ async fn reserve_probe_preserves_latest_advisory_balance_while_awaiting_finality
         .expect("probe still requested before finalized confirmation");
     let finalized = fixture.rpc.view(query).await?;
     assert_eq!(
-        finalized.observations[&wallet].available(),
+        finalized.balance_certificates[&wallet]
+            .observation()
+            .available(),
         U256::from(1_000_000)
     );
     assert_eq!(
@@ -1414,5 +1510,73 @@ async fn reserve_probe_preserves_latest_advisory_balance_while_awaiting_finality
             .iter()
             .all(|claim| claim.wallet_id.as_deref() != Some(reorg_wallet.as_str()))
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn unreadable_or_missing_funding_progress_never_vacates_vanished_ready_reserve_uncounted()
+-> Result<()> {
+    for corrupt in [
+        "DELETE FROM funding_progress WHERE job_id=?1",
+        "UPDATE funding_progress SET operation_id=X'FF' WHERE job_id=?1",
+    ] {
+        let mut fixture = Fixture::new().await;
+        let group = fixture.pool.clone();
+        let wallet = fixture.wallets[0].clone();
+        let job_id: String = fixture.store.db.query_row(
+            "SELECT id FROM funding_jobs WHERE wallet_id=?1",
+            [&wallet],
+            |row| row.get(0),
+        )?;
+        fixture
+            .store
+            .finish_balance(&group, &wallet, Some(U256::from(1_000_000)))?;
+        let policy = ReserveRecoveryPolicy {
+            timeout: 1,
+            max_unresolved: 0,
+        };
+        fixture
+            .store
+            .reconcile_refill_with_recovery("preparation", 10, policy)?;
+        fixture.store.db.execute(corrupt, [&job_id])?;
+        fixture
+            .lagging_finality
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        *fixture.chain.lock().unwrap() = (106, 0, None);
+        let query = fixture
+            .store
+            .reserve_probe_query(&group, &wallet, true)?
+            .expect("probe requested for unfinalized reserve");
+        let vanished = fixture.rpc.view(query).await?;
+        assert_eq!(
+            fixture
+                .store
+                .publish_reserve_probe(&group, &wallet, vanished)?,
+            U256::ZERO
+        );
+        assert!(
+            fixture
+                .store
+                .release_stalled_reserves("preparation", &group, 10_000, policy)?
+                .is_none()
+        );
+        let releases: i64 =
+            fixture
+                .store
+                .db
+                .query_row("SELECT COUNT(*) FROM reserve_releases", [], |row| {
+                    row.get(0)
+                })?;
+        assert_eq!(releases, 0);
+        let claimed: bool = fixture.store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM reserve_claims WHERE wallet_id=?1)",
+            [&wallet],
+            |row| row.get(0),
+        )?;
+        assert!(
+            claimed,
+            "corrupt/missing funding_progress must not vacate a vanished READY reserve uncounted"
+        );
+    }
     Ok(())
 }

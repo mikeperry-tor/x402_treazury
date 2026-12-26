@@ -460,8 +460,9 @@ async fn check_destination(funded: bool, publication_failure: bool) {
             .lock()
             .await
             .observations()
-            .credit_observation(job.clone())
-            .await;
+            .credit_observation_until(job.clone(), false, CancellationToken::new())
+            .await
+            .unwrap();
         assert!(
             cached
                 .result
@@ -539,7 +540,7 @@ async fn credit_reuses_destination_observation_without_restoring_a_journal_debit
         .await
         .unwrap();
     let (handle, _commands) = actor::channel();
-    let mut backend = Backend {
+    let backend = Backend {
         treasury: handle,
         store: store.clone(),
         near: NearClient::synthetic_at("http://127.0.0.1:1").unwrap(),
@@ -547,7 +548,17 @@ async fn credit_reuses_destination_observation_without_restoring_a_journal_debit
         wallets: BTreeMap::new(),
         funding: serde_json::from_value(json!({"base_rpc_url_env":"BASE"})).unwrap(),
     };
-    backend.credit(&job).await.unwrap();
+    backend
+        .observations()
+        .credit_observation_until(
+            job.clone(),
+            false,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .result
+        .unwrap();
     assert_eq!(
         calls.load(Ordering::SeqCst),
         1,

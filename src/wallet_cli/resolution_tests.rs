@@ -4,7 +4,7 @@ use std::{path::Path, process::Command as ProcessCommand};
 
 fn command_value(command: Command) -> Value {
     match command {
-        Command::Preview { meta_config } => json!({"kind":"preview","config":meta_config}),
+        Command::Preview { meta_config } => json!({"kind":"preview","config":meta_config.path}),
         Command::Rename {
             state_dir,
             key_file,
@@ -14,19 +14,21 @@ fn command_value(command: Command) -> Value {
         } => {
             json!({"kind":"rename","state":state_dir,"key":key_file,"id":treasury_id,"old":old,"new":new})
         }
-        Command::Bootstrap { meta_config } => json!({"kind":"bootstrap","config":meta_config}),
+        Command::Bootstrap { meta_config } => json!({"kind":"bootstrap","config":meta_config.path}),
         Command::Sync {
             meta_config,
             qualification_parent_stdin,
-        } => json!({"kind":"sync","config":meta_config,"parent_stdin":qualification_parent_stdin}),
+        } => {
+            json!({"kind":"sync","config":meta_config.path,"parent_stdin":qualification_parent_stdin})
+        }
         Command::Reconcile {
             meta_config,
             operation_id,
             rebroadcast,
         } => {
-            json!({"kind":"reconcile","config":meta_config,"operation":operation_id,"rebroadcast":rebroadcast})
+            json!({"kind":"reconcile","config":meta_config.path,"operation":operation_id,"rebroadcast":rebroadcast})
         }
-        Command::Recover { meta_config } => json!({"kind":"recover","config":meta_config}),
+        Command::Recover { meta_config } => json!({"kind":"recover","config":meta_config.path}),
         Command::OfflineRecovery {
             meta_config,
             operation_id,
@@ -39,7 +41,7 @@ fn command_value(command: Command) -> Value {
         Command::RecoverExpired {
             meta_config,
             operation_id,
-        } => json!({"kind":"recover-expired","config":meta_config,"operation":operation_id}),
+        } => json!({"kind":"recover-expired","config":meta_config.path,"operation":operation_id}),
         Command::Init {
             state_dir,
             key_file,
@@ -52,7 +54,8 @@ fn command_value(command: Command) -> Value {
         Command::Status {
             state_dir,
             key_file,
-        } => json!({"kind":"status","state":state_dir,"key":key_file}),
+            treasury_id,
+        } => json!({"kind":"status","state":state_dir,"key":key_file,"id":treasury_id}),
         Command::Notes {
             state_dir,
             key_file,
@@ -122,9 +125,15 @@ fn resolution_child() {
         Err(error) => {
             category = if let Some(io) = error.downcast_ref::<std::io::Error>() {
                 Some(format!("io:{:?}", io.kind()))
-            } else if error.is::<toml::de::Error>() {
+            } else if matches!(
+                error.downcast_ref::<crate::config_io::ParseError>(),
+                Some(crate::config_io::ParseError::Toml(..))
+            ) {
                 Some("toml".into())
-            } else if error.is::<uuid::Error>() {
+            } else if matches!(
+                error.downcast_ref::<crate::config_io::ParseError>(),
+                Some(crate::config_io::ParseError::Uuid)
+            ) {
                 Some("uuid".into())
             } else {
                 None
@@ -163,11 +172,7 @@ fn resolve_in(
         .envs(env.iter().copied())
         .env("X402_RESOLUTION_SPEC",json!({"args":args,"output":output,"preinstall":preinstall,"check_default":check_default}).to_string())
         .output().unwrap();
-    assert!(
-        child.status.success(),
-        "{}",
-        String::from_utf8_lossy(&child.stderr)
-    );
+    crate::exact::assert_passed(&child);
     serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap()
 }
 fn resolved(dir: &Path, args: &[&str]) -> Value {
@@ -175,6 +180,24 @@ fn resolved(dir: &Path, args: &[&str]) -> Value {
 }
 fn config(dir: &Path, extra: &str) {
     std::fs::write(dir.join("deployment.toml"),format!("version=1\nservers={{}}\n[treasury]\nstate_dir='absent'\n{extra}\n[sources.unused]\nspec='https://unreachable.invalid/catalog'\n")).unwrap();
+}
+
+#[test]
+fn submission_conflict_blocks_online_recovery_but_not_local_addresses() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let args = ["recover", "--config", "deployment.toml"];
+    let endpoint = "submission_url='https://submission.example.invalid'";
+    config(dir, endpoint);
+    assert_eq!(resolved(dir, &args)["ok"]["kind"], "recover");
+    config(
+        dir,
+        &format!("{endpoint}\nsubmission_url_env='OTHER_ENDPOINT'"),
+    );
+    assert!(resolved(dir, &args)["error"].is_string());
+    let local = resolved(dir, &["addresses", "--config", "deployment.toml"]);
+    assert!(local["ok"].is_object());
+    assert!(!dir.join("absent").exists());
 }
 
 #[test]
@@ -383,6 +406,18 @@ fn init_resolves_paths_and_endpoint_precedence_without_reading_or_creating_state
         ),
         json!({"ok":basic})
     );
+    let invalid = resolved(
+        dir.path(),
+        &[
+            "init",
+            "--state-dir",
+            "missing",
+            "--indexer-url-env",
+            "https://example.invalid/PRIVATE_VALUE",
+        ],
+    );
+    assert!(invalid["error"].is_string());
+    assert!(!invalid.to_string().contains("PRIVATE_VALUE"));
     let base = ["init", "--state-dir", "missing"];
     assert_eq!(
         resolved(dir.path(), &base)["ok"],
@@ -499,6 +534,25 @@ fn init_resolves_paths_and_endpoint_precedence_without_reading_or_creating_state
     assert!(!dir.path().join("configs/absent").exists());
 }
 
+#[tokio::test]
+async fn status_rechecks_identity_after_state_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let key = state.join("wallet.key");
+    let original = crate::rotation::store::Store::create(&state, &key, 1, b"original").unwrap();
+    let id = original.id().to_owned();
+    drop(original);
+    std::fs::rename(&state, dir.path().join("old")).unwrap();
+    drop(crate::rotation::store::Store::create(&state, &key, 1, b"replacement").unwrap());
+    for json in [true, false] {
+        assert!(
+            show_status(state.clone(), key.clone(), Some(id.clone()), json)
+                .await
+                .is_err()
+        );
+    }
+}
+
 #[test]
 fn administrative_identity_resolution_preserves_saved_state_and_optional_assertions() {
     let dir = tempfile::tempdir().unwrap();
@@ -508,7 +562,7 @@ fn administrative_identity_resolution_preserves_saved_state_and_optional_asserti
     );
     assert_eq!(
         resolved(dir.path(), &["status", "--state-dir", "missing"])["ok"],
-        json!({"kind":"status","state":"missing","key":"missing/wallet.key"})
+        json!({"kind":"status","state":"missing","key":"missing/wallet.key","id":null})
     );
     assert_eq!(
         resolved(dir.path(), &["addresses", "--state-dir", "missing"])["ok"],
@@ -571,13 +625,11 @@ fn administrative_identity_resolution_preserves_saved_state_and_optional_asserti
                 continue;
             }
             let mut value = json!({"kind":action,"state":"state","key":"external.key"});
-            if action != "status" {
-                value["id"] = if action == "addresses" && expected.is_none() {
-                    Value::Null
-                } else {
-                    json!(id)
-                };
-            }
+            value["id"] = if matches!(action, "addresses" | "status") && expected.is_none() {
+                Value::Null
+            } else {
+                json!(id)
+            };
             if action == "backup" {
                 value["destination"] = json!("backup");
             }
@@ -638,7 +690,7 @@ fn administrative_identity_resolution_preserves_saved_state_and_optional_asserti
 }
 
 #[test]
-fn external_policy_replaces_embedded_network_and_survives_wallet_reloads() {
+fn external_policy_replaces_embedded_network_for_wallet_commands() {
     let dir = tempfile::tempdir().unwrap();
     // The authored Tor policy cannot be used as written. The external default
     // policy replaces it wholly, rather than retaining its mode or timeout.
@@ -693,7 +745,7 @@ fn external_policy_replaces_embedded_network_and_survives_wallet_reloads() {
             false,
             true,
         );
-        // Each helper has reloaded and installed the replacement before trying
+        // Each online command installs the replacement before trying
         // to inspect the absent treasury; no network or financial work starts.
         assert_eq!(executed["error_category"], "io:NotFound", "{executed}");
         assert_eq!(executed["default_install"], "ok");
@@ -751,7 +803,9 @@ fn release_reserve_authenticates_state_without_loading_network_or_funding() {
     let executed = run();
     assert_eq!(executed["result"]["ok"]["executed"], true);
     assert_eq!(executed["default_install"], "ok");
-    let status = crate::rotation::store::status(&state).unwrap();
+    let status =
+        crate::rotation::store::status(&state, crate::rotation::store::ExpectedIdentity::Unbound)
+            .unwrap();
     assert_eq!(status.snapshot_revision, 1);
     assert_eq!(status.funding_jobs.len(), 1);
     assert!(status.treasury_operations.is_empty());
@@ -851,29 +905,11 @@ fn quarantine_requires_an_exact_operation_and_runs_without_network() -> Result<(
 }
 
 #[test]
-fn transparent_shielding_rejects_before_config_or_wallet_io() {
-    let dir = tempfile::tempdir().unwrap();
-    let result = resolve_in(
-        dir.path(),
-        &[
-            "shield-refunds",
-            "--job-id",
-            "unfunded",
-            "--config",
-            "missing.toml",
-        ],
-        &[("X402_RESOLUTION_EXECUTE", "1")],
-        false,
-        true,
-    );
-    assert!(
-        result["result"]["error"]
-            .as_str()
-            .unwrap()
-            .contains("unsupported"),
-        "{result}"
-    );
-    assert!(!dir.path().join("missing.toml").exists());
+fn removed_shielding_command_is_rejected_by_clap() {
+    let error = WalletArgs::try_parse_from(["wallet", "shield-refunds", "--job-id", "unfunded"])
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), clap::error::ErrorKind::InvalidSubcommand);
 }
 
 #[test]
@@ -899,4 +935,124 @@ fn supervised_sync_refuses_external_policy_before_reading_files_or_installing() 
     );
     assert_eq!(result["default_install"], "ok");
     assert!(!dir.path().join("absent").exists());
+}
+
+#[test]
+fn explicit_birthday_ignores_serving_and_network_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    config(dir.path(), "[servers_extra]\ninvalid=42");
+    let result = resolved(
+        dir.path(),
+        &[
+            "init",
+            "--birthday",
+            "1",
+            "--config",
+            "deployment.toml",
+            "--network-config",
+            "missing.toml",
+        ],
+    );
+    assert_eq!(result["ok"]["birthday"], 1, "{result}");
+    assert!(result["ok"]["indexer"].is_null());
+    assert!(!dir.path().join("absent").exists());
+}
+
+#[tokio::test]
+async fn only_missing_keys_allow_metadata_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let key = dir.path().join("key");
+    drop(crate::rotation::store::Store::create(&state, &key, 1, b"invalid SDK snapshot").unwrap());
+    show_status(state.clone(), dir.path().join("absent"), None, false)
+        .await
+        .unwrap();
+    assert!(
+        show_status(state.clone(), key.clone(), None, false)
+            .await
+            .is_err()
+    );
+    std::fs::write(&key, [42; 32]).unwrap();
+    assert!(
+        show_status(state.clone(), key.clone(), None, false)
+            .await
+            .is_err()
+    );
+    show_status(state, key, None, true).await.unwrap();
+}
+
+#[tokio::test]
+async fn recovery_uses_the_resolved_deployment_after_the_file_changes() {
+    if crate::test_log_capture::run_in_child(
+        "wallet_cli::resolution_tests::recovery_uses_the_resolved_deployment_after_the_file_changes",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("deployment.toml");
+    std::fs::write(&path,"version=1\n[treasury]\nstate_dir='absent'\n[servers.api]\nlisten='broken'\nsources=42\n[sources.api]\nsend_tools=42\n").unwrap();
+    let args =
+        WalletArgs::try_parse_from(["wallet", "recover", "--config", path.to_str().unwrap()])
+            .unwrap();
+    let Command::Recover { meta_config } = resolve_args(args).unwrap() else {
+        panic!("expected online recovery")
+    };
+    std::fs::write(&path, "invalid = [").unwrap();
+    let error = recover_funding(
+        meta_config.value,
+        crate::rotation::store::TreasuryNetwork::Mainnet,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        error
+            .downcast_ref::<std::io::Error>()
+            .map(std::io::Error::kind),
+        Some(std::io::ErrorKind::NotFound)
+    );
+    assert!(!dir.path().join("absent").exists());
+}
+
+#[test]
+fn only_retry_authority_needs_valid_funding_and_wallet_definitions() {
+    let dir = tempfile::tempdir().unwrap();
+    for invalid in [
+        "[funding]\nauto_fund='bad'",
+        "[wallets.broken]\nmode='bad'",
+        "wallets=false",
+        "wallet_templates=false",
+        "servers=false",
+        "sources=false",
+    ] {
+        std::fs::write(
+            dir.path().join("deployment.toml"),
+            format!("version=1\n{invalid}\n[treasury]\nstate_dir='absent'\n"),
+        )
+        .unwrap();
+        for command in ["reconcile", "recover-expired"] {
+            let result = resolve_in(
+                dir.path(),
+                &[
+                    command,
+                    "--operation-id",
+                    "unfunded",
+                    "--config",
+                    "deployment.toml",
+                ],
+                &[],
+                false,
+                true,
+            );
+            assert!(result["result"]["ok"].is_object(), "{result}");
+        }
+        let result = resolve_in(
+            dir.path(),
+            &["recover", "--config", "deployment.toml"],
+            &[],
+            false,
+            true,
+        );
+        assert!(result["result"]["error"].is_string(), "{result}");
+        assert!(!dir.path().join("absent").exists());
+    }
 }

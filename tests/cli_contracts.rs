@@ -191,9 +191,16 @@ async fn terminal_cli_diagnostics_distinguish_inspection_and_unavailable_serving
         assert!(error.contains("catalog_incomplete"), "{error}");
         assert!(error.contains("catalog_operations_omitted"), "{error}");
     }
-    let invalid_filter = bad(run(directory, &["build-info"], &[("RUST_LOG", "[invalid")]).await);
+    let invalid_filter = bad(run(
+        directory,
+        &["build-info"],
+        &[("RUST_LOG", "[PRIVATE_VALUE")],
+    )
+    .await);
     assert!(
-        invalid_filter.contains("WARN") && invalid_filter.contains("invalid RUST_LOG filter"),
+        !invalid_filter.contains("PRIVATE_VALUE")
+            && invalid_filter.contains("WARN")
+            && invalid_filter.contains("invalid RUST_LOG filter"),
         "{invalid_filter}"
     );
 }
@@ -315,8 +322,8 @@ async fn source_inspection_lists_saved_tools_without_tokens_catalog_fetches_or_r
     // Inspection must not load wallet credentials or connect to saved URLs.
     std::fs::write(dir.join("registry.toml"), "version=1\n[wallets.payer]\nmode='static'\nprivate_key_env='UNREAD_KEY'\n[servers.toolbox]\nlisten='127.0.0.1:0'\nbearer_token_env='UNREAD_TOKEN'\nwallet='payer'\nprovider_management_remote=true\nsource_registry_file='registry.sqlite'\n").unwrap();
     let id = "00000000-0000-0000-0000-000000000001";
-    let document = json!({"openapi":"3.0.3","servers":[{"url":"https://offline.invalid"}],"paths":{"/read":{"get":{"description":"PRIVATE_SCHEMA_SENTINEL"}},"/write":{"post":{}}}}).to_string();
-    let record = json!({"id":id,"owner":"toolbox","candidate":{"name":"demo","spec_url":"https://offline.invalid/openapi.json","lifetime":"persistent"},"targets":["toolbox"],"revision":2,"document":document,"hash":alloy_primitives::hex::encode(Sha256::digest(document.as_bytes())),"format":1,"accepted_at":1,"updated_at":2,"removed":false,"disabled":null});
+    let document = json!({"openapi":"3.0.3","servers":[{"url":"https://api.example.com"}],"paths":{"/read":{"get":{"description":"PRIVATE_SCHEMA_SENTINEL"}},"/write":{"post":{}}}}).to_string();
+    let record = json!({"id":id,"owner":"toolbox","candidate":{"name":"demo","spec_url":"https://api.example.com/openapi.json","lifetime":"persistent"},"targets":["toolbox"],"revision":2,"document":document,"hash":alloy_primitives::hex::encode(Sha256::digest(document.as_bytes())),"format":1,"accepted_at":1,"updated_at":2,"removed":false,"disabled":null});
     let db = private_registry_fixture(&dir.join("registry.sqlite"));
     db.execute_batch(
         "CREATE TABLE snapshot(id INTEGER PRIMARY KEY,json TEXT NOT NULL); PRAGMA user_version=1;",
@@ -438,9 +445,14 @@ async fn backup_recovery_and_registry_inspection_are_offline_and_non_destructive
     let jobs = store.funding_jobs().unwrap();
     let pending = &jobs[1];
     store
-        .save_funding_quote(
+        .select_quote_terms_for_attempt(&pending.id, &pending.operation_id, &pending.target)
+        .unwrap();
+    store
+        .save_funding_quote_for_operation(
             &pending.id,
+            &pending.operation_id,
             &quote_fixture::bound(&pending.target, &pending.recipient, "quote"),
+            &pending.target,
         )
         .unwrap();
     store
@@ -671,7 +683,6 @@ async fn wallet_recovery_argument_errors_are_legible_without_submission_credenti
     for (command, flag) in [
         ("reconcile", "--operation-id"),
         ("recover-expired", "--operation-id"),
-        ("shield-refunds", "--job-id"),
     ] {
         assert!(
             bad(run(
@@ -802,29 +813,7 @@ async fn unsigned_qualification_cannot_use_stdio_or_dotenv_or_inspection_modes()
 async fn bootstrap_is_catalog_free_requires_policy_and_resumes_completed_pairs() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let config = r#"version=1
-[treasury]
-state_dir="state"
-indexer_url="https://127.0.0.1:1"
-[funding]
-auto_fund=false
-base_rpc_url_env="BASE"
-base_rpc_fallback_url_envs=[]
-[wallets.web]
-mode="zcash_rotation"
-max_api_payment_usdc="1"
-reserves={small={funding_amount_usdc="1"},large={funding_amount_usdc="2"}}
-[wallets.static_unused]
-mode="static"
-private_key_env="UNSET_STATIC_KEY"
-[sources.api]
-spec="missing-catalog.json"
-[servers.web]
-listen="127.0.0.1:0"
-sources=["api"]
-wallet="web"
-bearer_token_env="UNSET_LISTENER_TOKEN"
-"#;
+    let config = BOOTSTRAP_CONFIG;
     std::fs::write(dir.join("deployment.toml"), config).unwrap();
     let args = ["wallet", "bootstrap", "--config", "deployment.toml"];
     let error = bad(run(dir, &args, &[]).await);
@@ -851,9 +840,12 @@ bearer_token_env="UNSET_LISTENER_TOKEN"
         String::from_utf8_lossy(&output.stderr)
     );
     let state = dir.join("state");
-    let id = x402_treazury::rotation::store::status(&state)
-        .unwrap()
-        .treasury_id;
+    let id = x402_treazury::rotation::store::status(
+        &state,
+        x402_treazury::rotation::store::ExpectedIdentity::Unbound,
+    )
+    .unwrap()
+    .treasury_id;
     let mut store = Store::open(&state, &state.join("wallet.key"), &id).unwrap();
     crate::capacity_fixture::declare_and_allocate!(
         store,
@@ -868,11 +860,12 @@ bearer_token_env="UNSET_LISTENER_TOKEN"
     let projection_only = &jobs[1];
     store.close_unprepared_funding(&recovery_job.id).unwrap();
     store
-        .defer_funding(
+        .record_funding_observation_health(
             &projection_only.id,
+            &projection_only.operation_id,
             0,
+            1,
             Some("quote_refresh_exhausted; no preparation started"),
-            false,
         )
         .unwrap();
     drop(store);
@@ -1132,6 +1125,25 @@ async fn source_maintenance_has_explicit_operator_commands() {
             assert!(conflict.contains("cannot be used with"), "{conflict}");
         }
     }
+}
+
+#[tokio::test]
+async fn rejected_selector_cli_hides_arbitrary_values() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("spec.json"),
+        r#"{"paths":{"/read":{"get":{}}}}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("provider.toml"), "spec='spec.json'\nprefix='api'\nbase_url='https://offline.invalid'\ninclude_tools=['https://offline.invalid/PRIVATE_SELECTOR']\n").unwrap();
+    let error = bad(run(
+        dir.path(),
+        &["catalog", "tools", "--provider", "provider.toml"],
+        &[],
+    )
+    .await);
+    assert!(!error.contains("PRIVATE_SELECTOR"));
+    assert!(error.contains("include_tools[0]"), "{error}");
 }
 
 #[tokio::test]
@@ -2251,6 +2263,109 @@ async fn network_override_routes_catalog_warming_and_serving_through_the_selecte
 }
 
 #[tokio::test]
+async fn invalid_env_file_never_prints_configuration_values() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("invalid.env"),
+        "TOKEN=PRIVATE_VALUE broken\n",
+    )
+    .unwrap();
+    let error = bad(run(
+        dir.path(),
+        &[
+            "serve",
+            "--config",
+            "missing.toml",
+            "--env-file",
+            "invalid.env",
+        ],
+        &[],
+    )
+    .await);
+    assert!(!error.contains("PRIVATE_VALUE"));
+    assert!(!error.contains("missing.toml"));
+}
+
+#[tokio::test]
+async fn invalid_toml_never_prints_configuration_values() {
+    let dir = tempfile::tempdir().unwrap();
+    for wallet in ["", "wallet='absent'"] {
+        std::fs::write(
+            dir.path().join("broken.toml"),
+            format!("version=1\n[servers.'https://example.invalid/PRIVATE_VALUE']\nlisten='127.0.0.1:0'\nraw_url_calls=true\n{wallet}\n"),
+        ).unwrap();
+        let error = bad(run(
+            dir.path(),
+            &["config", "show", "--config", "broken.toml"],
+            &[],
+        )
+        .await);
+        assert!(!error.trim().is_empty());
+        assert!(!error.contains("PRIVATE_VALUE"));
+    }
+    for content in [None, Some("[broken"), Some("extends='more.toml'")] {
+        if let Some(text) = content {
+            std::fs::write(dir.path().join("PRIVATE_VALUE"), text).unwrap();
+        }
+        std::fs::write(dir.path().join("provider.toml"), "extends='PRIVATE_VALUE'").unwrap();
+        let error = bad(run(
+            dir.path(),
+            &["config", "show", "--provider", "provider.toml"],
+            &[],
+        )
+        .await);
+        assert!(!error.trim().is_empty());
+        assert!(!error.contains("PRIVATE_VALUE"));
+    }
+    for patch in [
+        "overrides_patch = { 'PRIVATE_VALUE/~' = true }",
+        "overrides_patch = { tool = { params = { 'PRIVATE_VALUE/~' = true } } }",
+        "response_mappings_patch = { 'PRIVATE_VALUE/~' = 1 }",
+    ] {
+        std::fs::write(
+            dir.path().join("provider.toml"),
+            format!("spec='local.json'\n{patch}"),
+        )
+        .unwrap();
+        let error = bad(run(
+            dir.path(),
+            &["config", "show", "--provider", "provider.toml"],
+            &[],
+        )
+        .await);
+        assert!(!error.trim().is_empty());
+        assert!(!error.contains("PRIVATE_VALUE"));
+    }
+    for setting in ["indexer_urll", "confirmations"] {
+        std::fs::write(
+            dir.path().join("broken.toml"),
+            format!("version=1\nservers={{}}\n[treasury]\nstate_dir='state'\n{setting}='https://example.invalid/PRIVATE_VALUE'\n"),
+        ).unwrap();
+        for command in [["wallet", "status"], ["config", "show"]] {
+            let mut args = command.to_vec();
+            args.extend(["--config", "broken.toml"]);
+            let error = bad(run(dir.path(), &args, &[]).await);
+            assert!(!error.contains("PRIVATE_VALUE"));
+        }
+    }
+    for setting in ["max_response_bytes", "use_recommended_tools"] {
+        std::fs::write(
+            dir.path().join("provider.toml"),
+            format!("spec='local.json'\n{setting}='PRIVATE_VALUE'\n"),
+        )
+        .unwrap();
+        let error = bad(run(
+            dir.path(),
+            &["config", "show", "--provider", "provider.toml"],
+            &[],
+        )
+        .await);
+        assert!(!error.contains("PRIVATE_VALUE"));
+    }
+    assert!(!dir.path().join("state").exists());
+}
+
+#[tokio::test]
 async fn invalid_network_overrides_and_unpinned_qualification_fail_before_side_effects() {
     let dir = tempfile::tempdir().unwrap();
     network_override_fixture(dir.path(), "");
@@ -2337,29 +2452,7 @@ async fn invalid_network_overrides_and_unpinned_qualification_fail_before_side_e
 async fn recovery_cli_does_not_require_unrelated_disclosure_status_to_be_renderable() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let config = r#"version=1
-[treasury]
-state_dir="state"
-indexer_url="https://127.0.0.1:1"
-[funding]
-auto_fund=false
-base_rpc_url_env="BASE"
-base_rpc_fallback_url_envs=[]
-[wallets.web]
-mode="zcash_rotation"
-max_api_payment_usdc="1"
-reserves={small={funding_amount_usdc="1"},large={funding_amount_usdc="2"}}
-[wallets.static_unused]
-mode="static"
-private_key_env="UNSET_STATIC_KEY"
-[sources.api]
-spec="missing-catalog.json"
-[servers.web]
-listen="127.0.0.1:0"
-sources=["api"]
-wallet="web"
-bearer_token_env="UNSET_LISTENER_TOKEN"
-"#;
+    let config = BOOTSTRAP_CONFIG;
 
     std::fs::write(dir.join("deployment.toml"), config).unwrap();
     let state = dir.join("state");
@@ -2406,7 +2499,11 @@ bearer_token_env="UNSET_LISTENER_TOKEN"
     )
     .unwrap();
     assert!(
-        x402_treazury::rotation::store::status(&state).is_err(),
+        x402_treazury::rotation::store::status(
+            &state,
+            x402_treazury::rotation::store::ExpectedIdentity::Unbound
+        )
+        .is_err(),
         "strict reporting stays strict"
     );
     let report = good(
@@ -2596,4 +2693,46 @@ sources=['unused']
         .await)
         .contains("source wallet group")
     );
+}
+
+const BOOTSTRAP_CONFIG: &str = r#"version=1
+[treasury]
+state_dir="state"
+indexer_url="https://127.0.0.1:1"
+[funding]
+auto_fund=false
+base_rpc_url_env="BASE"
+base_rpc_fallback_url_envs=[]
+[wallets.web]
+mode="zcash_rotation"
+max_api_payment_usdc="1"
+reserves={small={funding_amount_usdc="1"},large={funding_amount_usdc="2"}}
+[wallets.static_unused]
+mode="static"
+private_key_env="UNSET_STATIC_KEY"
+[sources.api]
+spec="missing-catalog.json"
+[servers.web]
+listen="127.0.0.1:0"
+sources=["api"]
+wallet="web"
+bearer_token_env="UNSET_LISTENER_TOKEN"
+"#;
+
+#[tokio::test]
+async fn strict_inspection_checks_identifiers_before_version_and_registry_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    for version in [1, 2] {
+        std::fs::write(dir.path().join("invalid.toml"), format!(
+            "version={version}\n[servers.'PRIVATE_VALUE']\nlisten='127.0.0.1:0'\nraw_url_calls=true\nsource_registry_file='invalid.toml'\n"
+        )).unwrap();
+        let error = bad(run(
+            dir.path(),
+            &["config", "show", "--config", "invalid.toml"],
+            &[],
+        )
+        .await);
+        assert!(error.contains("invalid identifier in servers"), "{error}");
+        assert!(!error.contains("PRIVATE_VALUE"));
+    }
 }

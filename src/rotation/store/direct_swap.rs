@@ -4,11 +4,6 @@ use serde_json::Value;
 mod send;
 pub use send::{DirectSendAction, DirectSendAuthority, DirectSendBinding, DirectSourceCondition};
 
-const EXTENSION: &str = "CREATE TABLE IF NOT EXISTS direct_operations(id TEXT PRIMARY KEY,owner TEXT NOT NULL,kind TEXT NOT NULL,request_id TEXT NOT NULL,payload BLOB NOT NULL,observe_receive INTEGER NOT NULL DEFAULT 0,UNIQUE(owner,kind,request_id)); CREATE INDEX IF NOT EXISTS direct_receive_demand ON direct_operations(id) WHERE observe_receive=1;";
-pub(super) fn initialize(db: &Connection) -> Result<()> {
-    db.execute_batch(EXTENSION)?;
-    Ok(())
-}
 /// Read only the indexed principals with durable direct work. This supplies
 /// startup ownership hints; encrypted status access still authenticates its owner.
 pub(crate) fn direct_operation_owners(
@@ -18,12 +13,7 @@ pub(crate) fn direct_operation_owners(
     if !dir.join("state.sqlite").try_exists()? {
         return Ok(Default::default());
     }
-    inspect_state(dir, |db| {
-        let id = read_runtime_identity(db)?;
-        ensure!(
-            expected_id.is_none_or(|expected| expected == id),
-            "state identity mismatch"
-        );
+    StoreSnapshot::open(dir, expected_id.into(), |StoreSnapshot { db, .. }| {
         let exists: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='direct_operations')",
             [], |row| row.get(0),
@@ -123,6 +113,11 @@ impl DirectOperation {
                 _ => None,
             })
     }
+
+    pub(crate) fn direct_quote(&self) -> Result<crate::direct_swap::route::DirectQuote> {
+        let value = self.quote.as_ref().context("direct source quote missing")?;
+        Ok(crate::config_io::decode_json(value)?)
+    }
 }
 
 #[derive(Debug)]
@@ -176,7 +171,7 @@ impl Store {
             .ok_or(DirectDecodeFailure)?;
         let decode = || -> Result<DirectOperation> {
             let record: DirectOperation =
-                serde_json::from_slice(&unseal(&self.key, &self.direct_aad(id), &bytes)?)?;
+                crate::strict_json::from_slice(&unseal(&self.key, &self.direct_aad(id), &bytes)?)?;
             ensure!(record.id == id, "direct operation identity mismatch");
             Ok(record)
         };
@@ -211,18 +206,33 @@ impl Store {
         kind: &str,
         request_id: &str,
     ) -> Result<DirectOperation> {
-        let id: String = self
+        self.lookup_direct_request(owner, kind, request_id)?
+            .context("unknown direct operation")
+    }
+    fn lookup_direct_request(
+        &self,
+        owner: &str,
+        kind: &str,
+        request_id: &str,
+    ) -> Result<Option<DirectOperation>> {
+        let existing: Option<String> = self
             .db
             .query_row(
                 "SELECT id FROM direct_operations WHERE owner=?1 AND kind=?2 AND request_id=?3",
                 params![owner, kind, request_id],
-                |row| row.get(0),
+                |r| r.get(0),
             )
-            .optional()?
-            .context("unknown direct operation")?;
-        self.direct_operation(owner, &id)
+            .optional()?;
+        let Some(id) = existing else { return Ok(None) };
+        let record = self.direct_operation(owner, &id)?;
+        ensure!(
+            record.kind == kind && record.request_id == request_id,
+            "direct request identity mismatch"
+        );
+        Ok(Some(record))
     }
-    pub fn reserve_direct(
+    #[cfg(test)]
+    pub(crate) fn reserve_direct(
         &mut self,
         owner: &str,
         kind: &str,
@@ -289,16 +299,7 @@ impl Store {
             matches!(kind, "receive" | "send"),
             "unknown direct operation kind"
         );
-        let existing: Option<String> = self
-            .db
-            .query_row(
-                "SELECT id FROM direct_operations WHERE owner=?1 AND kind=?2 AND request_id=?3",
-                params![owner, kind, request_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(id) = existing {
-            let record = self.direct_operation(owner, &id)?;
+        if let Some(record) = self.lookup_direct_request(owner, kind, request_id)? {
             ensure!(
                 record.terms == terms && record.route == route,
                 "request ID already used with different terms"
@@ -398,7 +399,8 @@ impl Store {
         self.direct_changes.notify_one();
         Ok(())
     }
-    pub fn save_direct_status(&mut self, id: &str, status: Value) -> Result<()> {
+    #[cfg(test)]
+    pub(crate) fn save_direct_status(&mut self, id: &str, status: Value) -> Result<()> {
         let record = self.direct_by_id(id)?;
         self.publish_direct_status(&record, status).map(|_| ())
     }
@@ -498,7 +500,8 @@ impl Store {
         }
         Ok(terminal)
     }
-    pub fn save_native_status(&mut self, id: &str, receipt: Value) -> Result<()> {
+    #[cfg(test)]
+    pub(crate) fn save_native_status(&mut self, id: &str, receipt: Value) -> Result<()> {
         self.record_native_status(id, receipt).map(|_| ())
     }
 
@@ -842,21 +845,11 @@ fn provider_state(record: &DirectOperation) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rotation::store::test_support::fixture;
     use serde_json::json;
-    fn fixture() -> (tempfile::TempDir, Store) {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::create(
-            &dir.path().join("state"),
-            &dir.path().join("key"),
-            1,
-            b"initial",
-        )
-        .unwrap();
-        (dir, store)
-    }
     #[tokio::test]
     async fn concurrent_requests_reserve_one_original_and_reject_changed_terms() {
-        let (_dir, store) = fixture();
+        let (_dir, store) = fixture(b"initial");
         let (handle, worker) = StoreHandle::spawn(store);
         let left = handle.call(|s| {
             s.reserve_direct(
@@ -899,7 +892,7 @@ mod tests {
     #[tokio::test]
     async fn quote_commit_wakes_its_owner_after_lost_store_ack_without_consuming_treasury_event() {
         use futures_util::FutureExt;
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"initial");
         let (op, _) = store
             .reserve_direct("owner", "receive", "lost-ack", json!({}))
             .unwrap();
@@ -948,7 +941,7 @@ mod tests {
     }
     #[test]
     fn address_snapshot_commit_is_atomic_encrypted_and_survives_restart() {
-        let (dir, mut store) = fixture();
+        let (dir, mut store) = fixture(b"initial");
         let treasury = store.id().to_owned();
         let address = crate::rotation::near::test_shielded_refund(&store.network().chain());
         let (op, _) = store
@@ -1033,7 +1026,7 @@ mod tests {
     }
     #[test]
     fn receive_success_requires_a_completed_later_snapshot_even_with_same_second_timestamps() {
-        let (dir, mut store) = fixture();
+        let (dir, mut store) = fixture(b"initial");
         let treasury = store.id().to_owned();
         let (op, _) = store
             .reserve_direct("owner", "receive", "same-second", json!({"amount":"1"}))
@@ -1163,7 +1156,7 @@ mod tests {
     }
     #[test]
     fn encrypted_owner_binding_rejects_a_substituted_lookup_owner() {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"initial");
         let (op, _) = store
             .reserve_direct("owner", "receive", "bound", json!({"amount":"1"}))
             .unwrap();
@@ -1186,7 +1179,7 @@ mod tests {
                 .is_empty()
         );
         assert!(!state.exists());
-        let (dir, mut store) = fixture();
+        let (dir, mut store) = fixture(b"initial");
         let state = dir.path().join("state");
         let id = store.id().to_owned();
         store
@@ -1226,7 +1219,7 @@ mod tests {
     }
     #[test]
     fn foreign_invoice_with_legacy_address_is_retained_without_observation() {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"initial");
         let (invoice, _) = store
             .reserve_direct("owner", "receive", "old-foreign", json!({"amount":"1"}))
             .unwrap();
@@ -1254,7 +1247,7 @@ mod tests {
 
     #[test]
     fn saved_transparent_native_receive_does_not_create_observation_demand() {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"initial");
         let (record, _) = store
             .reserve_native("owner", "receive", "old", json!({"amount":"1"}))
             .unwrap();
@@ -1272,7 +1265,7 @@ mod tests {
 
     #[test]
     fn native_reservation_address_and_partial_receipt_are_durable_without_provider_quotes() {
-        let (dir, mut store) = fixture();
+        let (dir, mut store) = fixture(b"initial");
         let id = store.id().to_owned();
         let terms = json!({"amount":"40000"});
         let (reserved, fresh) = store
@@ -1330,7 +1323,7 @@ mod tests {
     #[test]
     fn native_receipt_publication_preserves_newer_sdk_facts_and_reopens_reorg_demand() {
         use futures_util::FutureExt;
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"initial");
         let (op, _) = store
             .reserve_native("owner", "receive", "ordered", json!({"amount":"40000"}))
             .unwrap();
@@ -1378,7 +1371,7 @@ mod tests {
     }
     #[test]
     fn corrupt_direct_payload_cannot_stop_valid_sibling_observation_or_release_its_record() {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"initial");
         let (bad, _) = store
             .reserve_native("owner", "receive", "corrupt", json!({"amount":"1"}))
             .unwrap();
@@ -1441,8 +1434,29 @@ mod tests {
         assert!(!store.status().unwrap().outgoing_pending);
     }
     #[test]
+    fn indexed_requests_must_match_saved_identity() -> Result<()> {
+        for (kind, request) in [("send", "first"), ("receive", "other")] {
+            let (_dir, mut store) = fixture(b"initial");
+            let terms = json!({"amount":"1"});
+            let (original, _) = store.reserve_native("owner", "receive", "first", terms.clone())?;
+            store.db.execute(
+                "UPDATE direct_operations SET kind=?1,request_id=?2 WHERE id=?3",
+                params![kind, request, original.id],
+            )?;
+            let before = store.db.total_changes();
+            assert!(store.direct_request("owner", kind, request).is_err());
+            assert!(store.reserve_native("owner", kind, request, terms).is_err());
+            assert_eq!(before, store.db.total_changes());
+            assert_eq!(
+                store.direct_operation("owner", &original.id)?.request_id,
+                "first"
+            );
+        }
+        Ok(())
+    }
+    #[test]
     fn caller_request_lookup_is_scoped_to_owner_and_operation_kind() {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"initial");
         let (receive, _) = store
             .reserve_native("owner", "receive", "same", json!({"amount":"1"}))
             .unwrap();
@@ -1469,7 +1483,7 @@ mod tests {
     }
     #[test]
     fn old_direct_records_default_to_near_and_native_amounts_are_sdk_bounded() {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"initial");
         let (operation, _) = store
             .reserve_direct("owner", "receive", "legacy", json!({}))
             .unwrap();
@@ -1487,7 +1501,7 @@ mod tests {
     }
     #[test]
     fn old_schema23_without_extension_opens_and_backups_preserve_records() {
-        let (dir, store) = fixture();
+        let (dir, store) = fixture(b"initial");
         let treasury = store.id().to_owned();
         store
             .db
@@ -1512,7 +1526,7 @@ mod tests {
 
     #[test]
     fn refunded_direct_near_send_requests_one_completed_scan_without_reentering_pending() {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"initial");
         let (op, _) = store
             .reserve_direct("owner", "send", "refunded-send", json!({"amount":"1"}))
             .unwrap();

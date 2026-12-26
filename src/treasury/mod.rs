@@ -372,7 +372,9 @@ impl Treasury {
         key: PathBuf,
         expected_id: Option<String>,
     ) -> Result<serde_json::Value> {
-        let (state, addresses, _) = Self::inspect_status(dir, key, expected_id).await?;
+        let (state, addresses, _) = Self::inspect_status(dir, key, expected_id)
+            .await?
+            .context("wallet key file is missing")?;
         Ok(serde_json::json!({"state": state, "receive_addresses": addresses}))
     }
     /// Read saved status and receive addresses from one authenticated, offline snapshot.
@@ -380,11 +382,14 @@ impl Treasury {
         dir: PathBuf,
         key: PathBuf,
         expected_id: Option<String>,
-    ) -> Result<(Status, serde_json::Value, Option<SnapshotBalances>)> {
-        let (state, bytes) = tokio::task::spawn_blocking(move || -> Result<_> {
+    ) -> Result<Option<(Status, serde_json::Value, Option<SnapshotBalances>)>> {
+        let Some((state, bytes)) = tokio::task::spawn_blocking(move || -> Result<_> {
             crate::rotation::store::inspect_wallet_snapshot(&dir, &key, expected_id.as_deref())
         })
-        .await??;
+        .await??
+        else {
+            return Ok(None);
+        };
         let scratch = crate::private_fs::tempdir()?;
         let client = LightClient::from_reader(
             bytes.as_slice(),
@@ -397,7 +402,7 @@ impl Treasury {
             "offline treasury must not connect to an indexer"
         );
         let balances = SnapshotBalances::read(&*client.wallet().read().await);
-        Ok((state, address_info(&client).await?, Some(balances)))
+        Ok(Some((state, address_info(&client).await?, Some(balances))))
     }
     pub(crate) async fn snapshot_balances(&self) -> Result<SnapshotBalances> {
         ensure!(self.healthy, "saved treasury snapshot unavailable");
@@ -497,7 +502,7 @@ impl Treasury {
         ensure!(self.healthy, "treasury requires reopen");
         let client = self.client.as_ref().context("treasury unavailable")?;
         let addresses: serde_json::Value =
-            serde_json::from_str(&client.unified_addresses_json().await.to_string())?;
+            crate::strict_json::from_str(&client.unified_addresses_json().await.to_string())?;
         for entry in addresses
             .as_array()
             .context("invalid treasury address list")?
@@ -981,8 +986,6 @@ impl SyncSession {
             .map_err(|_| anyhow::anyhow!("treasury balance unavailable"))?;
         observation.confirmed_pool_balances_zatoshis = Some(crate::rotation::store::PoolBalances {
             ironwood: Some(balance.into_u64()),
-            orchard: None,
-            sapling: None,
         });
         observation.confirmed_shielded_zatoshis = balance.into_u64();
         observation.spendable_shielded_zatoshis = wallet
@@ -998,7 +1001,7 @@ impl SyncSession {
 
 async fn address_info(client: &LightClient) -> Result<serde_json::Value> {
     let mut addresses: serde_json::Value =
-        serde_json::from_str(&client.unified_addresses_json().await.to_string())?;
+        crate::strict_json::from_str(&client.unified_addresses_json().await.to_string())?;
     let chain = client.wallet().read().await.chain_type();
     let rows = addresses.as_array_mut().context("invalid address list")?;
     rows.retain(|address| {

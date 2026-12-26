@@ -52,8 +52,8 @@ async fn scope_ignores_unrelated_validation_and_retains_generated_and_accepted_r
             .find(|j| j.pool_id == accepted)
             .unwrap();
         state
-            .save_funding_quote(
-                &job.id,
+            .save_fixture_quote(
+                &job,
                 &serde_json::to_vec(
                     &json!({"request":{"amount":job.target,"recipient":job.recipient}}),
                 )

@@ -54,7 +54,16 @@ fn state_is_encrypted_exclusive_and_recovers_identity_and_revisions() {
         0
     )
     .unwrap();
-    assert_eq!(status(&dir.path().join("state")).unwrap().pools.len(), 1);
+    assert_eq!(
+        status(
+            &dir.path().join("state"),
+            x402_treazury::rotation::store::ExpectedIdentity::Unbound
+        )
+        .unwrap()
+        .pools
+        .len(),
+        1
+    );
     assert_eq!(store.save_snapshot(1, b"next-secret-snapshot").unwrap(), 2);
     assert!(store.save_snapshot(1, b"stale").is_err());
     for path in std::fs::read_dir(dir.path().join("state")).unwrap() {
@@ -491,7 +500,11 @@ fn committed_state_recovers_after_process_exit_without_destructors() {
         .output()
         .unwrap();
     assert_eq!(result.status.code(), Some(17));
-    let persisted = status(&dir.path().join("state")).unwrap();
+    let persisted = status(
+        &dir.path().join("state"),
+        x402_treazury::rotation::store::ExpectedIdentity::Unbound,
+    )
+    .unwrap();
     let mut s = Store::open(
         &dir.path().join("state"),
         &dir.path().join("key"),
@@ -715,21 +728,27 @@ fn funding_journal_keeps_quote_identity_and_observation_health_after_restart() {
         4
     );
     let job = &jobs[0];
-    s.save_funding_quote(
+    s.select_quote_terms_for_attempt(&job.id, &job.operation_id, &job.target)
+        .unwrap();
+    s.save_funding_quote_for_operation(
         &job.id,
+        &job.operation_id,
         &quote_fixture::bound(&job.target, &job.recipient, "sensitive-bound-quote"),
+        &job.target,
     )
     .unwrap();
     assert!(
-        s.save_funding_quote(
+        s.save_funding_quote_for_operation(
             &job.id,
-            &quote_fixture::bound(&job.target, &job.recipient, "other quote")
+            &job.operation_id,
+            &quote_fixture::bound(&job.target, &job.recipient, "other quote"),
+            &job.target
         )
         .is_err()
     );
     s.accept_preparation(&job.operation_id, Some(&job.pool_id), 100, None)
         .unwrap();
-    s.defer_funding(&job.id, 42, Some("pending"), false)
+    s.record_funding_observation_health(&job.id, &job.operation_id, 42, 1, Some("pending"))
         .unwrap();
     drop(s);
     let s = Store::open(&dir.path().join("state"), &dir.path().join("key"), &id).unwrap();
@@ -743,7 +762,9 @@ fn funding_journal_keeps_quote_identity_and_observation_health_after_restart() {
     assert!(restored.quoted);
     assert_eq!(restored.source_status.as_deref(), Some("PREPARING"));
     assert_eq!(
-        s.funding_quote(&job.id).unwrap().as_slice(),
+        s.funding_quote_for_operation(&job.id, &job.operation_id)
+            .unwrap()
+            .as_slice(),
         quote_fixture::bound(&job.target, &job.recipient, "sensitive-bound-quote").as_slice()
     );
     assert_eq!(restored.next_poll, 42);
@@ -771,9 +792,13 @@ fn complete_backup_restores_keys_quotes_and_pending_source_accounting() {
     )
     .unwrap();
     let jobs = s.funding_jobs().unwrap();
-    s.save_funding_quote(
+    s.select_quote_terms_for_attempt(&jobs[0].id, &jobs[0].operation_id, &jobs[0].target)
+        .unwrap();
+    s.save_funding_quote_for_operation(
         &jobs[0].id,
+        &jobs[0].operation_id,
         &quote_fixture::bound(&jobs[0].target, &jobs[0].recipient, "bound-quote"),
+        &jobs[0].target,
     )
     .unwrap();
     s.accept_preparation("source", Some(&pool), 100, None)
@@ -802,7 +827,10 @@ fn complete_backup_restores_keys_quotes_and_pending_source_accounting() {
         b"durable-signed-bytes"
     );
     assert_eq!(
-        restored.funding_quote(&jobs[0].id).unwrap().as_slice(),
+        restored
+            .funding_quote_for_operation(&jobs[0].id, &jobs[0].operation_id)
+            .unwrap()
+            .as_slice(),
         quote_fixture::bound(&jobs[0].target, &jobs[0].recipient, "bound-quote").as_slice()
     );
     assert!(backup.join("backup.json").is_file());
@@ -821,9 +849,13 @@ fn unprepared_recovery_changes_operation_but_never_releases_signed_liability() {
     )
     .unwrap();
     let job = s.funding_jobs().unwrap().remove(0);
-    s.save_funding_quote(
+    s.select_quote_terms_for_attempt(&job.id, &job.operation_id, &job.target)
+        .unwrap();
+    s.save_funding_quote_for_operation(
         &job.id,
+        &job.operation_id,
         &quote_fixture::bound(&job.target, &job.recipient, "old-quote"),
+        &job.target,
     )
     .unwrap();
     s.close_unprepared_funding(&job.id).unwrap();
@@ -834,10 +866,21 @@ fn unprepared_recovery_changes_operation_but_never_releases_signed_liability() {
     assert_ne!(next.operation_id, job.operation_id);
     assert_eq!(next.recipient, job.recipient);
     assert!(!next.quoted && next.source_status.is_none() && !next.complete);
-    assert!(s.funding_quote(&job.id).is_err());
-    s.save_funding_quote(
-        &job.id,
-        &quote_fixture::bound(&job.target, &job.recipient, "new-quote"),
+    assert!(
+        s.funding_quote_for_operation(&job.id, &job.operation_id)
+            .is_err()
+    );
+    assert!(
+        s.funding_quote_for_operation(&next.id, &next.operation_id)
+            .is_err()
+    );
+    s.select_quote_terms_for_attempt(&next.id, &next.operation_id, &next.target)
+        .unwrap();
+    s.save_funding_quote_for_operation(
+        &next.id,
+        &next.operation_id,
+        &quote_fixture::bound(&next.target, &next.recipient, "new-quote"),
+        &next.target,
     )
     .unwrap();
     s.accept_preparation(&next.operation_id, Some(&pool), 100, None)
@@ -870,9 +913,13 @@ fn operation_and_refund_identity_survive_promotion_and_reopen() {
     let job = s.funding_jobs().unwrap().remove(0);
     s.save_refund_address(&job.id, "fixture-refund-address", 1, b"refund snapshot")
         .unwrap();
-    s.save_funding_quote(
+    s.select_quote_terms_for_attempt(&job.id, &job.operation_id, &job.target)
+        .unwrap();
+    s.save_funding_quote_for_operation(
         &job.id,
+        &job.operation_id,
         &quote_fixture::bound(&job.target, &job.recipient, "immutable quote"),
+        &job.target,
     )
     .unwrap();
     s.accept_preparation(&job.operation_id, Some(&pool), 100, None)
@@ -932,7 +979,9 @@ fn operation_and_refund_identity_survive_promotion_and_reopen() {
         Some("fixture-refund-address")
     );
     assert_eq!(
-        s.funding_quote(&job.id).unwrap().as_slice(),
+        s.funding_quote_for_operation(&job.id, &job.operation_id)
+            .unwrap()
+            .as_slice(),
         quote_fixture::bound(&job.target, &job.recipient, "immutable quote").as_slice()
     );
 }
@@ -1004,32 +1053,52 @@ fn bridge_target_and_quote_commit_atomically_and_survive_restart() {
         })
         .unwrap()
     };
-    s.select_quote_terms(&job.id, &job.operation_id, "2000000", "2000000")
+    s.select_quote_terms_for_attempt(&job.id, &job.operation_id, "2000000")
         .unwrap();
     assert!(
-        s.save_funding_quote_with_target(&job.id, &quote("1000000"), "1000000")
-            .is_err()
+        s.save_funding_quote_for_operation(
+            &job.id,
+            &job.operation_id,
+            &quote("1000000"),
+            "1000000"
+        )
+        .is_err()
     );
     assert!(
-        s.save_funding_quote_with_target(&job.id, &quote("2500000"), "3000000")
-            .is_err()
+        s.save_funding_quote_for_operation(
+            &job.id,
+            &job.operation_id,
+            &quote("2500000"),
+            "3000000"
+        )
+        .is_err()
     );
     // Inject a failure at acceptance; immutable intent and absence of accepted terms remain.
     let db = rusqlite::Connection::open(dir.path().join("state/state.sqlite")).unwrap();
     db.execute_batch("CREATE TRIGGER reject_quote BEFORE UPDATE OF quote ON funding_progress BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
     assert!(
-        s.save_funding_quote_with_target(&job.id, &quote("2500000"), "2500000")
-            .is_err()
+        s.save_funding_quote_for_operation(
+            &job.id,
+            &job.operation_id,
+            &quote("2500000"),
+            "2500000"
+        )
+        .is_err()
     );
     assert_eq!(s.funding_jobs().unwrap()[0].target, "2000000");
     db.execute_batch("DROP TRIGGER reject_quote;").unwrap();
-    s.save_funding_quote_with_target(&job.id, &quote("2500000"), "2500000")
+    s.save_funding_quote_for_operation(&job.id, &job.operation_id, &quote("2500000"), "2500000")
         .unwrap();
-    s.save_funding_quote_with_target(&job.id, &quote("2500000"), "2500000")
+    s.save_funding_quote_for_operation(&job.id, &job.operation_id, &quote("2500000"), "2500000")
         .unwrap();
     assert!(
-        s.save_funding_quote_with_target(&job.id, &quote("3000000"), "3000000")
-            .is_err()
+        s.save_funding_quote_for_operation(
+            &job.id,
+            &job.operation_id,
+            &quote("3000000"),
+            "3000000"
+        )
+        .is_err()
     );
     drop(s);
     let mut s = Store::open(&dir.path().join("state"), &dir.path().join("key"), &id).unwrap();
@@ -1172,7 +1241,7 @@ async fn canonical_depletion_is_debug_without_an_sdk_balance_admission_gate() {
     };
     // Initial zeroes are unfunded allocations, not exhaustion.
     let view = rpc_evidence::acquire(store.chain_query(&pool).unwrap(), amounts(0, 0), 100).await;
-    store.reconcile_pool(&pool, view).unwrap();
+    store.publish_scoped_evidence(&pool, view).unwrap();
     assert_inventory(&store, "ALLOCATED", ["0", "0"], false);
     let view = rpc_evidence::acquire(
         store.chain_query(&pool).unwrap(),
@@ -1180,7 +1249,7 @@ async fn canonical_depletion_is_debug_without_an_sdk_balance_admission_gate() {
         200,
     )
     .await;
-    store.reconcile_pool(&pool, view).unwrap();
+    store.publish_scoped_evidence(&pool, view).unwrap();
     assert_inventory(&store, "READY", ["1000000", "1000000"], true);
     let view = rpc_evidence::acquire(
         store.chain_query(&pool).unwrap(),
@@ -1188,11 +1257,18 @@ async fn canonical_depletion_is_debug_without_an_sdk_balance_admission_gate() {
         300,
     )
     .await;
-    store.reconcile_pool(&pool, view).unwrap();
+    store.publish_scoped_evidence(&pool, view).unwrap();
     assert!(capture.0.lock().unwrap().is_empty());
     assert_inventory(&store, "READY", ["1", "1000000"], true);
     // An incomplete view must roll back without reporting depletion.
-    let before = serde_json::to_value(status(&dir.path().join("state")).unwrap()).unwrap();
+    let before = serde_json::to_value(
+        status(
+            &dir.path().join("state"),
+            x402_treazury::rotation::store::ExpectedIdentity::Unbound,
+        )
+        .unwrap(),
+    )
+    .unwrap();
     let mut incomplete = rpc_evidence::acquire(
         store.chain_query(&pool).unwrap(),
         amounts(0, 1_000_000),
@@ -1200,9 +1276,16 @@ async fn canonical_depletion_is_debug_without_an_sdk_balance_admission_gate() {
     )
     .await;
     incomplete.balances.remove(&wallets[1].id);
-    assert!(store.reconcile_pool(&pool, incomplete).is_err());
+    assert!(store.publish_scoped_evidence(&pool, incomplete).is_err());
     assert_eq!(
-        serde_json::to_value(status(&dir.path().join("state")).unwrap()).unwrap(),
+        serde_json::to_value(
+            status(
+                &dir.path().join("state"),
+                x402_treazury::rotation::store::ExpectedIdentity::Unbound
+            )
+            .unwrap()
+        )
+        .unwrap(),
         before
     );
     assert_inventory(&store, "READY", ["1", "1000000"], true);
@@ -1213,14 +1296,14 @@ async fn canonical_depletion_is_debug_without_an_sdk_balance_admission_gate() {
         500,
     )
     .await;
-    store.reconcile_pool(&pool, view).unwrap();
+    store.publish_scoped_evidence(&pool, view).unwrap();
     let view = rpc_evidence::acquire(
         store.chain_query(&pool).unwrap(),
         amounts(0, 1_000_000),
         600,
     )
     .await;
-    store.reconcile_pool(&pool, view).unwrap();
+    store.publish_scoped_evidence(&pool, view).unwrap();
     assert_inventory(&store, "READY", ["0", "1000000"], true);
     let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
     assert_eq!(logs.matches("evm_wallet_depleted").count(), 1);
@@ -1229,7 +1312,7 @@ async fn canonical_depletion_is_debug_without_an_sdk_balance_admission_gate() {
     assert!(logs.contains(&pool));
     capture.0.lock().unwrap().clear();
     let view = rpc_evidence::acquire(store.chain_query(&pool).unwrap(), amounts(0, 0), 700).await;
-    store.reconcile_pool(&pool, view).unwrap();
+    store.publish_scoped_evidence(&pool, view).unwrap();
     assert_inventory(&store, "READY", ["0", "0"], true);
     let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
     assert_eq!(logs.matches("evm_wallet_depleted").count(), 1);

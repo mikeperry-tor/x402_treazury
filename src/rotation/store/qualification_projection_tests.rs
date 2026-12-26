@@ -80,26 +80,29 @@ fn fixture() -> (tempfile::TempDir, Store) {
                 }),
             )
             .unwrap();
-        // Authored historical disposition lets the next fixture owner prepare.
+        // Authored historical expiry lets the next fixture owner prepare.
         if id == "z-source" {
-            store.confirm_spend(id).unwrap();
+            store
+                .db
+                .execute("UPDATE outgoing SET state='RESOLVED' WHERE id=?1", [id])
+                .unwrap();
+            store
+                .db
+                .execute(
+                    "INSERT INTO expired_operations VALUES(?1,201,?2)",
+                    params![id, store.snapshot().unwrap().0],
+                )
+                .unwrap();
         }
     }
-    store
-        .db
-        .execute(
-            "INSERT INTO expired_operations VALUES('z-source',201,?1)",
-            [store.snapshot().unwrap().0],
-        )
-        .unwrap();
     (dir, store)
 }
 
-// Independent copy of the PRE-Q2 published field contract, deliberately not using
+// Independent copy of the published field contract, deliberately not using
 // the new row adapters/serializer/hash stream. Small fixed synthetic states only.
 fn baseline(db: &Connection, status: &Status) -> Value {
     use sha2::{Digest, Sha256};
-    let jobs: Vec<_> = status.funding_jobs.iter().map(|job| json!({"id":job.id,"pool_id":job.pool_id,"pool_name":job.pool_name,"wallet_id":job.wallet_id,"recipient":job.recipient,"target":job.target,"operation_id":job.operation_id,"quoted":job.quoted,"source_status":job.source_status,"credit_recorded":job.credit_recorded,"complete":job.complete,"provider_outcome":job.provider_outcome})).collect();
+    let jobs: Vec<_> = status.funding_jobs.iter().map(|job| json!({"id":job.id,"pool_id":job.pool_id,"pool_name":job.pool_name,"wallet_id":job.wallet_id,"recipient":job.recipient,"target":job.target,"operation_id":job.operation_id,"quoted":job.quoted,"source_status":job.source_status,"credit_recorded":job.credit_recorded,"complete":job.complete,"provider_outcome":job.provider_outcome,"timed_out":job.timed_out})).collect();
     let operations: Vec<_> = status.treasury_operations.iter().map(|operation| {
         let raw: Vec<u8> = db.query_row("SELECT raw FROM outgoing WHERE id=?1", [&operation.operation_id], |row| row.get(0)).unwrap();
         json!({"operation_id":operation.operation_id,"submission":operation.submission,"attempts":operation.attempts,"facts":operation.facts,"prepared_record_sha256":alloy_primitives::hex::encode(Sha256::digest(raw))})
@@ -118,12 +121,15 @@ fn keys(value: &Value) -> BTreeSet<&str> {
 #[test]
 fn complete_lifecycle_matches_independent_baseline_fields_order_nulls_and_identities() {
     let (_dir, store) = fixture();
-    let status = read_status(&store.db).unwrap();
+    let status = read_status(&store.db, store.network).unwrap();
     let expected = baseline(&store.db, &status);
     let before = store.db.total_changes();
     let actual = store.qualification_lifecycle().unwrap();
     assert_eq!(actual, expected);
-    assert_eq!(store.qualification_state().unwrap()["lifecycle"], expected);
+    assert_eq!(
+        serde_json::json!(store.qualification_state().unwrap())["lifecycle"],
+        expected
+    );
     assert_eq!(store.db.total_changes(), before);
     assert_eq!(
         keys(&actual),
@@ -237,6 +243,7 @@ fn complete_lifecycle_matches_independent_baseline_fields_order_nulls_and_identi
                 "credit_recorded",
                 "complete",
                 "provider_outcome",
+                "timed_out",
             ])
         );
     }
@@ -346,7 +353,7 @@ fn raw_record_hashes_and_expiry_are_exact_without_exporting_or_validating_signed
         "expiry projection must not hide an invalid original submission column"
     );
     assert!(store.status().is_err());
-    store.db.execute_batch("UPDATE treasury_operations SET submission='CONFIRMED' WHERE id='z-source'; PRAGMA ignore_check_constraints=OFF").unwrap();
+    store.db.execute_batch("UPDATE treasury_operations SET submission='PREPARED' WHERE id='z-source'; PRAGMA ignore_check_constraints=OFF").unwrap();
     store
         .db
         .execute("UPDATE outgoing SET raw=X'00' WHERE id='a-source'", [])
@@ -393,7 +400,7 @@ fn raw_record_hashes_and_expiry_are_exact_without_exporting_or_validating_signed
 #[test]
 fn keyed_admission_uses_existing_transaction_and_optional_lifecycle_never_hides_bad_keyed_facts() {
     let (_dir, store) = fixture();
-    let status = read_status(&store.db).unwrap();
+    let status = read_status(&store.db, store.network).unwrap();
     let pool = &status.pools[0];
     let wallet = &pool.addresses[0];
     let generation = pool.reserve_claims[0].generation;
@@ -405,7 +412,11 @@ fn keyed_admission_uses_existing_transaction_and_optional_lifecycle_never_hides_
         [&pool.id],
     )
     .unwrap();
-    let payment = payment_evidence(&tx, "new").unwrap();
+    let snapshot = || {
+        StoreSnapshot::verified(&tx, store.network, ExpectedIdentity::MustMatch(store.id()))
+            .unwrap()
+    };
+    let payment = payment_evidence(snapshot(), "new").unwrap();
     assert_eq!(payment["attempt_id"], "new");
     assert_eq!(
         payment["lifecycle"]["pools"][0]["reserve_claims"][0]["generation"],
@@ -417,7 +428,7 @@ fn keyed_admission_uses_existing_transaction_and_optional_lifecycle_never_hides_
     );
     tx.execute("UPDATE treasury_operations SET facts='not-json'", [])
         .unwrap();
-    let optional = payment_evidence(&tx, "new").unwrap();
+    let optional = payment_evidence(snapshot(), "new").unwrap();
     assert_eq!(
         optional["lifecycle"],
         json!({"available":false,"reason":"status_observation_unavailable"})
@@ -427,7 +438,7 @@ fn keyed_admission_uses_existing_transaction_and_optional_lifecycle_never_hides_
     tx.execute("UPDATE payment_attempts SET amount='0' WHERE id='new'", [])
         .unwrap();
     assert!(
-        payment_evidence(&tx, "new").is_err(),
+        payment_evidence(snapshot(), "new").is_err(),
         "invalid original admission is required even when lifecycle is unavailable"
     );
     drop(tx);
@@ -453,7 +464,7 @@ fn all_collections_use_the_passed_pinned_sql_snapshot_after_another_writer_commi
             |row| row.get(0),
         )
         .unwrap();
-    let before = baseline(&tx, &read_status(&tx).unwrap());
+    let before = baseline(&tx, &read_status(&tx, store.network).unwrap());
     {
         let change = writer.transaction().unwrap();
         change
@@ -474,7 +485,19 @@ fn all_collections_use_the_passed_pinned_sql_snapshot_after_another_writer_commi
         change.commit().unwrap();
     }
     assert_eq!(
-        read_lifecycle(&tx, None).unwrap(),
+        serde_json::to_value(
+            read_lifecycle(
+                StoreSnapshot::verified(
+                    &tx,
+                    store.network,
+                    ExpectedIdentity::MustMatch(store.id())
+                )
+                .unwrap(),
+                None
+            )
+            .unwrap()
+        )
+        .unwrap(),
         before,
         "collection reads cannot mix old wallets with new jobs/operations"
     );
@@ -523,7 +546,7 @@ fn funding_degraded_matches_between_status_and_narrow_lifecycle() {
         .find(|j| j.pool_id == pool)
         .unwrap();
     let check_parity = |store: &Store, expected: bool, label: &str| {
-        let full = store.qualification_state().unwrap()["lifecycle"].clone();
+        let full = serde_json::json!(store.qualification_state().unwrap())["lifecycle"].clone();
         let narrow = store.qualification_lifecycle().unwrap();
         let full_pool = full["pools"]
             .as_array()
@@ -541,8 +564,8 @@ fn funding_degraded_matches_between_status_and_narrow_lifecycle() {
         assert_eq!(narrow_pool["funding_degraded"], expected, "{label} narrow");
     };
     store
-        .save_funding_quote(
-            &job.id,
+        .save_fixture_quote(
+            &job,
             &serde_json::to_vec(
                 &json!({"request":{"amount":job.target,"recipient":job.recipient}}),
             )

@@ -26,12 +26,16 @@ impl Store {
         destination: &Path,
         mut boundary: impl FnMut(Boundary) -> Result<()>,
     ) -> Result<()> {
+        let parent = crate::private_fs::open_parent(destination)?;
         crate::private_fs::create_dir(destination)
             .context("backup destination must not exist and must support private storage")?;
         let database = destination.join("state.sqlite");
         // Pre-create owner-only: SQLite VACUUM INTO accepts an empty file.
         let database_file = private_file(&database, true)?;
         boundary(Boundary::DatabaseWrite)?;
+        // VACUUM inherits NOFOLLOW from the owning connection. Resolve
+        // system aliases in the parent while protecting the destination leaf.
+        let database = sqlite::checked(&database, StrictPrivateDir)?;
         self.db.execute(
             "VACUUM INTO ?1",
             [database.to_str().context("backup path must be UTF-8")?],
@@ -66,11 +70,9 @@ impl Store {
         boundary(Boundary::Publish)?;
         fs::rename(&temporary, destination.join("backup.json"))?;
         boundary(Boundary::DirectorySync)?;
-        File::open(destination)?.sync_all()?;
-        if let Some(parent) = destination.parent().filter(|p| !p.as_os_str().is_empty()) {
-            boundary(Boundary::ParentSync)?;
-            File::open(parent)?.sync_all()?;
-        }
+        crate::private_fs::sync_directory_handle(destination)?.sync_all()?;
+        boundary(Boundary::ParentSync)?;
+        parent.sync_all()?;
         Ok(())
     }
 }
@@ -78,6 +80,37 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wallet_paths_preflight_containing_directories() -> Result<()> {
+        use crate::private_fs::{create_parents, open_parent};
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let cwd = open_parent(Path::new("backup"))?.metadata()?;
+        let current = fs::metadata(".")?;
+        assert_eq!((cwd.dev(), cwd.ino()), (current.dev(), current.ino()));
+        let tmp = tempfile::tempdir()?;
+        let source = Store::create(
+            &tmp.path().join("state"),
+            &tmp.path().join("key"),
+            1,
+            b"initial",
+        )?;
+        assert!(open_parent(&tmp.path().join("key/backup")).is_err());
+        let root = tmp.path().join("destination");
+        crate::private_fs::create_dir(&root)?;
+        let backup = root.join("backup");
+        let state = root.join("new/nested/state");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o300))?;
+        if File::open(&root).is_err() {
+            assert!(source.backup(&backup).is_err());
+            assert!(create_parents(&state).is_err());
+            assert!(!backup.exists() && !root.join("new").exists());
+        }
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+        create_parents(&state)?;
+        assert!(state.parent().unwrap().is_dir() && !state.exists());
+        source.backup(&backup)?;
+        Ok(())
+    }
     #[test]
     fn failed_backups_never_publish_partial_manifests_or_overwrite() {
         for failure in [

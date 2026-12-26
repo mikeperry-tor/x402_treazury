@@ -125,7 +125,7 @@ sources=["api"]
         .unwrap()
         .unwrap();
     let reopened =
-        crate::rotation::store::status(&state)
+        crate::rotation::store::status(&state, crate::rotation::store::ExpectedIdentity::Unbound)
             .unwrap();
     assert_eq!(reopened.funding_jobs.len(), before.funding_jobs.len());
     for (original, current) in before.funding_jobs.iter().zip(&reopened.funding_jobs) {
