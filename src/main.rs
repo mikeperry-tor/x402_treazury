@@ -76,7 +76,7 @@ fn finish(result: Result<()>) -> std::process::ExitCode {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             report_terminal_failure(&error);
-            eprintln!("error: {}", x402_treazury::terminal_error(&error));
+            eprintln!("error: {error:#}");
             if error.is::<x402_treazury::server::ForcedShutdown>() {
                 // The operator explicitly chose force. Returning from tokio::main
                 // would still join blocking store/scan/proving work indefinitely.

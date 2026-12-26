@@ -440,7 +440,7 @@ mod tests {
             error.downcast_ref::<x402_treazury::config_io::ParseError>(),
             Some(x402_treazury::config_io::ParseError::Json(_))
         ));
-        assert!(!format!("{error:?} {}", x402_treazury::terminal_error(&error)).contains("PRIVATE_VALUE"));
+        assert!(!format!("{error:?} {error:#}").contains("PRIVATE_VALUE"));
         let positional = br#"[2,{"mode":"tor"},"digest",{},[]]"#;
         let positional_path = dir.path().join("positional.json");
         std::io::Write::write_all(&mut files::create_file(&positional_path).unwrap(), positional)
@@ -496,7 +496,7 @@ mod tests {
             assert!(args.iter().all(|s| !s.contains("MARKER")));
             let error = observe_with_input(Path::new(&args[2]), &args[4], other.as_slice()).await.unwrap_err();
             assert_eq!(error.to_string(), "receipt RPC input mismatch");
-            assert!(!x402_treazury::terminal_error(&error).contains("MARKER"));
+            assert!(!format!("{error:#}").contains("MARKER"));
             let stop = tokio_util::sync::CancellationToken::new();
             let binary = if exit.is_none() { root.join("missing") } else { "/bin/sh".into() };
             let child = Process::launch(&binary, &["-c".into(), format!("cat >/dev/null && exit {}", exit.unwrap_or(1))],

@@ -157,20 +157,14 @@ fn finalize_run_exit(
 ) -> Result<u8> {
     if let Err(error) = outcome.and_then(|_| check_stop(stop)) {
         if error.downcast_ref::<IncompleteRun>().is_some() {
-            diagnostic!(
-                "qualification incomplete: {}",
-                crate::terminal_error(&error)
-            );
+            diagnostic!("qualification incomplete: {error:#}");
             crate::print_report(report)?;
             return Ok(3);
         }
         return Err(error);
     }
     if let Err(error) = cover_report::require_samples(cover) {
-        diagnostic!(
-            "qualification incomplete: {}",
-            crate::terminal_error(&error)
-        );
+        diagnostic!("qualification incomplete: {error:#}");
         crate::print_report(report)?;
         return Ok(3);
     }

@@ -69,18 +69,6 @@ pub mod private_fs;
 mod strict_json;
 pub use strict_json::{McpStdioFrame, classify_mcp_stdio, validate_mcp_message};
 
-/// TOML diagnostics can quote a whole source line or a rejected value.
-/// Preserve the usual CLI cause chain only when it has no TOML parser error.
-pub fn terminal_error(error: &anyhow::Error) -> String {
-    let Some(parse) = error
-        .chain()
-        .find_map(|e| e.downcast_ref::<toml::de::Error>())
-    else {
-        return format!("{error:#}");
-    };
-    config_io::toml_error(parse).to_string()
-}
-
 #[cfg(test)]
 #[path = "../tests/support/exact.rs"]
 mod exact;

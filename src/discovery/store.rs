@@ -500,9 +500,7 @@ mod tests {
             Store::open(&path, &[]).err().unwrap(),
         ] {
             assert!(error.is::<crate::config_io::ParseError>());
-            assert!(
-                !format!("{error:?} {}", crate::terminal_error(&error)).contains("PRIVATE_VALUE")
-            );
+            assert!(!format!("{error:?} {error:#}").contains("PRIVATE_VALUE"));
         }
     }
 

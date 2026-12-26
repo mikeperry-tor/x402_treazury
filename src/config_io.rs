@@ -38,7 +38,7 @@ impl std::fmt::Display for ParseError {
 }
 impl std::error::Error for ParseError {}
 
-pub(crate) fn toml_error(parse: &toml::de::Error) -> ParseError {
+fn toml_error(parse: &toml::de::Error) -> ParseError {
     let kind = match parse.message() {
         message if message.starts_with("unknown field") => "unknown field",
         message if message.ends_with("expected a boolean") => "expected a boolean",

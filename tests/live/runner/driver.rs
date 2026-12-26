@@ -222,19 +222,17 @@ enum Command {
         manifest: PathBuf,
     },
 }
-use x402_treazury::terminal_error;
-
 #[cfg(test)]
 #[test]
 fn runner_diagnostics_omit_rejected_toml_values() {
     let invalid = manifest::unique(["https://example.invalid/PRIVATE_VALUE"], "pool").unwrap_err();
-    assert!(!terminal_error(&invalid).contains("PRIVATE_VALUE"));
+    assert!(!format!("{invalid:#}").contains("PRIVATE_VALUE"));
     let error = x402_treazury::config_io::parse_toml::<manifest::Manifest>("version='PRIVATE_VALUE'")
         .err()
         .unwrap();
     let error = anyhow::Error::new(error).context("loading qualification manifest");
     assert!(!format!("{error:?}").contains("PRIVATE_VALUE"));
-    assert!(!terminal_error(&error).contains("PRIVATE_VALUE"));
+    assert!(!format!("{error:#}").contains("PRIVATE_VALUE"));
 }
 
 #[tokio::main]
@@ -242,7 +240,7 @@ async fn main() {
     let code = match run().await {
         Ok(code) => code,
         Err(error) => {
-            diagnostic!("live integration: {}", terminal_error(&error));
+            diagnostic!("live integration: {error:#}");
             4
         }
     };
