@@ -2,14 +2,20 @@
 use fs2::FileExt;
 use std::{fs::File, io};
 
-pub(crate) struct ExclusiveLock {
+pub struct ExclusiveLock {
     file: File,
     owner: &'static str,
 }
 
 impl ExclusiveLock {
-    pub(crate) fn acquire(file: File, owner: &'static str) -> io::Result<Self> {
+    pub fn acquire(file: File, owner: &'static str) -> io::Result<Self> {
         file.try_lock_exclusive()?;
+        Ok(Self { file, owner })
+    }
+
+    // Share the unlock guard, but never expose a reader as proof of ownership.
+    pub(crate) fn try_reader(file: File, owner: &'static str) -> io::Result<impl Drop> {
+        FileExt::try_lock_shared(&file)?;
         Ok(Self { file, owner })
     }
 

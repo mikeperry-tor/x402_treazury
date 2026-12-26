@@ -1,7 +1,8 @@
 //! Owner-private storage. Creation permissions are established atomically, before
 //! a second principal could retain a descriptor to a subsequently populated file.
 mod ownership;
-pub(crate) use ownership::ExclusiveLock;
+pub mod sqlite;
+pub use ownership::ExclusiveLock;
 
 use anyhow::{Result, ensure};
 use std::{fs::File, path::Path};
@@ -15,7 +16,29 @@ fn unsupported() -> anyhow::Error {
     .into()
 }
 
-pub(crate) fn create_file(path: &Path) -> Result<File> {
+/// Compare a retained descriptor or SQLite path without disturbing POSIX locks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FileIdentity(u64, u64);
+impl FileIdentity {
+    pub fn at(path: &Path) -> Result<Self> {
+        Self::from_metadata(&std::fs::symlink_metadata(path)?)
+    }
+    pub fn of(file: &File) -> Result<Self> {
+        Self::from_metadata(&file.metadata()?)
+    }
+    fn from_metadata(metadata: &std::fs::Metadata) -> Result<Self> {
+        ensure!(metadata.is_file(), "expected regular file");
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Ok(Self(metadata.dev(), metadata.ino()))
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        Err(unsupported())
+    }
+}
+
+pub fn create_file(path: &Path) -> Result<File> {
     #[cfg(target_os = "macos")]
     let file = macos::create_file(path)?;
     #[cfg(target_os = "linux")]
@@ -41,7 +64,7 @@ pub(crate) fn create_file(path: &Path) -> Result<File> {
     }
 }
 
-pub(crate) fn open_file(path: &Path, write: bool) -> Result<File> {
+pub fn open_file(path: &Path, write: bool) -> Result<File> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -60,36 +83,47 @@ pub(crate) fn open_file(path: &Path, write: bool) -> Result<File> {
     }
 }
 
-pub(crate) fn validate_file(file: &File) -> Result<()> {
-    validate_file_links(file, false)
+pub fn validate_file(file: &File) -> Result<()> {
+    validate_metadata(&file.metadata()?, false)?;
+    #[cfg(target_os = "macos")]
+    macos::validate_acl(file)?;
+    Ok(())
 }
 
-/// Inspect a disposable sidecar without retaining a descriptor for SQLite I/O.
-/// SQLite may unlink its rollback journal between this open and validation.
-pub(crate) fn check_sqlite_sidecar(path: &Path) -> Result<()> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let file = match std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error.into()),
-        };
-        validate_file_links(&file, true)
-    }
+// Closing any descriptor for a live SQLite database or its shared memory
+// releases this process's POSIX locks, including another connection's locks.
+// Leave all opens and closes to SQLite, even for validation.
+pub(crate) fn check_sqlite_database(path: &Path) -> Result<()> {
+    check_sqlite_path(path, false)
+}
+
+pub fn check_sqlite_sidecar(path: &Path) -> Result<()> {
+    check_sqlite_path(path, true)
+}
+
+fn check_sqlite_path(path: &Path, optional: bool) -> Result<()> {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = path;
-        Err(unsupported())
+        let _ = (path, optional);
+        return Err(unsupported());
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let metadata = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if optional && error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        validate_metadata(&metadata, optional)?;
+        #[cfg(target_os = "macos")]
+        macos::validate_path_acl(path)?;
+        Ok(())
     }
 }
 
-fn validate_file_links(file: &File, allow_unlinked: bool) -> Result<()> {
-    let metadata = file.metadata()?;
+fn validate_metadata(metadata: &std::fs::Metadata, allow_unlinked: bool) -> Result<()> {
     ensure!(
         metadata.is_file(),
         "private storage must be an ordinary file"
@@ -99,11 +133,10 @@ fn validate_file_links(file: &File, allow_unlinked: bool) -> Result<()> {
         use std::os::unix::fs::MetadataExt;
         ensure!(
             (metadata.nlink() == 1 || (allow_unlinked && metadata.nlink() == 0))
-                && metadata.mode() & 0o077 == 0,
+                && metadata.mode() & 0o077 == 0
+                && metadata.uid() == unsafe { libc::geteuid() },
             "private storage must be owner-only and singly linked"
         );
-        #[cfg(target_os = "macos")]
-        macos::validate_acl(file)?;
         Ok(())
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -113,7 +146,7 @@ fn validate_file_links(file: &File, allow_unlinked: bool) -> Result<()> {
     }
 }
 
-pub(crate) fn directory(path: &Path) -> Result<File> {
+pub fn directory(path: &Path) -> Result<File> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -121,8 +154,9 @@ pub(crate) fn directory(path: &Path) -> Result<File> {
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(path)?;
+        let metadata = directory.metadata()?;
         ensure!(
-            directory.metadata()?.mode() & 0o077 == 0,
+            metadata.mode() & 0o077 == 0 && metadata.uid() == unsafe { libc::geteuid() },
             "private directory must be owner-only"
         );
         #[cfg(target_os = "macos")]
@@ -136,7 +170,38 @@ pub(crate) fn directory(path: &Path) -> Result<File> {
     }
 }
 
-pub(crate) fn create_dir(path: &Path) -> Result<()> {
+pub(crate) fn open_parent(path: &Path) -> Result<File> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    sync_directory_handle(parent)
+}
+
+pub(crate) fn create_parents(path: &Path) -> Result<()> {
+    let mut missing = Vec::new();
+    for parent in path.ancestors().skip(1) {
+        if parent.as_os_str().is_empty() || parent.try_exists()? {
+            break;
+        }
+        missing.push(parent);
+    }
+    for dir in missing.into_iter().rev() {
+        let parent = open_parent(dir)?;
+        if let Err(error) = create_dir(dir) {
+            let raced = error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists);
+            if !raced || !dir.is_dir() {
+                return Err(error);
+            }
+        }
+        parent.sync_all()?;
+    }
+    Ok(())
+}
+
+pub fn create_dir(path: &Path) -> Result<()> {
     #[cfg(target_os = "macos")]
     macos::create_dir(path)?;
     #[cfg(target_os = "linux")]
@@ -158,16 +223,28 @@ pub(crate) fn create_dir(path: &Path) -> Result<()> {
     }
 }
 
+pub(crate) fn sync_directory_handle(path: &Path) -> Result<File> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        Ok(std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY)
+            .open(path)?)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = path;
+        Err(unsupported())
+    }
+}
+
 /// Parent ACL validation for SQLite-created sidecars. Parent mode/namespace
 /// authority belongs to the caller; this does not claim to authenticate aliases.
 pub(crate) fn parent_acl(path: &Path) -> Result<()> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        let parent = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY)
-            .open(path)?;
+        let parent = sync_directory_handle(path)?;
         #[cfg(target_os = "macos")]
         macos::validate_parent_acl(&parent)?;
         // SQLite copies the validated 0600 database mode to its sidecars. On
@@ -183,7 +260,7 @@ pub(crate) fn parent_acl(path: &Path) -> Result<()> {
     }
 }
 
-pub(crate) struct TempDir(std::path::PathBuf);
+pub struct TempDir(std::path::PathBuf);
 impl TempDir {
     pub(crate) fn path(&self) -> &Path {
         &self.0
@@ -232,6 +309,7 @@ mod macos {
         fn acl_init(count: libc::c_int) -> Native;
         fn acl_free(acl: Native) -> libc::c_int;
         fn acl_get_fd(fd: libc::c_int) -> Native;
+        fn acl_get_link_np(path: *const libc::c_char, kind: libc::c_int) -> Native;
         fn acl_get_entry(acl: Native, entry: libc::c_int, result: *mut Native) -> libc::c_int;
         fn acl_get_tag_type(entry: Native, tag: *mut libc::c_int) -> libc::c_int;
         fn acl_get_flagset_np(acl: Native, result: *mut Native) -> libc::c_int;
@@ -334,12 +412,21 @@ mod macos {
         validate_acl_fd(file.as_raw_fd(), true)
     }
     fn validate_acl_fd(fd: libc::c_int, inheriting_files_only: bool) -> Result<()> {
-        let acl = Acl(unsafe { acl_get_fd(fd) });
+        check_acl(Acl(unsafe { acl_get_fd(fd) }), inheriting_files_only)
+    }
+    pub(super) fn validate_path_acl(path: &Path) -> Result<()> {
+        const ACL_TYPE_EXTENDED: libc::c_int = 0x100;
+        let path = CString::new(path.as_os_str().as_bytes())?;
+        check_acl(
+            Acl(unsafe { acl_get_link_np(path.as_ptr(), ACL_TYPE_EXTENDED) }),
+            false,
+        )
+    }
+    fn check_acl(acl: Acl, inheriting_files_only: bool) -> Result<()> {
         if acl.0.is_null() {
             let error = std::io::Error::last_os_error();
-            // Darwin's descriptor getter returns ENOENT when FILESEC_ACL is
-            // absent after successful fstatx_np. This is not a missing path;
-            // every other retrieval error still fails closed.
+            // Darwin reports ENOENT for an absent FILESEC_ACL. Required
+            // database paths must also pass stat and SQLite's no-create open.
             if error.raw_os_error() == Some(libc::ENOENT) {
                 return Ok(());
             }
@@ -381,6 +468,40 @@ mod macos {
     }
 }
 
+// SQLite also tracks locks in process memory. Only a separate process
+// can tell whether the kernel still excludes a writer.
+#[cfg(test)]
+pub(crate) fn assert_writer_excluded(path: &Path) {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .env_clear()
+        .envs(std::env::var("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
+        .args([
+            "--ignored",
+            "--exact",
+            "private_fs::sqlite_writer_probe",
+            "--nocapture",
+        ])
+        .env("TREAZURY_LOCK_PROBE", path)
+        .output()
+        .unwrap();
+    crate::exact::assert_passed(&output);
+}
+
+#[test]
+#[ignore = "invoked with a temporary database by the lock tests"]
+fn sqlite_writer_probe() {
+    let path = std::env::var_os("TREAZURY_LOCK_PROBE").unwrap();
+    let db =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .unwrap();
+    db.busy_timeout(std::time::Duration::ZERO).unwrap();
+    let error = db.execute_batch("BEGIN IMMEDIATE").unwrap_err();
+    assert_eq!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy)
+    );
+}
+
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
@@ -402,6 +523,7 @@ mod tests {
         let alias = temporary.path().join("alias");
         symlink(&path, &alias).unwrap();
         assert!(open_file(&alias, false).is_err());
+        assert!(check_sqlite_database(&alias).is_err());
         assert!(check_sqlite_sidecar(&alias).is_err());
         std::fs::remove_file(alias).unwrap();
         let link = temporary.path().join("hardlink");
@@ -421,15 +543,16 @@ mod tests {
         let path = temporary.path().join("state.sqlite-journal");
         let file = create_file(&path).unwrap();
         check_sqlite_sidecar(&path).unwrap();
-        // Reproduce SQLite unlinking a journal after the inspector opens it.
+        // Model the zero-link metadata seen during journal removal.
         std::fs::remove_file(&path).unwrap();
-        validate_file_links(&file, true).unwrap();
+        validate_metadata(&file.metadata().unwrap(), true).unwrap();
         assert!(validate_file(&file).is_err());
         check_sqlite_sidecar(&path).unwrap();
-        // Removal does not excuse unsafe permissions on the inspected descriptor.
+        assert!(check_sqlite_database(&path).is_err());
+        // Removal does not excuse unsafe permissions.
         file.set_permissions(std::fs::Permissions::from_mode(0o644))
             .unwrap();
-        assert!(validate_file_links(&file, true).is_err());
+        assert!(validate_metadata(&file.metadata().unwrap(), true).is_err());
     }
 
     #[test]

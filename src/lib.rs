@@ -1,3 +1,6 @@
+//! Internal implementation shared by the executable, repository tools, and tests.
+//! This crate has no supported external Rust API.
+
 pub mod catalog;
 #[doc(hidden)]
 pub mod catalog_refresh;
@@ -61,4 +64,44 @@ mod test_log_capture;
 #[path = "../tests/support/ports.rs"]
 pub(crate) mod test_ports;
 
-mod private_fs;
+pub mod config_io;
+pub mod private_fs;
+mod strict_json;
+pub use strict_json::validate_mcp_message;
+
+/// TOML diagnostics can quote a whole source line or a rejected value.
+/// Preserve the usual CLI cause chain only when it has no TOML parser error.
+pub fn terminal_error(error: &anyhow::Error) -> String {
+    let Some(parse) = error
+        .chain()
+        .find_map(|e| e.downcast_ref::<toml::de::Error>())
+    else {
+        return format!("{error:#}");
+    };
+    config_io::toml_error(parse).to_string()
+}
+
+#[cfg(test)]
+#[path = "../tests/support/exact.rs"]
+mod exact;
+
+#[cfg(test)]
+extern crate self as x402_treazury;
+
+#[cfg(test)]
+#[path = "../tests/support/credit_observation.rs"]
+mod credit_observation;
+
+#[cfg(test)]
+#[path = "../tests/support/rpc_evidence.rs"]
+mod rpc_evidence;
+
+#[test]
+fn misspelled_child_selector_fails_even_on_successful_exit() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "missing::child_fixture"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(std::panic::catch_unwind(|| exact::assert_passed(&output)).is_err());
+}
