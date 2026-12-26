@@ -384,6 +384,7 @@ async fn pending_bootstrap_completes_captured_credit_while_source_stays_owned() 
     let sender = crate::treasury::submission::GrpcSubmission::new(origin.clone(), origin).unwrap();
     let initialized = InitializedWallets {
         wallets: BTreeMap::new(),
+        base_shutdown: None,
         managed_pools: Vec::new(),
         bootstrap_obstructions: BTreeSet::new(),
         runtime: ManagedRuntime::Treasury(Box::new(TreasuryRuntime {

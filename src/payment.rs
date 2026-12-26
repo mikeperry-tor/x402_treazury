@@ -679,6 +679,10 @@ impl PaidClient {
     ) -> Result<crate::output::HttpOutput> {
         self.execute_response_scoped(route, progress, None).await
     }
+    /// Stop accepting calls and cancel between-attempt Retry-After sleeps.
+    pub(crate) fn close_admission(&self) {
+        self.work.close();
+    }
     /// Stop accepting calls and wait for already accepted response/output work.
     /// Clones share the same lifecycle; cancellation of a waiter does not stop it.
     pub async fn drain(&self) {

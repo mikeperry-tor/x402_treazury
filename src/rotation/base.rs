@@ -249,6 +249,7 @@ pub struct BaseRpc {
     identity: crate::network::IsolationId,
     url: reqwest::Url,
     fallbacks: Vec<BaseRpc>,
+    shutdown: tokio_util::sync::CancellationToken,
 }
 pub fn now() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
@@ -285,8 +286,22 @@ impl BaseRpc {
             identity: crate::network::IsolationId::discovery(url)?,
             url: secure_endpoint(url)?,
             fallbacks: vec![],
+            shutdown: tokio_util::sync::CancellationToken::new(),
         })
     }
+
+    pub(crate) fn shutdown_token(&self) -> tokio_util::sync::CancellationToken {
+        self.shutdown.clone()
+    }
+
+    pub(crate) fn with_shutdown(mut self, shutdown: tokio_util::sync::CancellationToken) -> Self {
+        self.shutdown = shutdown.clone();
+        for fallback in &mut self.fallbacks {
+            fallback.shutdown = shutdown.clone();
+        }
+        self
+    }
+
     /// Only operator-selected endpoints; every attempt constructs a whole chain view.
     pub fn with_fallbacks(urls: &[String]) -> Result<Self> {
         ensure!(
@@ -305,6 +320,9 @@ impl BaseRpc {
             .map(|url| Self::new(url))
             .collect::<Result<Vec<_>>>()?;
         let mut primary = endpoints.remove(0);
+        for fallback in &mut endpoints {
+            fallback.shutdown = primary.shutdown.clone();
+        }
         primary.fallbacks = endpoints;
         Ok(primary)
     }
@@ -313,6 +331,7 @@ impl BaseRpc {
             identity: crate::network::IsolationId::evm(address)?,
             url: self.url.clone(),
             fallbacks: vec![],
+            shutdown: self.shutdown.clone(),
         })
     }
     /// A complete single-owner proof uses that owner's transport, including
@@ -426,7 +445,16 @@ impl BaseRpc {
             false,
             crate::network::HttpPolicy::COMPATIBLE,
         )?;
-        transport::rpc(network, selected, &self.url, method, params, validate).await
+        transport::rpc(
+            network,
+            selected,
+            &self.url,
+            method,
+            params,
+            &self.shutdown,
+            validate,
+        )
+        .await
     }
 
     async fn block(&self, tag: &str) -> Result<(Anchor, u64)> {

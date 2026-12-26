@@ -1,6 +1,6 @@
 //! Ownership of accepted calls is independent of MCP response delivery.
 use std::sync::{Arc, Mutex};
-use tokio_util::task::TaskTracker;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{Instrument, instrument::WithSubscriber};
 
 #[derive(Clone, Default)]
@@ -11,11 +11,27 @@ pub struct Work {
 #[derive(Default)]
 struct Inner {
     closed: Mutex<bool>,
+    closing: CancellationToken,
     tasks: TaskTracker,
 }
 
 tokio::task_local! {
     static OWNERS: Vec<Arc<Inner>>;
+}
+
+/// Resolves once any enclosing `Work` owner begins draining; stays pending
+/// outside `Work::run` so independent background tasks are unaffected.
+pub(crate) async fn shutdown_cancelled() {
+    let owners = OWNERS.try_with(Clone::clone).unwrap_or_default();
+    if owners.is_empty() {
+        return std::future::pending::<()>().await;
+    }
+    futures_util::future::select_all(
+        owners
+            .iter()
+            .map(|owner| Box::pin(owner.closing.cancelled())),
+    )
+    .await;
 }
 
 impl Work {
@@ -59,6 +75,7 @@ impl Work {
 
     pub fn close(&self) {
         *self.inner.closed.lock().expect("work admission lock") = true;
+        self.inner.closing.cancel();
         self.inner.tasks.close();
     }
 
@@ -73,5 +90,41 @@ impl Work {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::network::{RetryAfter, sleep_retry_after};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn outer_work_drain_cancels_nested_beyond_clock_retry_after() {
+        let listener = Work::default();
+        let payer = Work::default();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let entered_task = entered.clone();
+        let listener_task = listener.clone();
+        let payer_task = payer.clone();
+        let call = tokio::spawn(async move {
+            listener_task
+                .run(async move {
+                    payer_task
+                        .run(async move {
+                            entered_task.notify_one();
+                            sleep_retry_after(Some(RetryAfter::BeyondClock)).await
+                        })
+                        .await
+                        .unwrap()
+                })
+                .await
+                .unwrap()
+        });
+        entered.notified().await;
+        tokio::time::timeout(Duration::from_secs(2), listener.drain())
+            .await
+            .expect("drain must not deadlock on BeyondClock Retry-After");
+        assert!(!call.await.unwrap());
     }
 }

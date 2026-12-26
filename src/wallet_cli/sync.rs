@@ -317,7 +317,10 @@ async fn observe_usdc(
         .as_ref()
         .context("missing Base settings")
         .and_then(|funding| {
-            BaseRpc::with_fallbacks(&funding.base_rpc_urls(|name| std::env::var(name).ok())?)
+            Ok(
+                BaseRpc::with_fallbacks(&funding.base_rpc_urls(|name| std::env::var(name).ok())?)?
+                    .with_shutdown(stop.clone()),
+            )
         });
     let base = match base {
         Ok(base) => base,

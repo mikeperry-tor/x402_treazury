@@ -1487,9 +1487,12 @@ impl Deployment {
         wallets: &mut BTreeMap<String, PaidClient>,
         managed_pools: &mut Vec<std::sync::Arc<crate::rotation::manager::ManagedPool>>,
         bootstrap_obstructions: &mut BTreeSet<String>,
-    ) -> Result<ManagedRuntime> {
+    ) -> Result<(ManagedRuntime, Option<CancellationToken>)> {
         let allow_store_only = mode == WalletInitMode::AllowStoreOnly;
         let mut capabilities = self.wallet_setup(env, true, allow_store_only).await?;
+        let base_shutdown = capabilities
+            .base()
+            .map(crate::rotation::base::BaseRpc::shutdown_token);
         let store = capabilities.store();
         let setup: Result<()> = async {
             let funding_service = capabilities.funding_service();
@@ -1559,12 +1562,15 @@ impl Deployment {
             capabilities.close().await?;
             return Err(error);
         }
-        Ok(self.build_managed_runtime(
-            capabilities,
-            store,
-            restriction,
-            only_wallets,
-            bootstrap_obstructions,
+        Ok((
+            self.build_managed_runtime(
+                capabilities,
+                store,
+                restriction,
+                only_wallets,
+                bootstrap_obstructions,
+            ),
+            base_shutdown,
         ))
     }
 
@@ -1585,12 +1591,13 @@ impl Deployment {
         self.validate_static_identities(only_wallets).await?;
         let mut wallets = self.static_wallets(env, only_wallets, relay_wallets)?;
         let mut runtime = ManagedRuntime::None;
+        let mut base_shutdown = None;
         let mut managed_pools = Vec::new();
         let mut bootstrap_obstructions = BTreeSet::new();
         if self.wallet_resolution.wallets.iter().any(|(name, wallet)| {
             only_wallets.is_none_or(|selected| selected.contains(name)) && wallet.managed()
         }) {
-            runtime = self
+            (runtime, base_shutdown) = self
                 .initialize_managed_wallets(
                     env,
                     restriction,
@@ -1605,6 +1612,7 @@ impl Deployment {
                 return Ok(InitializedWallets {
                     wallets,
                     runtime,
+                    base_shutdown,
                     managed_pools,
                     bootstrap_obstructions,
                 });
@@ -1637,6 +1645,7 @@ impl Deployment {
         Ok(InitializedWallets {
             wallets,
             runtime,
+            base_shutdown,
             managed_pools,
             bootstrap_obstructions,
         })
@@ -2151,6 +2160,7 @@ impl Deployment {
                 .map(|name| (name.clone(), PaidClient::unsigned()))
                 .collect(),
             runtime: ManagedRuntime::None,
+            base_shutdown: None,
             managed_pools: Vec::new(),
             bootstrap_obstructions: BTreeSet::new(),
         })
@@ -2319,6 +2329,7 @@ impl Deployment {
         };
         let wallets = initialized.wallets;
         let runtime = initialized.runtime;
+        let base_shutdown = initialized.base_shutdown;
         let managed_pools = initialized.managed_pools;
         let deferred_wallets = wallets.clone();
         let bound = self
@@ -2332,6 +2343,9 @@ impl Deployment {
         } = match bound {
             Ok(bound) => bound,
             Err(error) => {
+                if let Some(base_stop) = &base_shutdown {
+                    base_stop.cancel();
+                }
                 drop(deferred_wallets);
                 drop(managed_pools);
                 drop(self);
@@ -2379,6 +2393,7 @@ impl Deployment {
             #[cfg(test)]
             funding_exit: None,
             runtime,
+            base_shutdown,
             managed_pools,
         })
     }
@@ -2799,6 +2814,7 @@ enum WalletInitMode {
 struct InitializedWallets {
     wallets: BTreeMap<String, PaidClient>,
     runtime: ManagedRuntime,
+    base_shutdown: Option<CancellationToken>,
     managed_pools: Vec<std::sync::Arc<crate::rotation::manager::ManagedPool>>,
     bootstrap_obstructions: BTreeSet<String>,
 }
@@ -2817,6 +2833,7 @@ pub struct RunningDeployment {
     #[cfg(test)]
     funding_exit: Option<CancellationToken>,
     runtime: ManagedRuntime,
+    base_shutdown: Option<CancellationToken>,
     managed_pools: Vec<std::sync::Arc<crate::rotation::manager::ManagedPool>>,
     listeners: Vec<(String, TcpListener, axum::Router)>,
 }
@@ -2832,6 +2849,10 @@ impl RunningDeployment {
         let _cancel_on_drop = stop.clone().drop_guard();
         let reconciliation_stop = CancellationToken::new();
         let _reconciliation_on_drop = reconciliation_stop.clone().drop_guard();
+        let _base_on_drop = self
+            .base_shutdown
+            .as_ref()
+            .map(|token| token.clone().drop_guard());
         let direct_service = self.runtime.direct_service();
         let direct_observer = direct_service
             .as_ref()
@@ -3036,6 +3057,9 @@ impl RunningDeployment {
         for work in &self.accepted_work {
             work.close();
         }
+        if let Some(base_stop) = &self.base_shutdown {
+            base_stop.cancel();
+        }
         listener_stop.cancel();
         if let Some(service) = &direct_service {
             service.stop_provider_reads();
@@ -3065,9 +3089,7 @@ impl RunningDeployment {
         if let Some(manager) = refresh_manager {
             manager.drain_owned_work().await;
         }
-        for relay in deferred_relays {
-            relay.drain().await;
-        }
+        drain_deferred_relays(deferred_relays).await;
         drop(deferred_owner);
         if let Some(service) = direct_service {
             service.drain_provider_writes().await;
@@ -3095,6 +3117,17 @@ impl RunningDeployment {
             engine.emit_summary();
         }
         result.and(deferred_result)
+    }
+}
+
+async fn drain_deferred_relays(relays: Vec<std::sync::Arc<crate::discovery_relay::Relay>>) {
+    // Close admission on every relay before awaiting any drain so two wallets
+    // sharing a relay provider gate cannot deadlock on a Retry-After wait.
+    for relay in &relays {
+        relay.close_admission();
+    }
+    for relay in relays {
+        relay.drain().await;
     }
 }
 

@@ -48,10 +48,14 @@ impl Manager {
         binding
     }
 
-    /// After listener work drains, finish refresh publication, then close payer
-    /// admission and retain accepted background metadata payments through completion.
+    /// After listener work drains, close payer admission so parked Retry-After
+    /// waits exit promptly, finish refresh publication, and drain accepted
+    /// background metadata payments through completion.
     pub(crate) async fn drain_owned_work(&self) {
         self.refresh_tasks.close();
+        for payer in self.payers.values() {
+            payer.close_admission();
+        }
         self.refresh_tasks.wait().await;
         futures_util::future::join_all(self.payers.values().map(PaidClient::drain)).await;
     }

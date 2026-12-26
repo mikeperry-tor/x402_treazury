@@ -72,12 +72,14 @@ async fn rpc(
     method: &'static str,
     params: Value,
 ) -> Result<Value> {
+    let shutdown = tokio_util::sync::CancellationToken::new();
     super::rpc(
         crate::network::global(),
         http.clone(),
         url,
         method,
         params,
+        &shutdown,
         |value| Ok((value, true)),
     )
     .await
@@ -252,9 +254,16 @@ async fn untrusted_tls_is_reported_without_retry_or_verification_bypass() {
             crate::network::HttpPolicy::COMPATIBLE,
         )
         .unwrap();
-    let error = super::rpc(&context, http, &url, "eth_chainId", json!([]), |value| {
-        Ok((value, true))
-    })
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let error = super::rpc(
+        &context,
+        http,
+        &url,
+        "eth_chainId",
+        json!([]),
+        &shutdown,
+        |value| Ok((value, true)),
+    )
     .await
     .unwrap_err();
     assert!(error.to_string().contains("TLS"), "{error}");

@@ -362,4 +362,55 @@ mod tests {
                 .financial_checkpoint
         );
     }
+
+    #[tokio::test]
+    async fn base_shutdown_token_cancels_detached_retry_after_and_releases_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::rotation::store::Store::create(
+            &dir.path().join("state"),
+            &dir.path().join("key"),
+            1,
+            b"seed",
+        )
+        .unwrap();
+        let (handle, worker) = crate::rotation::store::StoreHandle::spawn(store);
+        let stop = tokio_util::sync::CancellationToken::new();
+        let rpc =
+            BaseRpc::with_fallbacks(&["http://127.0.0.1:1".into(), "http://127.0.0.1:2".into()])
+                .unwrap()
+                .with_shutdown(stop.clone());
+        let fallback_token = rpc.fallbacks[0].shutdown_token();
+        let address_token = rpc
+            .for_address("0x0000000000000000000000000000000000000001")
+            .unwrap()
+            .shutdown_token();
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let entered_task = entered.clone();
+        let shutdown = rpc.shutdown_token();
+        let detached = tokio::spawn(async move {
+            let _store_owner = handle;
+            entered_task.notify_one();
+            crate::network::sleep_retry_after_or_cancel(
+                Some(crate::network::RetryAfter::BeyondClock),
+                &shutdown,
+            )
+            .await
+        });
+        entered.notified().await;
+        tokio::task::yield_now().await;
+
+        stop.cancel();
+        assert!(fallback_token.is_cancelled());
+        assert!(address_token.is_cancelled());
+        let elapsed = tokio::time::timeout(std::time::Duration::from_secs(2), detached)
+            .await
+            .expect("shutdown token must cancel detached retry wait")
+            .unwrap();
+        assert!(!elapsed);
+        tokio::time::timeout(std::time::Duration::from_secs(2), worker)
+            .await
+            .expect("store worker must exit once detached owner drops StoreHandle")
+            .unwrap();
+    }
 }

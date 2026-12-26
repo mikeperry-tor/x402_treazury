@@ -189,6 +189,7 @@ async fn tor_retry_wait_child() {
     .unwrap();
     assert_eq!(output.bytes, b"free");
     assert_eq!(observed.count("/retained"), 1);
+    observed.wait_for("/retained", 2).await;
     observed.release_recovery.notify_one();
     retained.drain().await;
     assert_eq!(observed.count("/retained"), 2);
@@ -225,6 +226,7 @@ async fn tor_retry_wait_child() {
         observed.wait_for(path, 1).await;
         waiter.abort();
         assert!(waiter.await.unwrap_err().is_cancelled());
+        observed.wait_for(path, 2).await;
         observed.release_recovery.notify_one();
         retained.drain().await;
         assert_eq!(observed.count(path), 2);

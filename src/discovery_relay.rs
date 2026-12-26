@@ -550,6 +550,9 @@ impl Relay {
     pub fn allows(&self, source: &str) -> bool {
         self.sources.is_empty() || self.sources.iter().any(|s| s == source)
     }
+    pub(crate) fn close_admission(&self) {
+        self.client.close_admission();
+    }
     pub async fn drain(&self) {
         self.client.drain().await;
     }
@@ -776,7 +779,10 @@ impl Relay {
         }
         // The origin's handoff delay precedes accepted relay work. Cancellation
         // here cannot abandon a relay authorization or retain serialization.
-        crate::network::sleep_retry_after(retry_after).await;
+        anyhow::ensure!(
+            crate::network::sleep_retry_after(retry_after).await,
+            "work owner is draining; relay handoff cancelled"
+        );
         let relay = self.clone();
         let client = self.client.clone();
         self.client
@@ -1844,6 +1850,70 @@ pub(crate) mod tests {
             task.abort();
             origin.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn closing_all_shared_relays_before_draining_avoids_cross_wallet_deadlock() {
+        let shared = Arc::new(tokio::sync::Mutex::new(State::default()));
+        let provider_key = "shared-provider-gate".to_owned();
+        let gate = {
+            let mut state = shared.lock().await;
+            state
+                .providers
+                .entry(provider_key.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let wallet_a = PaidClient::unsigned();
+        let wallet_b = PaidClient::unsigned();
+        let b_acquired = Arc::new(tokio::sync::Notify::new());
+        let a_waiting = Arc::new(tokio::sync::Notify::new());
+
+        // Wallet B holds the shared provider gate during an unrepresentable
+        // Retry-After wait while Wallet A queues behind that same gate.
+        let b_gate = gate.clone();
+        let b_ready = b_acquired.clone();
+        let b_client = wallet_b.clone();
+        let task_b = tokio::spawn(async move {
+            b_client
+                .run_owned(async move {
+                    let _guard = b_gate.lock_owned().await;
+                    b_ready.notify_one();
+                    crate::network::sleep_retry_after(Some(crate::network::RetryAfter::BeyondClock))
+                        .await
+                })
+                .await
+                .unwrap()
+        });
+        b_acquired.notified().await;
+
+        let a_gate = gate.clone();
+        let a_ready = a_waiting.clone();
+        let a_client = wallet_a.clone();
+        let task_a = tokio::spawn(async move {
+            a_client
+                .run_owned(async move {
+                    a_ready.notify_one();
+                    let _guard = a_gate.lock_owned().await;
+                })
+                .await
+                .unwrap()
+        });
+        a_waiting.notified().await;
+        tokio::task::yield_now().await;
+
+        // Closing admission for every relay owner before awaiting any drain
+        // releases Wallet B's wait so draining Wallet A first cannot deadlock.
+        wallet_a.close_admission();
+        wallet_b.close_admission();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            wallet_a.drain().await;
+            wallet_b.drain().await;
+        })
+        .await
+        .expect("closing all relay owners before draining must not deadlock");
+        assert!(!task_b.await.unwrap());
+        task_a.await.unwrap();
     }
 }
 

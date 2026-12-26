@@ -7,6 +7,7 @@ use std::sync::Arc;
 pub(crate) struct ExistingRead {
     client: Option<PaidClient>,
     owner: Option<StoreOnlyOwner>,
+    base_shutdown: Option<tokio_util::sync::CancellationToken>,
 }
 impl ExistingRead {
     pub(crate) async fn load(config: &MetaConfig, listener: &str) -> Result<Self> {
@@ -47,6 +48,7 @@ impl ExistingRead {
                 Ok(Self {
                     client: Some(client),
                     owner: None,
+                    base_shutdown: None,
                 })
             }
             WalletConfig::ZcashRotation {
@@ -64,6 +66,7 @@ impl ExistingRead {
                 funding.validate_base()?;
                 let urls = funding.base_rpc_urls(env)?;
                 let base = crate::rotation::base::BaseRpc::with_fallbacks(&urls)?;
+                let base_shutdown = base.shutdown_token();
                 let store = crate::treasury::Treasury::open_shared_state(
                     treasury.state_dir.clone(),
                     treasury.key_file.clone(),
@@ -89,8 +92,10 @@ impl ExistingRead {
                     Ok(client) => Ok(Self {
                         client: Some(client),
                         owner: Some(owner),
+                        base_shutdown: Some(base_shutdown),
                     }),
                     Err(error) => {
+                        base_shutdown.cancel();
                         owner.close().await?;
                         Err(error)
                     }
@@ -105,6 +110,9 @@ impl ExistingRead {
             .clone()
     }
     pub(crate) async fn close(mut self) -> Result<()> {
+        if let Some(shutdown) = self.base_shutdown.take() {
+            shutdown.cancel();
+        }
         if let Some(client) = self.client.take() {
             client.drain().await;
             drop(client);
@@ -341,6 +349,11 @@ mod tests {
         })
         .await
         .unwrap();
+        let base_shutdown = owner
+            .base_shutdown
+            .clone()
+            .expect("managed existing read owns BaseRpc shutdown token");
+        assert!(!base_shutdown.is_cancelled());
         let client = owner.client();
         assert!(
             client.documentation_identity().await.is_err(),
@@ -351,6 +364,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        assert!(base_shutdown.is_cancelled());
         assert_eq!(*calls.lock().unwrap(), ["BASE_ONLY"]);
         let store = Store::open(&state, &key, &id).unwrap();
         assert_eq!(

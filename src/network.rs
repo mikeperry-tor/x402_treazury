@@ -1013,11 +1013,35 @@ impl RetryAfter {
         }
     }
 }
-pub(crate) async fn sleep_retry_after(deadline: Option<RetryAfter>) {
-    match deadline {
-        Some(RetryAfter::At(deadline)) => tokio::time::sleep_until(deadline).await,
-        Some(RetryAfter::BeyondClock) => std::future::pending::<()>().await,
-        None => {}
+/// Wait until `deadline` unless an enclosing `Work` owner is draining.
+/// Returns `true` when the wait elapsed, or `false` if cancelled by shutdown.
+pub(crate) async fn sleep_retry_after(deadline: Option<RetryAfter>) -> bool {
+    let Some(deadline) = deadline else {
+        return true;
+    };
+    let wait = async {
+        match deadline {
+            RetryAfter::At(deadline) => tokio::time::sleep_until(deadline).await,
+            RetryAfter::BeyondClock => std::future::pending::<()>().await,
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = crate::server::work::shutdown_cancelled() => false,
+        _ = wait => true,
+    }
+}
+
+/// Wait until `deadline` unless either an enclosing `Work` owner or `cancel`
+/// signals shutdown (used by retained background tasks that detach from `Work`).
+pub(crate) async fn sleep_retry_after_or_cancel(
+    deadline: Option<RetryAfter>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => false,
+        elapsed = sleep_retry_after(deadline) => elapsed,
     }
 }
 

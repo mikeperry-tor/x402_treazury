@@ -219,9 +219,13 @@ impl InitializedWallets {
         let Self {
             wallets,
             runtime,
+            base_shutdown,
             managed_pools,
             ..
         } = self;
+        if let Some(base_stop) = base_shutdown {
+            base_stop.cancel();
+        }
         drop(wallets);
         drop(managed_pools);
         runtime.close().await
@@ -236,9 +240,13 @@ async fn supervise(
     let InitializedWallets {
         wallets,
         runtime,
+        base_shutdown,
         managed_pools,
         bootstrap_obstructions,
     } = initialized;
+    let _base_on_drop = base_shutdown
+        .as_ref()
+        .map(|token| token.clone().drop_guard());
     // No paid clients or pool gates are needed. Drop their store handles before
     // closing the owner, whose close waits for the store worker to drain.
     drop(wallets);
@@ -324,6 +332,13 @@ async fn supervise(
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     };
+    let _forward_stop = base_shutdown.clone().map(|base_stop| {
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            stop.cancelled().await;
+            base_stop.cancel();
+        })
+    });
     let summary = run_workers(
         monitor,
         owner.run_commands(commands, sender, stop.clone()),
@@ -333,6 +348,9 @@ async fn supervise(
         stop,
     )
     .await?;
+    if let Some(task) = _forward_stop {
+        task.abort();
+    }
     tracing::info!(
         wallets = names.len(),
         "Initial managed capacity bootstrap complete"
@@ -737,6 +755,7 @@ mod tests {
         let initialized = InitializedWallets {
             wallets: BTreeMap::new(),
             runtime: ManagedRuntime::StoreOnly(StoreOnlyOwner::new(state)),
+            base_shutdown: None,
             managed_pools: Vec::new(),
             bootstrap_obstructions: BTreeSet::new(),
         };

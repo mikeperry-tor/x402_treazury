@@ -160,7 +160,13 @@ where
         match attempt(current.clone(), number, max).await {
             Ok(value) => return Ok(Acquired { value, current }),
             Err(failure) if failure.retry && number < max => {
-                super::sleep_retry_after(failure.retry_after).await;
+                if !super::sleep_retry_after(failure.retry_after).await {
+                    return Err(Failure::local(
+                        failure
+                            .error
+                            .context("work owner is draining; retry cancelled"),
+                    ));
+                }
             }
             Err(failure) => return Err(failure),
         }
@@ -390,5 +396,39 @@ mod tests {
         .unwrap_err();
         assert!(failure.retry_after.is_some());
         assert_eq!(terminal_started.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn work_drain_cancels_retry_after_with_local_non_fallback_failure() {
+        let network = context(Some(1));
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after", "18446744073709551615".parse().unwrap());
+        let work = crate::server::work::Work::default();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let entered_task = entered.clone();
+        let work_task = work.clone();
+        let call = tokio::spawn(async move {
+            work_task
+                .run(async move {
+                    run(&network, selected(&network, true), false, |_, _, _| {
+                        let failure = Failure::status(
+                            anyhow::anyhow!("fixture unavailable"),
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            &headers,
+                        );
+                        entered_task.notify_one();
+                        async move { Err::<(), _>(failure) }
+                    })
+                    .await
+                })
+                .await
+                .unwrap()
+        });
+        entered.notified().await;
+        tokio::time::timeout(Duration::from_secs(2), work.drain())
+            .await
+            .expect("drain must cancel acquisition Retry-After");
+        let failure = call.await.unwrap().unwrap_err();
+        assert!(!failure.fallback && !failure.retry);
     }
 }

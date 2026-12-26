@@ -276,6 +276,7 @@ pub(super) async fn rpc<T>(
     url: &reqwest::Url,
     method: &'static str,
     params: Value,
+    shutdown: &tokio_util::sync::CancellationToken,
     validate: impl FnOnce(Value) -> Result<(T, bool)>,
 ) -> Result<T> {
     ensure!(
@@ -343,10 +344,11 @@ pub(super) async fn rpc<T>(
             }
             return Err(failure.public.into());
         }
-        if isolated {
-            crate::network::sleep_retry_after(failure.retry_after).await;
-        } else {
+        if !isolated {
             tokio::time::sleep(BACKOFF).await;
+        } else if !crate::network::sleep_retry_after_or_cancel(failure.retry_after, shutdown).await
+        {
+            return Err(failure.public.into());
         }
     }
     unreachable!("the final attempt always returns")

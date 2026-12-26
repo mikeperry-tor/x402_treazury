@@ -454,7 +454,7 @@ impl Prepared {
         cache: Option<&StaticRequest<'a>>,
         entry: &Entry,
         delay: &mut Option<crate::network::RetryAfter>,
-    ) -> Admission {
+    ) -> Option<Admission> {
         if let Some(cache) = cache {
             cache.set_phase(crate::catalog::CatalogStage::RelayQueued);
         }
@@ -470,16 +470,18 @@ impl Prepared {
                 if let Some(cache) = cache {
                     cache.set_phase(crate::catalog::CatalogStage::RetryDelay);
                 }
-                crate::network::sleep_retry_after(delay.take()).await;
+                if !crate::network::sleep_retry_after(delay.take()).await {
+                    return None;
+                }
                 if let Some(cache) = cache {
                     cache.set_phase(crate::catalog::CatalogStage::RelayQueued);
                 }
-                match cache {
+                Some(match cache {
                     Some(cache) => cache.admit(entry).await,
                     None => Admission::Ready(None),
-                }
+                })
             }
-            other => other,
+            other => Some(other),
         }
     }
 
@@ -562,7 +564,16 @@ impl Prepared {
         let mut delay = request.initial_delay;
         let mut last = TargetFailure::new(RelayReason::NoRepresentableRelay, None, false);
         for (index, (entry, body)) in self.entries.iter().enumerate() {
-            let outcome = match Self::admit_with_delay(cache.as_ref(), entry, &mut delay).await {
+            let Some(admission) = Self::admit_with_delay(cache.as_ref(), entry, &mut delay).await
+            else {
+                return document::with_payment_context(
+                    any_payment,
+                    Err(anyhow::anyhow!(
+                        "work owner is draining; relay retry cancelled"
+                    )),
+                );
+            };
+            let outcome = match admission {
                 Admission::Cached(outcome) => outcome,
                 Admission::Ready(guard) => {
                     let outcome = Self::run_entry(
@@ -1090,6 +1101,67 @@ mod tests {
         let expected_at_cap = (16 * 1024 * 1024) + (8 * 1024 * 1024) + (64 * 1024);
         assert_eq!(entry.outer_limit(16 * 1024 * 1024, None), expected_at_cap);
         assert_eq!(entry.outer_limit(32 * 1024 * 1024, Some(8)), 8);
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_initial_delay_without_reporting_no_representable_relay() {
+        let cfg = Config {
+            base_url: Some("https://relay.example.com".into()),
+            max_response_bytes: 1024,
+            ..Default::default()
+        };
+        let entry = Entry::new("GET", 0, Path::new("relay.toml"), cfg, Format::Curl).unwrap();
+        let target = TargetRequest {
+            url: "https://api.example.com/openapi.json".parse().unwrap(),
+            method: Method::GET,
+            headers: Default::default(),
+            body: None,
+            allowed_origins: Default::default(),
+        };
+        let body = entry.format.encode(&target, 1024).unwrap().unwrap();
+        let prepared = Prepared {
+            entries: vec![(entry, body)],
+        };
+        let work = crate::server::work::Work::default();
+        let work_task = work.clone();
+        let task = tokio::spawn(async move {
+            work_task
+                .run(async move {
+                    prepared
+                        .acquire(
+                            PaidClient::unsigned(),
+                            &AcquireRequest {
+                                target: &target,
+                                contract: Contract::Document,
+                                failure_error: TargetFailure::error,
+                                budget: AcquireBudget {
+                                    limit: 1024,
+                                    setting: "max_spec_bytes",
+                                    outer_limit: None,
+                                    help_limit: 1024,
+                                    timeout: None,
+                                },
+                                capacity: &[],
+                                initial_delay: Some(crate::network::RetryAfter::BeyondClock),
+                            },
+                            None,
+                        )
+                        .await
+                })
+                .await
+                .unwrap()
+        });
+        tokio::task::yield_now().await;
+        tokio::time::timeout(Duration::from_secs(2), work.drain())
+            .await
+            .expect("drain must cancel relay initial_delay");
+        let err = task.await.unwrap().err().expect("cancelled error");
+        let code = RelayFailure::from_error(&err).kind();
+        assert_ne!(code, "no_representable_relay");
+        assert!(
+            format!("{err:#}").contains("relay retry cancelled"),
+            "{err:#}"
+        );
     }
 
     #[tokio::test]
