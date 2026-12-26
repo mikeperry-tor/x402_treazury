@@ -799,6 +799,23 @@ mod tests {
             assert!(packet["runtime"]["config"]["pricing"]["source"].is_null());
         }
 
+        // Replayed evidence with a hashed query-bearing pricing read also redacts
+        // pricing.signals.sources via display_read_source.
+        let mut replayed = current.clone();
+        let body = br#"{"price":"0.01"}"#;
+        replayed.pricing[0].source = "https://example.com/pricing?token=replayed_secret".into();
+        replayed.pricing[0].hash = Some(store(dir.path(), body).unwrap());
+        replayed.pricing[0].outcome = "captured".into();
+        let replayed_packet = compare::compare_provider(dir.path(), &replayed, None).unwrap();
+        let signals = replayed_packet["pricing"]["signals"]["sources"]
+            .as_array()
+            .unwrap();
+        assert_eq!(signals.len(), 1);
+        assert!(
+            !replayed_packet.to_string().contains("replayed_secret"),
+            "leaked replayed pricing signal URL: {replayed_packet}"
+        );
+
         // Rejected help_url (including uppercase scheme and [overrides.*]) and
         // rejected remote spec URLs are omitted from packets, overrides, and raw diffs.
         let help_path = dir.path().join("provider-help.toml");

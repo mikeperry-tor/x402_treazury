@@ -316,7 +316,7 @@ fn pricing_signals(run: &Path, provider: &Provider) -> Vec<Value> {
         if pointers.is_empty() && !truncated {
             continue;
         }
-        sources.push(json!({"source":read.source,"purpose":read.purpose,"pointers":pointers,"truncated":truncated}));
+        sources.push(json!({"source":display_read_source(read),"purpose":read.purpose,"pointers":pointers,"truncated":truncated}));
     }
     sources.sort_by(|a, b| {
         (a["source"].as_str(), a["purpose"].as_str())

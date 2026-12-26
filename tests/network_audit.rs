@@ -519,6 +519,8 @@ fn check_egress(audit: &AstAudit) -> Vec<String> {
             &["std", "net"][..],
             &["tokio", "net"][..],
             &["std", "os", "unix", "net"][..],
+            &["hyper"][..],
+            &["hyper_util"][..],
         ] {
             if path_starts_with(glob, forbidden) {
                 violations.push(format!("glob import {}::*", glob.join("::")));
@@ -560,14 +562,28 @@ fn check_egress(audit: &AstAudit) -> Vec<String> {
             &["tonic", "transport", "Endpoint", "try_from"][..],
             &["tonic", "transport", "Channel", "from_shared"][..],
             &["tonic", "transport", "Channel", "from_static"][..],
+            &["tonic", "transport", "Channel", "builder"][..],
             &["Endpoint", "from_shared"][..],
             &["Endpoint", "new"][..],
             &["Endpoint", "from_static"][..],
             &["Endpoint", "try_from"][..],
             &["Channel", "from_shared"][..],
             &["Channel", "from_static"][..],
+            &["Channel", "builder"][..],
             &["TcpStream", "connect"][..],
             &["TcpStream", "connect_timeout"][..],
+            &["TcpSocket", "new_v4"][..],
+            &["TcpSocket", "new_v6"][..],
+            &["TcpSocket", "connect"][..],
+            &["HttpConnector", "new"][..],
+            &["HttpConnector", "default"][..],
+            &["HttpConnector", "new_with_resolver"][..],
+            &["hyper_util", "client", "legacy", "Client", "builder"][..],
+            &["hyper_util", "client", "legacy", "Builder", "new"][..],
+            &["hyper", "client", "conn", "http1", "handshake"][..],
+            &["hyper", "client", "conn", "http1", "Builder", "new"][..],
+            &["hyper", "client", "conn", "http2", "handshake"][..],
+            &["hyper", "client", "conn", "http2", "Builder", "new"][..],
             &["UnixStream", "connect"][..],
             &["UdpSocket", "bind"][..],
             &["lookup_host"][..],
@@ -647,6 +663,7 @@ fn check_storage_and_decoders(relative: &Path, audit: &AstAudit) -> Vec<String> 
             if path_starts_with(path, &["dotenvy"])
                 || path_ends_with(path, &["toml", "from_str"])
                 || path_contains(path, &["toml", "de", "Deserializer"])
+                || path_contains(path, &["toml", "de", "ValueDeserializer"])
                 || path_ends_with(path, &["toml", "Table", "from_str"])
                 || path_ends_with(path, &["std", "env", "vars"])
                 || path_ends_with(path, &["std", "env", "vars_os"])
@@ -813,6 +830,16 @@ fn ast_audit_catches_aliased_braced_glob_macro_and_scoped_bypasses() {
         "fn f(s: &str) { let _ = s.to_socket_addrs(); }",
         "use tonic::transport::Endpoint as Ep; fn f() { let _ = Ep::from_static(\"https://x\"); }",
         "fn f() { let _ = tonic::transport::Channel::from_shared(\"https://x\"); }",
+        "fn f(u: http::Uri) { let _ = tonic::transport::Channel::builder(u); }",
+        "fn f() { let _ = tokio::net::TcpSocket::new_v4(); }",
+        "fn f() { let _ = hyper_util::client::legacy::connect::HttpConnector::new(); }",
+        "fn f() { let _ = hyper_util::client::legacy::connect::HttpConnector::default(); }",
+        "fn f() { let _ = <hyper_util::client::legacy::connect::HttpConnector as Default>::default(); }",
+        "fn f(e: E) { let _ = hyper_util::client::legacy::Client::builder(e); }",
+        "fn f(e: E) { let _ = hyper_util::client::legacy::Builder::new(e); }",
+        "async fn f(e: E, io: Io) { let _ = hyper::client::conn::http2::handshake(e, io).await; }",
+        "use hyper::*; async fn f(e: E, io: Io) { let _ = client::conn::http2::handshake(e, io).await; }",
+        "use hyper_util::*; fn f(e: E) { let _ = client::legacy::Client::builder(e); }",
         "use reqwest::*; fn f() {}",
         // Macro bodies, range prefixes, QSelf, and turbofish
         "async fn f(a: &str) { tokio::select! { _ = tokio::net::TcpStream::connect(a) => {} } }",
@@ -844,6 +871,7 @@ fn ast_audit_catches_aliased_braced_glob_macro_and_scoped_bypasses() {
         "use serde_json::*; fn f() {}",
         "use toml::{from_str}; fn f(s: &str) { let _ = from_str::<()>(s); }",
         "fn f(s: &str) { let _ = toml::de::Deserializer::parse(s); }",
+        "fn f(s: &str) { let _ = toml::de::ValueDeserializer::new(s); }",
         "fn f(s: &str) { let _ = <toml::Table as std::str::FromStr>::from_str(s); }",
         "fn f() { let _ = std::env::vars_os(); }",
         "use rusqlite::Connection as Db; fn f() { let _ = Db::open(\"x\"); }",

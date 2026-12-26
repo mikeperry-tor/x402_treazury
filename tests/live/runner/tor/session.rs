@@ -303,17 +303,15 @@ fn supervise_exit_code(
     outage_satisfied: bool,
     cancelled: bool,
 ) -> u8 {
-    if outcome.is_none() || !isolation_ok {
-        4
-    } else if cancelled || !outage_satisfied {
-        3
-    } else {
-        match outcome {
-            Some(0) => 0,
-            Some(2) => 2,
-            Some(3) => 3,
-            _ => 4,
+    match outcome {
+        Some(code @ (0 | 2 | 3)) if isolation_ok => {
+            if cancelled || !outage_satisfied {
+                3
+            } else {
+                code
+            }
         }
+        _ => 4,
     }
 }
 
@@ -452,6 +450,8 @@ mod tests {
         assert_eq!(supervise_exit_code(Some(2), false, true, false), 4);
         assert_eq!(supervise_exit_code(None, true, true, false), 4);
         assert_eq!(supervise_exit_code(None, true, true, true), 4);
+        assert_eq!(supervise_exit_code(Some(4), true, true, true), 4);
+        assert_eq!(supervise_exit_code(Some(4), true, false, false), 4);
     }
 
     #[test]
