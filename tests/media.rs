@@ -1,3 +1,12 @@
+#[path = "support/capacity.rs"]
+mod capacity_fixture;
+#[path = "media/confidential_errors.rs"]
+mod confidential_errors;
+#[path = "media/foreground_capacity.rs"]
+mod foreground_capacity;
+#[path = "support/log_capture.rs"]
+mod log_capture;
+
 #[path = "support/tls.rs"]
 mod tls;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -244,6 +253,9 @@ impl std::io::Write for Capture {
 }
 #[test]
 fn image_limits_reject_whole_results_and_log_each_cutoff() {
+    if log_capture::run_in_child("image_limits_reject_whole_results_and_log_each_cutoff") {
+        return;
+    }
     let capture = Capture(Default::default());
     let writer = capture.clone();
     let subscriber = tracing_subscriber::fmt()

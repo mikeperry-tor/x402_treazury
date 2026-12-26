@@ -1,4 +1,15 @@
 //! Offline executable boundaries, with synthetic stores and no real wallet material.
+#[path = "cli_contracts/cache_warm.rs"]
+mod cache_warm;
+#[path = "cli_contracts/pricing_inspection.rs"]
+mod pricing_inspection;
+#[path = "cli_contracts/stdio.rs"]
+mod stdio;
+#[path = "cli_contracts/wallet_group_preview.rs"]
+mod wallet_group_preview;
+#[path = "cli_contracts/wallet_workflow.rs"]
+mod wallet_workflow;
+
 #[path = "support/ports.rs"]
 mod ports;
 #[path = "support/tls.rs"]

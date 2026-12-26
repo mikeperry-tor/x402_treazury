@@ -1,6 +1,5 @@
 //! Accepted work beyond the former count gate across MCP listeners and payers.
-#[path = "support/tls.rs"]
-mod tls;
+use crate::tls;
 use axum::{
     Router,
     body::{Body, Bytes},
@@ -18,7 +17,6 @@ use std::{
     time::Duration,
 };
 use tokio::sync::Semaphore;
-use x402_treazury::network;
 use x402_treazury::{
     catalog::{Config, build_tools},
     mcp_wire::McpResponse,

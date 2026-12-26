@@ -1,12 +1,9 @@
-#[path = "support/evm_address.rs"]
-mod evm_address;
-use serde_json::{Value, json};
-#[path = "support/tls.rs"]
-mod tls;
+use crate::evm_address;
+use crate::tls;
 use axum::serve::Listener as _;
+use serde_json::{Value, json};
 use x402_treazury::deployment::Deployment;
 use x402_treazury::mcp_wire::McpResponse;
-use x402_treazury::network;
 fn config(scope: &str) -> String {
     format!(
         r#"version=1
@@ -398,7 +395,7 @@ async fn serving_reuses_generated_pool_identity_and_retains_old_scopes() {
     }
 }
 
-#[path = "support/signatures.rs"]
+#[path = "../support/signatures.rs"]
 mod signatures;
 #[tokio::test]
 async fn automatic_scope_bindings_match_actual_payment_signers() {

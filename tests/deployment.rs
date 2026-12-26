@@ -1,3 +1,10 @@
+#[path = "deployment/assignment.rs"]
+mod assignment;
+#[path = "deployment/routing.rs"]
+mod routing;
+#[path = "deployment/startup_benchmark.rs"]
+mod startup_benchmark;
+
 #[path = "support/evm_address.rs"]
 mod evm_address;
 #[path = "support/ports.rs"]

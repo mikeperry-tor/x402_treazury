@@ -1,10 +1,8 @@
 //! Exercise the actual CLI process and wire framing without a Python MCP client.
-#[path = "support/tls.rs"]
-mod tls;
+use crate::tls;
 use axum::serve::Listener as _;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
-use x402_treazury::network;
 const PNG: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aP8sAAAAASUVORK5CYII=";
 use std::{

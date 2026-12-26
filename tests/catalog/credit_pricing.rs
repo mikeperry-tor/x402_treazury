@@ -1,6 +1,5 @@
+use crate::log_capture;
 use serde_json::{Value, json};
-#[path = "support/log_capture.rs"]
-mod log_capture;
 use std::path::Path;
 use x402_treazury::{
     catalog::{self, Config, CreditPricing},
@@ -101,7 +100,9 @@ fn invalid_conversion_is_rejected_without_rounding() {
 }
 #[test]
 fn unsupported_metadata_keeps_published_tariff_and_warns() {
-    if log_capture::run_in_child("unsupported_metadata_keeps_published_tariff_and_warns") {
+    if log_capture::run_in_child(
+        "credit_pricing::unsupported_metadata_keeps_published_tariff_and_warns",
+    ) {
         return;
     }
     use std::sync::{Arc, Mutex};
@@ -211,7 +212,7 @@ instructions_text = "Search the web and retrieve answers."
     )
     .unwrap();
     let document: Value =
-        serde_json::from_str(include_str!("fixtures/socialfetch_openapi.json")).unwrap();
+        serde_json::from_str(include_str!("../fixtures/socialfetch_openapi.json")).unwrap();
     for (id, endpoint, witnesses) in [
         (
             "social",

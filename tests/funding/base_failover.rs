@@ -1,4 +1,4 @@
-#[path = "support/base_failover.rs"]
+#[path = "../support/base_failover.rs"]
 mod fixture;
 use x402_treazury::rotation::base::BaseRpc;
 

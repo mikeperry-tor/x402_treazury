@@ -1,4 +1,15 @@
 //! Focused captured provider regressions; no live vendor access.
+#[path = "provider_catalogs/deployment_provider_updates.rs"]
+mod deployment_provider_updates;
+#[path = "provider_catalogs/provider_contract_repairs.rs"]
+mod provider_contract_repairs;
+#[path = "provider_catalogs/provider_defaults.rs"]
+mod provider_defaults;
+#[path = "provider_catalogs/remote_provider_updates.rs"]
+mod remote_provider_updates;
+#[path = "provider_catalogs/socialfetch.rs"]
+mod socialfetch;
+
 use serde_json::Value;
 use std::path::Path;
 

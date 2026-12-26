@@ -1,3 +1,12 @@
+#[path = "funding/base.rs"]
+mod base;
+#[path = "funding/base_failover.rs"]
+mod base_failover;
+#[path = "funding/submission.rs"]
+mod submission;
+#[path = "funding/treasury.rs"]
+mod treasury;
+
 #[path = "support/zcash_transaction.rs"]
 mod zcash_transaction;
 use anyhow::Result;

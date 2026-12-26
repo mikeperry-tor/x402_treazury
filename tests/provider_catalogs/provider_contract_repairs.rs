@@ -18,7 +18,7 @@ fn bundled(id: &str) -> (Value, Vec<catalog::ToolSpec>) {
 #[test]
 fn strale_post_repairs_preserve_complete_catalog_inputs_and_nested_json_requests() {
     let witness: Value =
-        serde_json::from_str(include_str!("fixtures/catalogs/strale_post_inputs.json")).unwrap();
+        serde_json::from_str(include_str!("../fixtures/catalogs/strale_post_inputs.json")).unwrap();
     let (document, tools) = bundled("strale");
     let cases = [
         (
@@ -98,8 +98,10 @@ fn strale_post_repairs_preserve_complete_catalog_inputs_and_nested_json_requests
 
 #[test]
 fn twos_csv_repairs_preserve_domains_counts_defaults_and_scalar_wire_values() {
-    let witness: Value =
-        serde_json::from_str(include_str!("fixtures/catalogs/twos_csv_parameters.json")).unwrap();
+    let witness: Value = serde_json::from_str(include_str!(
+        "../fixtures/catalogs/twos_csv_parameters.json"
+    ))
+    .unwrap();
     let (document, tools) = bundled("2s");
     let cases = [
         (

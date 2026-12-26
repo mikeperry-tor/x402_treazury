@@ -1,11 +1,7 @@
 //! Server-held credentials must not become diagnostic content. Vendor bodies are distinct.
-#[path = "support/ports.rs"]
+#[path = "../support/ports.rs"]
 mod ports;
-#[path = "support/tls.rs"]
-mod tls;
-use x402_treazury::network;
-#[path = "support/capacity.rs"]
-mod capacity_fixture;
+use crate::tls;
 use axum::{Router, http::StatusCode, routing::any};
 use serde_json::json;
 use x402_treazury::{

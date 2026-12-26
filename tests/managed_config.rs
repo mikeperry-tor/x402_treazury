@@ -1,3 +1,8 @@
+#[path = "managed_config/cli_layout.rs"]
+mod cli_layout;
+#[path = "managed_config/public_demo_profiles.rs"]
+mod public_demo_profiles;
+
 use std::collections::BTreeMap;
 use x402_treazury::{
     deployment::Deployment,
