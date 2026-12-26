@@ -38,7 +38,8 @@ pub trait FundingPermits: Send + Sync {
     /// The registry implementation also atomically reserves every missing pool's
     /// enabled reserve claims before any allocation, retaining orphan
     /// permits on restart. These permits do not authorize automatic retirement.
-    fn validate_state(&self, state: &serde_json::Value) -> Result<()>;
+    fn validate_state(&self, state: &crate::qualification::state::QualificationState)
+    -> Result<()>;
     fn reserve_allocations(
         &self,
         treasury: &str,

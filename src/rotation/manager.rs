@@ -376,7 +376,10 @@ impl ManagedPool {
             p.dispatched();
         }
         // This bound attempt owns its own signature. A seller response never erases it.
-        let signed_request_started = qualification.as_ref().map(|c| c.elapsed_micros());
+        let signed_request_started = qualification
+            .as_ref()
+            .map(|c| c.elapsed_micros())
+            .transpose()?;
         diagnostics::stage("signed_request");
         // Relay traversal needs the transport classification. The signed
         // attempt remains journaled regardless of the next relay's result.
@@ -395,11 +398,11 @@ impl ManagedPool {
                 .as_ref()
                 .ok()
                 .map(|response| crate::payment::ResponseFacts::provider(response.status()));
-            let response_observed = context.elapsed_micros();
+            let response_observed = context.elapsed_micros()?;
             let observer = context.clone();
             let lifecycle = self.store.call(move |s| {
                 let state = s.qualification_lifecycle()?;
-                Ok(serde_json::json!({"observed_micros":observer.elapsed_micros(),"state":state}))
+                Ok(serde_json::json!({"observed_micros":observer.elapsed_micros()?,"state":state}))
             }).await;
             context
                 .record_response(

@@ -330,6 +330,16 @@ impl Downloads {
         }
     }
     async fn load(&self, id: &str, cfg: &catalog::Config) -> Result<Download> {
+        if crate::qualification::active() {
+            let bytes = crate::qualification::read_frozen(
+                Path::new(&cfg.spec),
+                &format!("source-{id}.json"),
+                super::QUALIFICATION_SNAPSHOT_BYTES,
+            )
+            .await?;
+            let document = Arc::new(catalog::parse_document(&bytes)?);
+            return Ok(Download::Ready(Arc::new(document.into())));
+        }
         if !(cfg.spec.starts_with("https://") || cfg.spec.starts_with("http://")) {
             return Ok(Download::Ready(Arc::new(
                 catalog::load_json_discovery_bounded(cfg, crate::network::global(), None).await?,

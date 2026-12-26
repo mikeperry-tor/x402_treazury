@@ -417,24 +417,24 @@ fn keyed_admission_uses_existing_transaction_and_optional_lifecycle_never_hides_
             .unwrap()
     };
     let payment = payment_evidence(snapshot(), "new").unwrap();
-    assert_eq!(payment["attempt_id"], "new");
+    assert_eq!(payment.attempt_id, "new");
     assert_eq!(
-        payment["lifecycle"]["pools"][0]["reserve_claims"][0]["generation"],
+        payment.lifecycle["pools"][0]["reserve_claims"][0]["generation"],
         generation + 1
     );
     assert_eq!(
-        payment["balance_evidence"],
+        payment.balance_evidence,
         json!({"schema_version":3,"estimate_atomic":"7"})
     );
     tx.execute("UPDATE treasury_operations SET facts='not-json'", [])
         .unwrap();
     let optional = payment_evidence(snapshot(), "new").unwrap();
     assert_eq!(
-        optional["lifecycle"],
+        optional.lifecycle,
         json!({"available":false,"reason":"status_observation_unavailable"})
     );
-    assert_eq!(optional["amount"], payment["amount"]);
-    assert_eq!(optional["balance_evidence"], payment["balance_evidence"]);
+    assert_eq!(optional.amount, payment.amount);
+    assert_eq!(optional.balance_evidence, payment.balance_evidence);
     tx.execute("UPDATE payment_attempts SET amount='0' WHERE id='new'", [])
         .unwrap();
     assert!(

@@ -49,10 +49,15 @@ pub(super) async fn wait(
             _ = ticks.tick() => {},
         }
         let state = state.to_owned();
-        let snapshot = tokio::task::spawn_blocking(move || {
-            x402_treazury::rotation::store::qualification_state(&state)
-        })
-        .await??;
+        let snapshot = serde_json::to_value(
+            tokio::task::spawn_blocking(move || {
+                x402_treazury::rotation::store::qualification_state(
+                    &state,
+                    x402_treazury::rotation::store::ExpectedIdentity::Unbound,
+                )
+            })
+            .await??,
+        )?;
         ensure!(
             snapshot["treasury_status"]["treasury_id"] == manifest.treasury_id,
             "bootstrap treasury mismatch"
@@ -256,13 +261,13 @@ mod tests {
             .unwrap()
             .wallet_id;
         let names = vec!["a".into()];
-        let snapshot = store.qualification_state().unwrap();
+        let snapshot = serde_json::to_value(store.qualification_state().unwrap()).unwrap();
         assert_eq!(snapshot["treasury_status"]["schema_version"], 6);
         assert_eq!(snapshot["treasury_status"]["state_schema_version"], 23);
         assert_eq!(snapshot["lifecycle"]["schema_version"], 2);
         assert!(!ready(&snapshot, &names).unwrap());
         crate::rpc_evidence::credit(&mut store, &wallet, "1000000", 100).unwrap();
-        let snapshot = store.qualification_state().unwrap();
+        let snapshot = serde_json::to_value(store.qualification_state().unwrap()).unwrap();
         assert!(
             snapshot["treasury_status"]["pools"][0]["addresses"]
                 .as_array()
@@ -272,7 +277,13 @@ mod tests {
         );
         assert!(ready(&snapshot, &names).unwrap());
         store.disable_pool("a").unwrap();
-        assert!(!ready(&store.qualification_state().unwrap(), &names).unwrap());
+        assert!(
+            !ready(
+                &serde_json::to_value(store.qualification_state().unwrap()).unwrap(),
+                &names
+            )
+            .unwrap()
+        );
     }
     #[test]
     fn readiness_requires_each_enabled_groups_current_inventory_and_serving_identity() {

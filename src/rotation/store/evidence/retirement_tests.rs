@@ -16,7 +16,7 @@ impl crate::rotation::restriction::FundingPermits for FundingOnlyPermits {
     }
     fn validate_state(
         &self,
-        _: &serde_json::Value,
+        _: &crate::qualification::state::QualificationState,
     ) -> anyhow::Result<()> {
         Ok(())
     }

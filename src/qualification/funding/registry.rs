@@ -3,25 +3,27 @@
 #[path = "registry_state.rs"]
 mod state;
 use super::{Limits, Request};
-use crate::{
-    qualification::{self, Binding},
-    rotation::restriction::FundingPermits,
-};
+use crate::{qualification, rotation::restriction::FundingPermits};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+pub use state::verify_attempt_ownership;
 
 pub struct RegistryPermits {
-    binding: Binding,
+    session: std::sync::Arc<qualification::Guard>,
 }
 impl RegistryPermits {
-    pub fn new(binding: Binding) -> Self {
-        Self { binding }
+    pub(in crate::qualification) fn shared(guard: std::sync::Arc<qualification::Guard>) -> Self {
+        Self { session: guard }
     }
-    fn authority(&self, db: &Connection, treasury: &str) -> Result<Value> {
+    #[cfg(test)]
+    fn new(binding: qualification::Binding) -> Self {
+        Self::shared(qualification::Guard::new(binding, true).unwrap())
+    }
+    fn authority(&self, db: &Connection, treasury: &str) -> Result<(Value, Value)> {
         let at = qualification::now()?;
-        let manifest = qualification::authority(db, &self.binding, at)?;
+        let (manifest, pins) = qualification::session_authority(db, &self.session.binding, at)?;
         ensure!(
             manifest["windows"]
                 .as_array()
@@ -39,19 +41,19 @@ impl RegistryPermits {
             manifest["treasury_id"] == treasury,
             "qualification treasury binding differs"
         );
-        Ok(manifest)
+        Ok((manifest, pins))
     }
     fn permit_pool(&self, db: &Connection, job: &str) -> Result<String> {
         db.query_row(
             "SELECT pool FROM funding_permits WHERE run=?1 AND job=?2",
-            params![self.binding.run, job],
+            params![self.session.binding.run, job],
             |r| r.get(0),
         )
         .optional()?
         .context("funding permit missing for preparation")
     }
 
-    fn validate_pool_scope(&self, db: &Connection, manifest: &Value, pool: &str) -> Result<()> {
+    fn validate_pool_scope(&self, manifest: &Value, pins: &Value, pool: &str) -> Result<()> {
         ensure!(
             manifest["start"]["pools"]
                 .as_array()
@@ -60,12 +62,6 @@ impl RegistryPermits {
                 .any(|p| p == pool),
             "qualification funding pool is outside reviewed scope"
         );
-        let raw: String = db.query_row(
-            "SELECT payload FROM pins WHERE run=?1 ORDER BY revision DESC LIMIT 1",
-            [&self.binding.run],
-            |r| r.get(0),
-        )?;
-        let pins = qualification::bounded(raw)?;
         ensure!(
             pins["resolved_config"]["resolved_wallets"][pool]["mode"] == "zcash_rotation",
             "qualification funding pool is not managed"
@@ -94,13 +90,14 @@ impl RegistryPermits {
         tx: &mut rusqlite::Transaction<'_>,
         treasury: &str,
         manifest: &Value,
+        pins: &Value,
         allocations: &[(&str, i64)],
     ) -> Result<Vec<String>> {
         let (run_limit, cumulative_limit) = self.limits(tx, manifest)?;
         let mut requests = Vec::new();
         let mut jobs = Vec::new();
         for (pool, sequence) in allocations {
-            self.validate_pool_scope(tx, manifest, pool)?;
+            self.validate_pool_scope(manifest, pins, pool)?;
             ensure!(*sequence >= 0, "invalid allocation sequence");
             // Length-delimited JSON input, domain separated from all payment and
             // network identities. Session/process/quote changes do not change it.
@@ -115,7 +112,7 @@ impl RegistryPermits {
         }
         super::reserve(
             tx,
-            &self.binding.run,
+            &self.session.binding.run,
             &requests,
             run_limit,
             cumulative_limit,
@@ -141,13 +138,13 @@ impl RegistryPermits {
 }
 impl FundingPermits for RegistryPermits {
     fn validate_treasury(&self, treasury: &str) -> Result<()> {
-        let mut db = qualification::connection(&self.binding)?;
+        let mut db = self.session.database()?;
         let tx = db.transaction()?;
         self.authority(&tx, treasury)?;
         tx.commit()?;
         Ok(())
     }
-    fn validate_state(&self, snapshot: &Value) -> Result<()> {
+    fn validate_state(&self, snapshot: &qualification::state::QualificationState) -> Result<()> {
         state::validate(self, snapshot)
     }
     fn reserve_allocations(
@@ -156,20 +153,20 @@ impl FundingPermits for RegistryPermits {
         pool: &str,
         sequences: &[i64],
     ) -> Result<Vec<String>> {
-        let mut db = qualification::connection(&self.binding)?;
+        let mut db = self.session.database()?;
         let mut tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let manifest = self.authority(&tx, treasury)?;
+        let (manifest, pins) = self.authority(&tx, treasury)?;
         let allocations: Vec<_> = sequences.iter().map(|sequence| (pool, *sequence)).collect();
-        let jobs = self.reserve_batch(&mut tx, treasury, &manifest, &allocations)?;
+        let jobs = self.reserve_batch(&mut tx, treasury, &manifest, &pins, &allocations)?;
         tx.commit()?;
         Ok(jobs)
     }
     fn check_preparation(&self, treasury: &str, job: &str) -> Result<()> {
-        let mut db = qualification::connection(&self.binding)?;
+        let mut db = self.session.database()?;
         let tx = db.transaction()?;
-        let manifest = self.authority(&tx, treasury)?;
+        let (manifest, pins) = self.authority(&tx, treasury)?;
         let pool = self.permit_pool(&tx, job)?;
-        self.validate_pool_scope(&tx, &manifest, &pool)?;
+        self.validate_pool_scope(&manifest, &pins, &pool)?;
         tx.commit()?;
         Ok(())
     }
@@ -180,20 +177,26 @@ impl FundingPermits for RegistryPermits {
         operation: &str,
         input_with_fee: u64,
     ) -> Result<()> {
-        let mut db = qualification::connection(&self.binding)?;
+        let mut db = self.session.database()?;
         let mut tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let manifest = self.authority(&tx, treasury)?;
+        let (manifest, pins) = self.authority(&tx, treasury)?;
         let pool = self.permit_pool(&tx, job)?;
-        self.validate_pool_scope(&tx, &manifest, &pool)?;
-        super::reserve_source(&mut tx, &self.binding.run, job, operation, input_with_fee)?;
+        self.validate_pool_scope(&manifest, &pins, &pool)?;
+        super::reserve_source(
+            &mut tx,
+            &self.session.binding.run,
+            job,
+            operation,
+            input_with_fee,
+        )?;
         tx.commit()?;
         Ok(())
     }
     fn retire_unprepared(&self, treasury: &str, job: &str, operation: &str) -> Result<()> {
-        let mut db = qualification::connection(&self.binding)?;
+        let mut db = self.session.database()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         self.authority(&tx, treasury)?;
-        super::retire_unprepared(&tx, &self.binding.run, job, operation)?;
+        super::retire_unprepared(&tx, &self.session.binding.run, job, operation)?;
         tx.commit()?;
         Ok(())
     }
@@ -215,7 +218,7 @@ mod tests {
         permits
             .reserve_preparation("treasury", &jobs[1], "small", 100)
             .unwrap();
-        let restarted = RegistryPermits::new(permits.binding.clone());
+        let restarted = RegistryPermits::new(permits.session.binding.clone());
         restarted
             .reserve_preparation("treasury", &jobs[0], "large", 9_000_000)
             .unwrap();
@@ -296,7 +299,7 @@ mod tests {
         let jobs = permits
             .reserve_allocations("treasury", "pool", &[0, 1])
             .unwrap();
-        let restarted = RegistryPermits::new(permits.binding.clone());
+        let restarted = RegistryPermits::new(permits.session.binding.clone());
         assert_eq!(
             restarted
                 .reserve_allocations("treasury", "pool", &[0, 1])

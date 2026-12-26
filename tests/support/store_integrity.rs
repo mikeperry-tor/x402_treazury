@@ -183,7 +183,7 @@ fn invalid_or_ambiguous_runtime_identity_is_rejected_without_repair() {
         for expected in [ExpectedIdentity::Unbound, ExpectedIdentity::MustMatch(&id)] {
             assert!(static_ownership(&state, expected).is_err());
             assert!(status(&state, expected).is_err());
-            assert!(qualification_state(&state).is_err());
+            assert!(qualification_state(&state, expected).is_err());
         }
         for expected in [None, Some(id.as_str())] {
             let key = dir.path().join("key");
@@ -913,7 +913,7 @@ fn legacy_singleton_is_inspectable_and_protected_on_writable_open() {
     let wrong = ExpectedIdentity::MustMatch("different");
     assert!(static_ownership(&state, wrong).is_err());
     assert!(status(&state, wrong).is_err());
-    assert!(qualification_state(&state).is_err());
+    assert!(qualification_state(&state, wrong).is_err());
     assert_eq!(
         status(&state, ExpectedIdentity::MustMatch(&id))
             .unwrap()

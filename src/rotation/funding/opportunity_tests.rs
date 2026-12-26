@@ -942,7 +942,7 @@ impl crate::rotation::restriction::FundingPermits for FailFirstAllocation {
     fn validate_treasury(&self, _: &str) -> Result<()> {
         Ok(())
     }
-    fn validate_state(&self, _: &serde_json::Value) -> Result<()> {
+    fn validate_state(&self, _: &crate::qualification::state::QualificationState) -> Result<()> {
         Ok(())
     }
     fn reserve_allocations(&self, _: &str, _: &str, sequences: &[i64]) -> Result<Vec<String>> {
