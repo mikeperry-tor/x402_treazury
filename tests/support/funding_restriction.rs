@@ -201,8 +201,8 @@ fn restriction_keeps_prepared_evidence_and_reconciliation_across_reopen() {
 fn restriction_does_not_poison_queued_preparation_as_interrupted_work() {
     let (_dir, mut s, _pool) = fixture();
     let job = s.funding_jobs().unwrap().remove(0);
-    s.save_funding_quote(
-        &job.id,
+    s.save_fixture_quote(
+        &job,
         &quote_fixture::bound(&job.target, &job.recipient, "saved quote"),
     )
     .unwrap();
@@ -371,8 +371,8 @@ fn permit_hooks_bound_allocation_counts_and_preserve_source_identity() {
         s.accept_preparation("unbound", Some(&pool), 1, None)
             .is_err()
     );
-    s.save_funding_quote(
-        &job.id,
+    s.save_fixture_quote(
+        job,
         &quote_fixture::bound(&job.target, &job.recipient, "fixture quote"),
     )
     .unwrap();

@@ -1,7 +1,6 @@
 //! Pure deployment resolution compared with unauthenticated saved public metadata.
 use crate::{
     deployment::MetaConfig,
-    network::NetworkConfig,
     payment::SpendPolicy,
     rotation::{
         assignment::{BootstrapPolicy, GeneratedWallet, WalletBindings, WalletSummary},
@@ -42,22 +41,17 @@ struct Omitted {
     action: &'static str,
 }
 
-pub(super) fn report(config_path: &Path, policy: Option<&NetworkConfig>) -> Result<Report> {
-    let text = std::fs::read_to_string(config_path).with_context(|| {
-        format!(
-            "failed to read deployment config '{}'",
-            config_path.display()
-        )
-    })?;
-    let config = MetaConfig::parse_with_network(&text, policy)?;
+pub(super) fn report(config_path: &Path, config: MetaConfig) -> Result<Report> {
     let resolved = config.validate()?;
     let mut treasury = config
         .treasury
         .context("wallet preview requires [treasury] to locate initialized state")?;
     treasury.resolve(config_path);
-    let saved = crate::rotation::store::preview_status(
+    let saved = crate::rotation::store::status(
         &treasury.state_dir,
-        (!treasury.id.is_empty()).then_some(treasury.id.as_str()),
+        (!treasury.id.is_empty())
+            .then_some(treasury.id.as_str())
+            .into(),
     )
     .with_context(|| {
         format!(

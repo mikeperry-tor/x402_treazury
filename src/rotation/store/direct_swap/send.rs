@@ -1,13 +1,40 @@
 //! Accepted direct payouts reuse the treasury's input, byte and recovery journals.
 use super::*;
-use crate::rotation::transaction::{PrepareRequest, TransactionFacts};
+use crate::rotation::transaction::PrepareRequest;
 
 const REJECTED_DEBIT_LIMIT: &str = "rejected_debit_limit";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(try_from = "serde_json::Map<String, Value>")]
 pub struct DirectSendAuthority {
     pub max_debit_zatoshis: Option<u64>,
 }
+// All writers save the debit field, including null for an uncapped send.
+// Decode an object only. A positional sequence cannot identify the cap.
+impl TryFrom<serde_json::Map<String, Value>> for DirectSendAuthority {
+    type Error = &'static str;
+
+    fn try_from(fields: serde_json::Map<String, Value>) -> Result<Self, Self::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Saved {
+            #[serde(deserialize_with = "Option::deserialize")]
+            max_debit_zatoshis: Option<u64>,
+            #[serde(
+                default,
+                rename = "max_fee_zatoshis",
+                deserialize_with = "u64::deserialize"
+            )]
+            _legacy_fee: u64,
+        }
+        let saved: Saved = crate::config_io::decode_json(&Value::Object(fields))
+            .map_err(|_| "invalid saved direct send authority")?;
+        Ok(Self {
+            max_debit_zatoshis: saved.max_debit_zatoshis,
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct DirectSendBinding {
     pub recipient: String,
@@ -88,6 +115,20 @@ impl Store {
             record.state != REJECTED_DEBIT_LIMIT,
             "direct send was rejected by the debit limit"
         );
+        let fresh_route = match record.route {
+            DirectRoute::Native => record.state == "reserved" && record.address.is_none(),
+            DirectRoute::Near => record.state == "unknown_create" && record.address.is_some(),
+        };
+        ensure!(
+            fresh_route
+                && record.source_closure.is_none()
+                && record.source_error.is_none()
+                && record.first_disclosure_veto.is_none()
+                && !record.bound_send_success
+                && record.status.is_none()
+                && !DirectSourceJournal::read(&self.db, id)?.has_any(),
+            "cannot replace missing authority on an existing direct send"
+        );
         self.require_direct_spending_policy()?;
         ensure!(
             record.quote.is_none(),
@@ -96,12 +137,7 @@ impl Store {
         record.quote = quote;
         record.authority = Some(authority);
         if record.route == DirectRoute::Near {
-            let quote: crate::direct_swap::route::DirectQuote = serde_json::from_value(
-                record
-                    .quote
-                    .clone()
-                    .context("direct source quote missing")?,
-            )?;
+            let quote = record.direct_quote()?;
             let validated = crate::direct_swap::route::validate_quote_on(
                 &self.network.chain(),
                 quote.request,
@@ -143,12 +179,7 @@ impl Store {
                 (destination.to_owned(), native_amount(&record.terms)?, None)
             }
             DirectRoute::Near => {
-                let quote: crate::direct_swap::route::DirectQuote = serde_json::from_value(
-                    record
-                        .quote
-                        .clone()
-                        .context("direct source quote missing")?,
-                )?;
+                let quote = record.direct_quote()?;
                 ensure!(
                     quote.request["dry"] == false
                         && quote.request["swapType"] == "EXACT_OUTPUT"
@@ -234,10 +265,25 @@ impl Store {
     }
 
     pub fn direct_send_binding(&self, id: &str) -> Result<Option<DirectSendBinding>> {
+        self.direct_source_binding(id, false)
+    }
+
+    pub(in crate::rotation::store) fn direct_source_binding(
+        &self,
+        id: &str,
+        first_submission: bool,
+    ) -> Result<Option<DirectSendBinding>> {
         self.optional_direct(id)?
-            .map(|record| self.binding_for_record(&record))
+            .map(|record| {
+                if first_submission {
+                    self.direct_disclosure_binding(&record)
+                } else {
+                    self.binding_for_record(&record)
+                }
+            })
             .transpose()
     }
+
     pub fn direct_operation_identity(
         &self,
         id: &str,
@@ -355,25 +401,6 @@ impl Store {
                 Ok(binding)
             })
             .transpose()
-    }
-
-    /// Network validity comes from the accepted quote. Canonical observation
-    /// reads signed bytes independently of the quote and its deadline.
-    pub(crate) fn bind_direct_source_deadline(
-        &self,
-        id: &str,
-        facts: &mut TransactionFacts,
-        first_submission: bool,
-    ) -> Result<()> {
-        if let Some(record) = self.optional_direct(id)? {
-            let binding = if first_submission {
-                self.direct_disclosure_binding(&record)?
-            } else {
-                self.binding_for_record(&record)?
-            };
-            facts.deadline = binding.deadline;
-        }
-        Ok(())
     }
 
     pub(in crate::rotation::store) fn close_unpublished_direct_sources(
@@ -504,7 +531,8 @@ impl Store {
         )?;
         Ok(())
     }
-    pub fn direct_source_status(&self, id: &str) -> Result<Value> {
+    #[cfg(test)]
+    pub(crate) fn direct_source_status(&self, id: &str) -> Result<Value> {
         self.project_direct_source_status(&self.direct_by_id(id)?, None)
     }
 
@@ -563,7 +591,9 @@ impl Store {
         id: &str,
     ) -> Result<bool> {
         let record = match self.optional_direct(id) {
-            Err(error) if error.is::<DirectDecodeFailure>() && self.operation_pending(id)? => {
+            Err(error) if error.is::<DirectDecodeFailure>() => {
+                // The signed journal also owns reorg recovery after confirmation.
+                self.signed_expiry_height(id)?;
                 return Ok(false);
             }
             result => result?,
@@ -660,17 +690,7 @@ mod tests {
     };
     use serde_json::json;
 
-    fn fixture() -> (tempfile::TempDir, Store) {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::create(
-            &dir.path().join("state"),
-            &dir.path().join("key"),
-            1,
-            b"initial",
-        )
-        .unwrap();
-        (dir, store)
-    }
+    use crate::rotation::store::test_support::fixture;
     fn native(store: &mut Store, request: &str, cap: Option<u64>) -> DirectOperation {
         let address = crate::rotation::near::test_shielded_refund(&store.network.chain());
         let (operation, _) = store.reserve_native("owner", "send", request, json!({"asset_id":crate::direct_swap::route::ZEC,"chain":"zec","amount":"50","recipient":address})).unwrap();
@@ -703,9 +723,156 @@ mod tests {
             deadline,
         }
     }
+    fn reseal_authority(
+        store: &Store,
+        operation: &DirectOperation,
+        authority: Value,
+    ) -> Result<()> {
+        let mut record = serde_json::to_value(operation)?;
+        if authority.is_null() {
+            record.as_object_mut().unwrap().remove("authority");
+        } else {
+            record["authority"] = authority;
+        }
+        let payload = seal(
+            &store.key,
+            &store.direct_aad(&operation.id),
+            &serde_json::to_vec(&record)?,
+        )?;
+        store.db.execute(
+            "UPDATE direct_operations SET payload=?2 WHERE id=?1",
+            params![operation.id, payload],
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn missing_native_authority_cannot_be_replaced_by_retry() -> Result<()> {
+        let (_dir, mut store) = fixture(b"initial");
+        let original = native(&mut store, "strict", Some(60));
+        let id = &original.id;
+        let unlimited = DirectSendAuthority {
+            max_debit_zatoshis: None,
+        };
+        let mut damaged = original.clone();
+        damaged.authority = None;
+        store.save_direct(&damaged)?;
+        assert!(
+            store
+                .accept_direct_send(id, None, unlimited.clone())
+                .is_err()
+        );
+        reseal_authority(&store, &original, Value::Null)?;
+        assert!(
+            store
+                .accept_direct_send(id, None, unlimited.clone())
+                .is_err()
+        );
+        assert!(store.direct_by_id(id)?.authority.is_none());
+        assert!(!DirectSourceJournal::read(&store.db, id)?.has_any());
+
+        let (reserved, _) = store.reserve_native("owner", "send", "retry", original.terms)?;
+        let accepted = store.accept_direct_send(&reserved.id, None, unlimited.clone())?;
+        assert_eq!(accepted.authority.as_ref(), Some(&unlimited));
+        let binding = store.direct_send_binding(&reserved.id)?.unwrap();
+        store.accept_preparation(&reserved.id, None, 60, Some(inputs(&binding.recipient)))?;
+        store.save_direct(&reserved)?;
+        assert!(
+            store
+                .accept_direct_send(&reserved.id, None, unlimited)
+                .is_err()
+        );
+        assert!(DirectSourceJournal::read(&store.db, &reserved.id)?.intent);
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_authority_never_becomes_an_uncapped_send() -> Result<()> {
+        let (_dir, mut store) = fixture(b"initial");
+        let operation = native(&mut store, "strict", None);
+        let id = &operation.id;
+        store.require_direct_source_cost(id, 50, 10)?;
+        for bad in [
+            json!({}),
+            json!([null]),
+            json!({"max_fee_zatoshis":1}),
+            json!({"max_debit_zatoshi":55}),
+            json!({"max_debit_zatoshis":null,"other":1}),
+            json!({"max_debit_zatoshis":"55"}),
+            json!({"max_debit_zatoshis":55,"max_fee_zatoshis":null}),
+        ] {
+            reseal_authority(&store, &operation, bad)?;
+            assert!(store.direct_send_action(id, None).is_err());
+            assert!(store.require_direct_source_cost(id, 50, 10).is_err());
+            assert!(store.prepared_bytes(id).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_authority_preserves_signed_recovery_after_restart() -> Result<()> {
+        for authority in [json!({"max_debt_zatoshis":60}), Value::Null] {
+            signed_recovery_after_restart(authority)?;
+        }
+        Ok(())
+    }
+
+    fn signed_recovery_after_restart(authority: Value) -> Result<()> {
+        let (dir, mut store) = fixture(b"initial");
+        let treasury = store.id().to_owned();
+        let operation = native(&mut store, "signed", Some(60));
+        let id = &operation.id;
+        let binding = store.direct_send_binding(id)?.unwrap();
+        store.accept_preparation(id, None, 60, Some(inputs(&binding.recipient)))?;
+        let bytes = crate::rotation::store::test_support::transaction_raw(100);
+        let revision =
+            store.prepare_with_facts(id, 1, b"published", &bytes, Some(facts(10, None)))?;
+        reseal_authority(&store, &operation, authority)?;
+        drop(store);
+        let mut store = Store::open(
+            &dir.path().join("state"),
+            &dir.path().join("key"),
+            &treasury,
+        )?;
+        assert!(store.request_broadcast(id, 1, 1, false).is_err());
+        assert_eq!(store.observation_operation(id)?.attempts, 0);
+        assert!(!store.source_provider_fulfilled_for_scan(id)?);
+        store.confirm_spend(id)?;
+        let scan = SyncObservation {
+            phase: SyncPhase::Ready,
+            last_error: None,
+            snapshot_revision: revision,
+            started_snapshot_revision: None,
+            checked_at: Some(100),
+            checkpoint_at: 100,
+            scanned_blocks: 99,
+            target_height: Some(99),
+            observed_tip_height: Some(99),
+            height: Some(99),
+            confirmations: 2,
+            confirmed_pool_balances_zatoshis: None,
+            confirmed_shielded_zatoshis: 1000,
+            spendable_shielded_zatoshis: 1000,
+        };
+        let revision = store.save_sync_snapshot(revision, b"displaced", Some(scan))?;
+        assert!(store.reopen_displaced_source(id, revision)?);
+        assert!(store.operation_pending(id)?);
+        assert_eq!(store.prepared_bytes(id)?.as_slice(), bytes.as_slice());
+        assert!(store.request_broadcast(id, 1, 99, false).is_err());
+        assert!(store.request_broadcast(id, 1, 99, true).is_err());
+        // A displaced confirmation projects uncertainty even with no local disclosure.
+        let attempts: i64 = store.db.query_row(
+            "SELECT attempts FROM treasury_operations WHERE id=?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(attempts, 0);
+        Ok(())
+    }
+
     #[test]
     fn old_fee_fields_do_not_limit_source_and_changed_retry_shape_fails_without_replacement() {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"initial");
         let operation = native(&mut store, "old-fields", Some(60));
         let mut old = serde_json::to_value(&operation).unwrap();
         old["authority"]["max_fee_zatoshis"] = json!(1);
@@ -773,7 +940,7 @@ mod tests {
 
     #[test]
     fn native_authority_binds_actual_cost_and_survives_pause_and_config_changes() {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"initial");
         store.pause_new_funding();
         let operation = native(&mut store, "native", Some(55));
         let binding = store.direct_send_binding(&operation.id).unwrap().unwrap();
@@ -843,7 +1010,7 @@ mod tests {
     #[test]
     fn native_input_intent_handoff_publication_and_first_broadcast_keep_one_owner_after_restart() {
         use futures_util::FutureExt;
-        let (dir, mut store) = fixture();
+        let (dir, mut store) = fixture(b"initial");
         let treasury = store.id().to_owned();
         let operation = native(&mut store, "handoff", Some(60));
         let binding = store.direct_send_binding(&operation.id).unwrap().unwrap();
@@ -934,7 +1101,7 @@ mod tests {
 
     #[test]
     fn interrupted_scan_checkpoint_fences_confirmed_inputs_before_and_after_open() -> Result<()> {
-        let (dir, mut store) = fixture();
+        let (dir, mut store) = fixture(b"initial");
         let treasury = store.id().to_owned();
         let operation = native(&mut store, "checkpoint", Some(60));
         let binding = store.direct_send_binding(&operation.id)?.unwrap();
@@ -1035,7 +1202,7 @@ mod tests {
     }
     #[test]
     fn exclusive_reconstruction_closes_unpublished_direct_intents_and_expired_unstarted_quotes() {
-        let (dir, mut store) = fixture();
+        let (dir, mut store) = fixture(b"initial");
         let interrupted = native(&mut store, "interrupted", None);
         let native_unstarted = native(&mut store, "native-unstarted", None);
         let foreign_interrupted = near(&mut store, "foreign-interrupted");
@@ -1131,7 +1298,7 @@ mod tests {
 
     #[test]
     fn direct_provider_terminal_veto_survives_display_correction() {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"initial");
         let failed = near(&mut store, "failed-before-acceptance");
         let binding = store.direct_send_binding(&failed.id).unwrap().unwrap();
         store
@@ -1195,7 +1362,7 @@ mod tests {
 
     #[test]
     fn direct_quote_deadline_governs_disclosure_when_plaintext_deadline_disagrees() {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"initial");
         let operation = near(&mut store, "deadline");
         let binding = store.direct_send_binding(&operation.id).unwrap().unwrap();
         let deadline = binding.deadline.unwrap();
@@ -1256,7 +1423,7 @@ mod tests {
 
     #[test]
     fn invalid_direct_binding_does_not_hide_healthy_inventory_or_shared_failures() {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"initial");
         let mut invalid = near(&mut store, "invalid");
         invalid.quote.as_mut().unwrap()["input"] = json!("51");
         store.save_direct(&invalid).unwrap();
@@ -1304,7 +1471,7 @@ mod tests {
         use tokio::sync::Notify;
         use tokio_util::sync::CancellationToken;
 
-        let (dir, mut store) = fixture();
+        let (dir, mut store) = fixture(b"initial");
         let treasury_id = store.id().to_owned();
         let mut operation = near(&mut store, "legacy-resolved");
         let binding = store.direct_send_binding(&operation.id).unwrap().unwrap();
@@ -1425,7 +1592,7 @@ mod tests {
 
     #[test]
     fn direct_success_keeps_accepted_bytes_closed_after_correction_and_restart() {
-        let (dir, mut store) = fixture();
+        let (dir, mut store) = fixture(b"initial");
         let treasury = store.id().to_owned();
         let operation = near(&mut store, "success-before-bytes");
         let binding = store.direct_send_binding(&operation.id).unwrap().unwrap();
@@ -1478,7 +1645,7 @@ mod tests {
 
     #[test]
     fn direct_status_and_signed_source_closure_roll_back_together() {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"initial");
         let operation = near(&mut store, "contradictory-closure");
         let binding = store.direct_send_binding(&operation.id).unwrap().unwrap();
         store
@@ -1537,7 +1704,7 @@ mod tests {
 
     #[test]
     fn near_source_acceptance_binds_original_quote_and_success_closes_exact_pending_bytes() {
-        let (_dir, mut store) = fixture();
+        let (_dir, mut store) = fixture(b"initial");
         let operation = near(&mut store, "near");
         let binding = store.direct_send_binding(&operation.id).unwrap().unwrap();
         assert_eq!(binding.principal, 50);
@@ -1588,5 +1755,75 @@ mod tests {
         assert!(store.direct_pending().unwrap().is_empty());
         assert!(store.request_broadcast(&operation.id, 1, 1, false).is_err());
         assert!(!store.prepared_bytes(&operation.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn near_accept_direct_send_rejects_missing_authority_on_non_fresh_records() {
+        let authority = DirectSendAuthority {
+            max_debit_zatoshis: Some(1_000_000),
+        };
+        for case in [
+            "wrong_state",
+            "missing_address",
+            "source_closure",
+            "source_journal",
+        ] {
+            let (_dir, mut store) = fixture(b"initial");
+            let (mut record, _, ()) = store
+                .reserve_direct_route(
+                    "owner",
+                    "send",
+                    &format!("req-{case}"),
+                    json!({"asset_id": "nep141:usdc", "recipient": "0x1", "amount": "100"}),
+                    DirectRoute::Near,
+                    |_| Ok(()),
+                )
+                .unwrap();
+            if case != "missing_address" {
+                let revision = store.snapshot().unwrap().0;
+                store
+                    .save_direct_address(&record.id, "utest1refund", revision, b"addr")
+                    .unwrap();
+                record = store.direct_by_id(&record.id).unwrap();
+            }
+            match case {
+                "wrong_state" => {
+                    record.state = "accepted".into();
+                    store.save_direct(&record).unwrap();
+                }
+                "missing_address" => {}
+                "source_closure" => {
+                    record.close_source(DirectSourceClosure::InterruptedBeforePublication);
+                    store.save_direct(&record).unwrap();
+                }
+                "source_journal" => {
+                    let accepted = near(&mut store, "req-near-journal");
+                    let binding = store.direct_send_binding(&accepted.id).unwrap().unwrap();
+                    store
+                        .accept_preparation(
+                            &accepted.id,
+                            None,
+                            60,
+                            Some(inputs(&binding.recipient)),
+                        )
+                        .unwrap();
+                    record = accepted;
+                    record.state = "unknown_create".into();
+                    record.authority = None;
+                    record.quote = None;
+                    store.save_direct(&record).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let error = store
+                .accept_direct_send(&record.id, None, authority.clone())
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("cannot replace missing authority on an existing direct send"),
+                "case {case}: {error:#}"
+            );
+        }
     }
 }

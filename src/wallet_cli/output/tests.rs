@@ -32,15 +32,11 @@ fn saved_status_explains_zero_balances_and_unavailable_snapshot_amounts() {
         )
     );
     assert!(text.contains("Saved pending shielded incoming/change: unknown"));
-    assert!(text.contains("Saved confirmed transparent balance: unknown"));
-    assert!(text.contains("Saved pending transparent balance: unknown"));
     assert!(text.contains("from the last saved sync"));
     let balances = crate::treasury::SnapshotBalances {
         confirmed_shielded: Some(0),
         pending_shielded: Some(900_000),
         spendable_shielded: Some(0),
-        confirmed_transparent: Some(100_000),
-        pending_transparent: Some(0),
     };
     saved.outgoing_pending = true;
     saved
@@ -107,8 +103,6 @@ fn saved_status_explains_zero_balances_and_unavailable_snapshot_amounts() {
         "Last completed observation: 1970-01-01 00:16:40 UTC\nSaved scanned height: 100"
     ));
     assert!(text.contains("Saved pending shielded incoming/change: 0.00900000 ZEC"));
-    assert!(text.contains("Saved confirmed transparent balance: 0.00100000 ZEC"));
-    assert!(text.contains("Saved pending transparent balance: 0.00000000 ZEC"));
     assert!(text.contains("0.00050000 ZEC (fee: 0.00010000 ZEC)"));
     assert!(text.contains("Saved source status: broadcast; awaiting confirmation"));
     assert!(text.contains("ZEC source transaction original: 0.00050000 ZEC"));

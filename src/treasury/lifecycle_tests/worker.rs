@@ -106,7 +106,7 @@ async fn base(State(f): State<Bridge>, Json(v): Json<Value>) -> Json<Value> {
                 .into_iter()
                 .filter(|j| {
                     let eligible = s
-                        .funding_quote(&j.id)
+                        .funding_quote_for_operation(&j.id, &j.operation_id)
                         .ok()
                         .and_then(|bytes| serde_json::from_slice::<Quote>(&bytes).ok())
                         .is_some_and(|quote| quote.deposit != refund_deposit);
@@ -284,11 +284,12 @@ async fn production_worker_bootstraps_groups_and_retries_refunded_ready_wallet_r
             let jobs = s.funding_jobs()?;
             assert_eq!(jobs.len(), 2);
             for job in jobs {
-                s.defer_funding(
+                s.record_funding_observation_health(
                     &job.id,
+                    &job.operation_id,
                     0,
+                    1,
                     Some("treasury_insufficient_spendable_funds; previous owner"),
-                    false,
                 )?;
             }
             Ok(())
@@ -811,7 +812,10 @@ treasury: handle.clone(), store: store.clone(),
                 assert!(current.quoted && current.source_status.is_none());
                 assert_eq!(current.operation_id, job.operation_id);
                 assert!(!s.funding_facts(&job.id, &job.operation_id)?.archived);
-                assert_eq!(&*s.funding_quote(&job.id)?, quote.as_slice());
+                assert_eq!(
+                    &*s.funding_quote_for_operation(&job.id, &job.operation_id)?,
+                    quote.as_slice()
+                );
                 s.require_unstarted_preparation(&job.operation_id)?;
                 assert!(
                     !s.status()?.outgoing_pending && s.status()?.treasury_operations.is_empty()

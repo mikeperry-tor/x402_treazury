@@ -128,7 +128,10 @@ impl ManagedPool {
                     return Ok(Progress::Pending("new_observation"));
                 }
                 let published = s.publish_scoped_view(&pool, view)?;
-                let latest = published.observations[&id].latest.amount;
+                let latest = published.balance_certificates[&id]
+                    .observation()
+                    .latest
+                    .amount;
                 let (role, tolerance) = s.db_retirement_status(&pool, &id)?;
                 if role == "RETIRED" || latest > tolerance {
                     Ok(Progress::Complete)

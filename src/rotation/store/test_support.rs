@@ -1,15 +1,8 @@
 //! Explicit unfunded fixture setup; no synthetic readiness or payment authority.
 use super::*;
-pub(crate) fn reserves(target: &str) -> crate::rotation::config::ReservesConfig {
-    crate::rotation::config::ReservesConfig {
-        small: crate::rotation::config::ReserveConfig {
-            funding_amount_usdc: Some(target.into()),
-            min_funding_amount_usdc: None,
-            max_funding_amount_usdc: None,
-        },
-        large: None,
-    }
-}
+pub(crate) use crate::rotation::test_capacity::small_reserve as reserves;
+use crate::rotation::test_capacity::{declare_and_allocate, two_reserves};
+
 /// Two independent reserve operations for scheduler/concurrency fixtures.
 pub(crate) fn declare_two_reserves(
     store: &mut Store,
@@ -18,12 +11,49 @@ pub(crate) fn declare_two_reserves(
     cap: Option<U256>,
     tolerance: u64,
 ) -> Result<String> {
-    let mut settings = reserves(target);
-    settings.large = Some(settings.small.clone());
-    let pool = store.ensure_capacity_group(name, &settings, cap, tolerance)?;
-    store.allocate_capacity_kind(&pool, AllocationKind::Small, true)?;
-    store.allocate_capacity_kind(&pool, AllocationKind::Large, true)?;
-    Ok(pool)
+    declare_and_allocate!(store, name, two_reserves(target), cap, tolerance)
+}
+
+pub(crate) fn fixture(snapshot: &[u8]) -> (tempfile::TempDir, Store) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::create(
+        &dir.path().join("state"),
+        &dir.path().join("key"),
+        1,
+        snapshot,
+    )
+    .unwrap();
+    (dir, store)
+}
+
+#[cfg(feature = "zcash-testutils")]
+pub(crate) fn replace_quote_refund_receiver(
+    store: &mut Store,
+    job: &funding::FundingJob,
+    receiver: &str,
+) -> Result<()> {
+    let mut quote: crate::rotation::near::Quote =
+        serde_json::from_slice(&store.funding_quote_for_operation(&job.id, &job.operation_id)?)?;
+    quote.request["refundTo"] = receiver.into();
+    let bytes = serde_json::to_vec(&quote)?;
+    let aad = format!(
+        "v1:{}:{}:funding:{}",
+        store.id,
+        store.network.name(),
+        job.id
+    );
+    let encrypted = seal(&store.key, &aad, &bytes)?;
+    store.db.execute(
+        "UPDATE funding_progress SET quote=?3 WHERE job_id=?1 AND operation_id=?2",
+        params![job.id, job.operation_id, encrypted],
+    )?;
+    assert_eq!(
+        store
+            .funding_status_quote(&job.id, &job.operation_id)?
+            .as_slice(),
+        bytes
+    );
+    Ok(())
 }
 
 #[path = "../../../tests/support/zcash_transaction.rs"]

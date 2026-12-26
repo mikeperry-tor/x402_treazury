@@ -118,7 +118,13 @@ fn independent_v1_snapshot_reopens_and_survives_backup_and_new_write() {
         db.execute("INSERT INTO snapshots VALUES (1,?1)", [RECORDS[0].2])
             .unwrap();
     }
+    let inspected = status(&dir, crate::rotation::store::ExpectedIdentity::Unbound).unwrap();
+    assert_eq!(inspected.treasury_id, ID);
+    assert_eq!(inspected.snapshot_revision, 1);
+    let installed = |db: &Connection| db.table_exists(None, "reserve_releases").unwrap();
+    assert!(!installed(&preflight::snapshot(&dir).unwrap().db));
     let mut store = Store::open(&dir, &key_file, ID).unwrap();
+    assert!(installed(&store.db));
     assert_eq!(store.snapshot().unwrap().1.as_slice(), RECORDS[0].1);
     for (pragma, expected) in [
         ("foreign_keys", 1),

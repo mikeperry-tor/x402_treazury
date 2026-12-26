@@ -144,7 +144,6 @@ pub struct PendingAuthorization {
 pub struct ChainQuery {
     pub wallets: Vec<(String, String)>,
     pub pending: Vec<PendingAuthorization>,
-    pub anchor: Option<Anchor>,
     pub captures: BTreeMap<String, EvidenceCapture>,
 }
 #[derive(Clone, Debug, serde::Serialize, PartialEq, Eq)]
@@ -164,12 +163,86 @@ pub struct AuthorizationResolution {
 pub struct ChainView {
     pub anchor: Anchor,
     pub balances: BTreeMap<String, U256>,
-    /// Complete exact reads, retained separately from the conservative balance.
-    pub observations: BTreeMap<String, evidence::BalanceObservation>,
+    /// Only uncaptured diagnostic requests retain raw reads outside certificates.
+    diagnostics: Vec<evidence::BalanceObservation>,
     pub balance_certificates: BTreeMap<String, BalanceCertificate>,
     pub resolution_certificates: BTreeMap<String, ResolutionCertificate>,
     pub released: Vec<String>,
     pub resolutions: BTreeMap<String, AuthorizationResolution>,
+}
+impl ChainView {
+    #[cfg(test)]
+    pub(crate) fn empty(anchor: Anchor) -> Self {
+        Self::new(
+            anchor.clone(),
+            &anchor,
+            ResolvedHistory::default(),
+            &BTreeMap::new(),
+            vec![],
+        )
+        .unwrap()
+    }
+    fn new(
+        anchor: Anchor,
+        resolution_anchor: &Anchor,
+        history: ResolvedHistory,
+        captures: &BTreeMap<String, EvidenceCapture>,
+        reads: Vec<evidence::BalanceObservation>,
+    ) -> Result<Self> {
+        let mut balances = BTreeMap::new();
+        let mut balance_certificates = BTreeMap::new();
+        let mut diagnostics = Vec::new();
+        for read in reads {
+            ensure!(
+                balances
+                    .insert(read.wallet.clone(), read.available())
+                    .is_none(),
+                "duplicate wallet balance"
+            );
+            if captures.is_empty() {
+                diagnostics.push(read);
+                continue;
+            }
+            let capture = captures
+                .get(&read.wallet)
+                .context("missing balance capture")?;
+            ensure!(
+                capture.wallet == read.wallet,
+                evidence::EvidenceFailure::ScopeMismatch
+            );
+            let certificate =
+                BalanceCertificate::verified(capture.clone(), read, resolution_anchor.clone());
+            balance_certificates.insert(certificate.observation().wallet.clone(), certificate);
+        }
+        Ok(Self {
+            anchor,
+            balances,
+            balance_certificates,
+            diagnostics,
+            released: history.released,
+            resolutions: history.resolutions,
+            resolution_certificates: history.resolution_certificates,
+        })
+    }
+
+    pub fn diagnostic_reads(&self) -> &[evidence::BalanceObservation] {
+        &self.diagnostics
+    }
+
+    pub(crate) fn validate_balance_bindings(&self) -> Result<()> {
+        ensure!(
+            self.diagnostics.is_empty() && self.balances.len() == self.balance_certificates.len(),
+            "missing verified evidence certificates"
+        );
+        for (id, certificate) in &self.balance_certificates {
+            let read = certificate.observation();
+            ensure!(
+                &read.wallet == id && self.balances.get(id) == Some(&read.available()),
+                "balance_certificate_binding_mismatch"
+            );
+        }
+        Ok(())
+    }
 }
 #[derive(Clone)]
 pub struct BaseRpc {
@@ -199,6 +272,7 @@ struct ViewHeaders {
     confirmed: Anchor,
     confirmed_time: u64,
 }
+#[derive(Default)]
 struct ResolvedHistory {
     released: Vec<String>,
     resolutions: BTreeMap<String, AuthorizationResolution>,
@@ -501,11 +575,7 @@ impl BaseRpc {
         let headers = self.initial_view_headers(progress).await?;
         let endpoint = self.endpoint_id();
         let read_history = !query.pending.is_empty();
-        let ResolvedHistory {
-            released,
-            resolutions,
-            resolution_certificates,
-        } = self
+        let history = self
             .resolve_authorizations(
                 query.pending,
                 &query.captures,
@@ -547,16 +617,13 @@ impl BaseRpc {
                 )
                 .await?;
             }
-            return Ok(ChainView {
-                anchor: resolution_anchor,
-
-                balances: BTreeMap::new(),
-                observations: BTreeMap::new(),
-                balance_certificates: BTreeMap::new(),
-                resolution_certificates,
-                released,
-                resolutions,
-            });
+            return ChainView::new(
+                resolution_anchor.clone(),
+                &resolution_anchor,
+                history,
+                &query.captures,
+                Vec::new(),
+            );
         }
         // Balance-only queries reuse the original coherent pair; a nonce sweep
         // obtains fresh admission headers after retaining historical resolution.
@@ -595,36 +662,16 @@ impl BaseRpc {
             )
             .await?;
         }
-        let balance_certificates = observations
-            .iter()
-            .filter_map(|(wallet, observation)| {
-                query.captures.get(wallet).map(|capture| {
-                    (
-                        wallet.clone(),
-                        BalanceCertificate::verified(
-                            capture.clone(),
-                            observation.clone(),
-                            resolution_anchor.clone(),
-                        ),
-                    )
-                })
-            })
-            .collect();
         // Preserve completed evidence even if balance acquisition outlasted its
         // admission window. The store checks that window before new authority;
         // retrying this entire sweep here could hold the pool gate forever.
-        Ok(ChainView {
-            anchor: headers.confirmed,
-            balances: observations
-                .iter()
-                .map(|(id, observation)| (id.clone(), observation.available()))
-                .collect(),
+        ChainView::new(
+            headers.confirmed,
+            &resolution_anchor,
+            history,
+            &query.captures,
             observations,
-            balance_certificates,
-            resolution_certificates,
-            released,
-            resolutions,
-        })
+        )
     }
     async fn initial_view_headers(&self, progress: &ViewProgress) -> Result<ViewHeaders> {
         progress
@@ -817,9 +864,9 @@ impl BaseRpc {
         headers: &ViewHeaders,
         endpoint: &str,
         progress: &ViewProgress,
-    ) -> Result<BTreeMap<String, evidence::BalanceObservation>> {
+    ) -> Result<Vec<evidence::BalanceObservation>> {
         use futures_util::{StreamExt, TryStreamExt};
-        let observations: BTreeMap<_, _> =
+        let observations: Vec<_> =
             futures_util::stream::iter(wallets.iter().cloned().map(|(id, address)| {
                 let confirmed = headers.confirmed.clone();
                 let latest = headers.latest.clone();
@@ -841,7 +888,7 @@ impl BaseRpc {
                         .await
                         .context(VerificationStage("latest balance"))?;
                     let observation = evidence::BalanceObservation {
-                        wallet: id.clone(),
+                        wallet: id,
                         address: address.to_string(),
                         network: "eip155:8453".into(),
                         asset: USDC.into(),
@@ -857,7 +904,7 @@ impl BaseRpc {
                         },
                     };
                     observation.validate()?;
-                    Ok::<_, anyhow::Error>((id, observation))
+                    Ok::<_, anyhow::Error>(observation)
                 }
             }))
             .buffer_unordered(8)
@@ -978,7 +1025,7 @@ mod tests {
             let writer = logs.clone();
             let subscriber = tracing_subscriber::fmt().without_time().with_ansi(false).with_env_filter("warn,x402_treazury::rotation::base=debug").with_writer(move ||writer.clone()).finish();
             let rpc = BaseRpc::new(&url).unwrap();
-            let error = rpc.view(ChainQuery{wallets:vec![],pending:vec![],anchor:None,captures:Default::default()}).with_subscriber(subscriber).await.err().unwrap();
+            let error = rpc.view(ChainQuery{wallets:vec![],pending:vec![],captures:Default::default()}).with_subscriber(subscriber).await.err().unwrap();
             let public = safe_diagnostic(&error);
             let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
             for text in [&public, &logged, &error.to_string()] {

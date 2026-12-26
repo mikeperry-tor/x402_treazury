@@ -45,7 +45,7 @@ async fn main() -> std::process::ExitCode {
 async fn run() -> Result<()> {
     let args = Args::parse();
     network::install(NetworkPolicy::load(&args.network_config)?)?;
-    let state = store::status(&args.state_dir)?;
+    let state = store::status(&args.state_dir, store::ExpectedIdentity::Unbound)?;
     anyhow::ensure!(!state.pools.is_empty(), "no pools");
     let urls = if let Some(primary) = args.rpc_url {
         std::iter::once(primary)
@@ -85,7 +85,6 @@ async fn run() -> Result<()> {
                         .map(|w| (w.id.clone(), w.address.clone()))
                         .collect(),
                     pending: vec![],
-                    anchor: None,
                 };
                 let rpc = rpc.clone();
                 let limit = limit.clone();

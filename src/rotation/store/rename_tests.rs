@@ -43,7 +43,7 @@ fn rename_preserves_all_owned_work_and_current_name_funding_lookup() {
         let job = &jobs[0];
         let secret = store.wallet_secret(&pool, &job.wallet_id).unwrap();
         let quote = serde_json::to_vec(&serde_json::json!({"request":{"amount":job.target,"recipient":job.recipient},"fixture":"accepted original"})).unwrap();
-        store.save_funding_quote(&job.id, &quote).unwrap();
+        store.save_fixture_quote(job, &quote).unwrap();
         store
             .accept_preparation(&job.operation_id, Some(&pool), 10, None)
             .unwrap();

@@ -452,7 +452,13 @@ mod tests {
         let before = saved_rows(&state);
         let key_before = std::fs::read(&key).unwrap();
         let database_before = std::fs::read(state.join("state.sqlite")).unwrap();
-        assert!(crate::rotation::store::status(&state).is_err());
+        assert!(
+            crate::rotation::store::status(
+                &state,
+                crate::rotation::store::ExpectedIdentity::Unbound
+            )
+            .is_err()
+        );
         let notes = inspect_notes(&state, &key, Some(store.id()), None).unwrap();
         assert_eq!(notes.snapshot_revision, revision);
         assert_eq!(notes.treasury_id, store.id());

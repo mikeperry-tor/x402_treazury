@@ -112,6 +112,11 @@ async fn interrupted_reads_retry_identical_canonical_payload_once() {
 }
 #[tokio::test]
 async fn persistent_transport_failure_is_bounded_and_redacted() {
+    if crate::test_log_capture::run_in_child(
+        "rotation::base::transport::tests::persistent_transport_failure_is_bounded_and_redacted",
+    ) {
+        return;
+    }
     use tracing::instrument::WithSubscriber;
     let logs = super::super::tests::Logs::default();
     let writer = logs.clone();
@@ -260,6 +265,11 @@ async fn untrusted_tls_is_reported_without_retry_or_verification_bypass() {
 
 #[tokio::test]
 async fn stalled_body_inactivity_reports_body_not_headers() {
+    if crate::test_log_capture::run_in_child(
+        "rotation::base::transport::tests::stalled_body_inactivity_reports_body_not_headers",
+    ) {
+        return;
+    }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap())
         .parse()
@@ -308,7 +318,9 @@ async fn stalled_body_inactivity_reports_body_not_headers() {
             && text.contains("base_rpc")
             && text.contains("phase=\"body\"")
             && text.contains("reason=\"timeout\"")
-            && text.contains("Base RPC timeout; endpoint attempts exhausted"),
+            && text.lines().any(|line| line.contains("attempt=")
+                && line.contains("max_attempts=2")
+                && line.contains("retry=false")),
         "{text}"
     );
     assert!(!text.contains("http://"), "{text}");
@@ -377,6 +389,11 @@ fn acquisition_only_failures_allow_configured_fallback_but_not_local_errors() {
 
 #[tokio::test]
 async fn oversized_responses_reject_before_decoding_without_retry_and_allow_fallback() {
+    if crate::test_log_capture::run_in_child(
+        "rotation::base::transport::tests::oversized_responses_reject_before_decoding_without_retry_and_allow_fallback",
+    ) {
+        return;
+    }
     use tracing::instrument::WithSubscriber;
     let limit = crate::limits::RESPONSE_BYTES;
     let too_large = "s".repeat(limit + 1);

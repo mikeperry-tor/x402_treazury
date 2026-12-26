@@ -114,8 +114,7 @@ impl Service {
         identity: crate::network::IsolationId,
         client: NearClient,
     ) -> Result<ProviderObservation> {
-        let quote =
-            serde_json::from_value(operation.quote.clone().context("missing saved quote")?)?;
+        let quote = operation.direct_quote()?;
         let stop = self.provider_reads_stopped();
         let provider = tokio::select! {
             biased;

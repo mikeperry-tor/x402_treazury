@@ -47,7 +47,7 @@ async fn fresh_and_quoted_allocations_never_poll_credit_even_after_reopen() {
     )
     .unwrap();
     let jobs = raw.funding_jobs().unwrap();
-    raw.save_funding_quote(&jobs[0].id, &serde_json::to_vec(&quote(&jobs[0])).unwrap())
+    raw.save_fixture_quote(&jobs[0], &serde_json::to_vec(&quote(&jobs[0])).unwrap())
         .unwrap();
     let treasury = raw.id().to_owned();
     let credits = Arc::new(AtomicUsize::new(0));
@@ -101,7 +101,7 @@ async fn accepted_work_resumes_credit_immediately_then_waits_a_minute_despite_si
         .unwrap();
         let job = raw.funding_jobs().unwrap().remove(0);
         if stage == "preparation" {
-            raw.save_funding_quote(&job.id, &serde_json::to_vec(&quote(&job)).unwrap())
+            raw.save_fixture_quote(&job, &serde_json::to_vec(&quote(&job)).unwrap())
                 .unwrap();
             raw.require_preparation_authority(
                 &job.operation_id,

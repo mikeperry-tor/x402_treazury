@@ -275,7 +275,7 @@ async fn seed_managed_inventory(
         if let Some(rpc) = rpc {
             let query = store.chain_query(&pool).unwrap();
             let view = BaseRpc::new(rpc).unwrap().view(query).await.unwrap();
-            store.reconcile_pool(&pool, view).unwrap();
+            store.publish_scoped_evidence(&pool, view).unwrap();
         }
     }
 }
@@ -334,12 +334,20 @@ async fn serving_reuses_generated_pool_identity_and_retains_old_scopes() {
             )
             .await;
         }
-        let before = status(&dir.path().join("state")).unwrap();
+        let before = status(
+            &dir.path().join("state"),
+            x402_treazury::rotation::store::ExpectedIdentity::Unbound,
+        )
+        .unwrap();
         let deployment = Deployment::load(&path).await.unwrap();
         let expected = [2, 2, 3, 6, 2][phase];
         assert_eq!(deployment.wallet_summary().managed_pool_count, expected);
         let running = deployment.bind(&env).await.unwrap();
-        let state = status(&dir.path().join("state")).unwrap();
+        let state = status(
+            &dir.path().join("state"),
+            x402_treazury::rotation::store::ExpectedIdentity::Unbound,
+        )
+        .unwrap();
         assert_eq!(
             state.funding_jobs.len(),
             before.funding_jobs.len(),
@@ -513,7 +521,11 @@ async fn automatic_scope_bindings_match_actual_payment_signers() {
             Some(&format!("{base}/rpc")),
         )
         .await;
-        let seeded = status(&dir.path().join("state")).unwrap();
+        let seeded = status(
+            &dir.path().join("state"),
+            x402_treazury::rotation::store::ExpectedIdentity::Unbound,
+        )
+        .unwrap();
         let running = Deployment::load(&path)
             .await
             .unwrap()
@@ -527,7 +539,11 @@ async fn automatic_scope_bindings_match_actual_payment_signers() {
             ]))
             .await
             .unwrap();
-        let state = status(&dir.path().join("state")).unwrap();
+        let state = status(
+            &dir.path().join("state"),
+            x402_treazury::rotation::store::ExpectedIdentity::Unbound,
+        )
+        .unwrap();
         assert_eq!(
             state.funding_jobs.len(),
             seeded.funding_jobs.len(),

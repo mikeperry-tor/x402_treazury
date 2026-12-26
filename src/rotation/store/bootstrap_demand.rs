@@ -5,11 +5,6 @@ use super::*;
 // an accepted request is waiting to commit.
 pub(super) const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
 
-pub(super) fn initialize(db: &Connection) -> Result<()> {
-    db.execute_batch("CREATE TABLE IF NOT EXISTS bootstrap_demand(pool_id TEXT PRIMARY KEY REFERENCES pools(id)); CREATE INDEX IF NOT EXISTS funding_initial_credit ON funding_jobs(pool_id) WHERE readiness_requirement IS NOT NULL;")?;
-    Ok(())
-}
-
 impl Store {
     /// The serialized Store command remains accepted if its waiter disconnects.
     /// Recording demand never allocates, changes group authority or signs.
@@ -412,7 +407,7 @@ mod tests {
                 base::BaseRpc,
                 funding::{FundingBackend, FundingObservations, FundingWorker},
                 manager::ManagedPool,
-                near::{Quote, SwapStatus},
+                near::Quote,
                 store::funding::FundingJob,
             },
         };
@@ -439,11 +434,19 @@ mod tests {
             async fn quote(&self, _: ()) -> Result<Quote> {
                 panic!("unfunded fixture must not request quotes")
             }
-            async fn status(&self, _: Quote) -> Result<SwapStatus> {
+            async fn status_observation(
+                &self,
+                _: Quote,
+            ) -> Result<crate::rotation::near::StatusObservation> {
                 panic!("unfunded fixture has no swaps to observe")
             }
-            async fn credit(&self, _: FundingJob) -> Result<()> {
-                Ok(())
+            async fn credit_observation_until(
+                &self,
+                _: FundingJob,
+                preparing: bool,
+                stop: tokio_util::sync::CancellationToken,
+            ) -> Option<crate::rotation::funding::CreditObservation> {
+                crate::credit_observation::observe(preparing, stop, async move { Ok(()) }).await
             }
         }
         impl FundingBackend for Unfunded {

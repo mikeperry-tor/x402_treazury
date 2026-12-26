@@ -1,84 +1,22 @@
-//! Inspect a stopped, exclusively owned database without touching its journals.
-//! The caller must retain the application owner lock throughout this snapshot.
-use anyhow::Result;
-use rusqlite::{Connection, OpenFlags};
+//! The caller retains the treasury owner lock throughout stopped inspection.
+use crate::private_fs::sqlite::{self, ParentPolicy, Snapshot};
 use std::path::Path;
 
-pub(super) struct Snapshot {
-    pub db: Connection,
-    // SQLite closes before the private temporary directory is removed.
-    _directory: Option<crate::private_fs::TempDir>,
-}
-
-pub(super) fn snapshot(dir: &Path) -> Result<Snapshot> {
-    let mut sources = Vec::with_capacity(3);
-    let mut needs_recovery = false;
-    for name in ["state.sqlite", "state.sqlite-wal", "state.sqlite-journal"] {
-        let source = match crate::private_fs::open_file(&dir.join(name), false) {
-            Ok(file) => file,
-            Err(error)
-                if name != "state.sqlite"
-                    && error
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
-            {
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
-        let metadata = source.metadata()?;
-        needs_recovery |= name != "state.sqlite" && metadata.len() != 0;
-        sources.push((name, source));
-    }
-    if !needs_recovery {
-        // Exclusive application ownership makes the source immutable for this
-        // handle's lifetime. SQLite reads pages on demand and creates no journals
-        // or SHM, even when the database header records WAL mode. Do not use this
-        // path with journal data: immutable SQLite deliberately ignores it.
-        let mut uri = reqwest::Url::from_file_path(std::path::absolute(dir.join("state.sqlite"))?)
-            .map_err(|()| anyhow::anyhow!("invalid preflight database path"))?;
-        uri.set_query(Some("immutable=1"));
-        let db = Connection::open_with_flags(
-            uri.as_str(),
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_URI,
-        )?;
-        return Ok(Snapshot {
-            db,
-            _directory: None,
-        });
-    }
-
-    let temporary = crate::private_fs::tempdir_in(dir)?;
-    // Nonempty journals may contain the authoritative schema. Let SQLite recover
-    // only a disposable copy, without parsing WAL/rollback formats ourselves.
-    // Wallet payloads remain encrypted; database metadata is plaintext.
-    // No source SHM is needed.
-    for (name, mut source) in sources {
-        let mut destination = crate::private_fs::create_file(&temporary.path().join(name))?;
-        std::io::copy(&mut source, &mut destination)?;
-    }
-    let db = Connection::open_with_flags(
-        temporary.path().join("state.sqlite"),
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    db.execute_batch("PRAGMA query_only=ON;")?;
-    Ok(Snapshot {
-        db,
-        _directory: Some(temporary),
-    })
+pub(super) fn snapshot(dir: &Path) -> anyhow::Result<Snapshot> {
+    sqlite::snapshot(&dir.join("state.sqlite"), ParentPolicy::StrictPrivateDir)
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use rusqlite::Connection;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
     const FILES: [&str; 3] = ["state.sqlite", "state.sqlite-wal", "state.sqlite-journal"];
 
     fn private_files(dir: &Path) {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
         for name in FILES {
             let path = dir.join(name);
             if path.exists() {
@@ -124,7 +62,10 @@ mod tests {
             .as_ref()
             .expect("nonempty journal requires a copy");
         let copy_path = directory.path().to_owned();
-        assert_eq!(copy_path.parent(), Some(source.path()));
+        assert_eq!(
+            copy_path.parent().unwrap(),
+            source.path().canonicalize().unwrap()
+        );
         for path in [
             directory.path().to_owned(),
             directory.path().join("state.sqlite"),
@@ -193,6 +134,95 @@ mod tests {
     }
 
     #[test]
+    fn wrong_key_preserves_committed_wal_and_hot_rollback_journal() {
+        use crate::rotation::store::Store;
+        for wal in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = dir.path().join("state");
+            let key = dir.path().join("key");
+            let store = Store::create(&state, &key, 1, b"fixture").unwrap();
+            let id = store.id().to_owned();
+            drop(store);
+            let source = Connection::open(state.join("state.sqlite")).unwrap();
+            if wal {
+                source.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; UPDATE instance SET birthday=2;").unwrap();
+            } else {
+                source.execute_batch("PRAGMA journal_mode=DELETE; BEGIN IMMEDIATE; UPDATE instance SET birthday=2;").unwrap();
+                source.cache_flush().unwrap();
+            }
+            let frozen = crate::private_fs::tempdir().unwrap();
+            for name in FILES.into_iter().chain(["owner.lock"]) {
+                if state.join(name).exists() {
+                    fs::copy(state.join(name), frozen.path().join(name)).unwrap();
+                }
+            }
+            private_files(frozen.path());
+            let journal = if wal {
+                "state.sqlite-wal"
+            } else {
+                "state.sqlite-journal"
+            };
+            assert!(fs::metadata(frozen.path().join(journal)).unwrap().len() > 0);
+            let before = contents(frozen.path());
+            {
+                use crate::rotation::store;
+                let path = frozen.path();
+                fs::set_permissions(path, fs::Permissions::from_mode(0o500)).unwrap();
+                fs::set_permissions(path.join("owner.lock"), fs::Permissions::from_mode(0o400))
+                    .unwrap();
+                assert_eq!(store::treasury_id(path).unwrap(), id);
+                let held_reader = crate::private_fs::ExclusiveLock::try_reader(
+                    crate::private_fs::open_file(&path.join("owner.lock"), false).unwrap(),
+                    "treasury",
+                )
+                .unwrap();
+                assert_eq!(store::treasury_id(path).unwrap(), id);
+                drop(held_reader);
+                assert!(
+                    store::direct_operation_owners(path, Some(&id))
+                        .unwrap()
+                        .is_empty()
+                );
+                assert_eq!(
+                    store::status(path, store::ExpectedIdentity::MustMatch(&id))
+                        .unwrap()
+                        .birthday,
+                    if wal { 2 } else { 1 }
+                );
+                assert_eq!(
+                    store::inspect_note_snapshot(path, &key, Some(&id))
+                        .unwrap()
+                        .treasury_id,
+                    id
+                );
+                assert_eq!(
+                    store::qualification_state(path).unwrap()["treasury_status"]["treasury_id"],
+                    id
+                );
+                assert!(store::status(path, store::ExpectedIdentity::MustMatch("wrong")).is_err());
+                fs::set_permissions(path.join("owner.lock"), fs::Permissions::from_mode(0o600))
+                    .unwrap();
+                assert!(before == contents(path));
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let wrong = dir.path().join("wrong");
+            crate::private_fs::create_file(&wrong).unwrap();
+            fs::write(&wrong, [0u8; 32]).unwrap();
+            let error = Store::open(frozen.path(), &wrong, &id).err().unwrap();
+            assert!(
+                error.to_string().contains("wrong encryption key"),
+                "{error:#}"
+            );
+            assert!(
+                before == contents(frozen.path()),
+                "wrong key changed {journal} or its database"
+            );
+            let opened = Store::open(frozen.path(), &key, &id).unwrap();
+            assert_eq!(opened.snapshot().unwrap().1.as_slice(), b"fixture");
+        }
+    }
+
+    #[test]
     fn committed_wal_and_hot_rollback_journal_use_private_recovery() {
         for wal in [true, false] {
             let source = tempfile::tempdir().unwrap();
@@ -240,8 +270,41 @@ mod tests {
     }
 
     #[test]
+    fn live_inspection_accepts_readonly_database_and_tolerates_missing_sidecars() {
+        use crate::rotation::store::{self, Store};
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let key = dir.path().join("key");
+        let store = Store::create(&state, &key, 1, b"fixture").unwrap();
+        let id = store.id().to_owned();
+        drop(store);
+        let db_path = state.join("state.sqlite");
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o400)).unwrap();
+        assert_eq!(store::treasury_id(&state).unwrap(), id);
+        assert_eq!(
+            store::status(&state, store::ExpectedIdentity::MustMatch(&id))
+                .unwrap()
+                .birthday,
+            1
+        );
+        assert_eq!(
+            store::qualification_state(&state).unwrap()["treasury_status"]["treasury_id"],
+            id
+        );
+        // Unsafe sidecars still fail read-only inspection.
+        let sidecar = state.join("state.sqlite-journal");
+        crate::private_fs::create_file(&sidecar)
+            .unwrap()
+            .set_permissions(fs::Permissions::from_mode(0o644))
+            .unwrap();
+        assert!(store::treasury_id(&state).is_err());
+        fs::remove_file(&sidecar).unwrap();
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
     fn fast_path_still_rejects_nonprivate_and_symlinked_files() {
-        for name in FILES {
+        for name in FILES.into_iter().chain(["state.sqlite-shm"]) {
             let source = tempfile::tempdir().unwrap();
             let db = Connection::open(source.path().join("state.sqlite")).unwrap();
             db.execute_batch("PRAGMA user_version=16;").unwrap();
@@ -251,6 +314,9 @@ mod tests {
             }
             private_files(source.path());
             let path = source.path().join(name);
+            if !path.exists() {
+                crate::private_fs::create_file(&path).unwrap();
+            }
             fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
             assert!(snapshot(source.path()).is_err());
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();

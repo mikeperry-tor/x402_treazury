@@ -108,8 +108,8 @@ impl Fixture {
         if accepted_source {
             let source = state.funding_job(&job).unwrap().unwrap();
             state
-                .save_funding_quote(
-                    &job,
+                .save_fixture_quote(
+                    &source,
                     &crate::test_funding_quote::bound(
                         &source.target,
                         &source.recipient,

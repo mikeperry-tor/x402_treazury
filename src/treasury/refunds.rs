@@ -1,7 +1,6 @@
 //! Snapshot-backed refund observation.
 use super::*;
 use crate::rotation::store::{RefundProbe, RefundReceipt};
-use crate::rotation::transaction::PreparedTransaction;
 
 pub(crate) struct DirectRefundObservation {
     provider: serde_json::Value,
@@ -193,14 +192,5 @@ impl Treasury {
         let client = self.client.as_ref().context("treasury unavailable")?;
         let wallet = client.wallet().read().await;
         notes::native_receipt(&wallet, address, self.revision)
-    }
-
-    /// Unsupported admission performs no wallet mutation, Store lookup or network I/O.
-    pub async fn shield_refund(
-        &mut self,
-        _job: String,
-        _stop: &CancellationToken,
-    ) -> Result<PreparedTransaction> {
-        anyhow::bail!("Transparent-input shielding is unsupported; treasury payments use Ironwood")
     }
 }

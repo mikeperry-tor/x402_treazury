@@ -14,9 +14,12 @@ async fn payment_crash_child() {
     let root = Path::new(&root);
     let base = std::env::var("X402_CRASH_FIXTURE_URL").unwrap();
     let stage = std::env::var("X402_CRASH_FIXTURE_STAGE").unwrap();
-    let id = crate::rotation::store::status(&root.join("state"))
-        .unwrap()
-        .treasury_id;
+    let id = crate::rotation::store::status(
+        &root.join("state"),
+        crate::rotation::store::ExpectedIdentity::Unbound,
+    )
+    .unwrap()
+    .treasury_id;
     let state = Store::open(&root.join("state"), &root.join("key"), &id).unwrap();
     let pool = state
         .status()

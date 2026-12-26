@@ -14,6 +14,11 @@ fn add_retained_sibling(f: &Fixture, wallet: &str, address: u64, balance: u64) {
         "INSERT INTO funding_jobs(id,wallet_id,state,target,pool_id,allocation_kind,claim_generation,readiness_requirement,readiness_capacity) SELECT ?1,id,'COMPLETE','1',pool_id,'small',0,'1','1' FROM wallets WHERE id=?2",
         rusqlite::params![format!("job-{wallet}"), wallet],
     ).unwrap();
+    db.execute(
+        "INSERT INTO funding_progress(job_id,operation_id,phase) VALUES(?1,?2,'deprecated')",
+        rusqlite::params![format!("job-{wallet}"), format!("op-{wallet}")],
+    )
+    .unwrap();
 }
 
 async fn proof_due(f: &Fixture) -> tokio::time::Instant {

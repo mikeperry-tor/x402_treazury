@@ -37,7 +37,10 @@ impl Fixture {
         let parsed: MetaConfig = serde_json::from_value(config.clone()).unwrap();
         let path = self.dir.path().join("preview.toml");
         std::fs::write(&path, toml::to_string(&parsed).unwrap()).unwrap();
-        report(&path, None)
+        report(
+            &path,
+            MetaConfig::parse_with_network(&std::fs::read_to_string(&path)?, None)?,
+        )
     }
     fn declare(&mut self, name: &str) -> String {
         self.store
@@ -148,7 +151,7 @@ fn inventory_classification_is_read_only_without_keys_and_while_owned() {
     let quote =
         serde_json::to_vec(&json!({"request":{"amount":job.target,"recipient":job.recipient}}))
             .unwrap();
-    fixture.store.save_funding_quote(&job.id, &quote).unwrap();
+    fixture.store.save_fixture_quote(&job, &quote).unwrap();
     fixture
         .store
         .accept_preparation(&job.operation_id, Some(&current), 10, None)

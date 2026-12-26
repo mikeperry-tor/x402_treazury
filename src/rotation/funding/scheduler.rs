@@ -1542,7 +1542,7 @@ impl<B: FundingBackend + Send + 'static> FundingWorker<B> {
                                 .call_retrying(move |s| {
                                     let (bytes, retained) =
                                         s.funding_status_request(&id, &operation)?;
-                                    Ok((serde_json::from_slice::<Quote>(&bytes)?, retained))
+                                    Ok((crate::strict_json::from_slice::<Quote>(&bytes)?, retained))
                                 })
                                 .await?;
                             if retained {

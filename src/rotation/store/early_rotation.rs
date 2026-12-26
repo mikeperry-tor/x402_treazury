@@ -1080,7 +1080,7 @@ mod tests {
                 [id], |row| (0..13).map(|i| row.get(i)).collect(),
             ).unwrap()
         }
-        fn readiness(store: &Store, job: &funding::FundingJob) -> (String, String, String) {
+        fn readiness(store: &Store, job: &funding::FundingJob) -> (String, String, Option<String>) {
             store.db.query_row(
                 "SELECT readiness_operation,readiness_requirement,readiness_capacity FROM funding_jobs WHERE id=?1",
                 [&job.id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),

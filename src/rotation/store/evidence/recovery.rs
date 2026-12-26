@@ -1,17 +1,6 @@
 //! Rebuildable chain projections never own authority. Original attempts do.
 use super::*;
 
-pub(in crate::rotation::store) fn initialize_history(db: &Connection) -> Result<()> {
-    // Complete interrupted current-schema initialization without rewriting
-    // original liabilities or existing audit evidence.
-    db.execute_batch("CREATE TABLE IF NOT EXISTS payment_resolution_history(
-        attempt_id TEXT NOT NULL REFERENCES payment_attempts(id),
-        outcome TEXT NOT NULL,height INTEGER NOT NULL,hash TEXT NOT NULL,
-        block_time INTEGER NOT NULL,support TEXT);
-        CREATE INDEX IF NOT EXISTS resolution_history_attempt ON payment_resolution_history(attempt_id);")?;
-    Ok(())
-}
-
 /// One atomic correction, with no new work queue. Existing pending attempts own
 /// the next proof pass across cancellation and restart. Copy exact prior support
 /// before removing current dispositions; never remove the accepted attempt.

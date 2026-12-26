@@ -77,7 +77,7 @@ async fn startup_and_funding_share_credit_after_cancellation_without_losing_new_
     let startup = tokio::spawn(async move { startup_pool.reconcile().await });
     started.notified().await;
     {
-        let credit = observer.credit(job.clone());
+        let credit = observed_credit(&observer, job.clone());
         tokio::pin!(credit);
         // Poll the actual funding consumer while the startup read owns the RPC.
         assert!(credit.as_mut().now_or_never().is_none());
@@ -111,7 +111,7 @@ async fn startup_and_funding_share_credit_after_cancellation_without_losing_new_
     // Publication is durable after caller cancellation, but cannot clear a
     // request accepted after this acquisition began.
     assert_eq!(status(), ("17".into(), true, true));
-    observer.credit(job.clone()).await.unwrap();
+    observed_credit(&observer, job.clone()).await.unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(status(), ("17".into(), true, true));
 
@@ -122,7 +122,7 @@ async fn startup_and_funding_share_credit_after_cancellation_without_losing_new_
     });
     tokio::time::pause();
     tokio::time::advance(std::time::Duration::from_secs(60)).await;
-    observer.credit(job.clone()).await.unwrap();
+    observed_credit(&observer, job.clone()).await.unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(status(), ("33".into(), false, false));
     assert_eq!(
@@ -195,7 +195,7 @@ async fn partial_credit_consumes_initial_claim_and_late_reads_never_reopen_it() 
         near: super::super::near::NearClient::new(None).unwrap(),
         base,
     };
-    observer.credit(job.clone()).await.unwrap();
+    observed_credit(&observer, job.clone()).await.unwrap();
     let current = job.clone();
     store
         .call(move |s| {
@@ -221,7 +221,7 @@ async fn partial_credit_consumes_initial_claim_and_late_reads_never_reopen_it() 
     });
     tokio::time::pause();
     tokio::time::advance(std::time::Duration::from_secs(60)).await;
-    observer.credit(job.clone()).await.unwrap();
+    observed_credit(&observer, job.clone()).await.unwrap();
     assert_eq!(
         db.query_row(
             "SELECT readiness_requirement FROM funding_jobs WHERE id=?1",
@@ -266,7 +266,7 @@ async fn partial_credit_consumes_initial_claim_and_late_reads_never_reopen_it() 
     for value in [0, 5_000_000] {
         tokio::time::advance(std::time::Duration::from_secs(60)).await;
         balance.store(value, Ordering::SeqCst);
-        observer.credit(job.clone()).await.unwrap();
+        observed_credit(&observer, job.clone()).await.unwrap();
     }
     assert_eq!(
         db.query_row(
@@ -371,7 +371,7 @@ async fn production_credit_uses_shared_failure_schedule_without_recounting_cache
         deposit: Some("fixture-deposit".into()),
     };
     state
-        .save_funding_quote(&job.id, &serde_json::to_vec(&quote).unwrap())
+        .save_fixture_quote(&job, &serde_json::to_vec(&quote).unwrap())
         .unwrap();
     state
         .require_preparation_authority(
@@ -416,10 +416,16 @@ async fn production_credit_uses_shared_failure_schedule_without_recounting_cache
         base,
     };
     // A separate discovery consumer already owns the failure and its cooldown.
-    let initial = reads.credit_observation(job.clone()).await;
+    let initial = reads
+        .credit_observation_until(job.clone(), false, CancellationToken::new())
+        .await
+        .unwrap();
     assert!(initial.result.is_err());
     let due = initial.next_due.unwrap();
-    let cached = reads.credit_observation(job.clone()).await;
+    let cached = reads
+        .credit_observation_until(job.clone(), false, CancellationToken::new())
+        .await
+        .unwrap();
     assert!(cached.result.is_err());
     assert_eq!(cached.next_due, Some(due));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -495,4 +501,12 @@ async fn production_credit_uses_shared_failure_schedule_without_recounting_cache
     owner.await.unwrap();
     active.abort();
     server.abort();
+}
+
+pub(super) async fn observed_credit(reader: &Observations, job: FundingJob) -> Result<()> {
+    reader
+        .credit_observation_until(job, false, CancellationToken::new())
+        .await
+        .unwrap()
+        .result
 }

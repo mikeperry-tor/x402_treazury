@@ -213,7 +213,7 @@ mod tests {
                 assert!(s.require_unstarted_preparation("published").is_err());
                 assert!(s.abandon_unprepared("published").is_err());
                 assert_eq!(
-                    s.qualification_state()?["unprepared_archives"],
+                    serde_json::json!(s.qualification_state()?)["unprepared_archives"],
                     serde_json::json!([])
                 );
                 Ok(())

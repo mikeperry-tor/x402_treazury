@@ -12,6 +12,12 @@ pub struct BalanceSupport {
     pub checkpoint: Option<Anchor>,
 }
 
+pub(super) struct PreparedScopedView {
+    pub(super) view: crate::rotation::base::ChainView,
+    pub(super) incompatible: std::collections::BTreeSet<String>,
+    pub(super) cache_updates: Vec<(String, String, crate::rotation::base::BalanceCertificate)>,
+}
+
 /// Derived nonce dispositions are useful only as intrinsically valid tuples.
 /// Optional support bytes remain audit data, not a second source of authority.
 fn decode_resolution(
@@ -62,26 +68,6 @@ pub(super) fn exposure(db: &Connection, wallet: &str) -> Result<U256> {
     }
     Ok(total)
 }
-#[cfg(test)]
-pub(super) fn add_exposure(db: &Connection, wallet: &str, value: U256) -> Result<()> {
-    let saved: String = db.query_row(
-        "SELECT unresolved_exposure FROM wallets WHERE id=?1",
-        [wallet],
-        |row| row.get(0),
-    )?;
-    let total = amount(&saved)?
-        .checked_add(value)
-        .context("reservation overflow")?;
-    ensure!(
-        db.execute(
-            "UPDATE wallets SET unresolved_exposure=?2 WHERE id=?1",
-            params![wallet, total.to_string()]
-        )? == 1,
-        "missing liability wallet"
-    );
-    Ok(())
-}
-
 pub(super) fn next_sequence(db: &Connection) -> Result<i64> {
     let previous: i64 = db.query_row(
         "SELECT COALESCE(MAX(reconciliation_sequence),0) FROM payment_attempts",
@@ -200,9 +186,12 @@ mod tests {
         assert!(evidence.compatible);
         assert!(evidence.unavailable_reason.is_none());
         assert!(
-            crate::rotation::store::status(&dir.path().join("state"))
-                .unwrap()
-                .pools[0]
+            crate::rotation::store::status(
+                &dir.path().join("state"),
+                crate::rotation::store::ExpectedIdentity::Unbound
+            )
+            .unwrap()
+            .pools[0]
                 .addresses[0]
                 .runtime_balance_evidence
                 .is_none()
@@ -286,7 +275,6 @@ mod tests {
         let nonce = format!("0x{:064x}", 1);
         let valid_before = now().unwrap() + 100;
         store.db.execute("INSERT INTO payment_attempts(id,pool_id,wallet_id,generation,amount,requirements_hash,state,payer,nonce,valid_before,reconciliation_sequence) VALUES('history-proof',?1,?2,0,'7','fixture','POSSIBLY_SUBMITTED',?3,?4,?5,1)",params![pool,wallet,payer,nonce,i64::try_from(valid_before).unwrap()]).unwrap();
-        add_exposure(&store.db, &wallet, U256::from(7)).unwrap();
         let authorization = crate::rotation::base::PendingAuthorization {
             id: "history-proof".into(),
             wallet: wallet.clone(),
@@ -574,7 +562,6 @@ mod tests {
 }
 
 pub(super) fn initialize_runtime(db: &Connection) -> Result<()> {
-    recovery::initialize_history(db)?;
     db.execute_batch("CREATE TEMP TABLE evidence_generations(kind TEXT NOT NULL,scope TEXT NOT NULL,generation INTEGER NOT NULL,PRIMARY KEY(kind,scope));")?;
     Ok(())
 }
@@ -955,26 +942,91 @@ impl Store {
 
     /// Complete observations are retained only as a bounded optimization. Exact
     /// financial support is separately committed with each durable disposition.
+    #[cfg(test)]
     pub(crate) fn prepare_evidence_view(
         &mut self,
         view: crate::rotation::base::ChainView,
     ) -> Result<crate::rotation::base::ChainView> {
-        self.prepare_scoped_evidence(view, false, false)
-            .map(|(view, _)| view)
+        let prepared = self.prepare_scoped_evidence(None, view, false, false)?;
+        self.commit_evidence_cache(prepared.cache_updates);
+        Ok(prepared.view)
+    }
+
+    pub(super) fn commit_evidence_cache(
+        &mut self,
+        updates: Vec<(String, String, crate::rotation::base::BalanceCertificate)>,
+    ) {
+        for (wallet, pool, comparator) in updates {
+            self.evidence_order = self.evidence_order.saturating_add(1);
+            self.evidence_cache
+                .insert(wallet, (self.evidence_order, comparator));
+            // A wakeup grants no authority; the waiter rechecks under its group
+            // gate after this accepted store job has finished.
+            self.notify_capacity_changed(&pool);
+            if self.evidence_cache.len() > 256 {
+                let oldest = self
+                    .evidence_cache
+                    .iter()
+                    .min_by_key(|(_, (order, _))| *order)
+                    .map(|(wallet, _)| wallet.clone())
+                    .expect("nonempty observation cache");
+                self.evidence_cache.remove(&oldest);
+            }
+        }
+    }
+
+    fn verify_scoped_pool_membership(
+        &self,
+        expected_pool: Option<&str>,
+        view: &crate::rotation::base::ChainView,
+    ) -> Result<std::collections::BTreeMap<String, String>> {
+        if let Some(expected) = expected_pool {
+            for (attempt, certificate) in &view.resolution_certificates {
+                let attempt_pool: String = self.db.query_row(
+                    "SELECT pool_id FROM payment_attempts WHERE id=?1",
+                    [attempt],
+                    |row| row.get(0),
+                )?;
+                let wallet_pool: String = self.db.query_row(
+                    "SELECT pool_id FROM wallets WHERE id=?1",
+                    [&certificate.authorization().wallet],
+                    |row| row.get(0),
+                )?;
+                ensure!(
+                    attempt_pool == expected && wallet_pool == expected,
+                    EvidenceFailure::ScopeMismatch
+                );
+            }
+        }
+        let mut wallet_pools = std::collections::BTreeMap::new();
+        for wallet in view.balance_certificates.keys() {
+            let wallet_pool: String =
+                self.db
+                    .query_row("SELECT pool_id FROM wallets WHERE id=?1", [wallet], |row| {
+                        row.get(0)
+                    })?;
+            ensure!(
+                expected_pool.is_none_or(|expected| expected == wallet_pool),
+                EvidenceFailure::ScopeMismatch
+            );
+            wallet_pools.insert(wallet.clone(), wallet_pool);
+        }
+        Ok(wallet_pools)
     }
 
     pub(super) fn prepare_scoped_evidence(
         &mut self,
+        expected_pool: Option<&str>,
         mut view: crate::rotation::base::ChainView,
         retiring: bool,
         claim_retirement: bool,
-    ) -> Result<(
-        crate::rotation::base::ChainView,
-        std::collections::BTreeSet<String>,
-    )> {
+    ) -> Result<PreparedScopedView> {
         let mut incompatible = std::collections::BTreeSet::new();
-        // Validate all cross-map bindings before any contradiction can invalidate
-        // durable evidence. A malformed view is not proof of a chain conflict.
+        let mut cache_updates = Vec::new();
+        // Validate pool membership across all certificates in one read-only
+        // pass before any contradiction can invalidate durable evidence or
+        // consume retirement flags.
+        let wallet_pools = self.verify_scoped_pool_membership(expected_pool, &view)?;
         for (attempt, certificate) in &view.resolution_certificates {
             let resolution = view
                 .resolutions
@@ -1000,15 +1052,10 @@ impl Store {
             view.resolutions.remove(&attempt);
             view.released.retain(|id| id != &attempt);
         }
+        view.validate_balance_bindings()?;
         for (wallet, incoming) in &mut view.balance_certificates {
-            let observation = view
-                .observations
-                .get(wallet)
-                .context("missing exact balance observation")?;
-            ensure!(
-                incoming.observation() == observation,
-                "balance_certificate_binding_mismatch"
-            );
+            let wallet_pool = wallet_pools[wallet].clone();
+            let observation = incoming.observation();
             check_balance_integrity(&self.db, self.evidence_namespace, incoming)?;
             if claim_retirement && !incoming.take_retirement_attempt() {
                 incompatible.insert(wallet.clone());
@@ -1057,36 +1104,19 @@ impl Store {
                         incompatible.insert(wallet.clone());
                     }
                     *incoming = saved;
-                    view.observations
-                        .insert(wallet.clone(), incoming.observation().clone());
                     view.balances
                         .insert(wallet.clone(), incoming.observation().available());
                 }
             }
             check_balance(&self.db, self.evidence_namespace, incoming)?;
             let comparator = comparator.unwrap_or_else(|| incoming.clone());
-            self.evidence_order = self.evidence_order.saturating_add(1);
-            self.evidence_cache
-                .insert(wallet.clone(), (self.evidence_order, comparator));
-            // A wakeup grants no authority; the waiter rechecks under its group
-            // gate after this accepted store job has finished.
-            let pool: String =
-                self.db
-                    .query_row("SELECT pool_id FROM wallets WHERE id=?1", [wallet], |row| {
-                        row.get(0)
-                    })?;
-            self.notify_capacity_changed(&pool);
-            if self.evidence_cache.len() > 256 {
-                let oldest = self
-                    .evidence_cache
-                    .iter()
-                    .min_by_key(|(_, (order, _))| *order)
-                    .map(|(wallet, _)| wallet.clone())
-                    .expect("nonempty observation cache");
-                self.evidence_cache.remove(&oldest);
-            }
+            cache_updates.push((wallet.clone(), wallet_pool, comparator));
         }
-        Ok((view, incompatible))
+        Ok(PreparedScopedView {
+            view,
+            incompatible,
+            cache_updates,
+        })
     }
 }
 
@@ -1203,16 +1233,9 @@ impl Store {
         wallet: &str,
         view: crate::rotation::base::ChainView,
     ) -> Result<BalanceSupport> {
-        self.record_verified_funding_credit(wallet, None, view)
-    }
-    pub(crate) fn record_verified_funding_credit(
-        &mut self,
-        wallet: &str,
-        operation: Option<(&str, &str)>,
-        view: crate::rotation::base::ChainView,
-    ) -> Result<BalanceSupport> {
-        let view = self.prepare_evidence_view(view)?;
-        let certificate = view
+        let prepared = self.prepare_scoped_evidence(None, view, false, false)?;
+        let certificate = prepared
+            .view
             .balance_certificates
             .get(wallet)
             .context("missing verified funding evidence")?;
@@ -1220,10 +1243,6 @@ impl Store {
             &self.db,
             rusqlite::TransactionBehavior::Immediate,
         )?;
-        if let Some((job, operation)) = operation {
-            let bound: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM funding_jobs f JOIN funding_progress j ON j.job_id=f.id WHERE f.id=?1 AND f.wallet_id=?2 AND j.operation_id=?3)",params![job,wallet,operation],|r|r.get(0))?;
-            ensure!(bound, "funding operation binding changed");
-        }
         let support = check_balance(&tx, self.evidence_namespace, certificate)?;
         let (pool, role, previous, address): (String, String, Option<U256>, Option<String>) = tx
             .query_row(
@@ -1248,6 +1267,7 @@ impl Store {
         let reserve_became_ready =
             super::funding::publish_observed_credit(&tx, wallet, available, &self.funding_changes)?;
         tx.commit()?;
+        self.commit_evidence_cache(prepared.cache_updates);
         if balances::positive_capacity_restored(&role, previous, available) {
             self.note_restored_payer(&pool, wallet);
         }

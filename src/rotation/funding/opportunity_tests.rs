@@ -191,11 +191,24 @@ impl FundingObservations for NoReads {
     async fn quote(&self, _: ()) -> Result<Quote> {
         panic!("no quote without prerequisite")
     }
-    async fn status(&self, _: Quote) -> Result<SwapStatus> {
+    async fn status_observation(
+        &self,
+        _: Quote,
+    ) -> Result<crate::rotation::near::StatusObservation> {
         panic!("no accepted swap")
     }
-    async fn credit(&self, _: FundingJob) -> Result<()> {
-        panic!("no accepted source")
+    async fn credit_observation_until(
+        &self,
+        _: FundingJob,
+        preparing: bool,
+        stop: tokio_util::sync::CancellationToken,
+    ) -> Option<crate::rotation::funding::CreditObservation> {
+        crate::credit_observation::observe(
+            preparing,
+            stop,
+            async move { panic!("no accepted source") },
+        )
+        .await
     }
 }
 struct EmptyBackend {

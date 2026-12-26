@@ -69,7 +69,7 @@ pub(crate) fn atomic(value: &str) -> Result<U256> {
 }
 
 pub(crate) fn validate_assets(value: Value) -> Result<Vec<Asset>> {
-    let assets: Vec<Asset> = serde_json::from_value(value)
+    let assets: Vec<Asset> = crate::config_io::decode_json(&value)
         .map_err(|_| anyhow::anyhow!("invalid direct swap asset metadata"))?;
     let mut ids = std::collections::HashSet::new();
     for asset in &assets {

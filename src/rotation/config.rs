@@ -1,5 +1,5 @@
 //! Deployment-only wallet and treasury settings. Validation never reads secrets.
-use crate::payment::SpendPolicy;
+use crate::{config_io::env_name, payment::SpendPolicy};
 use alloy_primitives::U256;
 use anyhow::{Context, Result, ensure};
 use rand::RngExt;
@@ -394,13 +394,6 @@ pub(crate) fn zatoshis_allow_zero(s: &str) -> Result<i64> {
     ensure!(n <= 2_100_000_000_000_000, "ZEC limit out of range");
     Ok(n)
 }
-fn env_name(s: &str) -> Result<()> {
-    ensure!(
-        regex::Regex::new("^[A-Za-z_][A-Za-z0-9_]*$")?.is_match(s),
-        "invalid environment reference"
-    );
-    Ok(())
-}
 fn nonempty_string<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> std::result::Result<String, D::Error> {
@@ -418,6 +411,18 @@ fn empty_path(path: &Path) -> bool {
 fn nonempty_path<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<PathBuf, D::Error> {
     nonempty_string(d).map(PathBuf::from)
 }
+// Joining an empty path to a deployment file's parent would select that
+// directory as treasury state. Preserve all nonempty native path names.
+fn state_directory<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<PathBuf, D::Error> {
+    let path = PathBuf::deserialize(d)?;
+    if empty_path(&path) {
+        return Err(serde::de::Error::custom("empty treasury state directory"));
+    }
+    Ok(path)
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TreasuryConfig {
@@ -428,6 +433,7 @@ pub struct TreasuryConfig {
         skip_serializing_if = "String::is_empty"
     )]
     pub id: String,
+    #[serde(deserialize_with = "state_directory")]
     pub state_dir: PathBuf,
     #[serde(
         default,
@@ -479,6 +485,7 @@ impl TreasuryConfig {
                 lookup(env)
                     .filter(|v| !v.trim().is_empty())
                     .with_context(|| {
+                        let env = crate::config_io::diagnostic_env_name(env);
                         format!("required endpoint environment variable {env} is missing or empty")
                     })?,
             )
@@ -492,14 +499,17 @@ impl TreasuryConfig {
     }
     /// State inspection is runtime-only. Opening the store still authenticates this ID.
     pub fn runtime_id(&self) -> Result<String> {
+        self.runtime_id_on(super::store::TreasuryNetwork::Mainnet)
+    }
+    pub(crate) fn runtime_id_on(&self, network: super::store::TreasuryNetwork) -> Result<String> {
         if !self.id.is_empty() {
             return Ok(self.id.clone());
         }
-        super::store::treasury_id(&self.state_dir)
+        super::store::treasury_id_on(&self.state_dir, network)
     }
     pub(crate) fn validate_shared(&self) -> Result<()> {
         if !self.id.is_empty() {
-            uuid::Uuid::parse_str(&self.id)?;
+            crate::config_io::treasury_id(&self.id)?;
         }
         ensure!(
             !self.state_dir.as_os_str().is_empty() && self.state_dir != self.key_file,

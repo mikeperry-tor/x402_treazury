@@ -23,6 +23,7 @@ struct Injection {
 struct File {
     original: usize,
     patched: usize,
+    owner_probe: Option<(std::fs::File, Arc<AtomicBool>)>,
     path: String,
 }
 static FILES: Mutex<Option<HashMap<usize, File>>> = Mutex::new(None);
@@ -128,6 +129,7 @@ unsafe extern "C" fn open(
                 File {
                     original: original as usize,
                     patched: patched as usize,
+                    owner_probe: None,
                     path,
                 },
             );
@@ -182,10 +184,49 @@ unsafe extern "C" fn close(file: *mut ffi::sqlite3_file) -> c_int {
         .unwrap()
         .remove(&(file as usize))
         .unwrap();
+    if let Some((contender, held)) = entry.owner_probe {
+        held.store(
+            matches!(fs2::FileExt::try_lock_exclusive(&contender), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            Ordering::SeqCst,
+        );
+    }
     unsafe {
         (*file).pMethods = entry.original as *const ffi::sqlite3_io_methods;
         let result = ((*(*file).pMethods).xClose.unwrap())(file);
         drop(Box::from_raw(entry.patched as *mut ffi::sqlite3_io_methods));
         result
     }
+}
+
+#[test]
+fn failed_initialization_holds_ownership_through_database_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let mut store = Store::create(&state, &dir.path().join("key"), 1, b"fixture").unwrap();
+    install(&mut store);
+    let Store {
+        db,
+        _lock,
+        key,
+        id,
+        network,
+        ..
+    } = store;
+    let owner = Arc::try_unwrap(_lock).ok().unwrap();
+    let path = state.join("state.sqlite").canonicalize().unwrap();
+    let held = Arc::new(AtomicBool::new(false));
+    let contender = private_file(&state.join("owner.lock"), false).unwrap();
+    FILES
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .values_mut()
+        .find(|file| Path::new(&file.path) == path)
+        .unwrap()
+        .owner_probe = Some((contender, held.clone()));
+    // Installing the VFS already created the runtime table, so setup must fail.
+    assert!(Store::initialize(db, owner, key, id, network).is_err());
+    assert!(held.load(Ordering::SeqCst));
+    assert!(lock(&state).is_ok());
 }

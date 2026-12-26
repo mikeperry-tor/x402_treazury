@@ -9,7 +9,8 @@ pub struct TransferExpectation {
     pub amount: U256,
     pub nonce: B256,
 }
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TransferProof {
     pub transaction: String,
     pub block_height: u64,

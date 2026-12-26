@@ -93,6 +93,22 @@ async fn cli_stdio_initializes_lists_calls_and_exits_cleanly() {
         json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"test_image","arguments":{}}}),
     ];
     for (index, message) in messages.iter().enumerate() {
+        if index == 1 {
+            for arguments in [r#"{"x":1,"\u0078":2}"#, r#"{"x":0.1000000000000000001}"#] {
+                let message = format!(
+                    r#"{{"jsonrpc":"2.0","id":91,"method":"tools/call","params":{{"name":"test_hello","arguments":{arguments}}}}}"#
+                );
+                input.write_all(message.as_bytes()).await.unwrap();
+                input.write_all(b"\n").await.unwrap();
+                let response = tokio::time::timeout(Duration::from_secs(15), output.next_line())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let value: Value = serde_json::from_str(&response).unwrap();
+                assert_eq!(value["error"]["code"], -32600);
+            }
+        }
         input
             .write_all(format!("{message}\n").as_bytes())
             .await

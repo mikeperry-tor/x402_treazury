@@ -127,12 +127,9 @@ impl ManagedPool {
         bootstrap: &Arc<Self>,
         activate: bool,
     ) -> Result<Arc<Self>> {
-        let credited = crate::payment::capture_bootstrap_demand(
-            &self.store,
-            self.pool.clone(),
-            activate,
-        )
-        .await?;
+        let credited =
+            crate::payment::capture_bootstrap_demand(&self.store, self.pool.clone(), activate)
+                .await?;
         let selected = if credited { self } else { bootstrap };
         tracing::debug!(destination_group=%self.pool, effective_group=%selected.pool,
             payment_limit_atomic=?selected.policy.max_atomic,

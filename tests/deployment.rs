@@ -133,6 +133,18 @@ include_tools = ["beta_pay"]
 "#
     .into()
 }
+#[tokio::test]
+async fn empty_treasury_path_cannot_select_the_deployment_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_config(
+        &dir.path().canonicalize().unwrap(),
+        &(configuration() + "\n[treasury]\nstate_dir=''\n"),
+    );
+    assert!(Deployment::show_config(&path).await.is_err());
+    assert!(Deployment::load(&path).await.is_err());
+    assert!(!dir.path().join("state.sqlite").exists());
+}
+
 fn write_config(dir: &std::path::Path, text: &str) -> std::path::PathBuf {
     let path = dir.join("servers.toml");
     std::fs::write(&path, text).unwrap();
@@ -425,7 +437,7 @@ async fn validation_and_inventory_need_no_wallet_credentials() {
         ),
         (
             configuration().replace("mode = \"static\"", "mode = \"zcash_rotation\""),
-            "unknown field `private_key_env`",
+            "unknown field",
         ),
         (
             configuration().replace("127.0.0.1:0", "127.0.0.1:8173"),
@@ -698,6 +710,16 @@ async fn wallet_bindings_are_explicit_offline_and_provider_files_cannot_assign_t
         shown["wallet_bindings"]["beta_only"]["beta"]["wallet"],
         "specific"
     );
+    write_config(
+        dir.path(),
+        &text.replace("wallet = 'specific'", "wallet = 987654321"),
+    );
+    let error = Deployment::show_config(&path).await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<x402_treazury::config_io::ParseError>(),
+        Some(x402_treazury::config_io::ParseError::Toml(..))
+    ));
+    assert!(!format!("{error:?}").contains("987654321"));
     for (bad, expected) in [
         (
             text.replace("wallet = 'specific'", "wallet = 'missing'"),
@@ -707,7 +729,6 @@ async fn wallet_bindings_are_explicit_offline_and_provider_files_cannot_assign_t
             text.replace("wallet = 'specific'", "wallet = ''"),
             "unknown wallet",
         ),
-        (text.replace("wallet = 'specific'", "wallet = 1"), "string"),
         (
             text.replace("wallet = \"shared\"\n", ""),
             "wallet required on source or server",
@@ -881,11 +902,11 @@ async fn remote_catalogs_progress_together_before_complete_inventory_publication
             .replace("exclude_tools = [\"alpha_hidden\"]", "exclude_tools = []")
             .replace(
                 "spec = \"alpha.json\"",
-                &format!("spec='{base}/alpha'\nbase_url='{base}/alpha'\npricing_key='pricing'"),
+                &format!("spec='{base}/alpha'\nbase_url='{base}/alpha'\npricing={{source='catalog',format='payment-info',key='pricing'}}"),
             )
             .replace(
                 "spec = \"beta.json\"",
-                &format!("spec='{base}/beta'\nbase_url='{base}/beta'\npricing_key='pricing'"),
+                &format!("spec='{base}/beta'\nbase_url='{base}/beta'\npricing={{source='catalog',format='payment-info',key='pricing'}}"),
             ),
     );
     let pending =
@@ -1315,7 +1336,13 @@ async fn static_startup_ignores_unrelated_financial_reports_but_retains_identity
         [],
     )
     .unwrap();
-    assert!(status(&state).is_err());
+    assert!(
+        status(
+            &state,
+            x402_treazury::rotation::store::ExpectedIdentity::Unbound
+        )
+        .is_err()
+    );
     let treasury: TreasuryConfig = toml::from_str(&format!("state_dir={:?}", state)).unwrap();
     assert_eq!(treasury.runtime_id().unwrap(), id);
     for name in ["alpha", "beta"] {
@@ -1345,7 +1372,13 @@ async fn static_startup_ignores_unrelated_financial_reports_but_retains_identity
     task.await.unwrap().unwrap();
     // Neither successful discovery nor identity resolution repairs or discards
     // the malformed financial observation.
-    assert!(status(&state).is_err());
+    assert!(
+        status(
+            &state,
+            x402_treazury::rotation::store::ExpectedIdentity::Unbound
+        )
+        .is_err()
+    );
     db.execute("UPDATE pools SET name='shared'", []).unwrap();
     let deployment = Deployment::load(&path).await.unwrap();
     let error = deployment.bind(&env()).await.err().unwrap();

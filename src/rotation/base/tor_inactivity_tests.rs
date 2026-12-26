@@ -102,12 +102,7 @@ async fn tor_base_progress_and_true_inactivity() {
         .output()
         .await
         .unwrap();
-    assert!(
-        result.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
-    );
+    crate::exact::assert_passed(&result);
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "private Tor inactivity policy; invoked by parent"]

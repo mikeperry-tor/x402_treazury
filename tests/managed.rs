@@ -622,7 +622,7 @@ async fn reconcile_complete_history(h: &Harness) {
         .unwrap();
     let pool = h.pool.clone();
     h.store
-        .call(move |s| s.reconcile_pool(&pool, view))
+        .call(move |s| s.publish_scoped_evidence(&pool, view))
         .await
         .unwrap();
     let db = rusqlite::Connection::open(&h.f.db).unwrap();
@@ -1519,7 +1519,10 @@ sources=["api"]
     };
     assert!(error.to_string().contains("TOKEN"));
     assert!(
-        x402_treazury::rotation::store::status(&dir.path().join("state"))
+        x402_treazury::rotation::store::status(
+            &dir.path().join("state"),
+            x402_treazury::rotation::store::ExpectedIdentity::Unbound
+        )
         .unwrap()
         .pools
         .is_empty(),
@@ -1566,7 +1569,10 @@ sources=["api"]
         .bind(&env)
         .await
         .unwrap();
-    let state = x402_treazury::rotation::store::status(&dir.path().join("state"))
+    let state = x402_treazury::rotation::store::status(
+        &dir.path().join("state"),
+        x402_treazury::rotation::store::ExpectedIdentity::Unbound,
+    )
     .unwrap();
     for (before, after) in allocated.iter().zip(&state.pools) {
         assert_eq!(
@@ -1615,7 +1621,7 @@ sources=["api"]
     .unwrap();
     for job in state.funding_jobs().unwrap() {
         state
-            .defer_funding(&job.id, i64::MAX as u64, None, false)
+            .record_funding_observation_health(&job.id, &job.operation_id, i64::MAX as u64, 0, None)
             .unwrap();
     }
     let treasury_id = state.id().to_owned();
@@ -1642,7 +1648,10 @@ sources=["api"]
         .unwrap()
         .unwrap();
     let before_static_attempts = serde_json::to_value(
-        x402_treazury::rotation::store::status(&dir.path().join("state"))
+        x402_treazury::rotation::store::status(
+            &dir.path().join("state"),
+            x402_treazury::rotation::store::ExpectedIdentity::Unbound,
+        )
         .unwrap(),
     )
     .unwrap();
@@ -1664,7 +1673,10 @@ sources=["api"]
         assert!(error.contains("cannot become static"), "{error}");
         assert_eq!(
             serde_json::to_value(
-                x402_treazury::rotation::store::status(&dir.path().join("state"))
+                x402_treazury::rotation::store::status(
+                    &dir.path().join("state"),
+                    x402_treazury::rotation::store::ExpectedIdentity::Unbound
+                )
                 .unwrap()
             )
             .unwrap(),

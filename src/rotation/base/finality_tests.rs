@@ -62,7 +62,6 @@ fn query() -> ChainQuery {
             nonce: format!("0x{:064x}", 1),
             valid_before: 85,
         }],
-        anchor: None,
         captures: [(
             wallet.clone(),
             EvidenceCapture {
@@ -83,18 +82,52 @@ fn query() -> ChainQuery {
 async fn finalized_progress_alone_bounds_authorization_expiry() {
     let (rpc, chain, server) = fixture("valid").await;
     let first = rpc.view(query()).await.unwrap();
-    assert_eq!(first.observations["wallet"].confirmed.anchor.height, 80);
-    assert_eq!(first.observations["wallet"].latest.anchor.height, 100);
-    assert_eq!(first.observations["wallet"].confirmations, 20);
+    assert_eq!(
+        first.balance_certificates["wallet"]
+            .observation()
+            .confirmed
+            .anchor
+            .height,
+        80
+    );
+    assert_eq!(
+        first.balance_certificates["wallet"]
+            .observation()
+            .latest
+            .anchor
+            .height,
+        100
+    );
+    assert_eq!(
+        first.balance_certificates["wallet"]
+            .observation()
+            .confirmations,
+        20
+    );
     assert!(
         first.released.is_empty(),
         "latest time cannot expire an authorization before finalized time"
     );
-    first.observations["wallet"].validate().unwrap();
+    first.balance_certificates["wallet"]
+        .observation()
+        .validate()
+        .unwrap();
     chain.lock().unwrap().finalized = 95;
     let next = rpc.view(query()).await.unwrap();
-    assert_eq!(next.observations["wallet"].confirmed.anchor.height, 95);
-    assert_eq!(next.observations["wallet"].confirmations, 5);
+    assert_eq!(
+        next.balance_certificates["wallet"]
+            .observation()
+            .confirmed
+            .anchor
+            .height,
+        95
+    );
+    assert_eq!(
+        next.balance_certificates["wallet"]
+            .observation()
+            .confirmations,
+        5
+    );
     assert_eq!(
         next.resolutions["attempt"].outcome,
         AuthorizationOutcome::ExpiredUnused
@@ -103,7 +136,7 @@ async fn finalized_progress_alone_bounds_authorization_expiry() {
     assert_eq!(next.resolution_certificates["attempt"].anchor().height, 95);
     chain.lock().unwrap().finalized = 100;
     let at_tip = rpc.view(query()).await.unwrap();
-    let observation = &at_tip.observations["wallet"];
+    let observation = at_tip.balance_certificates["wallet"].observation();
     assert_eq!(observation.confirmed.anchor.height, 100);
     assert_eq!(observation.latest.anchor, observation.confirmed.anchor);
     assert_eq!(observation.confirmations, 0);
@@ -128,7 +161,8 @@ async fn unavailable_finality_uses_only_configured_complete_evidence_and_never_d
     let rpc =
         BaseRpc::with_fallbacks(&[unsupported.url.to_string(), healthy.url.to_string()]).unwrap();
     assert_eq!(
-        rpc.view(query()).await.unwrap().observations["wallet"]
+        rpc.view(query()).await.unwrap().balance_certificates["wallet"]
+            .observation()
             .confirmed
             .anchor
             .height,

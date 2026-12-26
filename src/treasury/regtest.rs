@@ -1,8 +1,6 @@
 //! Opt-in consensus tests. Public mnemonic, disposable Docker state, no peers.
 use super::*;
-use crate::rotation::transaction::{
-    PrepareRequest, SubmissionOutcome, TransactionPreparer, TransactionPresence,
-};
+use crate::rotation::transaction::{PrepareRequest, SubmissionOutcome, TransactionPresence};
 use serde_json::{Value, json};
 use std::process::Command;
 use zcash_local_net::{rpc_client::RpcRequestClient, zebra_rpc};
@@ -79,7 +77,11 @@ fn operation_cost(state: &Path, operation: &str) -> Result<(i64, i64)> {
         state.join("state.sqlite"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?;
-    let (state,facts):(String,String)=db.query_row("SELECT CASE WHEN e.id IS NOT NULL THEN 'EXPIRED' ELSE t.submission END,t.facts FROM treasury_operations t LEFT JOIN expired_operations e ON e.id=t.id WHERE t.id=?1",[operation],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    let (state, facts): (String, String) = db.query_row(
+        "SELECT CASE WHEN t.submission='CONFIRMED' THEN 'CONFIRMED' WHEN e.id IS NOT NULL THEN 'EXPIRED' ELSE t.submission END,t.facts FROM treasury_operations t LEFT JOIN expired_operations e ON e.id=t.id WHERE t.id=?1",
+        [operation],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
     let facts: crate::rotation::transaction::TransactionFacts = serde_json::from_str(&facts)?;
     let cost = i64::try_from(facts.amount_zatoshis + facts.fee_zatoshis)?;
     Ok(match state.as_str() {
@@ -491,63 +493,6 @@ async fn run() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "opt-in regtest API compatibility; transparent shielding must reject without side effects"]
-async fn transparent_refund_shielding_is_unsupported() -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(900), refunds_run(false)).await?
-}
-async fn refunds_run(cli: bool) -> Result<()> {
-    // The old positive per-address transparent shielding fixture is intentionally
-    // unsupported. Generic restart, expiry, reorg and submission ownership remain
-    // covered by native Ironwood fixtures below and the synthetic-chain suite.
-    let dir = tempfile::tempdir()?;
-    let state = dir.path().join("state");
-    let key = dir.path().join("key");
-    let mut treasury = Treasury::create_with_network(
-        state.clone(),
-        key.clone(),
-        1,
-        Some(Zeroizing::new(SEED.into())),
-        TreasuryNetwork::Regtest,
-    )
-    .await?;
-    let id = treasury.status().await?.treasury_id;
-    let snapshot = treasury.store.call(|s| s.snapshot()).await?;
-    let stop = CancellationToken::new();
-    let error = treasury
-        .shield_refund("unsupported-transparent-refund".into(), &stop)
-        .await
-        .err()
-        .context("transparent shielding unexpectedly succeeded")?;
-    ensure!(error.to_string().contains("unsupported"), "{error}");
-    ensure!(
-        treasury.running.is_none() && treasury.status().await?.treasury_operations.is_empty(),
-        "unsupported shielding accepted financial work"
-    );
-    assert_eq!(treasury.store.call(|s| s.snapshot()).await?, snapshot);
-    treasury.close().await?;
-    if cli {
-        let fixture = RecoveryCli::new(dir.path(), &id, "http://127.0.0.1:1")?;
-        fixture
-            .call(
-                "shield-refunds",
-                "--job-id",
-                "unsupported-transparent-refund",
-                false,
-                Some("Transparent-input shielding is unsupported"),
-            )
-            .await?;
-        let reopened = fixture.open().await?;
-        assert_eq!(reopened.store.call(|s| s.snapshot()).await?, snapshot);
-        ensure!(
-            reopened.status().await?.treasury_operations.is_empty(),
-            "unsupported CLI shielding accepted financial work"
-        );
-        reopened.close().await?;
-    }
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Docker; isolated expiry recovery with unspent-input proof"]
 async fn expired_ambiguous_deposit_releases_only_after_chain_proof() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(900), expiry_run(false)).await?
@@ -610,13 +555,7 @@ async fn expiry_run(cli: bool) -> Result<()> {
     if cli {
         treasury.close().await?;
         cli_fixture
-            .call(
-                "recover-expired",
-                "--operation-id",
-                &op,
-                false,
-                Some("expiry not buried"),
-            )
+            .recover_expired(&op, Some("expiry not buried"))
             .await?;
         treasury = cli_fixture.open().await?;
     }
@@ -655,9 +594,7 @@ async fn expiry_run(cli: bool) -> Result<()> {
     }
     if cli {
         treasury.close().await?;
-        let recovered = cli_fixture
-            .call("recover-expired", "--operation-id", &op, false, None)
-            .await?;
+        let recovered = cli_fixture.recover_expired(&op, None).await?;
         assert_operation(&recovered, &op, "EXPIRED", 1);
         treasury = cli_fixture.open().await?;
     } else {
@@ -740,7 +677,6 @@ async fn tor_consensus_lifecycle() -> Result<()> {
         ..Default::default()
     })?;
     run().await?;
-    refunds_run(false).await?;
     expiry_run(false).await?;
     let records = proxy.records.lock().unwrap();
     ensure!(records.len() >= 6, "no proxied consensus activity");
@@ -792,19 +728,15 @@ impl RecoveryCli {
         treasury.configure_sync(SyncSettings::new(self.endpoint.clone(), 2)?);
         Ok(treasury)
     }
-    async fn call(
-        &self,
-        name: &str,
-        flag: &str,
-        id: &str,
-        rebroadcast: bool,
-        expected_error: Option<&str>,
-    ) -> Result<Value> {
-        eprintln!("regtest recovery CLI: {name} (rebroadcast={rebroadcast})");
-        let mut args = vec!["wallet", name, "--config", "recovery.toml", flag, id];
-        if rebroadcast {
-            args.push("--rebroadcast");
-        }
+    async fn recover_expired(&self, id: &str, expected_error: Option<&str>) -> Result<Value> {
+        let args = [
+            "wallet",
+            "recover-expired",
+            "--config",
+            "recovery.toml",
+            "--operation-id",
+            id,
+        ];
         let mut command = tokio::process::Command::new(std::env::current_exe()?);
         command
             .current_dir(&self.directory)
@@ -822,10 +754,6 @@ impl RecoveryCli {
                 "--quiet",
             ])
             .kill_on_drop(true);
-        // Read-only reconciliation and expiry work without this secret.
-        if rebroadcast {
-            command.env("TEST_SUBMISSION", &self.endpoint);
-        }
         let output = tokio::time::timeout(Duration::from_secs(180), command.output()).await??;
         let stderr = String::from_utf8(output.stderr)?;
         assert!(
@@ -859,9 +787,5 @@ fn assert_operation(output: &Value, id: &str, submission: &str, attempts: u64) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Docker; production recovery CLI handlers in isolated regtest child processes"]
 async fn recovery_cli_lifecycle() -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(1800), async {
-        refunds_run(true).await?;
-        expiry_run(true).await
-    })
-    .await?
+    tokio::time::timeout(Duration::from_secs(1800), async { expiry_run(true).await }).await?
 }

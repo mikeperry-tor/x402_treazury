@@ -16,8 +16,6 @@ pub(crate) struct SnapshotBalances {
     pub confirmed_shielded: Option<u64>,
     pub pending_shielded: Option<u64>,
     pub spendable_shielded: Option<u64>,
-    pub confirmed_transparent: Option<u64>,
-    pub pending_transparent: Option<u64>,
 }
 impl SnapshotBalances {
     pub(super) fn read(wallet: &LightWallet) -> Self {
@@ -35,9 +33,6 @@ impl SnapshotBalances {
                 .spendable_balance::<IronwoodNote>(account, false)
                 .ok()
                 .map(|v| v.into_u64()),
-            // Stable report fields do not advertise unsupported input pools.
-            confirmed_transparent: None,
-            pending_transparent: None,
         }
     }
 }
@@ -205,7 +200,7 @@ mod tests {
             TreasuryFunds::Shortfall,
             "unsupported transparent holdings do not authorize shielding or hide an Ironwood shortage"
         );
-        assert_eq!(SnapshotBalances::read(&wallet).confirmed_transparent, None);
+        assert_eq!(SnapshotBalances::read(&wallet).spendable_shielded, Some(0));
         let wallet = SyntheticWalletBuilder::new(SEED)
             .ironwood_note(100_000)
             .build();

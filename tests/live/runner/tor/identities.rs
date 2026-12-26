@@ -125,7 +125,10 @@ fn unsigned_map_catalogs(
     fetched: bool,
 ) -> Result<Identities> {
     let mut result = discovery_catalogs(m, snapshot, fetched)?;
-    let status = x402_treazury::rotation::store::status(state)?;
+    let status = x402_treazury::rotation::store::status(
+        state,
+        x402_treazury::rotation::store::ExpectedIdentity::Unbound,
+    )?;
     ensure!(
         status.treasury_id == m.treasury_id,
         "identity export treasury mismatch"

@@ -1,7 +1,7 @@
 -- Current schema23. Unsupported stores are rejected without conversion.
 -- Current stores may retain unused payment_anchors, funding_progress.turn,
 -- funding_progress.phase, funding_recovery.phase, and funding_jobs readiness
--- proof columns (readiness_hash, readiness_height, readiness_support,
+-- proof columns (readiness_hash, readiness_height, readiness_capacity,
 -- readiness_latest_hash, readiness_endpoint, readiness_checkpoint_hash).
 -- They are never written by runtime code; phase inserts write 'deprecated'
 -- to satisfy NOT NULL.
@@ -10,10 +10,7 @@ CREATE TABLE snapshots(revision INTEGER PRIMARY KEY,bytes BLOB NOT NULL);
 CREATE TABLE pools(id TEXT PRIMARY KEY,name TEXT UNIQUE NOT NULL,generation INTEGER NOT NULL DEFAULT 0,enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)), payment_limit TEXT, retirement_tolerance TEXT);
 CREATE TABLE wallets(id TEXT PRIMARY KEY,pool_id TEXT NOT NULL REFERENCES pools(id),sequence INTEGER NOT NULL,address TEXT UNIQUE NOT NULL,key BLOB NOT NULL,target TEXT NOT NULL,role TEXT NOT NULL CHECK(role IN ('ALLOCATED','READY','ACTIVE','RETAINED','RETIRED')),balance TEXT NOT NULL DEFAULT '',low_balance INTEGER NOT NULL DEFAULT 0 CHECK(low_balance IN (0,1)),refresh_pending INTEGER NOT NULL DEFAULT 0 CHECK(refresh_pending IN (0,1)),balance_refresh_error TEXT,block_hash TEXT,block_height INTEGER, financial_height INTEGER, financial_hash TEXT, debit_height INTEGER, debit_hash TEXT, evidence_repair TEXT, unresolved_exposure TEXT NOT NULL DEFAULT '0',UNIQUE(pool_id,sequence));
 CREATE TABLE funding_jobs(id TEXT PRIMARY KEY,wallet_id TEXT UNIQUE NOT NULL REFERENCES wallets(id),state TEXT NOT NULL CHECK(state IN ('QUEUED','COMPLETE')),target TEXT NOT NULL, readiness_operation TEXT, readiness_requirement TEXT, readiness_capacity TEXT, readiness_hash TEXT, readiness_height INTEGER, readiness_support TEXT, readiness_latest_hash TEXT, readiness_endpoint TEXT, readiness_checkpoint_hash TEXT, readiness_disputed TEXT, completion_outcome TEXT, pool_id TEXT NOT NULL REFERENCES pools(id), allocation_kind TEXT NOT NULL CHECK(allocation_kind IN ('small','large')), claim_generation INTEGER NOT NULL CHECK(claim_generation>=0));
-CREATE TABLE bootstrap_demand(pool_id TEXT PRIMARY KEY REFERENCES pools(id));
-CREATE INDEX funding_initial_credit ON funding_jobs(pool_id) WHERE readiness_requirement IS NOT NULL;
 CREATE TABLE outgoing(id TEXT PRIMARY KEY,state TEXT NOT NULL CHECK(state IN ('PREPARED','RESOLVED')),raw BLOB NOT NULL,revision INTEGER NOT NULL REFERENCES snapshots(revision),preparation BLOB NOT NULL);
-CREATE TABLE quarantined_sources(operation_id TEXT PRIMARY KEY REFERENCES outgoing(id));
 CREATE TABLE payment_attempts(id TEXT PRIMARY KEY,pool_id TEXT NOT NULL REFERENCES pools(id),wallet_id TEXT NOT NULL REFERENCES wallets(id),generation INTEGER NOT NULL,amount TEXT NOT NULL,requirements_hash TEXT NOT NULL,state TEXT NOT NULL CHECK(state IN ('POSSIBLY_SUBMITTED','RESOLVED')),payer TEXT,payee TEXT,nonce TEXT,valid_after INTEGER,valid_before INTEGER, reconciliation_sequence INTEGER,UNIQUE(wallet_id,nonce));
 CREATE TABLE treasury_sync(singleton INTEGER PRIMARY KEY CHECK(singleton=1),observation TEXT NOT NULL);
 CREATE TABLE treasury_operations(id TEXT PRIMARY KEY REFERENCES outgoing(id),facts TEXT NOT NULL,submission TEXT NOT NULL CHECK(submission IN ('PREPARED','BROADCAST_REQUESTED','BROADCAST','UNKNOWN','CONFIRMED')),attempts INTEGER NOT NULL DEFAULT 0);
@@ -83,16 +80,3 @@ CREATE INDEX wallet_pending_balance ON wallets(pool_id,sequence) WHERE refresh_p
 -- Status polling visits unsettled exact requests, including archived originals.
 CREATE INDEX IF NOT EXISTS funding_progress_unsettled_requests ON funding_progress(job_id,operation_id) WHERE quote IS NOT NULL AND NOT(typeof(provider_success)='integer' AND provider_success!=0) AND NOT(typeof(provider_failed)='integer' AND provider_failed!=0) AND NOT(typeof(provider_refunded)='integer' AND provider_refunded!=0);
 CREATE INDEX IF NOT EXISTS funding_recovery_unsettled_requests ON funding_recovery(job_id,operation_id) WHERE quote IS NOT NULL AND NOT(typeof(provider_success)='integer' AND provider_success!=0) AND NOT(typeof(provider_failed)='integer' AND provider_failed!=0) AND NOT(typeof(provider_refunded)='integer' AND provider_refunded!=0);
-CREATE INDEX IF NOT EXISTS outgoing_pending ON outgoing(id) WHERE state='PREPARED';
-
-CREATE TABLE source_disposition_history(id TEXT NOT NULL REFERENCES outgoing(id), submission TEXT NOT NULL, height INTEGER, revision INTEGER REFERENCES snapshots(revision), PRIMARY KEY(id,submission,revision));
-CREATE TABLE payment_resolution_history(attempt_id TEXT NOT NULL REFERENCES payment_attempts(id), outcome TEXT NOT NULL,height INTEGER NOT NULL,hash TEXT NOT NULL,block_time INTEGER NOT NULL,support TEXT);
-CREATE INDEX resolution_history_attempt ON payment_resolution_history(attempt_id);
-
--- Additive schema-23 extension; older states acquire it when opened for writing.
-CREATE TABLE IF NOT EXISTS direct_operations(
- id TEXT PRIMARY KEY, owner TEXT NOT NULL, kind TEXT NOT NULL,
- request_id TEXT NOT NULL, payload BLOB NOT NULL,
- observe_receive INTEGER NOT NULL DEFAULT 0,
- UNIQUE(owner,kind,request_id));
-CREATE INDEX IF NOT EXISTS direct_receive_demand ON direct_operations(id) WHERE observe_receive=1;

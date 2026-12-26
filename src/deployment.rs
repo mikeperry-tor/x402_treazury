@@ -1064,8 +1064,8 @@ impl Deployment {
         {
             let dir = t.state_dir.clone();
             let expected = (!t.id.is_empty()).then(|| t.id.clone());
-            let (_treasury_id, pool_names) = tokio::task::spawn_blocking(move || {
-                crate::rotation::store::static_ownership(&dir)
+            let pool_names = tokio::task::spawn_blocking(move || {
+                crate::rotation::store::static_ownership(&dir, expected.as_deref().into())
             })
             .await??;
             for name in pool_names {
