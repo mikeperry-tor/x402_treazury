@@ -86,7 +86,9 @@ fn select(report: &Value, snapshot: &Value) -> Result<Vec<Candidate>> {
         if receipt["receipt"]["classification"] != "seller_success" {
             continue;
         }
-        receipt_expectation(payment, receipt, snapshot)?;
+        let state: x402_treazury::qualification::state::QualificationState =
+            x402_treazury::qualification::records::decode(snapshot)?;
+        receipt_expectation(payment, receipt, &state)?;
         candidates.push(Candidate {
             payment: payment.clone(),
             receipt: receipt.clone(),
@@ -114,8 +116,10 @@ fn identities(task: &Task) -> Result<tor::audit::Identities> {
         })
         .collect::<Result<_>>()?;
     let mut map = tor::audit::Identities::new();
+    let state: x402_treazury::qualification::state::QualificationState =
+        x402_treazury::qualification::records::decode(&task.snapshot)?;
     for candidate in &task.candidates {
-        let expected = receipt_expectation(&candidate.payment, &candidate.receipt, &task.snapshot)?;
+        let expected = receipt_expectation(&candidate.payment, &candidate.receipt, &state)?;
         let address = expected.payer.to_string();
         let (user, password) = context.credentials(&IsolationId::evm(&address)?);
         map.insert(
@@ -147,10 +151,12 @@ pub async fn observe(path: &Path, digest: &str) -> Result<u8> {
         task.policy.mode == network::Mode::Tor,
         "receipt observer requires Tor"
     );
+    let state: x402_treazury::qualification::state::QualificationState =
+        x402_treazury::qualification::records::decode(&task.snapshot)?;
     let expected = task
         .candidates
         .iter()
-        .map(|c| receipt_expectation(&c.payment, &c.receipt, &task.snapshot))
+        .map(|c| receipt_expectation(&c.payment, &c.receipt, &state))
         .collect::<Result<Vec<_>>>()?;
     let scopes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let observed = scopes.clone();
@@ -203,8 +209,10 @@ fn validate_results(
         "receipt observation incomplete"
     );
     let mut result = Vec::new();
+    let state: x402_treazury::qualification::state::QualificationState =
+        x402_treazury::qualification::records::decode(&task.snapshot)?;
     for (candidate, row) in task.candidates.iter().zip(rows) {
-        let expected = receipt_expectation(&candidate.payment, &candidate.receipt, &task.snapshot)?;
+        let expected = receipt_expectation(&candidate.payment, &candidate.receipt, &state)?;
         ensure!(
             matches!(
                 row["status"].as_str(),
@@ -264,7 +272,10 @@ pub async fn reconcile(state: &Path, run: &str, evidence: &Path) -> Result<u8> {
     let catalogs = pins.catalogs.as_ref().context("catalog pins missing")?;
     let archive = catalogs.verify_archive(&manifest)?;
     registry.application_evidence(run)?;
-    let snapshot = store::qualification_state(state)?;
+    let snapshot = serde_json::to_value(store::qualification_state(
+        state,
+        store::ExpectedIdentity::Unbound,
+    )?)?;
     ensure!(
         snapshot["treasury_status"]["treasury_id"] == manifest.treasury_id,
         "receipt recovery treasury mismatch"
@@ -527,10 +538,12 @@ mod tests {
             candidates: select(&report, &snapshot).unwrap(),
             snapshot,
         };
+        let state: x402_treazury::qualification::state::QualificationState =
+            x402_treazury::qualification::records::decode(&task.snapshot).unwrap();
         let expected = receipt_expectation(
             &task.candidates[0].payment,
             &task.candidates[0].receipt,
-            &task.snapshot,
+            &state,
         )
         .unwrap();
         let output = json!({"version":1,"task_sha256":"digest","results":[{"status":"verified","proof":{"transaction":expected.transaction.to_string(),"payer":expected.payer.to_string(),"payee":expected.payee.to_string(),"amount_atomic":"7","nonce":expected.nonce.to_string(),"block_height":1,"block_hash":format!("0x{:064x}",5)}}]});

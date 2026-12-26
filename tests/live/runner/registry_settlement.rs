@@ -31,7 +31,12 @@ impl Registry {
         let _owner = owner_closed
             .then(|| files::lock(&state.join("owner.lock")))
             .transpose()?;
-        let snapshot = x402_treazury::rotation::store::qualification_state(state)?;
+        let snapshot = serde_json::to_value(
+            x402_treazury::rotation::store::qualification_state(
+                state,
+                x402_treazury::rotation::store::ExpectedIdentity::Unbound,
+            )?,
+        )?;
         self.apply_settlement(run, &snapshot, owner_closed)
     }
     pub(crate) fn apply_settlement(

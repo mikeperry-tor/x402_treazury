@@ -11,7 +11,7 @@ pub use help::{HelpCache, record as record_help};
 #[derive(Clone)]
 pub struct PaymentContext {
     guard: Arc<Guard>,
-    case: String,
+    claim: Arc<ApplicationClaim>,
     unsigned: bool,
 }
 tokio::task_local! {
@@ -76,7 +76,7 @@ impl Claim {
         CASE.scope(
             PaymentContext {
                 guard: self.guard.clone(),
-                case: self.case.clone(),
+                claim: self.claim.clone(),
                 unsigned: self.unsigned,
             },
             future,
@@ -86,17 +86,7 @@ impl Claim {
 }
 /// Recheck the effective immutable managed wallet and cap independently of the
 /// supervisor's planner; a valid claim is not authority for a static payer.
-pub(super) fn reviewed_wallet(
-    db: &Connection,
-    binding: &Binding,
-    reviewed: &Value,
-) -> Result<String> {
-    let raw: String = db.query_row(
-        "SELECT payload FROM pins WHERE run=?1 ORDER BY revision DESC LIMIT 1",
-        [&binding.run],
-        |r| r.get(0),
-    )?;
-    let pins = bounded(raw)?;
+pub(super) fn reviewed_wallet(pins: &Value, reviewed: &Value) -> Result<String> {
     let config = &pins["resolved_config"];
     let server = reviewed["server"]
         .as_str()
@@ -121,7 +111,6 @@ pub(super) fn reviewed_wallet(
     let cap = crate::payment::SpendPolicy::dollars(
         profile
             .get("max_api_payment_usdc")
-            .or_else(|| profile.get("max_price_usd"))
             .unwrap_or(&Value::Null)
             .as_str()
             .context("pinned wallet cap missing")?,
@@ -134,27 +123,64 @@ pub(super) fn reviewed_wallet(
     );
     Ok(wallet.to_owned())
 }
+#[derive(serde::Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ApplicationClaim {
+    pub case: String,
+    pub session: String,
+    pub server: String,
+    pub source: String,
+    pub tool: String,
+    pub mode: String,
+    pub started_micros: u64,
+}
+
+impl ApplicationClaim {
+    pub(super) fn verify(&self, db: &Connection, run: &str) -> Result<()> {
+        let stored = events::unique::<Self>(db, run, "application_claim", |claim| {
+            claim.case == self.case
+        })?;
+        let matched = stored.as_ref() == Some(self);
+        ensure!(matched, "missing application claim");
+        Ok(())
+    }
+}
+
 impl PaymentContext {
+    fn require_claim(&self, db: &Connection) -> Result<()> {
+        self.claim.verify(db, &self.guard.binding.run)
+    }
+
     /// A new unsigned attempt may itself reach a free handler. Reuse the run's
     /// current authority/window before starting it; capture grants no renewal.
     pub(crate) async fn check_retry_start(&self) -> Result<()> {
+        self.retry_start_at(now).await
+    }
+    async fn retry_start_at(&self, clock: impl FnOnce() -> Result<i64>) -> Result<()> {
         let context = self.clone();
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            let db = connection(&context.guard.binding)?;
+        let (start, end) = tokio::task::spawn_blocking(move || -> Result<(i64, i64)> {
+            let mut connection = context.guard.database()?;
+            let db = connection.transaction()?;
             let at = now()?;
-            authority(&db, &context.guard.binding, at)?;
+            session_authority(&db, &context.guard.binding, at)?;
+            context.require_claim(&db)?;
             let (state, start, end): (String, i64, i64) = db.query_row(
                 "SELECT execution,window_start,window_end FROM cases WHERE run=?1 AND id=?2",
-                params![context.guard.binding.run, context.case],
+                params![context.guard.binding.run, context.claim.case],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )?;
             ensure!(
                 state == "DISPATCHING" && at >= start && at < end,
                 "qualification retry is outside its authorized case window"
             );
-            Ok(())
+            Ok((start, end.min(context.guard.binding.expires_at)))
         })
-        .await?
+        .await??;
+        ensure!(
+            (start..end).contains(&clock()?),
+            "qualification retry window closed during admission"
+        );
+        Ok(())
     }
     pub fn elapsed_micros(&self) -> u128 {
         self.guard.origin.elapsed().as_micros()
@@ -187,17 +213,22 @@ impl PaymentContext {
             .context("receipt evidence worker stopped")?
     }
     fn save_receipt(&self, attempt: &str, receipt: Value) -> Result<()> {
-        let mut db = connection(&self.guard.binding)?;
+        let mut db = self.guard.database()?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let matched: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM events WHERE run=?1 AND kind='application_payment' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.case')=?2 AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.session')=?3 AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.attempt_id')=?4)",
-            params![self.guard.binding.run,self.case,self.guard.binding.session,attempt], |r| r.get(0))?;
-        ensure!(matched, "receipt lacks correlated admitted payment");
-        let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM events WHERE run=?1 AND kind='application_receipt' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.attempt_id')=?2)",
-            params![self.guard.binding.run,attempt], |r| r.get(0))?;
+        let run = &self.guard.binding.run;
+        events::require_receipt_target(
+            &tx,
+            run,
+            attempt,
+            &self.claim.case,
+            &self.guard.binding.session,
+        )?;
+        let exists = events::unique(&tx, run, "application_receipt", |r: &events::AttemptId| {
+            r.attempt_id == attempt
+        })?
+        .is_some();
         ensure!(!exists, "receipt already recorded for attempt");
-        let event = json!({"case":self.case,"session":self.guard.binding.session,"attempt_id":attempt,
+        let event = json!({"case":self.claim.case,"session":self.guard.binding.session,"attempt_id":attempt,
             "receipt":receipt,"meaning":"unverified seller claim; never releases payment exposure"});
         tx.execute(
             "INSERT INTO events(run,kind,detail,at) VALUES(?1,'application_receipt',?2,?3)",
@@ -215,21 +246,22 @@ impl PaymentContext {
             !self.unsigned && self.guard.managed,
             "qualification_payment_denied: unsigned case cannot sign"
         );
-        let mut db = connection(&self.guard.binding)?;
+        let mut db = self.guard.database()?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let at = now()?;
-        let manifest = authority(&tx, &self.guard.binding, at)?;
-        let reviewed = manifest["cases"]
+        let (manifest, pins) = session_authority(&tx, &self.guard.binding, at)?;
+        let cases = manifest["cases"]
             .as_array()
-            .context("qualification cases missing")?
+            .context("qualification cases missing")?;
+        let reviewed = cases
             .iter()
-            .find(|c| c["id"] == self.case)
+            .find(|c| c["id"] == self.claim.case)
             .context("unreviewed payment case")?;
         ensure!(
             reviewed["unsigned"] == false,
             "qualification unsigned case cannot pay"
         );
-        let wallet = reviewed_wallet(&tx, &self.guard.binding, reviewed)?;
+        let wallet = reviewed_wallet(&pins, reviewed)?;
         ensure!(
             attempt["pool_name"] == wallet
                 && manifest["start"]["pools"]
@@ -245,31 +277,33 @@ impl PaymentContext {
                 .context("admitted amount missing")?,
             10,
         )?;
-        let (reservation,state,start,end): (i64,String,i64,i64) = tx.query_row("SELECT reservation,execution,window_start,window_end FROM cases WHERE run=?1 AND id=?2", params![self.guard.binding.run,self.case], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+        let (reservation,state,start,end): (i64,String,i64,i64) = tx.query_row("SELECT reservation,execution,window_start,window_end FROM cases WHERE run=?1 AND id=?2", params![self.guard.binding.run,self.claim.case], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
         ensure!(amount > U256::ZERO, "payment exceeds reserved case budget");
         ensure!(
             state == "DISPATCHING" && at >= start && at < end,
             "payment case is outside its execution window"
         );
-        let claimed: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE run=?1 AND kind='application_claim' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.case')=?2 AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.session')=?3)", params![self.guard.binding.run,self.case,self.guard.binding.session], |r| r.get(0))?;
-        ensure!(claimed, "payment lacks application acceptance");
+        self.require_claim(&tx)?;
         let mut event = attempt
             .as_object()
             .context("invalid payment attempt evidence")?
             .clone();
-        event.insert("case".into(), json!(self.case));
+        event.insert("case".into(), json!(self.claim.case));
         event.insert("session".into(), json!(self.guard.binding.session));
         event.insert("stage".into(), json!("signed_admission_pending"));
         event.insert("admission_evidence_version".into(), json!(2));
         event.insert("admitted_micros".into(), json!(self.elapsed_micros()));
+        let encoded = Value::Object(event).to_string();
+        let _: events::ApplicationPayment = events::object(&encoded)?;
         // Every authorization consumes this case's existing permit. Earlier
         // attempts remain charged even when another wallet later succeeds.
         tx.execute(
             "INSERT INTO events(run,kind,detail,at) VALUES(?1,'application_payment',?2,?3)",
-            params![self.guard.binding.run, Value::Object(event).to_string(), at],
+            params![self.guard.binding.run, encoded, at],
         )
         .context("qualification payment already recorded or evidence journal unavailable")?;
-        let totals = super::budget::admission_totals(&tx, &self.guard.binding.run, &self.case)?;
+        let totals =
+            super::budget::admission_totals(&tx, &self.guard.binding.run, &self.claim.case, cases)?;
         ensure!(
             totals.case <= U256::from(u64::try_from(reservation)?),
             "payment exceeds reserved case budget"
@@ -322,19 +356,10 @@ mod tests {
             [serde_json::to_string(&binding).unwrap()],
         )
         .unwrap();
-        (
-            dir,
-            Arc::new(Guard {
-                binding,
-                managed: true,
-                origin: Instant::now(),
-                slots: Arc::new(tokio::sync::Semaphore::new(64)),
-            }),
-            db,
-        )
+        (dir, Guard::new(binding, true).unwrap(), db)
     }
     fn attempt(amount: &str) -> Value {
-        json!({"attempt_id":"attempt","pool":"pool_uuid","pool_name":"pool","wallet":"wallet_uuid","generation":0,"amount":amount,"address":"0x00","requirements_hash":"hash"})
+        json!({"attempt_id":"attempt","pool":"pool_uuid","pool_name":"pool","wallet":"wallet_uuid","generation":0,"amount":amount,"address":"0x00","requirements_hash":"hash","ownership_evidence_version":1,"payer_role":"ACTIVE","reserve_slot":null,"claim_generation":null,"balance_evidence":{"schema_version":3,"estimate_atomic":null},"lifecycle":{"available":false,"reason":"status_observation_unavailable"}})
     }
     pub(super) async fn claim(guard: Arc<Guard>) -> Claim {
         super::super::claim_with(
@@ -393,6 +418,54 @@ mod tests {
         );
     }
     #[tokio::test]
+    async fn ambiguous_claim_cannot_admit_payment_retry_or_observations() {
+        for rewrite in [
+            r#"UPDATE events SET detail=substr(detail,1,length(detail)-1)||',"session":"different"}' WHERE kind='application_claim'"#,
+            "UPDATE events SET detail=json_set(detail,'$.tool','different') WHERE kind='application_claim'",
+            "UPDATE events SET detail=json_array(detail->>'case',detail->>'session',detail->>'server',detail->>'source',detail->>'tool',detail->>'mode',detail->>'started_micros') WHERE kind='application_claim'",
+        ] {
+            let (_dir, guard, db) = fixture(true);
+            let claim = claim(guard.clone()).await;
+            assert_eq!(db.execute(rewrite, []).unwrap(), 1);
+            assert!(
+                super::super::claim_with(
+                    guard,
+                    "listener",
+                    "read",
+                    &super::super::tests::args(),
+                    &super::super::tests::id()
+                )
+                .await
+                .is_err()
+            );
+            claim
+                .invoke(async {
+                    let context = payment_context().unwrap().unwrap();
+                    assert!(context.check_retry_start().await.is_err());
+                    assert!(context.record(&attempt("10000")).is_err());
+                    assert!(
+                        record_challenge(&reqwest::header::HeaderMap::new())
+                            .await
+                            .is_err()
+                    );
+                    assert!(record_help(true, None, None).await.is_err());
+                })
+                .await;
+            let writes:i64=db.query_row("SELECT COUNT(*) FROM events WHERE kind IN ('application_payment','application_challenge','application_help')",[],|r|r.get(0)).unwrap();
+            assert_eq!(writes, 0);
+            assert_eq!(
+                db.query_row(
+                    "SELECT COUNT(*) FROM events WHERE kind='application_claim'",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn repeated_wallet_attempts_share_existing_case_permit_and_keep_both_receipts() {
         let (_dir, guard, db) = fixture(true);
         let claim = claim(guard).await;
@@ -415,6 +488,13 @@ mod tests {
                     .unwrap();
                 assert!(context.save_receipt("attempt", json!({})).is_err());
                 context.check_retry_start().await.unwrap();
+                let expiry = context.guard.binding.expires_at;
+                db.execute("UPDATE cases SET window_end=?1", [expiry + 1])
+                    .unwrap();
+                assert!(context.retry_start_at(|| Ok(expiry)).await.is_err());
+                db.execute("UPDATE cases SET window_end=?1", [expiry - 1])
+                    .unwrap();
+                assert!(context.retry_start_at(|| Ok(expiry - 1)).await.is_err());
                 db.execute("UPDATE cases SET window_end=0", []).unwrap();
                 assert!(context.check_retry_start().await.is_err());
             })
@@ -518,12 +598,7 @@ mod tests {
             [serde_json::to_string(&binding).unwrap()],
         )
         .unwrap();
-        let second = Arc::new(Guard {
-            binding,
-            managed: true,
-            origin: Instant::now(),
-            slots: Arc::new(tokio::sync::Semaphore::new(64)),
-        });
+        let second = Guard::new(binding, true).unwrap();
         let (first, second) = tokio::join!(claim(first), claim(second));
         let first = first
             .invoke(async { payment_context().unwrap().unwrap() })
@@ -795,7 +870,7 @@ mod tests {
                 .invoke(async {
                     let original = capture_case().unwrap();
                     let (inherited, unsigned, payment_allowed) = owned.await.unwrap();
-                    assert_eq!(inherited.case, original.case);
+                    assert_eq!(inherited.claim.case, original.claim.case);
                     assert!(Arc::ptr_eq(&inherited.guard, &original.guard));
                     assert_eq!(unsigned, !managed);
                     assert_eq!(payment_allowed, managed);
@@ -944,12 +1019,7 @@ mod tests {
             .env("TREAZURY_QUALIFIED_RELAY_WINDOW_CHILD", "1")
             .output()
             .unwrap();
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        crate::exact::assert_passed(&output);
     }
 
     async fn relay_window_fixture() {
@@ -1242,6 +1312,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unassigned_current_payment_rolls_back_another_admission() {
+        for damaged in [
+            "json_remove(detail,'$.case')",
+            "json_set(detail,'$.case',NULL)",
+            "json_set(detail,'$.case','')",
+            "json_set(detail,'$.case','absent')",
+            "json_set(detail,'$.case','free')",
+        ] {
+            let (_dir, guard, db) = fixture(true);
+            let claim = claim(guard).await;
+            db.execute("UPDATE runs SET manifest=json_insert(manifest,'$.cases[#]',json_set(json_extract(manifest,'$.cases[0]'),'$.id','free','$.unsigned',json('true')))",[]).unwrap();
+            claim.invoke(async {
+                let context=payment_context().unwrap().unwrap();
+                context.record(&attempt("20000")).unwrap();
+                assert_eq!(db.execute(&format!("UPDATE events SET detail={damaged} WHERE kind='application_payment'"),[]).unwrap(),1);
+                let mut next=attempt("1");
+                next["attempt_id"]=json!("other");
+                assert!(context.record(&next).is_err());
+                assert_eq!(super::super::budget::used(&db,None).unwrap(),20000);
+                assert_eq!(db.query_row("SELECT COUNT(*) FROM events WHERE kind='application_payment'", [],|row|row.get::<_,i64>(0)).unwrap(),1);
+            }).await;
+        }
+    }
+
+    #[tokio::test]
     async fn historical_plus_domain_depends_on_original_case_scope_and_rolls_back_refusals() {
         for (run, case, accepted) in [
             (Some("run"), "case", false),
@@ -1251,6 +1346,7 @@ mod tests {
         ] {
             let (_dir, guard, db) = fixture(true);
             let claim = claim(guard).await;
+            db.execute("UPDATE runs SET manifest=json_insert(manifest,'$.cases[#]',json_set(json_extract(manifest,'$.cases[0]'),'$.id','other'))",[]).unwrap();
             let history =
                 json!({"case":case,"amount":"+1","attempt_id":"previous","stage":"unknown"});
             db.execute(

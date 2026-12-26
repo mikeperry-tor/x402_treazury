@@ -616,9 +616,20 @@ impl Deployment {
         path: &Path,
         network_override: Option<&crate::network::NetworkConfig>,
     ) -> Result<MetaConfig> {
-        let text = tokio::fs::read_to_string(path).await.with_context(|| {
-            format!("failed to read deployment config file '{}'", path.display())
-        })?;
+        let text = if crate::qualification::active() {
+            String::from_utf8(
+                crate::qualification::read_frozen(
+                    path,
+                    "deployment.toml",
+                    crate::qualification::LIMIT,
+                )
+                .await?,
+            )?
+        } else {
+            tokio::fs::read_to_string(path).await.with_context(|| {
+                format!("failed to read deployment config file '{}'", path.display())
+            })?
+        };
         MetaConfig::parse_with_network(&text, network_override)
     }
 
@@ -891,6 +902,13 @@ impl Deployment {
             None
         };
         let wallet_resolution = config.validate_capabilities(scoped_funding)?;
+        if let Some(inputs) = crate::qualification::inputs() {
+            crate::qualification::contract::QualificationContract::validate(
+                &config,
+                &wallet_resolution,
+                inputs,
+            )?;
+        }
         crate::network::install(config.network.clone())?;
         crate::discovery::policy::validate_registry_path(&config, path)?;
         // Validate every configured method/format locally before wallet state or I/O.
@@ -985,8 +1003,30 @@ impl Deployment {
     /// Credential-free qualification snapshot, returned only by an explicit CLI inspection.
     pub async fn inspect_catalogs(
         path: &Path,
+        digest: Option<&str>,
     ) -> (Result<Self>, Vec<catalog_evidence::Observation>) {
-        catalog_evidence::capture(Self::load(path)).await
+        catalog_evidence::capture(async {
+            let Some(digest) = digest else {
+                return Self::load(path).await;
+            };
+            let file = path.to_owned();
+            let digest = digest.to_owned();
+            let bytes = tokio::task::spawn_blocking(move || {
+                crate::qualification::read_prepared(&file, &digest, QUALIFICATION_SNAPSHOT_BYTES)
+            })
+            .await??;
+            let config = MetaConfig::parse_with_network(std::str::from_utf8(&bytes)?, None)?;
+            drop(bytes);
+            Self::load_with_purpose(
+                path,
+                startup::CatalogPurpose::Inspection,
+                None,
+                false,
+                config,
+            )
+            .await
+        })
+        .await
     }
     pub fn qualification_snapshot(&self) -> serde_json::Value {
         let sources: BTreeMap<_,_> = self.sources.iter().map(|(id, s)| (id.clone(), serde_json::json!({"settings":s.config,"document":s.document,"base_url":s.base_url}))).collect();

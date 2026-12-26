@@ -1,5 +1,6 @@
 //! Private qualification evidence: identifiers and accounting, never key material.
 use super::*;
+use crate::qualification::state::*;
 use serde_json::{Value, json};
 
 impl Store {
@@ -28,7 +29,7 @@ impl Store {
     pub fn qualification_payment(&self, attempt: &str) -> Result<Value> {
         let tx = self.db.unchecked_transaction()?;
         let value = payment_evidence(
-            StoreSnapshot::verified(&tx, self.network, ExpectedIdentity::MustMatch(&self.id))?,
+            StoreSnapshot::verified(&tx, self.network, ExpectedIdentity::MustMatch(self.id()))?,
             attempt,
         )?;
         tx.commit()?;
@@ -39,29 +40,25 @@ impl Store {
     pub fn qualification_lifecycle(&self) -> Result<Value> {
         let tx = self.db.unchecked_transaction()?;
         let value = read_lifecycle(
-            StoreSnapshot::verified(&tx, self.network, ExpectedIdentity::MustMatch(&self.id))?,
+            StoreSnapshot::verified(&tx, self.network, ExpectedIdentity::MustMatch(self.id()))?,
             Some(self),
         )?;
         tx.commit()?;
-        Ok(value)
+        Ok(serde_json::to_value(value)?)
     }
-    pub fn qualification_state(&self) -> Result<Value> {
+    pub fn qualification_state(&self) -> Result<QualificationState> {
         let tx = self.db.unchecked_transaction()?;
         let value = read(StoreSnapshot::verified(
             &tx,
             self.network,
-            ExpectedIdentity::MustMatch(&self.id),
+            ExpectedIdentity::MustMatch(self.id()),
         )?)?;
         tx.commit()?;
         Ok(value)
     }
 }
-pub(super) fn payment_evidence(
-    snapshot: StoreSnapshot<'_>,
-    attempt: &str,
-) -> Result<Value> {
-    let db = snapshot.db;
-    let mut payment: Value = db.query_row("SELECT a.id,a.pool_id,p.name,a.wallet_id,a.generation,a.amount,a.requirements_hash,w.address,e.balance,e.block_height,e.block_hash,e.reserved_before,e.valid_until,e.support,e.payer_role,e.reserve_slot,e.claim_generation FROM payment_attempts a JOIN pools p ON p.id=a.pool_id JOIN wallets w ON w.id=a.wallet_id JOIN payment_admission_evidence e ON e.attempt_id=a.id WHERE a.id=?1 AND a.state='POSSIBLY_SUBMITTED'", [attempt], |r| Ok(json!({"attempt_id":r.get::<_,String>(0)?,"pool":r.get::<_,String>(1)?,"pool_name":r.get::<_,String>(2)?,"wallet":r.get::<_,String>(3)?,"generation":r.get::<_,i64>(4)?,"amount":r.get::<_,String>(5)?,"requirements_hash":r.get::<_,String>(6)?,"address":r.get::<_,String>(7)?,"balance_evidence":{"confirmed_balance_atomic":r.get::<_,Option<String>>(8)?,"block_height":r.get::<_,Option<i64>>(9)?,"block_hash":r.get::<_,Option<String>>(10)?,"reserved_before_atomic":r.get::<_,Option<String>>(11)?,"valid_until":r.get::<_,Option<String>>(12)?,"support":r.get::<_,Option<String>>(13)?},"payer_role":r.get::<_,String>(14)?,"reserve_slot":r.get::<_,Option<String>>(15)?,"claim_generation":r.get::<_,Option<i64>>(16)?})))?;
+pub(super) fn payment_evidence(snapshot: StoreSnapshot<'_>, attempt: &str) -> Result<Value> {
+    let mut payment: Value = snapshot.db.query_row("SELECT a.id,a.pool_id,p.name,a.wallet_id,a.generation,a.amount,a.requirements_hash,w.address,e.balance,e.block_height,e.block_hash,e.reserved_before,e.valid_until,e.support,e.payer_role,e.reserve_slot,e.claim_generation FROM payment_attempts a JOIN pools p ON p.id=a.pool_id JOIN wallets w ON w.id=a.wallet_id JOIN payment_admission_evidence e ON e.attempt_id=a.id WHERE a.id=?1 AND a.state='POSSIBLY_SUBMITTED'", [attempt], |r| Ok(json!({"attempt_id":r.get::<_,String>(0)?,"pool":r.get::<_,String>(1)?,"pool_name":r.get::<_,String>(2)?,"wallet":r.get::<_,String>(3)?,"generation":r.get::<_,i64>(4)?,"amount":r.get::<_,String>(5)?,"requirements_hash":r.get::<_,String>(6)?,"address":r.get::<_,String>(7)?,"balance_evidence":{"confirmed_balance_atomic":r.get::<_,Option<String>>(8)?,"block_height":r.get::<_,Option<i64>>(9)?,"block_hash":r.get::<_,Option<String>>(10)?,"reserved_before_atomic":r.get::<_,Option<String>>(11)?,"valid_until":r.get::<_,Option<String>>(12)?,"support":r.get::<_,Option<String>>(13)?},"payer_role":r.get::<_,String>(14)?,"reserve_slot":r.get::<_,Option<String>>(15)?,"claim_generation":r.get::<_,Option<i64>>(16)?})))?;
     if payment["balance_evidence"]["valid_until"].is_null() {
         // New admissions record only an advisory estimate, never a solvency proof.
         let estimate = payment["balance_evidence"]["confirmed_balance_atomic"]
@@ -69,87 +66,74 @@ pub(super) fn payment_evidence(
             .and_then(|value| amount(value).ok())
             .map(|value| value.to_string());
         payment["balance_evidence"] = json!({"schema_version":3,"estimate_atomic":estimate});
-        payment["ownership_evidence_version"] = json!(1);
-        crate::qualification::validate_admission_balance(&payment)?;
     } else {
-        // The journal captured these exact values under the same group gate. Reading
-        // its keyed record never scans historical liabilities or substitutes a newer
-        // mutable wallet snapshot for the original admission support.
-        let cost = amount(
-            payment["amount"]
-                .as_str()
-                .context("admitted amount missing")?,
-        )?;
-        let evidence = &mut payment["balance_evidence"];
-        let before = amount(
-            evidence["reserved_before_atomic"]
-                .as_str()
-                .context("admitted prior exposure missing")?,
-        )?;
-        let after = before
-            .checked_add(cost)
-            .context("admission accounting reservation overflow")?;
-        let balance = amount(
-            evidence["confirmed_balance_atomic"]
-                .as_str()
-                .context("admitted balance missing")?,
-        )?;
-        evidence["reserved_after_atomic"] = json!(after.to_string());
-        evidence["available_after_atomic"] = json!(
-            balance
-                .checked_sub(after)
-                .context("admission accounting exceeds observed balance")?
-                .to_string()
-        );
-        let encoded = evidence["support"]
-            .as_str()
-            .context("unsupported admission evidence: original exact support missing")?;
-        let support: super::evidence::BalanceSupport =
-            serde_json::from_str(encoded).context("malformed exact admission support")?;
-        support.observation.validate()?;
-        ensure!(
-            balance == support.observation.available()
-                && evidence["block_height"].as_u64()
-                    == Some(support.observation.confirmed.anchor.height)
-                && evidence["block_hash"].as_str()
-                    == Some(support.observation.confirmed.anchor.hash.as_str()),
-            "admission balance disagrees with exact support"
-        );
-        evidence
-            .as_object_mut()
-            .context("admission evidence missing")?
-            .extend(
-                crate::qualification::observed_balance(&support.observation)
-                    .as_object()
-                    .expect("balance evidence object")
-                    .clone(),
-            );
-        evidence["support"] = serde_json::to_value(support)?;
-        payment["ownership_evidence_version"] = json!(1);
-        crate::qualification::validate_admission_balance(&payment)?;
+        exact_admission_balance(&mut payment)?;
     }
+    payment["ownership_evidence_version"] = json!(1);
+    crate::qualification::validate_admission_balance(&payment)?;
     payment["lifecycle"] = read_lifecycle(snapshot, None)
+        .and_then(|state| Ok(serde_json::to_value(state)?))
         .unwrap_or_else(|_| json!({"available":false,"reason":"status_observation_unavailable"}));
     Ok(payment)
 }
-// The same projection fields adapt either complete Status or narrow SQL rows.
-#[derive(serde::Serialize)]
-struct LifecycleJob {
-    id: String,
-    pool_id: String,
-    pool_name: String,
-    wallet_id: String,
-    recipient: String,
-    target: String,
-    operation_id: String,
-    quoted: bool,
-    source_status: Option<String>,
-    credit_recorded: bool,
-    complete: bool,
-    provider_outcome: Option<String>,
-    #[serde(skip)]
-    timed_out: bool,
+fn exact_admission_balance(payment: &mut Value) -> Result<()> {
+    // The journal captured these exact values under the same group gate. Reading
+    // its keyed record never scans historical liabilities or substitutes a newer
+    // mutable wallet snapshot for the original admission support.
+    let cost = amount(
+        payment["amount"]
+            .as_str()
+            .context("admitted amount missing")?,
+    )?;
+    let evidence = &mut payment["balance_evidence"];
+    let before = amount(
+        evidence["reserved_before_atomic"]
+            .as_str()
+            .context("admitted prior exposure missing")?,
+    )?;
+    let after = before
+        .checked_add(cost)
+        .context("admission accounting reservation overflow")?;
+    let balance = amount(
+        evidence["confirmed_balance_atomic"]
+            .as_str()
+            .context("admitted balance missing")?,
+    )?;
+    evidence["reserved_after_atomic"] = json!(after.to_string());
+    evidence["available_after_atomic"] = json!(
+        balance
+            .checked_sub(after)
+            .context("admission accounting exceeds observed balance")?
+            .to_string()
+    );
+    let encoded = evidence["support"]
+        .as_str()
+        .context("unsupported admission evidence: original exact support missing")?;
+    let support: super::evidence::BalanceSupport =
+        crate::strict_json::from_str(encoded).context("malformed exact admission support")?;
+    support.observation.validate()?;
+    ensure!(
+        balance == support.observation.available()
+            && evidence["block_height"].as_u64()
+                == Some(support.observation.confirmed.anchor.height)
+            && evidence["block_hash"].as_str()
+                == Some(support.observation.confirmed.anchor.hash.as_str()),
+        "admission balance disagrees with exact support"
+    );
+    evidence
+        .as_object_mut()
+        .context("admission evidence missing")?
+        .extend(
+            crate::qualification::observed_balance(&support.observation)
+                .as_object()
+                .expect("balance evidence object")
+                .clone(),
+        );
+    evidence["support"] = serde_json::to_value(support)?;
+    Ok(())
 }
+
+// The same projection fields adapt either complete Status or narrow SQL rows.
 impl From<&funding::FundingJob> for LifecycleJob {
     fn from(job: &funding::FundingJob) -> Self {
         Self {
@@ -172,9 +156,9 @@ impl From<&funding::FundingJob> for LifecycleJob {
 
 fn lifecycle_jobs(db: &Connection) -> Result<Vec<LifecycleJob>> {
     let mut query = db.prepare(
-        "SELECT f.id,w.pool_id,p.name,w.id,w.address,f.target,j.operation_id,\
+        &format!("SELECT f.id,w.pool_id,p.name,w.id,w.address,f.target,j.operation_id,\
          j.quote IS NOT NULL,\
-         CASE WHEN EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=j.operation_id) AND COALESCE(o.submission,'')!='CONFIRMED' THEN 'EXPIRED' \
+         CASE WHEN EXISTS(SELECT 1 FROM {EFFECTIVE_EXPIRY} e WHERE e.id=j.operation_id) THEN 'EXPIRED' \
               WHEN o.submission IS NOT NULL THEN o.submission \
               WHEN EXISTS(SELECT 1 FROM operation_network n WHERE n.operation_id=j.operation_id AND n.preparation IS NOT NULL) THEN 'PREPARING' \
               ELSE NULL END,\
@@ -192,7 +176,7 @@ fn lifecycle_jobs(db: &Connection) -> Result<Vec<LifecycleJob>> {
          JOIN pools p ON p.id=w.pool_id \
          LEFT JOIN treasury_operations o ON o.id=j.operation_id \
          LEFT JOIN funding_health h ON h.job_id=f.id \
-         ORDER BY f.rowid",
+         ORDER BY f.rowid"),
     )?;
     let rows = query.query_map([], |row| {
         Ok(LifecycleJob {
@@ -217,19 +201,10 @@ fn lifecycle_jobs(db: &Connection) -> Result<Vec<LifecycleJob>> {
 // Callers supply the SAME connection's existing transaction. Runtime enrichment
 // uses only this owner's immutable-in-command cache and this physical connection.
 fn read_lifecycle(
-    StoreSnapshot { db, .. }: StoreSnapshot<'_>,
+    StoreSnapshot { db, id }: StoreSnapshot<'_>,
     runtime: Option<&Store>,
-) -> Result<Value> {
-    let version: u32 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    ensure!(
-        version == 23,
-        "unsupported state schema; stopped-service conversion required"
-    );
-    let (id, instance_version): (String, u32) =
-        db.query_row("SELECT id,version FROM instance", [], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })?;
-    ensure!(instance_version == 1, "unsupported state schema");
+) -> Result<LifecycleSnapshot> {
+    let version = 23;
     let mut pools = reporting::read_pools(db)?;
     let jobs = lifecycle_jobs(db)?;
     let reserve_releases = super::reserve_replacement::read_releases(db)?;
@@ -284,7 +259,7 @@ fn prepared_record_hashes(db: &Connection) -> Result<std::collections::BTreeMap<
 // Lifecycle versioning is independent of status JSON and database formats.
 // Full export reuses its already-required Status fields; it never rereads pools,
 // decodes funding scheduling twice or hashes records in ordinary Status.
-fn lifecycle(db: &Connection, status: &Status) -> Result<Value> {
+fn lifecycle(db: &Connection, status: &Status) -> Result<LifecycleSnapshot> {
     let jobs: Vec<_> = status.funding_jobs.iter().map(LifecycleJob::from).collect();
     lifecycle_parts(
         db,
@@ -304,31 +279,92 @@ fn lifecycle_parts(
     jobs: &[LifecycleJob],
     metadata: &[OperationStatus],
     reserve_releases: &[ReserveRelease],
-) -> Result<Value> {
+) -> Result<LifecycleSnapshot> {
     let hashes = prepared_record_hashes(db)?;
-    let operations = metadata.iter().map(|operation| -> Result<Value> {
-        let digest = hashes.get(&operation.operation_id).context("source operation prepared record missing")?;
-        Ok(json!({"operation_id":operation.operation_id,"submission":operation.submission,"attempts":operation.attempts,"facts":operation.facts,"prepared_record_sha256":digest}))
-    }).collect::<Result<Vec<_>>>()?;
-    let mut snapshot = json!({"schema_version":2,"state_schema_version":version,"treasury_id":treasury,"pools":pools,"funding_jobs":jobs,"source_operations":operations});
-    if !reserve_releases.is_empty() {
-        snapshot["reserve_releases"] = json!(reserve_releases);
-    }
-    Ok(snapshot)
+    let operations = metadata
+        .iter()
+        .map(|operation| -> Result<SourceOperation> {
+            let digest = hashes
+                .get(&operation.operation_id)
+                .context("source operation prepared record missing")?;
+            Ok(SourceOperation {
+                operation_id: operation.operation_id.clone(),
+                submission: operation.submission.clone(),
+                attempts: operation.attempts,
+                facts: operation.facts.clone(),
+                prepared_record_sha256: digest.clone(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(LifecycleSnapshot {
+        schema_version: 2,
+        state_schema_version: version,
+        treasury_id: treasury.to_owned(),
+        pools: pools.to_vec(),
+        funding_jobs: jobs.to_vec(),
+        source_operations: operations,
+        reserve_releases: reserve_releases.to_vec(),
+    })
 }
 
-pub fn qualification_state(dir: &Path) -> Result<Value> {
-    StoreSnapshot::open(dir, ExpectedIdentity::Unbound, read)
+pub fn qualification_state(
+    dir: &Path,
+    expected: ExpectedIdentity<'_>,
+) -> Result<QualificationState> {
+    StoreSnapshot::open(dir, expected, read)
 }
 pub fn qualification_state_owned(
     dir: &Path,
     owner: &ExclusiveLock,
     expected: ExpectedIdentity<'_>,
-) -> Result<Value> {
+) -> Result<QualificationState> {
     StoreSnapshot::open_owned(dir, owner, expected, read)
 }
-fn read(StoreSnapshot { db, id }: StoreSnapshot<'_>) -> Result<Value> {
+fn payment_history(db: &Connection) -> Result<(Vec<PaymentAttempt>, Vec<PaymentResolution>)> {
+    let mut stmt = db.prepare(
+        "SELECT id,pool_id,wallet_id,generation,amount,state,payer,payee,nonce,valid_after,valid_before,requirements_hash FROM payment_attempts ORDER BY id",
+    )?;
+    let attempts = stmt
+        .query_map([], |r| {
+            Ok(PaymentAttempt {
+                id: r.get(0)?,
+                pool: r.get(1)?,
+                wallet: r.get(2)?,
+                generation: r.get(3)?,
+                amount: r.get(4)?,
+                state: r.get(5)?,
+                payer: r.get(6)?,
+                payee: r.get(7)?,
+                nonce: r.get(8)?,
+                valid_after: r.get(9)?,
+                valid_before: r.get(10)?,
+                requirements_hash: r.get(11)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let resolutions = db.prepare("SELECT attempt_id,outcome,height,hash,block_time FROM payment_resolutions ORDER BY attempt_id")?
+        .query_map([], |r| Ok(PaymentResolution{attempt_id:r.get(0)?,outcome:r.get(1)?, height:r.get(2)?,hash:r.get(3)?,block_time:r.get(4)?}))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok((attempts, resolutions))
+}
+fn source_preparations(db: &Connection) -> Result<Vec<Preparation>> {
     use sha2::{Digest, Sha256};
+    let preparations = db.prepare("SELECT operation_id,preparation FROM operation_network WHERE preparation IS NOT NULL UNION ALL SELECT id,preparation FROM outgoing ORDER BY 1")?
+        .query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,Vec<u8>>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut owners = std::collections::BTreeSet::new();
+    let preparations = preparations.into_iter().map(|(id, bytes)| {
+        ensure!(owners.insert(id.clone()), "duplicate source preparation owner");
+        let binding: Option<(String,String)> = db.query_row("SELECT f.id,p.name FROM funding_jobs f JOIN pools p ON p.id=f.pool_id WHERE f.id IN (SELECT job_id FROM funding_progress WHERE operation_id=?1 UNION SELECT job_id FROM funding_recovery WHERE operation_id=?1)",[&id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        let raw:Option<Vec<u8>>=db.query_row("SELECT raw FROM outgoing WHERE id=?1",[&id],|r|r.get(0)).optional()?;
+        let raw=raw.map(|bytes|alloy_primitives::hex::encode(Sha256::digest(&bytes)));
+        let (job_id,pool_name)=binding.unzip();
+        Ok(Preparation{operation_id:id,preparation_sha256:alloy_primitives::hex::encode(Sha256::digest(&bytes)),prepared_record_sha256:raw,job_id,pool_name})
+    }).collect::<Result<Vec<_>>>()?;
+    Ok(preparations)
+}
+
+fn read(StoreSnapshot { db, id }: StoreSnapshot<'_>) -> Result<QualificationState> {
     for (table, label) in [
         ("payment_attempts", "payment attempts"),
         ("outgoing", "source operations"),
@@ -350,41 +386,46 @@ fn read(StoreSnapshot { db, id }: StoreSnapshot<'_>) -> Result<Value> {
         );
     }
     let status = read_status_with_identity(db, id)?;
-    let mut stmt = db.prepare(
-        "SELECT id,pool_id,wallet_id,generation,amount,state,payer,payee,nonce,valid_after,valid_before,requirements_hash FROM payment_attempts ORDER BY id",
-    )?;
-    let attempts=stmt.query_map([],|r|Ok(json!({"id":r.get::<_,String>(0)?,"pool":r.get::<_,String>(1)?,"wallet":r.get::<_,String>(2)?,"generation":r.get::<_,i64>(3)?,"amount":r.get::<_,String>(4)?,"state":r.get::<_,String>(5)?,"payer":r.get::<_,Option<String>>(6)?,"payee":r.get::<_,Option<String>>(7)?,"nonce":r.get::<_,Option<String>>(8)?,"valid_after":r.get::<_,Option<i64>>(9)?,"valid_before":r.get::<_,Option<i64>>(10)?,"requirements_hash":r.get::<_,Option<String>>(11)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    let resolutions = db.prepare("SELECT attempt_id,outcome,height,hash,block_time FROM payment_resolutions ORDER BY attempt_id")?
-        .query_map([], |r| Ok(json!({"attempt_id":r.get::<_,String>(0)?,"outcome":r.get::<_,String>(1)?,
-            "height":r.get::<_,i64>(2)?,"hash":r.get::<_,String>(3)?,"block_time":r.get::<_,i64>(4)?})))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let preparations = db.prepare("SELECT operation_id,preparation FROM operation_network WHERE preparation IS NOT NULL UNION ALL SELECT id,preparation FROM outgoing ORDER BY 1")?
-        .query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,Vec<u8>>(1)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut owners = std::collections::BTreeSet::new();
-    let preparations = preparations.into_iter().map(|(id, bytes)| {
-        ensure!(owners.insert(id.clone()), "duplicate source preparation owner");
-        let binding: Option<(String,String)> = db.query_row("SELECT f.id,p.name FROM funding_jobs f JOIN pools p ON p.id=f.pool_id WHERE f.id IN (SELECT job_id FROM funding_progress WHERE operation_id=?1 UNION SELECT job_id FROM funding_recovery WHERE operation_id=?1)",[&id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-        let raw:Option<Vec<u8>>=db.query_row("SELECT raw FROM outgoing WHERE id=?1",[&id],|r|r.get(0)).optional()?;
-        let raw=raw.map(|bytes|alloy_primitives::hex::encode(Sha256::digest(&bytes)));
-        Ok(json!({"operation_id":id,"preparation_sha256":alloy_primitives::hex::encode(Sha256::digest(&bytes)),"prepared_record_sha256":raw,"job_id":binding.as_ref().map(|v|&v.0),"pool_name":binding.as_ref().map(|v|&v.1)}))
-    }).collect::<Result<Vec<_>>>()?;
+    let (attempts, resolutions) = payment_history(db)?;
+    let preparations = source_preparations(db)?;
     let pending = db.prepare("SELECT n.operation_id FROM operation_network n WHERE n.preparation IS NOT NULL AND NOT EXISTS(SELECT 1 FROM funding_recovery r JOIN funding_quote_refreshes q ON q.operation_id=r.operation_id WHERE r.operation_id=n.operation_id AND NOT EXISTS(SELECT 1 FROM funding_progress j WHERE j.operation_id=n.operation_id AND j.job_id!=r.job_id) AND NOT EXISTS(SELECT 1 FROM outgoing WHERE id=n.operation_id) AND NOT EXISTS(SELECT 1 FROM treasury_operations WHERE id=n.operation_id) AND NOT EXISTS(SELECT 1 FROM expired_operations WHERE id=n.operation_id) AND NOT EXISTS(SELECT 1 FROM source_disposition_history WHERE id=n.operation_id)) UNION ALL SELECT id FROM outgoing WHERE state='PREPARED' ORDER BY 1")?
         .query_map([], |r| r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
     let archived = db.prepare("SELECT r.operation_id FROM funding_recovery r WHERE NOT EXISTS(SELECT 1 FROM outgoing o WHERE o.id=r.operation_id) AND NOT EXISTS(SELECT 1 FROM treasury_operations t WHERE t.id=r.operation_id) AND NOT EXISTS(SELECT 1 FROM expired_operations e WHERE e.id=r.operation_id) AND NOT EXISTS(SELECT 1 FROM source_disposition_history h WHERE h.id=r.operation_id) AND (NOT EXISTS(SELECT 1 FROM operation_network n WHERE n.operation_id=r.operation_id AND n.preparation IS NOT NULL) OR (EXISTS(SELECT 1 FROM funding_quote_refreshes q WHERE q.operation_id=r.operation_id) AND NOT EXISTS(SELECT 1 FROM funding_progress j WHERE j.operation_id=r.operation_id AND j.job_id!=r.job_id))) ORDER BY r.operation_id")?
         .query_map([], |r| r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    let wallets = db.prepare("SELECT id,pool_id,role,balance FROM wallets ORDER BY id")?
-        .query_map([],|r|Ok(json!({"id":r.get::<_,String>(0)?,"pool":r.get::<_,String>(1)?,"role":r.get::<_,String>(2)?,"balance":r.get::<_,String>(3).ok().and_then(|v|amount(&v).ok()).map(|v|v.to_string()),"height":null,"hash":null,"observation_model":"advisory_estimate"})))?
+    let wallets = db
+        .prepare("SELECT id,pool_id,role,balance FROM wallets ORDER BY id")?
+        .query_map([], |r| {
+            Ok(WalletObservation {
+                id: r.get(0)?,
+                pool: r.get(1)?,
+                role: r.get(2)?,
+                balance: r
+                    .get::<_, String>(3)
+                    .ok()
+                    .and_then(|v| amount(&v).ok())
+                    .map(|v| v.to_string()),
+                height: None,
+                hash: None,
+                observation_model: "advisory_estimate".into(),
+            })
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(
-        json!({"wallet_observations":wallets,"lifecycle":lifecycle(db, &status)?,"treasury_status":status,"payment_attempts":attempts,"payment_resolutions":resolutions,"source_preparations":preparations,"pending_source_operations":pending,"unprepared_archives":archived}),
-    )
+    Ok(QualificationState {
+        wallet_observations: wallets,
+        lifecycle: lifecycle(db, &status)?,
+        treasury_status: status,
+        payment_attempts: attempts,
+        payment_resolutions: resolutions,
+        source_preparations: preparations,
+        pending_source_operations: pending,
+        unprepared_archives: archived,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rotation::base::{Anchor, AuthorizationOutcome, AuthorizationResolution, ChainView};
+    use crate::rotation::base::Anchor;
     #[test]
     fn malformed_advisory_estimates_export_unknown_without_hiding_other_wallets() {
         let dir = tempfile::tempdir().unwrap();
@@ -418,7 +459,7 @@ mod tests {
                 [&wallets[1].id],
             )
             .unwrap();
-        let snapshot = store.qualification_state().unwrap();
+        let snapshot = serde_json::json!(store.qualification_state().unwrap());
         let rows = snapshot["wallet_observations"].as_array().unwrap();
         assert!(rows.iter().find(|v| v["id"] == wallets[0].id).unwrap()["balance"].is_null());
         assert_eq!(
@@ -457,13 +498,27 @@ mod tests {
             .with_ansi(false)
             .with_writer(move || sink.clone())
             .finish();
-        let error = tracing::subscriber::with_default(subscriber, || {
-            read(StoreSnapshot {
-                db: &db,
-                id: "test".to_string(),
-            })
-            .unwrap_err()
+        let (schema_error, error) = tracing::subscriber::with_default(subscriber, || {
+            // Schema and instance identity are verified before scanning state tables.
+            let schema_error =
+                StoreSnapshot::verified(&db, TreasuryNetwork::Mainnet, ExpectedIdentity::Unbound)
+                    .and_then(read)
+                    .err()
+                    .expect("invalid snapshot accepted");
+            assert!(writer.0.lock().unwrap().is_empty());
+            db.execute_batch("PRAGMA user_version=23; CREATE TABLE instance(id TEXT PRIMARY KEY,version INTEGER NOT NULL,birthday INTEGER NOT NULL,network TEXT NOT NULL,account INTEGER NOT NULL); INSERT INTO instance VALUES('11111111-1111-4111-8111-111111111111',1,1,'mainnet',0);").unwrap();
+            let error =
+                StoreSnapshot::verified(&db, TreasuryNetwork::Mainnet, ExpectedIdentity::Unbound)
+                    .and_then(read)
+                    .err()
+                    .expect("invalid snapshot accepted");
+            (schema_error, error)
         });
+        assert!(
+            schema_error
+                .to_string()
+                .contains("unsupported state schema")
+        );
         assert!(error.to_string().contains("10000 wallet observations"));
         let log = String::from_utf8(writer.0.lock().unwrap().clone()).unwrap();
         assert!(log.contains("limit=10000"));
@@ -488,7 +543,7 @@ mod tests {
         )
         .unwrap();
         let wallet = store.status().unwrap().pools[0].addresses[0].id.clone();
-        let snapshot = store.qualification_state().unwrap();
+        let snapshot = serde_json::json!(store.qualification_state().unwrap());
         assert!(
             snapshot["wallet_observations"]
                 .as_array()
@@ -518,7 +573,7 @@ mod tests {
                 [&hash],
             )
             .unwrap();
-        let snapshot = store.qualification_state().unwrap();
+        let snapshot = serde_json::json!(store.qualification_state().unwrap());
         let saved = snapshot["wallet_observations"]
             .as_array()
             .unwrap()
@@ -528,7 +583,7 @@ mod tests {
         assert_eq!(saved["balance"], "100");
         assert!(saved["height"].is_null());
         assert!(saved["hash"].is_null());
-        let original = store.qualification_state().unwrap();
+        let original = serde_json::json!(store.qualification_state().unwrap());
         assert!(
             store
                 .qualification_payment("new")
@@ -536,7 +591,10 @@ mod tests {
                 .to_string()
                 .contains("original exact support missing")
         );
-        assert_eq!(store.qualification_state().unwrap(), original);
+        assert_eq!(
+            serde_json::json!(store.qualification_state().unwrap()),
+            original
+        );
         let unsupported: Option<String> = store
             .db
             .query_row(
@@ -642,7 +700,8 @@ mod tests {
         assert_eq!(exact["balance_evidence"]["available_after_atomic"], "83");
         // Exact labels require the original saved support. A presentation refusal
         // must not repair or rewrite accepted admission records.
-        let original = store.qualification_state().unwrap()["payment_attempts"].clone();
+        let original =
+            serde_json::json!(store.qualification_state().unwrap())["payment_attempts"].clone();
         for (column, contradicted, restored) in [
             ("balance", "99".to_owned(), "100".to_owned()),
             ("block_height", "11".to_owned(), "12".to_owned()),
@@ -668,7 +727,7 @@ mod tests {
             ).unwrap();
             assert_eq!(saved, after);
             assert_eq!(
-                store.qualification_state().unwrap()["payment_attempts"],
+                serde_json::json!(store.qualification_state().unwrap())["payment_attempts"],
                 original
             );
             store
@@ -689,9 +748,9 @@ mod tests {
                 [],
             )
             .unwrap();
-        let raw = store.qualification_state().unwrap();
+        let raw = serde_json::json!(store.qualification_state().unwrap());
         assert!(store.qualification_payment("new").is_err());
-        assert_eq!(store.qualification_state().unwrap(), raw);
+        assert_eq!(serde_json::json!(store.qualification_state().unwrap()), raw);
         let (support, valid_until): (Option<String>, Option<String>) = store
             .db
             .query_row(
@@ -713,7 +772,7 @@ mod tests {
             .unwrap();
         assert_eq!(store.qualification_exposure(&pool).unwrap()[&wallet], "7");
         assert_eq!(
-            store.qualification_state().unwrap()["payment_attempts"]
+            serde_json::json!(store.qualification_state().unwrap())["payment_attempts"]
                 .as_array()
                 .unwrap()
                 .len(),
@@ -726,6 +785,11 @@ mod tests {
             advisory["balance_evidence"],
             json!({"schema_version":3,"estimate_atomic":null})
         );
+        store
+            .db
+            .execute("UPDATE instance SET id=?1", [Uuid::new_v4().to_string()])
+            .unwrap();
+        assert!(store.qualification_payment("new").is_err());
     }
     #[test]
     fn lifecycle_retains_prepared_record_identity_without_exporting_bytes() {
@@ -808,14 +872,15 @@ mod tests {
         incomplete.balances.clear();
         assert!(store.publish_scoped_evidence(&pool, incomplete).is_err());
         assert_eq!(
-            store.qualification_state().unwrap()["payment_resolutions"],
+            serde_json::json!(store.qualification_state().unwrap())["payment_resolutions"],
             json!([])
         );
         let mut incomplete = view.clone();
         incomplete.resolutions.remove("expired");
         assert!(store.publish_scoped_evidence(&pool, incomplete).is_err());
         store.publish_scoped_evidence(&pool, view.clone()).unwrap();
-        let expected = store.qualification_state().unwrap()["payment_resolutions"].clone();
+        let expected =
+            serde_json::json!(store.qualification_state().unwrap())["payment_resolutions"].clone();
         assert_eq!(expected[0]["outcome"], "EXPIRED_UNUSED");
         assert_eq!(expected[1]["outcome"], "USED");
         assert_eq!(
@@ -824,17 +889,20 @@ mod tests {
         );
         store.publish_scoped_evidence(&pool, view).unwrap();
         assert_eq!(
-            store.qualification_state().unwrap()["payment_resolutions"],
+            serde_json::json!(store.qualification_state().unwrap())["payment_resolutions"],
             expected
         );
         drop(store);
         let store = Store::open(&state, &key, &treasury).unwrap();
         assert_eq!(
-            store.qualification_state().unwrap()["payment_resolutions"],
+            serde_json::json!(store.qualification_state().unwrap())["payment_resolutions"],
             expected
         );
         assert_eq!(
-            qualification_state(&state).unwrap()["payment_resolutions"],
+            serde_json::json!(
+                qualification_state(&state, crate::rotation::store::ExpectedIdentity::Unbound)
+                    .unwrap()
+            )["payment_resolutions"],
             expected
         );
     }

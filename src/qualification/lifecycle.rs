@@ -1,373 +1,576 @@
 //! Structural lifecycle checks over case-correlated durable observations.
 //! These helpers grant no execution, allocation or payment authority.
 use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 #[path = "lifecycle_restart.rs"]
 pub mod restart;
 
-fn indexed<'a>(state: &'a Value, field: &str) -> Result<BTreeMap<&'a str, &'a Value>> {
-    let mut result = BTreeMap::new();
-    for value in state[field]
-        .as_array()
-        .context("lifecycle collection missing")?
-    {
-        let id = value["id"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .context("lifecycle identity missing")?;
+use super::state::{LifecycleJob, LifecycleSnapshot};
+use crate::rotation::store::{AddressStatus, PoolStatus, ReserveClaimStatus};
+
+fn index<T>(items: &[T], id: impl Fn(&T) -> &str) -> Result<BTreeMap<&str, &T>> {
+    let mut map = BTreeMap::new();
+    for item in items {
+        let key = id(item);
+        ensure!(!key.is_empty(), "lifecycle identity missing");
         ensure!(
-            result.insert(id, value).is_none(),
+            map.insert(key, item).is_none(),
             "duplicate lifecycle identity"
         );
     }
-    Ok(result)
+    Ok(map)
 }
-fn role<'a>(wallets: &BTreeMap<&str, &'a Value>, role: &str) -> Result<&'a Value> {
-    let mut matching = wallets.values().filter(|w| w["role"] == role);
-    let found = *matching
-        .next()
-        .context("required lifecycle wallet role missing")?;
-    ensure!(matching.next().is_none(), "duplicate lifecycle wallet role");
-    Ok(found)
+
+pub fn snapshot(raw: &Value) -> Result<LifecycleSnapshot> {
+    decode_snapshot(raw)
 }
-/// Verify current reserve consumption; None retains a proven vacant replacement.
-pub fn consumed_reserve(before: &Value, after: &Value, pool: &str) -> Result<Option<String>> {
+
+fn decode_snapshot<Job: serde::de::DeserializeOwned>(
+    raw: &Value,
+) -> Result<LifecycleSnapshot<Job>> {
+    let state: LifecycleSnapshot<Job> =
+        super::records::decode(raw).context("invalid lifecycle snapshot")?;
     ensure!(
-        before["schema_version"] == 2
-            && after["schema_version"] == 2
-            && before["treasury_id"].is_string()
-            && before["treasury_id"] == after["treasury_id"],
+        state.schema_version == 2 && !state.treasury_id.is_empty(),
+        "unsupported lifecycle evidence version"
+    );
+    for pool in &state.pools {
+        ensure!(pool.generation >= 0, "invalid pool generation");
+        ensure!(
+            pool.reserve_claims.iter().all(|c| c.generation >= 0),
+            "replacement claim generation mismatch"
+        );
+    }
+    Ok(state)
+}
+
+type Wallets<'a> = BTreeMap<&'a str, &'a AddressStatus>;
+/// Prove readiness from the current claim, destination and confirmed submission.
+pub fn refill_ready(raw: &Value, pool: &str, job: &str, generation: u64) -> Result<bool> {
+    let state = snapshot(raw)?;
+    let pools = index(&state.pools, |p| &p.id)?;
+    let selected = pools.get(pool).context("rotation pool missing")?;
+    ensure!(
+        u64::try_from(selected.generation)? == generation,
+        "unexpected promotion while awaiting refill"
+    );
+    let jobs = index(&state.funding_jobs, |j| &j.id)?;
+    let job = jobs.get(job).context("replacement job disappeared")?;
+    ensure!(job.pool_id == pool, "refill job changed pool");
+    if !job.status()?.is_ready_for_refill() {
+        return Ok(false);
+    }
+    let wallets = index(&selected.addresses, |w| &w.id)?;
+    let wallet = wallets
+        .get(job.wallet_id.as_str())
+        .context("replacement wallet missing")?;
+    ensure!(
+        wallet.role == "READY" && wallet.address == job.recipient && wallet.target == job.target,
+        "completed refill wallet binding/role mismatch"
+    );
+    let claims = claims(selected)?;
+    let mut matching = claims
+        .values()
+        .filter(|claim| claim.wallet_id.as_ref() == Some(&wallet.id));
+    let claim = matching.next().context("refill current claim missing")?;
+    ensure!(
+        matching.next().is_none()
+            && wallet.destination_recorded
+            && wallet.destination_disputed.is_none()
+            && claim.enabled
+            && claim.destination_ready,
+        "completed refill lacks undisputed destination support"
+    );
+    let operations = index(&state.source_operations, |o| &o.operation_id)?;
+    let source = operations
+        .get(job.operation_id.as_str())
+        .context("completed refill source operation missing")?;
+    ensure!(
+        source.submission == "CONFIRMED" && source.attempts == 1,
+        "refill requires one confirmed source submission"
+    );
+    Ok(true)
+}
+
+// Allocation establishes identity only. Status observations never prove
+// service until the full LifecycleJob decoder accepts both endpoints.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Allocation {
+    id: String,
+    pool_id: String,
+    wallet_id: String,
+    recipient: String,
+    target: String,
+    #[serde(rename = "pool_name")]
+    _name: String,
+    #[serde(rename = "operation_id")]
+    _operation: Option<String>,
+    #[serde(rename = "quoted")]
+    _quoted: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "source_status")]
+    _source: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "provider_outcome")]
+    _provider: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "credit_recorded")]
+    _credit: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "complete")]
+    _complete: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "timed_out")]
+    _timeout: Option<serde::de::IgnoredAny>,
+}
+
+/// Verify current reserve consumption. None retains a proven vacant replacement.
+pub fn consumed_reserve(before: &Value, after: &Value, pool: &str) -> Result<Option<String>> {
+    Ok(consumption(before, after, pool)?.0)
+}
+
+/// Return the original claim alongside its replacement job, if allocated.
+pub fn consumption(
+    before: &Value,
+    after: &Value,
+    pool: &str,
+) -> Result<(Option<String>, ReserveClaimStatus)> {
+    let before = decode_snapshot::<Allocation>(before)?;
+    let after = decode_snapshot::<Allocation>(after)?;
+    ensure!(
+        before.treasury_id == after.treasury_id,
         "capacity lifecycle schema/treasury mismatch"
     );
-    let old_pools = indexed(before, "pools")?;
-    let new_pools = indexed(after, "pools")?;
+    let old_pools = index(&before.pools, |p| &p.id)?;
+    let new_pools = index(&after.pools, |p| &p.id)?;
     let old = old_pools.get(pool).context("previous pool missing")?;
     let new = new_pools.get(pool).context("current pool missing")?;
     ensure!(
-        old["name"] == new["name"] && old["generation"] == new["generation"],
+        old.name == new.name && old.generation == new.generation,
         "capacity group identity changed"
     );
-    let old_wallets = indexed(old, "addresses")?;
-    let new_wallets = indexed(new, "addresses")?;
-    let payer = role(&new_wallets, "ACTIVE")?;
-    let previous = old_wallets
-        .get(payer["id"].as_str().context("payer identity missing")?)
+    let original = index(&old.addresses, |w| &w.id)?;
+    let current = index(&new.addresses, |w| &w.id)?;
+    let mut active = current.values().filter(|w| w.role == "ACTIVE");
+    let payer = active
+        .next()
+        .context("required lifecycle wallet role missing")?;
+    ensure!(active.next().is_none(), "duplicate lifecycle wallet role");
+    let previous = original
+        .get(payer.id.as_str())
         .context("new payer was not existing inventory")?;
     ensure!(
-        previous["role"] == "READY" && previous["destination_recorded"] == true,
+        previous.role == "READY" && previous.destination_recorded,
         "new payer did not consume funded reserve inventory"
     );
-    let replacement_claim = consumed_claim(old, new, payer)?;
-    preserve_consumption_wallets(&old_wallets, &new_wallets, payer)?;
-    if replacement_claim["wallet_id"].is_null() {
-        validate_vacant_consumption(before, after, pool, &old_wallets, &new_wallets)?;
-        return Ok(None);
-    }
-    validate_allocated_consumption(
-        before,
-        after,
-        pool,
-        &old_pools,
-        &old_wallets,
-        &new_wallets,
-        &replacement_claim,
-    )
-}
-
-fn reserve_claims(value: &Value) -> Result<BTreeMap<String, Value>> {
-    let mut result = BTreeMap::new();
-    for claim in value["reserve_claims"]
-        .as_array()
-        .context("reserve claims missing")?
-    {
-        let slot = claim["slot"]
-            .as_str()
-            .filter(|s| matches!(*s, "small" | "large"))
-            .context("invalid reserve slot")?;
+    let (consumed, claim) = consumed_claim(old, new, payer)?;
+    preserve_wallets(&original, &current, payer)?;
+    let Some(id) = claim.wallet_id.as_deref() else {
         ensure!(
-            result.insert(slot.to_owned(), claim.clone()).is_none(),
-            "duplicate reserve slot"
+            original.len() == current.len(),
+            "vacant consumption changed inventory"
         );
-    }
-    Ok(result)
-}
-
-fn consumed_claim(old: &Value, new: &Value, payer: &Value) -> Result<Value> {
-    let old_claims = reserve_claims(old)?;
-    let new_claims = reserve_claims(new)?;
-    let (slot, claim) = old_claims
-        .iter()
-        .find(|(_, c)| c["wallet_id"] == payer["id"])
-        .context("consumed payer has no original claim")?;
+        verify_jobs(&before, &after, pool, None)?;
+        return Ok((None, consumed.clone()));
+    };
+    let wallet = current.get(id).context("replacement wallet missing")?;
     ensure!(
-        claim["enabled"] == true && claim["destination_ready"] == true,
-        "consumed reserve was not ready"
-    );
-    let replacement_claim = new_claims
-        .get(slot)
-        .context("consumed reserve slot disappeared")?;
-    ensure!(
-        claim["generation"].as_u64().and_then(|g| g.checked_add(1))
-            == replacement_claim["generation"].as_u64()
-            && replacement_claim["enabled"] == true,
-        "replacement claim generation mismatch"
-    );
-    for (other, saved) in &old_claims {
-        if other != slot {
-            ensure!(
-                new_claims.get(other) == Some(saved),
-                "unrelated reserve changed during measured consumption"
-            );
-        }
-    }
-    Ok(replacement_claim.clone())
-}
-
-fn preserve_consumption_wallets(
-    old_wallets: &BTreeMap<&str, &Value>,
-    new_wallets: &BTreeMap<&str, &Value>,
-    payer: &Value,
-) -> Result<()> {
-    for (id, wallet) in old_wallets {
-        let saved = new_wallets.get(id).context("consumption lost wallet")?;
-        ensure!(
-            saved["address"] == wallet["address"] && saved["target"] == wallet["target"],
-            "consumption changed immutable wallet identity"
-        );
-        let expected = if wallet["id"] == payer["id"] {
-            "ACTIVE"
-        } else if wallet["role"] == "ACTIVE" {
-            "RETAINED"
-        } else {
-            wallet["role"].as_str().context("wallet role missing")?
-        };
-        let later_retirement = if expected == "RETAINED" && saved["role"] == "RETIRED" {
-            let record = &saved["retirement"];
-            let amount = |field: &str| -> Result<alloy_primitives::U256> {
-                Ok(record[field]
-                    .as_str()
-                    .context("retirement support missing")?
-                    .parse()?)
-            };
-            let remainder = amount("confirmed_amount")?.max(amount("latest_amount")?);
-            ensure!(
-                remainder == amount("observed_bound")? && remainder <= amount("accepted_maximum")?,
-                "retirement remainder support mismatch"
-            );
-            true
-        } else {
-            false
-        };
-        ensure!(
-            saved["role"] == expected || later_retirement,
-            "unexpected consumption role transition"
-        );
-    }
-    Ok(())
-}
-
-fn validate_vacant_consumption(
-    before: &Value,
-    after: &Value,
-    pool: &str,
-    old_wallets: &BTreeMap<&str, &Value>,
-    new_wallets: &BTreeMap<&str, &Value>,
-) -> Result<()> {
-    ensure!(
-        new_wallets.len() == old_wallets.len(),
-        "vacant consumption changed inventory"
-    );
-    let old_jobs = indexed(before, "funding_jobs")?;
-    let new_jobs = indexed(after, "funding_jobs")?;
-    ensure!(
-        !new_jobs
-            .iter()
-            .any(|(id, job)| !old_jobs.contains_key(*id) && job["pool_id"] == pool),
-        "vacant consumption unexpectedly allocated selected inventory"
-    );
-    for (id, job) in &old_jobs {
-        let saved = new_jobs
-            .get(id)
-            .context("vacant consumption lost funding history")?;
-        for field in ["pool_id", "wallet_id", "recipient", "target"] {
-            ensure!(
-                job[field] == saved[field],
-                "vacant consumption changed funding identity"
-            );
-        }
-    }
-    Ok(())
-}
-
-fn validate_allocated_consumption(
-    before: &Value,
-    after: &Value,
-    pool: &str,
-    old_pools: &BTreeMap<&str, &Value>,
-    old_wallets: &BTreeMap<&str, &Value>,
-    new_wallets: &BTreeMap<&str, &Value>,
-    replacement_claim: &Value,
-) -> Result<Option<String>> {
-    let replacement_id = replacement_claim["wallet_id"]
-        .as_str()
-        .context("replacement not yet allocated")?;
-    let replacement = new_wallets
-        .get(replacement_id)
-        .context("replacement wallet missing")?;
-    ensure!(
-        !old_wallets.contains_key(replacement_id) && new_wallets.len() == old_wallets.len() + 1,
+        !original.contains_key(id) && current.len() == original.len() + 1,
         "consumption did not retain inventory and allocate exactly its replacement"
     );
-    let address: alloy_primitives::Address = replacement["address"]
-        .as_str()
-        .context("replacement address missing")?
-        .parse()?;
-    for previous_pool in old_pools.values() {
-        for wallet in indexed(previous_pool, "addresses")?.values() {
+    let address: alloy_primitives::Address = wallet.address.parse()?;
+    for p in &before.pools {
+        for prior in index(&p.addresses, |w| &w.id)?.values() {
             ensure!(
-                wallet["address"]
-                    .as_str()
-                    .context("previous address missing")?
-                    .parse::<alloy_primitives::Address>()?
-                    != address,
+                prior.address.parse::<alloy_primitives::Address>()? != address,
                 "replacement reused an address"
             );
         }
     }
-    let old_jobs = indexed(before, "funding_jobs")?;
-    let new_jobs = indexed(after, "funding_jobs")?;
-    for (id, job) in &old_jobs {
-        let saved = new_jobs.get(id).context("consumption lost funding job")?;
-        for field in ["pool_id", "wallet_id", "recipient", "target"] {
-            ensure!(job[field] == saved[field], "funding identity changed");
+    let job = verify_jobs(&before, &after, pool, Some(wallet))?;
+    ensure!(
+        matches!(wallet.role.as_str(), "ALLOCATED" | "READY"),
+        "invalid replacement role"
+    );
+    ensure!(
+        (wallet.role == "READY") == wallet.destination_recorded
+            && (!wallet.destination_recorded || claim.destination_ready),
+        "replacement readiness lacks exact destination support"
+    );
+    Ok((job, consumed.clone()))
+}
+
+fn claims(pool: &PoolStatus) -> Result<BTreeMap<&str, &ReserveClaimStatus>> {
+    let mut map = BTreeMap::new();
+    for c in &pool.reserve_claims {
+        ensure!(
+            matches!(c.slot.as_str(), "small" | "large"),
+            "invalid reserve slot"
+        );
+        ensure!(
+            map.insert(c.slot.as_str(), c).is_none(),
+            "duplicate reserve slot"
+        );
+    }
+    Ok(map)
+}
+fn consumed_claim<'a>(
+    old: &'a PoolStatus,
+    new: &'a PoolStatus,
+    payer: &AddressStatus,
+) -> Result<(&'a ReserveClaimStatus, &'a ReserveClaimStatus)> {
+    let before = claims(old)?;
+    let after = claims(new)?;
+    let (slot, claim) = before
+        .iter()
+        .find(|(_, c)| c.wallet_id.as_deref() == Some(&payer.id))
+        .context("consumed payer has no original claim")?;
+    ensure!(
+        claim.enabled && claim.destination_ready,
+        "consumed reserve was not ready"
+    );
+    let replacement = after
+        .get(slot)
+        .context("consumed reserve slot disappeared")?;
+    ensure!(
+        claim.generation.checked_add(1) == Some(replacement.generation) && replacement.enabled,
+        "replacement claim generation mismatch"
+    );
+    for (other, saved) in &before {
+        ensure!(
+            other == slot || after.get(other) == Some(saved),
+            "unrelated reserve changed during measured consumption"
+        );
+    }
+    Ok((*claim, replacement))
+}
+fn preserve_wallets(
+    before: &Wallets<'_>,
+    after: &Wallets<'_>,
+    payer: &AddressStatus,
+) -> Result<()> {
+    for (id, w) in before {
+        let saved = after.get(id).context("consumption lost wallet")?;
+        ensure!(
+            w.address == saved.address && w.target == saved.target,
+            "consumption changed immutable wallet identity"
+        );
+        let expected = if w.id == payer.id {
+            "ACTIVE"
+        } else if w.role == "ACTIVE" {
+            "RETAINED"
+        } else {
+            &w.role
+        };
+        if expected == "RETAINED" && saved.role == "RETIRED" {
+            let record = saved
+                .retirement
+                .as_ref()
+                .context("retirement support missing")?;
+            let amount = |s: &str| s.parse::<alloy_primitives::U256>();
+            let remainder = amount(&record.confirmed_amount)?.max(amount(&record.latest_amount)?);
+            ensure!(
+                remainder == amount(&record.observed_bound)?
+                    && remainder <= amount(&record.accepted_maximum)?,
+                "retirement remainder support mismatch"
+            );
+        } else {
+            ensure!(
+                saved.role == expected,
+                "unexpected consumption role transition"
+            );
         }
     }
-    let mut additions = new_jobs
-        .iter()
-        .filter(|(id, j)| !old_jobs.contains_key(*id) && j["pool_id"] == pool);
-    let (id, job) = additions
+    Ok(())
+}
+fn verify_jobs(
+    before: &LifecycleSnapshot<Allocation>,
+    after: &LifecycleSnapshot<Allocation>,
+    pool: &str,
+    wallet: Option<&AddressStatus>,
+) -> Result<Option<String>> {
+    let old = index(&before.funding_jobs, |j| &j.id)?;
+    let new = index(&after.funding_jobs, |j| &j.id)?;
+    let mut additions = new
+        .values()
+        .filter(|j| !old.contains_key(j.id.as_str()) && j.pool_id == pool);
+    let vacant = wallet.is_none();
+    ensure!(
+        !vacant || additions.next().is_none(),
+        "vacant consumption unexpectedly allocated selected inventory"
+    );
+    for (id, j) in old.iter() {
+        let saved = new.get(id).context(if vacant {
+            "vacant consumption lost funding history"
+        } else {
+            "consumption lost funding job"
+        })?;
+        ensure!(
+            j.pool_id == saved.pool_id
+                && j.wallet_id == saved.wallet_id
+                && j.recipient == saved.recipient
+                && j.target == saved.target,
+            if vacant {
+                "vacant consumption changed funding identity"
+            } else {
+                "funding identity changed"
+            }
+        );
+    }
+    let Some(wallet) = wallet else {
+        return Ok(None);
+    };
+    let job = additions
         .next()
         .context("replacement funding job missing")?;
     ensure!(
         additions.next().is_none()
-            && job["wallet_id"] == replacement_id
-            && job["recipient"] == replacement["address"]
-            && job["target"] == replacement["target"],
+            && job.wallet_id == wallet.id
+            && job.recipient == wallet.address
+            && job.target == wallet.target,
         "replacement funding correlation differs"
     );
-    ensure!(
-        matches!(replacement["role"].as_str(), Some("ALLOCATED" | "READY")),
-        "invalid replacement role"
-    );
-    ensure!(
-        (replacement["role"] == "READY") == (replacement["destination_recorded"] == true)
-            && (replacement["role"] != "READY" || replacement_claim["destination_ready"] == true),
-        "replacement readiness lacks exact destination support"
-    );
-    Ok(Some((*id).to_owned()))
+    Ok(Some(job.id.clone()))
+}
+fn required_nullable_string<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer)
 }
 
-fn pending(job: &Value) -> bool {
-    if let Some(complete) = job["complete"].as_bool() {
-        !complete
+/// Factual fields emitted by current Store lifecycle and status projections.
+/// Every field is required on the wire; nullable fields must appear explicitly as `null`.
+#[derive(Clone, Debug, Deserialize)]
+pub struct CurrentJob {
+    pub complete: bool,
+    pub timed_out: bool,
+    pub quoted: bool,
+    pub credit_recorded: bool,
+    #[serde(deserialize_with = "required_nullable_string")]
+    pub source_status: Option<String>,
+    #[serde(deserialize_with = "required_nullable_string")]
+    pub provider_outcome: Option<String>,
+}
+
+impl CurrentJob {
+    pub fn is_pending(&self) -> bool {
+        !self.complete
+            && !self.timed_out
             && !matches!(
-                job["provider_outcome"].as_str(),
+                self.provider_outcome.as_deref(),
                 Some("FAILED" | "REFUNDED" | "INCOMPLETE_DEPOSIT")
             )
-            && job["source_status"].as_str() != Some("EXPIRED")
-            && job["timed_out"] != true
-    } else {
-        matches!(
-            job["phase"].as_str(),
-            Some(
-                "ALLOCATED"
-                    | "QUOTED"
-                    | "PREPARING"
-                    | "PREPARED"
-                    | "DEPOSIT_PENDING"
-                    | "SWAPPING"
-                    | "VERIFYING_CREDIT"
-            )
-        )
+            && self.source_status.as_deref() != Some("EXPIRED")
+    }
+
+    pub fn is_pre_preparation(&self) -> bool {
+        !self.complete
+            && !self.timed_out
+            && !self.credit_recorded
+            && self.source_status.is_none()
+            && self.provider_outcome.is_none()
+    }
+
+    pub fn is_ready_for_refill(&self) -> bool {
+        self.complete
+            && self.credit_recorded
+            && self.source_status.as_deref() == Some("CONFIRMED")
+            && !self.timed_out
+    }
+
+    pub fn stage(&self) -> &str {
+        self.source_status
+            .as_deref()
+            .unwrap_or(if self.quoted { "QUOTED" } else { "ALLOCATED" })
     }
 }
-/// A conservative full signed-request interval inside an observed pending job.
-/// A fast completion or missing observation returns None, never manufactured success.
-/// The caller must authenticate the canonical debit record against the run journal;
-/// this structural check cannot establish chain provenance from JSON alone.
+
+/// Parse required current-schema funding-job fields without defaulting omitted keys.
+pub fn parse_job(job: &Value) -> Result<CurrentJob> {
+    let status =
+        super::records::decode(job).context("lifecycle job evidence missing or malformed")?;
+    validate_status(status)
+}
+pub(crate) fn job_status(job: &crate::rotation::store::funding::FundingJob) -> Result<CurrentJob> {
+    validate_status(CurrentJob {
+        complete: job.complete,
+        quoted: job.quoted,
+        timed_out: job.timed_out,
+        credit_recorded: job.credit_recorded,
+        provider_outcome: job.provider_outcome.clone(),
+        source_status: job.source_status.clone(),
+    })
+}
+impl LifecycleJob {
+    fn status(&self) -> Result<CurrentJob> {
+        validate_status(CurrentJob {
+            complete: self.complete,
+            quoted: self.quoted,
+            timed_out: self.timed_out,
+            credit_recorded: self.credit_recorded,
+            provider_outcome: self.provider_outcome.clone(),
+            source_status: self.source_status.clone(),
+        })
+    }
+}
+fn validate_status(status: CurrentJob) -> Result<CurrentJob> {
+    ensure!(
+        matches!(
+            status.source_status.as_deref(),
+            None | Some(
+                "PREPARING"
+                    | "PREPARED"
+                    | "BROADCAST_REQUESTED"
+                    | "BROADCAST"
+                    | "UNKNOWN"
+                    | "CONFIRMED"
+                    | "EXPIRED"
+            )
+        ),
+        "unrecognized lifecycle source status"
+    );
+    ensure!(
+        matches!(
+            status.provider_outcome.as_deref(),
+            None | Some("SUCCESS" | "FAILED" | "REFUNDED" | "INCOMPLETE_DEPOSIT")
+        ),
+        "unrecognized lifecycle provider outcome"
+    );
+    Ok(status)
+}
+#[derive(Deserialize)]
+struct Admission {
+    case: String,
+    session: String,
+    attempt_id: String,
+    pool: String,
+    address: String,
+    amount: String,
+    admitted_micros: Option<u64>,
+    lifecycle: Option<Value>,
+}
+impl Admission {
+    fn key(&self) -> (&str, &str, &str) {
+        (&self.case, &self.session, &self.attempt_id)
+    }
+}
+#[derive(Deserialize)]
+struct Receipt {
+    case: String,
+    session: String,
+    attempt_id: String,
+    receipt: Response,
+}
+impl Receipt {
+    fn key(&self) -> (&str, &str, &str) {
+        (&self.case, &self.session, &self.attempt_id)
+    }
+}
+#[derive(Deserialize)]
+struct Response {
+    classification: String,
+    transaction: String,
+    lifecycle: Option<Observation>,
+    signed_request_started_micros: Option<u64>,
+    response_observed_micros: Option<u64>,
+}
+#[derive(Deserialize)]
+struct Observation {
+    state: Option<Value>,
+    observed_micros: Option<u64>,
+}
+#[derive(Deserialize)]
+struct Debit {
+    case: String,
+    session: String,
+    attempt_id: String,
+    status: String,
+    proof: Proof,
+}
+impl Debit {
+    fn key(&self) -> (&str, &str, &str) {
+        (&self.case, &self.session, &self.attempt_id)
+    }
+}
+#[derive(Deserialize)]
+struct Proof {
+    payer: String,
+    amount_atomic: String,
+    transaction: String,
+}
+/// Require one paid request bracketed by two pending observations.
+/// The caller authenticates the debit against the canonical journal.
 pub fn refill_service(
     payment: &Value,
     receipt: &Value,
     debit: &Value,
     job: &str,
 ) -> Result<Option<Value>> {
-    for field in ["case", "session", "attempt_id"] {
-        ensure!(
-            payment[field].as_str().is_some_and(|s| !s.is_empty())
-                && payment[field] == receipt[field]
-                && payment[field] == debit[field],
-            "refill service payment correlation mismatch"
-        );
-    }
-    let response = &receipt["receipt"];
+    let payment: Admission = super::records::decode(payment)?;
+    let receipt: Receipt = super::records::decode(receipt)?;
+    let debit: Debit = super::records::decode(debit)?;
     ensure!(
-        response["classification"] == "seller_success"
-            && debit["status"] == "verified"
-            && debit["proof"].is_object(),
+        !payment.case.is_empty()
+            && !payment.session.is_empty()
+            && !payment.attempt_id.is_empty()
+            && payment.key() == receipt.key()
+            && payment.key() == debit.key(),
+        "refill service payment correlation mismatch"
+    );
+    let response = receipt.receipt;
+    ensure!(
+        response.classification == "seller_success" && debit.status == "verified",
         "refill service requires a verified paid success"
     );
-    let proof = &debit["proof"];
-    let payer: alloy_primitives::Address = proof["payer"]
-        .as_str()
-        .context("refill proof payer missing")?
-        .parse()?;
+    let proof = debit.proof;
     ensure!(
-        payer
-            == payment["address"]
-                .as_str()
-                .context("refill admission payer missing")?
-                .parse::<alloy_primitives::Address>()?
-            && proof["amount_atomic"] == payment["amount"]
-            && proof["transaction"] == response["transaction"],
+        proof.payer.parse::<alloy_primitives::Address>()?
+            == payment.address.parse::<alloy_primitives::Address>()?
+            && proof.amount_atomic == payment.amount
+            && proof.transaction == response.transaction,
         "refill debit differs from payment or receipt"
     );
-    let before = &payment["lifecycle"];
-    let observation = &response["lifecycle"];
-    if before.is_null() || observation.get("state").is_none() {
+    let (Some(before), Some(observation)) = (payment.lifecycle, response.lifecycle) else {
         return Ok(None);
-    }
-    let after = &observation["state"];
+    };
+    let Some(after) = observation.state else {
+        return Ok(None);
+    };
+    let (Ok(before), Ok(after)) = (snapshot(&before), snapshot(&after)) else {
+        return Ok(None);
+    };
     ensure!(
-        before["schema_version"] == 2
-            && after["schema_version"] == 2
-            && before["treasury_id"].is_string()
-            && before["treasury_id"] == after["treasury_id"],
+        before.treasury_id == after.treasury_id,
         "refill observation treasury mismatch"
     );
-    let old_jobs = indexed(before, "funding_jobs")?;
-    let new_jobs = indexed(after, "funding_jobs")?;
+    let old_jobs = index(&before.funding_jobs, |j| &j.id)?;
+    let new_jobs = index(&after.funding_jobs, |j| &j.id)?;
     let Some(old) = old_jobs.get(job) else {
         return Ok(None);
     };
     let new = new_jobs
         .get(job)
         .context("observed refill job disappeared")?;
-    for field in ["pool_id", "wallet_id", "recipient", "operation_id"] {
-        ensure!(
-            !old[field].is_null() && old[field] == new[field],
-            "refill job binding or operation changed during call"
-        );
-    }
-    if !pending(old) || !pending(new) {
+    ensure!(
+        old.pool_id == new.pool_id
+            && old.wallet_id == new.wallet_id
+            && old.recipient == new.recipient
+            && old.operation_id == new.operation_id,
+        "refill job binding or operation changed during call"
+    );
+    let (Ok(old_status), Ok(new_status)) = (old.status(), new.status()) else {
+        return Ok(None);
+    };
+    if !old_status.is_pending() || !new_status.is_pending() {
         return Ok(None);
     }
     let times = [
-        payment["admitted_micros"].as_u64(),
-        response["signed_request_started_micros"].as_u64(),
-        response["response_observed_micros"].as_u64(),
-        observation["observed_micros"].as_u64(),
+        payment.admitted_micros,
+        response.signed_request_started_micros,
+        response.response_observed_micros,
+        observation.observed_micros,
     ];
     let Some(times) = times.into_iter().collect::<Option<Vec<_>>>() else {
         return Ok(None);
@@ -380,21 +583,8 @@ pub fn refill_service(
         times[1] < times[2],
         "refill signed-request interval has no duration"
     );
-    let stage = |job: &Value| {
-        job.get("source_status")
-            .filter(|v| !v.is_null())
-            .cloned()
-            .or_else(|| job.get("phase").cloned())
-            .unwrap_or_else(|| {
-                if job["quoted"] == true {
-                    json!("QUOTED")
-                } else {
-                    json!("ALLOCATED")
-                }
-            })
-    };
     Ok(Some(
-        json!({"case":payment["case"],"job":job,"pool":old["pool_id"],"payment_pool":payment["pool"],"pending_before":stage(old),"pending_after":stage(new),"scope":"verified paid signed-request future through final headers bracketed by same-job pending observations in one application session"}),
+        json!({"case":payment.case,"job":job,"pool":old.pool_id,"payment_pool":payment.pool,"pending_before":old_status.stage(),"pending_after":new_status.stage(),"scope":"verified paid signed-request future through final headers bracketed by same-job pending observations in one application session"}),
     ))
 }
 
@@ -402,6 +592,30 @@ pub fn refill_service(
 mod tests {
     use super::*;
     include!("lifecycle_capacity_tests.rs");
+    #[test]
+    fn positional_status_and_allocations_do_not_establish_consumption() {
+        assert!(parse_job(&json!([false, false, true, false, "BROADCAST", null])).is_err());
+        let (before, mut after) = capacity_fixture();
+        let job = &after["funding_jobs"][0];
+        let positional = json!([
+            job["id"],
+            job["pool_id"],
+            job["wallet_id"],
+            job["recipient"],
+            job["target"],
+            job["pool_name"],
+            job["operation_id"],
+            job["quoted"],
+            job["source_status"],
+            job["provider_outcome"],
+            job["credit_recorded"],
+            job["complete"],
+            job["timed_out"]
+        ]);
+        after["funding_jobs"][0] = positional;
+        assert!(consumed_reserve(&before, &after, "p").is_err());
+    }
+
     #[test]
     fn capacity_consumption_uses_exact_slot_and_destination_not_source_completion() {
         let (before, mut after) = capacity_fixture();
@@ -421,7 +635,7 @@ mod tests {
         after["pools"][0]["addresses"][2]["role"] = json!("READY");
         after["pools"][0]["addresses"][2]["destination_recorded"] = json!(true);
         after["pools"][0]["reserve_claims"][0]["destination_ready"] = json!(true);
-        after["funding_jobs"][0]["phase"] = json!("SWAPPING");
+        after["funding_jobs"][0]["source_status"] = json!("CONFIRMED");
         assert_eq!(
             consumed_reserve(&before, &after, "p").unwrap().as_deref(),
             Some("replacement")
@@ -456,8 +670,44 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(result["payment_pool"], "other_pool");
+        for field in ["source_status", "provider_outcome"] {
+            let mut invalid = payment.clone();
+            invalid["lifecycle"]["funding_jobs"][0][field] = json!("UNRECOGNIZED");
+            assert!(
+                refill_service(&invalid, &receipt, &debit, "replacement")
+                    .unwrap()
+                    .is_none(),
+                "{field}"
+            );
+        }
+        for timeout in [
+            None,
+            Some(json!(true)),
+            Some(Value::Null),
+            Some(json!("false")),
+            Some(json!(0)),
+        ] {
+            for at_start in [true, false] {
+                let (mut start, mut end) = (payment.clone(), receipt.clone());
+                let job = if at_start {
+                    &mut start["lifecycle"]["funding_jobs"][0]
+                } else {
+                    &mut end["receipt"]["lifecycle"]["state"]["funding_jobs"][0]
+                };
+                if let Some(value) = &timeout {
+                    job["timed_out"] = value.clone();
+                } else {
+                    job.as_object_mut().unwrap().remove("timed_out");
+                }
+                assert!(
+                    refill_service(&start, &end, &debit, "replacement")
+                        .unwrap()
+                        .is_none()
+                );
+            }
+        }
         let mut fast = receipt.clone();
-        fast["receipt"]["lifecycle"]["state"]["funding_jobs"][0]["phase"] = json!("COMPLETE");
+        fast["receipt"]["lifecycle"]["state"]["funding_jobs"][0]["complete"] = json!(true);
         assert!(
             refill_service(&payment, &fast, &debit, "replacement")
                 .unwrap()
@@ -488,5 +738,17 @@ mod tests {
         let mut wrong = debit.clone();
         wrong["proof"]["amount_atomic"] = json!("8");
         assert!(refill_service(&payment, &receipt, &wrong, "replacement").is_err());
+        let mut positional_receipt = receipt.clone();
+        positional_receipt["receipt"] = json!([
+            "seller_success",
+            "0xtx",
+            [receipt["receipt"]["lifecycle"]["state"], 40],
+            20,
+            30
+        ]);
+        assert!(refill_service(&payment, &positional_receipt, &debit, "replacement").is_err());
+        let mut positional_debit = debit.clone();
+        positional_debit["proof"] = json!([format!("0x{:040x}", 2), "7", "0xtx"]);
+        assert!(refill_service(&payment, &receipt, &positional_debit, "replacement").is_err());
     }
 }

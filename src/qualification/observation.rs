@@ -1,14 +1,13 @@
 //! On-demand observations piggyback on normal chain reconciliation. No signing authority.
 use super::*;
-use rusqlite::OptionalExtension;
 
 pub(crate) struct PoolObservation {
     guard: Arc<Guard>,
-    request: Value,
+    request: events::PoolObservationRequested,
     started_micros: u128,
 }
 pub(crate) async fn pool_observation(pool: &str) -> Option<PoolObservation> {
-    let guard = ACTIVE.get().filter(|g| g.managed)?.clone();
+    let guard = active_guard().filter(|g| g.managed)?.clone();
     let pool = pool.to_owned();
     match tokio::task::spawn_blocking(move || pending(guard, &pool)).await {
         Ok(Ok(value)) => value,
@@ -22,34 +21,26 @@ pub(crate) async fn pool_observation(pool: &str) -> Option<PoolObservation> {
     }
 }
 fn pending(guard: Arc<Guard>, pool: &str) -> Result<Option<PoolObservation>> {
-    let db = connection(&guard.binding)?;
-    let mut query = db.prepare("SELECT r.detail FROM events r WHERE r.run=?1 AND r.kind='pool_observation_requested' AND json_extract(CASE WHEN json_valid(r.detail) THEN r.detail END,'$.pool')=?2 AND json_extract(CASE WHEN json_valid(r.detail) THEN r.detail END,'$.session')=?3 AND NOT EXISTS(SELECT 1 FROM events e WHERE e.run=r.run AND e.kind='application_pool_observation' AND json_extract(CASE WHEN json_valid(e.detail) THEN e.detail END,'$.request')=json_extract(CASE WHEN json_valid(r.detail) THEN r.detail END,'$.request')) ORDER BY r.seq LIMIT 2")?;
-    let requests = query
-        .query_map(
-            params![guard.binding.run, pool, guard.binding.session],
-            |r| r.get::<_, String>(0),
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    ensure!(
-        requests.len() <= 1,
-        "multiple pending pool observation requests"
-    );
-    let Some(raw) = requests.into_iter().next() else {
+    let db = guard.database()?;
+    let Some(request) =
+        events::pending_pool(&db, &guard.binding.run, &guard.binding.session, pool)?
+    else {
         return Ok(None);
     };
-    let request = bounded(raw)?;
     ensure!(
-        request["request"].as_str().is_some_and(identifier),
+        identifier(&request.request),
         "invalid pool observation request"
     );
-    let manifest = authority(&db, &guard.binding, now()?)?;
+    let (manifest, _) = session_authority(&db, &guard.binding, now()?)?;
     ensure!(
         manifest["start"]["pools"]
             .as_array()
             .context("selected pools missing")?
-            .contains(&request["pool_name"]),
+            .iter()
+            .any(|p| p == &request.pool_name),
         "observation pool outside manifest"
     );
+    drop(db);
     let started_micros = guard.origin.elapsed().as_micros();
     Ok(Some(PoolObservation {
         guard,
@@ -60,20 +51,26 @@ fn pending(guard: Arc<Guard>, pool: &str) -> Result<Option<PoolObservation>> {
 impl PoolObservation {
     /// Invoked in the same store-worker command as successful reconciliation, gate held.
     pub(crate) fn record(&self, state: Value, balances: Value) -> Result<()> {
-        let mut db = connection(&self.guard.binding)?;
+        let mut db = self.guard.database()?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // Completion may outlive dispatch authority; it grants no further work.
-        let raw: String = tx.query_row("SELECT detail FROM events WHERE run=?1 AND kind='pool_observation_requested' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.request')=?2",params![self.guard.binding.run,self.request["request"].as_str()],|r|r.get(0))?;
+        let pending = events::pending_pool(
+            &tx,
+            &self.guard.binding.run,
+            &self.guard.binding.session,
+            &self.request.pool,
+        )?;
         ensure!(
-            bounded(raw)? == self.request,
-            "pool observation request changed"
+            pending.as_ref() == Some(&self.request),
+            "pool observation request changed or completed"
         );
-        let existing: Option<i64> = tx.query_row("SELECT seq FROM events WHERE run=?1 AND kind='application_pool_observation' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.request')=?2",params![self.guard.binding.run,self.request["request"].as_str()],|r|r.get(0)).optional()?;
-        ensure!(existing.is_none(), "pool observation already completed");
         let manifest: String = tx.query_row(
-            "SELECT manifest FROM runs WHERE id=?1",
+            &format!(
+                "SELECT {} FROM runs WHERE id=?1",
+                crate::qualification::document_column("manifest")
+            ),
             [&self.guard.binding.run],
-            |r| r.get(0),
+            |r| crate::qualification::row_document(r, 0),
         )?;
         ensure!(
             state["treasury_id"] == bounded(manifest)?["treasury_id"],
@@ -85,10 +82,10 @@ impl PoolObservation {
         ensure!(
             pools
                 .iter()
-                .any(|p| p["id"] == self.request["pool"] && p["name"] == self.request["pool_name"]),
+                .any(|p| p["id"] == self.request.pool && p["name"] == self.request.pool_name),
             "pool observation binding mismatch"
         );
-        let event = json!({"request":self.request["request"],"pool":self.request["pool"],"pool_name":self.request["pool_name"],
+        let event = json!({"request":self.request.request,"pool":self.request.pool,"pool_name":self.request.pool_name,
             "session":self.guard.binding.session,"query_started_micros":self.started_micros,
             "observed_micros":self.guard.origin.elapsed().as_micros(),"state":state,"balances":balances});
         let encoded = event.to_string();

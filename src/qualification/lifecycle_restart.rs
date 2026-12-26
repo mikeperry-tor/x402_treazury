@@ -1,6 +1,10 @@
 //! Durable checkpoint/identity checks. These do not prove that a process restarted.
 //! The supervisor must separately authenticate sessions and successful drained exit.
-use super::{indexed, pending};
+use super::{CurrentJob, index, parse_job, snapshot};
+use crate::{
+    qualification::state::{LifecycleJob, LifecycleSnapshot, SourceOperation},
+    rotation::store::{PoolStatus, ReserveClaimStatus},
+};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
@@ -9,306 +13,243 @@ pub enum Checkpoint {
     QueuedRefill,
     SubmittedDeposit,
 }
+fn is_missed(status: &CurrentJob, checkpoint: Checkpoint) -> bool {
+    status.complete
+        || status.timed_out
+        || status.credit_recorded
+        || status.provider_outcome.is_some()
+        || status.source_status.as_deref() == Some("EXPIRED")
+        || (matches!(checkpoint, Checkpoint::QueuedRefill)
+            && (status.quoted || status.source_status.is_some()))
+}
+pub fn missed(funding: &Value, checkpoint: Checkpoint) -> bool {
+    parse_job(funding).map_or(true, |status| is_missed(&status, checkpoint))
+}
 
-fn selected<'a>(
-    state: &'a Value,
-    pool: &str,
-    job: &str,
-) -> Result<(&'a Value, &'a Value, &'a Value)> {
+struct Selected<'a> {
+    state: &'a LifecycleSnapshot,
+    pool: &'a PoolStatus,
+    job: &'a LifecycleJob,
+    status: CurrentJob,
+    claim: &'a ReserveClaimStatus,
+    source: Option<&'a SourceOperation>,
+    submissions: u64,
+}
+
+fn selected<'a>(state: &'a LifecycleSnapshot, pool: &str, job: &str) -> Result<Selected<'a>> {
+    let pool = *index(&state.pools, |p| &p.id)?
+        .get(pool)
+        .context("restart pool missing")?;
+    let job = *index(&state.funding_jobs, |j| &j.id)?
+        .get(job)
+        .context("restart funding job missing")?;
     ensure!(
-        state["schema_version"] == 2,
-        "unsupported lifecycle evidence version"
-    );
-    let pools = indexed(state, "pools")?;
-    let jobs = indexed(state, "funding_jobs")?;
-    let selected_pool = *pools.get(pool).context("restart pool missing")?;
-    let selected_job = *jobs.get(job).context("restart funding job missing")?;
-    ensure!(
-        selected_job["pool_id"] == pool,
+        job.pool_id == pool.id,
         "restart job belongs to another pool"
     );
-    let wallets = indexed(selected_pool, "addresses")?;
+    let status = job.status()?;
+    let wallets = index(&pool.addresses, |w| &w.id)?;
     let wallet = wallets
-        .get(
-            selected_job["wallet_id"]
-                .as_str()
-                .context("restart wallet ID missing")?,
-        )
+        .get(job.wallet_id.as_str())
         .context("restart funding wallet missing")?;
     ensure!(
-        wallet["address"] == selected_job["recipient"]
-            && wallet["target"] == selected_job["target"],
+        wallet.address == job.recipient && wallet.target == job.target,
         "restart funding wallet binding differs"
     );
     ensure!(
-        (wallet["role"] == "READY" && wallet["destination_recorded"] == true)
-            || (wallet["role"] == "ALLOCATED" && pending(selected_job)),
+        (wallet.role == "READY" && wallet.destination_recorded) || wallet.role == "ALLOCATED",
         "restart destination readiness differs"
     );
-    let claim = selected_pool["reserve_claims"]
-        .as_array()
-        .context("restart reserve claims missing")?
-        .iter()
-        .find(|claim| claim["wallet_id"] == wallet["id"])
+    let claims = super::claims(pool)?;
+    let mut matching = claims
+        .values()
+        .filter(|c| c.wallet_id.as_deref() == Some(&wallet.id));
+    let claim = *matching
+        .next()
         .context("restart replacement claim missing")?;
     ensure!(
-        matches!(claim["slot"].as_str(), Some("small" | "large"))
-            && claim["generation"].as_u64().is_some(),
-        "restart claim identity missing"
-    );
-    ensure!(
-        claim["enabled"] == true
-            && (wallet["role"] != "READY" || claim["destination_ready"] == true),
+        matching.next().is_none()
+            && claim.enabled
+            && (wallet.role != "READY" || claim.destination_ready),
         "restart claim not ready"
     );
-    Ok((selected_pool, selected_job, claim))
-}
-
-fn source<'a>(state: &'a Value, job: &Value) -> Result<Option<&'a Value>> {
-    let id = job["operation_id"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .context("restart operation ID missing")?;
-    let mut seen = std::collections::BTreeSet::new();
-    let mut found = None;
-    for operation in state["source_operations"]
-        .as_array()
-        .context("restart source operations missing")?
-    {
-        let operation_id = operation["operation_id"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .context("restart source operation identity missing")?;
-        ensure!(
-            seen.insert(operation_id),
-            "duplicate restart source operation"
-        );
-        if operation_id == id {
-            found = Some(operation);
-        }
-    }
-    let needs_source = if job.get("complete").is_some() {
-        job["complete"] == true
-            || job["source_status"]
-                .as_str()
-                .is_some_and(|status| status != "PREPARING")
-    } else {
-        matches!(
-            job["phase"].as_str(),
-            Some("PREPARED" | "DEPOSIT_PENDING" | "SWAPPING" | "VERIFYING_CREDIT" | "COMPLETE")
-        )
-    };
-    if needs_source {
-        ensure!(
-            found.is_some(),
-            "restart prepared job lacks source operation"
-        );
-    }
-    if job["complete"] == true || job["phase"] == "COMPLETE" {
-        ensure!(
-            found.is_some_and(|o| o["submission"] == "CONFIRMED"),
-            "restart completed refill lacks source confirmation"
-        );
-    }
-    Ok(found)
-}
-
-fn attempts(operation: Option<&Value>) -> Result<u64> {
-    let Some(operation) = operation else {
-        return Ok(0);
-    };
-    let attempts = operation["attempts"]
-        .as_u64()
-        .context("restart submission count missing")?;
+    ensure!(!job.operation_id.is_empty(), "restart operation ID missing");
+    let ops = index(&state.source_operations, |o| &o.operation_id)?;
+    let source = ops.get(job.operation_id.as_str()).copied();
+    // Preparation precedes the creation of a treasury operation. Once
+    // present, both projections describe the same submission in this read.
     ensure!(
-        attempts <= 1,
-        "restart observed duplicate source submission"
+        job.source_status.as_deref().filter(|s| *s != "PREPARING")
+            == source.map(|op| op.submission.as_str()),
+        "restart job and source operation disagree"
     );
     ensure!(
+        !job.complete || source.is_some_and(|o| o.submission == "CONFIRMED"),
+        "restart completed refill lacks source confirmation"
+    );
+    let submissions = attempts(source)?;
+    Ok(Selected {
+        status,
+        state,
+        pool,
+        job,
+        claim,
+        source,
+        submissions,
+    })
+}
+fn attempts(source: Option<&SourceOperation>) -> Result<u64> {
+    let Some(op) = source else { return Ok(0) };
+    ensure!(
         matches!(
-            (operation["submission"].as_str(), attempts),
-            (Some("PREPARED"), 0)
+            (op.submission.as_str(), op.attempts),
+            ("PREPARED", 0)
+                | ("EXPIRED", 0 | 1)
                 | (
-                    Some("BROADCAST_REQUESTED" | "BROADCAST" | "UNKNOWN" | "CONFIRMED"),
+                    "BROADCAST_REQUESTED" | "BROADCAST" | "UNKNOWN" | "CONFIRMED",
                     1
                 )
         ),
         "restart source submission state/count disagree"
     );
-    Ok(attempts)
+    Ok(op.attempts.try_into()?)
 }
 
-/// False means this exact checkpoint was not observed. Never manufacture a hit
-/// from a later COMPLETE state, even if the operation must have passed through it.
-pub fn observed(state: &Value, pool: &str, job: &str, checkpoint: Checkpoint) -> Result<bool> {
-    let (_, job, _) = selected(state, pool, job)?;
-    let operation = source(state, job)?;
-    let submissions = attempts(operation)?;
+fn reached(s: &Selected<'_>, checkpoint: Checkpoint) -> bool {
+    if is_missed(&s.status, checkpoint) {
+        return false;
+    }
     match checkpoint {
-        Checkpoint::QueuedRefill => Ok(if job.get("complete").is_some() {
-            job["complete"] == false
-                && job["quoted"] != true
-                && job["source_status"].is_null()
-                && operation.is_none()
-        } else {
-            job["phase"] == "ALLOCATED" && operation.is_none()
-        }),
-        Checkpoint::SubmittedDeposit => Ok(if job.get("complete").is_some() {
-            job["complete"] == false
-                && matches!(
-                    job["source_status"].as_str(),
-                    Some("BROADCAST" | "CONFIRMED")
-                )
-                && job["provider_outcome"].is_null()
-                && job["credit_recorded"] != true
-                && submissions == 1
-                && operation.is_some_and(|o| {
-                    matches!(o["submission"].as_str(), Some("BROADCAST" | "CONFIRMED"))
-                })
-        } else {
-            job["phase"] == "DEPOSIT_PENDING"
-                && submissions == 1
-                && operation.is_some_and(|o| {
-                    matches!(o["submission"].as_str(), Some("BROADCAST" | "CONFIRMED"))
-                })
-        }),
+        Checkpoint::QueuedRefill => true,
+        Checkpoint::SubmittedDeposit => matches!(
+            s.status.source_status.as_deref(),
+            Some("BROADCAST" | "CONFIRMED")
+        ),
     }
 }
-
-fn unchanged(before: &Value, after: &Value, pool: &str, job: &str) -> Result<()> {
+pub fn observed(state: &Value, pool: &str, job: &str, checkpoint: Checkpoint) -> Result<bool> {
+    Ok(reached(
+        &selected(&snapshot(state)?, pool, job)?,
+        checkpoint,
+    ))
+}
+fn bindings<'a>(
+    s: &Selected<'a>,
+) -> std::collections::BTreeMap<&'a str, (&'a str, &'a str, &'a str)> {
+    s.state
+        .funding_jobs
+        .iter()
+        .filter(|j| j.pool_id == s.pool.id)
+        .map(|j| {
+            (
+                j.id.as_str(),
+                (
+                    j.wallet_id.as_str(),
+                    j.recipient.as_str(),
+                    j.operation_id.as_str(),
+                ),
+            )
+        })
+        .collect()
+}
+fn unchanged(old: &Selected<'_>, new: &Selected<'_>) -> Result<()> {
     ensure!(
-        before["treasury_id"]
-            .as_str()
-            .is_some_and(|s| !s.is_empty())
-            && before["treasury_id"] == after["treasury_id"],
+        old.state.treasury_id == new.state.treasury_id,
         "restart treasury changed"
     );
-    let (old_pool, old_job, old_claim) = selected(before, pool, job)?;
-    let (new_pool, new_job, new_claim) = selected(after, pool, job)?;
-    for field in ["slot", "generation", "wallet_id"] {
-        ensure!(
-            old_claim[field] == new_claim[field],
-            "restart changed the replacement reserve claim"
-        );
-    }
-    let old_jobs = indexed(before, "funding_jobs")?;
-    let new_jobs = indexed(after, "funding_jobs")?;
-    let bindings = |jobs: &std::collections::BTreeMap<&str, &Value>| {
-        jobs.iter()
-            .filter(|(_, value)| value["pool_id"] == pool)
-            .map(|(id, value)| {
-                (
-                    (*id).to_owned(),
-                    (
-                        value["wallet_id"].clone(),
-                        value["recipient"].clone(),
-                        value["operation_id"].clone(),
-                    ),
-                )
-            })
-            .collect::<std::collections::BTreeMap<_, _>>()
-    };
     ensure!(
-        bindings(&old_jobs) == bindings(&new_jobs),
+        old.claim.slot == new.claim.slot
+            && old.claim.generation == new.claim.generation
+            && old.claim.wallet_id == new.claim.wallet_id,
+        "restart changed the replacement reserve claim"
+    );
+    ensure!(
+        bindings(old) == bindings(new) && !old.job.recipient.is_empty(),
         "restart changed the pool's funding jobs"
     );
     ensure!(
-        old_pool["name"].is_string()
-            && old_pool["name"] == new_pool["name"]
-            && old_pool["generation"].as_u64().is_some()
-            && old_pool["generation"] == new_pool["generation"],
+        old.pool.name == new.pool.name && old.pool.generation == new.pool.generation,
         "restart pool identity/generation changed"
     );
-    for field in ["pool_id", "wallet_id", "recipient", "operation_id"] {
-        ensure!(
-            old_job[field].as_str().is_some_and(|s| !s.is_empty())
-                && old_job[field] == new_job[field],
-            "restart funding binding/operation changed"
-        );
-    }
-    let old_wallets = indexed(old_pool, "addresses")?;
-    let new_wallets = indexed(new_pool, "addresses")?;
-    let previous = source(before, old_job)?;
+    check_wallets(old, new)?;
     ensure!(
-        old_wallets.len() == new_wallets.len(),
-        "restart allocated or removed wallets"
-    );
-    for (id, old) in old_wallets {
-        let new = new_wallets.get(id).context("restart lost a wallet")?;
-        ensure!(
-            old["address"].is_string() && old["address"] == new["address"],
-            "restart changed a wallet address"
-        );
-        if old["id"] == old_job["wallet_id"] {
-            let old_target: alloy_primitives::U256 = old["target"]
-                .as_str()
-                .context("old target missing")?
-                .parse()?;
-            let new_target: alloy_primitives::U256 = new["target"]
-                .as_str()
-                .context("new target missing")?
-                .parse()?;
-            ensure!(
-                old_target > alloy_primitives::U256::ZERO && new_target >= old_target,
-                "restart decreased the replacement funding target"
-            );
-            ensure!(
-                previous.is_none() || old_target == new_target,
-                "restart changed an already prepared funding target"
-            );
-            ensure!(
-                old["role"] == new["role"]
-                    || (old["role"] == "ALLOCATED" && new["role"] == "READY"),
-                "restart regressed replacement readiness"
-            );
-        } else {
-            ensure!(
-                old["role"] == new["role"] && old["target"] == new["target"],
-                "restart changed an existing wallet role/target"
-            );
-        }
-    }
-    let current = source(after, new_job)?;
-    ensure!(
-        previous.is_none() || current.is_some(),
+        old.source.is_none() || new.source.is_some(),
         "restart lost prepared source operation"
     );
     ensure!(
-        attempts(current)? >= attempts(previous)?,
+        new.submissions >= old.submissions,
         "restart submission count regressed"
     );
-    for operation in [previous, current].into_iter().flatten() {
-        let _: crate::rotation::transaction::TransactionFacts =
-            serde_json::from_value(operation["facts"].clone())
-                .context("restart transaction facts missing or malformed")?;
+    for op in [old.source, new.source].into_iter().flatten() {
         ensure!(
-            operation["prepared_record_sha256"]
-                .as_str()
-                .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())),
+            op.submission != "EXPIRED",
+            "restart source operation expired"
+        );
+        ensure!(
+            op.prepared_record_sha256.len() == 64
+                && op
+                    .prepared_record_sha256
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit()),
             "restart prepared record digest missing or malformed"
         );
     }
-    if let Some(previous) = previous {
-        let current = current.context("restart lost prepared record")?;
+    if let (Some(before), Some(after)) = (old.source, new.source) {
         ensure!(
-            previous["facts"] == current["facts"]
-                && previous["prepared_record_sha256"] == current["prepared_record_sha256"],
+            before.facts == after.facts
+                && before.prepared_record_sha256 == after.prepared_record_sha256,
             "restart changed prepared transaction identity"
         );
-    }
-    if previous.is_some_and(|o| o["submission"] == "CONFIRMED") {
         ensure!(
-            current.is_some_and(|o| o["submission"] == "CONFIRMED"),
+            before.submission != "CONFIRMED" || after.submission == "CONFIRMED",
             "restart lost source confirmation"
         );
     }
     Ok(())
 }
-
-/// Normal graceful draining may finish preparation, submit once or complete the
-/// refill. Compare all three observations without insisting that background work
-/// freezes when shutdown is requested. Authentication and process evidence belong
-/// to the caller; these snapshots alone never qualify a restart.
+fn check_wallets(before: &Selected<'_>, after: &Selected<'_>) -> Result<()> {
+    let wallets = index(&after.pool.addresses, |w| &w.id)?;
+    ensure!(
+        wallets.len() == before.pool.addresses.len(),
+        "restart allocated or removed wallets"
+    );
+    for old in &before.pool.addresses {
+        let new = wallets
+            .get(old.id.as_str())
+            .context("restart lost a wallet")?;
+        ensure!(
+            old.address == new.address,
+            "restart changed a wallet address"
+        );
+        if old.id != before.job.wallet_id {
+            ensure!(
+                old.role == new.role && old.target == new.target,
+                "restart changed an existing wallet role/target"
+            );
+            continue;
+        }
+        let a = old.target.parse::<alloy_primitives::U256>()?;
+        let b = new.target.parse::<alloy_primitives::U256>()?;
+        ensure!(
+            a > alloy_primitives::U256::ZERO && b >= a,
+            "restart decreased the replacement funding target"
+        );
+        ensure!(
+            before.source.is_none() || a == b,
+            "restart changed an already prepared funding target"
+        );
+        ensure!(
+            (old.role == "READY" || before.status.is_pending())
+                && (new.role == "READY" || after.status.is_pending()),
+            "restart destination readiness differs"
+        );
+        ensure!(
+            old.role == new.role || (old.role == "ALLOCATED" && new.role == "READY"),
+            "restart regressed replacement readiness"
+        );
+    }
+    Ok(())
+}
 pub fn continuity(
     observed_state: &Value,
     drained: &Value,
@@ -317,41 +258,50 @@ pub fn continuity(
     job: &str,
     checkpoint: Checkpoint,
 ) -> Result<Value> {
+    let states = [
+        snapshot(observed_state)?,
+        snapshot(drained)?,
+        snapshot(reopened)?,
+    ];
+    let first = selected(&states[0], pool, job)?;
     ensure!(
-        observed(observed_state, pool, job, checkpoint)?,
+        reached(&first, checkpoint),
         "restart checkpoint not observed"
     );
-    unchanged(observed_state, drained, pool, job)?;
-    unchanged(drained, reopened, pool, job)?;
-    let (_, completed, _) = selected(reopened, pool, job)?;
+    let closed = selected(&states[1], pool, job)?;
+    let last = selected(&states[2], pool, job)?;
+    unchanged(&first, &closed)?;
+    unchanged(&closed, &last)?;
     Ok(
-        json!({"pool":pool,"job":job,"operation_id":completed["operation_id"],
-        "checkpoint":match checkpoint { Checkpoint::QueuedRefill => "queued_refill", Checkpoint::SubmittedDeposit => "submitted_deposit" },
-        "submission_attempts":attempts(source(reopened, completed)?)?,
+        json!({"pool":pool,"job":job,"operation_id":last.job.operation_id,
+        "checkpoint":match checkpoint {Checkpoint::QueuedRefill=>"queued_refill",Checkpoint::SubmittedDeposit=>"submitted_deposit"},
+        "submission_attempts":last.submissions,
         "scope":"durable funding continuity only; process/session restart evidence is required separately"}),
     )
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn queued() -> Value {
-        json!({"schema_version":2,"treasury_id":"t","pools":[{"id":"p","name":"pool","generation":1,"reserve_claims":[{"slot":"small","generation":1,"wallet_id":"replacement","enabled":true,"destination_ready":false}],"addresses":[
-            {"id":"active","address":"0x01","role":"ACTIVE","target":"2000000"},
-            {"id":"replacement","address":"0x02","role":"ALLOCATED","target":"2000000"}
-        ]}],"funding_jobs":[{"id":"j","pool_id":"p","wallet_id":"replacement","recipient":"0x02",
-            "operation_id":"op","phase":"ALLOCATED","target":"2000000"}],"source_operations":[]})
+        json!({"schema_version":2,"state_schema_version":23,"treasury_id":"t","pools":[{"id":"p","name":"pool","enabled":true,"retirement_accounting":{"historical_unknown_count":0},"serving_ready":true,"inventory_ready":true,"retained_wallets":0,"retired_wallets":0,"funding_degraded":false,"generation":1,"reserve_claims":[{"slot":"small","target_atomic":"100","maximum_output_atomic":"2000000","generation":1,"wallet_id":"replacement","enabled":true,"destination_ready":false}],"addresses":[
+            {"id":"active","address":"0x01","balance_estimate_atomic":"0","low_balance":false,"destination_disputed":null,"destination_recorded":false,"role":"ACTIVE","target":"2000000"},
+            {"id":"replacement","address":"0x02","balance_estimate_atomic":"0","low_balance":false,"destination_disputed":null,"destination_recorded":false,"role":"ALLOCATED","target":"2000000"}
+        ]}],"funding_jobs":[{"id":"j","pool_id":"p","pool_name":"pool","wallet_id":"replacement","recipient":"0x02",
+            "operation_id":"op","complete":false,"quoted":false,"source_status":null,"credit_recorded":false,"provider_outcome":null,"timed_out":false,"target":"2000000"}],"source_operations":[]})
     }
     fn submitted() -> Value {
         let mut state = queued();
-        state["funding_jobs"][0]["phase"] = json!("DEPOSIT_PENDING");
+        state["funding_jobs"][0]["source_status"] = json!("BROADCAST");
+        state["funding_jobs"][0]["quoted"] = json!(true);
         state["source_operations"] = json!([{"operation_id":"op","submission":"BROADCAST","attempts":1,"facts":{"txid":"tx","expiry_height":200,"amount_zatoshis":100,"fee_zatoshis":10,"deadline":5000},"prepared_record_sha256":"ab".repeat(32)}]);
         state
     }
     fn ready() -> Value {
         let mut state = submitted();
-        state["funding_jobs"][0]["phase"] = json!("COMPLETE");
+        state["funding_jobs"][0]["complete"] = json!(true);
+        state["funding_jobs"][0]["credit_recorded"] = json!(true);
+        state["funding_jobs"][0]["source_status"] = json!("CONFIRMED");
         state["pools"][0]["addresses"][1]["role"] = json!("READY");
         state["pools"][0]["addresses"][1]["destination_recorded"] = json!(true);
         state["pools"][0]["reserve_claims"][0]["destination_ready"] = json!(true);
@@ -365,6 +315,65 @@ mod tests {
         for checkpoint in [Checkpoint::QueuedRefill, Checkpoint::SubmittedDeposit] {
             assert!(!observed(&ready(), "p", "j", checkpoint).unwrap());
             assert!(continuity(&ready(), &ready(), &ready(), "p", "j", checkpoint).is_err());
+        }
+        for (field, value, degraded) in [
+            ("provider_outcome", json!("SUCCESS"), false),
+            ("provider_outcome", json!("FAILED"), true),
+            ("provider_outcome", json!("REFUNDED"), true),
+            ("provider_outcome", json!("INCOMPLETE_DEPOSIT"), true),
+            ("credit_recorded", json!(true), false),
+            ("timed_out", json!(true), true),
+        ] {
+            let mut advanced = queued();
+            advanced["funding_jobs"][0][field] = value;
+            assert!(!observed(&advanced, "p", "j", Checkpoint::QueuedRefill).unwrap());
+            if degraded {
+                assert!(
+                    continuity(
+                        &queued(),
+                        &advanced,
+                        &advanced,
+                        "p",
+                        "j",
+                        Checkpoint::QueuedRefill
+                    )
+                    .is_err(),
+                    "{field}"
+                );
+            }
+        }
+        for attempts in [0, 1] {
+            let mut expired = submitted();
+            expired["funding_jobs"][0]["source_status"] = json!("EXPIRED");
+            expired["source_operations"][0]["submission"] = json!("EXPIRED");
+            expired["source_operations"][0]["attempts"] = json!(attempts);
+            assert!(!observed(&expired, "p", "j", Checkpoint::SubmittedDeposit).unwrap());
+            assert!(
+                continuity(
+                    &submitted(),
+                    &expired,
+                    &expired,
+                    "p",
+                    "j",
+                    Checkpoint::SubmittedDeposit
+                )
+                .is_err()
+            );
+            let mut ready_expired = expired;
+            ready_expired["pools"][0]["addresses"][1]["role"] = json!("READY");
+            ready_expired["pools"][0]["addresses"][1]["destination_recorded"] = json!(true);
+            ready_expired["pools"][0]["reserve_claims"][0]["destination_ready"] = json!(true);
+            assert!(
+                continuity(
+                    &submitted(),
+                    &ready_expired,
+                    &ready_expired,
+                    "p",
+                    "j",
+                    Checkpoint::SubmittedDeposit
+                )
+                .is_err()
+            );
         }
         let mut unsupported = queued();
         unsupported["schema_version"] = Value::Null;
@@ -392,12 +401,73 @@ mod tests {
         let mut missing = ready();
         missing["pools"][0]["reserve_claims"] = json!([]);
         assert!(observed(&missing, "p", "j", Checkpoint::SubmittedDeposit).is_err());
-        let mut ambiguous = submitted();
-        ambiguous["source_operations"][0]["submission"] = json!("UNKNOWN");
-        assert!(!observed(&ambiguous, "p", "j", Checkpoint::SubmittedDeposit).unwrap());
-        ambiguous["source_operations"][0]["submission"] = json!("BROADCAST_REQUESTED");
-        assert!(!observed(&ambiguous, "p", "j", Checkpoint::SubmittedDeposit).unwrap());
+        for status in ["UNKNOWN", "BROADCAST_REQUESTED"] {
+            let mut ambiguous = submitted();
+            ambiguous["source_operations"][0]["submission"] = json!(status);
+            assert!(observed(&ambiguous, "p", "j", Checkpoint::SubmittedDeposit).is_err());
+            ambiguous["funding_jobs"][0]["source_status"] = json!(status);
+            assert!(!observed(&ambiguous, "p", "j", Checkpoint::SubmittedDeposit).unwrap());
+        }
     }
+    #[test]
+    fn each_restart_snapshot_binds_the_job_to_its_own_source() {
+        let checkpoint = Checkpoint::SubmittedDeposit;
+        let valid = submitted();
+        for status in [Value::Null, json!("PREPARING"), json!("CONFIRMED")] {
+            let mut conflict = valid.clone();
+            conflict["funding_jobs"][0]["source_status"] = status;
+            assert!(continuity(&valid, &conflict, &valid, "p", "j", checkpoint).is_err());
+            assert!(continuity(&valid, &valid, &conflict, "p", "j", checkpoint).is_err());
+            assert!(observed(&conflict, "p", "j", checkpoint).is_err());
+        }
+        let mut preparing = queued();
+        preparing["funding_jobs"][0]["source_status"] = json!("PREPARING");
+        preparing["funding_jobs"][0]["quoted"] = json!(true);
+        continuity(
+            &queued(),
+            &preparing,
+            &valid,
+            "p",
+            "j",
+            Checkpoint::QueuedRefill,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn restart_requires_current_fields_even_after_credit() {
+        for field in [
+            "complete",
+            "timed_out",
+            "quoted",
+            "credit_recorded",
+            "source_status",
+            "provider_outcome",
+        ] {
+            let mut drained = ready();
+            let job = &mut drained["funding_jobs"][0];
+            job.as_object_mut().unwrap().remove(field);
+            job["phase"] = json!("COMPLETE");
+            assert!(
+                continuity(
+                    &submitted(),
+                    &drained,
+                    &drained,
+                    "p",
+                    "j",
+                    Checkpoint::SubmittedDeposit
+                )
+                .is_err(),
+                "{field}"
+            );
+            let mut pending = queued();
+            let job = &mut pending["funding_jobs"][0];
+            job.as_object_mut().unwrap().remove(field);
+            assert!(missed(job, Checkpoint::QueuedRefill));
+            assert!(parse_job(job).is_err());
+        }
+    }
+
     #[test]
     fn graceful_drain_may_advance_but_preserves_one_operation_and_submission() {
         let proof = continuity(
@@ -424,11 +494,11 @@ mod tests {
         // reserve settings. Destination readiness may advance during the drain.
         let mut observed = queued();
         observed["pools"][0]["reserve_claims"].as_array_mut().unwrap().push(
-            json!({"slot":"large","generation":0,"wallet_id":null,"enabled":false,"destination_ready":false})
+            json!({"slot":"large","target_atomic":"100","maximum_output_atomic":"2000000","generation":0,"wallet_id":null,"enabled":false,"destination_ready":false})
         );
         let mut progressed = ready();
         progressed["pools"][0]["reserve_claims"].as_array_mut().unwrap().push(
-            json!({"slot":"large","generation":0,"wallet_id":null,"enabled":true,"destination_ready":false})
+            json!({"slot":"large","target_atomic":"100","maximum_output_atomic":"2000000","generation":0,"wallet_id":null,"enabled":true,"destination_ready":false})
         );
         continuity(
             &observed,
@@ -546,6 +616,19 @@ mod tests {
                 "{pointer}"
             );
         }
+        let mut unknown = submitted();
+        unknown["source_operations"][0]["facts"]["other"] = json!(1);
+        assert!(
+            continuity(
+                &submitted(),
+                &submitted(),
+                &unknown,
+                "p",
+                "j",
+                Checkpoint::SubmittedDeposit
+            )
+            .is_err()
+        );
         let mut duplicate = submitted();
         let operation = duplicate["source_operations"][0].clone();
         duplicate["source_operations"]

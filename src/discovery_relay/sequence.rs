@@ -169,8 +169,25 @@ pub(super) enum Decision {
     Terminal(&'static str),
 }
 
+async fn frozen_relay_file(path: &Path) -> Result<Vec<u8>> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("missing frozen relay filename")?;
+    crate::qualification::read_frozen(path, name, crate::deployment::QUALIFICATION_SNAPSHOT_BYTES)
+        .await
+}
+
 async fn load_provider(provider: &Path) -> Result<(Config, Format, Vec<u8>)> {
-    let cfg = crate::config::load(provider).await?.settings;
+    let cfg = if crate::qualification::active() {
+        let bytes = frozen_relay_file(provider).await?;
+        // The saved settings are complete. Never resolve another extends path.
+        let cfg = crate::config_io::parse_toml(std::str::from_utf8(&bytes)?)?;
+        crate::config::validate(&cfg)?;
+        cfg
+    } else {
+        crate::config::load(provider).await?.settings
+    };
     let format = cfg
         .relay_format
         .as_deref()
@@ -180,7 +197,11 @@ async fn load_provider(provider: &Path) -> Result<(Config, Format, Vec<u8>)> {
         !cfg.spec.starts_with("https://") && !cfg.spec.starts_with("http://"),
         "discovery relay requires a local bootstrap catalog"
     );
-    let bytes = tokio::fs::read(&cfg.spec).await?;
+    let bytes = if crate::qualification::active() {
+        frozen_relay_file(Path::new(&cfg.spec)).await?
+    } else {
+        tokio::fs::read(&cfg.spec).await?
+    };
     let document = crate::catalog::parse_document(&bytes)?;
     local_references(&document)?;
     let tools = crate::catalog::build_tools(&cfg, &document, "relay")?;

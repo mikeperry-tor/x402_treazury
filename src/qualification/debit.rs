@@ -4,13 +4,13 @@ use crate::rotation::{
     base::{BaseRpc, TransferExpectation, TransferProof},
     store::StoreHandle,
 };
-use rusqlite::OptionalExtension;
+use std::collections::BTreeMap;
 
 pub async fn reconcile_debit(base: &BaseRpc, store: &StoreHandle, pool: &str) -> Result<()> {
-    let Some(guard) = ACTIVE.get().filter(|g| g.managed).cloned() else {
+    let Some(guard) = active_guard().filter(|g| g.managed).cloned() else {
         return Ok(());
     };
-    let binding = guard.binding.clone();
+    let binding = guard.clone();
     let pool = pool.to_owned();
     let candidate = tokio::task::spawn_blocking(move || candidate(&binding, &pool))
         .await?
@@ -19,14 +19,14 @@ pub async fn reconcile_debit(base: &BaseRpc, store: &StoreHandle, pool: &str) ->
         return Ok(());
     };
     let snapshot = store.call(|s| s.qualification_state()).await?;
-    let binding = guard.binding.clone();
+    let binding = guard.clone();
     let (candidate, expected) = tokio::task::spawn_blocking(move || {
         let expected = checked_expectation(&binding, &candidate, &snapshot)?;
         Ok::<_, anyhow::Error>((candidate, expected))
     })
     .await??;
     let result = base.verify_transfer(&expected).await;
-    let binding = guard.binding.clone();
+    let binding = guard.clone();
     tokio::task::spawn_blocking(move || record(&binding, &candidate, Check::Transfer(result)))
         .await??;
     Ok(())
@@ -42,39 +42,73 @@ struct Candidate {
     payment: Value,
     receipt: Value,
 }
-fn candidate(binding: &Binding, pool: &str) -> Result<Option<Candidate>> {
-    let db = connection(binding)?;
+fn candidate(guard: &Guard, pool: &str) -> Result<Option<Candidate>> {
+    let mut db = guard.database()?;
+    let binding = &guard.binding;
     // One receipt per reconciliation pass. Oldest checked goes last, so a missing
     // receipt cannot indefinitely starve later payments in the same pool.
-    // Registry events mix JSON observations and plain-text preparation markers.
-    // SQLite can reorder predicates and simplify kind-based CASE expressions.
-    // Guard extraction with json_valid itself, but explicitly refuse malformed
-    // observations of relevant kinds so the guard cannot silently discard them.
-    let malformed: i64 = db.query_row(
-        "SELECT COUNT(*) FROM events WHERE run=?1 AND kind IN
-        ('application_payment','application_receipt','application_debit_verified','application_debit_check')
-        AND NOT json_valid(detail)", [&binding.run], |r| r.get(0))?;
-    ensure!(
-        malformed == 0,
-        "malformed structured payment observation; debit verification refused"
-    );
-    let query = "SELECT p.detail,r.detail FROM events p JOIN events r ON r.run=p.run
-        AND r.kind='application_receipt'
-        AND json_extract(CASE WHEN json_valid(r.detail) THEN r.detail END,'$.case')=json_extract(CASE WHEN json_valid(p.detail) THEN p.detail END,'$.case')
-        AND json_extract(CASE WHEN json_valid(r.detail) THEN r.detail END,'$.attempt_id')=json_extract(CASE WHEN json_valid(p.detail) THEN p.detail END,'$.attempt_id')
-        WHERE p.run=?1 AND p.kind='application_payment' AND json_extract(CASE WHEN json_valid(p.detail) THEN p.detail END,'$.pool')=?2
-        AND json_extract(CASE WHEN json_valid(r.detail) THEN r.detail END,'$.receipt.classification')='seller_success'
-        AND NOT EXISTS(SELECT 1 FROM events v WHERE v.run=p.run AND v.kind='application_debit_verified'
-          AND json_extract(CASE WHEN json_valid(v.detail) THEN v.detail END,'$.attempt_id')=json_extract(CASE WHEN json_valid(p.detail) THEN p.detail END,'$.attempt_id'))";
-    let count: i64 = db.query_row(
-        &format!("SELECT COUNT(*) FROM ({query})"),
-        params![binding.run, pool],
-        |r| r.get(0),
+    let tx = db.transaction()?;
+    let run = &binding.run;
+    let mut last = BTreeMap::new();
+    events::visit(
+        &tx,
+        run,
+        "application_debit_check",
+        |seq, _, e: events::ApplicationDebitCheck| {
+            last.insert(e.attempt_id, seq);
+            Ok(())
+        },
     )?;
-    ensure!(
-        count <= 10000,
-        "debit verification queue exceeds 10000 receipts"
-    );
+    let mut pending = BTreeMap::new();
+    events::visit(
+        &tx,
+        run,
+        "application_payment",
+        |seq, _, p: events::ApplicationPayment| {
+            if p.pool == pool {
+                let key = (*last.get(&p.attempt_id).unwrap_or(&0), seq);
+                ensure!(
+                    pending
+                        .insert(p.attempt_id.clone(), (key, p.case, seq))
+                        .is_none(),
+                    "duplicate payment attempt"
+                );
+            }
+            Ok(())
+        },
+    )?;
+    events::visit(
+        &tx,
+        run,
+        "application_debit_verified",
+        |_, _, e: events::ApplicationDebitCheck| {
+            pending.remove(&e.attempt_id);
+            Ok(())
+        },
+    )?;
+    let mut best = None;
+    let mut count = 0;
+    events::visit(
+        &tx,
+        run,
+        "application_receipt",
+        |seq, _, r: events::ApplicationReceipt| {
+            if let Some((key, case, payment)) = pending.get(&r.attempt_id)
+                && r.case == *case
+                && r.receipt["classification"] == "seller_success"
+            {
+                count += 1;
+                ensure!(
+                    count <= 10000,
+                    "debit verification queue exceeds 10000 receipts"
+                );
+                best = Some(best.map_or((*key, *payment, seq), |old| {
+                    std::cmp::min(old, (*key, *payment, seq))
+                }));
+            }
+            Ok(())
+        },
+    )?;
     if count > 1 {
         tracing::info!(
             pending_receipts = count,
@@ -82,14 +116,20 @@ fn candidate(binding: &Binding, pool: &str) -> Result<Option<Candidate>> {
             "qualification debit verification backlog; remaining receipts stay queued for later reconciliation passes"
         );
     }
-    let row: Option<(String,String)> = db.query_row(
-        &format!("{query} ORDER BY COALESCE((SELECT MAX(c.seq) FROM events c WHERE c.run=p.run
-          AND c.kind='application_debit_check' AND json_extract(CASE WHEN json_valid(c.detail) THEN c.detail END,'$.attempt_id')=json_extract(CASE WHEN json_valid(p.detail) THEN p.detail END,'$.attempt_id')),0),p.seq LIMIT 1"),
-        params![binding.run,pool], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
-    row.map(|(payment, receipt)| {
+    let load = |seq: i64| {
+        bounded(tx.query_row(
+            &format!(
+                "SELECT {} FROM events WHERE seq=?1",
+                document_column("detail")
+            ),
+            [seq],
+            |r| row_document(r, 0),
+        )?)
+    };
+    best.map(|(_, payment, receipt)| {
         Ok(Candidate {
-            payment: bounded(payment)?,
-            receipt: bounded(receipt)?,
+            payment: load(payment)?,
+            receipt: load(receipt)?,
         })
     })
     .transpose()
@@ -101,7 +141,7 @@ fn candidate(binding: &Binding, pool: &str) -> Result<Option<Candidate>> {
 pub fn receipt_expectation(
     payment: &Value,
     receipt: &Value,
-    snapshot: &Value,
+    snapshot: &state::QualificationState,
 ) -> Result<TransferExpectation> {
     for field in ["case", "attempt_id", "session"] {
         ensure!(
@@ -115,39 +155,44 @@ pub fn receipt_expectation(
             && receipt["receipt"]["network"] == "eip155:8453",
         "receipt is not a successful Base seller claim"
     );
-    let mut attempts = snapshot["payment_attempts"]
-        .as_array()
-        .context("payment snapshot missing")?
+    let attempt_id = payment["attempt_id"]
+        .as_str()
+        .context("receipt payment attempt missing")?;
+    let mut attempts = snapshot
+        .payment_attempts
         .iter()
-        .filter(|a| a["id"] == payment["attempt_id"]);
+        .filter(|a| a.id == attempt_id);
     let attempt = attempts.next().context("receipt payment attempt missing")?;
     ensure!(
         attempts.next().is_none(),
         "duplicate receipt payment attempt"
     );
-    for (field, recorded) in [
-        ("pool", "pool"),
-        ("wallet", "wallet"),
-        ("generation", "generation"),
-        ("amount", "amount"),
-        ("requirements_hash", "requirements_hash"),
-    ] {
-        ensure!(
-            !attempt[field].is_null() && attempt[field] == payment[recorded],
-            "receipt admission differs from journal: {field}"
-        );
-    }
     ensure!(
-        matches!(
-            attempt["state"].as_str(),
-            Some("POSSIBLY_SUBMITTED" | "RESOLVED")
-        ),
+        payment["pool"].as_str() == Some(attempt.pool.as_str()),
+        "receipt admission differs from journal: pool"
+    );
+    ensure!(
+        payment["wallet"].as_str() == Some(attempt.wallet.as_str()),
+        "receipt admission differs from journal: wallet"
+    );
+    ensure!(
+        payment["generation"].as_i64() == Some(attempt.generation),
+        "receipt admission differs from journal: generation"
+    );
+    ensure!(
+        payment["amount"].as_str() == Some(attempt.amount.as_str()),
+        "receipt admission differs from journal: amount"
+    );
+    ensure!(
+        attempt.requirements_hash.as_deref().is_some()
+            && payment["requirements_hash"].as_str() == attempt.requirements_hash.as_deref(),
+        "receipt admission differs from journal: requirements_hash"
+    );
+    ensure!(
+        matches!(attempt.state.as_str(), "POSSIBLY_SUBMITTED" | "RESOLVED"),
         "receipt has no journaled authorization"
     );
-    let payer = attempt["payer"]
-        .as_str()
-        .context("payer missing")?
-        .parse()?;
+    let payer = attempt.payer.as_deref().context("payer missing")?.parse()?;
     let admitted: alloy_primitives::Address = payment["address"]
         .as_str()
         .context("admitted address missing")?
@@ -160,10 +205,7 @@ pub fn receipt_expectation(
             .parse()?;
         ensure!(payer == claimed, "seller receipt names a different payer");
     }
-    let amount = attempt["amount"]
-        .as_str()
-        .context("amount missing")?
-        .parse::<alloy_primitives::U256>()?;
+    let amount = attempt.amount.parse::<alloy_primitives::U256>()?;
     ensure!(
         amount > alloy_primitives::U256::ZERO,
         "zero expected payment amount"
@@ -174,30 +216,24 @@ pub fn receipt_expectation(
             .context("receipt transaction missing")?
             .parse()?,
         payer,
-        payee: attempt["payee"]
-            .as_str()
-            .context("payee missing")?
-            .parse()?,
+        payee: attempt.payee.as_deref().context("payee missing")?.parse()?,
         amount,
-        nonce: attempt["nonce"]
-            .as_str()
-            .context("nonce missing")?
-            .parse()?,
+        nonce: attempt.nonce.as_deref().context("nonce missing")?.parse()?,
     })
 }
 // Invalid seller claims remain incomplete, but must take their turn in the same
 // durable fair queue as pending and unavailable chain observations. Persist only
 // a fixed category, never untrusted receipt or error prose.
 fn checked_expectation(
-    binding: &Binding,
+    guard: &Guard,
     candidate: &Candidate,
-    snapshot: &Value,
+    snapshot: &state::QualificationState,
 ) -> Result<TransferExpectation> {
     match receipt_expectation(&candidate.payment, &candidate.receipt, snapshot) {
         Ok(expected) => Ok(expected),
         Err(error) => {
             observation_failed("journal_validation");
-            record(binding, candidate, Check::Invalid)?;
+            record(guard, candidate, Check::Invalid)?;
             Err(error)
         }
     }
@@ -206,8 +242,9 @@ enum Check {
     Invalid,
     Transfer(Result<Option<TransferProof>>),
 }
-fn record(binding: &Binding, candidate: &Candidate, result: Check) -> Result<()> {
-    let mut db = connection(binding)?;
+fn record(guard: &Guard, candidate: &Candidate, result: Check) -> Result<()> {
+    let mut db = guard.database()?;
+    let binding = &guard.binding;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let mut event = json!({"case":candidate.payment["case"],"session":candidate.payment["session"],
         "attempt_id":candidate.payment["attempt_id"]});
@@ -236,8 +273,11 @@ fn record(binding: &Binding, candidate: &Candidate, result: Check) -> Result<()>
         params![binding.run, event.to_string(), now()?],
     )?;
     if let Some(proof) = proof {
-        let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE run=?1 AND kind='application_debit_verified' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.attempt_id')=?2)",
-            params![binding.run,event["attempt_id"].as_str()], |r|r.get(0))?;
+        let exists = events::debit_verified(
+            &tx,
+            &binding.run,
+            event["attempt_id"].as_str().context("missing attempt")?,
+        )?;
         if !exists {
             event["proof"] = serde_json::to_value(proof)?;
             tx.execute("INSERT INTO events(run,kind,detail,at) VALUES(?1,'application_debit_verified',?2,?3)",
@@ -251,9 +291,42 @@ fn record(binding: &Binding, candidate: &Candidate, result: Check) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn add(db: &Connection, id: &str, session: &str) -> Value {
+    fn snapshot_with_attempts(attempts: Vec<state::PaymentAttempt>) -> state::QualificationState {
+        state::QualificationState {
+            wallet_observations: Vec::new(),
+            lifecycle: state::LifecycleSnapshot {
+                schema_version: 2,
+                state_schema_version: 23,
+                treasury_id: "treasury".into(),
+                pools: Vec::new(),
+                funding_jobs: Vec::new(),
+                source_operations: Vec::new(),
+                reserve_releases: Vec::new(),
+            },
+            treasury_status: crate::rotation::store::Status {
+                schema_version: 2,
+                state_schema_version: 23,
+                treasury_id: "treasury".into(),
+                birthday: 0,
+                snapshot_revision: 1,
+                pools: Vec::new(),
+                sync: None,
+                outgoing_pending: false,
+                sync_complete: false,
+                treasury_operations: Vec::new(),
+                funding_jobs: Vec::new(),
+                reserve_releases: Vec::new(),
+            },
+            payment_attempts: attempts,
+            payment_resolutions: Vec::new(),
+            source_preparations: Vec::new(),
+            pending_source_operations: Vec::new(),
+            unprepared_archives: Vec::new(),
+        }
+    }
+    fn add(db: &Connection, id: &str, session: &str) -> state::PaymentAttempt {
         let payment = json!({"case":id,"attempt_id":id,"session":session,"pool":"pool","wallet":"w","generation":0,
-            "amount":"7","address":format!("0x{:040x}",1),"requirements_hash":"requirements"});
+            "amount":"7","address":format!("0x{:040x}",1),"requirements_hash":"requirements","pool_name":"pool","stage":"signed_admission_pending","admitted_micros":1,"admission_evidence_version":2,"ownership_evidence_version":1,"payer_role":"ACTIVE","reserve_slot":null,"claim_generation":null,"balance_evidence":{"schema_version":3,"estimate_atomic":null},"lifecycle":{"available":false,"reason":"status_observation_unavailable"}});
         let receipt = json!({"case":id,"attempt_id":id,"session":session,
             "receipt":{"classification":"seller_success","network":"eip155:8453","transaction":format!("0x{:064x}",2)}});
         for (kind, event) in [
@@ -266,16 +339,28 @@ mod tests {
             )
             .unwrap();
         }
-        json!({"id":id,"pool":"pool","wallet":"w","generation":0,"amount":"7","requirements_hash":"requirements",
-            "state":"POSSIBLY_SUBMITTED","payer":format!("0x{:040x}",1),"payee":format!("0x{:040x}",3),"nonce":format!("0x{:064x}",4)})
+        state::PaymentAttempt {
+            id: id.into(),
+            pool: "pool".into(),
+            wallet: "w".into(),
+            generation: 0,
+            amount: "7".into(),
+            requirements_hash: Some("requirements".into()),
+            state: "POSSIBLY_SUBMITTED".into(),
+            payer: Some(format!("0x{:040x}", 1)),
+            payee: Some(format!("0x{:040x}", 3)),
+            nonce: Some(format!("0x{:064x}", 4)),
+            valid_after: None,
+            valid_before: None,
+        }
     }
     #[test]
     fn detached_receipt_observation_requires_complete_unique_correlation() {
         let (_dir, guard, db) = super::super::tests::fixture();
         let attempt = add(&db, "first", &guard.binding.session);
-        let selected = candidate(&guard.binding, "pool").unwrap().unwrap();
-        let snapshot = json!({"payment_attempts":[attempt.clone()]});
-        let check = |payment: &Value, receipt: &Value, state: &Value| {
+        let selected = candidate(&guard, "pool").unwrap().unwrap();
+        let snapshot = snapshot_with_attempts(vec![attempt.clone()]);
+        let check = |payment: &Value, receipt: &Value, state: &state::QualificationState| {
             receipt_expectation(payment, receipt, state)
         };
         check(&selected.payment, &selected.receipt, &snapshot).unwrap();
@@ -308,7 +393,7 @@ mod tests {
                 "{field}"
             );
         }
-        let duplicate = json!({"payment_attempts":[attempt.clone(),attempt]});
+        let duplicate = snapshot_with_attempts(vec![attempt.clone(), attempt]);
         assert!(check(&selected.payment, &selected.receipt, &duplicate).is_err());
         for field in [
             "pool",
@@ -319,10 +404,9 @@ mod tests {
         ] {
             let mut state = snapshot.clone();
             let mut payment = selected.payment.clone();
-            state["payment_attempts"][0]
-                .as_object_mut()
-                .unwrap()
-                .remove(field);
+            if field == "requirements_hash" {
+                state.payment_attempts[0].requirements_hash = None;
+            }
             payment.as_object_mut().unwrap().remove(field);
             assert!(
                 check(&payment, &selected.receipt, &state).is_err(),
@@ -330,13 +414,13 @@ mod tests {
             );
         }
         let mut state = snapshot.clone();
-        state["payment_attempts"][0]["state"] = json!("ADMITTED");
+        state.payment_attempts[0].state = "ADMITTED".into();
         assert!(check(&selected.payment, &selected.receipt, &state).is_err());
-        state["payment_attempts"][0]["state"] = json!("RESOLVED");
+        state.payment_attempts[0].state = "RESOLVED".into();
         check(&selected.payment, &selected.receipt, &state).unwrap();
         let mut payment = selected.payment.clone();
         payment["amount"] = json!("0");
-        state["payment_attempts"][0]["amount"] = json!("0");
+        state.payment_attempts[0].amount = "0".into();
         assert!(check(&payment, &selected.receipt, &state).is_err());
     }
     #[test]
@@ -350,12 +434,12 @@ mod tests {
             let (_dir, guard, db) = super::super::tests::fixture();
             let first = add(&db, "first", &guard.binding.session);
             let second = add(&db, "second", &guard.binding.session);
-            let mut invalid = candidate(&guard.binding, "pool").unwrap().unwrap().receipt;
+            let mut invalid = candidate(&guard, "pool").unwrap().unwrap().receipt;
             invalid["receipt"][field] = value;
             db.execute("UPDATE events SET detail=?1 WHERE kind='application_receipt' AND json_extract(detail,'$.attempt_id')='first'", [invalid.to_string()]).unwrap();
-            let snapshot = json!({"payment_attempts":[first,second]});
-            let selected = candidate(&guard.binding, "pool").unwrap().unwrap();
-            assert!(checked_expectation(&guard.binding, &selected, &snapshot).is_err());
+            let snapshot = snapshot_with_attempts(vec![first, second]);
+            let selected = candidate(&guard, "pool").unwrap().unwrap();
+            assert!(checked_expectation(&guard, &selected, &snapshot).is_err());
             let detail: String = db
                 .query_row(
                     "SELECT detail FROM events WHERE kind='application_debit_check'",
@@ -370,12 +454,15 @@ mod tests {
                     "status":"invalid", "reason":"journal_validation"
                 })
             );
-            // Selection opens a fresh connection, so fairness survives reopening.
-            let selected = candidate(&guard.binding, "pool").unwrap().unwrap();
+            // Reopen the registry to verify that selection fairness is durable.
+            let binding = guard.binding.clone();
+            drop(guard);
+            let guard = Guard::new(binding, true).unwrap();
+            let selected = candidate(&guard, "pool").unwrap().unwrap();
             assert_eq!(selected.payment["case"], "second");
-            let expected = checked_expectation(&guard.binding, &selected, &snapshot).unwrap();
+            let expected = checked_expectation(&guard, &selected, &snapshot).unwrap();
             record(
-                &guard.binding,
+                &guard,
                 &selected,
                 Check::Transfer(Ok(Some(TransferProof {
                     transaction: expected.transaction.to_string(),
@@ -390,9 +477,9 @@ mod tests {
             .unwrap();
             let verified: String = db.query_row("SELECT json_extract(detail,'$.attempt_id') FROM events WHERE kind='application_debit_verified'", [], |r| r.get(0)).unwrap();
             assert_eq!(verified, "second");
-            let selected = candidate(&guard.binding, "pool").unwrap().unwrap();
+            let selected = candidate(&guard, "pool").unwrap().unwrap();
             assert_eq!(selected.payment["case"], "first");
-            assert!(checked_expectation(&guard.binding, &selected, &snapshot).is_err());
+            assert!(checked_expectation(&guard, &selected, &snapshot).is_err());
             let count: i64 = db
                 .query_row(
                     "SELECT COUNT(*) FROM events WHERE kind='application_debit_verified'",
@@ -406,7 +493,7 @@ mod tests {
     #[test]
     fn pending_receipts_do_not_starve_others_and_verified_records_are_idempotent() {
         let (_dir, guard, db) = super::super::tests::fixture();
-        // Production `prepared` markers contain raw digests, not JSON. Include
+        // Legacy registries include plain-text preparation markers. Include
         // unrelated malformed prose and real indexes so query planning cannot
         // accidentally hide a join-order dependency in the regression.
         db.execute_batch(
@@ -418,18 +505,18 @@ mod tests {
         .unwrap();
         let first = add(&db, "first", &guard.binding.session);
         let second = add(&db, "second", &guard.binding.session);
-        assert!(candidate(&guard.binding, "other_pool").unwrap().is_none());
-        let selected = candidate(&guard.binding, "pool").unwrap().unwrap();
+        assert!(candidate(&guard, "other_pool").unwrap().is_none());
+        let selected = candidate(&guard, "pool").unwrap().unwrap();
         assert_eq!(selected.payment["case"], "first");
-        let snapshot = json!({"payment_attempts":[first,second]});
+        let snapshot = snapshot_with_attempts(vec![first, second]);
         let expected =
             receipt_expectation(&selected.payment, &selected.receipt, &snapshot).unwrap();
         assert_eq!(expected.amount, alloy_primitives::U256::from(7));
         let mut wrong = snapshot.clone();
-        wrong["payment_attempts"][0]["amount"] = json!("8");
+        wrong.payment_attempts[0].amount = "8".into();
         assert!(receipt_expectation(&selected.payment, &selected.receipt, &wrong).is_err());
-        record(&guard.binding, &selected, Check::Transfer(Ok(None))).unwrap();
-        let selected = candidate(&guard.binding, "pool").unwrap().unwrap();
+        record(&guard, &selected, Check::Transfer(Ok(None))).unwrap();
+        let selected = candidate(&guard, "pool").unwrap().unwrap();
         assert_eq!(selected.payment["case"], "second");
         let expected =
             receipt_expectation(&selected.payment, &selected.receipt, &snapshot).unwrap();
@@ -442,13 +529,8 @@ mod tests {
             amount_atomic: "7".into(),
             nonce: expected.nonce.to_string(),
         };
-        record(
-            &guard.binding,
-            &selected,
-            Check::Transfer(Ok(Some(proof.clone()))),
-        )
-        .unwrap();
-        record(&guard.binding, &selected, Check::Transfer(Ok(Some(proof)))).unwrap();
+        record(&guard, &selected, Check::Transfer(Ok(Some(proof.clone())))).unwrap();
+        record(&guard, &selected, Check::Transfer(Ok(Some(proof)))).unwrap();
         let count: i64 = db
             .query_row(
                 "SELECT COUNT(*) FROM events WHERE kind='application_debit_verified'",
@@ -458,7 +540,7 @@ mod tests {
             .unwrap();
         assert_eq!(count, 1);
         assert_eq!(
-            candidate(&guard.binding, "pool").unwrap().unwrap().payment["case"],
+            candidate(&guard, "pool").unwrap().unwrap().payment["case"],
             "first"
         );
         db.execute(
@@ -466,6 +548,6 @@ mod tests {
             [],
         )
         .unwrap();
-        assert!(candidate(&guard.binding, "pool").is_err());
+        assert!(candidate(&guard, "pool").is_err());
     }
 }

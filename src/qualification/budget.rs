@@ -17,11 +17,12 @@ pub fn atomic(text: &str) -> Result<u64> {
 /// Funding transfers and later settlement observations do not change this total.
 pub fn used(db: &Connection, run: Option<&str>) -> Result<u64> {
     let mut total = 0_u64;
-    let mut payments = db.prepare(
-        "SELECT detail FROM events WHERE kind='application_payment' AND (?1 IS NULL OR run=?1)",
-    )?;
-    for raw in payments.query_map([run], |r| r.get::<_, String>(0))? {
-        let event: Value = serde_json::from_str(&raw?)?;
+    let mut payments = db.prepare(&format!(
+        "SELECT {} FROM events WHERE kind='application_payment' AND (?1 IS NULL OR run=?1)",
+        super::document_column("detail")
+    ))?;
+    for raw in payments.query_map([run], |r| crate::qualification::row_document(r, 0))? {
+        let event: super::archive::Charge = super::events::object(&raw?)?;
         let amount = event_amount(&event)?;
         total = total
             .checked_add(amount)
@@ -30,12 +31,8 @@ pub fn used(db: &Connection, run: Option<&str>) -> Result<u64> {
     Ok(total)
 }
 
-fn event_amount(event: &Value) -> Result<u64> {
-    event["amount"]
-        .as_str()
-        .context("payment budget amount missing")?
-        .parse()
-        .map_err(Into::into)
+fn event_amount(event: &super::archive::Charge) -> Result<u64> {
+    Ok(event.amount.parse()?)
 }
 
 /// Derived only inside the admission owner's existing IMMEDIATE transaction.
@@ -46,23 +43,45 @@ pub(crate) struct AdmissionTotals {
     registry: u64,
 }
 
-pub(crate) fn admission_totals(db: &Connection, run: &str, case: &str) -> Result<AdmissionTotals> {
+pub(crate) fn admission_totals(
+    db: &Connection,
+    run: &str,
+    case: &str,
+    cases: &[Value],
+) -> Result<AdmissionTotals> {
+    let reviewed: std::collections::BTreeSet<_> = cases
+        .iter()
+        .filter(|row| row["unsigned"] == false)
+        .filter_map(|row| row["id"].as_str())
+        .filter(|id| super::identifier(id))
+        .collect();
     let mut totals = AdmissionTotals::default();
-    let mut payments =
-        db.prepare("SELECT run=?1,detail FROM events WHERE kind='application_payment'")?;
+    let mut payments = db.prepare(&format!(
+        "SELECT run=?1,{} FROM events WHERE kind='application_payment'",
+        super::document_column("detail")
+    ))?;
     for row in payments.query_map([run], |row| {
-        Ok((row.get::<_, Option<bool>>(0)?, row.get::<_, String>(1)?))
+        Ok((
+            row.get::<_, Option<bool>>(0)?,
+            crate::qualification::row_document(row, 1)?,
+        ))
     })? {
         let (current_run, raw) = row?;
-        let event: Value =
-            serde_json::from_str(&raw).context("malformed qualification payment event")?;
-        if current_run == Some(true) && event["case"] == case {
+        let event: super::archive::Charge =
+            super::events::object(&raw).context("malformed qualification payment event")?;
+        if current_run == Some(true) {
+            anyhow::ensure!(
+                event
+                    .case
+                    .as_deref()
+                    .is_some_and(|id| reviewed.contains(id)),
+                "current payment lacks a valid case"
+            );
+        }
+        if current_run == Some(true) && event.case.as_deref() == Some(case) {
             // Preserve the case parser's ORIGINAL text domain; u64 -> U256 would
             // wrongly accept historical +1 that this parser rejects.
-            let value: U256 = event["amount"]
-                .as_str()
-                .context("recorded attempt amount missing")?
-                .parse()?;
+            let value: U256 = event.amount.parse()?;
             totals.case = totals
                 .case
                 .checked_add(value)
@@ -121,6 +140,15 @@ mod tests {
     use super::*;
     use rusqlite::params;
 
+    fn admission_totals(db: &Connection, run: &str, case: &str) -> Result<AdmissionTotals> {
+        super::admission_totals(
+            db,
+            run,
+            case,
+            &["case", "other"].map(|id| serde_json::json!({"id":id,"unsigned":false})),
+        )
+    }
+
     fn check_run(db: &Connection, run: &str) -> Result<()> {
         let raw: String = db.query_row("SELECT manifest FROM runs WHERE id=?1", [run], |row| {
             row.get(0)
@@ -151,7 +179,7 @@ mod tests {
         {
             let tx = db.transaction().unwrap();
             tx.execute(
-                "INSERT INTO events VALUES('new','application_payment','{\"amount\":\"5\"}')",
+                "INSERT INTO events VALUES('new','application_payment','{\"case\":\"case\",\"amount\":\"5\"}')",
                 [],
             )
             .unwrap();
@@ -164,7 +192,7 @@ mod tests {
         }
         assert_eq!(used(&db, None).unwrap(), 6);
         db.execute(
-            "INSERT INTO events VALUES('new','application_payment','{\"amount\":\"4\"}')",
+            "INSERT INTO events VALUES('new','application_payment','{\"case\":\"case\",\"amount\":\"4\"}')",
             [],
         )
         .unwrap();
@@ -172,7 +200,7 @@ mod tests {
         assert_eq!(used(&db, Some("new")).unwrap(), 4);
         assert_eq!(used(&db, None).unwrap(), 10);
         db.execute(
-            "INSERT INTO events VALUES('new','application_payment','{\"amount\":\"broken\"}')",
+            "INSERT INTO events VALUES('new','application_payment','{\"case\":\"case\",\"amount\":\"broken\"}')",
             [],
         )
         .unwrap();
@@ -280,6 +308,7 @@ mod tests {
     #[test]
     fn full_json_and_checked_per_event_and_total_bounds_are_preserved() {
         for detail in [
+            r#"{"amount":"2","amount":"1"}"#,
             r#"{"amount":1}"#,
             r#"{"case":"other"}"#,
             r#"{"amount":null}"#,
@@ -304,7 +333,7 @@ mod tests {
             assert_eq!(total.case, U256::from(u64::MAX));
             assert_eq!(total.run, u64::MAX);
             assert_eq!(total.registry, u64::MAX);
-            payment(&db, second_run, r#"{"amount":"1"}"#);
+            payment(&db, second_run, r#"{"case":"case","amount":"1"}"#);
             assert!(
                 admission_totals(&db, "run", "case")
                     .unwrap_err()

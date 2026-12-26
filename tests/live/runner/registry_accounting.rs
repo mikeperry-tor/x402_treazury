@@ -9,7 +9,12 @@ impl Registry {
             .parent()
             .context("registry state directory missing")?;
         let _owner = files::lock(&state.join("owner.lock"))?;
-        let snapshot = x402_treazury::rotation::store::qualification_state(state)?;
+        let snapshot = serde_json::to_value(
+            x402_treazury::rotation::store::qualification_state(
+                state,
+                x402_treazury::rotation::store::ExpectedIdentity::Unbound,
+            )?,
+        )?;
         ensure!(
             snapshot["treasury_status"]["treasury_id"] == self.manifest(run)?.treasury_id,
             "accounting treasury mismatch"

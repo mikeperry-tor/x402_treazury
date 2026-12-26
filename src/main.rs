@@ -682,7 +682,7 @@ async fn inspect_deployment_snapshot(
     parent: &mut x402_treazury::supervision::Parent,
 ) -> Result<()> {
     let (result, stages) = tokio::select! {
-        result = x402_treazury::deployment::Deployment::inspect_catalogs(path) => result,
+        result = x402_treazury::deployment::Deployment::inspect_catalogs(path, digest) => result,
         closed = parent.closed() => { closed?; anyhow::bail!("qualification supervisor closed during catalog inspection"); }
     };
     let mut snapshot = match &result {

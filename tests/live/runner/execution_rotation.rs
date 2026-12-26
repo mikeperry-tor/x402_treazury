@@ -17,10 +17,15 @@ pub(super) struct Controller {
 }
 pub(super) async fn snapshot(state: &Path) -> Result<Value> {
     let state = state.to_owned();
-    let snapshot = tokio::task::spawn_blocking(move || {
-        x402_treazury::rotation::store::qualification_state(&state)
-    })
-    .await??;
+    let snapshot = serde_json::to_value(
+        tokio::task::spawn_blocking(move || {
+            x402_treazury::rotation::store::qualification_state(
+                &state,
+                x402_treazury::rotation::store::ExpectedIdentity::Unbound,
+            )
+        })
+        .await??,
+    )?;
     Ok(snapshot["lifecycle"].clone())
 }
 fn pool<'a>(state: &'a Value, id: &str) -> Result<&'a Value> {

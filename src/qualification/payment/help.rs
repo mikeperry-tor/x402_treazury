@@ -8,6 +8,21 @@ pub enum HelpCache {
     Shared,
 }
 
+fn failed_observation(error: &anyhow::Error) -> serde_json::Value {
+    use crate::qualification::FailureCategory;
+    let failure = crate::discovery_relay::document::SharedFailure::capture(
+        error,
+        "help document unavailable",
+    );
+    let category = match failure.transport() {
+        Some("connection_timeout" | "read_inactivity") => FailureCategory::HttpTimeout,
+        Some("connection") => FailureCategory::HttpConnect,
+        _ if failure.rejection_status().is_some() => FailureCategory::HttpStatus,
+        _ => super::super::failure_category(error),
+    };
+    json!({"status":"failed","failure_category":category,"http_status":failure.status()})
+}
+
 pub async fn record(
     started: bool,
     cache: Option<HelpCache>,
@@ -18,19 +33,7 @@ pub async fn record(
     };
     let detail = match result {
         Some(Ok(text)) => json!({"status":"succeeded","bytes":text.len()}),
-        Some(Err(error)) => {
-            let status = crate::discovery_relay::document::SharedFailure::capture(
-                error,
-                "help document unavailable",
-            )
-            .status();
-            let category = if status.is_some() {
-                crate::qualification::FailureCategory::HttpStatus
-            } else {
-                super::super::failure_category(error)
-            };
-            json!({"status":"failed","failure_category":category,"http_status":status})
-        }
+        Some(Err(error)) => failed_observation(error),
         None => json!({"status":"started"}),
     };
     ensure!(
@@ -38,15 +41,12 @@ pub async fn record(
         "invalid help observation transition"
     );
     tokio::task::spawn_blocking(move || {
-        let mut db=connection(&context.guard.binding)?;
+        let mut db=context.guard.database()?;
         let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let claimed: bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE run=?1 AND kind='application_claim' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.case')=?2 AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.session')=?3)",
-            params![context.guard.binding.run,context.case,context.guard.binding.session],|r|r.get(0))?;
-        ensure!(claimed,"help observation has no application claim");
-        let count:i64=tx.query_row("SELECT COUNT(*) FROM events WHERE run=?1 AND kind='application_help' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.case')=?2",
-            params![context.guard.binding.run,context.case],|r|r.get(0))?;
+        context.require_claim(&tx)?;
+        let count=events::count(&tx,&context.guard.binding.run,"application_help",|_,e:&events::ApplicationHelp| e.case==context.claim.case)?;
         ensure!(count==if started {0} else {1},"duplicate/out-of-order help evidence; at most one start and completion per case");
-        let event=json!({"case":context.case,"session":context.guard.binding.session,"observed_micros":context.elapsed_micros(),"cache":cache,"result":detail});
+        let event=json!({"case":context.claim.case,"session":context.guard.binding.session,"observed_micros":context.elapsed_micros(),"cache":cache,"result":detail});
         tx.execute("INSERT INTO events(run,kind,detail,at) VALUES(?1,'application_help',?2,?3)",params![context.guard.binding.run,event.to_string(),now()?])?;
         tx.commit()?;Ok(())
     }).await.context("help evidence worker stopped")?
@@ -101,6 +101,21 @@ mod tests {
             .map(|r| serde_json::from_str(&r.unwrap()).unwrap())
             .collect()
     }
+    #[test]
+    fn help_body_failures_keep_response_status_separate_from_category() {
+        use crate::payment::error::{Cause, ExchangeError};
+        let mut facts =
+            ExchangeError::capture(&crate::limits::exceeded("help", "max_help_bytes", 10));
+        facts.status = Some(200);
+        let limit = failed_observation(&anyhow::Error::new(facts));
+        assert_eq!(limit["http_status"], 200);
+        assert_eq!(limit["failure_category"], "other");
+        facts.cause = Cause::Transport("read_inactivity");
+        let timeout = failed_observation(&anyhow::Error::new(facts));
+        assert_eq!(timeout["http_status"], 200);
+        assert_eq!(timeout["failure_category"], "http_timeout");
+    }
+
     #[tokio::test]
     async fn real_help_failure_is_not_cached_and_success_is_reused() {
         let requests = Arc::new(AtomicUsize::new(0));

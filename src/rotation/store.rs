@@ -182,6 +182,7 @@ pub struct ReserveClaimStatus {
     pub slot: String,
     pub enabled: bool,
     pub generation: i64,
+    #[serde(deserialize_with = "crate::qualification::state::required_nullable")]
     pub wallet_id: Option<String>,
     /// Lower nominal sizing bound for the slot; not a credited-balance promise.
     pub target_atomic: String,
@@ -223,6 +224,7 @@ pub struct AddressStatus {
     pub signed_exposure_atomic: Option<String>,
     pub financial_repair: Option<String>,
     pub destination_recorded: bool,
+    #[serde(deserialize_with = "crate::qualification::state::required_nullable")]
     pub destination_disputed: Option<String>,
     pub retirement: Option<RetirementStatus>,
     /// None means this reader has no current-process evidence, not zero capacity.

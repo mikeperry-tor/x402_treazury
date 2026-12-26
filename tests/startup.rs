@@ -252,7 +252,7 @@ async fn failed_inspection_finishes_all_independent_direct_catalogs() {
         Some(2),
         "",
     );
-    let task = tokio::spawn(async move { Deployment::inspect_catalogs(&path).await });
+    let task = tokio::spawn(async move { Deployment::inspect_catalogs(&path, None).await });
     let mut arrivals = Vec::new();
     for _ in 0..3 {
         arrivals.push(fixture.next().await);
@@ -277,7 +277,7 @@ async fn failed_inspection_aliases_share_one_failure_without_retry() {
     let mut fixture = Fixture::new(1, Some(0)).await;
     let dir = tempfile::tempdir().unwrap();
     let path = alias_config(dir.path(), &format!("https://{}", fixture.address), 3, 2);
-    let task = tokio::spawn(async move { Deployment::inspect_catalogs(&path).await });
+    let task = tokio::spawn(async move { Deployment::inspect_catalogs(&path, None).await });
     assert_eq!(fixture.next().await, 0);
     fixture.release(0);
     let (result, rows) = tokio::time::timeout(Duration::from_secs(5), task)
@@ -666,7 +666,7 @@ async fn inspection_retains_shared_http_rejection_without_retry_or_url() {
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let dir = tempfile::tempdir().unwrap();
     let path = alias_config(dir.path(), &format!("https://{address}"), 3, 2);
-    let (result, rows) = Deployment::inspect_catalogs(&path).await;
+    let (result, rows) = Deployment::inspect_catalogs(&path, None).await;
     assert!(result.is_err());
     assert_eq!(count.load(Ordering::SeqCst), 1);
     assert_eq!(rows.len(), 3);

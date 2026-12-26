@@ -1,6 +1,7 @@
 //! A bounded, redacted projection of a seller's untrusted HTTP 402 header.
 //! This observation neither selects an offer nor grants signing authority.
 use super::*;
+#[cfg(test)]
 use base64::{Engine, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
 
@@ -23,13 +24,20 @@ fn summary(headers: &reqwest::header::HeaderMap) -> Value {
         return json!({"status":"header_limit_exceeded","limit_bytes":HEADER_BYTES,"offers":[]});
     }
     let digest = alloy_primitives::hex::encode(Sha256::digest(header.as_bytes()));
-    let parsed = STANDARD
-        .decode(header.as_bytes())
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-    let Some(challenge) = parsed else {
-        return json!({"status":"malformed_header","header_sha256":digest,"offers":[]});
+    let parsed = match crate::payment::challenge::decode_header(header.as_bytes()) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            let status = if error.downcast_ref::<crate::payment::PinError>()
+                == Some(&crate::payment::PinError::AmbiguousJson)
+            {
+                "ambiguous_json"
+            } else {
+                "malformed_header"
+            };
+            return json!({"status":status,"header_sha256":digest,"offers":[]});
+        }
     };
+    let challenge = &parsed.view;
     let Some(offers) = challenge["accepts"].as_array() else {
         return json!({"status":"malformed_offers","header_sha256":digest,"offers":[]});
     };
@@ -41,7 +49,7 @@ fn summary(headers: &reqwest::header::HeaderMap) -> Value {
         );
         return json!({"status":"offer_limit_exceeded","limit_offers":OFFERS,"observed_offers":offers.len(),"header_sha256":digest,"offers":[]});
     }
-    let v1 = challenge["x402Version"] == 1;
+    let v1 = parsed.version() == Some(1);
     let rows: Vec<_> = offers
         .iter()
         .enumerate()
@@ -60,17 +68,14 @@ fn summary(headers: &reqwest::header::HeaderMap) -> Value {
             } else {
                 &offer["amount"]
             };
-            let amount = amount_field
-                .as_str()
-                .filter(|s| !s.is_empty() && s.len() <= 78 && s.bytes().all(|b| b.is_ascii_digit()))
-                .and_then(|s| U256::from_str_radix(s, 10).ok());
+            let amount = crate::payment::challenge::offer_amount(amount_field).ok();
             json!({"index":index,"base_usdc":base_usdc,
                 "scheme":match offer["scheme"].as_str() {Some("exact")=>"exact",Some("upto")=>"upto",_=>"other_or_missing"},
                 "amount_atomic":amount.map(|n|n.to_string()),
                 "above_one_cent":if base_usdc {amount.map(|n|n>U256::from(10000))} else {None}})
         })
         .collect();
-    json!({"status":"observed","version":challenge["x402Version"].as_u64(),"header_sha256":digest,"offers":rows})
+    json!({"status":"observed","version":parsed.version(),"header_sha256":digest,"offers":rows})
 }
 
 pub async fn record(headers: &reqwest::header::HeaderMap) -> Result<()> {
@@ -79,14 +84,11 @@ pub async fn record(headers: &reqwest::header::HeaderMap) -> Result<()> {
     };
     let observation = summary(headers);
     tokio::task::spawn_blocking(move || {
-        let mut db = connection(&context.guard.binding)?;
+        let mut db = context.guard.database()?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let claim: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE run=?1 AND kind='application_claim' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.case')=?2 AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.session')=?3)",
-            params![context.guard.binding.run,context.case,context.guard.binding.session], |r| r.get(0))?;
-        ensure!(claim,"challenge observation lacks application claim");
-        let count: i64 = tx.query_row("SELECT COUNT(*) FROM events WHERE run=?1 AND kind='application_challenge' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.case')=?2",
-            params![context.guard.binding.run,context.case], |r|r.get(0))?;
-        let event = json!({"case":context.case,"session":context.guard.binding.session,"ordinal":count,
+        context.require_claim(&tx)?;
+        let count=events::count(&tx,&context.guard.binding.run,"application_challenge",|_,e:&events::ApplicationChallenge| e.case==context.claim.case)?;
+        let event = json!({"case":context.claim.case,"session":context.guard.binding.session,"ordinal":count,
             "observed_micros":context.elapsed_micros(),"observation":observation});
         tx.execute("INSERT INTO events(run,kind,detail,at) VALUES(?1,'application_challenge',?2,?3)",
             params![context.guard.binding.run,event.to_string(),now()?])?;
@@ -124,6 +126,22 @@ mod tests {
         assert!(!observed.to_string().contains("private"));
     }
     #[test]
+    fn observations_compare_normalized_amounts() {
+        for (version, field, network) in [
+            (1, "maxAmountRequired", "base"),
+            (2, "amount", "eip155:8453"),
+        ] {
+            for value in [json!(10001), json!(format!("{:083}", 10001))] {
+                let h = headers(
+                    json!({"x402Version":version,"accepts":[{"network":network,"asset":crate::payment::USDC,(field):value}]}),
+                );
+                let summary = summary(&h);
+                assert_eq!(summary["offers"][0]["amount_atomic"], "10001");
+                assert_eq!(summary["offers"][0]["above_one_cent"], true);
+            }
+        }
+    }
+    #[test]
     fn unselected_prices_are_observed_without_private_metadata_or_authority() {
         let h = headers(
             json!({"x402Version":2,"resource":{"description":"private"},"extensions":{"private":true},"accepts":[
@@ -150,6 +168,13 @@ mod tests {
         let _guard = tracing::subscriber::set_default(subscriber);
         let mut h = reqwest::header::HeaderMap::new();
         assert_eq!(summary(&h)["status"], "header_absent");
+        let ambiguous = r#"{"x402Version":2,"accepts":[{"amount":"7","amount":"8"}]}"#;
+        h.insert(
+            "payment-required",
+            STANDARD.encode(ambiguous).parse().unwrap(),
+        );
+        assert_eq!(summary(&h)["status"], "ambiguous_json");
+        assert_eq!(summary(&h)["offers"], json!([]));
         h.insert("payment-required", "invalid".parse().unwrap());
         assert_eq!(summary(&h)["status"], "malformed_header");
         h.append("payment-required", "invalid".parse().unwrap());
