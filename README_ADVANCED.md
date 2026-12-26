@@ -24,8 +24,8 @@ and [portability](docs/development.md#portability) for platform support.
 
 Zcash support is always compiled in; static-wallet deployments simply omit
 `[treasury]`. Only synthetic proving and local consensus tests use opt-in Cargo
-features. Cargo downloads and Zcash proving parameters fetch directly rather
-than through Tor.
+features. Cargo downloads and build-time Zcash proving parameters fetch directly
+rather than through Tor.
 
 Both advanced examples require a running Tor SOCKS listener, because
 `x402_treazury` does not bundle or start Tor. Start Tor Browser (which listens
@@ -81,10 +81,10 @@ target/release/x402_treazury serve
 `serve` binds all listeners first, then syncs the treasury, loads catalogs, and
 funds USDC wallets in the background. The research desk funds `general` first;
 `personal`, `health`, and `financial` begin funding only after a validated API
-call hits one of their endpoints (including a free call or cache hit). API calls
-never wait for swaps: until a deferred group receives its first credit, its
-endpoints pay from `general`. Once a group has been credited, it uses its own
-wallet permanently across restarts even if its balance later runs low.
+call reaches one of their endpoints (including a free call or cache hit). API
+calls never wait for swaps: until a deferred group receives its first credit,
+its endpoints pay from `general`. Once a group has been credited, it uses its
+own wallet permanently across restarts even if its balance later runs low.
 
 Run only one `serve` process per treasury directory. Read-only wallet commands
 (`wallet status`, `wallet addresses`, `wallet notes`, and `wallet preview`)
@@ -105,9 +105,9 @@ sustained use across all four groups, relay calls, and replacements.
 
 | Group | Endpoints | Payment cap |
 | --- | --- | --- |
-| `general` | `toolbox`, `web`, `science`, `shopping`, `world` | $1.00 |
-| `personal` | `social`, `property`, `travel` | $1.00 |
-| `health` | `health` | $0.50 |
+| `general` | `toolbox`, `web`, `science`, `shopping` | $0.50 |
+| `personal` | `world`, `social`, `property`, `travel` | $1.00 |
+| `health` | `health` | $0.25 |
 | `financial` | `business`, `finance`, `security` | $1.00 |
 
 See [examples/README.md](examples/README.md) for ports and source selections.
@@ -188,8 +188,8 @@ funded; large company or grant batches can also exceed the $0.50 cap. See
 
 `max_api_payment_usdc` caps one payment challenge, not a multi-call workflow.
 Raise it on a wallet group to allow larger individual calls; the live x402
-challenge determines the actual charge. For APIs costing more than $0.50 per
-call, add a large reserve alongside the small reserve:
+challenge determines the charge. For APIs costing more than $0.50 per call, add
+a large reserve alongside the small reserve:
 
 ```toml
 # Add to a local deployment file.

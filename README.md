@@ -218,11 +218,11 @@ In addition to example deployments that provide curated tool selections,
 `x402_treazury` also supports the ability for an agent to discover and add
 arbitrary x402 providers and perform raw tool calls directly. The `provider_management_local` endpoint option allows the agent to add tools from
 the set of [bundled API providers](./providers/README.md); the `provider_management_remote` endpoint option allows the agent to add remote
-providers using the an `openapi.json` API specification URL for that provider.
+providers using an `openapi.json` API specification URL for that provider.
 
 > The bundled providers collection exists because many providers are not fully
 > compliant with the OpenAPI specification and require various forms of schema
-> and/or tool description repair; irreparably broken tools are excluded in these
+> or tool-description repair; irreparably broken tools are excluded in these
 > files. If your agent registers a remote `openapi.json` URL that matches one
 > of the bundled provider definitions, these repairs will be applied to that
 > schema automatically.
@@ -241,7 +241,7 @@ the endpoint searches with `remote_provider_directories`. Enable
 | `raw_call` | `raw_url_calls = true` | Calls a documented public HTTPS URL with `method`, `url`, and optional `query`, `headers`, and JSON `body`. |
 
 > All built-in tools are prefixed with `x402_treazury_`, to avoid tool
-> collision and/or confusion with provider APIs. The tool tables in this README
+> collision or confusion with provider APIs. The tool tables in this README
 > show names without this prefix.
 
 Agent-added tool registrations belong only to the endpoint that created them and last
