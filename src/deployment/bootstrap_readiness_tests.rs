@@ -437,7 +437,13 @@ async fn reopened_shortages_are_rechecked_for_captured_bootstrap() {
     let shortage = "treasury_insufficient_spendable_funds; previous owner";
     for job in &jobs {
         state
-            .defer_funding(&job.id, u64::MAX / 2, Some(shortage), false)
+            .record_funding_observation_health(
+                &job.id,
+                &job.operation_id,
+                u64::MAX / 2,
+                1,
+                Some(shortage),
+            )
             .unwrap();
     }
     drop(state);

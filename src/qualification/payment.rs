@@ -1075,7 +1075,7 @@ mod tests {
             format!("{error:#}").contains("qualification_authority"),
             "{error:#}"
         );
-        assert!(!error.is::<crate::payment::PossiblePayment>());
+        assert!(!crate::payment::may_have_charged(&error));
         assert_eq!(origin_calls.load(Ordering::SeqCst), 2);
         assert_eq!(
             relay_calls.load(Ordering::SeqCst),
@@ -1145,7 +1145,7 @@ mod tests {
             queued_error.is::<RetryAuthorityDenied>(),
             "{queued_error:#}"
         );
-        assert!(!queued_error.is::<crate::payment::PossiblePayment>());
+        assert!(!crate::payment::may_have_charged(&queued_error));
         client.drain().await;
         assert_eq!(
             origin_calls.load(Ordering::SeqCst),

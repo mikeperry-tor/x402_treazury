@@ -926,37 +926,38 @@ shared_header = 'Exact quote identifier'
 }
 
 #[tokio::test]
-async fn pricing_composition_replaces_legacy_and_typed_declarations_atomically() {
+async fn pricing_composition_replaces_whole_tables_and_rejects_retired_keys() {
     let dir = tempfile::tempdir().unwrap();
     let provider = dir.path().join("provider.toml");
     let source = dir.path().join("source.toml");
-    std::fs::write(&provider, "spec='local.json'\npricing_key='x-old'\n").unwrap();
-    let resolved=config::resolve(toml::from_str("extends='provider.toml'\n[pricing]\nsource='catalog'\nformat='payment-info'\nunit='call'\nusd_as_usdc=true").unwrap(),&source).await.unwrap();
-    assert!(resolved.settings.pricing_key.is_none());
+    let local = "extends='provider.toml'\n[pricing]\nsource='catalog'\nformat='payment-info'\nkey='x-other'";
+    for base in [
+        "pricing_key='x-old'",
+        "[pricing]\nsource='catalog'\nformat='x402-resources'",
+    ] {
+        std::fs::write(&provider, format!("spec='local.json'\n{base}")).unwrap();
+        assert!(
+            config::resolve(toml::from_str(local).unwrap(), &source)
+                .await
+                .is_err()
+        );
+    }
+    std::fs::write(&provider,"spec='local.json'\n[pricing]\nsource='catalog'\nformat='x402'\nunit='call'\nusd_as_usdc=true").unwrap();
+    let inherited = config::resolve(toml::from_str("extends='provider.toml'").unwrap(), &source)
+        .await
+        .unwrap();
+    assert!(inherited.settings.pricing.unwrap().usd_as_usdc);
+    let resolved = config::resolve(toml::from_str(local).unwrap(), &source)
+        .await
+        .unwrap();
     assert_eq!(
-        resolved.settings.pricing.as_ref().unwrap().catalog_key(),
-        Some("x-payment-info")
+        resolved.settings.pricing.unwrap(),
+        x402_treazury::catalog::Config::catalog_pricing("x-other").unwrap()
     );
     assert_eq!(resolved.origins["pricing"], source.display().to_string());
-    assert_eq!(resolved.origins["pricing_key"], "default");
-    std::fs::write(&provider,"spec='local.json'\n[pricing]\nsource='catalog'\nformat='x402'\nunit='call'\nusd_as_usdc=true").unwrap();
-    let resolved = config::resolve(
-        toml::from_str("extends='provider.toml'\npricing_key='x-other'").unwrap(),
-        &source,
-    )
-    .await
-    .unwrap();
-    assert!(resolved.settings.pricing.is_none());
-    assert_eq!(
-        resolved
-            .settings
-            .effective_pricing()
-            .unwrap()
-            .unwrap()
-            .catalog_key(),
-        Some("x-other")
-    );
     for body in [
+        "spec='local.json'\npricing_key='x-other'",
+        "spec='local.json'\npricing_key='x-payment-info'\n[pricing]\nsource='catalog'\nformat='payment-info'",
         "spec='local.json'\npricing_key='x-other'\n[pricing]\nsource='catalog'\nformat='payment-info'",
         "spec='local.json'\n[pricing]\nsource='catalog'\nformat='x402-resources'",
         "spec='local.json'\n[pricing]\nsource='catalog'\nformat='payment-info'\nunit='record'",
@@ -969,10 +970,6 @@ async fn pricing_composition_replaces_legacy_and_typed_declarations_atomically()
             "{body}"
         );
     }
-    let compatible = "spec='local.json'\npricing_key='x-payment-info'\n[pricing]\nsource='catalog'\nformat='payment-info'\nunit='call'\nusd_as_usdc=true";
-    config::resolve(toml::from_str(compatible).unwrap(), &source)
-        .await
-        .unwrap();
     for url in [
         "https://127.0.0.1/prices",
         "https://catalog.internal/prices",

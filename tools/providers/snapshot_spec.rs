@@ -84,7 +84,8 @@ async fn main() -> Result<()> {
             .await
             .context("reading source spec")?
     };
-    let bytes = snapshot(serde_json::from_slice(&raw).context("parsing source JSON")?)?;
+    let bytes =
+        snapshot(x402_treazury::config_io::parse_json(&raw).context("parsing source JSON")?)?;
     // Complete all parsing/serialization before opening the destination.
     tokio::fs::write(&args.output, bytes)
         .await

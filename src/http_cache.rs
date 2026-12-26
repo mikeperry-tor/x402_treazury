@@ -371,10 +371,25 @@ impl Metadata {
         }
     }
     pub fn matches_validation(&self, headers: &HeaderMap) -> bool {
-        // A validator naming another representation cannot validate these bytes.
+        // A validator naming another representation or conflicting duplicates
+        // cannot validate these bytes.
         for name in ["etag", "last-modified"] {
-            if let (Some(previous), Some(current)) = (self.headers.get(name), headers.get(name))
-                && current.to_str().ok() != Some(previous.as_str())
+            let Some(values) = headers
+                .get_all(name)
+                .iter()
+                .map(|v| v.to_str().ok())
+                .collect::<Option<Vec<_>>>()
+            else {
+                return false;
+            };
+            if values.is_empty() {
+                continue;
+            }
+            if values.iter().any(|v| *v != values[0]) {
+                return false;
+            }
+            if let Some(previous) = self.headers.get(name)
+                && values[0] != previous.as_str()
             {
                 return false;
             }
@@ -408,7 +423,7 @@ pub(crate) struct Slot {
     source: String,
     limit: usize,
     pub catalog_ttl: crate::catalog::CacheLifetime,
-    revision: Option<(String, String)>,
+    revisions: std::collections::BTreeMap<String, String>,
     force_refresh: bool,
     family: Option<String>,
     replace_family: bool,
@@ -497,16 +512,18 @@ impl Slot {
             replace_family: false,
             #[cfg(test)]
             before_commit: None,
-            revision: (kind == "catalog").then(|| {
-                (
+            revisions: if kind != "catalog" {
+                Default::default()
+            } else if cfg.cache_revisions.is_empty() {
+                std::collections::BTreeMap::from([(
                     cfg.discovery_source
                         .clone()
                         .unwrap_or_else(|| "standalone".into()),
-                    cfg.cache_revision
-                        .clone()
-                        .unwrap_or_else(|| configuration_revision(cfg)),
-                )
-            }),
+                    configuration_revision(cfg),
+                )])
+            } else {
+                cfg.cache_revisions.clone()
+            },
         })
     }
     /// An accepted replacement supersedes provenance variants, never their active I/O.
@@ -531,24 +548,66 @@ impl Slot {
             direct.check_primary_revision().await;
         }
     }
+    // A new source can share the document. Once it has read that entry, its
+    // own configuration must still match in the transaction using the bytes.
+    fn compatible_revision(&self, db: &Connection) -> Result<bool> {
+        for (source, revision) in &self.revisions {
+            let saved: Option<String> = db
+                .query_row(
+                    "SELECT revision FROM catalog_revisions WHERE key=?1 AND source=?2",
+                    params![self.key, source],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if saved.as_ref().is_some_and(|old| old != revision) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn reuse_generation(&self, db: &Connection, data: &[u8]) -> Result<bool> {
+        if self.force_refresh || !self.compatible_revision(db)? {
+            return Ok(false);
+        }
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM entries JOIN catalogs USING(key)
+             WHERE entries.key=?1 AND entries.data=?2 AND catalogs.expires>?3)",
+            params![self.key, data, i64::try_from(now())?],
+            |r| r.get(0),
+        )?)
+    }
+
+    fn register_revision(&self, db: &Connection) -> Result<()> {
+        for (source, revision) in &self.revisions {
+            db.execute(
+                "INSERT INTO catalog_revisions SELECT key,?2,?3 FROM entries WHERE key=?1
+                 ON CONFLICT(key,source) DO NOTHING",
+                params![self.key, source, revision],
+            )?;
+        }
+        Ok(())
+    }
+
     async fn check_primary_revision(&self) {
         let slot = self.clone();
         let _ = blocking(move || {
-            if !slot.directory.exists() { return Ok(()); }
+            if !slot.directory.exists() {
+                return Ok(());
+            }
             let mut db = open(&slot.directory)?;
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let mut retired = Vec::new();
-            if let Some((source, revision)) = &slot.revision {
-                let old: Option<String> = tx.query_row("SELECT revision FROM catalog_revisions WHERE key=?1 AND source=?2", params![slot.key, source], |r| r.get(0)).optional()?;
-                if old.as_ref().is_some_and(|old| old != revision) {
-                    tx.execute("DELETE FROM entries WHERE key=?1", [&slot.key])?;
-                    retired.push(slot.key.clone());
-                }
-                tx.execute("INSERT INTO catalog_revisions SELECT key,?2,?3 FROM entries WHERE key=?1 ON CONFLICT(key,source) DO UPDATE SET revision=excluded.revision", params![slot.key, source, revision])?;
+            if slot.compatible_revision(&tx)? {
+                slot.register_revision(&tx)?;
+            } else {
+                tx.execute("DELETE FROM entries WHERE key=?1", [&slot.key])?;
+                retired.push(slot.key.clone());
             }
             commit_cache(&slot, tx, retired, None, None, None)?;
             Ok(())
-        }).await;
+        })
+        .await;
     }
     pub async fn read(&self) -> Option<Entry> {
         let ordinary = self.read_primary().await;
@@ -580,6 +639,29 @@ impl Slot {
         // and never refresh a direct entry automatically when it expires.
         ordinary
     }
+    fn entry_sizes(&self, db: &rusqlite::Transaction<'_>) -> Result<Option<(i64, i64)>> {
+        Ok(db
+            .query_row(
+                "SELECT length(CAST(metadata AS BLOB)), length(data) FROM entries WHERE key=?1",
+                [&self.key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+    fn entry_exceeds_limit(&self, metadata: i64, data: i64) -> bool {
+        metadata > METADATA_LIMIT as i64 || data > self.limit as i64
+    }
+    fn discard_oversized_deferred(&self, connection: &mut rusqlite::Connection) -> Result<()> {
+        let db = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if self.compatible_revision(&db)?
+            && let Some((metadata, data)) = self.entry_sizes(&db)?
+            && self.entry_exceeds_limit(metadata, data)
+        {
+            db.execute("DELETE FROM entries WHERE key=?1", [&self.key])?;
+            commit_cache(self, db, vec![self.key.clone()], None, None, None)?;
+        }
+        Ok(())
+    }
     async fn read_primary(&self) -> Option<Entry> {
         let slot = self.clone();
         let result = blocking(move || -> Result<Option<Entry>> {
@@ -587,26 +669,34 @@ impl Slot {
                 return Ok(None);
             }
             let mut connection = open(&slot.directory)?;
-            let db =
-                connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let size: Option<(i64, i64)> = db
-                .query_row(
-                    "SELECT length(CAST(metadata AS BLOB)), length(data) FROM entries WHERE key=?1",
-                    [&slot.key],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let Some((metadata, data)) = size else {
+            let catalog = slot.resource == "catalog";
+            let behavior = if catalog {
+                rusqlite::TransactionBehavior::Immediate
+            } else {
+                rusqlite::TransactionBehavior::Deferred
+            };
+            let db = connection.transaction_with_behavior(behavior)?;
+            if !slot.compatible_revision(&db)? {
+                return Ok(None);
+            }
+            let Some((metadata, data)) = slot.entry_sizes(&db)? else {
                 return Ok(None);
             };
-            if metadata > METADATA_LIMIT as i64 || data > slot.limit as i64 {
+            if slot.entry_exceeds_limit(metadata, data) {
                 tracing::warn!(
                     limit_bytes = slot.limit,
                     limit_metadata_bytes = METADATA_LIMIT,
                     "HTTP cache entry exceeds resource limit; discarded, fetching origin"
                 );
-                db.execute("DELETE FROM entries WHERE key=?1", [&slot.key])?;
-                commit_cache(&slot, db, vec![slot.key.clone()], None, None, None)?;
+                if catalog {
+                    db.execute("DELETE FROM entries WHERE key=?1", [&slot.key])?;
+                    commit_cache(&slot, db, vec![slot.key.clone()], None, None, None)?;
+                } else {
+                    // End the deferred snapshot before opening a write
+                    // transaction so SQLite does not hit lock-upgrade BUSY.
+                    drop(db);
+                    slot.discard_oversized_deferred(&mut connection)?;
+                }
                 return Ok(None);
             }
             let (metadata, data): (String, Vec<u8>) = db.query_row(
@@ -614,15 +704,18 @@ impl Slot {
                 [&slot.key],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
-            let metadata: Metadata = match serde_json::from_str(&metadata) {
+            let metadata: Metadata = match crate::strict_json::from_str(&metadata) {
                 Ok(metadata) => metadata,
                 Err(_) => {
                     tracing::debug!("HTTP cache metadata is incompatible; fetching origin");
                     return Ok(None);
                 }
             };
-            let hints = if slot.resource == "catalog" {
-                hydrate(&slot, &db, &metadata)?
+            let hints = if catalog {
+                slot.register_revision(&db)?;
+                let hints = prepare_hints(&slot, &db, &metadata)?;
+                let publish = hints.as_ref().map(|_| &metadata);
+                commit_cache(&slot, db, Vec::new(), hints, publish, None)?.1
             } else {
                 None
             };
@@ -675,7 +768,7 @@ impl Slot {
                 tracing::warn!(limit_bytes = slot.limit.min(CAPACITY), limit_metadata_bytes = METADATA_LIMIT, "HTTP cache entry exceeds resource limit; complete response used without persistence");
                 return Ok((false,None));
             }
-            let unchanged = !slot.force_refresh && tx.query_row("SELECT data=?2 AND EXISTS(SELECT 1 FROM catalogs WHERE catalogs.key=entries.key AND expires>?3) FROM entries WHERE key=?1",params![slot.key,entry.data,i64::try_from(now())?],|r|r.get::<_,bool>(0)).optional()?.unwrap_or(false);
+            let unchanged = slot.reuse_generation(&tx, &entry.data)?;
             if !unchanged {
                 tx.execute("DELETE FROM entries WHERE key=?1", [&slot.key])?;
                 retired.push(slot.key.clone());
@@ -695,7 +788,7 @@ impl Slot {
                 tx.execute("INSERT INTO catalogs VALUES(?1,?2,?3) ON CONFLICT(key) DO UPDATE SET expires=excluded.expires", params![slot.key, uuid::Uuid::new_v4().to_string(), i64::try_from(entry.metadata.expires)?])?;
                 prepare_hints(&slot,&tx,&entry.metadata)?
             } else { None };
-            if let Some((source,revision)) = &slot.revision { tx.execute("INSERT OR IGNORE INTO catalog_revisions VALUES(?1,?2,?3)",params![slot.key,source,revision])?; }
+            slot.register_revision(&tx)?;
             commit_cache(&slot, tx, retired, hints, Some(&entry.metadata), advertisement.as_ref())
         }).await;
         if matches!(result, Ok(Ok((true, _)))) {
@@ -760,6 +853,10 @@ fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(move || tracing::dispatcher::with_default(&dispatch, work))
 }
 
+// The first creator publishes a private inode before it closes its descriptor.
+// A sibling must not acquire SQLite locks until that close has completed.
+static CACHE_CREATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn open(directory: &Path) -> Result<Connection> {
     match crate::private_fs::create_dir(directory) {
         Ok(()) => (),
@@ -773,30 +870,24 @@ fn open(directory: &Path) -> Result<Connection> {
         Err(error) => return Err(error),
     }
     let path = directory.join("discovery-v1.sqlite");
-    match crate::private_fs::create_file(&path) {
-        Ok(_) => (),
+    let creation = {
+        let _guard = CACHE_CREATE.lock().unwrap_or_else(|e| e.into_inner());
+        crate::private_fs::create_file(&path).map(drop)
+    };
+    match creation {
+        Ok(()) => (),
         Err(error)
             if error
                 .downcast_ref::<std::io::Error>()
-                .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) =>
-        {
-            crate::private_fs::open_file(&path, true)?;
-        }
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) => {}
         Err(error) => return Err(error),
     }
-    for suffix in ["-journal", "-wal", "-shm"] {
-        let sidecar = directory.join(format!("discovery-v1.sqlite{suffix}"));
-        crate::private_fs::check_sqlite_sidecar(&sidecar)?;
-    }
-    let db = Connection::open(path)?;
-    db.busy_timeout(Duration::from_secs(2))?;
-    let page_size: i64 = db.query_row("PRAGMA page_size", [], |r| r.get(0))?;
-    let page_count: i64 = db.query_row("PRAGMA page_count", [], |r| r.get(0))?;
-    ensure!(
-        page_size == 4096 && page_count <= 36864,
-        "cache database exceeds storage limit"
-    );
-    db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=DELETE; PRAGMA max_page_count=36864; CREATE TABLE IF NOT EXISTS entries(key TEXT PRIMARY KEY,metadata TEXT NOT NULL,data BLOB NOT NULL,stored INTEGER NOT NULL);")?;
+    let db = crate::private_fs::sqlite::open_shared(
+        &path,
+        Duration::from_secs(2),
+        Some(DATABASE_LIMIT),
+    )?;
+    db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=DELETE; CREATE TABLE IF NOT EXISTS entries(key TEXT PRIMARY KEY,metadata TEXT NOT NULL,data BLOB NOT NULL,stored INTEGER NOT NULL);")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS catalogs(key TEXT PRIMARY KEY REFERENCES entries(key) ON DELETE CASCADE,generation TEXT NOT NULL,expires INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS prices(key TEXT NOT NULL REFERENCES catalogs(key) ON DELETE CASCADE,operation TEXT NOT NULL,amount TEXT NOT NULL,version INTEGER NOT NULL,PRIMARY KEY(key,operation)); CREATE TABLE IF NOT EXISTS catalog_revisions(key TEXT NOT NULL REFERENCES entries(key) ON DELETE CASCADE,source TEXT NOT NULL,revision TEXT NOT NULL,PRIMARY KEY(key,source)); CREATE TABLE IF NOT EXISTS catalog_families(key TEXT PRIMARY KEY REFERENCES entries(key) ON DELETE CASCADE,family TEXT NOT NULL); CREATE INDEX IF NOT EXISTS catalog_family ON catalog_families(family);")?;
     Ok(db)
 }
@@ -941,16 +1032,6 @@ impl Slot {
     }
 }
 
-fn hydrate(
-    slot: &Slot,
-    db: &Connection,
-    metadata: &Metadata,
-) -> Result<Option<std::sync::Arc<crate::pricing::runtime::CatalogHints>>> {
-    let hints = prepare_hints(slot, db, metadata)?;
-    let mut registry = registry().lock().expect("catalog registry poisoned");
-    Ok(hints.map(|hints| publish_hints(slot, hints, metadata, &mut registry)))
-}
-
 fn prepare_hints(
     slot: &Slot,
     db: &Connection,
@@ -1036,19 +1117,27 @@ pub(crate) fn configuration_revision(cfg: &crate::catalog::Config) -> String {
         serde_json::to_vec(cfg).expect("serializable catalog configuration"),
     ))
 }
-impl Slot {
-    pub(crate) async fn record_configuration(&self, cfg: &crate::catalog::Config) {
-        let mut slot = self.clone();
-        slot.revision = Some((
-            cfg.discovery_source
-                .clone()
-                .unwrap_or_else(|| "standalone".into()),
-            cfg.cache_revision
-                .clone()
-                .unwrap_or_else(|| configuration_revision(cfg)),
-        ));
-        slot.check_primary_revision().await;
-    }
+#[cfg(test)]
+pub(crate) fn set_test_revision(cfg: &mut crate::catalog::Config, revision: String) {
+    let source = cfg
+        .discovery_source
+        .clone()
+        .unwrap_or_else(|| "standalone".into());
+    cfg.cache_revisions.insert(source, revision);
+}
+
+#[cfg(test)]
+pub(crate) fn pre_migration_revision(cfg: &crate::catalog::Config) -> String {
+    let settings = serde_json::to_string(cfg).unwrap();
+    // The old nullable key followed exclude_tags, before optional pricing tables.
+    // Overrides can themselves contain tools named pricing or credit_pricing.
+    let anchor = format!(
+        r#""exclude_tags":{}"#,
+        serde_json::to_string(&cfg.exclude_tags).unwrap()
+    );
+    let previous = settings.replacen(&anchor, &format!(r#"{anchor},"pricing_key":null"#), 1);
+    assert_ne!(settings, previous);
+    alloy_primitives::hex::encode(Sha256::digest(previous.as_bytes()))
 }
 
 #[cfg(test)]

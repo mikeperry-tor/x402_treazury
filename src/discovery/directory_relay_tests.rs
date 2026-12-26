@@ -18,12 +18,7 @@ fn directory_relay_preserves_json_fee_visibility_and_complete_origin_results() {
         .env("TREAZURY_DIRECTORY_RELAY_CHILD", "1")
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::exact::assert_passed(&output);
 }
 
 async fn directory_relay_fixture() {
@@ -145,7 +140,7 @@ async fn directory_relay_fixture() {
         Default::default(),
     ));
     let manager = Manager::new_with_search(
-        listeners(false),
+        listeners(),
         BTreeMap::from([("shared".into(), payer())]),
         Arc::new(CatalogState::default()),
         vec![],
@@ -265,7 +260,7 @@ async fn directory_relay_fixture() {
                     ..Default::default()
                 },
             ));
-            let listeners = listeners(false);
+            let listeners = listeners();
             let snapshot = CatalogSnapshot {
                 views: listeners
                     .keys()
@@ -414,7 +409,7 @@ async fn directory_relay_fixture() {
         )
         .await
         .unwrap_err();
-    assert!(error.is::<crate::discovery_relay::document::PossiblePayment>());
+    assert!(crate::payment::may_have_charged(&error));
     let failure = crate::discovery_relay::RelayFailure::retained(&error).unwrap();
     assert_eq!(failure.kind(), "partial_response");
     assert_eq!(failure.status(), Some(200));

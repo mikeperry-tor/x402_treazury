@@ -288,9 +288,11 @@ impl Runtime {
         for (name, server) in self.deployment.build_servers(&self.wallets) {
             let mut tools = server.catalog.read().views["default"].clone();
             for tool in &mut tools {
-                if let Some((id, _)) = self.deployment.selected[&name]
-                    .iter()
-                    .find(|(_, selected)| selected.name == tool.tool.name)
+                // Registered runs must keep the prepared tools and pricing for every case.
+                if !crate::qualification::active()
+                    && let Some((id, _)) = self.deployment.selected[&name]
+                        .iter()
+                        .find(|(_, selected)| selected.name == tool.tool.name)
                 {
                     tool.refresh = self.refreshes.get(id).cloned();
                 }
@@ -435,7 +437,6 @@ impl Runtime {
             .sources
             .get_mut(id)
             .expect("published source");
-        hints.slot.record_configuration(&source.config).await;
         for tool in &mut source.tools {
             tool.catalog_hints = Some(hints.clone());
         }
@@ -1294,12 +1295,7 @@ mod tests {
             .output()
             .await
             .unwrap();
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        crate::exact::assert_passed(&output);
         true
     }
 
@@ -1685,7 +1681,7 @@ base_url='{base}'
 [sources.priced]
 spec='priced.json'
 base_url='{base}'
-pricing_key='pricing'
+pricing={{source='catalog',format='payment-info',key='pricing'}}
 [sources.failed]
 spec='{base}/spec'
 base_url='{base}'
@@ -3039,22 +3035,23 @@ wait_for_catalogs=false
         api.abort();
     }
 
-    #[tokio::test]
-    async fn standalone_relay_logs_deduplicated_wallet_block_warn_without_status_receiver() {
-        if public_target_fixture(
-            "standalone_relay_logs_deduplicated_wallet_block_warn_without_status_receiver",
-        )
-        .await
-        {
-            return;
-        }
+    struct BlockedRelay {
+        state_dir: tempfile::TempDir,
+        store: crate::rotation::store::StoreHandle,
+        worker: tokio::task::JoinHandle<()>,
+        rpc: tokio::task::JoinHandle<()>,
+        manager: Arc<crate::rotation::manager::ManagedPool>,
+        pool: String,
+        job: crate::rotation::store::funding::FundingJob,
+    }
+
+    async fn blocked_relay() -> BlockedRelay {
         use crate::rotation::{
             base::BaseRpc,
             error::FundingCondition,
             manager::ManagedPool,
             store::{AllocationKind, Store, StoreHandle},
         };
-        use tracing::instrument::WithSubscriber;
         let state_dir = tempfile::tempdir().unwrap();
         let mut state = Store::create(
             &state_dir.path().join("state"),
@@ -3110,6 +3107,36 @@ wait_for_catalogs=false
             )
             .unwrap(),
         );
+        BlockedRelay {
+            state_dir,
+            store,
+            worker,
+            rpc,
+            manager,
+            pool,
+            job,
+        }
+    }
+
+    #[tokio::test]
+    async fn standalone_relay_logs_deduplicated_wallet_block_warn_without_status_receiver() {
+        if public_target_fixture(
+            "standalone_relay_logs_deduplicated_wallet_block_warn_without_status_receiver",
+        )
+        .await
+        {
+            return;
+        }
+        use tracing::instrument::WithSubscriber;
+        let BlockedRelay {
+            state_dir: _state_dir,
+            store,
+            worker,
+            rpc,
+            manager,
+            pool,
+            job: _,
+        } = blocked_relay().await;
         let (_dir, running, _catalog, _fixture, relay_task, api) =
             prepared(false, false, Some(PaidClient::managed(manager.clone()))).await;
         let relay = running.deferred.relays()[0].clone();
@@ -3189,73 +3216,17 @@ wait_for_catalogs=false
         if public_target_fixture("relay_wallet_block_re_warns_after_recovery_episode").await {
             return;
         }
-        use crate::rotation::{
-            base::BaseRpc,
-            error::FundingCondition,
-            manager::ManagedPool,
-            store::{AllocationKind, Store, StoreHandle},
-        };
+        use crate::rotation::{error::FundingCondition, store::AllocationKind};
         use tracing::instrument::WithSubscriber;
-        let state_dir = tempfile::tempdir().unwrap();
-        let mut state = Store::create(
-            &state_dir.path().join("state"),
-            &state_dir.path().join("key"),
-            1,
-            b"fixture",
-        )
-        .unwrap();
-        let reserves = crate::rotation::test_capacity::small_reserve("5");
-        let pool = state
-            .ensure_capacity_group(
-                "relay",
-                &reserves,
-                Some(alloy_primitives::U256::from(1_000_000u64)),
-                0,
-            )
-            .unwrap();
-        let job_id = state
-            .allocate_capacity_kind(&pool, AllocationKind::Small, true)
-            .unwrap()
-            .unwrap();
-        let job = state
-            .funding_jobs()
-            .unwrap()
-            .into_iter()
-            .find(|entry| entry.id == job_id)
-            .unwrap();
-        state
-            .observe_funding_condition(
-                &job.id,
-                &job.operation_id,
-                Some(FundingCondition::InsufficientFunds),
-            )
-            .unwrap();
-        let (store, worker) = StoreHandle::spawn(state);
-        let rpc_listener = crate::test_tls::listener().await;
-        let rpc_base = format!("https://{}", rpc_listener.local_addr().unwrap());
-        let timestamp = crate::rotation::base::now().unwrap();
-        let rpc = tokio::spawn(async move {
-            axum::serve(
-                rpc_listener,
-                Router::new().route(
-                    "/",
-                    axum::routing::post(move |request| {
-                        crate::discovery_relay::readiness_tests::rpc(timestamp, request)
-                    }),
-                ),
-            )
-            .await
-            .unwrap();
-        });
-        let manager = Arc::new(
-            ManagedPool::new(
-                store.clone(),
-                pool.clone(),
-                BaseRpc::new(&rpc_base).unwrap(),
-                crate::payment::SpendPolicy::dollars("1").unwrap(),
-            )
-            .unwrap(),
-        );
+        let BlockedRelay {
+            state_dir: _state_dir,
+            store,
+            worker,
+            rpc,
+            manager,
+            pool,
+            job,
+        } = blocked_relay().await;
         let (_dir, mut running, catalog, _fixture, relay_task, api) =
             prepared(false, false, Some(PaidClient::managed(manager.clone()))).await;
         // Gate source "b"'s origin fetch behind a Notify so "b" stays out of
@@ -3649,7 +3620,7 @@ wait_for_catalogs=false
         let (_dir, mut running, _catalog, _fixture, relay, api) = prepared(false, true, None).await;
         let runtime = &mut running.deferred;
         let mut config = runtime.deployment.sources["healthy"].config.clone();
-        config.pricing_key = Some("pricing".into());
+        config.pricing = Some(crate::catalog::Config::catalog_pricing("pricing").unwrap());
         let authored = Source::from_document(
             "healthy",
             config,

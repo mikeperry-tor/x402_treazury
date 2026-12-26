@@ -3,7 +3,7 @@ use super::{SearchRelay, TargetFailure, adapters::TargetRequest, sequence::Contr
 use crate::{
     network::{
         self, HttpPolicy, HttpTransport, IsolationId,
-        acquisition::{self, Failure, FallbackPolicy},
+        acquisition::{self, Failure},
     },
     payment::PaidClient,
 };
@@ -121,21 +121,12 @@ impl Document {
     }
 }
 
-pub(crate) use crate::payment::{PossiblePayment, with_payment_context};
+pub(crate) use crate::payment::with_payment_context;
+
+pub(crate) use crate::payment::IncompleteResponse;
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct IncompleteDocument {
-    pub status: u16,
-}
-impl std::fmt::Display for IncompleteDocument {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("document partial_response")
-    }
-}
-impl std::error::Error for IncompleteDocument {}
-
-#[derive(Clone, Copy, Debug)]
-struct DocumentStatus(u16);
+pub(crate) struct DocumentStatus(pub u16);
 impl std::fmt::Display for DocumentStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "document HTTP {}", self.0)
@@ -143,108 +134,61 @@ impl std::fmt::Display for DocumentStatus {
 }
 impl std::error::Error for DocumentStatus {}
 
-#[derive(Clone, Copy, Debug)]
-enum Cause {
-    Other,
-    Relay(super::RelayFailure),
-    Status(u16),
-    Partial(u16),
-    Limit {
-        kind: &'static str,
-        setting: &'static str,
-        limit: usize,
-    },
-}
-/// Shared cache failures contain safe facts, never upstream prose or credentials.
+use crate::payment::error::{Cause, ExchangeError};
+
 #[derive(Clone, Debug)]
 pub(crate) struct SharedFailure {
     reason: &'static str,
-    cause: Cause,
-    possible: bool,
-    api: Option<crate::payment::ApiExecution>,
-    response: Option<crate::payment::ResponseFacts>,
+    pub(crate) exchange: ExchangeError,
 }
+impl std::fmt::Display for SharedFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.reason)
+    }
+}
+impl std::error::Error for SharedFailure {}
+
 impl SharedFailure {
     pub fn capture(error: &anyhow::Error, reason: &'static str) -> Self {
-        let cause = if let Some(limit) = error.downcast_ref::<crate::limits::DownloadLimit>() {
-            Cause::Limit {
-                kind: limit.kind,
-                setting: limit.setting,
-                limit: limit.limit,
-            }
-        } else if let Some(partial) = error.downcast_ref::<IncompleteDocument>() {
-            Cause::Partial(partial.status)
-        } else if let Some(relay) = super::RelayFailure::retained(error) {
-            Cause::Relay(relay)
-        } else {
-            let status = error
-                .downcast_ref::<DocumentStatus>()
-                .map(|e| e.0)
-                .or_else(|| {
-                    error
-                        .downcast_ref::<crate::payment::HttpFailure>()
-                        .map(|e| e.status.as_u16())
-                })
-                .or_else(|| {
-                    error
-                        .downcast_ref::<reqwest::Error>()
-                        .and_then(|e| e.status())
-                        .map(|s| s.as_u16())
-                });
-            status.map(Cause::Status).unwrap_or(Cause::Other)
-        };
         Self {
             reason,
-            cause,
-            possible: error.is::<PossiblePayment>(),
-            api: error
-                .downcast_ref::<crate::payment::ApiExecution>()
-                .copied(),
-            response: crate::payment::ResponseFacts::from_error(error),
+            exchange: ExchangeError::capture(error),
         }
+    }
+    pub fn transport(&self) -> Option<&'static str> {
+        self.exchange.cause.transport()
     }
     pub fn possible_payment(&self) -> bool {
-        self.possible
+        self.exchange.may_have_charged
     }
     pub fn status(&self) -> Option<u16> {
-        if let Some(status) = self
-            .response
-            .and_then(|facts| facts.destination.or(facts.provider))
-        {
-            return Some(status.as_u16());
+        self.exchange.effective_status()
+    }
+    /// A response can carry a status even when transport or validation failed.
+    pub fn rejection_status(&self) -> Option<StatusCode> {
+        if !matches!(
+            self.exchange.cause.code(),
+            "http_status" | "target_payment_required"
+        ) {
+            return None;
         }
-        match self.cause {
-            Cause::Status(status) | Cause::Partial(status) => Some(status),
-            Cause::Relay(relay) => relay.status(),
-            _ => None,
-        }
+        StatusCode::from_u16(self.status()?).ok()
     }
     pub fn error(&self) -> anyhow::Error {
-        let error = match self.cause {
-            Cause::Other => anyhow::anyhow!(self.reason),
-            Cause::Relay(relay) => anyhow::Error::new(relay).context(self.reason),
-            Cause::Status(status) => {
-                anyhow::Error::new(DocumentStatus(status)).context(self.reason)
-            }
-            Cause::Partial(status) => {
-                anyhow::Error::new(IncompleteDocument { status }).context(self.reason)
-            }
-            Cause::Limit {
-                kind,
-                setting,
-                limit,
-            } => crate::limits::exceeded(kind, setting, limit).context(self.reason),
+        let saved = self.exchange;
+        let error = if saved.may_have_charged {
+            // Attach the warning once, outside any typed diagnostic below.
+            anyhow::Error::new(self.clone())
+        } else {
+            anyhow::Error::new(saved).context(self.reason)
         };
-        let error = match self.response {
-            Some(facts) => error.context(facts),
-            None => error,
+        let error = match saved.cause {
+            Cause::Limit(limit) => error.context(limit),
+            Cause::Incomplete(partial) => error.context(partial),
+            _ => error,
         };
-        let error = match self.api {
-            Some(api) => error.context(api),
-            None => error,
-        };
-        if self.possible {
-            error.context(PossiblePayment)
+        if saved.may_have_charged {
+            error.context(saved)
         } else {
             error
         }
@@ -273,7 +217,6 @@ pub(crate) async fn origin(options: &Options) -> Result<Document, Failure> {
         |current, number, maximum| {
             attempts = (number, maximum);
             async move {
-                let policy = FallbackPolicy::BlockingFailures;
                 crate::qualification::check_retry_authority()
                     .await
                     .map_err(Failure::local)?;
@@ -290,10 +233,7 @@ pub(crate) async fn origin(options: &Options) -> Result<Document, Failure> {
                     || headers.contains_key(reqwest::header::CONTENT_RANGE)
                 {
                     return Err(Failure::validation(
-                        IncompleteDocument {
-                            status: status.as_u16(),
-                        }
-                        .into(),
+                        IncompleteResponse::Document(status.as_u16()).into(),
                     ));
                 }
                 if !status.is_success() {
@@ -301,7 +241,6 @@ pub(crate) async fn origin(options: &Options) -> Result<Document, Failure> {
                         DocumentStatus(status.as_u16()).into(),
                         status,
                         &headers,
-                        policy,
                     ));
                 }
                 let body = crate::limits::read_unlogged(
@@ -311,7 +250,9 @@ pub(crate) async fn origin(options: &Options) -> Result<Document, Failure> {
                     options.setting,
                 )
                 .await
-                .map_err(Failure::body)?;
+                .map_err(|error| {
+                    Failure::body(crate::payment::ResponseFacts::provider(status).attach(error))
+                })?;
                 Ok((status, headers, body))
             }
         },
@@ -328,13 +269,14 @@ pub(crate) async fn origin(options: &Options) -> Result<Document, Failure> {
     })
 }
 
-fn failure_reason(error: &anyhow::Error, http_status: Option<u16>) -> &'static str {
-    if error.is::<crate::limits::DownloadLimit>() {
+fn failure_reason(exchange: ExchangeError, http_status: Option<u16>) -> &'static str {
+    if exchange.limit().is_some() {
         "document exceeds the download limit; content rejected without partial output"
-    } else if error.is::<IncompleteDocument>() {
+    } else if exchange.incomplete().is_some() {
         "partial response rejected; a complete document is required"
     } else {
         match http_status {
+            Some(200..=299) => "document response body could not be read completely",
             Some(401) => "service requires authentication",
             Some(403) => "service denied access",
             Some(404 | 410) => "document does not exist at this location",
@@ -348,16 +290,14 @@ fn failure_reason(error: &anyhow::Error, http_status: Option<u16>) -> &'static s
 }
 
 fn log_origin_failure(options: &Options, failure: &Failure, attempts: (usize, usize)) {
+    let exchange = ExchangeError::capture(&failure.error);
     let http_status = match failure.kind {
         acquisition::FailureKind::HttpStatus(status) => Some(status.as_u16()),
-        _ => SharedFailure::capture(&failure.error, "document request failed").status(),
+        _ => exchange.effective_status(),
     };
-    let limit = failure.error.downcast_ref::<crate::limits::DownloadLimit>();
-    let reason = failure_reason(&failure.error, http_status);
-    let transport_reason = failure
-        .error
-        .downcast_ref::<reqwest::Error>()
-        .map(crate::payment::diagnostics::transport_reason);
+    let limit = exchange.limit();
+    let reason = failure_reason(exchange, http_status);
+    let transport_reason = exchange.cause.transport();
     let (attempt, max_attempts) = attempts;
     let relay_fallback_eligible = failure.fallback;
     let failure_kind = failure.kind;
@@ -444,9 +384,10 @@ impl PreparedDocument {
                 client.clone(),
                 &self.target,
                 Contract::Document,
+                TargetFailure::error,
                 options.limit,
                 options.setting,
-                Some(client.response_limit()),
+                None,
                 client.max_help_bytes(),
                 options.timeout,
                 &[],
@@ -455,11 +396,11 @@ impl PreparedDocument {
             )
             .await
             .map_err(|error| {
-                if let Some(failure) = error.downcast_ref::<TargetFailure>()
-                    && failure.reason == "partial_response"
+                if let Some(exchange) = ExchangeError::find(&error)
+                    && exchange.cause.code() == "partial_response"
                 {
-                    let status = failure.status.unwrap_or(206);
-                    error.context(IncompleteDocument { status })
+                    let status = exchange.effective_status().unwrap_or(206);
+                    error.context(IncompleteResponse::Document(status))
                 } else {
                     error
                 }
@@ -486,7 +427,7 @@ pub(crate) async fn fallback(
     let Some(relay) = client.document_relay() else {
         return Err(failure.error);
     };
-    let Some(prepared) = prepare_fallback(&relay, options)? else {
+    let Ok(Some(prepared)) = prepare_fallback(&relay, options) else {
         return Err(failure.error);
     };
     prepared.acquire(client, failure).await
@@ -504,22 +445,19 @@ pub(crate) async fn read(client: &PaidClient, options: &Options) -> Result<Docum
 /// or exhausted. Origin and individual relay attempts are intermediate events.
 pub(crate) fn log_failure(options: &Options, error: &anyhow::Error) {
     let failure = SharedFailure::capture(error, "document acquisition failed");
+    let exchange = failure.exchange;
     let http_status = failure.status();
     let authorization_may_charge = failure.possible_payment();
-    let reason = error
-        .downcast_ref::<TargetFailure>()
-        .map(|f| f.reason)
-        .or_else(|| {
-            error
-                .downcast_ref::<super::RelayFailure>()
-                .map(|f| f.reason)
-        })
-        .unwrap_or_else(|| failure_reason(error, http_status));
-    let transport_reason = error
-        .downcast_ref::<reqwest::Error>()
-        .map(crate::payment::diagnostics::transport_reason);
+    let reason = if exchange.attribution != crate::payment::error::Attribution::Origin {
+        exchange.cause.code()
+    } else if let Some(relay) = exchange.relay() {
+        relay.reason
+    } else {
+        failure_reason(exchange, http_status)
+    };
+    let transport_reason = failure.transport();
     let route = &network::global().policy.mode;
-    let limit = error.downcast_ref::<crate::limits::DownloadLimit>();
+    let limit = exchange.limit();
     let resource = limit.map(|limit| limit.kind);
     let setting = limit.map(|limit| limit.setting);
     let limit_bytes = limit.map(|limit| limit.limit);

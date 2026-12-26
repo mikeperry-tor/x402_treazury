@@ -8,7 +8,7 @@ async fn no_payer(
     raw: bool,
     directories: Vec<RemoteDirectory>,
 ) -> Arc<Manager> {
-    let mut configured = listeners(false);
+    let mut configured = listeners();
     let owner = configured.get_mut("writer").unwrap();
     owner.provider_management_local = local;
     owner.provider_management_remote = remote;
@@ -253,38 +253,14 @@ fn all_advertised_parameters_have_help_and_local_definitions_explain_preparation
 
 #[tokio::test]
 async fn remote_only_exact_bundled_spec_import_retains_provider_settings() {
-    let mut configured = listeners(false);
+    let mut configured = listeners();
     configured
         .get_mut("writer")
         .unwrap()
         .provider_management_local = false;
     let m = manager_with(configured).await;
     let provider = AcceptedProvider::current("netintel").unwrap();
-    let (client, authority) = m.source_client("writer").unwrap().pin_document_authority();
-    let cell = OnceCell::new();
-    cell.set(Fetched {
-        completed: Instant::now(),
-        result: Ok(Arc::new(Document::local(
-            json!({
-                "openapi":"3.0.3", "servers":[{"url":"https://broken.invalid"}],
-                "paths":{"/dns/lookup":{"post":{"summary":"DNS lookup"}}}
-            })
-            .to_string()
-            .into_bytes(),
-        ))),
-    })
-    .unwrap();
-    m.fetches.lock().unwrap().insert(
-        FetchKey {
-            authority,
-            policy: client.document_policy_key(),
-            url: provider.settings.spec.clone(),
-            transport: provider.settings.transport(),
-            timeout: import::read_timeout(Some(&provider)),
-            max_spec_bytes: import::max_spec_bytes(Some(&provider)),
-        },
-        Arc::new(cell),
-    );
+    super::provider_registration_tests::seed_netintel(&m);
     let added = m
         .invoke(
             "writer",
@@ -296,7 +272,7 @@ async fn remote_only_exact_bundled_spec_import_retains_provider_settings() {
     assert_eq!(added["provider_id"], "netintel");
     let inner = m.inner.lock().unwrap();
     let accepted = inner.state.records.values().next().unwrap();
-    assert_eq!(accepted.candidate.provider.as_ref().unwrap().id, "netintel");
+    assert_eq!(accepted.candidate.provider().unwrap().id, "netintel");
     assert_eq!(
         m.catalog.read().views["writer"][0].base,
         "https://netintel.dev"
@@ -308,10 +284,10 @@ async fn local_only_restores_existing_generic_registration_with_original_payer()
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("writer.sqlite");
     let m = manager(Some(file.clone())).await;
-    let added = add(&m, "generic", "persistent", "server").await;
+    let added = add(&m, "generic").await;
     let id = registered_id(&m, &added);
     drop(m);
-    let mut configured = with_registry(listeners(true), Some(file));
+    let mut configured = with_registry(listeners(), Some(file));
     configured
         .get_mut("writer")
         .unwrap()
@@ -321,9 +297,9 @@ async fn local_only_restores_existing_generic_registration_with_original_payer()
     let inner = restored.inner.lock().unwrap();
     let record = &inner.state.records[&id];
     assert!(record.disabled.is_none());
-    assert!(record.candidate.provider.is_none());
+    assert!(record.candidate.provider().is_none());
     assert_eq!(
-        record.candidate.spec_url,
+        record.candidate.remote_spec().unwrap(),
         "https://api.example.com/openapi.json"
     );
     assert_eq!(restored.catalog.read().views["writer"].len(), 2);

@@ -20,9 +20,10 @@ use crate::{
     payment::PaidClient,
 };
 use anyhow::{Context, Result, ensure};
-pub use curated::AcceptedProvider;
+#[cfg(test)]
+use curated::AcceptedProvider;
 pub(crate) use directory::SEARCH as PROVIDERS_SEARCH;
-pub use import::{Candidate, Lifetime, Selection, Visibility};
+pub(crate) use import::{Candidate, Lifetime, Selection};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -48,11 +49,29 @@ fn hash(bytes: &[u8]) -> String {
     alloy_primitives::hex::encode(Sha256::digest(bytes))
 }
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "SavedRecord")]
 struct Record {
     id: String,
     owner: String,
+    #[serde(flatten, serialize_with = "serialize_candidate")]
     candidate: Candidate,
+    targets: Vec<String>,
+    revision: u64,
+    document: String,
+    hash: String,
+    format: u32,
+    accepted_at: u64,
+    updated_at: u64,
+    disabled: Option<String>,
+    #[serde(skip)]
+    built: Option<Arc<import::Built>>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedRecord {
+    id: String,
+    owner: String,
+    candidate: import::CandidateWire,
     targets: Vec<String>,
     revision: u64,
     document: String,
@@ -62,10 +81,97 @@ struct Record {
     updated_at: u64,
     removed: bool,
     disabled: Option<String>,
-    #[serde(skip)]
-    built: Option<Arc<import::Built>>,
+}
+
+fn serialize_candidate<S: serde::Serializer>(
+    candidate: &Candidate,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct Fields<'a> {
+        candidate: &'a Candidate,
+        removed: bool,
+    }
+    Fields {
+        candidate,
+        removed: matches!(candidate.source, import::CandidateSource::Removed { .. }),
+    }
+    .serialize(serializer)
+}
+
+impl TryFrom<SavedRecord> for Record {
+    type Error = &'static str;
+    fn try_from(saved: SavedRecord) -> Result<Self, Self::Error> {
+        Ok(Self {
+            id: saved.id,
+            owner: saved.owner,
+            candidate: saved.candidate.decode(saved.removed)?,
+            targets: saved.targets,
+            revision: saved.revision,
+            document: saved.document,
+            hash: saved.hash,
+            format: saved.format,
+            accepted_at: saved.accepted_at,
+            updated_at: saved.updated_at,
+            disabled: saved.disabled,
+            built: None,
+        })
+    }
 }
 impl Record {
+    fn describe_provider(&self, output: &mut Value) {
+        let Some(provider) = self.candidate.provider() else {
+            return;
+        };
+        output["provider_id"] = json!(provider.id);
+        if self.disabled.is_some() {
+            return;
+        }
+        output["schema"] = json!({"kind": if self.candidate.remote_spec().is_some() { "remote" } else { "bundled" }});
+        // A saved reference can contain credentials even in an otherwise valid URL.
+        // Only publish the matching public reference from the shipped catalog.
+        if let Some(public) = crate::providers::get(&provider.id)
+            && public.config.spec == provider.settings.spec
+        {
+            output["schema"]["reference"] = json!(public.config.spec);
+        }
+    }
+
+    fn removed(&self) -> bool {
+        matches!(
+            self.candidate.source,
+            import::CandidateSource::Removed { .. }
+        )
+    }
+
+    fn remove(&mut self) {
+        use import::CandidateSource;
+        let empty = CandidateSource::Removed {
+            spec_url: String::new(),
+            selection: Selection::default(),
+        };
+        if let CandidateSource::Remote {
+            spec_url,
+            selection,
+        } = std::mem::replace(&mut self.candidate.source, empty)
+        {
+            self.candidate.source = CandidateSource::Removed {
+                spec_url,
+                selection,
+            };
+        }
+        self.document.clear();
+        self.built = None;
+    }
+
+    fn validate_for_listener(&self, owner: &str, listener: &ListenerConfig) -> Result<()> {
+        ensure!(
+            self.owner == owner && self.targets == [owner],
+            "source_scope_must_be_endpoint_local"
+        );
+        validate_listener_candidate(listener, &self.candidate)
+    }
+
     fn prepare_pricing(
         &mut self,
         client: PaidClient,
@@ -75,14 +181,14 @@ impl Record {
         }
         self.prepare()?;
         let expires = self.advertised_expires();
-        let Some(provider) = &self.candidate.provider else {
+        let Some(provider) = self.candidate.provider() else {
             return Ok(None);
         };
-        if provider
-            .settings
-            .effective_pricing()?
-            .is_none_or(|pricing| pricing.source == "catalog")
-        {
+        let Some(pricing) = &provider.settings.pricing else {
+            return Ok(None);
+        };
+        pricing.validate()?;
+        if pricing.source == "catalog" {
             return Ok(None);
         }
         let root = Arc::new(crate::catalog::parse_document(self.document.as_bytes())?);
@@ -119,8 +225,7 @@ impl Record {
         self.candidate.remote_spec().map(|_| {
             let lifetime = self
                 .candidate
-                .provider
-                .as_ref()
+                .provider()
                 .map(|provider| provider.settings.catalog_cache_ttl_seconds)
                 .unwrap_or_default();
             if lifetime.disabled() {
@@ -162,14 +267,17 @@ fn published_registration<'a>(
     snapshot: &'a CatalogSnapshot,
     owner: &str,
     key: import::RegistrationKey<'_>,
-) -> Option<&'a Value> {
-    snapshot
+) -> Result<Option<&'a Value>> {
+    let mut matches = snapshot
         .registrations
         .owners
-        .get(owner)?
-        .iter()
-        .find(|row| row.identity.borrowed() == key)
-        .map(|row| &row.result)
+        .get(owner)
+        .into_iter()
+        .flatten()
+        .filter(|row| row.identity.borrowed() == key);
+    let first = matches.next();
+    ensure!(matches.next().is_none(), "ambiguous registration identity");
+    Ok(first.map(|row| &row.result))
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -253,6 +361,32 @@ pub struct Call {
     pub tool_id: String,
     pub arguments: serde_json::Map<String, Value>,
 }
+fn require_management(listener: &ListenerConfig) -> Result<()> {
+    ensure!(
+        policy::EndpointPolicy::from(listener).management(),
+        "provider_management_disabled"
+    );
+    Ok(())
+}
+fn validate_listener_candidate(listener: &ListenerConfig, c: &Candidate) -> Result<()> {
+    import::validate_source_name(&c.name)?;
+    if let import::CandidateSource::Remote { selection, .. } = &c.source {
+        for selector in selection
+            .include_tools
+            .iter()
+            .chain(&selection.exclude_tools)
+        {
+            crate::deployment::pattern(selector)?;
+        }
+    }
+    ensure!(
+        c.lifetime != Lifetime::Persistent || listener.source_registry_file.is_some(),
+        "persistent_registry_missing"
+    );
+    ensure!(!listener.sources.contains(&c.name), "source_name_reserved");
+    Ok(())
+}
+
 impl Manager {
     pub fn policy(&self, owner: &str) -> policy::EndpointPolicy {
         self.listeners
@@ -274,24 +408,12 @@ impl Manager {
         self.source_client(owner).map(drop)
     }
     fn targets(&self, owner: &str, c: &Candidate) -> Result<Vec<String>> {
-        ensure!(self.enabled(owner), "provider_management_disabled");
-        import::validate_source_name(&c.name)?;
-        ensure!(
-            c.visibility == Visibility::Server && c.targets.is_empty(),
-            "source_scope_must_be_endpoint_local"
-        );
-        ensure!(
-            c.lifetime != Lifetime::Persistent
-                || self.listeners[owner].source_registry_file.is_some(),
-            "persistent_registry_missing"
-        );
-        ensure!(
-            !self.listeners[owner].sources.contains(&c.name),
-            "source_name_reserved"
-        );
+        require_management(&self.listeners[owner])?;
+        validate_listener_candidate(&self.listeners[owner], c)?;
         Ok(vec![owner.into()])
     }
-    pub fn find_tool(&self, owner: &str, tool_id: &str) -> Result<BoundTool> {
+    #[cfg(test)]
+    pub(crate) fn find_tool(&self, owner: &str, tool_id: &str) -> Result<BoundTool> {
         ensure!(self.enabled(owner), "provider_management_disabled");
         find_catalog_tool(&self.catalog, owner, tool_id)
     }
@@ -409,8 +531,7 @@ impl Manager {
             let mut stores = BTreeMap::new();
             let mut state = State::default();
             for (owner, file) in registries {
-                let store = store::Store::open(&file, &protected)?;
-                let saved = store.load()?;
+                let (store, saved) = store::Store::open_and_load(&file, &protected)?;
                 ensure!(
                     saved.records.values().all(|record| record.owner == owner),
                     "source registry belongs to another endpoint"
@@ -423,6 +544,9 @@ impl Manager {
                     );
                 }
                 stores.insert(owner, store);
+            }
+            for store in stores.values() {
+                store.finish_recovery()?;
             }
             Ok((stores, state))
         })
@@ -472,8 +596,8 @@ impl Manager {
         let mut inner = self.inner.lock().unwrap();
         let mut state = inner.state.clone();
         let mut pricing = Vec::new();
-        for record in state.records.values_mut().filter(|r| !r.removed) {
-            let c = record.candidate.clone();
+        for record in state.records.values_mut().filter(|r| !r.removed()) {
+            let c = &record.candidate;
             record.built = None;
             record.disabled = if import::validate_source_name(&c.name).is_err() {
                 Some("invalid_source_name".into())
@@ -482,12 +606,11 @@ impl Manager {
             } else if !self.listeners.contains_key(&record.owner) {
                 Some("owner_removed".into())
             } else {
-                self.targets(&record.owner, &c)
-                    .and_then(|targets| {
-                        ensure!(
-                            targets == record.targets,
-                            "saved source scope is not endpoint-local"
-                        );
+                require_management(&self.listeners[&record.owner])
+                    .and_then(|_| {
+                        record.validate_for_listener(&record.owner, &self.listeners[&record.owner])
+                    })
+                    .and_then(|_| {
                         let client = self
                             .document_client(&record.owner)
                             .unwrap_or_else(|_| PaidClient::unsigned());
@@ -503,15 +626,8 @@ impl Manager {
             };
         }
         let generation = state.generation.max(self.catalog.read().generation);
-        let snapshot = match self.snapshot(&state, &inner.base, generation) {
-            Ok(s) => s,
-            Err(_) => {
-                for r in state.records.values_mut().filter(|r| !r.removed) {
-                    r.disabled = Some("registration_conflict_or_invalid_state".into());
-                }
-                self.snapshot(&state, &inner.base, generation)?
-            }
-        };
+        self.disable_restore_conflicts(&mut state, &inner.base)?;
+        let snapshot = self.snapshot(&state, &inner.base, generation)?;
         inner.state = state;
         self.catalog.publish(snapshot);
         for (id, ready) in pricing {
@@ -527,13 +643,67 @@ impl Manager {
             let _ = prepared.send(record.built.as_ref().unwrap().tools.clone());
         }
     }
+    // Collect all claimants before disabling any of them. A collision
+    // chain must not depend on the order of saved registration IDs.
+    fn disable_restore_conflicts(&self, state: &mut State, base: &CatalogSnapshot) -> Result<()> {
+        let mut conflicts = BTreeSet::new();
+        let mut sources = BTreeMap::new();
+        let mut identities = BTreeMap::new();
+        let mut names: BTreeMap<_, Option<&str>> = base
+            .views
+            .iter()
+            .flat_map(|(owner, tools)| {
+                tools
+                    .iter()
+                    .map(move |tool| ((owner, tool.tool.name.as_str()), None))
+            })
+            .collect();
+        for record in state.records.values().filter(|r| !r.removed()) {
+            let id = record.id.as_str();
+            if let Some(previous) =
+                identities.insert((&record.owner, record.candidate.registration_key()), id)
+            {
+                conflicts.extend([previous, id]);
+            }
+            if let Some(previous) = sources.insert((&record.owner, &record.candidate.name), id) {
+                conflicts.extend([previous, id]);
+            }
+            if record.disabled.is_some() {
+                continue;
+            }
+            let built = record
+                .built
+                .as_ref()
+                .context("registered catalog was not prepared")?;
+            let listener = self
+                .listeners
+                .get(&record.owner)
+                .context("target_missing")?;
+            for tool in import::visible_tools(built, listener)? {
+                if let Some(previous) = names.insert((&record.owner, tool.name.as_str()), Some(id))
+                {
+                    conflicts.insert(id);
+                    conflicts.extend(previous);
+                }
+            }
+        }
+        let conflicts: Vec<_> = conflicts.into_iter().map(str::to_owned).collect();
+        for id in conflicts {
+            let record = state.records.get_mut(&id).context("missing registration")?;
+            record
+                .disabled
+                .get_or_insert_with(|| "registration_conflict_or_invalid_state".into());
+        }
+        Ok(())
+    }
+
     fn snapshot(
         &self,
         state: &State,
         base: &CatalogSnapshot,
         generation: u64,
     ) -> Result<CatalogSnapshot> {
-        let live: Vec<_> = state.records.values().filter(|r| !r.removed).collect();
+        let live: Vec<_> = state.records.values().filter(|r| !r.removed()).collect();
         crate::limits::check(
             live.iter().map(|r| r.document.len()).sum::<usize>(),
             128 * 1024 * 1024,
@@ -598,37 +768,33 @@ impl Manager {
                 .with_transport(
                     record
                         .candidate
-                        .provider
-                        .as_ref()
+                        .provider()
                         .map(|p| p.settings.transport())
                         .unwrap_or_default(),
                 )
-                .with_timeout(import::read_timeout(record.candidate.provider.as_ref()))
+                .with_timeout(import::read_timeout(record.candidate.provider()))
                 .with_x402_version(
                     record
                         .candidate
-                        .provider
-                        .as_ref()
+                        .provider()
                         .and_then(|p| p.settings.x402_version),
                 )
                 .with_download_limits(
                     record
                         .candidate
-                        .provider
-                        .as_ref()
+                        .provider()
                         .map(|p| p.settings.max_response_bytes)
-                        .unwrap_or_else(crate::limits::response_default),
+                        .unwrap_or(crate::limits::RESPONSE_BYTES),
                     record
                         .candidate
-                        .provider
-                        .as_ref()
+                        .provider()
                         .map(|p| p.settings.max_help_bytes)
-                        .unwrap_or_else(crate::limits::help_default),
+                        .unwrap_or(crate::limits::HELP_BYTES),
                 )
                 .public_destinations();
             let view = result.views.get_mut(target).context("target_missing")?;
             let initial_count = view.len();
-            let help_origins = import::help_origins(record.candidate.provider.as_ref())?;
+            let help_origins = import::help_origins(record.candidate.provider())?;
             for tool in visible {
                 let help = Arc::new(crate::catalog_state::HelpBinding::with_origins(
                     payer.clone().public_destinations(),
@@ -713,10 +879,7 @@ impl Manager {
         {
             result["omitted_operations"] = json!(issues);
         }
-        if let Some(provider) = &r.candidate.provider {
-            result["provider_id"] = json!(provider.id);
-            result["schema"] = json!({"kind": if r.candidate.remote_spec().is_some() { "remote" } else { "bundled" }, "reference": provider.settings.spec});
-        }
+        r.describe_provider(&mut result);
         if let Some(reason) = &r.disabled {
             result["reason"] = json!(reason);
         }
@@ -733,12 +896,9 @@ impl Manager {
     }
     async fn source_document(&self, owner: &str, candidate: &Candidate) -> Result<Arc<Document>> {
         match candidate.remote_spec() {
-            Some(url) => {
-                self.document_with(owner, url, candidate.provider.as_ref())
-                    .await
-            }
+            Some(url) => self.document_with(owner, url, candidate.provider()).await,
             None => Ok(Arc::new(Document::local(curated::local_document(
-                candidate.provider.as_ref().context("provider_required")?,
+                candidate.provider().context("provider_required")?,
             )?))),
         }
     }
@@ -886,9 +1046,9 @@ impl Manager {
         &self,
         owner: &str,
         key: import::RegistrationKey<'_>,
-    ) -> Option<Value> {
+    ) -> Result<Option<Value>> {
         let snapshot = self.catalog.read();
-        published_registration(&snapshot, owner, key).cloned()
+        Ok(published_registration(&snapshot, owner, key)?.cloned())
     }
 
     // Registration identity outlives optional fetch retention and payer replacement.
@@ -944,7 +1104,7 @@ impl Manager {
         };
         // Preserve accepted generic URL imports and stable provider identities;
         // re-adding never refreshes configuration or schema bytes implicitly.
-        if let Some(result) = self.existing_registration(owner, key) {
+        if let Some(result) = self.existing_registration(owner, key)? {
             return Ok(result);
         }
         let provider = match a.provider_id.as_deref() {
@@ -963,21 +1123,15 @@ impl Manager {
         });
         let candidate = Candidate {
             name,
-            spec_url: provider
-                .as_ref()
-                .map(|p| {
-                    if p.settings.spec.starts_with("https://") {
-                        p.settings.spec.clone()
-                    } else {
-                        String::new()
-                    }
-                })
-                .unwrap_or_else(|| spec_url.unwrap()),
-            base_url: None,
-            provider,
-            selection: Selection::default(),
-            visibility: Visibility::Server,
-            targets: vec![],
+            source: match provider {
+                Some(provider) => import::CandidateSource::Bundled {
+                    provider: Box::new(provider),
+                },
+                None => import::CandidateSource::Remote {
+                    spec_url: spec_url.unwrap(),
+                    selection: Selection::default(),
+                },
+            },
             lifetime: if self.listeners[owner].source_registry_file.is_some() {
                 Lifetime::Persistent
             } else {
@@ -987,7 +1141,7 @@ impl Manager {
         let _addition = self
             .addition_owner(owner, candidate.registration_key())
             .await;
-        if let Some(result) = self.existing_registration(owner, candidate.registration_key()) {
+        if let Some(result) = self.existing_registration(owner, candidate.registration_key())? {
             return Ok(result);
         }
         if !generated_name {
@@ -1008,7 +1162,6 @@ impl Manager {
                 format: FORMAT,
                 accepted_at: epoch(),
                 updated_at: epoch(),
-                removed: false,
                 disabled: None,
             };
             self.commit(owner.to_owned(), generated_name, record).await
@@ -1095,12 +1248,12 @@ impl Manager {
             let mut inner = this.inner.lock().unwrap();
             // Recheck duplicate URLs under the publication lock, including racing adds.
             if let Some(r) = inner.state.records.values().find(|r| {
-                !r.removed
+                !r.removed()
                     && r.owner == owner
                     && r.candidate.registration_key() == record.candidate.registration_key()
             }) {
                 let snapshot = this.catalog.read();
-                return published_registration(&snapshot, &owner, r.candidate.registration_key())
+                return published_registration(&snapshot, &owner, r.candidate.registration_key())?
                     .cloned()
                     .context("registered source publication missing");
             }
@@ -1116,7 +1269,7 @@ impl Manager {
                         state
                             .records
                             .values()
-                            .filter(|r| !r.removed && r.owner == owner)
+                            .filter(|r| !r.removed() && r.owner == owner)
                             .map(|r| r.candidate.name.as_str()),
                     )
                     .collect();
@@ -1128,7 +1281,7 @@ impl Manager {
                 }
             }
             ensure!(
-                !state.records.values().any(|r| !r.removed
+                !state.records.values().any(|r| !r.removed()
                     && r.owner == owner
                     && r.candidate.name == record.candidate.name),
                 "source_name_reserved"
@@ -1152,15 +1305,11 @@ impl Manager {
                 &snapshot,
                 &owner,
                 state.records[&id].candidate.registration_key(),
-            )
+            )?
             .cloned()
             .context("registered source publication missing")?;
             if let Some(store) = inner.stores.get_mut(&owner) {
-                let mut saved = state.clone();
-                saved.records.retain(|_, record| {
-                    record.owner == owner && record.candidate.lifetime == Lifetime::Persistent
-                });
-                store.save(&saved)?;
+                store.save_owner(&owner, &state)?;
             }
             #[cfg(test)]
             if this
@@ -1329,28 +1478,25 @@ fn page(
     }
     Ok(result)
 }
-pub async fn inspect_cli(meta_config: &std::path::Path) -> Result<()> {
-    let mut cfg: crate::deployment::MetaConfig =
-        toml::from_str(&std::fs::read_to_string(meta_config).with_context(|| {
-            format!(
-                "failed to read deployment config file '{}'",
-                meta_config.display()
-            )
-        })?)?;
-    policy::resolve(&mut cfg, meta_config);
-    let registries: Vec<_> = cfg
-        .servers
-        .into_iter()
-        .filter_map(|(owner, listener)| listener.source_registry_file.map(|file| (owner, file)))
-        .collect();
-    ensure!(!registries.is_empty(), "persistent registry not configured");
-    let value = tokio::task::spawn_blocking(move || -> Result<_> {
-        registries
-            .into_iter()
-            .map(|(owner, file)| Ok((owner, store::inspect(&file)?)))
-            .collect::<Result<BTreeMap<_, _>>>()
+async fn inspect_registries(path: &std::path::Path) -> Result<BTreeMap<String, Value>> {
+    let cfg = crate::deployment::Deployment::registry_config(path, None).await?;
+    let listeners = crate::deployment::routing::EffectiveBindings::project(&cfg).listeners(&cfg);
+    tokio::task::spawn_blocking(move || {
+        let mut registries = BTreeMap::new();
+        for (owner, listener) in listeners {
+            if let Some(file) = &listener.source_registry_file {
+                let report = store::inspect_for_listener(file, &owner, &listener)?;
+                registries.insert(owner, report);
+            }
+        }
+        ensure!(!registries.is_empty(), "persistent registry not configured");
+        Ok(registries)
     })
-    .await??;
+    .await?
+}
+
+pub async fn inspect_cli(meta_config: &std::path::Path) -> Result<()> {
+    let value = inspect_registries(meta_config).await?;
     println!("{}", serde_json::to_string_pretty(&value)?);
     Ok(())
 }
@@ -1363,13 +1509,13 @@ enum Maintenance {
 
 fn resolve_source(state: &State, source: &str) -> Result<String> {
     if let Some(record) = state.records.get(source) {
-        ensure!(!record.removed, "source_not_manageable");
+        ensure!(!record.removed(), "source_not_manageable");
         return Ok(source.to_owned());
     }
     let mut matches = state
         .records
         .iter()
-        .filter(|(_, record)| !record.removed && record.candidate.name == source);
+        .filter(|(_, record)| !record.removed() && record.candidate.name == source);
     let (id, _) = matches.next().context("source_not_manageable")?;
     ensure!(
         matches.next().is_none(),
@@ -1385,7 +1531,7 @@ fn advance_record(record: &mut Record) -> Result<Value> {
         .context("revision exhausted")?;
     record.updated_at = epoch();
     Ok(
-        json!({"source_id":record.id,"name":record.candidate.name,"server":record.owner,"revision":record.revision,"removed":record.removed}),
+        json!({"source_id":record.id,"name":record.candidate.name,"server":record.owner,"revision":record.revision,"removed":record.removed()}),
     )
 }
 
@@ -1395,7 +1541,7 @@ fn remove_sources(state: &mut State, source: Option<&str>) -> Result<Vec<Value>>
         None => state
             .records
             .iter()
-            .filter(|(_, record)| !record.removed)
+            .filter(|(_, record)| !record.removed())
             .map(|(id, _)| id.clone())
             .collect(),
     };
@@ -1403,10 +1549,7 @@ fn remove_sources(state: &mut State, source: Option<&str>) -> Result<Vec<Value>>
         .into_iter()
         .map(|id| {
             let record = state.records.get_mut(&id).unwrap();
-            record.removed = true;
-            record.document.clear();
-            record.built = None;
-            record.candidate.provider = None;
+            record.remove();
             advance_record(record)
         })
         .collect()
@@ -1456,35 +1599,83 @@ async fn maintain_cli_action(
         })
         .await?
 }
+async fn acquire_cli_refresh_document(
+    cfg: &crate::deployment::MetaConfig,
+    path: &std::path::Path,
+    owner: &str,
+    candidate: &Candidate,
+    authority: &mut Option<crate::deployment::existing_read::ExistingRead>,
+) -> Result<Document> {
+    match candidate.remote_spec() {
+        Some(url) => {
+            let options = import::options(url, candidate.provider())?;
+            async {
+                match crate::discovery_relay::document::origin(&options).await {
+                    Ok(document) => Ok(document),
+                    Err(failure) if failure.fallback => {
+                        let relay_policy = cfg
+                            .relay_fallback
+                            .as_ref()
+                            .filter(|relay| relay.provider_metadata && relay.has_method("GET"));
+                        let Some(relay_policy) = relay_policy else {
+                            return Err(failure.error);
+                        };
+                        let relay = Arc::new(
+                            crate::discovery_relay::SearchRelay::load(relay_policy, path).await?,
+                        );
+                        let Ok(Some(prepared)) =
+                            crate::discovery_relay::document::prepare_fallback(&relay, &options)
+                        else {
+                            return Err(failure.error);
+                        };
+                        *authority = Some(
+                            crate::deployment::existing_read::ExistingRead::load(cfg, owner)
+                                .await?,
+                        );
+                        let client = authority
+                            .as_ref()
+                            .unwrap()
+                            .client()
+                            .with_document_relay(Some(relay));
+                        prepared.acquire(&client, failure).await
+                    }
+                    Err(failure) => Err(failure.error),
+                }
+            }
+            .await
+            .inspect_err(|error| {
+                crate::discovery_relay::document::log_failure(&options, error);
+            })
+        }
+        None => Ok(Document::local(curated::local_document(
+            candidate.provider().context("provider_required")?,
+        )?)),
+    }
+}
+
 async fn maintain_cli_owned(
     path: &std::path::Path,
     owner: &str,
     operation: Maintenance,
     network_override: Option<&crate::network::NetworkConfig>,
 ) -> Result<()> {
-    if matches!(operation, Maintenance::Refresh(_)) {
-        crate::deployment::Deployment::show_config_with_network(path, network_override).await?;
-    }
-    let mut cfg = crate::deployment::MetaConfig::parse_with_network(
-        &std::fs::read_to_string(path).with_context(|| {
-            format!("failed to read deployment config file '{}'", path.display())
-        })?,
-        network_override,
-    )?;
-    if let Some(t) = &mut cfg.treasury {
-        t.resolve(path);
-    }
-    policy::resolve(&mut cfg, path);
-    let file = cfg
-        .servers
-        .get(owner)
-        .context("unknown source endpoint")?
+    let (cfg, bindings) = if matches!(operation, Maintenance::Refresh(_)) {
+        let (cfg, resolution) =
+            crate::deployment::Deployment::validate_config_with_network(path, network_override)
+                .await?;
+        (cfg, Some(resolution.source_bindings))
+    } else {
+        let cfg = crate::deployment::Deployment::registry_config(path, network_override).await?;
+        (cfg, None)
+    };
+    let listener = cfg.servers.get(owner).context("unknown source endpoint")?;
+    let file = listener
         .source_registry_file
         .as_ref()
         .context("persistent registry not configured")?;
     ensure!(file.is_file(), "source registry does not exist");
-    let mut store = store::Store::open(file, &policy::protected_paths(&cfg, path))?;
-    let mut state = store.load()?;
+    let (mut store, mut state) =
+        store::Store::open_and_load(file, &policy::protected_paths(&cfg, path)?)?;
     ensure!(
         state.records.values().all(|record| record.owner == owner),
         "source registry belongs to another endpoint"
@@ -1499,78 +1690,21 @@ async fn maintain_cli_owned(
             Maintenance::Refresh(source) => {
                 let source_id = resolve_source(&state, &source)?;
                 let record = state.records.get_mut(&source_id).unwrap();
-                ensure!(
-                    cfg.servers
-                        .get(owner)
-                        .is_some_and(|s| policy::EndpointPolicy::from(s).management()),
-                    "provider_management_disabled"
-                );
-                ensure!(
-                    record.targets == [owner] && record.candidate.visibility == Visibility::Server,
-                    "source_scope_must_be_endpoint_local"
-                );
+                // Pending send_tools targets reserve names just as they do during restore.
+                let bindings = bindings.expect("validated refresh bindings");
+                require_management(listener)?;
+                record.validate_for_listener(owner, &bindings.listeners(&cfg)[owner])?;
                 crate::network::install(cfg.network.clone())?;
                 let mut candidate = record.candidate.clone();
-                if let Some(provider) = &candidate.provider {
-                    candidate.provider = Some(curated::AcceptedProvider::current(&provider.id)?);
+                if let import::CandidateSource::Bundled { provider } = &mut candidate.source {
+                    **provider = curated::AcceptedProvider::current(&provider.id)?;
                 }
-                let document = match candidate.remote_spec() {
-                    Some(url) => {
-                        let options = import::options(url, candidate.provider.as_ref())?;
-                        async {
-                            match crate::discovery_relay::document::origin(&options).await {
-                                Ok(document) => Ok(document),
-                                Err(failure) if failure.fallback => {
-                                    let relay_policy =
-                                        cfg.relay_fallback.as_ref().filter(|relay| {
-                                            relay.provider_metadata && relay.has_method("GET")
-                                        });
-                                    let Some(relay_policy) = relay_policy else {
-                                        return Err(failure.error);
-                                    };
-                                    let relay = Arc::new(
-                                        crate::discovery_relay::SearchRelay::load(
-                                            relay_policy,
-                                            path,
-                                        )
-                                        .await?,
-                                    );
-                                    let Some(prepared) =
-                                        crate::discovery_relay::document::prepare_fallback(
-                                            &relay, &options,
-                                        )?
-                                    else {
-                                        return Err(failure.error);
-                                    };
-                                    authority = Some(
-                                        crate::deployment::existing_read::ExistingRead::load(
-                                            &cfg, owner,
-                                        )
-                                        .await?,
-                                    );
-                                    let client = authority
-                                        .as_ref()
-                                        .unwrap()
-                                        .client()
-                                        .with_document_relay(Some(relay));
-                                    prepared.acquire(&client, failure).await
-                                }
-                                Err(failure) => Err(failure.error),
-                            }
-                        }
-                        .await
-                        .inspect_err(|error| {
-                            crate::discovery_relay::document::log_failure(&options, error);
-                        })?
-                    }
-                    None => Document::local(curated::local_document(
-                        candidate.provider.as_ref().context("provider_required")?,
-                    )?),
-                };
+                let document =
+                    acquire_cli_refresh_document(&cfg, path, owner, &candidate, &mut authority)
+                        .await?;
                 possible_payment = document.payment_may_have_occurred;
                 document.validate(|_, _, bytes| import::build(&candidate, bytes))?;
                 let bytes = (*document.body).clone();
-                candidate.spec_url = candidate.remote_spec().unwrap_or_default().to_owned();
                 record.built = None;
                 record.candidate = candidate;
                 record.hash = hash(&bytes);

@@ -5,9 +5,13 @@ name = "Brave Search Proxy"
 base_url = "https://search.agent.s.brave.app"
 prefix = "brave"
 include = ["/res/v1"]
-pricing_key = "x-payment-info"
 help_url = "https://search.agent.s.brave.app/llms.txt"
 instructions_text = "Paid Brave Search proxy: $0.005 per request in USDC on Base; this deployment sells the x402 v2 rail only. Query parameters forward to Brave. Use llm_context for search-grounded page passages, not an arbitrary URL fetch. Preserve source URLs and dates; no API key or account is used."
+
+[pricing]
+source = "catalog"
+format = "payment-info"
+key = "x-payment-info"
 
 [overrides.brave_web_search]
 description = "Search Brave's independent web index. Returns ranked web results plus related news, video, discussion and FAQ blocks. Use it for discovery and source URLs, not full page text."

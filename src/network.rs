@@ -289,9 +289,10 @@ pub struct NetworkConfig {
 }
 impl NetworkConfig {
     pub fn load(path: &Path) -> Result<Self> {
-        let mut file: Self =
-            toml::from_str(&std::fs::read_to_string(path).context("reading network config")?)
-                .context("invalid network config")?;
+        let mut file: Self = crate::config_io::parse_toml(
+            &std::fs::read_to_string(path).context("reading network config")?,
+        )
+        .context("invalid network config")?;
         file.network.validate()?;
         if let Some(relay) = &mut file.relay_fallback {
             relay.resolve_paths(path)?;
@@ -374,11 +375,11 @@ pub fn log_http(response: &reqwest::Response, stage: &str) {
         http_version = ?response.version(), "HTTP response protocol");
 }
 
-/// Separates legacy deterministic HTTP pooling from participating Tor selection.
+/// Separates deterministic HTTP pooling from participating Tor selection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum SelectionPolicy {
+pub(crate) enum SelectionPolicy {
     #[default]
-    Legacy,
+    Fixed,
     Participating,
 }
 
@@ -407,7 +408,7 @@ impl HttpTransport {
     pub(crate) fn uses_tor(&self) -> bool {
         self.tor
     }
-    pub fn selection(&self) -> SelectionPolicy {
+    pub(crate) fn selection(&self) -> SelectionPolicy {
         self.key.selection
     }
     pub fn origin(&self) -> &str {
@@ -600,15 +601,6 @@ impl NetworkContext {
     ) -> Result<reqwest::Client> {
         self.http_policy(id, url, timeout, false, HttpPolicy::COMPATIBLE)
     }
-    pub fn http_public(
-        &self,
-        id: &IsolationId,
-        url: &str,
-        timeout: impl Into<Option<Duration>>,
-    ) -> Result<reqwest::Client> {
-        public_url(url)?;
-        self.http_policy(id, url, timeout, true, HttpPolicy::COMPATIBLE)
-    }
     pub fn http_policy(
         &self,
         id: &IsolationId,
@@ -624,7 +616,7 @@ impl NetworkContext {
                 timeout,
                 public_only,
                 transport,
-                SelectionPolicy::Legacy,
+                SelectionPolicy::Fixed,
             )?
             .client
             .clone())
@@ -646,7 +638,7 @@ impl NetworkContext {
             SelectionPolicy::Participating,
         )
     }
-    pub fn http_transport(
+    pub(crate) fn http_transport(
         &self,
         id: &IsolationId,
         url: &str,
@@ -870,14 +862,6 @@ pub(crate) fn install_test_context(context: NetworkContext) {
         NETWORK.set(Arc::new(context)).is_ok(),
         "test policy already installed"
     );
-}
-pub fn provider_discovery(
-    url: &str,
-    timeout: impl Into<Option<Duration>>,
-    policy: HttpPolicy,
-) -> Result<reqwest::Client> {
-    provider_url(url)?;
-    global().http_policy(&IsolationId::discovery(url)?, url, timeout, false, policy)
 }
 pub fn discovery(url: &str, timeout: impl Into<Option<Duration>>) -> Result<reqwest::Client> {
     global().discovery(url, timeout)
@@ -1554,7 +1538,7 @@ mod retention_tests {
         let context = NetworkContext::new(NetworkPolicy::default()).unwrap();
         let origin = "https://api.example.com";
         let owner = IsolationId::discovery(origin).unwrap();
-        for selection in [SelectionPolicy::Legacy, SelectionPolicy::Participating] {
+        for selection in [SelectionPolicy::Fixed, SelectionPolicy::Participating] {
             let acquire = |timeout| {
                 context
                     .http_transport(
@@ -1735,7 +1719,7 @@ mod retention_tests {
                 Duration::from_secs(5),
                 false,
                 HttpPolicy::default(),
-                SelectionPolicy::Legacy,
+                SelectionPolicy::Fixed,
             )
             .unwrap();
         let repeated = context
@@ -1745,13 +1729,13 @@ mod retention_tests {
                 Duration::from_secs(5),
                 false,
                 HttpPolicy::default(),
-                SelectionPolicy::Legacy,
+                SelectionPolicy::Fixed,
             )
             .unwrap();
         assert!(Arc::ptr_eq(&first, &repeated));
         assert_eq!(first.identity, owner);
         assert_eq!(first.scope, owner);
-        assert_eq!(first.selection(), SelectionPolicy::Legacy);
+        assert_eq!(first.selection(), SelectionPolicy::Fixed);
 
         let participating = context
             .http_transport(
@@ -1776,7 +1760,7 @@ mod retention_tests {
                     Duration::from_secs(5),
                     false,
                     HttpPolicy::default(),
-                    SelectionPolicy::Legacy,
+                    SelectionPolicy::Fixed,
                 )
                 .unwrap(),
             context
@@ -1786,7 +1770,7 @@ mod retention_tests {
                     Duration::from_secs(5),
                     false,
                     HttpPolicy::default(),
-                    SelectionPolicy::Legacy,
+                    SelectionPolicy::Fixed,
                 )
                 .unwrap(),
             context
@@ -1796,7 +1780,7 @@ mod retention_tests {
                     Duration::from_secs(6),
                     false,
                     HttpPolicy::default(),
-                    SelectionPolicy::Legacy,
+                    SelectionPolicy::Fixed,
                 )
                 .unwrap(),
             context
@@ -1806,7 +1790,7 @@ mod retention_tests {
                     Duration::from_secs(5),
                     true,
                     HttpPolicy::default(),
-                    SelectionPolicy::Legacy,
+                    SelectionPolicy::Fixed,
                 )
                 .unwrap(),
             context
@@ -1816,7 +1800,7 @@ mod retention_tests {
                     Duration::from_secs(5),
                     false,
                     HttpPolicy::COMPATIBLE,
-                    SelectionPolicy::Legacy,
+                    SelectionPolicy::Fixed,
                 )
                 .unwrap(),
         ];
@@ -1840,7 +1824,7 @@ mod retention_tests {
                         Duration::from_secs(5),
                         false,
                         HttpPolicy::default(),
-                        SelectionPolicy::Legacy,
+                        SelectionPolicy::Fixed,
                     )
                     .unwrap()
             })
@@ -1865,19 +1849,19 @@ mod retention_tests {
         let other_wallet = IsolationId::evm("0x00000000000000000000000000000000000000bb").unwrap();
         let discovery_owner = IsolationId::discovery(origin).unwrap();
 
-        let legacy = context
+        let fixed = context
             .http_transport(
                 &owner,
                 origin,
                 Duration::from_secs(5),
                 false,
                 HttpPolicy::default(),
-                SelectionPolicy::Legacy,
+                SelectionPolicy::Fixed,
             )
             .unwrap();
-        assert_eq!(legacy.identity, owner);
-        assert_eq!(legacy.scope, owner);
-        assert!(context.http_candidate(&legacy).is_err());
+        assert_eq!(fixed.identity, owner);
+        assert_eq!(fixed.scope, owner);
+        assert!(context.http_candidate(&fixed).is_err());
 
         let selected0 = context
             .http_participating(
@@ -1964,7 +1948,7 @@ mod retention_tests {
 
         // First recovery promotes cand_a; late original completion and lost race cannot overwrite.
         assert!(!context.promote_http(&selected0, &selected0));
-        assert!(!context.promote_http(&legacy, &cand_a));
+        assert!(!context.promote_http(&fixed, &cand_a));
         assert!(!context.promote_http(&other_origin_slot, &cand_a));
         assert!(context.promote_http(&selected0, &cand_a));
         assert!(!context.promote_http(&selected0, &selected0));
@@ -1982,7 +1966,7 @@ mod retention_tests {
             .unwrap();
         assert!(Arc::ptr_eq(&after_promo, &cand_a));
 
-        // Sibling keys and legacy slot remain untouched by promotion.
+        // Sibling keys and fixed slot remain untouched by promotion.
         assert!(Arc::ptr_eq(
             &context
                 .http_transport(
@@ -1991,10 +1975,10 @@ mod retention_tests {
                     Duration::from_secs(5),
                     false,
                     HttpPolicy::default(),
-                    SelectionPolicy::Legacy,
+                    SelectionPolicy::Fixed,
                 )
                 .unwrap(),
-            &legacy
+            &fixed
         ));
         assert!(Arc::ptr_eq(
             &context

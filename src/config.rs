@@ -21,31 +21,34 @@ fn absolute(path: &Path) -> Result<PathBuf> {
         std::env::current_dir()?.join(path)
     })
 }
+pub(crate) fn local_spec(table: &toml::Table, declaring: &Path) -> Option<PathBuf> {
+    let spec = table.get("spec")?.as_str()?;
+    if spec.is_empty() || spec.starts_with("https://") || spec.starts_with("http://") {
+        return None;
+    }
+    Some(declaring.parent().unwrap_or(Path::new(".")).join(spec))
+}
 fn resolve_spec(table: &mut toml::Table, declaring: &Path) {
-    if let Some(toml::Value::String(spec)) = table.get_mut("spec")
-        && !spec.starts_with("https://")
-        && !spec.starts_with("http://")
-        && !spec.is_empty()
-    {
-        *spec = declaring
-            .parent()
-            .unwrap_or(Path::new("."))
-            .join(&*spec)
-            .to_string_lossy()
-            .into_owned();
+    if let Some(path) = local_spec(table, declaring) {
+        table.insert(
+            "spec".into(),
+            toml::Value::String(path.to_string_lossy().into_owned()),
+        );
     }
 }
 pub async fn read_table(path: &Path) -> Result<toml::Table> {
-    toml::from_str(
+    crate::config_io::parse_toml(
         &tokio::fs::read_to_string(path)
             .await
-            .with_context(|| format!("reading {}", path.display()))?,
+            .context("reading provider configuration")?,
     )
-    .with_context(|| format!("{}: expected TOML configuration", path.display()))
+    .context("expected TOML provider configuration")
 }
 pub fn validate(settings: &Config) -> Result<()> {
     ensure!(!settings.spec.trim().is_empty(), "spec is required");
-    settings.effective_pricing()?;
+    if let Some(pricing) = &settings.pricing {
+        pricing.validate()?;
+    }
     for url in settings.base_url.iter().chain(settings.help_url.iter()) {
         crate::network::provider_url(url)?;
     }
@@ -121,6 +124,9 @@ pub fn validate(settings: &Config) -> Result<()> {
     }
     Ok(())
 }
+pub(crate) const COMPOSITION_FIELDS: &[&str] =
+    &["extends", "overrides_patch", "response_mappings_patch"];
+
 pub async fn resolve(mut local: toml::Table, declaring: &Path) -> Result<ResolvedProvider> {
     let declaring = absolute(declaring)?;
     let mut inherited = toml::Table::new();
@@ -130,30 +136,26 @@ pub async fn resolve(mut local: toml::Table, declaring: &Path) -> Result<Resolve
             .as_str()
             .context("extends must be a file path string")?;
         let provider = declaring.parent().unwrap().join(relative);
-        inherited = read_table(&provider).await?;
+        inherited = read_table(&provider)
+            .await
+            .context("loading inherited provider")?;
         ensure!(
             !inherited.contains_key("extends"),
-            "provider {}: nested extends is not allowed",
-            provider.display()
+            "nested extends is not allowed"
         );
         // Validate inherited fields even if a local override would hide an error.
-        let inherited_settings: Config = toml::Value::Table(inherited.clone())
-            .try_into()
-            .context("invalid provider fields")?;
-        inherited_settings.effective_pricing()?;
+        let inherited_settings: Config =
+            crate::config_io::decode_toml(toml::Value::Table(inherited.clone()))
+                .context("invalid provider fields")?;
+        if let Some(pricing) = &inherited_settings.pricing {
+            pricing.validate()?;
+        }
         for key in inherited.keys() {
             origins.insert(key.clone(), provider.display().to_string());
         }
         resolve_spec(&mut inherited, &provider);
     }
     resolve_spec(&mut local, &declaring);
-    // The legacy shorthand and typed declaration are one replaceable setting.
-    if local.contains_key("pricing") || local.contains_key("pricing_key") {
-        inherited.remove("pricing");
-        inherited.remove("pricing_key");
-        origins.remove("pricing");
-        origins.remove("pricing_key");
-    }
     let declaring = declaring.display().to_string();
     patch::compose(&mut inherited, &mut local, &mut origins, &declaring)?;
     // Whole fields retain their replacement behavior.
@@ -161,8 +163,7 @@ pub async fn resolve(mut local: toml::Table, declaring: &Path) -> Result<Resolve
         origins.insert(key.clone(), declaring.clone());
         inherited.insert(key, value);
     }
-    let settings: Config = toml::Value::Table(inherited)
-        .try_into()
+    let settings: Config = crate::config_io::decode_toml(toml::Value::Table(inherited))
         .context("invalid source fields")?;
     validate(&settings)?;
     for key in serde_json::to_value(&settings)?.as_object().unwrap().keys() {
@@ -179,6 +180,27 @@ pub async fn load(path: &Path) -> Result<ResolvedProvider> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn inherited_path_is_absent_from_error_chains() {
+        let dir = tempfile::tempdir().unwrap();
+        for content in [
+            None,
+            Some("[broken"),
+            Some("extends='more.toml'"),
+            Some("spec=3"),
+        ] {
+            if let Some(text) = content {
+                std::fs::write(dir.path().join("PRIVATE_PATH"), text).unwrap();
+            }
+            let local = toml::from_str("extends='PRIVATE_PATH'").unwrap();
+            let error = resolve(local, &dir.path().join("provider.toml"))
+                .await
+                .err()
+                .unwrap();
+            assert!(!format!("{error:?}").contains("PRIVATE_PATH"));
+        }
+    }
 
     #[test]
     fn provider_x402_version_accepts_only_explicit_protocol_numbers() {

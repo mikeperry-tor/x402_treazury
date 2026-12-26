@@ -19,6 +19,8 @@ pub struct DescriptionRendering {
 }
 
 impl DescriptionRendering {
+    // Upstream OpenAPI descriptions can end in a generated price even without
+    // a provider override. Strip only a complete matching suffix.
     pub(super) fn operation(
         cfg: &Config,
         op: &Value,
@@ -89,6 +91,7 @@ impl DescriptionRendering {
         if let Some(max) = self.max_chars
             && rendered.chars().count() > max
         {
+            let tool = super::diagnostics::tool_label(tool);
             tracing::warn!(
                 category = "tool_description_truncated",
                 tool,

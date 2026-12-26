@@ -276,7 +276,7 @@ impl crate::catalog::Config {
                 self.cover_traffic = Some(profile);
             } else {
                 tracing::info!(
-                    code = "cover_no_same_origin_resource", source = ?self.prefix,
+                    code = "cover_no_same_origin_resource", source = self.diagnostic_source(),
                     api_origin = %origin.origin().ascii_serialization(),
                     catalog_origin = ?catalog_url.as_ref().map(|u| u.origin().ascii_serialization()),
                     catalog_reason,
@@ -318,8 +318,8 @@ fn automatic_candidate(
 impl Config {
     /// Conservative range-only profile; the endpoint must still qualify at runtime.
     pub fn catalog_default(url: String) -> Self {
-        let mut config: Self =
-            toml::from_str(include_str!("default.toml")).expect("tested built-in cover profile");
+        let mut config: Self = crate::config_io::parse_toml(include_str!("default.toml"))
+            .expect("tested built-in cover profile");
         config.url = url;
         config
     }

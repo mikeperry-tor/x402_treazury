@@ -145,7 +145,7 @@ impl Manager {
                 possible_payment = result.payment_may_have_occurred;
                 if !result.advisories.is_empty() { output["warnings"] = json!(result.advisories); }
                 let text = result.text;
-                let listing: Value = match serde_json::from_str(&text) {
+                let listing: Value = match crate::strict_json::from_str(&text) {
                     Ok(listing) => listing,
                     Err(_) => {
                         output["listing"] = json!(text);
@@ -293,7 +293,7 @@ fn usage_failure(documentation: &mut Value, error: &anyhow::Error) {
     if let Some(status) = captured.status() {
         documentation["http_status"] = json!(status);
     }
-    if error.is::<document::IncompleteDocument>() {
+    if error.is::<document::IncompleteResponse>() {
         documentation["status"] = json!("http_error");
         documentation["reason"] = json!("documentation partial_response");
     } else if let Some(status) = error.downcast_ref::<RejectedDocument>() {
@@ -304,17 +304,14 @@ fn usage_failure(documentation: &mut Value, error: &anyhow::Error) {
             json!("documentation max_help_bytes exceeded; complete content rejected");
         documentation["limit_setting"] = json!(limit.setting);
         documentation["limit_bytes"] = json!(limit.limit);
-    } else if let Some(status) = captured
-        .status()
-        .and_then(|status| StatusCode::from_u16(status).ok())
-    {
+    } else if let Some(status) = captured.rejection_status() {
         documentation["status"] = json!(response_status(status));
     } else {
         documentation["status"] = json!("unreachable");
-        documentation["reason"] = json!(match error.downcast_ref::<reqwest::Error>() {
-            Some(e) if e.is_timeout() && e.is_connect() => "documentation connection_timeout",
-            Some(e) if e.is_timeout() => "documentation read_inactivity",
-            Some(e) if e.is_connect() => "documentation connection_failed",
+        documentation["reason"] = json!(match captured.transport() {
+            Some("connection_timeout") => "documentation connection_timeout",
+            Some("read_inactivity") => "documentation read_inactivity",
+            Some("connection") => "documentation connection_failed",
             _ => "documentation request_failed",
         });
     }
@@ -377,19 +374,16 @@ fn failure(error: &anyhow::Error) -> Value {
     let captured = SharedFailure::capture(error, "document request_failed");
     let mut result = if let Some(limit) = error.downcast_ref::<crate::limits::DownloadLimit>() {
         json!({"status":"too_large","reason":limit.to_string()})
-    } else if error.is::<document::IncompleteDocument>() {
+    } else if error.is::<document::IncompleteResponse>() {
         json!({"status":"invalid_document","reason":"partial_response"})
     } else if let Some(status) = error.downcast_ref::<RejectedDocument>() {
         json!({"status":status.0})
-    } else if let Some(status) = captured
-        .status()
-        .and_then(|status| StatusCode::from_u16(status).ok())
-    {
+    } else if let Some(status) = captured.rejection_status() {
         json!({"status":response_status(status)})
     } else {
-        let category = match error.downcast_ref::<reqwest::Error>() {
-            Some(e) if e.is_timeout() => "timeout",
-            Some(e) if e.is_connect() => "connection_failed",
+        let category = match captured.transport() {
+            Some("connection_timeout" | "read_inactivity") => "timeout",
+            Some("connection") => "connection_failed",
             _ => "request_failed",
         };
         json!({"status":"unreachable","reason":category})
@@ -464,7 +458,7 @@ fn classify(kind: &str, mime: Option<&str>, bytes: &[u8]) -> &'static str {
             "unverified_candidate"
         };
     }
-    let Ok(doc) = serde_json::from_slice::<Value>(bytes) else {
+    let Ok(doc) = crate::strict_json::from_slice::<Value>(bytes) else {
         return "invalid_document";
     };
     if doc["openapi"].as_str().is_some_and(|v| v.starts_with("3."))
@@ -483,6 +477,30 @@ fn classify(kind: &str, mime: Option<&str>, bytes: &[u8]) -> &'static str {
 #[cfg(test)]
 mod root_tests {
     use super::*;
+    #[test]
+    fn interrupted_success_keeps_status_and_cause_for_usage_and_probes() {
+        use crate::payment::error::{Cause, ExchangeError};
+        let mut facts = ExchangeError::capture(&anyhow::anyhow!("fixture"));
+        facts.status = Some(200);
+        facts.cause = Cause::Transport("read_inactivity");
+        let error = anyhow::Error::new(facts);
+        let mut usage = json!({});
+        usage_failure(&mut usage, &error);
+        assert_eq!(usage["http_status"], 200);
+        assert_eq!(usage["status"], "unreachable");
+        assert_eq!(usage["reason"], "documentation read_inactivity");
+        let probe = failure(&error);
+        assert_eq!(probe["get_status"], 200);
+        assert_eq!(probe["status"], "unreachable");
+        assert_eq!(probe["reason"], "timeout");
+    }
+
+    #[test]
+    fn ambiguous_paths_never_verify_a_candidate() {
+        let bytes =
+            br#"{"openapi":"3.0.3","info":{"title":"test","version":"1"},"paths":null,"paths":{}}"#;
+        assert_eq!(classify("openapi", None, bytes), "invalid_document");
+    }
     #[test]
     fn origin_root_only_probes_fixed_documents() {
         let urls = candidates("https://api.example.com/", None).unwrap();

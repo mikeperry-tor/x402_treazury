@@ -28,12 +28,7 @@ fn advertised_prices_select_the_initial_payer_without_unsigned_discovery() {
         ])
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::exact::assert_passed(&output);
 }
 
 #[tokio::test]

@@ -860,7 +860,7 @@ async fn races_and_eviction(f: &Fixture, socks: &crate::test_socks::Socks) {
                 None,
                 false,
                 HttpPolicy::COMPATIBLE,
-                network::SelectionPolicy::Legacy,
+                network::SelectionPolicy::Fixed,
             )
             .unwrap();
     }

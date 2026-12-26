@@ -39,7 +39,7 @@ pub(super) fn request(args: &Map<String, Value>, curated: bool) -> Result<reqwes
 }
 
 pub(super) fn parse_response(bytes: &[u8]) -> Result<Value> {
-    let value: Value = serde_json::from_slice(bytes).map_err(|_| {
+    let value: Value = crate::strict_json::from_slice(bytes).map_err(|_| {
         anyhow::Error::new(crate::discovery_relay::RelayFailure::rejected_response())
             .context("coinbase_search response invalid_json")
     })?;
@@ -117,7 +117,11 @@ impl Manager {
                     };
                     tracing::info!("Configured paid relay selected as fallback for the Coinbase directory search");
                     let response = relay.fetch(owned_client.with_relay_purpose(crate::discovery_relay::Purpose::SourceDiscovery), url.as_str(), validate_response, failure.retry_after).await
-                        .context("coinbase_search fallback failed; do not automatically repeat: payment or side effects may have occurred")?;
+                        .map_err(|error| if crate::payment::may_have_charged(&error) {
+                        error
+                    } else {
+                        error.context("coinbase_search fallback failed")
+                    })?;
                     let paid = response.payment_may_have_occurred;
                     let value = crate::payment::with_payment_context(paid, parse_response(&response.body))?;
                     output(value, &response.via, paid)
@@ -127,7 +131,7 @@ impl Manager {
             result.inspect_err(|error| {
                 let failure = crate::discovery_relay::RelayFailure::from_error(error);
                 let limit = error.downcast_ref::<crate::limits::DownloadLimit>();
-                let authorization_may_charge = error.is::<crate::payment::PossiblePayment>();
+                let authorization_may_charge = crate::payment::may_have_charged(error);
                 tracing::warn!(
                     listener,
                     stage = "coinbase_search",
@@ -144,7 +148,13 @@ impl Manager {
                         "Coinbase directory search failed; no valid result was obtained"
                     }
                 );
-            }).map_err(|error| crate::payment::ApiExecution { non_read: false }.attach(error))
+            }).map_err(|error| {
+                use crate::payment::error::ExchangeError;
+                if error.downcast_ref::<ExchangeError>().is_some_and(|e| e.may_have_charged && e.non_read == Some(false)) {
+                    return error;
+                }
+                ExchangeError::api(error, false, false)
+            })
         }).await?
     }
 }
@@ -158,7 +168,7 @@ async fn origin(
     selected: &Arc<network::HttpTransport>,
     limit: usize,
 ) -> std::result::Result<Value, network::acquisition::Failure> {
-    use network::acquisition::{self, Failure, FallbackPolicy};
+    use network::acquisition::{self, Failure};
     let factory = network::global();
     let acquired = acquisition::run(
         factory,
@@ -183,9 +193,9 @@ async fn origin(
                     .contains_key(reqwest::header::CONTENT_RANGE)
             {
                 return Err(Failure::validation(
-                    anyhow::Error::new(crate::discovery_relay::document::IncompleteDocument {
-                        status: status.as_u16(),
-                    })
+                    anyhow::Error::new(crate::payment::IncompleteResponse::Document(
+                        status.as_u16(),
+                    ))
                     .context(facts),
                 ));
             }
@@ -199,20 +209,14 @@ async fn origin(
                 if status == reqwest::StatusCode::PAYMENT_REQUIRED {
                     return Err(Failure::validation(error));
                 }
-                return Err(Failure::status(
-                    error,
-                    status,
-                    response.headers(),
-                    FallbackPolicy::RemoteFailures,
-                ));
+                return Err(Failure::status(error, status, response.headers()));
             }
             let bytes =
                 crate::limits::read(response, limit, "Coinbase search", "max_response_bytes")
                     .await
                     .map_err(|error| Failure::body(error.context(facts)))?;
-            parse_response(&bytes).map_err(|error| {
-                Failure::remote_content(error.context(facts), FallbackPolicy::RemoteFailures)
-            })
+            parse_response(&bytes)
+                .map_err(|error| Failure::invalid_remote_content(error.context(facts)))
         },
     )
     .await
@@ -224,15 +228,9 @@ async fn origin(
             acquisition::FailureKind::Transport | acquisition::FailureKind::HttpStatus(_)
         ) {
             let error = failure.error.downcast_ref::<reqwest::Error>();
-            let reason = if error.is_some_and(|error| error.is_timeout() && error.is_connect()) {
-                "connection_timeout"
-            } else if error.is_some_and(reqwest::Error::is_timeout) {
-                "read_inactivity"
-            } else if error.is_some() {
-                "transport"
-            } else {
-                "http_status"
-            };
+            let reason = error
+                .map(crate::payment::diagnostics::transport_reason)
+                .unwrap_or("http_status");
             tracing::debug!(
                 stage = "coinbase_search_origin",
                 reason,
@@ -247,3 +245,10 @@ async fn origin(
 #[cfg(test)]
 #[path = "coinbase_tests.rs"]
 mod tests;
+
+#[test]
+fn directory_rejects_ambiguous_json() {
+    for raw in [r#"{"a":1,"\u0061":2}"#, r#"{"a":18446744073709551617}"#] {
+        assert!(parse_response(raw.as_bytes()).is_err());
+    }
+}

@@ -273,18 +273,7 @@ async fn unix_socks_endpoint_routes_grpc_without_direct_fallback() {
         Indexer,
         lightwallet_protocol::{BlockId, BlockRange},
     };
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let app = axum::Router::new().fallback(|| async {
-        let frames = vec![0, 0, 0, 0, 2, 16, 1, 0, 0, 0, 0, 2, 16, 2];
-        (
-            [("content-type", "application/grpc"), ("grpc-status", "0")],
-            frames,
-        )
-    });
-    let server = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
+    let (addr, server) = two_block_server().await;
     let dir = tempfile::Builder::new()
         .prefix("x402socks")
         .tempdir_in("/tmp")
@@ -498,18 +487,7 @@ async fn grpc_remote_dns_authenticated_streaming_and_channel_isolation() {
         Indexer,
         lightwallet_protocol::{BlockId, BlockRange},
     };
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let app = axum::Router::new().fallback(|| async {
-        let frames = vec![0, 0, 0, 0, 2, 16, 1, 0, 0, 0, 0, 2, 16, 2];
-        (
-            [("content-type", "application/grpc"), ("grpc-status", "0")],
-            frames,
-        )
-    });
-    let server = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
+    let (addr, server) = two_block_server().await;
     let proxy = Socks::start(BTreeMap::from([("grpc.invalid".into(), addr)]), Fault::None).await;
     let ctx = NetworkContext::new(policy(&proxy)).unwrap();
     for id in [
@@ -633,12 +611,16 @@ async fn public_only_tor_uses_remote_dns_and_existing_isolation_without_fallback
     let proxy = Socks::start(BTreeMap::new(), Fault::Refuse).await;
     let context = NetworkContext::new(policy(&proxy)).unwrap();
     let url = "https://api.example.com/openapi.json";
+    let compatible = x402_treazury::network::HttpPolicy {
+        allow_http1: true,
+        allow_tls12: true,
+    };
     for id in [
         IsolationId::discovery(url).unwrap(),
         IsolationId::evm("0x0000000000000000000000000000000000000001").unwrap(),
     ] {
         let client = context
-            .http_public(&id, url, Duration::from_secs(2))
+            .http_policy(&id, url, Duration::from_secs(2), true, compatible)
             .unwrap();
         assert!(client.get(url).send().await.is_err());
         let records = proxy.records.lock().unwrap();
@@ -653,10 +635,12 @@ async fn public_only_tor_uses_remote_dns_and_existing_isolation_without_fallback
     assert_eq!(proxy.records.lock().unwrap().len(), 2);
     assert!(
         context
-            .http_public(
+            .http_policy(
                 &IsolationId::bootstrap(),
                 "https://127.0.0.1/",
-                Duration::from_secs(2)
+                Duration::from_secs(2),
+                true,
+                compatible
             )
             .is_err()
     );
@@ -1259,4 +1243,20 @@ async fn grpc_queued_timeout_and_cancellation_do_not_dispatch_when_capacity_retu
         .await
         .unwrap()
         .unwrap();
+}
+
+async fn two_block_server() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = axum::Router::new().fallback(|| async {
+        let frames = vec![0, 0, 0, 0, 2, 16, 1, 0, 0, 0, 0, 2, 16, 2];
+        (
+            [("content-type", "application/grpc"), ("grpc-status", "0")],
+            frames,
+        )
+    });
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (addr, server)
 }

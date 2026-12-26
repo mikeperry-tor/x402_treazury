@@ -118,9 +118,14 @@ async fn reported_destination_errors_keep_actual_provider_status_and_no_replay()
     let presented = crate::payment::present_api_error(&error).unwrap();
     assert!(presented.starts_with("Provider API HTTP 200 OK; destination HTTP 404 Not Found."));
     assert!(!presented.contains("PRIVATE"));
-    assert!(error.is::<crate::payment::PossiblePayment>());
+    assert!(crate::payment::may_have_charged(&error));
     let binding = crate::catalog_refresh::Binding::new(|_| {});
-    binding.observe(None, Some(&error));
+    let exchange = crate::payment::error::ExchangeError::capture(&error);
+    assert_eq!(
+        exchange.attribution,
+        crate::payment::error::Attribution::RelayTarget
+    );
+    binding.observe(None, Some(&exchange));
     assert!(
         binding.refreshing(),
         "paying the relay does not sign the target request"
@@ -147,7 +152,12 @@ async fn relay_service_removal_statuses_and_invalid_envelopes_do_not_refresh_tar
             .err()
             .expect("relay rejection");
         let binding = crate::catalog_refresh::Binding::new(|_| {});
-        binding.observe(None, Some(&error));
+        let exchange = crate::payment::error::ExchangeError::capture(&error);
+        assert_eq!(
+            exchange.attribution,
+            crate::payment::error::Attribution::RelayService
+        );
+        binding.observe(None, Some(&exchange));
         assert!(!binding.refreshing());
         harness.assert_order(&[(0, false), (0, true)]);
     }
@@ -158,7 +168,12 @@ async fn relay_service_removal_statuses_and_invalid_envelopes_do_not_refresh_tar
         .err()
         .expect("relay rejection");
     let binding = crate::catalog_refresh::Binding::new(|_| {});
-    binding.observe(None, Some(&error));
+    let exchange = crate::payment::error::ExchangeError::capture(&error);
+    assert_eq!(
+        exchange.attribution,
+        crate::payment::error::Attribution::RelayService
+    );
+    binding.observe(None, Some(&exchange));
     assert!(!binding.refreshing());
     harness.assert_order(&[(0, false), (0, true)]);
 }
@@ -375,8 +390,8 @@ async fn search_rejects_status_and_body_then_retains_each_paid_outcome_without_r
                 .as_ref()
                 .err()
                 .unwrap();
-            assert_eq!(failure.reason, reason);
-            assert!(failure.possible && failure.advance);
+            assert_eq!(failure.exchange.cause.code(), reason);
+            assert!(failure.exchange.may_have_charged && failure.exchange.advance);
         }
     }
     let cached = harness
@@ -494,6 +509,34 @@ async fn malformed_paid_envelope_and_explicit_delivery_truncation_advance() {
 }
 
 #[tokio::test]
+async fn catalog_complexity_stops_after_the_first_paid_response() {
+    for depth in [65, 128] {
+        let deep = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+        let harness = Harness::new(vec![
+            (Format::Curl, curl(200, &deep)),
+            (Format::Agproxy, agproxy(200, "{}", false)),
+        ])
+        .await;
+        let error = harness
+            .acquire(&target(Method::GET), Contract::Catalog, 4096, None)
+            .await
+            .err()
+            .expect("a local catalog limit stops relay traversal");
+        assert_eq!(
+            error
+                .downcast_ref::<TargetFailure>()
+                .unwrap()
+                .exchange
+                .cause
+                .code(),
+            "catalog_complexity"
+        );
+        assert!(crate::payment::may_have_charged(&error));
+        harness.assert_order(&[(0, false), (0, true)]);
+    }
+}
+
+#[tokio::test]
 async fn unsolicited_catalog_not_modified_stays_terminal_despite_delivery_metadata() {
     for incomplete in [false, true] {
         let mut failed = curl(304, "");
@@ -515,9 +558,9 @@ async fn unsolicited_catalog_not_modified_stays_terminal_despite_delivery_metada
                 .err()
                 .expect("unsolicited 304 must not purchase another response");
             let failure = error.downcast_ref::<TargetFailure>().unwrap();
-            assert_eq!(failure.reason, "unsolicited_not_modified");
-            assert_eq!(failure.status, Some(304));
-            assert!(error.is::<document::PossiblePayment>());
+            assert_eq!(failure.exchange.cause.code(), "unsolicited_not_modified");
+            assert_eq!(failure.exchange.status, Some(304));
+            assert!(crate::payment::may_have_charged(&error));
             harness.assert_order(&[(0, false), (0, true)]);
         }
     }
@@ -546,7 +589,12 @@ async fn target_partial_documents_stay_terminal_when_relay_also_reports_truncati
                 .err()
                 .unwrap();
             assert_eq!(
-                error.downcast_ref::<TargetFailure>().unwrap().reason,
+                error
+                    .downcast_ref::<TargetFailure>()
+                    .unwrap()
+                    .exchange
+                    .cause
+                    .code(),
                 "partial_response"
             );
             assert!(format!("{error:#}").contains("may still charge"));
@@ -593,7 +641,12 @@ async fn curl_delivery_errors_preserve_known_terminal_status_and_header_contract
                 .err()
                 .unwrap();
             assert_eq!(
-                error.downcast_ref::<TargetFailure>().unwrap().reason,
+                error
+                    .downcast_ref::<TargetFailure>()
+                    .unwrap()
+                    .exchange
+                    .cause
+                    .code(),
                 if status == 402 {
                     "target_payment_required"
                 } else {
@@ -654,10 +707,14 @@ async fn runtime_documents_advance_no_http_delivery_failure_but_keep_known_404_t
         } else {
             let error = result.err().unwrap();
             assert_eq!(
-                error.downcast_ref::<TargetFailure>().unwrap().status,
+                error
+                    .downcast_ref::<TargetFailure>()
+                    .unwrap()
+                    .exchange
+                    .status,
                 Some(404)
             );
-            assert!(error.is::<document::PossiblePayment>());
+            assert!(crate::payment::may_have_charged(&error));
             harness.assert_order(&[(0, false), (0, true)]);
         }
     }
@@ -678,7 +735,6 @@ async fn prepared_document_needs_origin_eligibility_and_existing_authority_befor
         anyhow::anyhow!("fixture origin blocked"),
         StatusCode::FORBIDDEN,
         &HeaderMap::new(),
-        crate::network::acquisition::FallbackPolicy::BlockingFailures,
     );
     let error = document::fallback(&client, &options, failure)
         .await
@@ -866,10 +922,16 @@ async fn smaller_cached_response_bound_keeps_typed_failure_and_payment_warning_w
         .err()
         .unwrap();
     let failure = error.downcast_ref::<TargetFailure>().unwrap();
-    assert_eq!(failure.relay, Some(("curl", 1)));
+    assert_eq!(RelayFailure::from_error(&error).status(), Some(200));
+    assert_eq!(failure.relay, Some((Format::Curl, 1)));
     assert_eq!(failure.location, "local response policy");
-    log_failure(&Config::default(), "catalog", &error);
+    let config = Config {
+        prefix: Some("https://example.invalid/PRIVATE_PREFIX".into()),
+        ..Default::default()
+    };
+    log_failure(&config, "catalog", &error);
     let logs = std::fs::read_to_string(log.path()).unwrap();
+    assert!(!logs.contains("PRIVATE_PREFIX"));
     for expected in [
         "relay_format=\"curl\"",
         "relay_position=1",
@@ -911,8 +973,8 @@ async fn resumed_static_traversal_honors_absolute_retry_after_from_cached_failur
     // This is the retained failure state when another provider was not ready.
     // Its absolute delay must survive resumption rather than become new authority.
     let mut failure = TargetFailure::new("http_status", Some(503), true);
-    failure.possible = true;
-    failure.retry_after = Some(crate::network::RetryAfter::BeyondClock);
+    failure.exchange.may_have_charged = true;
+    failure.exchange.retry_after = Some(crate::network::RetryAfter::BeyondClock);
     let key = harness.sequence.cache_keys("wallet")[0].clone();
     state
         .lock()
@@ -944,9 +1006,9 @@ async fn resumed_static_traversal_honors_absolute_retry_after_from_cached_failur
         .err()
         .copied()
         .unwrap();
-    assert!(retained.possible);
+    assert!(retained.exchange.may_have_charged);
     assert!(matches!(
-        retained.retry_after,
+        retained.exchange.retry_after,
         Some(crate::network::RetryAfter::BeyondClock)
     ));
 }
@@ -1109,8 +1171,8 @@ async fn cached_failure_without_server_delay_cannot_erase_initial_origin_delay()
     .await;
     let state = Arc::new(tokio::sync::Mutex::new(State::default()));
     let mut failure = TargetFailure::new("http_status", Some(403), true);
-    failure.possible = true;
-    assert!(failure.retry_after.is_none());
+    failure.exchange.may_have_charged = true;
+    assert!(failure.exchange.retry_after.is_none());
     let key = harness.sequence.cache_keys("wallet")[0].clone();
     state
         .lock()
@@ -1184,9 +1246,9 @@ async fn paid_provider_retry_after_leaves_shared_cached_work_available() {
     })
     .await
     .expect("the paid provider outcome must finish before relay handoff waits");
-    assert!(failure.possible && failure.advance);
+    assert!(failure.exchange.may_have_charged && failure.exchange.advance);
     assert!(matches!(
-        failure.retry_after,
+        failure.exchange.retry_after,
         Some(crate::network::RetryAfter::BeyondClock)
     ));
     let reused = tokio::time::timeout(
@@ -1270,6 +1332,81 @@ async fn unsigned_provider_501_drops_stalled_body_before_next_paid_provider() {
     assert_eq!(response.body, br#"{"complete":true}"#);
     assert_eq!(response.via, "agproxy");
     harness.assert_order(&[(0, false), (1, false), (1, true)]);
+}
+
+#[tokio::test]
+async fn relay_header_capacity_stops_and_shares_the_paid_failure() {
+    if crate::test_log_capture::run_in_child(
+        "discovery_relay::list_tests::relay_header_capacity_stops_and_shares_the_paid_failure",
+    ) {
+        return;
+    }
+    let mut envelope = curl(200, "{}");
+    let mut probe = reqwest::header::HeaderMap::new();
+    for i in 0.. {
+        let name = format!("x-{i}");
+        if probe
+            .try_insert(
+                name.parse::<reqwest::header::HeaderName>().unwrap(),
+                reqwest::header::HeaderValue::from_static("1"),
+            )
+            .is_err()
+        {
+            Format::Curl
+                .decode(
+                    &serde_json::to_vec(&envelope).unwrap(),
+                    &target(Method::GET),
+                    4096,
+                    "max_response_bytes",
+                )
+                .unwrap();
+            envelope["headers"][name] = json!("1");
+            break;
+        }
+        envelope["headers"][name] = json!("1");
+    }
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .without_time()
+        .with_ansi(false)
+        .with_writer(log.reopen().unwrap())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let harness = Harness::new(vec![
+        (Format::Curl, envelope),
+        (Format::Agproxy, agproxy(200, "must not buy", false)),
+    ])
+    .await;
+    let state = Arc::new(tokio::sync::Mutex::new(State::default()));
+    for first in [true, false] {
+        let error = harness
+            .acquire(
+                &target(Method::GET),
+                Contract::Catalog,
+                4096,
+                Some(state.clone()),
+            )
+            .await
+            .err()
+            .unwrap();
+        let failure = error.downcast_ref::<TargetFailure>().unwrap();
+        assert_eq!(failure.location, "local response policy");
+        assert!(!failure.exchange.advance && failure.exchange.may_have_charged);
+        assert_eq!(failure.exchange.cause.code(), "relay_header_capacity");
+        if first {
+            log_failure(&Config::default(), "catalog", &error);
+        }
+    }
+    assert_eq!(state.lock().await.outcomes.len(), 1);
+    harness.assert_order(&[(0, false), (0, true)]);
+    let logs = std::fs::read_to_string(log.path()).unwrap();
+    assert_eq!(
+        logs.lines()
+            .filter(|line| line.contains("WARN") && line.contains("possible_submission=true"))
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -1361,7 +1498,7 @@ async fn catalog_relay_diagnostics_identify_each_failure_and_fallback_outcome() 
             let error = result.err().unwrap();
             let failure = error.downcast_ref::<TargetFailure>().unwrap();
             assert_eq!(failure.location, location);
-            assert!(error.is::<document::PossiblePayment>());
+            assert!(crate::payment::may_have_charged(&error));
             log_failure(
                 &Config {
                     discovery_source: Some("fixture_source".into()),
@@ -1444,12 +1581,9 @@ async fn retained_uncertain_relays_are_identified_without_another_acquisition() 
         .iter()
         .zip(harness.sequence.cache_keys("wallet"))
     {
-        let failure = TargetFailure {
-            possible: true,
-            definitive: false,
-            ..TargetFailure::new("invalid_relay_envelope", None, true)
-                .at_relay(entry, "relay response validation")
-        };
+        let failure = TargetFailure::new("invalid_relay_envelope", None, true)
+            .at_relay(entry, "relay response validation")
+            .submitted(crate::payment::error::Phase::Signed, true, false);
         state
             .lock()
             .await
@@ -1471,11 +1605,11 @@ async fn retained_uncertain_relays_are_identified_without_another_acquisition() 
         .unwrap();
     for error in [cached_error, error] {
         let failure = error.downcast_ref::<TargetFailure>().unwrap();
-        assert_eq!(failure.relay, Some(("agproxy", 2)));
+        assert_eq!(failure.relay, Some((Format::Agproxy, 2)));
         assert_eq!(failure.location, "relay response validation");
-        assert!(failure.advance);
-        assert!(failure.possible);
-        assert!(error.is::<document::PossiblePayment>());
+        assert!(failure.exchange.advance);
+        assert!(failure.exchange.may_have_charged);
+        assert!(crate::payment::may_have_charged(&error));
     }
     harness.assert_order(&[]);
 }
@@ -1519,7 +1653,9 @@ async fn paid_relay_service_failures_advance_without_replaying_the_authorization
             .filter_map(|outcome| outcome.as_ref().err())
         {
             assert!(
-                failure.advance && failure.possible && !failure.definitive,
+                failure.exchange.advance
+                    && failure.exchange.may_have_charged
+                    && !failure.exchange.definitive,
                 "{fault:?}: {failure:?}"
             );
         }
@@ -1552,6 +1688,7 @@ async fn paid_relay_service_failures_advance_without_replaying_the_authorization
                 harness.client.clone(),
                 &target,
                 Contract::Catalog,
+                TargetFailure::error,
                 4096,
                 "max_response_bytes",
                 None,
@@ -1603,10 +1740,10 @@ async fn uncertain_failures_exhaust_the_authored_list_and_preserve_all_possible_
             .await
             .err()
             .unwrap();
-        assert!(error.is::<document::PossiblePayment>());
+        assert!(crate::payment::may_have_charged(&error));
         let failure = error.downcast_ref::<TargetFailure>().unwrap();
-        assert_eq!(failure.relay, Some(("agproxy", 3)));
-        assert!(failure.advance);
+        assert_eq!(failure.relay, Some((Format::Agproxy, 3)));
+        assert!(failure.exchange.advance);
     }
     harness.assert_order(&[
         (0, false),
@@ -1647,4 +1784,19 @@ fn catalog_contract_uses_blocking_status_for_relay_advancement() {
             "catalog status {status} must advance"
         );
     }
+}
+
+#[test]
+fn earlier_charge_does_not_make_an_unsigned_relay_response_signed() {
+    use crate::payment::error::Phase;
+    let failure = TargetFailure::new("invalid_relay_envelope", None, true).submitted(
+        Phase::Unsigned,
+        true,
+        false,
+    );
+    let error = failure.error(true);
+    let saved = crate::payment::error::ExchangeError::capture(&error);
+    assert_eq!(saved.phase, Phase::Unsigned);
+    assert!(saved.may_have_charged);
+    assert!(!saved.definitive);
 }

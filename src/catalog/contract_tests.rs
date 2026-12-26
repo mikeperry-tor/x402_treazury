@@ -8,6 +8,20 @@ fn partial() -> Value {
 }
 
 #[test]
+fn strict_omissions_keep_operation_identity_out_of_unsafe_diagnostics() {
+    let document = json!({"operations":[{
+        "method":"PRIVATE_METHOD",
+        "path":"/read?token=PRIVATE_TOKEN",
+        "params":[{"name":"session","in":"cookie"}]
+    }, {"method":"GET","path":"/healthy"}]});
+    let built = build_catalog(&Config::default(), &document, "api").unwrap();
+    assert_eq!(built.issues[0].method, "PRIVATE_METHOD");
+    assert_eq!(built.issues[0].path, "/read?token=PRIVATE_TOKEN");
+    let error = built.complete_strict().unwrap_err();
+    assert!(!format!("{error:#}").contains("PRIVATE_"));
+}
+
+#[test]
 fn parameter_merge_keeps_first_position_and_last_resolved_definition() {
     let document = json!({"components":{"parameters":{"Shared":{"name":"id","in":"query","schema":{"type":"string"}}}},
     "paths":{"/{id}":{

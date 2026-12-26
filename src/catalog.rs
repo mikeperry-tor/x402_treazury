@@ -199,7 +199,7 @@ pub struct Config {
     #[serde(skip)]
     pub discovery_source: Option<String>,
     #[serde(skip)]
-    pub cache_revision: Option<String>,
+    pub cache_revisions: std::collections::BTreeMap<String, String>,
     #[serde(skip)]
     pub relay_fallback: Option<std::sync::Arc<crate::discovery_relay::Relay>>,
     /// Only deferred serving discovery waits for its SOCKS prerequisite.
@@ -273,7 +273,6 @@ pub struct Config {
     pub prefer_post: bool,
     pub tags: Vec<String>,
     pub exclude_tags: Vec<String>,
-    pub pricing_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pricing: Option<crate::pricing::advertised::PricingConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -286,6 +285,14 @@ pub struct Config {
 }
 
 impl Config {
+    pub(crate) fn diagnostic_source(&self) -> &str {
+        self.discovery_source
+            .as_deref()
+            .or(self.prefix.as_deref())
+            .and_then(crate::catalog::diagnostics::tool_pattern_label)
+            .unwrap_or("standalone")
+    }
+
     /// Inspect override tables and value types without loading a catalog.
     pub fn override_container_issues(&self) -> Vec<OverrideIssue> {
         overrides::container_issues(&self.overrides)
@@ -295,22 +302,11 @@ impl Config {
         overrides::check_issues(&self.override_container_issues())
     }
 
-    pub fn effective_pricing(&self) -> Result<Option<crate::pricing::advertised::PricingConfig>> {
-        use crate::pricing::advertised::PricingConfig;
-        if let Some(pricing) = &self.pricing {
-            pricing.validate()?;
-            if let Some(key) = &self.pricing_key {
-                ensure!(
-                    pricing.source == "catalog"
-                        && pricing.format == crate::pricing::advertised::PricingFormat::PaymentInfo
-                        && pricing.catalog_key() == Some(key.as_str()),
-                    "pricing_key contradicts explicit pricing settings"
-                );
-            }
-            Ok(Some(pricing.clone()))
-        } else {
-            Ok(self.pricing_key.as_deref().map(PricingConfig::legacy))
-        }
+    /// Translate the standalone operation key into a complete pricing declaration.
+    pub fn catalog_pricing(key: &str) -> Result<PricingConfig> {
+        let pricing = PricingConfig::catalog(key);
+        pricing.validate()?;
+        Ok(pricing)
     }
 
     /// Compile advice once for an operator inventory; tool contracts stay unchanged.
@@ -337,7 +333,7 @@ impl Default for Config {
             allow_empty_selection: false,
             selection_notices: Vec::new(),
             discovery_source: None,
-            cache_revision: None,
+            cache_revisions: Default::default(),
             relay_fallback: None,
             wait_for_startup_socks: false,
             http_cache_enabled: true,
@@ -378,7 +374,6 @@ impl Default for Config {
             prefer_post: true,
             tags: vec![],
             exclude_tags: vec![],
-            pricing_key: None,
             pricing: None,
             credit_pricing: None,
             overrides: json!({}),
@@ -461,6 +456,29 @@ pub struct RoutedRequest {
 }
 
 impl ToolSpec {
+    fn absolute_target(path: &str, overridden: bool) -> bool {
+        overridden || path.starts_with("https://") || path.starts_with("http://")
+    }
+
+    /// URL supplying the destination origin for a prepared inventory entry.
+    /// Help takes precedence over the operation that would otherwise be routed.
+    pub fn target_origin<'a>(
+        base: Option<&'a str>,
+        path: Option<&'a str>,
+        request: Option<&'a str>,
+        help: Option<&'a str>,
+    ) -> Result<&'a str> {
+        if let Some(url) = help {
+            return Ok(url);
+        }
+        let path = request.or(path).context("tool path missing")?;
+        if Self::absolute_target(path, request.is_some()) {
+            Ok(path)
+        } else {
+            base.context("source base URL missing")
+        }
+    }
+
     pub(crate) fn matches_selector(&self, pattern: &Regex, exclusion: bool) -> bool {
         matches_name(
             pattern,
@@ -549,7 +567,7 @@ impl ToolSpec {
         ensure!(
             !path.contains('{'),
             "missing path parameter for {}",
-            self.name
+            diagnostics::tool_label(&self.name)
         );
         // A template literal and an empty argument can also form a dot
         // segment. Inspect the assembled path, with one URL decoding pass.
@@ -566,10 +584,7 @@ impl ToolSpec {
             "dot path segment rejected"
         );
         // httpx appends relative paths to base_url, including a gateway prefix.
-        let url = if self.request_url.is_some()
-            || path.starts_with("https://")
-            || path.starts_with("http://")
-        {
+        let url = if Self::absolute_target(&path, self.request_url.is_some()) {
             path
         } else {
             format!(
@@ -821,7 +836,7 @@ impl RelayContinuation {
         .await
     }
     #[tracing::instrument(name = "catalog_relay", skip_all, fields(
-        source = self.config.discovery_source.as_deref().or(self.config.prefix.as_deref()).unwrap_or("standalone")
+        source = self.config.diagnostic_source()
     ))]
     async fn resume_mode(
         &self,
@@ -833,16 +848,12 @@ impl RelayContinuation {
         let cfg = &self.config;
         let error = &self.origin_error;
         let http_error = error.downcast_ref::<reqwest::Error>();
-        let reason = if http_error.is_some_and(|e| e.is_timeout() && e.is_connect()) {
-            "connection_timeout"
-        } else if http_error.is_some_and(reqwest::Error::is_timeout) {
-            "read_inactivity"
-        } else if http_error.is_some_and(reqwest::Error::is_connect) {
-            "connection"
-        } else if http_error.and_then(reqwest::Error::status).is_some() {
-            "http_status"
-        } else if http_error.is_some() {
-            "transport"
+        let reason = if let Some(http) = http_error {
+            if http.status().is_some() {
+                "http_status"
+            } else {
+                crate::payment::diagnostics::transport_reason(http)
+            }
         } else {
             error
                 .downcast_ref::<LoadStage>()
@@ -940,17 +951,13 @@ impl RelayContinuation {
     }
 }
 
-pub async fn load_json_discovery(cfg: &Config) -> Result<Value> {
-    load_json_discovery_with(cfg, crate::network::global()).await
-}
-
-pub(crate) async fn load_json_discovery_with(
+#[cfg(test)]
+pub(crate) async fn load_and_commit_json_discovery(
     cfg: &Config,
     network: &crate::network::NetworkContext,
 ) -> Result<Value> {
     let mut document = load_json_discovery_bounded(cfg, network, None).await?;
-    // This generic JSON convenience API accepts parsed content. API source callers
-    // use the bounded loader and commit only after source-specific validation.
+    // These tests accept the document as soon as it parses.
     document.commit().await;
     Ok((*document.document).clone())
 }
@@ -1260,8 +1267,7 @@ async fn fetch_catalog_origin(
     gate: Option<&std::sync::Arc<crate::network::DiscoveryCapacity>>,
     phase: Option<&CatalogPhase>,
 ) -> std::result::Result<LoadedCatalog, crate::network::acquisition::Failure> {
-    use crate::network::acquisition::{self, Failure, FallbackPolicy};
-    let policy = FallbackPolicy::RemoteFailures;
+    use crate::network::acquisition::{self, Failure};
     let source = &cfg.spec;
     let id = crate::network::IsolationId::discovery(source).map_err(Failure::local)?;
     let timeout = cfg
@@ -1307,7 +1313,10 @@ async fn fetch_catalog_origin(
                         .contains_key(reqwest::header::CONTENT_RANGE)
                     {
                         return Err(Failure::validation(
-                            anyhow::Error::new(IncompleteRelayCatalog).context(LoadStage::Body),
+                            anyhow::Error::new(crate::payment::IncompleteResponse::Catalog(
+                                status.as_u16(),
+                            ))
+                            .context(LoadStage::Body),
                         ));
                     }
                     let headers = response.headers().clone();
@@ -1331,13 +1340,12 @@ async fn fetch_catalog_origin(
                         anyhow::Error::new(error).context(LoadStage::Headers),
                         status,
                         &headers,
-                        policy,
                     ));
                 }
                 let (status, headers, bytes) = read_catalog_body(response, cfg.max_spec_bytes)
                     .await
                     .map_err(|error| {
-                        let mut failure = if error.is::<IncompleteRelayCatalog>() {
+                        let mut failure = if error.is::<crate::payment::IncompleteResponse>() {
                             Failure::validation(error)
                         } else {
                             Failure::body(error)
@@ -1347,8 +1355,7 @@ async fn fetch_catalog_origin(
                     })?;
                 // Tor I/O is complete; local parsing/cache publication owns no slot.
                 drop(_permit);
-                let document = parse_document(&bytes)
-                    .map_err(|error| Failure::remote_content(error, policy))?;
+                let document = parse_remote_document(&bytes)?;
                 let expires = crate::http_cache::advertised_expiry(
                     cfg.catalog_cache_ttl_seconds,
                     std::time::Duration::ZERO,
@@ -1403,15 +1410,6 @@ fn catalog_request(
     }
 }
 
-#[derive(Debug)]
-struct IncompleteRelayCatalog;
-impl std::fmt::Display for IncompleteRelayCatalog {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("catalog partial_response")
-    }
-}
-impl std::error::Error for IncompleteRelayCatalog {}
-
 async fn read_catalog_body(
     response: reqwest::Response,
     limit: usize,
@@ -1421,10 +1419,12 @@ async fn read_catalog_body(
     if status == reqwest::StatusCode::PARTIAL_CONTENT
         || headers.contains_key(reqwest::header::CONTENT_RANGE)
     {
-        return Err(IncompleteRelayCatalog.into());
+        return Err(crate::payment::IncompleteResponse::Catalog(status.as_u16()).into());
     }
     let body_started = std::time::Instant::now();
-    let bytes = crate::limits::read(response, limit, "static URL spec", "max_spec_bytes").await?;
+    let bytes = crate::limits::read(response, limit, "static URL spec", "max_spec_bytes")
+        .await
+        .map_err(|error| crate::payment::ResponseFacts::provider(status).attach(error))?;
     tracing::debug!(target: "x402_treazury::startup",
         body_ms = body_started.elapsed().as_millis() as u64, bytes = bytes.len(),
         "Catalog response body complete");
@@ -1497,9 +1497,34 @@ fn revalidate_cached_catalog(
     ))
 }
 
+/// The same content policy governs the first paid read and relay advancement.
+pub(crate) fn parse_remote_document(
+    bytes: &[u8],
+) -> std::result::Result<Value, crate::network::acquisition::Failure> {
+    use crate::network::acquisition::Failure;
+    parse_document(bytes).map_err(|error| {
+        if error.is::<expansion::ComplexityLimit>() {
+            Failure::validation(error)
+        } else {
+            Failure::invalid_remote_content(error)
+        }
+    })
+}
+
+#[test]
+fn duplicate_routing_keys_fail_before_operation_selection() {
+    assert!(parse_document(br#"{"paths":{"/a":{},"/a":{}}}"#).is_err());
+}
+
 pub(crate) fn parse_document(bytes: &[u8]) -> Result<Value> {
     let started = std::time::Instant::now();
-    let document: Value = serde_json::from_slice(bytes).context(LoadStage::Parse)?;
+    let document: Value = match crate::strict_json::from_slice(bytes) {
+        Ok(document) => document,
+        Err(error) => {
+            expansion::check_decode_depth(bytes)?;
+            return Err(error).context(LoadStage::Parse);
+        }
+    };
     // Validate actual conversion before cache publication, preserving the original
     // document and accepting generic JSON used by the shared document loader.
     if document.get("paths").is_some() || document.get("operations").is_some() {
@@ -2138,9 +2163,12 @@ fn validate_catalog_selectors(cfg: &Config) -> Result<()> {
 }
 
 fn embedded_pricing(cfg: &Config, root: &Value) -> Result<Option<PricingConfig>> {
-    Ok(match cfg.effective_pricing()? {
-        Some(pricing) if pricing.catalog_key().is_some() => Some(pricing),
-        None if root.get("paths").is_none() => Some(PricingConfig::legacy("pricing")),
+    Ok(match &cfg.pricing {
+        Some(pricing) => {
+            pricing.validate()?;
+            pricing.catalog_key().map(|_| pricing.clone())
+        }
+        None if root.get("paths").is_none() => Some(PricingConfig::catalog("pricing")),
         _ => None,
     })
 }
@@ -2291,14 +2319,17 @@ fn filter_tool_names(
     notices: &mut Vec<SelectionNotice>,
 ) -> Result<Vec<LegacyBinding>> {
     // Every selector sees the same compatible named inventory, including help.
+    let prefix = crate::catalog::diagnostics::tool_pattern_label(prefix);
     let mut compile = |selectors: &[String],
                        advisory: bool,
                        exclusion: bool,
                        setting: &'static str|
      -> Result<Vec<regex::Regex>> {
-        selectors.iter().map(|selector| {
+        selectors.iter().enumerate().map(|(index, selector)| {
             let pattern = crate::deployment::pattern(selector)?;
             if !tools.iter().any(|tool| tool.matches_selector(&pattern, exclusion)) {
+                let wildcard = selector.contains(['*', '?']);
+                let selector = crate::deployment::selector_label(selector, setting, index);
                 if exclusion {
                     tracing::info!(source=cfg.discovery_source.as_deref(), prefix, selector, setting="exclude_tools",
                         "Provider exclusion selector matches no compatible tools; exclusion has no current effect");
@@ -2306,8 +2337,8 @@ fn filter_tool_names(
                     tracing::info!(source=cfg.discovery_source.as_deref(), prefix, selector, setting, advisory,
                         "Unused provider recommendation matches no compatible tools; recommendation has no current effect");
                 } else if cfg.allow_empty_selection {
-                    notices.push(SelectionNotice {setting, selector: selector.clone()});
-                } else if selector.contains(['*', '?']) {
+                    notices.push(SelectionNotice {setting, selector});
+                } else if wildcard {
                     tracing::warn!(source=cfg.discovery_source.as_deref(), prefix, selector, setting, "Provider tool selector matches nothing");
                 } else {
                     if partial {bail!("provider tool selector {selector} matches no compatible tools; inspect omitted operations and operation selections");}
@@ -2681,7 +2712,6 @@ fn operation_tool(
     );
     let advertised_pricing = crate::pricing::advertised::AdvertisedPricing::new(
         normalized,
-        cfg.spec.clone(),
         (cfg.spec.starts_with("http://") || cfg.spec.starts_with("https://"))
             .then(std::time::Instant::now),
     );

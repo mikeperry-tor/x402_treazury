@@ -36,9 +36,9 @@ fn exact_selection_requires_explicit_currency_unit_and_fixed_amount() {
             "{value}"
         );
     }
-    let legacy = PricingConfig::legacy("x-price");
+    let catalog = PricingConfig::catalog("x-price");
     assert_eq!(
-        NormalizedPrice::parse(&legacy, &json!({"amount":"0.01","currency":"USD"}))
+        NormalizedPrice::parse(&catalog, &json!({"amount":"0.01","currency":"USD"}))
             .selection_amount,
         None
     );
@@ -847,10 +847,10 @@ fn normalized_dollars_follow_the_configured_adapter_shape() {
 
 #[test]
 fn unit_is_resolved_without_inventing_a_catalog_call() {
-    let cfg = PricingConfig::legacy("x-payment-info");
-    let legacy = NormalizedPrice::parse(&cfg, &json!({"amount":"0.05","currency":"USD"}));
-    assert_eq!(legacy.description(), "Listed: ~$0.05 [spec, no unit].");
-    assert_eq!(legacy.selection_amount, None);
+    let cfg = PricingConfig::catalog("x-payment-info");
+    let catalog = NormalizedPrice::parse(&cfg, &json!({"amount":"0.05","currency":"USD"}));
+    assert_eq!(catalog.description(), "Listed: ~$0.05 [spec, no unit].");
+    assert_eq!(catalog.selection_amount, None);
     let mut external = cfg;
     external.format = PricingFormat::X402Resources;
     let mut record = json!({"accepts":[{"scheme":"exact","network":"eip155:8453",
@@ -874,12 +874,12 @@ fn unit_is_resolved_without_inventing_a_catalog_call() {
 #[test]
 fn handle_clones_share_fresh_advertisements_independently_of_observed_cache() {
     let price = NormalizedPrice::parse(&config(), &json!({"amount":"0.01","currency":"USD"}));
-    let handle = AdvertisedPricing::new(price.clone(), "local.json".into(), None);
+    let handle = AdvertisedPricing::new(price.clone(), None);
     let clone = handle.clone();
     assert_eq!(clone.amount(), Some(U256::from(10_000)));
     handle.set_expires(0);
     assert_eq!(clone.amount(), None);
-    handle.replace(price, "metadata".into(), None);
+    handle.replace(price, None);
     assert_eq!(clone.amount(), Some(U256::from(10_000)));
     assert_eq!(AdvertisedPricing::default().amount(), None);
 }

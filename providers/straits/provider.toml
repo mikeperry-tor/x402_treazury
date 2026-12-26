@@ -105,7 +105,7 @@ pricing_description = "Free — no payment required."
 
 [overrides.straits_history_feed]
 description = "Read a historical series selected by feed. index-5min retains its wire name; current ticks are ten minutes apart and older pages can contain five-minute ticks; use days up to 7 and response nextBefore as before to page older ticks. Transit history is daily; stranded and AIS-gap series contain hourly buckets with gaps. Preserve response resolution and coverage."
-pricing_description = "Cost: ~$0.01/call [spec]. Invalid before values return 400 without charge."
+pricing_description = "Invalid before values return 400 without charge."
 
 [overrides.straits_history_feed.params]
 feed = "Historical series to retrieve. index-5min returns the original index tick history; other feeds use their own published daily or hourly resolution."

@@ -4,9 +4,13 @@ name = "Medical Codes (x402 Toolkit)"
 base_url = "https://medical-codes.x402tookit.com"
 prefix = "medical_codes"
 include = [""]
-pricing_key = "x-payment-info"
 help_url = "https://medical-codes.x402tookit.com/llms.txt"
 instructions_text = "Reference data only: preserve code sets, source dates and the distinction between a code existing and a payer covering it. Missing codes may be newer or older than the served data. Prefer 2s for ICD-10 and RxNorm, which include descriptions, billable status and drug profiles at lower prices."
+
+[pricing]
+source = "catalog"
+format = "payment-info"
+key = "x-payment-info"
 
 [overrides.medical_codes_icd10_lookup]
 description = "Look up an ICD-10-CM diagnosis code and return its official description, chapter and whether it is a complete code or a category header. This is a description lookup, not a claim that the code is payable."

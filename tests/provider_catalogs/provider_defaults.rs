@@ -6,37 +6,59 @@ use x402_treazury::{catalog, config};
 #[tokio::test]
 async fn ordinary_providers_admit_new_reads_inside_and_outside_naming_anchors() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    for provider in [
-        "agentfund",
-        "arkham",
-        "botsmith",
-        "brazilayer",
-        "datakoot",
-        "deepline",
-        "google-trends",
-        "ipintel",
-        "kronos",
-        "lonestar",
-        "pdl",
-        "x402stock",
-    ] {
-        let cfg = config::load(&root.join(format!("providers/{provider}.toml")))
+    let routed = [
+        "agentfund.toml",
+        "arkham.toml",
+        "botsmith.toml",
+        "brazilayer.toml",
+        "datakoot.toml",
+        "deepline.toml",
+        "google-trends.toml",
+        "ipintel.toml",
+        "kronos.toml",
+        "lonestar.toml",
+        "pdl.toml",
+        "x402stock.toml",
+    ];
+    let metadata_only = [
+        "agentutility/provider.toml",
+        "concordance/provider.toml",
+        "curl/provider.toml",
+        "glassnode/provider.toml",
+        "locus/provider.toml",
+        "newsgurus/provider.toml",
+        "straits/provider.toml",
+        "relayshield/phone-reputation.toml",
+    ];
+    for provider in routed.into_iter().chain(metadata_only) {
+        let cfg = config::load(&root.join(format!("providers/{provider}")))
             .await
             .unwrap()
             .settings;
-        let doc = json!({"paths":{
-            "/public-status":{"get":{"summary":"New public diagnostic"}},
-            "/api/v1/future-research":{"post":{"requestBody":{"content":{
-                "application/json":{"schema":{"type":"object","properties":{
-                    "query":{"type":"string"}},"required":["query"]}}
-            }}}}
-        }});
+        let metadata = metadata_only.contains(&provider);
+        let doc = if metadata {
+            assert!(!cfg.use_recommended_tools, "{provider}");
+            json!({"paths":{"/future-public-metadata":{"get":{"summary":"Synthetic supported public metadata","security":[]}}}})
+        } else {
+            json!({"paths":{
+                "/public-status":{"get":{"summary":"New public diagnostic"}},
+                "/api/v1/future-research":{"post":{"requestBody":{"content":{
+                    "application/json":{"schema":{"type":"object","properties":{
+                        "query":{"type":"string"}},"required":["query"]}}
+                }}}}
+            }})
+        };
         let tools = catalog::build_tools(&cfg, &doc, cfg.prefix.as_deref().unwrap())
             .unwrap_or_else(|e| panic!("{provider}: {e:#}"));
-        assert!(
-            tools.iter().any(|t| t.path == "/public-status"),
-            "{provider}"
-        );
+        let public = if metadata {
+            "/future-public-metadata"
+        } else {
+            "/public-status"
+        };
+        assert!(tools.iter().any(|t| t.path == public), "{provider}");
+        if metadata {
+            continue;
+        }
         let tool = tools
             .iter()
             .find(|t| t.path == "/api/v1/future-research")

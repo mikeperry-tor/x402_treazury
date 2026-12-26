@@ -7,4 +7,8 @@ prefix = "glassnode"
 include = ["/v1", ""]
 instructions_text = "Time-series fields t, v, and optional o mean Unix timestamp, value, and multi-value object."
 help_url = "https://docs.glassnode.com/basic-api/x402.md"
-pricing_key = "x-payment-info"
+
+[pricing]
+source = "catalog"
+format = "payment-info"
+key = "x-payment-info"

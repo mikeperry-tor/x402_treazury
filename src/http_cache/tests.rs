@@ -20,6 +20,48 @@ fn headers(values: &[(&str, &str)]) -> HeaderMap {
         .collect()
 }
 #[test]
+fn cache_first_open_waits_for_creator_descriptor_close() {
+    let dir = crate::private_fs::tempdir().unwrap();
+    let creator = CACHE_CREATE.lock().unwrap();
+    let path = dir.path().join("discovery-v1.sqlite");
+    let file = crate::private_fs::create_file(&path).unwrap();
+    let (send, recv) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let root = dir.path();
+        let worker = scope.spawn(move || {
+            send.send(()).unwrap();
+            let db = open(root).unwrap();
+            db.execute_batch("BEGIN IMMEDIATE").unwrap();
+            send.send(()).unwrap();
+            db
+        });
+        recv.recv().unwrap();
+        // A sibling must not take SQLite locks while the creator can release them.
+        let early = recv.recv_timeout(Duration::from_millis(100));
+        drop(file);
+        drop(creator);
+        let _writer = worker.join().unwrap();
+        assert!(matches!(
+            early,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        crate::private_fs::assert_writer_excluded(&path);
+    });
+}
+
+#[test]
+fn cache_reopen_preserves_other_connections_writer_lock() {
+    let dir = crate::private_fs::tempdir().unwrap();
+    let mut writer = open(dir.path()).unwrap();
+    let tx = writer
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    let _reader = open(dir.path()).unwrap();
+    crate::private_fs::assert_writer_excluded(&dir.path().join("discovery-v1.sqlite"));
+    tx.commit().unwrap();
+}
+
+#[test]
 fn private_http_freshness_and_validators() {
     let m = |h: &[(&str, &str)]| Metadata::from_headers(&headers(h), Duration::ZERO, None);
     assert!(m(&[]).is_none());
@@ -163,6 +205,8 @@ async fn handler(State(state): State<Arc<Mutex<Origin>>>, request: Request) -> R
             "",
         )
             .into_response(),
+        21 => format!("{}0{}", "[".repeat(65), "]".repeat(65)).into_response(),
+        22 => format!("{}0{}", "[".repeat(128), "]".repeat(128)).into_response(),
         _ => (
             axum::http::StatusCode::OK,
             [("cache-control", "max-age=600")],
@@ -188,13 +232,110 @@ fn config(dir: &Path) -> Config {
     }
 }
 fn client(url: &str) -> reqwest::Client {
-    crate::network::provider_discovery(url, Duration::from_secs(5), Default::default()).unwrap()
+    crate::network::provider_url(url).unwrap();
+    crate::network::global()
+        .http_policy(
+            &crate::network::IsolationId::discovery(url).unwrap(),
+            url,
+            Duration::from_secs(5),
+            false,
+            Default::default(),
+        )
+        .unwrap()
 }
-async fn catalog(url: &str, cfg: &Config) -> Result<serde_json::Value> {
+fn catalog_config(url: &str, cfg: &Config) -> Config {
     let mut cfg = cfg.clone();
     cfg.spec = url.to_owned();
-    catalog::load_json_discovery(&cfg).await
+    cfg
 }
+fn catalog_slot(url: &str, cfg: &Config) -> Option<Slot> {
+    Slot::new(
+        &catalog_config(url, cfg),
+        url,
+        "catalog",
+        cfg.max_spec_bytes,
+    )
+}
+async fn catalog(url: &str, cfg: &Config) -> Result<serde_json::Value> {
+    let cfg = catalog_config(url, cfg);
+    catalog::load_and_commit_json_discovery(&cfg, crate::network::global()).await
+}
+#[test]
+fn legacy_revision_keeps_pricing_named_overrides_intact() {
+    let cfg = Config {
+        overrides: serde_json::json!({"pricing": {"description": "Quote"}}),
+        ..Default::default()
+    };
+    let legacy = serde_json::to_string(&cfg)
+        .unwrap()
+        .replace(r#""overrides":"#, r#""pricing_key":null,"overrides":"#);
+    assert_eq!(
+        pre_migration_revision(&cfg),
+        alloy_primitives::hex::encode(Sha256::digest(legacy.as_bytes()))
+    );
+}
+
+#[tokio::test]
+async fn pricing_migration_reacquires_a_fresh_direct_catalog_and_retires_prices() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, origin, task) = fixture().await;
+    let mut cfg = config(dir.path());
+    cfg.spec = url.clone();
+    let previous = pre_migration_revision(&cfg);
+    set_test_revision(&mut cfg, previous);
+    catalog(&url, &cfg).await.unwrap();
+    catalog(&url, &cfg).await.unwrap();
+    assert_eq!(origin.lock().unwrap().calls.len(), 1);
+    let slot = catalog_slot(&url, &cfg).unwrap();
+    let hints = slot.read().await.unwrap().hints.unwrap();
+    let key = hints.operation("GET", "/read");
+    key.learn(
+        alloy_primitives::U256::from(9),
+        crate::pricing::runtime::received().unwrap(),
+    );
+    assert!(key.get().is_some());
+    cfg.cache_revisions.clear();
+    for _ in 0..2 {
+        assert_eq!(catalog(&url, &cfg).await.unwrap()["value"], 1);
+    }
+    assert!(key.get().is_none());
+    let calls = &origin.lock().unwrap().calls;
+    assert_eq!(calls.len(), 2);
+    assert!(!calls[1].contains_key("if-none-match"));
+    task.abort();
+}
+
+#[tokio::test]
+async fn ambiguous_validators_force_an_unconditional_origin_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path());
+    let (url, origin, task) = fixture().await;
+    catalog(&url, &cfg).await.unwrap();
+    let slot = catalog_slot(&url, &cfg).unwrap();
+    let mut metadata = slot.read().await.unwrap().metadata;
+    metadata.expires = 0;
+    let raw = serde_json::to_string(&metadata).unwrap().replacen(
+        r#""etag":"#,
+        r#""etag":"other","etag":"#,
+        1,
+    );
+    assert_eq!(raw.matches(r#""etag":"#).count(), 2);
+    open(&slot.directory)
+        .unwrap()
+        .execute(
+            "UPDATE entries SET metadata=?1 WHERE key=?2",
+            params![raw, slot.key],
+        )
+        .unwrap();
+    assert!(slot.read().await.is_none());
+    assert_eq!(catalog(&url, &cfg).await.unwrap()["value"], 1);
+    let origin = origin.lock().unwrap();
+    assert_eq!(origin.calls.len(), 2);
+    assert!(!origin.calls[1].contains_key("if-none-match"));
+    assert!(!origin.calls[1].contains_key("if-modified-since"));
+    task.abort();
+}
+
 #[tokio::test]
 async fn catalogs_survive_reopen_revalidate_replace_and_never_serve_stale_errors() {
     let dir = tempfile::tempdir().unwrap();
@@ -203,7 +344,7 @@ async fn catalogs_survive_reopen_revalidate_replace_and_never_serve_stale_errors
     assert_eq!(catalog(&url, &cfg).await.unwrap()["value"], 1);
     assert_eq!(catalog(&url, &cfg).await.unwrap()["value"], 1);
     assert_eq!(origin.lock().unwrap().calls.len(), 1);
-    let slot = Slot::new(&cfg, &url, "catalog", cfg.max_spec_bytes).unwrap();
+    let slot = catalog_slot(&url, &cfg).unwrap();
     let expire = |slot: Slot| async move {
         let mut entry = slot.read().await.unwrap();
         entry.metadata.expires = 0;
@@ -261,7 +402,7 @@ async fn opt_out_isolation_missing_state_and_corruption() {
     catalog(&url, &cfg).await.unwrap();
     assert_eq!(origin.lock().unwrap().calls.len(), 4);
     cfg.http_cache_enabled = true;
-    let slot = Slot::new(&cfg, &url, "catalog", cfg.max_spec_bytes).unwrap();
+    let slot = catalog_slot(&url, &cfg).unwrap();
     let mut entry = slot.read().await.unwrap();
     entry.data = b"broken".to_vec();
     slot.write(Some(entry)).await;
@@ -345,7 +486,7 @@ async fn origin_limit_has_consumer_error_and_sanitized_log() {
     cfg.max_spec_bytes = 1024;
     let (url, origin, task) = fixture().await;
     catalog(&url, &cfg).await.unwrap();
-    let slot = Slot::new(&cfg, &url, "catalog", cfg.max_spec_bytes).unwrap();
+    let slot = catalog_slot(&url, &cfg).unwrap();
     let mut entry = slot.read().await.unwrap();
     entry.metadata.expires = 0;
     slot.write(Some(entry)).await;
@@ -365,11 +506,7 @@ async fn origin_limit_has_consumer_error_and_sanitized_log() {
     assert!(logs.contains("download limit exceeded"));
     assert!(logs.contains("limit_bytes=1024"));
     assert!(!logs.contains(&url));
-    let retained = Slot::new(&cfg, &url, "catalog", 1024)
-        .unwrap()
-        .read()
-        .await
-        .unwrap();
+    let retained = catalog_slot(&url, &cfg).unwrap().read().await.unwrap();
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&retained.data).unwrap()["value"],
         1
@@ -430,7 +567,8 @@ sources=["api"]
             .join("state/http-cache/discovery-v1.sqlite")
             .is_file()
     );
-    let (inspected, observations) = crate::deployment::Deployment::inspect_catalogs(&path).await;
+    let (inspected, observations) =
+        crate::deployment::Deployment::inspect_catalogs(&path).await;
     inspected.unwrap();
     assert_eq!(observations.len(), 1);
     assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 3);
@@ -459,7 +597,7 @@ async fn cache_bounds_evict_and_report_without_losing_complete_catalog() {
     let mut cfg = config(dir.path());
     cfg.max_spec_bytes = 1024;
     let (url, _, task) = fixture().await;
-    let slot = Slot::new(&cfg, &url, "catalog", cfg.max_spec_bytes).unwrap();
+    let slot = catalog_slot(&url, &cfg).unwrap();
     catalog(&url, &cfg).await.unwrap();
     let entry = slot.read().await.unwrap();
     let db = open(&slot.directory).unwrap();
@@ -585,19 +723,27 @@ async fn catalog_cache_logs_source_hit_revalidation_and_rejected_policy_without_
             .with_writer(log.reopen().unwrap())
             .finish();
         async {
-            catalog::load_json_discovery(&cfg).await.unwrap();
-            catalog::load_json_discovery(&cfg).await.unwrap();
+            catalog::load_and_commit_json_discovery(&cfg, crate::network::global())
+                .await
+                .unwrap();
+            catalog::load_and_commit_json_discovery(&cfg, crate::network::global())
+                .await
+                .unwrap();
             let slot = Slot::new(&cfg, &cfg.spec, "catalog", cfg.max_spec_bytes).unwrap();
             let mut entry = slot.read().await.unwrap();
             entry.metadata.expires = 0;
             slot.write(Some(entry)).await;
             origin.lock().unwrap().mode = 1;
-            catalog::load_json_discovery(&cfg).await.unwrap();
+            catalog::load_and_commit_json_discovery(&cfg, crate::network::global())
+                .await
+                .unwrap();
             let mut entry = slot.read().await.unwrap();
             entry.metadata.expires = 0;
             slot.write(Some(entry)).await;
             origin.lock().unwrap().mode = 2;
-            catalog::load_json_discovery(&cfg).await.unwrap();
+            catalog::load_and_commit_json_discovery(&cfg, crate::network::global())
+                .await
+                .unwrap();
             assert!(slot.read().await.unwrap().metadata.fresh());
             // Missing current metadata is a disposable miss, never a validator source.
             let mut incompatible =
@@ -615,7 +761,9 @@ async fn catalog_cache_logs_source_hit_revalidation_and_rejected_policy_without_
             drop(db);
             assert!(slot.read().await.is_none());
             assert_eq!(
-                catalog::load_json_discovery(&cfg).await.unwrap()["value"],
+                catalog::load_and_commit_json_discovery(&cfg, crate::network::global())
+                    .await
+                    .unwrap()["value"],
                 2
             );
             {
@@ -625,7 +773,9 @@ async fn catalog_cache_logs_source_hit_revalidation_and_rejected_policy_without_
                 assert!(!state.calls[3].contains_key("if-modified-since"));
             }
             assert!(slot.read().await.unwrap().metadata.fresh());
-            catalog::load_json_discovery(&cfg).await.unwrap();
+            catalog::load_and_commit_json_discovery(&cfg, crate::network::global())
+                .await
+                .unwrap();
         }
         .with_subscriber(subscriber)
         .await;
@@ -724,7 +874,9 @@ async fn headerless_and_private_vary_catalogs_reuse_disk_without_cookies() {
         for _ in 0..2 {
             // New client and load: exercise persisted reuse, not a process cache.
             assert_eq!(
-                catalog::load_json_discovery(&cfg).await.unwrap()["value"],
+                catalog::load_and_commit_json_discovery(&cfg, crate::network::global())
+                    .await
+                    .unwrap()["value"],
                 mode
             );
         }
@@ -737,7 +889,7 @@ async fn headerless_and_private_vary_catalogs_reuse_disk_without_cookies() {
                 assert!(!h.contains_key("cookie") && !h.contains_key("authorization"));
             }
         }
-        let slot = Slot::new(&cfg, &url, "catalog", cfg.max_spec_bytes).unwrap();
+        let slot = catalog_slot(&url, &cfg).unwrap();
         let saved = slot.read().await;
         if mode == 12 {
             assert!(saved.is_none());
@@ -835,7 +987,9 @@ async fn advertised_catalog_lifetime_does_not_require_or_renew_disk_storage() {
     assert!(loaded.advertised_expires.unwrap() > now());
 
     cfg.http_cache_directory = config(dir.path()).http_cache_directory;
-    catalog::load_json_discovery(&cfg).await.unwrap();
+    catalog::load_and_commit_json_discovery(&cfg, crate::network::global())
+        .await
+        .unwrap();
     let slot = Slot::new(&cfg, &cfg.spec, "catalog", cfg.max_spec_bytes).unwrap();
     let mut entry = slot.read().await.unwrap();
     entry.metadata.expires -= 10;
@@ -857,10 +1011,10 @@ async fn catalog_ttl_changes_partition_cache_and_zero_disables_it() {
     let (url, origin, task) = fixture().await;
     let mut cfg = config(dir.path());
     catalog(&url, &cfg).await.unwrap();
-    let original = Slot::new(&cfg, &url, "catalog", cfg.max_spec_bytes).unwrap();
+    let original = catalog_slot(&url, &cfg).unwrap();
     cfg.catalog_cache_ttl_seconds = 120.into();
     catalog(&url, &cfg).await.unwrap();
-    let slot = Slot::new(&cfg, &url, "catalog", cfg.max_spec_bytes).unwrap();
+    let slot = catalog_slot(&url, &cfg).unwrap();
     assert_ne!(
         original.key, slot.key,
         "catalog lifetime changes cannot reuse a different policy slot"
@@ -868,7 +1022,7 @@ async fn catalog_ttl_changes_partition_cache_and_zero_disables_it() {
     let metadata = slot.read().await.unwrap().metadata;
     assert_eq!(metadata.expires - metadata.stored, 120);
     cfg.catalog_cache_ttl_seconds = 0.into();
-    assert!(Slot::new(&cfg, &url, "catalog", cfg.max_spec_bytes).is_none());
+    assert!(catalog_slot(&url, &cfg).is_none());
     catalog(&url, &cfg).await.unwrap();
     catalog(&url, &cfg).await.unwrap();
     assert_eq!(origin.lock().unwrap().calls.len(), 4);
@@ -895,7 +1049,7 @@ async fn unsolicited_and_conflicting_304_fail_once_at_headers() {
             assert!(!state.calls[0].contains_key("if-none-match"));
             assert!(!state.calls[0].contains_key("if-modified-since"));
         }
-        if let Some(slot) = Slot::new(&cfg, &url, "catalog", cfg.max_spec_bytes) {
+        if let Some(slot) = catalog_slot(&url, &cfg) {
             assert!(slot.read().await.is_none());
         }
         task.abort();
@@ -904,7 +1058,7 @@ async fn unsolicited_and_conflicting_304_fail_once_at_headers() {
     let cfg = config(dir.path());
     let (url, origin, task) = fixture().await;
     catalog(&url, &cfg).await.unwrap();
-    let slot = Slot::new(&cfg, &url, "catalog", cfg.max_spec_bytes).unwrap();
+    let slot = catalog_slot(&url, &cfg).unwrap();
     let mut entry = slot.read().await.unwrap();
     entry.metadata.expires = 0;
     slot.write(Some(entry)).await;
@@ -931,7 +1085,7 @@ async fn successful_uncacheable_responses_remove_previous_catalog() {
         let cfg = config(dir.path());
         let (url, origin, task) = fixture().await;
         catalog(&url, &cfg).await.unwrap();
-        let slot = Slot::new(&cfg, &url, "catalog", cfg.max_spec_bytes).unwrap();
+        let slot = catalog_slot(&url, &cfg).unwrap();
         let mut entry = slot.read().await.unwrap();
         entry.metadata.expires = 0;
         slot.write(Some(entry)).await;
@@ -1326,7 +1480,7 @@ async fn unfollowed_catalog_redirects_consume_complete_json_without_retries_or_d
                     let before = network
                         .http_participating(&identity, &cfg.spec, None, false, cfg.transport())
                         .unwrap();
-                    let result = catalog::load_json_discovery_with(&cfg, &network).await;
+                    let result = catalog::load_and_commit_json_discovery(&cfg, &network).await;
                     if valid {
                         assert_eq!(result.unwrap()["value"], 1);
                     } else {
@@ -1443,7 +1597,7 @@ async fn tor_catalog_retries_promote_only_valid_json_or_304_and_stop_on_local_or
         .http_participating(&id, &url, None, false, cfg.transport())
         .unwrap();
     let started = std::time::Instant::now();
-    let doc = catalog::load_json_discovery_with(&cfg, &context)
+    let doc = catalog::load_and_commit_json_discovery(&cfg, &context)
         .await
         .unwrap();
     assert_eq!(doc["value"], 1);
@@ -1464,7 +1618,7 @@ async fn tor_catalog_retries_promote_only_valid_json_or_304_and_stop_on_local_or
     }
 
     // Fresh disk cache hit returns without network I/O or transport changes.
-    let cached_doc = catalog::load_json_discovery_with(&cfg, &context)
+    let cached_doc = catalog::load_and_commit_json_discovery(&cfg, &context)
         .await
         .unwrap();
     assert_eq!(cached_doc["value"], 1);
@@ -1478,11 +1632,11 @@ async fn tor_catalog_retries_promote_only_valid_json_or_304_and_stop_on_local_or
     ));
 
     // Expire disk cache entry to trigger conditional revalidation: 503 on promoted_1 (reusing pooled HTTP/2 connection) -> 304 on candidate -> promotes candidate.
-    let slot = Slot::new(&cfg, &url, "catalog", cfg.max_spec_bytes).unwrap();
+    let slot = catalog_slot(&url, &cfg).unwrap();
     let mut entry = slot.read().await.unwrap();
     entry.metadata.expires = 0;
     slot.write(Some(entry)).await;
-    let revalidated = catalog::load_json_discovery_with(&cfg, &context)
+    let revalidated = catalog::load_and_commit_json_discovery(&cfg, &context)
         .await
         .unwrap();
     assert_eq!(revalidated["value"], 1);
@@ -1504,7 +1658,7 @@ async fn tor_catalog_retries_promote_only_valid_json_or_304_and_stop_on_local_or
     let mut entry = slot.read().await.unwrap();
     entry.metadata.expires = 0;
     slot.write(Some(entry)).await;
-    let parse_err = catalog::load_json_discovery_with(&cfg, &context)
+    let parse_err = catalog::load_and_commit_json_discovery(&cfg, &context)
         .await
         .unwrap_err();
     assert_eq!(
@@ -1528,7 +1682,7 @@ async fn tor_catalog_retries_promote_only_valid_json_or_304_and_stop_on_local_or
     ));
 
     // Sequence 4: 400 on promoted_2 then 200 oversized body on candidate -> fails at Body limit without third attempt or promotion.
-    let body_err = catalog::load_json_discovery_with(&cfg, &context)
+    let body_err = catalog::load_and_commit_json_discovery(&cfg, &context)
         .await
         .unwrap_err();
     assert_eq!(
@@ -1552,7 +1706,7 @@ async fn tor_catalog_retries_promote_only_valid_json_or_304_and_stop_on_local_or
     ));
 
     // Sequence 5: 404 (ineligible HTTP status) -> fails immediately after 1 attempt without opening any candidate SOCKS connection.
-    let status_err = catalog::load_json_discovery_with(&cfg, &context)
+    let status_err = catalog::load_and_commit_json_discovery(&cfg, &context)
         .await
         .unwrap_err();
     assert_eq!(
@@ -1575,7 +1729,7 @@ async fn tor_catalog_retries_promote_only_valid_json_or_304_and_stop_on_local_or
     let untrusted_selected = untrusted_ctx
         .http_participating(&id, &url, None, false, cfg.transport())
         .unwrap();
-    let error = catalog::load_json_discovery_with(&cfg, &untrusted_ctx)
+    let error = catalog::load_and_commit_json_discovery(&cfg, &untrusted_ctx)
         .await
         .unwrap_err();
     assert!(crate::network::tls_failure(
@@ -1626,7 +1780,7 @@ async fn tor_catalog_retries_promote_only_valid_json_or_304_and_stop_on_local_or
     })
     .unwrap()
     .with_test_root(crate::test_tls::CA);
-    let err = catalog::load_json_discovery_with(&cfg, &bad_ctx)
+    let err = catalog::load_and_commit_json_discovery(&cfg, &bad_ctx)
         .await
         .unwrap_err();
     assert!(!crate::network::eligible_retry_transport(
@@ -1644,7 +1798,7 @@ async fn tor_catalog_retries_promote_only_valid_json_or_304_and_stop_on_local_or
     })
     .unwrap()
     .with_test_root(crate::test_tls::CA);
-    let err = catalog::load_json_discovery_with(&cfg, &closed_ctx)
+    let err = catalog::load_and_commit_json_discovery(&cfg, &closed_ctx)
         .await
         .unwrap_err();
     assert!(!crate::network::eligible_retry_transport(
@@ -1683,7 +1837,17 @@ async fn static_catalog_partial_documents_and_bounds_never_schedule_paid_fallbac
         assert_eq!(observed.calls.load(Ordering::SeqCst), 0);
         assert_eq!(observed.signed.load(Ordering::SeqCst), 0);
     }
-    assert_eq!(origin.lock().unwrap().calls.len(), 4);
+    for mode in [21, 22] {
+        origin.lock().unwrap().mode = mode;
+        let error = catalog::load_and_commit_json_discovery(&cfg, &network)
+            .await
+            .unwrap_err();
+        assert!(error.is::<catalog::expansion::ComplexityLimit>());
+        assert!(!error.is::<catalog::LocalCatalogFailure>());
+    }
+    assert_eq!(origin.lock().unwrap().calls.len(), 6);
+    assert_eq!(observed.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(observed.signed.load(Ordering::SeqCst), 0);
     // Complete malformed remote content retains the authored static fallback rule.
     for mode in [4, 18] {
         origin.lock().unwrap().mode = mode;
@@ -1920,4 +2084,71 @@ async fn forced_refresh_is_unconditional_staged_and_discards_identical_generatio
         "accepted uncacheable bytes must not leave a fresh obsolete entry"
     );
     task.abort();
+}
+
+#[test]
+fn matches_validation_rejects_conflicting_duplicate_and_non_utf8_304_validators() {
+    use reqwest::header::{HeaderMap, HeaderValue};
+
+    let mut cached_headers = HeaderMap::new();
+    cached_headers.insert("etag", HeaderValue::from_static("\"v1\""));
+    cached_headers.insert(
+        "last-modified",
+        HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
+    );
+    let metadata =
+        Metadata::from_catalog_headers(&cached_headers, Duration::ZERO, None, 600u64).unwrap();
+
+    let mut matching = HeaderMap::new();
+    matching.append("etag", HeaderValue::from_static("\"v1\""));
+    matching.append("etag", HeaderValue::from_static("\"v1\""));
+    assert!(metadata.matches_validation(&matching));
+
+    let mut conflicting_etag = HeaderMap::new();
+    conflicting_etag.append("etag", HeaderValue::from_static("\"v1\""));
+    conflicting_etag.append("etag", HeaderValue::from_static("\"v2\""));
+    assert!(!metadata.matches_validation(&conflicting_etag));
+
+    let mut non_utf8_etag = HeaderMap::new();
+    non_utf8_etag.append("etag", HeaderValue::from_static("\"v1\""));
+    non_utf8_etag.append("etag", HeaderValue::from_bytes(&[0xFF]).unwrap());
+    assert!(!metadata.matches_validation(&non_utf8_etag));
+
+    let mut lm_only_headers = HeaderMap::new();
+    lm_only_headers.insert(
+        "last-modified",
+        HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
+    );
+    let lm_only =
+        Metadata::from_catalog_headers(&lm_only_headers, Duration::ZERO, None, 600u64).unwrap();
+    let mut conflicting_untracked_etag = HeaderMap::new();
+    conflicting_untracked_etag.append("etag", HeaderValue::from_static("\"a\""));
+    conflicting_untracked_etag.append("etag", HeaderValue::from_static("\"b\""));
+    assert!(!lm_only.matches_validation(&conflicting_untracked_etag));
+}
+
+#[tokio::test]
+async fn non_catalog_oversized_entry_is_deleted_cleanly_after_deferred_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path());
+    let writer = Slot::new(&cfg, "https://api.example.com/help", "help", 1024).unwrap();
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("cache-control", "max-age=600".parse().unwrap());
+    let metadata = Metadata::from_catalog_headers(&headers, Duration::ZERO, None, 600u64).unwrap();
+    writer
+        .write(Some(Entry {
+            metadata,
+            data: vec![b'x'; 256],
+            hints: None,
+        }))
+        .await;
+    assert!(writer.read().await.is_some());
+
+    let mut strict_reader = writer.clone();
+    strict_reader.limit = 64;
+    assert!(strict_reader.read().await.is_none());
+    assert!(
+        writer.read().await.is_none(),
+        "oversized non-catalog entry should be deleted cleanly after deferred read"
+    );
 }

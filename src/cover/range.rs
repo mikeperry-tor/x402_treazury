@@ -133,19 +133,6 @@ pub(crate) struct Outcome {
 
 /// No sign/retry middleware, redirects or full-download fallback. Cancellation drops
 /// only this response stream and retains already received bytes in the reservation.
-pub async fn download(
-    client: &Client,
-    config: &Config,
-    range: Range,
-    deadline: Instant,
-    budget: Reservation,
-    padding: Option<(header::HeaderName, header::HeaderValue)>,
-) -> Result<Representation, Failure> {
-    download_observed(client, config, range, deadline, budget, padding)
-        .await
-        .result
-}
-
 pub(crate) async fn download_observed(
     client: &Client,
     config: &Config,

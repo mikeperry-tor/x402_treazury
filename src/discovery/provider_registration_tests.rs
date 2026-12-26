@@ -3,7 +3,7 @@ use super::*;
 
 async fn without_wallets() -> Arc<Manager> {
     Manager::new(
-        listeners(false),
+        listeners(),
         BTreeMap::new(),
         Arc::new(CatalogState::default()),
         vec![],
@@ -179,7 +179,7 @@ async fn local_arguments_and_authority_reject_before_wallet_lookup() {
 #[tokio::test]
 async fn curated_details_match_without_documentation_identity_or_probes() {
     let m = Manager::new(
-        listeners(false),
+        listeners(),
         BTreeMap::from([("shared".into(), PaidClient::unsigned())]),
         Arc::new(CatalogState::default()),
         vec![],
@@ -274,7 +274,7 @@ fn netintel_document() -> Value {
     json!({"openapi":"3.0.3","servers":[{"url":"https://broken.invalid"}],"paths":{"/dns/lookup":{"post":{"summary":"DNS lookup"}}}})
 }
 
-fn seed_netintel(m: &Manager) {
+pub(super) fn seed_netintel(m: &Manager) {
     let provider = AcceptedProvider::current("netintel").unwrap();
     let (client, authority) = m.source_client("writer").unwrap().pin_document_authority();
     let cell = OnceCell::new();
@@ -344,9 +344,8 @@ async fn legacy_generic_url_repeat_wins_even_when_curated_source_coexists() {
         .config
         .spec
         .clone();
-    let mut c: Candidate =
-        serde_json::from_value(candidate("legacy", "process", "server")).unwrap();
-    c.spec_url = url.clone();
+    let mut c: Candidate = serde_json::from_value(candidate("legacy", "process")).unwrap();
+    c.set_url(url.clone());
     let mut legacy_document = netintel_document();
     legacy_document["servers"] = json!([{ "url":"https://api.example.com" }]);
     let doc = legacy_document.to_string();
@@ -366,7 +365,6 @@ async fn legacy_generic_url_repeat_wins_even_when_curated_source_coexists() {
             format: FORMAT,
             accepted_at: epoch(),
             updated_at: epoch(),
-            removed: false,
             disabled: None,
         },
     )

@@ -6,13 +6,6 @@ pub const MCP_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 pub const RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 pub const HELP_BYTES: usize = 4 * 1024 * 1024;
 pub const SPEC_BYTES: usize = 32 * 1024 * 1024;
-pub fn response_default() -> usize {
-    RESPONSE_BYTES
-}
-pub fn help_default() -> usize {
-    HELP_BYTES
-}
-
 /// Reject a resource bound with safe diagnostics, never caller-supplied content.
 pub(crate) fn check(
     actual: usize,
@@ -118,7 +111,7 @@ pub(crate) async fn send_capacity<T>(
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct DownloadLimit {
     pub kind: &'static str,
     pub setting: &'static str,
@@ -136,7 +129,7 @@ impl std::fmt::Display for DownloadLimit {
 impl std::error::Error for DownloadLimit {}
 
 impl DownloadLimit {
-    fn warn(&self) {
+    pub(crate) fn warn(&self) {
         // Never include destinations, headers, excerpts or credentials.
         tracing::warn!(
             resource = self.kind,

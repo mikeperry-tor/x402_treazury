@@ -9,48 +9,110 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     time::Duration,
 };
-#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum Lifetime {
-    #[default]
+pub(crate) enum Lifetime {
     Process,
     Persistent,
 }
-#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum Visibility {
-    #[default]
-    Server,
-    Servers,
-    Process,
-}
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct Selection {
+pub(crate) struct Selection {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub exclude_tags: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub include: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub exclude: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub include_tools: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub exclude_tools: Vec<String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Candidate {
+#[serde(try_from = "CandidateWire")]
+pub(crate) struct Candidate {
     pub name: String,
-    #[serde(default)]
-    pub spec_url: String,
-    pub base_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider: Option<super::curated::AcceptedProvider>,
-    #[serde(default)]
-    pub selection: Selection,
-    #[serde(default)]
-    pub visibility: Visibility,
-    #[serde(default)]
-    pub targets: Vec<String>,
-    #[serde(default)]
     pub lifetime: Lifetime,
+    #[serde(flatten)]
+    pub(super) source: CandidateSource,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(untagged)]
+pub(super) enum CandidateSource {
+    Remote {
+        spec_url: String,
+        #[serde(skip_serializing_if = "Selection::is_empty")]
+        selection: Selection,
+    },
+    Bundled {
+        provider: Box<super::curated::AcceptedProvider>,
+    },
+    Removed {
+        #[serde(skip_serializing_if = "String::is_empty")]
+        spec_url: String,
+        #[serde(skip_serializing_if = "Selection::is_empty")]
+        selection: Selection,
+    },
+}
+
+// The version-one registry stores the removal flag alongside the candidate.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CandidateWire {
+    name: String,
+    lifetime: Lifetime,
+    #[serde(default)]
+    spec_url: String,
+    provider: Option<Box<super::curated::AcceptedProvider>>,
+    #[serde(default)]
+    selection: Selection,
+}
+
+impl TryFrom<CandidateWire> for Candidate {
+    type Error = &'static str;
+    fn try_from(wire: CandidateWire) -> Result<Self, Self::Error> {
+        wire.decode(false)
+    }
+}
+
+impl CandidateWire {
+    pub(super) fn decode(self, removed: bool) -> Result<Candidate, &'static str> {
+        let Self {
+            name,
+            lifetime,
+            spec_url,
+            provider,
+            selection,
+        } = self;
+        let source = match (removed, provider) {
+            (true, None) => CandidateSource::Removed {
+                spec_url,
+                selection,
+            },
+            (false, Some(provider)) if spec_url.is_empty() && selection.is_empty() => {
+                CandidateSource::Bundled { provider }
+            }
+            (false, None) if !spec_url.is_empty() => CandidateSource::Remote {
+                spec_url,
+                selection,
+            },
+            _ => return Err("invalid saved source fields"),
+        };
+        Ok(Candidate {
+            name,
+            lifetime,
+            source,
+        })
+    }
+}
+impl Selection {
+    pub(super) fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
 }
 #[derive(Clone, Debug)]
 pub struct Built {
@@ -198,7 +260,7 @@ pub fn build(c: &Candidate, bytes: &[u8]) -> Result<Built> {
         observe(c);
     }
 
-    let spec_limit = max_spec_bytes(c.provider.as_ref());
+    let spec_limit = max_spec_bytes(c.provider());
     if bytes.len() > spec_limit {
         return Err(
             crate::limits::exceeded("imported spec", "max_spec_bytes", spec_limit)
@@ -222,13 +284,7 @@ pub fn build(c: &Candidate, bytes: &[u8]) -> Result<Built> {
     let (catalog, instructions) = selected_tools(c, &root)?;
     let tools = catalog.tools;
     let issues = catalog.issues;
-    validate_tools(
-        &tools,
-        &base,
-        &base_url,
-        &help_origins(c.provider.as_ref())?,
-    )
-    .map_err(|error| {
+    validate_tools(&tools, &base, &base_url, &help_origins(c.provider())?).map_err(|error| {
         if issues.is_empty() {
             error
         } else {
@@ -312,7 +368,7 @@ pub(super) fn build_visible(
 // Inspect reference expansion before deriving any catalog from untrusted JSON.
 fn parse_document(c: &Candidate, bytes: &[u8]) -> Result<Value> {
     let root: Value =
-        serde_json::from_slice(bytes).map_err(|_| rejected("invalid OpenAPI JSON"))?;
+        crate::strict_json::from_slice(bytes).map_err(|_| rejected("invalid OpenAPI JSON"))?;
     if let Err(error) = catalog::expansion::import(&root) {
         // Structural budget rejection already warns at the shared guard. This
         // terminal reference-policy rejection has no remaining fallback either.
@@ -322,7 +378,7 @@ fn parse_document(c: &Candidate, bytes: &[u8]) -> Result<Value> {
         {
             tracing::warn!(
                 source = %c.name,
-                provider_id = c.provider.as_ref().map(|p| p.id.as_str()),
+                provider_id = c.provider().map(|p| catalog::diagnostics::tool_label(&p.id)),
                 reason = problem.0,
                 "Source import rejected because a schema reference violates its local reference contract"
             );
@@ -343,11 +399,7 @@ fn resolve_base(
     spec: Option<&reqwest::Url>,
     root: &Value,
 ) -> Result<(String, reqwest::Url)> {
-    let configured = c.base_url.as_ref().or_else(|| {
-        c.provider
-            .as_ref()
-            .and_then(|p| p.settings.base_url.as_ref())
-    });
+    let configured = c.provider().and_then(|p| p.settings.base_url.as_ref());
     let base = if let Some(base) = configured {
         base.clone()
     } else {
@@ -401,50 +453,81 @@ fn validate_paths(paths: &serde_json::Map<String, Value>) -> Result<()> {
     Ok(())
 }
 
-/// Rebuild the saved registration's inventory without current admission policy,
-/// listener filtering, transports or payment credentials.
-pub(super) fn saved_tools(c: &Candidate, bytes: &[u8]) -> Result<catalog::CatalogBuild> {
-    selected_tools(c, &parse_document(c, bytes)?).map(|(built, _)| built)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum RegistrationKey<'a> {
     Provider(&'a str),
     Specification(&'a str),
 }
 
 impl Candidate {
+    pub(super) fn provider(&self) -> Option<&super::curated::AcceptedProvider> {
+        match &self.source {
+            CandidateSource::Bundled { provider } => Some(provider),
+            _ => None,
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn provider_mut(&mut self) -> &mut super::curated::AcceptedProvider {
+        let CandidateSource::Bundled { provider } = &mut self.source else {
+            panic!("expected bundled fixture")
+        };
+        provider
+    }
+    #[cfg(test)]
+    pub(super) fn selection_mut(&mut self) -> &mut Selection {
+        let CandidateSource::Remote { selection, .. } = &mut self.source else {
+            panic!("expected remote fixture")
+        };
+        selection
+    }
+    #[cfg(test)]
+    pub(super) fn set_url(&mut self, url: String) {
+        let CandidateSource::Remote { spec_url, .. } = &mut self.source else {
+            panic!("expected remote fixture")
+        };
+        *spec_url = url;
+    }
     pub(super) fn remote_spec(&self) -> Option<&str> {
-        match &self.provider {
-            Some(provider)
-                if provider.settings.spec.starts_with("https://")
-                    || provider.settings.spec.starts_with("http://") =>
-            {
-                Some(&provider.settings.spec)
+        match &self.source {
+            CandidateSource::Remote { spec_url, .. } => Some(spec_url),
+            CandidateSource::Bundled { provider } => {
+                let spec = &provider.settings.spec;
+                spec.split_once(':')
+                    .filter(|(scheme, _)| {
+                        scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")
+                    })
+                    .map(|_| spec.as_str())
             }
-            Some(_) => None,
-            None => Some(&self.spec_url),
+            CandidateSource::Removed { .. } => None,
         }
     }
     pub(super) fn registration_key(&self) -> RegistrationKey<'_> {
-        match &self.provider {
-            Some(provider) => RegistrationKey::Provider(&provider.id),
-            None => RegistrationKey::Specification(&self.spec_url),
+        match &self.source {
+            CandidateSource::Bundled { provider } => RegistrationKey::Provider(&provider.id),
+            CandidateSource::Remote { spec_url, .. } => RegistrationKey::Specification(spec_url),
+            CandidateSource::Removed { .. } => unreachable!("only active registrations have keys"),
         }
     }
 }
 
 fn selected_tools(c: &Candidate, root: &Value) -> Result<(catalog::CatalogBuild, Option<String>)> {
-    if let Some(provider) = &c.provider {
-        return super::curated::build(provider, &c.name, root);
-    }
+    let (spec_url, selection) = match &c.source {
+        CandidateSource::Bundled { provider } => {
+            return super::curated::build(provider, &c.name, root);
+        }
+        CandidateSource::Remote {
+            spec_url,
+            selection,
+        } => (spec_url, selection),
+        CandidateSource::Removed { .. } => anyhow::bail!("source_removed"),
+    };
     let cfg = Config {
-        spec: c.spec_url.clone(),
-        include: c.selection.include.clone(),
-        exclude: c.selection.exclude.clone(),
-        tags: c.selection.tags.clone(),
-        exclude_tags: c.selection.exclude_tags.clone(),
-        pricing_key: Some("x-payment-info".into()),
+        spec: spec_url.clone(),
+        include: selection.include.clone(),
+        exclude: selection.exclude.clone(),
+        tags: selection.tags.clone(),
+        exclude_tags: selection.exclude_tags.clone(),
+        pricing: Some(Config::catalog_pricing("x-payment-info")?),
         ..Default::default()
     };
     validate_source_name(&c.name)?;
@@ -454,7 +537,7 @@ fn selected_tools(c: &Candidate, root: &Value) -> Result<(catalog::CatalogBuild,
         .tools
         .into_iter()
         .filter_map(
-            |t| match matches(&t, &c.selection.include_tools, &c.selection.exclude_tools) {
+            |t| match matches(&t, &selection.include_tools, &selection.exclude_tools) {
                 Ok(true) => Some(Ok(t)),
                 Ok(false) => None,
                 Err(e) => Some(Err(e)),

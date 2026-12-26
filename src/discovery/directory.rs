@@ -37,8 +37,9 @@ pub fn tool(path: &str) -> &'static ToolSpec {
     static TOOLS: OnceLock<Vec<ToolSpec>> = OnceLock::new();
     TOOLS
         .get_or_init(|| {
-            let mut config: Config = toml::from_str(include_str!("../../providers/x402-list.toml"))
-                .expect("bundled directory provider is valid");
+            let mut config: Config =
+                crate::config_io::parse_toml(include_str!("../../providers/x402-list.toml"))
+                    .expect("bundled directory provider is valid");
             config.help_url = None;
             config.recommended_tools.clear();
             config.include_operations = vec![
@@ -46,7 +47,7 @@ pub fn tool(path: &str) -> &'static ToolSpec {
                 "GET /best".into(),
                 "GET /services/{slug}".into(),
             ];
-            let document = serde_json::from_str(include_str!(
+            let document = crate::strict_json::from_str(include_str!(
                 "../../providers/x402-list/directory.openapi.json"
             ))
             .expect("bundled directory schema is valid");

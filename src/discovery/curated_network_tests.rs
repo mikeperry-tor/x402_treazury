@@ -15,12 +15,7 @@ fn curated_bound_image_and_help_use_accepted_routes_and_public_transports() {
         ])
         .env("TREAZURY_CURATED_NETWORK_CHILD", "1")
         .output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::exact::assert_passed(&output);
 }
 
 async fn fixture() {
@@ -97,7 +92,7 @@ async fn fixture() {
     })
     .unwrap();
 
-    let m = manager_with(listeners(false)).await;
+    let m = manager_with(listeners()).await;
     let provider = AcceptedProvider::new("authored", Config {
         spec: "accepted-schema.json".into(),
         prefix: Some("original".into()),
@@ -116,7 +111,8 @@ async fn fixture() {
         "/v1/image":{"post":{"x-direct-url":"https://spec.example.com/direct-image","description":"Generate fixture image","parameters":[{"name":"format","in":"query","schema":{"type":"string"}}],"requestBody":{"content":{"application/json":{"schema":{"type":"object","properties":{"prompt":{"type":"string"}},"required":["prompt"]}}}}}}
     }}).to_string();
     let candidate: Candidate =
-        serde_json::from_value(json!({"name":"custom","provider":provider})).unwrap();
+        serde_json::from_value(json!({"name":"custom","provider":provider,"lifetime":"process"}))
+            .unwrap();
     let id = Uuid::new_v4().to_string();
     m.commit(
         "writer".into(),
@@ -133,7 +129,6 @@ async fn fixture() {
             format: FORMAT,
             accepted_at: epoch(),
             updated_at: epoch(),
-            removed: false,
             disabled: None,
         },
     )

@@ -3,7 +3,7 @@ use super::*;
 
 #[tokio::test]
 async fn documentation_selectors_and_policy_reject_before_io() {
-    let m = manager_with(listeners(false)).await;
+    let m = manager_with(listeners()).await;
     for invalid in [
         json!({"documentation_url":null}),
         json!({"documentation_url":3}),
@@ -46,12 +46,7 @@ fn explicit_documents_use_one_unsigned_get_with_complete_visible_outcomes() {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact","discovery::tests::source_details_document_tests::explicit_documents_use_one_unsigned_get_with_complete_visible_outcomes","--nocapture"])
         .env("TREAZURY_EXPLICIT_DOCUMENT_CHILD","1").output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::exact::assert_passed(&output);
     eprintln!("{}", String::from_utf8_lossy(&output.stderr));
 }
 
@@ -234,7 +229,7 @@ async fn document_fixture() {
         .unwrap()
         .with_test_root(crate::test_tls::CA),
     );
-    let mut ls = listeners(false);
+    let mut ls = listeners();
     ls.get_mut("reader").unwrap().wallet = Some("split".into());
     let payers = [(1, "shared"), (2, "split")]
         .into_iter()
@@ -408,7 +403,7 @@ async fn document_fixture() {
     );
     assert!(m.inner.lock().unwrap().state.records.is_empty());
     let unsigned = Manager::new(
-        listeners(false),
+        listeners(),
         BTreeMap::from([("shared".into(), PaidClient::unsigned())]),
         Arc::new(CatalogState::default()),
         vec![],
@@ -476,12 +471,7 @@ fn paid_document_fallback_preserves_validation_negative_probes_and_retained_owne
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "discovery::tests::source_details_document_tests::paid_document_fallback_preserves_validation_negative_probes_and_retained_ownership", "--nocapture"])
         .env("TREAZURY_PAID_DOCUMENT_CHILD", "1").output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::exact::assert_passed(&output);
 }
 
 async fn paid_document_fixture() {
@@ -617,7 +607,7 @@ async fn paid_document_fixture() {
         .unwrap(),
     );
     let manager = Manager::new_with_search(
-        listeners(false),
+        listeners(),
         BTreeMap::from([("shared".into(), payer)]),
         Arc::new(CatalogState::default()),
         vec![],

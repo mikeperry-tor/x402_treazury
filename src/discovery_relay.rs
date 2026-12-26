@@ -13,6 +13,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 pub use policy::Policy;
 pub(crate) use sequence::SearchRelay;
+pub use sequence::qualification_bootstrap;
 /// Trusted acquisition purpose, never selected by agent arguments or target URLs.
 #[derive(Clone, Copy, Default)]
 pub(crate) enum Purpose {
@@ -118,84 +119,10 @@ impl RelayFailure {
     }
 
     pub(crate) fn from_error(error: &anyhow::Error) -> Self {
-        if let Some(partial) = error.downcast_ref::<document::IncompleteDocument>() {
-            return Self {
-                reason: "partial_response",
-                status: Some(partial.status),
-            };
-        }
-        if let Some(failure) = Self::retained(error) {
-            return failure;
-        }
-        if error.is::<crate::qualification::RetryAuthorityDenied>() {
-            return Self {
-                reason: "qualification_authority",
-                status: None,
-            };
-        }
-        if let Some(pin) = error.downcast_ref::<crate::payment::PinError>() {
-            return Self {
-                reason: pin.code(),
-                status: crate::payment::ResponseFacts::from_error(error)
-                    .and_then(|facts| facts.provider)
-                    .map(|status| status.as_u16()),
-            };
-        }
-        if error.is::<crate::payment::IncompleteResponse>() {
-            return Self {
-                reason: "partial_response",
-                status: None,
-            };
-        }
-        if let Some(http) = error.downcast_ref::<reqwest::Error>() {
-            let reason = if http.is_status() {
-                "http_status"
-            } else {
-                crate::payment::diagnostics::transport_reason(http)
-            };
-            return Self {
-                reason,
-                status: http.status().map(|s| s.as_u16()),
-            };
-        }
-        if let Some(http) = error.downcast_ref::<crate::payment::HttpFailure>() {
-            return Self {
-                reason: "http_status",
-                status: Some(http.status.as_u16()),
-            };
-        }
-        if error
-            .downcast_ref::<crate::limits::DownloadLimit>()
-            .is_some()
-        {
-            return Self {
-                reason: "download_limit",
-                status: None,
-            };
-        }
-        if let Some(admission) = error.downcast_ref::<crate::rotation::error::AdmissionError>() {
-            use crate::rotation::error::AdmissionError;
-            let reason = match admission {
-                AdmissionError::PayerChanged => "payer_changed",
-                AdmissionError::UnsupportedPayment(_) => "unsupported_payment",
-                AdmissionError::PriceLimit(_) => "price_limit",
-                AdmissionError::PaymentPending(_) => "payment_pending",
-                AdmissionError::WalletNotReady(_) => "wallet_not_ready",
-                AdmissionError::FundingUnavailable(_) => "funding_unavailable",
-                AdmissionError::FundingRestricted | AdmissionError::FundingPermitDenied => {
-                    "funding_denied"
-                }
-                AdmissionError::OutcomeUnknown(_) => "payment_outcome_unknown",
-                AdmissionError::ChainRecoveryRequired(_) => "chain_recovery_required",
-            };
-            return Self {
-                reason,
-                status: None,
-            };
-        }
+        let exchange = crate::payment::error::ExchangeError::capture(error);
         Self {
-            reason: "payment_or_response",
-            status: None,
+            reason: exchange.cause.code(),
+            status: exchange.status,
         }
     }
     pub(crate) fn kind(&self) -> &'static str {
@@ -206,8 +133,18 @@ impl RelayFailure {
         error
             .downcast_ref::<TargetFailure>()
             .map(|failure| Self {
-                reason: failure.reason,
-                status: failure.status,
+                reason: failure.exchange.cause.code(),
+                status: failure.exchange.status.or_else(|| {
+                    failure
+                        .exchange
+                        .response?
+                        .provider
+                        .map(|status| status.as_u16())
+                }),
+            })
+            .or_else(|| match ExchangeError::find(error)?.cause {
+                Cause::Relay(relay) => Some(relay),
+                _ => None,
             })
             .or_else(|| error.downcast_ref::<Self>().copied())
     }
@@ -219,6 +156,8 @@ impl RelayFailure {
             return pin.reason();
         }
         match self.reason {
+            "private_payer_handoff" => "Private headers prevent switching payment wallets",
+            "damaged_payment_signer" => "The wallet signer could not be loaded",
             "http_status" => "The server returned an unsuccessful HTTP status",
             "tls_failure" => "The secure connection failed TLS validation or negotiation",
             "connection_timeout" => "The connection to the server or proxy timed out",
@@ -235,6 +174,7 @@ impl RelayFailure {
             "response_rejected" => {
                 "The returned content did not meet the required response contract"
             }
+            "relay_header_capacity" => "The relay response exceeded HTTP header map capacity",
             "invalid_relay_envelope" => "The response did not match the configured relay format",
             "catalog_complexity" => {
                 "The relay catalog exceeds structural safety bounds: depth 64, 500000 nodes or 67108864 traversal/copy bytes"
@@ -285,63 +225,89 @@ pub(crate) struct State {
     providers: BTreeMap<String, Arc<tokio::sync::Mutex<()>>>,
     outcomes: BTreeMap<(String, String), std::result::Result<Arc<Response>, TargetFailure>>,
 }
-/// Redacted definitive target/provider facts retained by the static acquisition owner.
+use crate::payment::error::{Attribution, Cause, ExchangeError, Phase};
+
+/// The relay position belongs to this traversal. Only exchange facts cross aliases.
 #[derive(Clone, Copy, Debug)]
 struct TargetFailure {
-    definitive: bool,
-    reason: &'static str,
-    status: Option<u16>,
-    limit: Option<(&'static str, usize)>,
-    advance: bool,
-    possible: bool,
-    retry_after: Option<crate::network::RetryAfter>,
-    relay: Option<(&'static str, usize)>,
+    exchange: ExchangeError,
+    relay: Option<(adapters::Format, usize)>,
     location: &'static str,
-    response: Option<crate::payment::ResponseFacts>,
+}
+
+pub(crate) fn retained_exchange(error: &anyhow::Error) -> Option<ExchangeError> {
+    error
+        .downcast_ref::<TargetFailure>()
+        .map(|f| f.exchange)
+        .or_else(|| {
+            error
+                .downcast_ref::<document::SharedFailure>()
+                .map(|f| f.exchange)
+        })
+        .or_else(|| {
+            error.chain().find_map(|cause| {
+                cause
+                    .downcast_ref::<TargetFailure>()
+                    .map(|f| f.exchange)
+                    .or_else(|| {
+                        cause
+                            .downcast_ref::<document::SharedFailure>()
+                            .map(|f| f.exchange)
+                    })
+            })
+        })
 }
 impl TargetFailure {
     fn new(reason: &'static str, status: Option<u16>, advance: bool) -> Self {
-        Self {
-            definitive: true,
-            reason,
+        Self::from_exchange(ExchangeError {
+            attribution: Attribution::RelayService,
+            phase: Phase::Unsigned,
+            cause: Cause::Relay(RelayFailure { reason, status }),
+            non_read: None,
+            response: None,
             status,
-            limit: None,
             advance,
-            possible: false,
             retry_after: None,
+            private_handoff: false,
+            may_have_charged: false,
+            definitive: true,
+        })
+    }
+    fn from_exchange(exchange: ExchangeError) -> Self {
+        Self {
+            exchange,
             relay: None,
             location: "relay selection",
-            response: None,
         }
     }
+
+    fn submitted(mut self, phase: Phase, possible: bool, definitive: bool) -> Self {
+        self.exchange.definitive = definitive;
+        self.exchange.may_have_charged = possible;
+        self.exchange.phase = phase;
+        self
+    }
+
     fn at_relay(mut self, entry: &sequence::Entry, location: &'static str) -> Self {
-        self.relay = Some((sequence::label(entry.format), entry.position + 1));
+        self.relay = Some((entry.format, entry.position + 1));
         self.location = location;
         self
     }
-    fn error(self, possible: bool) -> anyhow::Error {
-        let error = match self.limit {
-            Some((setting, limit)) => {
-                crate::limits::exceeded("relayed discovery body", setting, limit).context(self)
-            }
-            None => self.into(),
-        };
-        let error = match self.response {
-            Some(facts) => error.context(facts),
-            None => error,
-        };
-        let error = error.context(crate::payment::ApiExecution { non_read: false });
-        if possible || self.possible {
-            error.context(document::PossiblePayment)
-        } else {
-            error
+    fn diagnostic(mut self, possible: bool) -> anyhow::Error {
+        self.exchange.may_have_charged |= possible;
+        match self.exchange.cause {
+            Cause::Limit(limit) => anyhow::Error::new(limit).context(self),
+            _ => self.into(),
         }
+    }
+    fn error(self, possible: bool) -> anyhow::Error {
+        ExchangeError::api(self.diagnostic(possible), false, false)
     }
 }
 impl std::fmt::Display for TargetFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "relay target failed: {}", self.reason)?;
-        if let Some(status) = self.status {
+        write!(f, "relay target failed: {}", self.exchange.cause.code())?;
+        if let Some(status) = self.exchange.status {
             write!(f, "; HTTP {status}")?;
         }
         Ok(())
@@ -519,6 +485,16 @@ impl Response {
     }
 }
 impl Relay {
+    async fn capacity_after_wait(
+        &self,
+        wait: &anyhow::Error,
+    ) -> Result<Vec<Arc<tokio::sync::Notify>>> {
+        document::with_payment_context(
+            crate::payment::may_have_charged(wait),
+            self.client.relay_authority().discovery_changes().await,
+        )
+    }
+
     pub async fn new(policy: &Policy, path: &Path, client: PaidClient) -> Result<Arc<Self>> {
         Self::new_scoped(policy, path, client, Arc::default()).await
     }
@@ -543,15 +519,6 @@ impl Relay {
     }
     pub async fn drain(&self) {
         self.client.drain().await;
-    }
-    pub async fn fetch_when_ready(
-        &self,
-        url: &str,
-        limit: usize,
-        setting: &'static str,
-    ) -> Result<Arc<Response>> {
-        self.fetch_when_ready_bounded(url, limit, setting, None, CatalogReadiness::default(), None)
-            .await
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn fetch_when_ready_bounded(
@@ -598,7 +565,7 @@ impl Relay {
                     // Subscribe after the cache reports a dependency. The next
                     // pass checks it again with all capacity notices armed.
                     if capacity.is_none() {
-                        capacity = Some(self.client.relay_authority().discovery_changes().await?);
+                        capacity = Some(self.capacity_after_wait(&error).await?);
                         continue;
                     }
                     let running = readiness
@@ -795,6 +762,7 @@ impl Relay {
                 client,
                 &request.target,
                 sequence::Contract::Catalog,
+                TargetFailure::error,
                 request.limit,
                 request.setting,
                 None,
@@ -867,11 +835,7 @@ pub(crate) fn slot(
 
 pub(crate) fn log_fallback(cfg: &Config, stage: &str, reason: &str, http_status: Option<u16>) {
     tracing::info!(
-        source = cfg
-            .discovery_source
-            .as_deref()
-            .or(cfg.prefix.as_deref())
-            .unwrap_or("standalone"),
+        source = cfg.diagnostic_source(),
         stage,
         reason,
         http_status,
@@ -888,25 +852,18 @@ pub(crate) fn log_fallback(cfg: &Config, stage: &str, reason: &str, http_status:
 pub(crate) fn log_failure(cfg: &Config, stage: &str, error: &anyhow::Error) {
     let failure = RelayFailure::from_error(error);
     let limit = error.downcast_ref::<crate::limits::DownloadLimit>();
-    let possible_submission = error.is::<document::PossiblePayment>()
-        || error
-            .downcast_ref::<TargetFailure>()
-            .is_some_and(|failure| failure.possible);
+    let possible_submission = crate::payment::may_have_charged(error);
     let target_failure = error.downcast_ref::<TargetFailure>();
     tracing::warn!(
-        relay_format = target_failure.and_then(|f| f.relay.map(|r| r.0)),
+        relay_format = target_failure.and_then(|f| f.relay.map(|r| sequence::label(r.0))),
         relay_position = target_failure.and_then(|f| f.relay.map(|r| r.1)),
         failure_location = target_failure.map(|f| f.location),
-        fallback_outcome = target_failure.map(|f| if f.advance {
+        fallback_outcome = target_failure.map(|f| if f.exchange.advance {
             "relay list exhausted"
         } else {
             "fallback stopped"
         }),
-        source = cfg
-            .discovery_source
-            .as_deref()
-            .or(cfg.prefix.as_deref())
-            .unwrap_or("standalone"),
+        source = cfg.diagnostic_source(),
         stage,
         reason = failure.kind(),
         cause = failure.explanation(),
@@ -1333,7 +1290,7 @@ pub(crate) mod tests {
             .await
             .err()
             .unwrap();
-        assert!(!error.is::<document::PossiblePayment>());
+        assert!(!crate::payment::may_have_charged(&error));
         outage.store(false, Ordering::SeqCst);
         assert!(
             relay
@@ -1414,7 +1371,7 @@ pub(crate) mod tests {
                 .with_writer(log.reopen().unwrap())
                 .finish();
             let mut failure = TargetFailure::new("http_status", Some(503), false);
-            failure.possible = !prior_payment;
+            failure.exchange.may_have_charged = !prior_payment;
             let error = if prior_payment {
                 failure.error(true)
             } else {
@@ -1488,10 +1445,10 @@ pub(crate) mod tests {
         ) {
             return;
         }
-        for (reason, reject, stall, limit) in [
-            ("http_status", true, false, 4096),
-            ("read_inactivity", false, true, 4096),
-            ("download_limit", false, false, 16),
+        for (reason, reject, stall, limit, expected_status) in [
+            ("http_status", true, false, 4096, Some(502)),
+            ("read_inactivity", false, true, 4096, None),
+            ("download_limit", false, false, 16, Some(200)),
         ] {
             let log = tempfile::NamedTempFile::new().unwrap();
             let subscriber = tracing_subscriber::fmt()
@@ -1512,18 +1469,18 @@ pub(crate) mod tests {
                 entry.cfg.read_timeout_seconds = Some(0.2);
             }
             let error = relay
-                .fetch(TARGET, 4096, "max_spec_bytes")
+                .fetch(TARGET, limit, "max_spec_bytes")
                 .await
                 .err()
                 .unwrap();
             let failure = error.downcast_ref::<TargetFailure>().unwrap();
-            assert_eq!(failure.reason, reason);
-            assert_eq!(failure.status, reject.then_some(502));
+            assert_eq!(failure.exchange.cause.code(), reason);
+            assert_eq!(failure.exchange.status, expected_status);
             log_failure(&Config::default(), "catalog", &error);
             assert!(!format!("{error:#}").contains("PRIVATE_UPSTREAM_DETAIL"));
             assert!(
                 relay
-                    .fetch("https://example.com/other", 4096, "max_spec_bytes")
+                    .fetch("https://example.com/other", limit, "max_spec_bytes")
                     .await
                     .is_err()
             );
@@ -1556,7 +1513,8 @@ pub(crate) mod tests {
                 .as_ref()
                 .err()
                 .unwrap()
-                .is::<document::PossiblePayment>()
+                .downcast_ref::<crate::payment::error::ExchangeError>()
+                .is_some_and(|e| e.may_have_charged)
         }));
         assert_eq!(f.signed.load(Ordering::SeqCst), 16);
         assert_eq!(f.calls.load(Ordering::SeqCst), 32);
@@ -1818,7 +1776,7 @@ pub(crate) mod tests {
                 ..cfg
             };
             assert!(
-                crate::catalog::load_json_discovery_with(&without, &context)
+                crate::catalog::load_and_commit_json_discovery(&without, &context)
                     .await
                     .is_err()
             );

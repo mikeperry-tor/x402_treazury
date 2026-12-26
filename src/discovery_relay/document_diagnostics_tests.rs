@@ -8,9 +8,12 @@ fn relay_http_status_keeps_specific_categories_through_shared_failure_caching() 
         (StatusCode::TOO_MANY_REQUESTS, "rate limited"),
         (StatusCode::SERVICE_UNAVAILABLE, "provider unavailable"),
     ] {
-        let error = anyhow::Error::new(super::super::RelayFailure::http_status(status.as_u16()))
-            .context(crate::payment::ResponseFacts::provider(status))
-            .context(crate::payment::ApiExecution { non_read: false });
+        let error = crate::payment::error::ExchangeError::api(
+            anyhow::Error::new(super::super::RelayFailure::http_status(status.as_u16()))
+                .context(crate::payment::ResponseFacts::provider(status)),
+            false,
+            false,
+        );
         let expected = format!("Provider API HTTP {status}: {kind}.");
         assert_eq!(crate::payment::present_api_error(&error).unwrap(), expected);
         let shared = SharedFailure::capture(&error, "cached relay unavailable");
@@ -20,6 +23,48 @@ fn relay_http_status_keeps_specific_categories_through_shared_failure_caching() 
             expected
         );
     }
+}
+
+#[test]
+fn relay_failure_retains_provider_status_across_typed_causes() {
+    use crate::{discovery_relay::RelayFailure, rotation::error::AdmissionError};
+    let partial = anyhow::Error::new(crate::payment::IncompleteResponse::Relay).context(
+        crate::payment::ResponseFacts::provider(StatusCode::PARTIAL_CONTENT),
+    );
+    let safe = RelayFailure::from_error(&partial);
+    assert_eq!(safe.kind(), "partial_response");
+    assert_eq!(safe.status(), Some(206));
+
+    let limited = anyhow::Error::new(crate::limits::DownloadLimit {
+        kind: "payment challenge body",
+        setting: "max_response_bytes",
+        limit: 8,
+    })
+    .context(crate::payment::ResponseFacts::provider(
+        StatusCode::PAYMENT_REQUIRED,
+    ));
+    let safe = RelayFailure::from_error(&limited);
+    assert_eq!(safe.kind(), "download_limit");
+    assert_eq!(safe.status(), Some(402));
+
+    let capped = anyhow::Error::new(AdmissionError::PriceLimit("PRIVATE")).context(
+        crate::payment::ResponseFacts::provider(StatusCode::PAYMENT_REQUIRED),
+    );
+    let safe = RelayFailure::from_error(&capped);
+    assert_eq!(safe.kind(), "price_limit");
+    assert_eq!(safe.status(), Some(402));
+
+    let unknown = anyhow::Error::new(AdmissionError::OutcomeUnknown("PRIVATE"));
+    let safe = RelayFailure::from_error(&unknown);
+    assert_eq!(safe.kind(), "payment_outcome_unknown");
+    assert_eq!(safe.status(), None);
+
+    let fallback = anyhow::anyhow!("PRIVATE").context(crate::payment::ResponseFacts::provider(
+        StatusCode::PAYMENT_REQUIRED,
+    ));
+    let safe = RelayFailure::from_error(&fallback);
+    assert_eq!(safe.kind(), "payment_or_response");
+    assert_eq!(safe.status(), Some(402));
 }
 
 #[test]
@@ -45,7 +90,7 @@ fn relay_admission_reasons_survive_presentation_and_shared_failure_caching() {
         let original = anyhow::Error::new(admission).context("PRIVATE upstream prose");
         let safe = RelayFailure::from_error(&original);
         let mut failure = TargetFailure::new(safe.kind(), safe.status(), false);
-        failure.response = status.map(crate::payment::ResponseFacts::provider);
+        failure.exchange.response = status.map(crate::payment::ResponseFacts::provider);
         let error = failure.error(possible);
         let expected = crate::payment::present_api_error(&error).unwrap();
         assert!(!expected.contains("PRIVATE"));
@@ -104,7 +149,6 @@ fn speculative_failures_are_debug_and_hidden_at_info() {
         anyhow::anyhow!("PRIVATE_UPSTREAM_PROSE"),
         StatusCode::NOT_FOUND,
         &HeaderMap::new(),
-        FallbackPolicy::BlockingFailures,
     );
     for kind in [
         RequestKind::OpenApiProbe,
@@ -138,7 +182,7 @@ fn partial_document_reason_is_independent_of_http_status() {
         return;
     }
     for status in [200, 206] {
-        let failure = Failure::validation(IncompleteDocument { status }.into());
+        let failure = Failure::validation(IncompleteResponse::Document(status).into());
         let logs = capture(RequestKind::Document, &failure, tracing::Level::INFO);
         assert!(logs.contains(&format!("http_status={status}")), "{logs}");
         assert!(
@@ -196,12 +240,7 @@ fn document_warning_waits_for_the_complete_fallback_outcome() {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "discovery_relay::document::diagnostics_tests::document_warning_waits_for_the_complete_fallback_outcome", "--nocapture"])
         .env(CHILD, "1").output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::exact::assert_passed(&output);
 }
 
 async fn fallback_diagnostics_fixture() {
@@ -343,4 +382,97 @@ async fn fallback_diagnostics_fixture() {
         client.drain().await;
     }
     server.abort();
+}
+
+#[tokio::test]
+async fn private_target_keeps_origin_status() {
+    let relay = super::super::SearchRelay::fixture_methods(std::collections::BTreeMap::from([(
+        "GET".into(),
+        vec![(
+            "curl".into(),
+            "https://api.example.com/relay".into(),
+            crate::catalog::Config::default(),
+        )],
+    )]))
+    .unwrap();
+    let client = PaidClient::unsigned().with_document_relay(Some(Arc::new(relay)));
+    let options = Options::new(
+        "https://127.0.0.1/private",
+        IsolationId::bootstrap(),
+        4096,
+        "max_help_bytes",
+    );
+    let failure = Failure::status(
+        anyhow::Error::new(DocumentStatus(403)),
+        StatusCode::FORBIDDEN,
+        &HeaderMap::new(),
+    );
+    let error = fallback(&client, &options, failure).await.err().unwrap();
+    assert_eq!(error.downcast_ref::<DocumentStatus>().unwrap().0, 403);
+}
+
+#[tokio::test]
+async fn interrupted_downloads_keep_response_status_and_transport_cause() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for status in [200, 503] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}/PRIVATE_PATH", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = crate::test_tls::acceptor().accept(stream).await.unwrap();
+                let mut request = [0; 4096];
+                assert!(stream.read(&mut request).await.unwrap() > 0);
+                stream.write_all(format!("HTTP/1.1 {status} Response\r\nContent-Length: 100\r\nConnection: close\r\n\r\nPRIVATE_BODY").as_bytes()).await.unwrap();
+                // Close TLS cleanly while leaving the HTTP body incomplete.
+                stream.shutdown().await.unwrap();
+            }
+        });
+        let mut options = Options::new(&url, IsolationId::bootstrap(), 4096, "max_help_bytes");
+        options.public_only = false;
+        options.transport.allow_http1 = true;
+        let failure = origin(&options).await.unwrap_err();
+        let shared = SharedFailure::capture(&failure.error, "document failed");
+        assert_eq!(shared.status(), Some(status), "{failure:?}");
+        if status == 200 {
+            assert!(matches!(failure.kind, acquisition::FailureKind::Transport));
+            assert!(shared.transport().is_some());
+            assert!(!failure_reason(shared.exchange, shared.status()).contains("unsuccessful"));
+            let transport = failure.error.downcast_ref::<reqwest::Error>().unwrap();
+            assert_eq!(
+                failure.fallback,
+                network::eligible_retry_transport(transport)
+            );
+        } else {
+            assert!(matches!(
+                failure.kind,
+                acquisition::FailureKind::HttpStatus(_)
+            ));
+            assert!(failure.fallback);
+        }
+        let cfg = crate::catalog::Config {
+            spec: url,
+            allow_http1: true,
+            ..Default::default()
+        };
+        let error = crate::catalog::load_json_discovery_bounded(&cfg, network::global(), None)
+            .await
+            .err()
+            .unwrap();
+        let diagnostic = crate::catalog::diagnostics::Failure::from_error(&error, "acquisition");
+        assert_eq!(diagnostic.http_status, Some(status));
+        assert_eq!(
+            diagnostic.code(),
+            if status == 200 {
+                "request_failed"
+            } else {
+                "http_status"
+            }
+        );
+        for marker in ["PRIVATE_PATH", "PRIVATE_BODY"] {
+            assert!(!diagnostic.reason.contains(marker));
+            assert!(!shared.to_string().contains(marker));
+        }
+        server.await.unwrap();
+    }
 }

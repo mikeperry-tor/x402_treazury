@@ -5,6 +5,10 @@ name = "News Gurus Intel API"
 base_url = "https://api.newsgurus.ai"
 prefix = "newsgurus"
 include = ["/x402", ""]
-pricing_key = "x-payment-info"
 help_url = "https://api.newsgurus.ai/llms.txt"
 instructions_text = "Supply ticker/token/path arguments separately; sample NVDA paths are not fixed targets. Preserve source timestamps, coverage, attribution and separately labeled our_opinion; confidence scores are not verified facts. primary_scoops is unfiltered; spaces_intel supports ticker filtering. Some sports/fantasy calls are advertised up to $5."
+
+[pricing]
+source = "catalog"
+format = "payment-info"
+key = "x-payment-info"

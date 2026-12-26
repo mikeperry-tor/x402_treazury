@@ -56,7 +56,7 @@ impl Manager {
             directory::AGENTS_TRUST_BASE,
         )?;
         let route = directory::agents_trust_request(&base, args)
-            .map_err(|error| crate::payment::ApiExecution { non_read: false }.attach(error))?;
+            .map_err(|error| crate::payment::error::ExchangeError::api(error, false, false))?;
         client
             .execute_rendered_refresh(route, None, None, &Default::default(), None)
             .await
@@ -74,7 +74,7 @@ pub(super) fn aggregate(results: Vec<(RemoteDirectory, Result<ToolOutput>)>) -> 
                 child.payment_may_have_occurred,
                 (|| {
                     ensure!(child.images.is_empty(), "directory response is not JSON");
-                    let value: Value = serde_json::from_str(&child.text)
+                    let value: Value = crate::strict_json::from_str(&child.text)
                         .map_err(|_| anyhow::anyhow!("directory response invalid JSON"))?;
                     ensure!(
                         value.is_object(),

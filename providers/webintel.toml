@@ -4,9 +4,13 @@ name = "SiteCheck Web Intel"
 base_url = "https://api.webintel-api.workers.dev"
 prefix = "webintel"
 include = ["/api", ""]
-pricing_key = "x-payment-info"
 help_url = "https://api.webintel-api.workers.dev/llms.txt"
 instructions_text = "Preserve timestamps, source URLs, feed failures, truncation and cached coverage. Missing threat indicators do not prove safety; news snippets and citation metadata do not replace full text."
+
+[pricing]
+source = "catalog"
+format = "payment-info"
+key = "x-payment-info"
 
 [overrides.webintel_help]
 description = "Read SiteCheck's news, web and security endpoint guide, prices and source coverage. Use exposed schemas for exact inputs."

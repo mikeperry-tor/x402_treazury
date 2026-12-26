@@ -69,17 +69,29 @@ async fn streamed_import_limits_partial_chunks_and_slow_download() {
 
 #[test]
 fn public_spec_and_base_origins_are_independent() {
-    let mut c: Candidate =
-        serde_json::from_value(candidate("origins", "process", "server")).unwrap();
-    c.spec_url = "https://spec.example.com:8443/spec".into();
+    let mut c: Candidate = serde_json::from_value(candidate("origins", "process")).unwrap();
+    c.set_url("https://spec.example.com:8443/spec".into());
     let mut doc = spec();
     assert!(import::build(&c, &serde_json::to_vec(&doc).unwrap()).is_ok());
-    c.base_url = Some("https://other.example.com".into());
-    assert!(import::build(&c, &serde_json::to_vec(&doc).unwrap()).is_ok());
-    c.base_url = None;
+    let mut provider = crate::discovery::curated::AcceptedProvider::new(
+        "fixture",
+        crate::catalog::Config {
+            spec: c.remote_spec().unwrap().into(),
+            base_url: Some("https://other.example.com".into()),
+            ..Default::default()
+        },
+    );
+    let mut bundled = c.clone();
+    bundled.source = import::CandidateSource::Bundled {
+        provider: Box::new(provider.clone()),
+    };
+    assert!(import::build(&bundled, &serde_json::to_vec(&doc).unwrap()).is_ok());
     doc["servers"] = json!([{"url":"https://other.example.com"}]);
     assert!(import::build(&c, &serde_json::to_vec(&doc).unwrap()).is_ok());
-    c.base_url = Some("https://127.0.0.1".into());
+    provider.settings.base_url = Some("https://127.0.0.1".into());
+    c.source = import::CandidateSource::Bundled {
+        provider: Box::new(provider),
+    };
     assert!(import::build(&c, &serde_json::to_vec(&doc).unwrap()).is_err());
 }
 
@@ -127,7 +139,7 @@ fn resource_limit_warns_only_when_exceeded() {
 
 #[test]
 fn generated_tool_names_accept_512_bytes_and_warn_above_boundary() {
-    let c: Candidate = serde_json::from_value(candidate("name", "process", "server")).unwrap();
+    let c: Candidate = serde_json::from_value(candidate("name", "process")).unwrap();
     // The source name is separated from the operation by two underscores.
     let prefix_len = "dyn_name__".len();
     for length in [512, 513] {
@@ -168,7 +180,7 @@ fn generated_tool_names_accept_512_bytes_and_warn_above_boundary() {
 
 #[test]
 fn generated_schema_limit_warns_without_logging_document_content() {
-    let c: Candidate = serde_json::from_value(candidate("schema", "process", "server")).unwrap();
+    let c: Candidate = serde_json::from_value(candidate("schema", "process")).unwrap();
     let mut doc = spec();
     doc["paths"]["/read"]["get"]["parameters"][0]["schema"]["description"] =
         json!("PRIVATE_DOCUMENT_CONTENT".repeat(12_000));
@@ -190,9 +202,8 @@ fn generated_schema_limit_warns_without_logging_document_content() {
 
 #[test]
 fn operation_count_limit_warns_even_when_selection_excludes_operations() {
-    let mut c: Candidate =
-        serde_json::from_value(candidate("operations", "process", "server")).unwrap();
-    c.selection.include = vec!["/read".into()];
+    let mut c: Candidate = serde_json::from_value(candidate("operations", "process")).unwrap();
+    c.selection_mut().include = vec!["/read".into()];
     let mut doc = spec();
     for index in 0..10_000 {
         doc["paths"][format!("/excluded-{index}")] = json!({"get":{}});
@@ -256,7 +267,7 @@ fn import_policy_rejections_warn_without_private_content() {
     ) {
         return;
     }
-    let c: Candidate = serde_json::from_value(candidate("policy", "process", "server")).unwrap();
+    let c: Candidate = serde_json::from_value(candidate("policy", "process")).unwrap();
     let mut cases = vec![(
         b"PRIVATE_INVALID_JSON".to_vec(),
         "invalid OpenAPI JSON",
@@ -478,16 +489,15 @@ async fn reserved_source_delimiter_warns_for_add_inspection_and_restore() {
         !logs.contains("PRIVATE") && !logs.contains("private.example"),
         "{logs}"
     );
-    let c: Candidate =
-        serde_json::from_value(candidate("PRIVATE__LABEL", "process", "server")).unwrap();
+    let c: Candidate = serde_json::from_value(candidate("PRIVATE__LABEL", "process")).unwrap();
     let logs = capture_limit_logs(|| {
-        assert!(import::saved_tools(&c, &serde_json::to_vec(&spec()).unwrap()).is_err());
+        assert!(import::build(&c, &serde_json::to_vec(&spec()).unwrap()).is_err());
     });
     assert!(
         logs.contains("WARN") && logs.contains("source_name_contains_reserved_double_underscore"),
         "{logs}"
     );
-    let added = add(&m, "valid", "", "").await;
+    let added = add(&m, "valid").await;
     let id = registered_id(&m, &added);
     m.inner
         .lock()
@@ -511,7 +521,7 @@ async fn advertised_inventory_warning_is_above_500_and_observational() {
     use rmcp::{ServerHandler, model::PaginatedRequestParams, service::RequestContext};
     use tracing::instrument::WithSubscriber;
     let m = manager(None).await;
-    add(&m, "accepted", "", "").await;
+    add(&m, "accepted").await;
     let template = m.catalog.read().views["writer"][0].clone();
     for (owner, on_demand, api_count, expected_warnings) in [
         ("hidden", false, 500, 0),

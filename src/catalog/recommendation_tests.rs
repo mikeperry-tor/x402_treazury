@@ -30,7 +30,7 @@ fn recommendations_are_advisory_and_selection_preserves_named_contracts() {
     assert_eq!(selected.len(), 2);
     let mut authored = document();
     authored["paths"]["/read"]["post"]["x-price"] = json!({"amount":"0.01","currency":"USDC"});
-    cfg.pricing_key = Some("x-price".into());
+    cfg.pricing = Some(Config::catalog_pricing("x-price").unwrap());
     let priced = build_tools(&cfg, &authored, "api").unwrap();
     assert!(
         priced

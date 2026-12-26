@@ -573,19 +573,20 @@ async fn restart(h: Harness) -> Harness {
     }
 }
 async fn exhaust_ready(h: &Harness) {
-    let payer = make_pool(h.store.clone(), h.pool.clone(), &h.base)
-        .candidate()
-        .await
-        .unwrap();
     let status = h.store.call(|s| s.status()).await.unwrap();
-    for wallet in status
-        .pools
+    let pool = status.pools.iter().find(|p| p.id == h.pool).unwrap();
+    let small = pool
+        .reserve_claims
         .iter()
-        .find(|p| p.id == h.pool)
+        .find(|claim| claim.slot == "small")
         .unwrap()
+        .wallet_id
+        .as_ref()
+        .unwrap();
+    for wallet in pool
         .addresses
         .iter()
-        .filter(|w| w.role == "READY" && w.id != payer.wallet)
+        .filter(|w| w.role == "READY" && &w.id != small)
     {
         h.f.balances
             .lock()
@@ -946,11 +947,9 @@ async fn managed_failure_diagnostics_survive_cancellation_and_hide_upstream_pros
 }
 
 #[tokio::test]
-async fn direct_managed_failure_diagnostics_distinguish_refusal_and_rejection() {
+async fn managed_failure_diagnostics_distinguish_refusal_and_rejection() {
     install_network(Default::default());
-    if log_capture::run_in_child(
-        "direct_managed_failure_diagnostics_distinguish_refusal_and_rejection",
-    ) {
+    if log_capture::run_in_child("managed_failure_diagnostics_distinguish_refusal_and_rejection") {
         return;
     }
     use tracing::instrument::WithSubscriber;
@@ -964,47 +963,18 @@ async fn direct_managed_failure_diagnostics_distinguish_refusal_and_rejection() 
         .finish();
     async {
         let h = Harness::new().await;
-        let manager = make_pool(h.store.clone(), h.pool.clone(), &h.base);
-        let http = tls::client(&h.base);
         let mut c = challenge("1");
         c["resource"]["description"] = json!("short");
         c["extensions"] = json!({"agentkit":{"secret":"private-extension-value"}});
-        let response = |c: &Value| {
-            reqwest::Response::from(
-                axum::http::Response::builder()
-                    .status(402)
-                    .header("payment-required", STANDARD.encode(c.to_string()))
-                    .body("")
-                    .unwrap(),
-            )
-        };
         let mut malformed = c.clone();
         malformed["accepts"] = json!([]);
-        assert!(
-            manager
-                .pay(
-                    &http,
-                    manager.candidate().await.unwrap(),
-                    reqwest::Request::new(reqwest::Method::GET, h.url.parse().unwrap()),
-                    response(&malformed)
-                )
-                .await
-                .is_err()
-        );
+        *h.f.challenge.lock().unwrap() = malformed;
+        assert!(h.client.execute(h.route()).await.is_err());
         assert!(h.f.signed.lock().unwrap().is_empty());
+        *h.f.challenge.lock().unwrap() = c;
         h.f.reject.store(true, Ordering::SeqCst);
-        let (paid, _) = manager
-            .pay(
-                &http,
-                manager.candidate().await.unwrap(),
-                reqwest::Request::new(reqwest::Method::GET, h.url.parse().unwrap()),
-                response(&c),
-            )
-            .await
-            .unwrap();
-        assert_eq!(paid.status(), StatusCode::PAYMENT_REQUIRED);
+        assert!(h.client.execute(h.route()).await.is_err());
         assert_eq!(h.f.signed.lock().unwrap().len(), 1);
-        drop(manager);
         h.close().await;
     }
     .with_subscriber(subscriber)
@@ -1021,11 +991,12 @@ async fn direct_managed_failure_diagnostics_distinguish_refusal_and_rejection() 
         "{logs}"
     );
     assert!(
-        warnings[0].contains("The server requested an unsupported payment format or requirement"),
+        warnings[0].contains(r#"failure_kind="payment_admission_or_dispatch""#),
         "{logs}"
     );
     assert!(
-        warnings[1].contains("The server returned an unsuccessful HTTP status"),
+        warnings[1].contains(r#"failure_kind="http_status""#)
+            && warnings[1].contains(r#"stage="response_body""#),
         "{logs}"
     );
     assert!(warnings[1].contains("last_http_status=402"), "{logs}");
@@ -1231,90 +1202,34 @@ async fn informational_metadata_cannot_override_payment_safety() {
     h.close().await;
 }
 #[tokio::test]
-async fn direct_managed_calls_bound_body_challenges_and_drop_unused_header_bodies() {
+async fn managed_calls_bound_header_and_body_challenges_before_signing() {
     install_network(Default::default());
-    let h = Harness::new().await;
-    let manager = ManagedPool::new(
-        h.store.clone(),
-        h.pool.clone(),
-        BaseRpc::new(&format!("{}/rpc", h.base)).unwrap(),
-        SpendPolicy::dollars("5").unwrap(),
-    )
-    .unwrap();
-    let http = tls::client(&h.base);
-    let retry = || reqwest::Request::new(reqwest::Method::GET, h.url.parse().unwrap());
-    let oversized = reqwest::Response::from(
-        axum::http::Response::builder()
-            .status(402)
-            .header("content-length", x402_treazury::limits::RESPONSE_BYTES + 1)
-            .body("")
-            .unwrap(),
-    );
-    assert!(
-        manager
-            .pay(
-                &http,
-                manager.candidate().await.unwrap(),
-                retry(),
-                oversized
-            )
-            .await
-            .is_err()
-    );
-    assert!(h.f.signed.lock().unwrap().is_empty());
-    let c = challenge("1");
-    for header in [true, false] {
-        let response = if header {
-            // Neither a claimed oversized body nor an unreadable body
-            // can obstruct a complete direct header challenge.
-            struct UnreadableBody;
-            impl http_body::Body for UnreadableBody {
-                type Data = axum::body::Bytes;
-                type Error = std::io::Error;
-                fn poll_frame(
-                    self: std::pin::Pin<&mut Self>,
-                    _: &mut std::task::Context<'_>,
-                ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>>
-                {
-                    panic!("unused direct challenge body must never be polled")
-                }
-            }
-            let body = reqwest::Body::wrap(UnreadableBody);
-            reqwest::Response::from(
-                axum::http::Response::builder()
-                    .status(402)
-                    .header("content-length", x402_treazury::limits::RESPONSE_BYTES + 1)
-                    .header("payment-required", STANDARD.encode(c.to_string()))
-                    .body(body)
-                    .unwrap(),
-            )
-        } else {
-            let mut v1 = c.clone();
-            v1["x402Version"] = json!(1);
-            let raw = &mut v1["accepts"][0];
+    for body_only in [false, true] {
+        let h = Harness::new().await;
+        let mut offer = challenge("1");
+        if body_only {
+            offer["x402Version"] = json!(1);
+            let raw = &mut offer["accepts"][0];
             raw["network"] = json!("base");
             raw["maxAmountRequired"] = raw.as_object_mut().unwrap().remove("amount").unwrap();
             raw["resource"] = json!("https://localhost/pay");
-            raw["description"] = json!("legacy direct fixture");
-            reqwest::Response::from(
-                axum::http::Response::builder()
-                    .status(402)
-                    .body(v1.to_string())
-                    .unwrap(),
-            )
-        };
-        let (paid, _) = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            manager.pay(&http, manager.candidate().await.unwrap(), retry(), response),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(paid.status(), reqwest::StatusCode::OK);
+            raw["description"] = json!("legacy body fixture");
+        }
+        *h.f.challenge.lock().unwrap() = offer;
+        h.f.body_only.store(body_only, Ordering::SeqCst);
+        let bounded = h
+            .client
+            .clone()
+            .with_download_limits(8, x402_treazury::limits::HELP_BYTES);
+        let error = bounded.execute(h.route()).await.unwrap_err();
+        assert!(format!("{error:#}").contains("max_response_bytes"));
+        assert!(h.f.signed.lock().unwrap().is_empty());
+        concurrency::assert_liabilities(&h, 0, 0);
+        drop(bounded);
+        assert_eq!(h.client.execute(h.route()).await.unwrap(), "paid");
+        assert_eq!(h.f.signed.lock().unwrap().len(), 1);
+        h.close().await;
     }
-    assert_eq!(h.f.signed.lock().unwrap().len(), 2);
-    drop(manager);
-    h.close().await;
 }
 
 #[tokio::test]
@@ -1605,9 +1520,9 @@ sources=["api"]
     assert!(error.to_string().contains("TOKEN"));
     assert!(
         x402_treazury::rotation::store::status(&dir.path().join("state"))
-            .unwrap()
-            .pools
-            .is_empty(),
+        .unwrap()
+        .pools
+        .is_empty(),
         "authentication must be checked before allocating managed pools"
     );
 
@@ -1651,7 +1566,8 @@ sources=["api"]
         .bind(&env)
         .await
         .unwrap();
-    let state = x402_treazury::rotation::store::status(&dir.path().join("state")).unwrap();
+    let state = x402_treazury::rotation::store::status(&dir.path().join("state"))
+    .unwrap();
     for (before, after) in allocated.iter().zip(&state.pools) {
         assert_eq!(
             serde_json::to_value(&before.addresses).unwrap(),
@@ -1726,7 +1642,8 @@ sources=["api"]
         .unwrap()
         .unwrap();
     let before_static_attempts = serde_json::to_value(
-        x402_treazury::rotation::store::status(&dir.path().join("state")).unwrap(),
+        x402_treazury::rotation::store::status(&dir.path().join("state"))
+        .unwrap(),
     )
     .unwrap();
     let mut static_config: toml::Value = toml::from_str(&config).unwrap();
@@ -1747,7 +1664,8 @@ sources=["api"]
         assert!(error.contains("cannot become static"), "{error}");
         assert_eq!(
             serde_json::to_value(
-                x402_treazury::rotation::store::status(&dir.path().join("state")).unwrap()
+                x402_treazury::rotation::store::status(&dir.path().join("state"))
+                .unwrap()
             )
             .unwrap(),
             before_static_attempts
@@ -1965,12 +1883,7 @@ async fn managed_payments_use_isolated_tor_connections() {
         .output()
         .await
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{} {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::exact::assert_passed(&output);
     let records = proxy.records.lock().unwrap();
     assert!(records.len() > 4);
     assert!(records.iter().all(|r| r.user == "<torS0X>0"));
@@ -2056,12 +1969,7 @@ async fn promotion_keeps_rpc_and_payment_transport_bound_to_address() {
         .output()
         .await
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{} {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::exact::assert_passed(&output);
 }
 #[tokio::test]
 #[ignore = "private process Tor policy; exercised by parent"]
@@ -2721,3 +2629,7 @@ async fn replacement_credit_survives_restart_without_releasing_old_authorization
     drop(db);
     h.close().await;
 }
+
+#[cfg(test)]
+#[path = "support/exact.rs"]
+mod exact;

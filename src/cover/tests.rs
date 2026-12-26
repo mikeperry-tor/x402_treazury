@@ -49,8 +49,7 @@ fn padding_only_needs_an_active_request_kind_and_agents_cannot_opt_in() {
     config.padding.as_mut().unwrap().on_api_requests = false;
     config.padding.as_mut().unwrap().on_cover_requests = true;
     assert!(config.validate().is_err());
-    let mut candidate =
-        serde_json::json!({"name":"test","spec_url":"https://api.example.com/openapi.json"});
+    let mut candidate = serde_json::json!({"name":"test","spec_url":"https://api.example.com/openapi.json","lifetime":"process"});
     assert!(serde_json::from_value::<crate::discovery::Candidate>(candidate.clone()).is_ok());
     candidate["cover_traffic"] = serde_json::to_value(config).unwrap();
     assert!(serde_json::from_value::<crate::discovery::Candidate>(candidate).is_err());
@@ -336,6 +335,7 @@ fn unavailable_cover_warning_explains_origins_without_private_url_parts() {
     cfg.resolve_cover("https://api.example.com/v1", true)
         .unwrap();
     assert!(cfg.cover_traffic.is_none());
+    cfg.prefix = Some("https://example.invalid/private-prefix".into());
     cfg.spec = "private-local-file.json".into();
     cfg.help_url = None;
     cfg.resolve_cover("https://api.example.com/v1", true)

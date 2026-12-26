@@ -456,15 +456,14 @@ async fn participant_help_reads_healthy_origin_while_wallet_store_is_busy() {
 async fn metadata_relays_stay_on_bootstrap_while_api_relay_uses_captured_destination() {
     use crate::{
         discovery_relay::{self, Purpose, document},
-        network::acquisition::{Failure, FallbackPolicy},
+        network::acquisition::Failure,
     };
     let fixture = Fixture::new("1", "1");
     let bootstrap = fixture
         .bootstrap
-        .candidate()
+        .documentation_address()
         .await
         .unwrap()
-        .address
         .to_ascii_lowercase();
     let destination = fixture.job.recipient.to_ascii_lowercase();
     let target = "https://example.com/openapi.json";
@@ -491,7 +490,6 @@ async fn metadata_relays_stay_on_bootstrap_while_api_relay_uses_captured_destina
             anyhow::anyhow!("fixture origin unavailable"),
             reqwest::StatusCode::SERVICE_UNAVAILABLE,
             &reqwest::header::HeaderMap::new(),
-            FallbackPolicy::BlockingFailures,
         )
     };
     let options = document::Options::new(
@@ -603,10 +601,9 @@ async fn effective_caps_and_unsigned_handoff_keep_the_original_payer() {
         let fixture = Fixture::new(bootstrap_cap, "0.5");
         let initial_address = fixture
             .bootstrap
-            .candidate()
+            .documentation_address()
             .await
             .unwrap()
-            .address
             .to_ascii_lowercase();
         let destination_address = fixture.job.recipient.to_ascii_lowercase();
         let signed = Arc::new(Mutex::new(Vec::new()));
@@ -705,10 +702,9 @@ async fn signed_retry_stays_in_bootstrap_inventory_and_later_payment_opens_desti
     let fixture = Fixture::new("1", "1");
     let initial = fixture
         .bootstrap
-        .candidate()
+        .documentation_address()
         .await
         .unwrap()
-        .address
         .to_ascii_lowercase();
     let destination = fixture.job.recipient.to_ascii_lowercase();
     let signed = Arc::new(Mutex::new(Vec::new()));

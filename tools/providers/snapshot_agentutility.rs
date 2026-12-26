@@ -84,8 +84,8 @@ fn snapshot(mut spec: Value, registry: &Value) -> Result<Vec<u8>> {
 }
 fn main() -> Result<()> {
     let args = Args::parse();
-    let spec = serde_json::from_slice(&std::fs::read(args.spec)?)?;
-    let registry = serde_json::from_slice(&std::fs::read(args.registry)?)?;
+    let spec = x402_treazury::config_io::parse_json(&std::fs::read(args.spec)?)?;
+    let registry = x402_treazury::config_io::parse_json(&std::fs::read(args.registry)?)?;
     let bytes = snapshot(spec, &registry)?;
     std::fs::write(&args.output, bytes)?;
     eprintln!("Wrote {}", args.output.display());

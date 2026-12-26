@@ -166,22 +166,11 @@ async fn accepted_import_retains_fetch_validation_and_publication_after_disconne
 
 #[tokio::test]
 async fn import_cache_pins_actual_authority_and_preserves_compatible_aliases() {
-    let m = manager(None).await;
-    seed(&m).await;
-    let old = fetch_key(&m, "https://api.example.com/openapi.json");
-    let source = m.source_client("writer").unwrap();
-    source.replace_payer(
-        Payer::new(
-            &format!("{:064x}", 2),
-            SpendPolicy::dollars("0.01").unwrap(),
-        )
-        .unwrap(),
-    );
+    let m = distinct_payers().await;
+    seed_for(&m, "other").await;
+    let old = fetch_key_for(&m, "other", "https://api.example.com/openapi.json");
     let new = fetch_key(&m, "https://api.example.com/openapi.json");
-    assert_ne!(
-        old, new,
-        "payer replacement cannot reuse a previous authority's acquisition"
-    );
+    assert_ne!(old, new, "distinct payers cannot share a paid acquisition");
     let calls = Arc::new(AtomicUsize::new(0));
     let app = axum::Router::new().fallback({
         let calls = calls.clone();
@@ -288,12 +277,7 @@ fn paid_import_cache_failures_and_cancelled_publication_in_isolated_process() {
         .env(CHILD, "1")
         .env("TREAZURY_IMPORT_CLI_SELECTED_KEY", format!("{:064x}", 19))
         .env_remove("TREAZURY_IMPORT_CLI_UNUSED_KEY").output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::exact::assert_passed(&output);
 }
 
 #[derive(Clone, Default)]
@@ -418,7 +402,7 @@ async fn paid_import_fixture() {
         .unwrap()
         .with_test_root(crate::test_tls::CA),
     );
-    let configured = listeners(false);
+    let configured = listeners();
     let snapshot = CatalogSnapshot {
         registrations: Default::default(),
         instructions: Default::default(),
@@ -674,7 +658,7 @@ async fn supported_paid_cli_refresh(state: &PaidImport) {
         .invoke(
             "writer",
             "x402_treazury_providers_add_remote",
-            json!({"spec_url":url,"name":"cli-paid"}),
+            json!({"spec_url":url,"name":"cli_paid"}),
         )
         .await
         .unwrap();
@@ -690,6 +674,128 @@ async fn supported_paid_cli_refresh(state: &PaidImport) {
         "treasury":{"state_dir":dir.path().join("untouched-state"),"key_file":dir.path().join("untouched-key")},
         "servers":{"writer":{"listen":"127.0.0.1:0","auth":false,"provider_management_local":true,"provider_management_remote":false,"raw_url_calls":false,"remote_provider_directories":["x402-list"],"wallet":"selected","source_registry_file":registry}}
     });
+    // Keep the registry outside the config parent so alias rejection cannot
+    // mask a state directory that resolves to the parent by mistake.
+    let nested_dir = dir.path().join("deployment");
+    std::fs::create_dir(&nested_dir).unwrap();
+    let bad_path = nested_dir.canonicalize().unwrap().join("invalid.toml");
+    let mut bad = value.clone();
+    bad["treasury"]["state_dir"] = json!("");
+    std::fs::write(&bad_path, toml::to_string(&bad).unwrap()).unwrap();
+    let before = std::fs::read(&registry).unwrap();
+    let signers = state.signers.lock().unwrap().len();
+    assert!(
+        crate::deployment::Deployment::show_config(&bad_path)
+            .await
+            .is_err()
+    );
+    assert!(refresh_with_logs(&bad_path, &id).await.0.is_err());
+    assert_eq!(state.signers.lock().unwrap().len(), signers);
+    assert!(!state.calls.lock().unwrap().contains_key("cli-paid"));
+    assert_eq!(std::fs::read(&registry).unwrap(), before);
+    std::fs::write(&config, toml::to_string(&value).unwrap()).unwrap();
+    // Disabled or policy-invalid records must not gain a paid refresh.
+    let saved = store::Store::open(&registry, &[]).unwrap();
+    let original = saved.load().unwrap();
+    drop(saved);
+    let mut shared_registry = value.clone();
+    shared_registry["servers"]["reader"] = value["servers"]["writer"].clone();
+    let mut nested = shared_registry.clone();
+    nested["servers"]["reader"]["source_registry_file"] =
+        json!(format!("{}.owner.lock/child.sqlite", registry.display()));
+    let mut reserved_cfg = value.clone();
+    reserved_cfg["sources"] =
+        json!({"static_reserved":{"spec":schema,"base_url":"https://spec.example.com"}});
+    reserved_cfg["servers"]["writer"]["sources"] = json!(["static_reserved"]);
+    let mut routed_cfg = value.clone();
+    routed_cfg["sources"] = json!({"cli_paid":{
+        "spec":schema,"base_url":"https://spec.example.com",
+        "send_tools":[{"to":"writer","tools":["future_*"]},{"to":"exclude"}]
+    }});
+    for (case_cfg, mutate, expected_error) in [
+        (
+            &value,
+            (|record: &mut Record| {
+                record.disabled = Some("policy_or_catalog_invalid".into());
+                record.targets.push("reader".into());
+            }) as fn(&mut Record),
+            "source_scope_must_be_endpoint_local",
+        ),
+        (
+            &value,
+            |record: &mut Record| {
+                record.disabled = Some("invalid_source_name".into());
+                record.candidate.name = "invalid name".into();
+            },
+            "invalid source name",
+        ),
+        (&shared_registry, |_: &mut Record| {}, "registry aliases"),
+        (&nested, |_: &mut Record| {}, "registry aliases"),
+        (
+            &reserved_cfg,
+            |record: &mut Record| {
+                record.disabled = Some("policy_or_catalog_invalid".into());
+                record.candidate.name = "static_reserved".into();
+            },
+            "source_name_reserved",
+        ),
+        (
+            &routed_cfg,
+            |record: &mut Record| record.disabled = Some("policy_or_catalog_invalid".into()),
+            "source_name_reserved",
+        ),
+        (
+            &value,
+            |record: &mut Record| {
+                record.disabled = Some("policy_or_catalog_invalid".into());
+                record
+                    .candidate
+                    .selection_mut()
+                    .exclude_tools
+                    .push(String::new());
+            },
+            "empty tool selector",
+        ),
+    ] {
+        std::fs::write(&config, toml::to_string(case_cfg).unwrap()).unwrap();
+        let mut saved = store::Store::open(&registry, &[]).unwrap();
+        let mut invalid = original.clone();
+        mutate(invalid.records.get_mut(&id).unwrap());
+        saved.save(&invalid).unwrap();
+        drop(saved);
+        let before = std::fs::read(&registry).unwrap();
+        let signers = state.signers.lock().unwrap().len();
+        let (result, _) = refresh_with_logs(&config, &id).await;
+        assert!(!state.calls.lock().unwrap().contains_key("cli-paid"));
+        assert_eq!(state.signers.lock().unwrap().len(), signers);
+        assert_eq!(std::fs::read(&registry).unwrap(), before);
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(
+            error.contains(expected_error),
+            "expected {expected_error}, got {error}"
+        );
+        assert_eq!(store::inspect(&registry).unwrap()["sources"][0]["id"], id);
+        if case_cfg["servers"].get("reader").is_some() {
+            assert!(maintain_cli(&config, "writer", &id, false).await.is_err());
+            assert!(inspect_cli(&config).await.is_err());
+            assert!(remove_all_cli(&config, "writer").await.is_err());
+            assert_eq!(std::fs::read(&registry).unwrap(), before);
+            std::fs::write(&config, toml::to_string(&value).unwrap()).unwrap();
+        } else {
+            let report = inspect_registries(&config).await.unwrap();
+            let source = &report["writer"]["sources"][0];
+            assert_eq!(source["tools_error"], "saved_catalog_invalid");
+            assert!(source["tools"].is_null());
+            assert_eq!(std::fs::read(&registry).unwrap(), before);
+            assert_eq!(state.signers.lock().unwrap().len(), signers);
+            assert!(!state.calls.lock().unwrap().contains_key("cli-paid"));
+        }
+        maintain_cli(&config, "writer", &id, false).await.unwrap();
+        let mut saved = store::Store::open(&registry, &[]).unwrap();
+        assert!(saved.load().unwrap().records[&id].removed());
+        saved.save(&original).unwrap();
+        drop(saved);
+    }
     std::fs::write(&config, toml::to_string(&value).unwrap()).unwrap();
     // Raw-call permission cannot refresh accepted registrations or read a signing key.
     let mut raw_only = value.clone();
@@ -722,7 +828,9 @@ async fn supported_paid_cli_refresh(state: &PaidImport) {
     let saved = store::Store::open(&registry, &[]).unwrap();
     assert_eq!(saved.load().unwrap().records[&id].revision, 1);
     drop(saved);
-    std::fs::write(&config, toml::to_string(&value).unwrap()).unwrap();
+    // An exclusion-only source reserves no listener name.
+    routed_cfg["sources"]["cli_paid"]["send_tools"] = json!([{"to":"exclude"}]);
+    std::fs::write(&config, toml::to_string(&routed_cfg).unwrap()).unwrap();
     let (result, logs) = refresh_with_logs(&config, &id).await;
     result.unwrap();
     assert!(
@@ -753,4 +861,49 @@ async fn supported_paid_cli_refresh(state: &PaidImport) {
     assert!(std::env::var_os("TREAZURY_IMPORT_CLI_UNUSED_KEY").is_none());
     assert!(!dir.path().join("untouched-state").exists());
     assert!(!dir.path().join("untouched-key").exists());
+}
+
+#[test]
+fn reference_rejection_redacts_unsanitized_provider_id_in_logs() {
+    if crate::test_log_capture::run_in_child(
+        "discovery::tests::import_read_tests::reference_rejection_redacts_unsanitized_provider_id_in_logs",
+    ) {
+        return;
+    }
+    let logs = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(logs.reopen().unwrap())
+        .finish();
+    let candidate = import::Candidate {
+        name: "demo".into(),
+        lifetime: import::Lifetime::Process,
+        source: import::CandidateSource::Bundled {
+            provider: Box::new(curated::AcceptedProvider {
+                id: "https://user:SECRET@bad.invalid".into(),
+                settings: crate::catalog::Config {
+                    spec: "https://api.example.com/openapi.json".into(),
+                    base_url: Some("https://api.example.com".into()),
+                    ..Default::default()
+                },
+            }),
+        },
+    };
+    let external_ref =
+        br#"{"openapi":"3.1.0","paths":{"/x":{"$ref":"https://evil.example/ref.json"}}}"#;
+    let result =
+        tracing::subscriber::with_default(subscriber, || import::build(&candidate, external_ref));
+    assert!(result.is_err());
+    let output = std::fs::read_to_string(logs.path()).unwrap();
+    assert!(!output.contains("SECRET"), "leaked provider_id: {output}");
+    assert!(
+        !output.contains("bad.invalid"),
+        "leaked provider_id: {output}"
+    );
+    assert!(
+        output.contains("[redacted]"),
+        "expected redacted label: {output}"
+    );
 }

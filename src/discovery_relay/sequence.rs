@@ -1,6 +1,5 @@
 //! One ordered relay traversal, with adapter translation separate from consumer validation.
 use super::*;
-use crate::network::acquisition::Failure;
 use adapters::{Decoded, Format, PolicyViolation, TargetDeliveryFailure, TargetRequest};
 use reqwest::{Method, StatusCode};
 use std::time::Duration;
@@ -58,10 +57,14 @@ impl Entry {
             fixture: false,
         })
     }
+    fn outer_limit(&self, limit: usize, outer_limit: Option<usize>) -> usize {
+        outer_limit.unwrap_or_else(|| self.cfg.max_response_bytes.max(limit))
+    }
     fn client(
         &self,
         client: PaidClient,
-        limit: Option<usize>,
+        limit: usize,
+        outer_limit: Option<usize>,
         help: usize,
         timeout: Option<Duration>,
     ) -> PaidClient {
@@ -73,7 +76,7 @@ impl Entry {
             .with_timeout(
                 timeout.or_else(|| self.cfg.read_timeout_seconds.map(Duration::from_secs_f64)),
             )
-            .with_download_limits(limit.unwrap_or(self.cfg.max_response_bytes), help);
+            .with_download_limits(self.outer_limit(limit, outer_limit), help);
         #[cfg(test)]
         if self.fixture {
             return client;
@@ -143,16 +146,10 @@ impl Contract {
         }
         match self {
             Self::Catalog if !(200..300).contains(&status) => Decision::Next("http_status"),
-            Self::Catalog => match crate::catalog::parse_document(&response.body) {
+            Self::Catalog => match crate::catalog::parse_remote_document(&response.body) {
                 Ok(_) => Decision::Accept,
-                Err(error)
-                    if error
-                        .downcast_ref::<crate::catalog::expansion::ComplexityLimit>()
-                        .is_some() =>
-                {
-                    Decision::Next("catalog_complexity")
-                }
-                Err(_) => Decision::Next("catalog_parse"),
+                Err(failure) if failure.fallback => Decision::Next("catalog_parse"),
+                Err(_) => Decision::Terminal("catalog_complexity"),
             },
             Self::Document | Self::Api | Self::Directory if (200..300).contains(&status) => {
                 Decision::Accept
@@ -170,6 +167,37 @@ pub(super) enum Decision {
     Accept,
     Next(&'static str),
     Terminal(&'static str),
+}
+
+async fn load_provider(provider: &Path) -> Result<(Config, Format, Vec<u8>)> {
+    let cfg = crate::config::load(provider).await?.settings;
+    let format = cfg
+        .relay_format
+        .as_deref()
+        .context("relay fallback provider requires relay_format")?
+        .parse::<Format>()?;
+    ensure!(
+        !cfg.spec.starts_with("https://") && !cfg.spec.starts_with("http://"),
+        "discovery relay requires a local bootstrap catalog"
+    );
+    let bytes = tokio::fs::read(&cfg.spec).await?;
+    let document = crate::catalog::parse_document(&bytes)?;
+    local_references(&document)?;
+    let tools = crate::catalog::build_tools(&cfg, &document, "relay")?;
+    ensure!(
+        tools
+            .iter()
+            .any(|tool| tool.method == "POST" && tool.path == operation(format)),
+        "discovery relay provider must expose POST {}",
+        operation(format)
+    );
+    Ok((cfg, format, bytes))
+}
+
+/// Validate the local adapter and its schema before publishing private evidence.
+pub async fn qualification_bootstrap(provider: &Path) -> Result<(Config, Vec<u8>)> {
+    let (cfg, _, bytes) = load_provider(provider).await?;
+    Ok((cfg, bytes))
 }
 
 /// Immutable bootstrap; only static discovery supplies its existing mutable cache owner.
@@ -197,27 +225,9 @@ impl SearchRelay {
                 } else {
                     path.parent().unwrap_or(Path::new(".")).join(provider)
                 };
-                let cfg = crate::config::load(&provider).await?.settings;
-                let format = cfg
-                    .relay_format
-                    .as_deref()
-                    .context("relay fallback provider requires relay_format")?
-                    .parse::<Format>()?;
-                ensure!(
-                    !cfg.spec.starts_with("https://") && !cfg.spec.starts_with("http://"),
-                    "discovery relay requires a local bootstrap catalog"
-                );
-                let document: serde_json::Value =
-                    crate::catalog::parse_document(&tokio::fs::read(&cfg.spec).await?)?;
-                local_references(&document)?;
-                let tools = crate::catalog::build_tools(&cfg, &document, "relay")?;
-                ensure!(
-                    tools
-                        .iter()
-                        .any(|tool| tool.method == "POST" && tool.path == operation(format)),
-                    "discovery relay provider must expose POST {}",
-                    operation(format)
-                );
+                let (cfg, format, _) = load_provider(&provider).await.with_context(|| {
+                    format!("loading relay_fallback.relays.{method}[{position}]")
+                })?;
                 configured.push(Entry::new(method, position, &provider, cfg, format)?);
             }
             entries.insert(method.clone(), configured);
@@ -348,6 +358,7 @@ impl SearchRelay {
                 client,
                 target,
                 contract,
+                TargetFailure::error,
                 limit,
                 setting,
                 outer_limit,
@@ -384,11 +395,18 @@ impl Prepared {
         for (entry, _) in &self.entries {
             match cache.admit(entry).await {
                 Admission::Cached(Ok(response)) => {
-                    return Some(checked_cached(response, entry, limit, setting, any_payment));
+                    return Some(checked_cached(
+                        response,
+                        TargetFailure::error,
+                        entry,
+                        limit,
+                        setting,
+                        any_payment,
+                    ));
                 }
                 Admission::Cached(Err(failure)) => {
-                    any_payment |= failure.possible;
-                    if !failure.advance {
+                    any_payment |= failure.exchange.may_have_charged;
+                    if !failure.exchange.advance {
                         return Some(Err(failure.error(any_payment)));
                     }
                     last = failure;
@@ -405,6 +423,7 @@ impl Prepared {
         client: PaidClient,
         target: &TargetRequest,
         contract: Contract,
+        failure_error: fn(TargetFailure, bool) -> anyhow::Error,
         limit: usize,
         setting: &'static str,
         outer_limit: Option<usize>,
@@ -492,31 +511,25 @@ impl Prepared {
                             timeout,
                         )
                         .await;
-                    let definitive = match &exchange {
-                        Ok(_) => true,
-                        Err(failure) => failure.definitive,
-                    };
-                    let outcome = exchange
-                        .map(|(response, elapsed, possible, provider_status)| {
-                            Arc::new(Response {
-                                status: response.status,
-                                provider_status,
-                                headers: response.headers,
-                                body: response.body,
-                                final_url: response.final_url,
-                                delay: elapsed,
-                                received: Instant::now(),
-                                cache_key: cache
-                                    .as_ref()
-                                    .map(|cache| cache_key(cache.scope, entry))
-                                    .unwrap_or_else(|| entry.key.clone()),
-                                via: label(entry.format).into(),
-                                payment_may_have_occurred: any_payment || possible,
-                            })
+                    let outcome = exchange.map(|(response, elapsed, possible, provider_status)| {
+                        Arc::new(Response {
+                            status: response.status,
+                            provider_status,
+                            headers: response.headers,
+                            body: response.body,
+                            final_url: response.final_url,
+                            delay: elapsed,
+                            received: Instant::now(),
+                            cache_key: cache
+                                .as_ref()
+                                .map(|cache| cache_key(cache.scope, entry))
+                                .unwrap_or_else(|| entry.key.clone()),
+                            via: label(entry.format).into(),
+                            payment_may_have_occurred: any_payment || possible,
                         })
-                        .map_err(|outcome| outcome.failure);
+                    });
                     if let Some(cache) = &cache {
-                        cache.publish(entry, outcome.clone(), definitive).await;
+                        cache.publish(entry, outcome.clone()).await;
                     }
                     drop(guard);
                     outcome
@@ -524,35 +537,42 @@ impl Prepared {
             };
             match outcome {
                 Ok(response) => {
-                    return checked_cached(response, entry, limit, setting, any_payment);
+                    return checked_cached(
+                        response,
+                        failure_error,
+                        entry,
+                        limit,
+                        setting,
+                        any_payment,
+                    );
                 }
                 Err(failure) => {
-                    any_payment |= failure.possible;
-                    if !failure.advance {
-                        return Err(failure.error(any_payment));
+                    any_payment |= failure.exchange.may_have_charged;
+                    if !failure.exchange.advance {
+                        return Err(failure_error(failure, any_payment));
                     }
                     if cache.is_some() && index + 1 < self.entries.len() {
                         tracing::info!(
                             relay_format = label(entry.format),
                             relay_position = entry.position + 1,
                             failure_location = failure.location,
-                            reason = failure.reason,
+                            reason = failure.exchange.cause.code(),
                             cause = RelayFailure {
-                                reason: failure.reason,
-                                status: failure.status
+                                reason: failure.exchange.cause.code(),
+                                status: failure.exchange.status
                             }
                             .explanation(),
-                            http_status = failure.status,
+                            http_status = failure.exchange.status,
                             possible_submission = any_payment,
                             "Configured paid relay could not provide a usable catalog; continuing through the remaining configured relays"
                         );
                     }
-                    pending_delay = later_delay(pending_delay, failure.retry_after);
+                    pending_delay = later_delay(pending_delay, failure.exchange.retry_after);
                     last = failure;
                 }
             }
         }
-        Err(last.error(any_payment))
+        Err(failure_error(last, any_payment))
     }
 }
 
@@ -575,6 +595,7 @@ fn later_delay(
 
 fn checked_cached(
     mut response: Arc<Response>,
+    failure_error: fn(TargetFailure, bool) -> anyhow::Error,
     entry: &Entry,
     limit: usize,
     setting: &'static str,
@@ -583,27 +604,33 @@ fn checked_cached(
     if response.body.len() > limit {
         let mut failure = TargetFailure::new("response_rejected", None, false)
             .at_relay(entry, "local response policy");
-        failure.limit = Some((setting, limit));
-        failure.response = Some(crate::payment::ResponseFacts {
+        let rejected = crate::limits::DownloadLimit {
+            kind: "relayed discovery body",
+            setting,
+            limit,
+        };
+        rejected.warn();
+        failure.exchange.cause = Cause::Limit(rejected);
+        failure.exchange.attribution = Attribution::RelayTarget;
+        failure.exchange.response = Some(crate::payment::ResponseFacts {
             provider: response.provider_status,
             destination: StatusCode::from_u16(response.status).ok(),
             unsigned_target: true,
             ..Default::default()
         });
-        return Err(failure.error(possible || response.payment_may_have_occurred));
+        return Err(failure_error(
+            failure,
+            possible || response.payment_may_have_occurred,
+        ));
     }
     if possible && !response.payment_may_have_occurred {
         Arc::make_mut(&mut response).payment_may_have_occurred = true;
     }
     Ok(response)
 }
-/// A single provider exchange owns payment evidence and envelope validation.
-/// The ordered traversal alone owns static publication.
-struct ExchangeFailure {
-    failure: TargetFailure,
-    definitive: bool,
-}
 impl Entry {
+    /// Each exchange classifies its own payment evidence and envelope.
+    /// The ordered traversal owns static publication.
     #[allow(clippy::too_many_arguments)]
     async fn exchange(
         &self,
@@ -616,8 +643,8 @@ impl Entry {
         outer_limit: Option<usize>,
         help_limit: usize,
         timeout: Option<Duration>,
-    ) -> std::result::Result<(Decoded, Duration, bool, Option<StatusCode>), ExchangeFailure> {
-        let scoped = self.client(client, outer_limit, help_limit, timeout);
+    ) -> std::result::Result<(Decoded, Duration, bool, Option<StatusCode>), TargetFailure> {
+        let scoped = self.client(client, limit, outer_limit, help_limit, timeout);
         let progress = crate::payment::SubmissionProgress::default();
         let started = Instant::now();
         tracing::debug!(
@@ -626,7 +653,7 @@ impl Entry {
             "Requesting the target response from a configured paid relay"
         );
         let result = scoped
-            .execute_response_scoped_status(
+            .execute_relay(
                 RoutedRequest {
                     json_media_type: None,
                     headers: Default::default(),
@@ -636,86 +663,72 @@ impl Entry {
                     body: Some(body),
                 },
                 &progress,
-                None,
             )
             .await;
         let possible = progress.possible();
-        let (output, provider_status) = result.map_err(|error| {
-            let typed = error.downcast_ref::<Failure>();
-            let cause = typed.map(|f| &f.error).unwrap_or(&error);
-            let http = cause.downcast_ref::<crate::payment::HttpFailure>();
-            let safe = RelayFailure::from_error(cause);
-            let mut failure = TargetFailure::new(safe.reason, safe.status, false)
-                .at_relay(self, "relay service request");
-            if cause.is::<crate::limits::DownloadLimit>() {
+        let (output, provider_status, phase) = result.map_err(|exchange| {
+            let mut failure =
+                TargetFailure::from_exchange(exchange).at_relay(self, "relay service request");
+            if let Cause::Limit(_) = exchange.cause {
                 failure.location = "local response policy";
-                failure.limit = Some((
-                    "max_response_bytes",
-                    outer_limit.unwrap_or(self.cfg.max_response_bytes),
-                ));
             }
-            failure.possible = possible;
-            failure.response = crate::payment::ResponseFacts::from_error(&error);
-            failure.advance = typed.is_some_and(|f| f.fallback)
-                || cause
-                    .downcast_ref::<reqwest::Error>()
-                    .is_some_and(crate::network::eligible_retry_transport)
-                || http.is_some()
-                || cause.is::<crate::payment::IncompleteResponse>();
-            failure.retry_after = typed.and_then(|f| f.retry_after);
             tracing::debug!(
                 relay_format = label(self.format),
                 relay_position = self.position + 1,
                 failure_location = failure.location,
-                reason = safe.reason,
-                http_status = safe.status,
+                reason = failure.exchange.cause.code(),
+                http_status = failure.exchange.status,
                 possible_submission = possible,
-                advance_permitted = failure.advance,
+                advance_permitted = failure.exchange.advance,
                 elapsed_seconds = started.elapsed().as_secs_f64(),
-                max_response_bytes = outer_limit.unwrap_or(self.cfg.max_response_bytes),
+                max_response_bytes = self.outer_limit(limit, outer_limit),
                 read_timeout_seconds = crate::network::global()
                     .read_timeout(scoped.timeout())
                     .as_secs_f64(),
                 "Configured relay request failed"
             );
-            ExchangeFailure {
-                failure,
-                definitive: !possible,
-            }
+            failure
         })?;
         let response = self
             .format
             .decode(&output.bytes, target, limit, setting)
             .map_err(|error| {
                 let attributable = error.is::<TargetDeliveryFailure>();
-                let local =
-                    error.is::<PolicyViolation>() || error.is::<crate::limits::DownloadLimit>();
-                let (reason, location) = if attributable {
-                    ("origin_request", "target delivery reported by relay")
-                } else if local {
-                    ("response_rejected", "local response policy")
-                } else {
-                    ("invalid_relay_envelope", "relay response validation")
+                let limit = error.downcast_ref::<crate::limits::DownloadLimit>();
+                let (reason, location, local) = match error.downcast_ref::<PolicyViolation>() {
+                    Some(PolicyViolation::HeaderCapacity) => {
+                        ("relay_header_capacity", "local response policy", true)
+                    }
+                    Some(PolicyViolation::Destination) => {
+                        ("response_rejected", "local response policy", true)
+                    }
+                    None if limit.is_some() => ("download_limit", "local response policy", true),
+                    None if attributable => {
+                        ("origin_request", "target delivery reported by relay", false)
+                    }
+                    None => ("invalid_relay_envelope", "relay response validation", false),
                 };
-                let mut failure = TargetFailure::new(reason, None, !local).at_relay(self, location);
-                failure.possible = possible;
-                failure.response = provider_status.map(crate::payment::ResponseFacts::provider);
-                if error.is::<crate::limits::DownloadLimit>() {
-                    failure.limit = Some((setting, limit));
+                let mut failure = TargetFailure::new(reason, None, !local)
+                    .at_relay(self, location)
+                    .submitted(phase, possible, attributable || local || !possible);
+                if attributable {
+                    failure.exchange.attribution = Attribution::RelayTarget;
+                }
+                failure.exchange.response =
+                    provider_status.map(crate::payment::ResponseFacts::provider);
+                if let Some(limit) = limit {
+                    failure.exchange.cause = Cause::Limit(*limit);
                 }
                 tracing::debug!(
                     relay_format = label(self.format),
                     relay_position = self.position + 1,
                     failure_location = failure.location,
-                    reason = failure.reason,
+                    reason = failure.exchange.cause.code(),
                     possible_submission = possible,
-                    advance_permitted = failure.advance,
+                    advance_permitted = failure.exchange.advance,
                     "Configured paid relay response could not be used"
                 );
-                ExchangeFailure {
-                    failure,
-                    definitive: attributable || local || !possible,
-                }
+                failure
             })?;
         // Refine only accepted complete responses: incomplete delivery must
         // retain the consumer's advancement decision.
@@ -756,15 +769,16 @@ impl Entry {
                     Decision::Accept => unreachable!(),
                 };
                 let mut failure = TargetFailure::new(reason, Some(response.status), advance)
-                    .at_relay(self, "target response reported by relay");
-                failure.possible = possible;
-                failure.response = Some(crate::payment::ResponseFacts {
+                    .at_relay(self, "target response reported by relay")
+                    .submitted(phase, possible, true);
+                failure.exchange.attribution = Attribution::RelayTarget;
+                failure.exchange.response = Some(crate::payment::ResponseFacts {
                     provider: provider_status,
                     destination: StatusCode::from_u16(response.status).ok(),
                     unsigned_target: true,
                     ..Default::default()
                 });
-                failure.retry_after = crate::network::parse_retry_after(
+                failure.exchange.retry_after = crate::network::parse_retry_after(
                     StatusCode::from_u16(response.status).expect("adapter validated HTTP status"),
                     &response.headers,
                 )
@@ -779,10 +793,7 @@ impl Entry {
                     advance_permitted = advance,
                     "Configured paid relay reported an unusable target response"
                 );
-                Err(ExchangeFailure {
-                    failure,
-                    definitive: true,
-                })
+                Err(failure)
             }
         }
     }
@@ -863,7 +874,7 @@ impl<'a> StaticRequest<'a> {
                     // An uncertain accepted failure retains its existing no-repeat authority.
                     match outcome {
                         Ok(response) => self.after.is_none_or(|at| response.received >= at),
-                        Err(failure) => self.after.is_none() || !failure.definitive,
+                        Err(failure) => self.after.is_none() || !failure.exchange.definitive,
                     }
                 })
                 .cloned()
@@ -891,13 +902,9 @@ impl<'a> StaticRequest<'a> {
     async fn publish(
         &self,
         entry: &Entry,
-        mut outcome: std::result::Result<Arc<Response>, TargetFailure>,
-        definitive: bool,
+        outcome: std::result::Result<Arc<Response>, TargetFailure>,
     ) {
         let mut state = self.state.lock().await;
-        if let Err(failure) = &mut outcome {
-            failure.definitive = definitive;
-        }
         state.outcomes.insert(self.key(entry), outcome);
         state.changes.notify_waiters();
     }
@@ -933,6 +940,27 @@ fn local_references(value: &serde_json::Value) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn configured_relay_paths_stay_out_of_startup_and_qualification_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let filename = "PRIVATE_RELAY.toml";
+        let provider = dir.path().join(filename);
+        let policy: Policy = toml::from_str("relays.GET=['PRIVATE_RELAY.toml']").unwrap();
+        for contents in [None, Some("[broken")] {
+            if let Some(text) = contents {
+                std::fs::write(&provider, text).unwrap();
+            }
+            let startup = SearchRelay::load(&policy, &dir.path().join("deployment.toml"))
+                .await
+                .err()
+                .unwrap();
+            let preparation = qualification_bootstrap(&provider).await.err().unwrap();
+            for error in [startup, preparation] {
+                assert!(!format!("{error:?}").contains(filename));
+            }
+        }
+    }
+
     #[test]
     fn catalog_acceptance_requires_complete_json_and_refuses_target_challenges() {
         let mut response = Decoded {
@@ -954,8 +982,18 @@ mod tests {
         response.body = serde_json::to_vec(&deep).unwrap();
         assert!(matches!(
             Contract::Catalog.decision(&response),
-            Decision::Next("catalog_complexity")
+            Decision::Terminal("catalog_complexity")
         ));
+        for invalid in [
+            "[".repeat(128),
+            format!(r#"["{}","escaped \"[",1e400]"#, "[".repeat(128)),
+        ] {
+            response.body = invalid.into_bytes();
+            assert!(matches!(
+                Contract::Catalog.decision(&response),
+                Decision::Next("catalog_parse")
+            ));
+        }
         response.body = b"incomplete JSON".to_vec();
         assert!(matches!(
             Contract::Catalog.decision(&response),
@@ -979,5 +1017,75 @@ mod tests {
             Contract::Catalog.decision(&response),
             Decision::Terminal("target_payment_required")
         ));
+    }
+
+    #[test]
+    fn outer_limit_never_clamps_larger_spec_limit_below_target_limit() {
+        let cfg = Config {
+            base_url: Some("https://relay.example.com".into()),
+            max_response_bytes: 16 * 1024 * 1024,
+            ..Default::default()
+        };
+        let entry = Entry::new("GET", 0, Path::new("relay.toml"), cfg, Format::Curl).unwrap();
+        assert_eq!(entry.outer_limit(32 * 1024 * 1024, None), 32 * 1024 * 1024);
+        assert_eq!(entry.outer_limit(4 * 1024 * 1024, None), 16 * 1024 * 1024);
+        assert_eq!(entry.outer_limit(32 * 1024 * 1024, Some(8)), 8);
+    }
+
+    #[tokio::test]
+    async fn dynamic_document_relay_respects_spec_limit_above_response_limit() {
+        let payload = "x".repeat(4096);
+        let body = serde_json::json!({
+            "url": "https://api.example.com/openapi.json",
+            "method": "GET",
+            "statusCode": 200,
+            "headers": {"content-type": "application/json"},
+            "body": format!(r#"{{"openapi":"3.1.0","pad":"{payload}"}}"#),
+            "redirectChain": [],
+            "error": null,
+        });
+        let app = axum::Router::new().route(
+            "/curl",
+            axum::routing::post(move || {
+                let body = body.clone();
+                async move { axum::Json(body) }
+            }),
+        );
+        let listener = crate::test_tls::listener().await;
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let relay_cfg = Config {
+            max_response_bytes: 1024,
+            ..Default::default()
+        };
+        let relay =
+            SearchRelay::fixture(format!("https://{addr}/curl"), relay_cfg).with_policy(Policy {
+                provider_metadata: true,
+                ..Default::default()
+            });
+        let payer = crate::payment::Payer::new(
+            &format!("{:064x}", 31),
+            crate::payment::SpendPolicy { max_atomic: None },
+        )
+        .unwrap();
+        let client = PaidClient::new(payer).with_download_limits(1024, 1024);
+        let options = document::Options::new(
+            "https://api.example.com/openapi.json",
+            crate::network::IsolationId::bootstrap(),
+            8192,
+            "max_spec_bytes",
+        );
+        let prepared = document::prepare_fallback(&relay, &options)
+            .unwrap()
+            .unwrap();
+        let origin_failure = crate::network::acquisition::Failure::status(
+            anyhow::anyhow!("origin blocked"),
+            StatusCode::FORBIDDEN,
+            &reqwest::header::HeaderMap::new(),
+        );
+        let doc = prepared.acquire(&client, origin_failure).await.unwrap();
+        assert_eq!(doc.status, StatusCode::OK);
+        assert!(doc.body.len() > 4096);
+        server.abort();
     }
 }

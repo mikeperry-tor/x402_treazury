@@ -218,12 +218,7 @@ fn coinbase_search_retries_fresh_scopes_and_retains_endpoint_paid_work() {
         ])
         .env(CHILD, "1")
         .output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::exact::assert_passed(&output);
 }
 
 async fn capture_warnings<T>(work: impl std::future::Future<Output = T>) -> (T, String) {
@@ -247,7 +242,7 @@ async fn invoke(m: &Arc<Manager>, owner: &str, q: &str) -> anyhow::Result<Value>
 }
 
 fn coinbase_listeners() -> BTreeMap<String, crate::deployment::ListenerConfig> {
-    let mut configured = listeners(false);
+    let mut configured = listeners();
     for listener in configured.values_mut() {
         listener.remote_provider_directories = vec![
             policy::RemoteDirectory::Coinbase,
@@ -441,9 +436,10 @@ async fn fixture() {
     assert!(result.is_err());
     assert!(
         logs.lines().any(|line| line.contains("WARN")
-            && line.contains("Coinbase directory search failed; no valid result was obtained")
-            && line.contains("http_status=403")
-            && line.contains("unsuccessful HTTP status")),
+            && line.contains("stage=\"coinbase_search\"")
+            && line.contains("failure_kind=\"http_status\"")
+            && line.contains("authorization_may_charge=false")
+            && line.contains("http_status=403")),
         "{logs}"
     );
     assert_eq!(
@@ -452,13 +448,16 @@ async fn fixture() {
         "ordinary deployments have no implied paid fallback authority"
     );
     let (result, logs) = capture_warnings(invoke(&m, "writer", "unsigned-relay-failure")).await;
-    assert!(result.is_err());
+    let error = result.unwrap_err();
+    assert!(!crate::payment::may_have_charged(&error));
+    assert!(
+        crate::payment::present_api_error(&error)
+            .is_none_or(|text| !text.contains(crate::payment::RETRY_GUIDANCE))
+    );
     let warnings: Vec<_> = logs.lines().filter(|line| line.contains("WARN")).collect();
     assert_eq!(warnings.len(), 1, "{logs}");
     for fact in [
-        "Coinbase directory search failed",
         "http_status=501",
-        "The server returned an unsuccessful HTTP status",
         "authorization_may_charge=false",
         "listener=\"writer\"",
     ] {
@@ -678,17 +677,17 @@ async fn fixture() {
         if status == 206 {
             assert!(
                 logs.lines()
-                    .any(|line| line.contains("Coinbase directory search failed")
-                        && line.contains("http_status=206")
-                        && line.contains("server did not deliver a complete response")),
+                    .any(|line| line.contains("stage=\"coinbase_search\"")
+                        && line.contains("failure_kind=\"partial_response\"")
+                        && line.contains("http_status=206")),
                 "{logs}"
             );
         } else {
             assert!(
                 logs.lines()
-                    .any(|line| line.contains("Coinbase directory search failed")
+                    .any(|line| line.contains("stage=\"coinbase_search\"")
+                        && line.contains("failure_kind=\"http_status\"")
                         && line.contains(&format!("http_status={status}"))
-                        && line.contains("unsuccessful HTTP status")
                         && line.contains("authorization_may_charge=false")),
                 "{logs}"
             );
@@ -726,13 +725,15 @@ async fn fixture() {
     );
 
     let (result, logs) = capture_warnings(invoke(&m, "reader", "uncertain")).await;
-    let error = result.unwrap_err().to_string();
+    let failure = result.unwrap_err();
+    let error = failure.to_string();
+    assert_eq!(format!("{failure:#}").matches(&error).count(), 1);
     assert!(
         logs.lines()
-            .any(|line| line.contains("Coinbase directory search failed")
+            .any(|line| line.contains("stage=\"coinbase_search\"")
+                && line.contains("failure_kind=")
                 && line.contains("authorization_may_charge=true")
-                && line.contains("http_status=502")
-                && line.contains("do not automatically repeat")),
+                && line.contains("http_status=502")),
         "{logs}"
     );
     assert!(!logs.contains("PRIVATE_RELAY_FAILURE"), "{logs}");

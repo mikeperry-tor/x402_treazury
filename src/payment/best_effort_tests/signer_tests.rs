@@ -214,7 +214,10 @@ async fn signer_flow(role: &str, fault: Fault, call: Call, sole: bool, outcome: 
                 let http = crate::test_tls::client(&route.url);
                 let request = build_request(route).unwrap();
                 let response = http.execute(request.try_clone().unwrap()).await.unwrap();
-                manager.pay(&http, payer, request, response).await.map(drop)
+                manager
+                    .admit_fixture(&http, payer, request, response)
+                    .await
+                    .map(drop)
             }
         }
     };
@@ -225,7 +228,6 @@ async fn signer_flow(role: &str, fault: Fault, call: Call, sole: bool, outcome: 
     .await;
     let result = result.expect("signer traversal must finish within the captured inventory");
     client.drain().await;
-    manager.drain_direct_payments().await;
     let requests = f.requests.lock().unwrap().clone();
     let signed = f.signed.lock().unwrap().clone();
     let signed_count = usize::from(!matches!(outcome, Outcome::Terminal));
@@ -248,7 +250,7 @@ async fn signer_flow(role: &str, fault: Fault, call: Call, sole: bool, outcome: 
         }
         Outcome::SignedThenDamaged => {
             let error = result.unwrap_err();
-            assert!(error.is::<PossiblePayment>());
+            assert!(crate::payment::may_have_charged(&error));
             assert_eq!(
                 error.downcast_ref::<WalletSignerFailure>(),
                 Some(&WalletSignerFailure::Unseal)
@@ -294,13 +296,17 @@ async fn signer_flow(role: &str, fault: Fault, call: Call, sole: bool, outcome: 
             match fault {
                 Fault::Damaged(reason) => {
                     assert_eq!(error.downcast_ref::<WalletSignerFailure>(), Some(&reason));
-                    assert!(!error.is::<PossiblePayment>());
+                    assert_eq!(
+                        crate::payment::error::ExchangeError::capture(&error).private_handoff,
+                        matches!(call, Call::Manual)
+                    );
+                    assert!(!crate::payment::may_have_charged(&error));
                 }
                 Fault::KeyQuery | Fault::JournalWrite => {
                     assert!(error.is::<rusqlite::Error>());
                     assert!(!error.is::<WalletSignerFailure>());
                     assert_eq!(
-                        error.is::<PossiblePayment>(),
+                        crate::payment::may_have_charged(&error),
                         matches!(fault, Fault::JournalWrite)
                     );
                 }
@@ -398,6 +404,11 @@ async fn storage_failures_do_not_trigger_damaged_signer_fallback() {
 
 #[tokio::test]
 async fn damaged_final_signer_preserves_the_first_signed_authorization() {
+    if crate::test_log_capture::run_in_child(
+        "payment::best_effort_tests::signer_tests::damaged_final_signer_preserves_the_first_signed_authorization",
+    ) {
+        return;
+    }
     signer_flow(
         "READY",
         Fault::Damaged(WalletSignerFailure::Unseal),

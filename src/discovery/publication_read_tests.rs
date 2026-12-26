@@ -39,13 +39,13 @@ impl Drop for ReleaseOnDrop {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn pending_addition_owns_registration_across_eviction_payer_change_and_cancellation() {
+async fn pending_addition_owns_registration_across_eviction_by_another_payer_and_cancellation() {
     if crate::test_log_capture::run_in_child(
-        "discovery::tests::publication_read_tests::pending_addition_owns_registration_across_eviction_payer_change_and_cancellation",
+        "discovery::tests::publication_read_tests::pending_addition_owns_registration_across_eviction_by_another_payer_and_cancellation",
     ) {
         return;
     }
-    let m = manager(None).await;
+    let m = distinct_payers().await;
     struct ReleaseCommit(Arc<tokio::sync::Semaphore>);
     impl Drop for ReleaseCommit {
         fn drop(&mut self) {
@@ -81,16 +81,9 @@ async fn pending_addition_owns_registration_across_eviction_payer_change_and_can
     // The canceled waiter leaves its accepted add alive through publication.
     first.abort();
     assert!(first.await.unwrap_err().is_cancelled());
-    m.source_client("writer").unwrap().replace_payer(
-        Payer::new(
-            &format!("{:064x}", 2),
-            SpendPolicy::dollars("0.01").unwrap(),
-        )
-        .unwrap(),
-    );
-    assert_ne!(original_key, fetch_key(&m, specification));
+    assert_ne!(original_key, fetch_key_for(&m, "other", specification));
     for index in 0..4 {
-        m.document("writer", &format!("https://api.example.com/churn{index}"))
+        m.document("other", &format!("https://api.example.com/churn{index}"))
             .await
             .unwrap();
     }
@@ -110,6 +103,7 @@ async fn pending_addition_owns_registration_across_eviction_payer_change_and_can
             "writer",
             import::RegistrationKey::Specification(specification)
         )
+        .unwrap()
         .is_none()
     );
     // Poll the actual add body, so Pending proves it reached its own wait rather
@@ -125,7 +119,7 @@ async fn pending_addition_owns_registration_across_eviction_payer_change_and_can
     assert_eq!(
         requests.load(Ordering::SeqCst),
         6,
-        "the duplicate add must not reacquire after cache eviction or payer replacement"
+        "the duplicate add must not reacquire after eviction by another payer"
     );
     assert_eq!(added["name"], "held");
     assert_eq!(m.inner.lock().unwrap().state.records.len(), 2);
@@ -209,10 +203,12 @@ async fn pending_duplicate_miss_waits_before_reacquisition_after_completed_cache
     let actual_miss = tokio::time::timeout(Duration::from_secs(5), recheck).await;
     let reader_owner = m.clone();
     let mut reader = tokio::task::spawn_blocking(move || {
-        let known = reader_owner.existing_registration(
-            "writer",
-            import::RegistrationKey::Specification("https://api.example.com/first.json"),
-        );
+        let known = reader_owner
+            .existing_registration(
+                "writer",
+                import::RegistrationKey::Specification("https://api.example.com/first.json"),
+            )
+            .unwrap();
         let search = reader_owner.search_tools(
             "writer",
             "x402_treazury_tools_search",
@@ -330,7 +326,9 @@ async fn static_base_never_retains_copied_dynamic_metadata() {
         .unwrap();
     let mut base = m.static_snapshot().await.unwrap();
     base.registrations = m.catalog.read().registrations.clone();
-    m.replace_static(base.generation, base).await.unwrap();
+    m.replace_static_retiring(base.generation, base, None)
+        .await
+        .unwrap();
     assert!(
         m.static_snapshot()
             .await
@@ -343,7 +341,7 @@ async fn static_base_never_retains_copied_dynamic_metadata() {
     let mut base = m.static_snapshot().await.unwrap();
     base.registrations = m.catalog.read().registrations.clone();
     let clean = Manager::new(
-        listeners(false),
+        listeners(),
         BTreeMap::from([("shared".into(), payer())]),
         Arc::new(CatalogState::new(base)),
         vec![],
@@ -388,6 +386,7 @@ async fn failed_persistence_keeps_registration_metadata_and_tools_on_previous_ar
             "writer",
             import::RegistrationKey::Specification("https://api.example.com/first.json")
         )
+        .unwrap()
         .unwrap(),
         first
     );
@@ -396,6 +395,7 @@ async fn failed_persistence_keeps_registration_metadata_and_tools_on_previous_ar
             "writer",
             import::RegistrationKey::Specification("https://api.example.com/second.json")
         )
+        .unwrap()
         .is_none()
     );
     assert!(

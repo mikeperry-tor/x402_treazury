@@ -36,7 +36,7 @@ async fn endpoint_files_restore_independently_and_ephemeral_sibling_disappears()
     let dir = tempfile::tempdir().unwrap();
     let writer = dir.path().join("writer.sqlite");
     let reader = dir.path().join("reader-registry.sqlite");
-    let mut configured = with_registry(listeners(true), Some(writer.clone()));
+    let mut configured = with_registry(listeners(), Some(writer.clone()));
     configured
         .get_mut("hidden")
         .unwrap()
@@ -65,6 +65,141 @@ async fn endpoint_files_restore_independently_and_ephemeral_sibling_disappears()
 }
 
 #[tokio::test]
+async fn registry_crash_journals_recover_only_after_acceptance() {
+    let directory = crate::private_fs::tempdir().unwrap();
+    let manager = manager(Some(directory.path().join("seed.sqlite"))).await;
+    register(&manager, "writer").await;
+    let mut row = manager
+        .inner
+        .lock()
+        .unwrap()
+        .state
+        .records
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    let live = serde_json::to_string(&row).unwrap();
+    row.remove();
+    row.owner = "reader".into();
+    row.targets = vec![row.owner.clone()];
+    let tombstone = serde_json::to_string(&row).unwrap();
+    let duplicate = format!(
+        r#"{{"generation":1,"records":{{"{id}":{tombstone},"{id}":{live}}}}}"#,
+        id = row.id
+    );
+    let invalid =
+        r#"{"generation":1,"records":{"00000000-0000-0000-0000-000000000001":{"retired":true}}}"#;
+    let empty = r#"{"generation":1,"records":{}}"#;
+    for (wal, data) in [false, true]
+        .into_iter()
+        .flat_map(|wal| [empty, invalid, duplicate.as_str()].map(|data| (wal, data)))
+    {
+        let source = crate::private_fs::tempdir().unwrap();
+        let path = source.path().join("writer.sqlite");
+        drop(store::Store::open(&path, &[]).unwrap());
+        let db = rusqlite::Connection::open(&path).unwrap();
+        if wal {
+            db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+                .unwrap();
+        }
+        db.execute("INSERT INTO snapshot VALUES(1,?1)", [data])
+            .unwrap();
+        if !wal {
+            db.execute_batch("BEGIN IMMEDIATE; DELETE FROM snapshot;")
+                .unwrap();
+            db.cache_flush().unwrap();
+        }
+        let frozen = crate::private_fs::tempdir().unwrap();
+        let sidecar = if wal {
+            "writer.sqlite-wal"
+        } else {
+            "writer.sqlite-journal"
+        };
+        let files = ["writer.sqlite", "writer.sqlite.owner.lock", sidecar];
+        for file in files {
+            let mut copy = crate::private_fs::create_file(&frozen.path().join(file)).unwrap();
+            std::io::copy(
+                &mut std::fs::File::open(source.path().join(file)).unwrap(),
+                &mut copy,
+            )
+            .unwrap();
+        }
+        let contents = || files.map(|file| std::fs::read(frozen.path().join(file)).ok());
+        let before = contents();
+        assert!(!before[2].as_ref().unwrap().is_empty());
+        let registry = frozen.path().join("writer.sqlite");
+        // Stopped inspection must recover hot rollback journals privately and
+        // inspect WAL registries without creating -shm or mutating originals,
+        // even when .owner.lock is read-only (0o400).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                frozen.path().join("writer.sqlite.owner.lock"),
+                std::fs::Permissions::from_mode(0o400),
+            )
+            .unwrap();
+        }
+        let reader =
+            crate::private_fs::open_file(&frozen.path().join("writer.sqlite.owner.lock"), false)
+                .unwrap();
+        fs2::FileExt::try_lock_shared(&reader).unwrap();
+        let inspected = store::inspect(&registry);
+        drop(reader);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                frozen.path().join("writer.sqlite.owner.lock"),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+        }
+        if data == duplicate {
+            assert!(inspected.is_err());
+        } else {
+            let shown = inspected.as_ref().unwrap();
+            assert_eq!(shown["generation"], 1);
+            if data == empty {
+                assert_eq!(shown["sources"], serde_json::json!([]));
+            } else {
+                assert_eq!(shown["sources"][0]["tools_error"], "saved_record_invalid");
+            }
+        }
+        assert!(
+            contents() == before,
+            "stopped inspection changed {sidecar} or its database"
+        );
+        assert!(!frozen.path().join("writer.sqlite-shm").exists());
+        let configured = with_registry(listeners(), Some(registry.clone()));
+        if data == empty {
+            let _manager = open(configured).await.unwrap();
+            assert_eq!(store::inspect(&registry).unwrap()["generation"], 1);
+            continue;
+        }
+        let error = open(configured).await.err().unwrap();
+        assert!(
+            error.to_string().contains("corrupt source registry"),
+            "{error:#}"
+        );
+        assert!(
+            contents() == before,
+            "rejection changed {sidecar} or its database"
+        );
+        assert!(!frozen.path().join("writer.sqlite-shm").exists());
+        let after_rejection = store::inspect(&registry);
+        if data == duplicate {
+            assert!(after_rejection.is_err());
+        } else {
+            assert_eq!(after_rejection.unwrap(), inspected.unwrap());
+        }
+        assert!(contents() == before);
+        assert!(!frozen.path().join("writer.sqlite-shm").exists());
+    }
+}
+
+#[tokio::test]
 async fn foreign_endpoint_file_is_rejected_without_changing_saved_inputs() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("writer.sqlite");
@@ -72,7 +207,7 @@ async fn foreign_endpoint_file_is_rejected_without_changing_saved_inputs() {
     register(&manager, "writer").await;
     drop(manager);
     let before = std::fs::read(&file).unwrap();
-    let mut configured = listeners(true);
+    let mut configured = listeners();
     configured.get_mut("reader").unwrap().source_registry_file = Some(file.clone());
     let error = open(configured).await.err().unwrap();
     assert!(error.to_string().contains("another endpoint"));
@@ -92,7 +227,7 @@ async fn foreign_endpoint_file_is_rejected_without_changing_saved_inputs() {
 async fn endpoints_cannot_open_the_same_registry_file() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("shared.sqlite");
-    let mut configured = listeners(true);
+    let mut configured = listeners();
     for owner in ["writer", "reader"] {
         configured.get_mut(owner).unwrap().source_registry_file = Some(file.clone());
     }
@@ -108,12 +243,21 @@ fn registry_paths_cannot_alias_another_endpoints_sidecars() {
     let mut config: crate::deployment::MetaConfig =
         toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     let base = dir.path().join("one.sqlite");
-    for suffix in [".owner.lock", "-wal", "-shm", "-journal"] {
+    config
+        .servers
+        .get_mut("writer")
+        .unwrap()
+        .source_registry_file = Some(base.join("."));
+    for suffix in [".owner.lock", "-wal", "-shm", "-journal", ""] {
         let mut other = config.servers["writer"].clone();
-        other.source_registry_file = Some(PathBuf::from(format!("{}{suffix}", base.display())));
-        config.servers.insert("reader".into(), other);
-        assert!(policy::validate_registry_path(&config, &path).is_err());
-        assert!(!base.exists());
+        let file = PathBuf::from(format!("{}{suffix}", base.display()));
+        for path_to_check in [file.clone(), file.join("child.sqlite")] {
+            other.source_registry_file = Some(path_to_check);
+            config.servers.insert("reader".into(), other.clone());
+            assert!(policy::validate_registry_path(&config, &path).is_err());
+            assert!(!file.exists());
+            assert!(!base.exists());
+        }
     }
 }
 
@@ -122,7 +266,7 @@ async fn operator_removal_updates_only_the_selected_endpoints_file() {
     let dir = tempfile::tempdir().unwrap();
     let writer = dir.path().join("writer.sqlite");
     let reader = dir.path().join("reader-registry.sqlite");
-    let configured = with_registry(listeners(true), Some(writer.clone()));
+    let configured = with_registry(listeners(), Some(writer.clone()));
     let manager = open(configured.clone()).await.unwrap();
     register(&manager, "writer").await;
     register(&manager, "reader").await;
@@ -161,7 +305,7 @@ async fn operator_removal_updates_only_the_selected_endpoints_file() {
             .load()
             .unwrap()
             .records[&id]
-            .removed
+            .removed()
     );
     let restored = open(configured).await.unwrap();
     assert!(restored.catalog.read().views["writer"].is_empty());
@@ -174,7 +318,7 @@ fn saved_record(number: u128, name: &str) -> Record {
         built: None,
         id: Uuid::from_u128(number).to_string(),
         owner: "writer".into(),
-        candidate: serde_json::from_value(candidate(name, "persistent", "server")).unwrap(),
+        candidate: serde_json::from_value(candidate(name, "persistent")).unwrap(),
         targets: vec!["writer".into()],
         revision: 1,
         hash: hash(document.as_bytes()),
@@ -182,7 +326,6 @@ fn saved_record(number: u128, name: &str) -> Record {
         format: FORMAT,
         accepted_at: 1,
         updated_at: 1,
-        removed: false,
         disabled: None,
     }
 }
@@ -200,6 +343,73 @@ fn write_records(file: &std::path::Path, records: Vec<Record>) {
 
 fn read_records(file: &std::path::Path) -> State {
     store::Store::open(file, &[]).unwrap().load().unwrap()
+}
+
+#[tokio::test]
+async fn inspection_checks_tombstone_ownership_and_hides_rejected_schema_references() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("writer.sqlite");
+    let config = operator_config(dir.path(), &file);
+    let live = saved_record(1, "active");
+    let mut old = saved_record(2, "active");
+    old.remove();
+    let mut foreign = saved_record(3, "foreign");
+    foreign.owner = "reader".into();
+    foreign.targets = vec!["reader".into()];
+    foreign.remove();
+    let mut invalid = saved_record(4, "invalid");
+    invalid.candidate.source = import::CandidateSource::Bundled {
+        provider: Box::new(AcceptedProvider::new(
+            "fixture",
+            crate::catalog::Config {
+                spec: "https://user:PRIVATE_SCHEMA_SENTINEL@api.example.com/spec".into(),
+                ..Default::default()
+            },
+        )),
+    };
+    write_records(&file, vec![live, old, foreign, invalid]);
+    let before = std::fs::read(&file).unwrap();
+    let report = inspect_registries(&config).await.unwrap();
+    let rows = &report["writer"]["sources"];
+    assert!(!rows[0]["tools"].as_array().unwrap().is_empty());
+    assert_eq!(rows[1]["tools"], json!([]));
+    for index in [2usize, 3] {
+        assert!(rows[index]["tools"].is_null());
+        assert_eq!(rows[index]["tools_error"], "saved_catalog_invalid");
+    }
+    assert!(!rows.to_string().contains("PRIVATE_SCHEMA_SENTINEL"));
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+}
+
+#[tokio::test]
+async fn disabled_provider_repeats_do_not_publish_saved_schema_credentials() {
+    for scheme in ["https", "HTTPS"] {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("writer.sqlite");
+        let mut bad = saved_record(1, "rejected");
+        let mut provider = AcceptedProvider::current("netintel").unwrap();
+        provider.settings.spec =
+            format!("{scheme}://user:PRIVATE_SCHEMA_SENTINEL@api.example.com/spec");
+        bad.candidate.source = import::CandidateSource::Bundled {
+            provider: Box::new(provider),
+        };
+        write_records(&file, vec![bad]);
+        let m = manager(Some(file.clone())).await;
+        let result = m
+            .add_source("writer", json!({"provider_id":"netintel"}))
+            .await
+            .unwrap();
+        assert_eq!(result["status"], "disabled");
+        assert!(result.get("schema").is_none());
+        assert!(!result.to_string().contains("PRIVATE_SCHEMA_SENTINEL"));
+        assert!(
+            !store::inspect(&file)
+                .unwrap()
+                .to_string()
+                .contains("PRIVATE_SCHEMA_SENTINEL")
+        );
+        assert!(m.fetches.lock().unwrap().is_empty());
+    }
 }
 
 #[tokio::test]
@@ -228,7 +438,7 @@ async fn removal_by_saved_name_handles_disabled_registration_and_preserves_ident
     let removed = &state.records[&id];
     assert_eq!(removed.candidate.name, "Saved_Name");
     assert_eq!(removed.revision, 2);
-    assert!(removed.removed);
+    assert!(removed.removed());
     assert!(removed.document.is_empty());
 }
 
@@ -256,8 +466,9 @@ async fn refresh_by_saved_name_keeps_id_and_replaces_accepted_bundled_contract()
         let mut record = saved_record(1, "saved_local");
         let mut accepted = AcceptedProvider::current(provider.id).unwrap();
         accepted.settings.instructions_text = Some("Previously accepted instructions".into());
-        record.candidate.provider = Some(accepted);
-        record.candidate.spec_url.clear();
+        record.candidate.source = import::CandidateSource::Bundled {
+            provider: Box::new(accepted),
+        };
         record.disabled = Some("explicit_refresh_required".into());
         let id = record.id.clone();
         write_records(&file, vec![record]);
@@ -281,14 +492,13 @@ async fn refresh_by_saved_name_keeps_id_and_replaces_accepted_bundled_contract()
         assert_eq!(refreshed.candidate.name, "saved_local");
         assert_eq!(refreshed.revision, 2);
         assert!(refreshed.disabled.is_none());
-        assert!(!refreshed.removed);
+        assert!(!refreshed.removed());
         assert_eq!(refreshed.document, provider.local_schema.unwrap());
         assert_eq!(refreshed.hash, hash(refreshed.document.as_bytes()));
         assert_eq!(
             refreshed
                 .candidate
-                .provider
-                .as_ref()
+                .provider()
                 .unwrap()
                 .settings
                 .instructions_text,
@@ -310,7 +520,7 @@ async fn remove_all_tombstones_active_and_disabled_sources_and_preserves_sibling
     let mut disabled = saved_record(2, "disabled");
     disabled.disabled = Some("invalid_catalog".into());
     let mut tombstone = saved_record(3, "removed");
-    tombstone.removed = true;
+    tombstone.remove();
     tombstone.document.clear();
     tombstone.revision = 5;
     write_records(&file, vec![active, disabled, tombstone.clone()]);
@@ -334,12 +544,12 @@ async fn remove_all_tombstones_active_and_disabled_sources_and_preserves_sibling
     let state = read_records(&file);
     assert_eq!(state.generation, 8);
     assert_eq!(state.records.len(), 3);
-    assert!(state.records.values().all(|record| record.removed));
+    assert!(state.records.values().all(|record| record.removed()));
     for number in [1, 2] {
         let removed = &state.records[&Uuid::from_u128(number).to_string()];
         assert_eq!(removed.revision, 2);
         assert!(removed.document.is_empty());
-        assert!(removed.candidate.provider.is_none());
+        assert!(removed.candidate.provider().is_none());
     }
     assert_eq!(
         serde_json::to_value(&state.records[&tombstone.id]).unwrap(),
@@ -371,7 +581,7 @@ async fn remove_all_revision_overflow_cannot_persist_partial_tombstones() {
         read_records(&file)
             .records
             .values()
-            .all(|record| !record.removed)
+            .all(|record| !record.removed())
     );
 }
 
@@ -396,8 +606,8 @@ async fn saved_names_must_be_unambiguous_and_live_ids_take_precedence() {
         .await
         .unwrap();
     let state = read_records(&file);
-    assert!(state.records[&first_id].removed);
-    assert!(!state.records[&collision_id].removed);
+    assert!(state.records[&first_id].removed());
+    assert!(!state.records[&collision_id].removed());
     assert_eq!(state.records[&collision_id].revision, 1);
     let before_repeat = std::fs::read(&file).unwrap();
     let error = maintain_cli(&config, "writer", &first_id, false)
@@ -408,5 +618,268 @@ async fn saved_names_must_be_unambiguous_and_live_ids_take_precedence() {
         "{error:#}"
     );
     assert_eq!(std::fs::read(&file).unwrap(), before_repeat);
-    assert!(!read_records(&file).records[&collision_id].removed);
+    assert!(!read_records(&file).records[&collision_id].removed());
+}
+
+#[test]
+fn v1_provider_defaults_are_independent_of_runtime_settings() {
+    let minimal = json!({"id":"example","settings":{"spec":"schema.json"}});
+    let mut provider: AcceptedProvider = serde_json::from_value(minimal.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&provider).unwrap(), minimal);
+    let settings = &mut provider.settings;
+    assert_eq!(settings.overrides, json!({}));
+    assert!(
+        settings.prefer_post && !settings.http_cache_enabled && !settings.use_recommended_tools
+    );
+    assert_eq!(
+        (
+            settings.max_response_bytes,
+            settings.max_help_bytes,
+            settings.max_spec_bytes
+        ),
+        (16777216, 4194304, 33554432)
+    );
+    assert_eq!(
+        settings.catalog_cache_ttl_seconds,
+        crate::catalog::CacheLifetime::Indefinite
+    );
+    let limits = &settings.image_limits;
+    assert_eq!(
+        (
+            limits.max_image_bytes,
+            limits.max_total_bytes,
+            limits.max_images
+        ),
+        (4194304, 8388608, 4)
+    );
+
+    // A future runtime default of six images still needs an explicit v1 value.
+    settings.image_limits.max_images = 6;
+    settings.prefer_post = false;
+    settings.max_spec_bytes = 42;
+    let saved = serde_json::to_value(&provider).unwrap();
+    assert_eq!(
+        saved["settings"],
+        json!({"spec":"schema.json","image_limits":{"max_images":6},"prefer_post":false,"max_spec_bytes":42})
+    );
+    let restored: AcceptedProvider = serde_json::from_value(saved).unwrap();
+    assert_eq!(restored.settings.image_limits.max_images, 6);
+
+    let full = json!({"id":"example","settings":{"spec":"schema.json",
+    "pricing":{"source":"catalog","format":"payment-info"},
+    "credit_pricing":{"credit_cost_key":"cost","usdc_per_credit":"1"},
+    "response_mappings":{"read":{"images":[{"pointer":"/image"}]}}}});
+    let decoded: AcceptedProvider = serde_json::from_value(full.clone()).unwrap();
+    assert!(!decoded.settings.pricing.as_ref().unwrap().usd_as_usdc);
+    assert!(matches!(
+        decoded.settings.response_mappings["read"].images[0].encoding,
+        crate::output::ImageEncoding::Base64
+    ));
+    assert_eq!(serde_json::to_value(decoded).unwrap(), full);
+    for path in [
+        "",
+        "/pricing",
+        "/credit_pricing",
+        "/response_mappings/read",
+        "/response_mappings/read/images/0",
+    ] {
+        let mut invalid = full.clone();
+        invalid["settings"].pointer_mut(path).unwrap()["unknown"] = true.into();
+        assert!(serde_json::from_value::<AcceptedProvider>(invalid).is_err());
+    }
+    for shipped in crate::providers::all() {
+        let original = AcceptedProvider::current(shipped.id).unwrap();
+        let saved = serde_json::to_vec(&original).unwrap();
+        let restored: AcceptedProvider = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(
+            serde_json::to_value(original.settings).unwrap(),
+            serde_json::to_value(restored.settings).unwrap(),
+            "{}",
+            shipped.id
+        );
+    }
+    for unprepared in [
+        crate::catalog::Config {
+            spec: "schema.json".into(),
+            http_cache_enabled: true,
+            ..Default::default()
+        },
+        crate::catalog::Config {
+            spec: "schema.json".into(),
+            http_cache_enabled: false,
+            use_recommended_tools: true,
+            ..Default::default()
+        },
+        crate::catalog::Config {
+            spec: "schema.json".into(),
+            http_cache_enabled: false,
+            cover_traffic: Some(crate::cover::example_config()),
+            ..Default::default()
+        },
+    ] {
+        let provider = AcceptedProvider {
+            id: "example".into(),
+            settings: unprepared,
+        };
+        assert!(serde_json::to_value(&provider).is_err());
+    }
+}
+
+#[tokio::test]
+async fn mixed_v1_registry_restores_accepted_settings_and_selectors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("writer.sqlite");
+    let mut records = serde_json::Map::new();
+    for (n, name) in [
+        (1, "curated"),
+        (2, "generic"),
+        (3, "disabled"),
+        (4, "removed"),
+    ] {
+        let id = Uuid::from_u128(n).to_string();
+        let mut candidate = json!({"name":name,"lifetime":"persistent"});
+        if n == 1 {
+            candidate["provider"] = json!({"id":"fixture","settings":{"spec":"local.json","recommended_tools":["fixture_read"],"exclude_tools":["fixture_write"]}});
+        } else {
+            candidate["spec_url"] = json!(format!("https://api.example.com/{name}.json"));
+            candidate["selection"] = json!({"exclude_tools":[format!("dyn_{name}__write")]});
+        }
+        let document = if n == 4 {
+            String::new()
+        } else {
+            spec().to_string()
+        };
+        records.insert(id.clone(),json!({"id":id,"owner":"writer","targets":["writer"],"revision":n+4,
+        "format":1,"candidate":candidate,"hash":hash(document.as_bytes()),"document":document,
+        "accepted_at":1,"updated_at":2,"removed":n==4,"disabled":if n==3 {Some("invalid_source_name")}else{None}}));
+    }
+    let id = |n| Uuid::from_u128(n).to_string();
+    records[&id(3)]["candidate"]["name"] = "invalid name".into();
+    let vector = json!({"generation":17,"records":records});
+    let mut removed_bundle = vector.clone();
+    removed_bundle["records"][id(4)]["candidate"]["spec_url"] = json!("");
+    let restored: State = serde_json::from_value(removed_bundle).unwrap();
+    let tombstone = &restored.records[&id(4)];
+    assert!(tombstone.removed());
+    assert!(tombstone.candidate.remote_spec().is_none());
+    let encoded = serde_json::to_value(tombstone).unwrap();
+    assert!(encoded["candidate"].get("spec_url").is_none());
+    assert_eq!(
+        encoded["candidate"]["selection"]["exclude_tools"],
+        json!(["dyn_removed__write"])
+    );
+    assert!(serde_json::from_value::<Record>(encoded).unwrap().removed());
+    let mut invalid = vector.clone();
+    invalid["records"][id(1)]["candidate"]["provider"]["settings"]["image_limits"] =
+        json!({"unknown":true});
+    assert!(serde_json::from_value::<State>(invalid).is_err());
+    let state: State = serde_json::from_value(vector).unwrap();
+    store::Store::open(&path, &[])
+        .unwrap()
+        .save(&state)
+        .unwrap();
+    let shown = store::inspect(&path).unwrap();
+    assert_eq!(shown["generation"], 17);
+    assert_eq!(shown["sources"][0]["tools"][0]["name"], "dyn_curated__read");
+    assert_eq!(
+        shown["sources"][1]["tools"],
+        json!([{"name":"dyn_generic__read","method":"GET","path":"/read"}])
+    );
+    assert_eq!(shown["sources"][2]["disabled"], "invalid_source_name");
+    assert_eq!(shown["sources"][3]["removed"], true);
+    let manager = open(with_registry(listeners(), Some(path))).await.unwrap();
+    assert_eq!(manager.catalog.read().views["writer"].len(), 2);
+    let inner = manager.inner.lock().unwrap();
+    let saved = &inner.state.records;
+    assert_eq!(saved.len(), 4);
+    for (key, r) in &state.records {
+        let current = &saved[key];
+        assert_eq!(
+            (
+                &current.id,
+                current.revision,
+                &current.owner,
+                &current.targets,
+                current.removed(),
+                &current.disabled
+            ),
+            (
+                &r.id,
+                r.revision,
+                &r.owner,
+                &r.targets,
+                r.removed(),
+                &r.disabled
+            )
+        );
+    }
+    let settings = &saved[&id(1)].candidate.provider().unwrap().settings;
+    assert_eq!(settings.recommended_tools, ["fixture_read"]);
+    assert!(!settings.use_recommended_tools);
+}
+
+#[tokio::test]
+async fn saved_selection_survives_sibling_registration_and_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("writer.sqlite");
+    let configured = with_registry(listeners(), Some(path.clone()));
+    let mut first = saved_record(1, "first");
+    first
+        .candidate
+        .set_url("https://api.example.com/first.json".into());
+    first.candidate.selection_mut().exclude_tools = vec!["dyn_first__write".into()];
+    let id = first.id.clone();
+    write_records(&path, vec![first]);
+    let manager = open(configured.clone()).await.unwrap();
+    register(&manager, "writer").await;
+    drop(manager);
+    let state = read_records(&path);
+    assert_eq!(state.records.len(), 2);
+    assert_eq!(
+        serde_json::to_value(&state.records[&id].candidate).unwrap(),
+        json!({"name":"first","spec_url":"https://api.example.com/first.json","selection":{"exclude_tools":["dyn_first__write"]},"lifetime":"persistent"})
+    );
+    let second = state.records.values().find(|r| r.id != id).unwrap();
+    assert_eq!(
+        serde_json::to_value(&second.candidate).unwrap(),
+        json!({"name":"saved","spec_url":"https://api.example.com/openapi.json","lifetime":"persistent"})
+    );
+    let reopened = open(configured).await.unwrap();
+    assert_eq!(reopened.catalog.read().views["writer"].len(), 3);
+    assert_eq!(
+        reopened.inner.lock().unwrap().state.records[&id].revision,
+        1
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn offline_registry_operations_reject_protected_aliases_before_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("registry.sqlite");
+    let config = operator_config(dir.path(), &file);
+    let original = std::fs::read_to_string(&config).unwrap();
+    drop(store::Store::open(&file, &[]).unwrap());
+    let before = std::fs::read(&file).unwrap();
+    std::os::unix::fs::symlink("registry.sqlite-wal", dir.path().join("dangling")).unwrap();
+    std::fs::write(dir.path().join("provider.toml"), "spec='registry.sqlite'").unwrap();
+    std::fs::write(dir.path().join("relay.toml"), "extends='provider.toml'").unwrap();
+    for entry in [
+        "[relay_fallback.relays]\nGET=['relay.toml']".into(),
+        format!("[network]\ntrusted_ca_files=['{}']", file.display()),
+        "[sources.api]\nspec='registry.sqlite'".into(),
+        "[sources.api]\nextends='provider.toml'".into(),
+        "[sources.api]\nspec='dangling'".into(),
+    ] {
+        std::fs::write(&config, format!("{original}\n{entry}\n")).unwrap();
+        assert!(inspect_cli(&config).await.is_err());
+        for operation in [Maintenance::Remove("id".into()), Maintenance::RemoveAll] {
+            assert!(
+                maintain_cli_owned(&config, "writer", operation, None)
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+    }
 }

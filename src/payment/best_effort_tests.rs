@@ -47,6 +47,7 @@ enum Wire {
     QualifiedThree,
     DuplicateVerification,
     DuplicateSettlement,
+    ConflictingFields(&'static str, &'static str),
     SettledWithVerification,
     MalformedSettlementWithVerification,
     SettlementWithGenericChallenge,
@@ -259,6 +260,12 @@ async fn seller(
             )
                 .into_response()
         }
+        Wire::ConflictingFields(header, raw) => (
+            StatusCode::PAYMENT_REQUIRED,
+            [(header, STANDARD.encode(raw))],
+            "{}",
+        )
+            .into_response(),
         Wire::DuplicateVerification | Wire::DuplicateSettlement => {
             let fixture: Value = serde_json::from_str(include_str!(
                 "../../tests/fixtures/x402/insufficient-funds.json"
@@ -517,8 +524,10 @@ async fn run_private(
         let (result, logs) =
             crate::limits::tests::capture(client.execute_manual_raw(route, headers)).await;
         let error = result.as_ref().unwrap_err();
-        assert!(error.is::<PrivatePayerHandoff>());
-        assert!(error.is::<PossiblePayment>());
+        let failure = crate::payment::error::ExchangeError::capture(error);
+        assert!(failure.private_handoff);
+        assert_eq!(failure.phase, crate::payment::error::Phase::Signed);
+        assert!(crate::payment::may_have_charged(error));
         if !matches!(wire, Wire::SettlementWithRefreshWriteFailure) {
             assert!(logs.contains("Private request headers cannot be sent under another wallet"));
         }
@@ -555,11 +564,13 @@ async fn run_private(
         if matches!(wire, Wire::UnsignedAfterSettlement(_)) {
             assert!(ResponseFacts::from_error(&e).unwrap().unsigned_target);
             assert!(
-                e.is::<PossiblePayment>(),
+                crate::payment::may_have_charged(&e),
                 "the earlier signed authorization remains chargeable"
             );
             let binding = crate::catalog_refresh::Binding::new(|_| {});
-            binding.observe(None, Some(&e));
+            let failure = crate::payment::error::ExchangeError::capture(&e);
+            assert_eq!(failure.phase, crate::payment::error::Phase::Unsigned);
+            binding.observe(None, Some(&failure));
             assert!(binding.refreshing());
         }
         if matches!(wire, Wire::ChangingSettlement) {
@@ -693,7 +704,7 @@ async fn run_private(
     )
     .unwrap();
     assert_eq!(
-        restored.qualification_state().unwrap()["payment_attempts"]
+        serde_json::json!(restored.qualification_state().unwrap())["payment_attempts"]
             .as_array()
             .unwrap()
             .len(),
@@ -892,6 +903,16 @@ async fn v1_receipts_govern_traversal_and_preserve_each_authorization() {
     }
 }
 #[tokio::test]
+async fn signed_insufficient_funds_does_not_replay_other_methods() {
+    for method in ["PUT", "PATCH", "DELETE"] {
+        let (success, signed, requests, _) = run(method, Wire::Settlement, 1).await;
+        assert!(!success);
+        assert_eq!(signed.len(), 1);
+        assert_eq!(requests.len(), 2);
+    }
+}
+
+#[tokio::test]
 async fn insufficient_funds_traverses_once_with_original_get_and_post_and_isolated_challenges() {
     for method in ["GET", "POST"] {
         for wire in [Wire::Verification, Wire::Settlement] {
@@ -991,7 +1012,19 @@ async fn recognized_failure_headers_allow_fallback_without_reading_oversized_or_
 
 #[tokio::test]
 async fn duplicate_failure_headers_never_authorize_another_payer() {
-    for wire in [Wire::DuplicateVerification, Wire::DuplicateSettlement] {
+    for wire in [
+        Wire::DuplicateVerification,
+        Wire::DuplicateSettlement,
+        Wire::ConflictingFields("payment-required", r#"[2,"insufficient_funds",[]]"#),
+        Wire::ConflictingFields(
+            "payment-required",
+            r#"{"x402Version":2,"error":"other","error":"insufficient_funds","accepts":[]}"#,
+        ),
+        Wire::ConflictingFields(
+            "payment-response",
+            r#"{"success":true,"success":false,"errorReason":"insufficient_funds","network":"eip155:8453","transaction":""}"#,
+        ),
+    ] {
         let (success, signed, requests, _) = run("POST", wire, 1).await;
         assert!(!success, "ambiguous failure cannot authorize a repeat");
         assert_eq!(signed.len(), 1);
@@ -1114,7 +1147,7 @@ async fn coherent_transport_retained_across_cache_eviction_and_unsigned_errors_s
                             None,
                             false,
                             Default::default(),
-                            crate::network::SelectionPolicy::Legacy,
+                            crate::network::SelectionPolicy::Fixed,
                         );
                     }
                     (
@@ -1150,10 +1183,10 @@ async fn coherent_transport_retained_across_cache_eviction_and_unsigned_errors_s
             None,
             false,
             Default::default(),
-            crate::network::SelectionPolicy::Legacy,
+            crate::network::SelectionPolicy::Fixed,
         )
         .unwrap();
-    assert_eq!(pre.selection(), crate::network::SelectionPolicy::Legacy);
+    assert_eq!(pre.selection(), crate::network::SelectionPolicy::Fixed);
     assert_eq!(pre.identity, identity);
     assert_eq!(pre.scope, identity);
 
@@ -1229,12 +1262,7 @@ async fn tor_unsigned_status_retries_and_retained_promotion() {
         .output()
         .await
         .unwrap();
-    assert!(
-        result.status.success(),
-        "{} {}",
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
-    );
+    crate::exact::assert_passed(&result);
 }
 
 type TorRequest = (
@@ -1560,7 +1588,7 @@ async fn tor_unsigned_retry_child() {
     //    across ordinals 1, 2, 3, plus exhaustion at 3 attempts, on GET and POST.
     let payer = Payer::new(&format!("{:064x}", 11), SpendPolicy::dollars("1").unwrap()).unwrap();
     let id = IsolationId::evm(&payer.address).unwrap();
-    let legacy_creds = crate::network::global().credentials(&id);
+    let fixed_creds = crate::network::global().credentials(&id);
     let client = PaidClient::new(payer);
 
     for code in [
@@ -1619,8 +1647,8 @@ async fn tor_unsigned_retry_child() {
                         assert!(body.is_empty());
                     }
                     let (user, pass) = captured_credentials(scope);
-                    assert_eq!(user, legacy_creds.0, "canonical owner user stays pinned");
-                    assert_ne!(pass, legacy_creds.1, "participating scope is fresh");
+                    assert_eq!(user, fixed_creds.0, "canonical owner user stays pinned");
+                    assert_ne!(pass, fixed_creds.1, "participating scope is fresh");
                     if i <= fails {
                         assert!(!signed);
                         unsigned_tokens.push(pass);
@@ -1885,7 +1913,7 @@ async fn tor_unsigned_retry_child() {
     }
 
     // 3. No promotion on malformed 402, oversized/invalid output, or failed rendered output;
-    //    other-origin and discovery independence; internal relay stays Legacy single-shot.
+    //    other-origin and discovery independence.
     let other_origin_pre = crate::network::global()
         .http_participating(
             &id,
@@ -2132,31 +2160,6 @@ async fn tor_unsigned_retry_child() {
         .unwrap();
     assert!(Arc::ptr_eq(&disc_pre, &disc_post));
 
-    // 3d. Internal relay client (SelectionPolicy::Legacy) stays single-attempt and uses legacy credentials:
-    let relay_client = PaidClient::new(
-        Payer::new(&format!("{:064x}", 11), SpendPolicy::dollars("1").unwrap()).unwrap(),
-    )
-    .with_selection(SelectionPolicy::Legacy);
-    script_a.observed.lock().unwrap().clear();
-    {
-        let mut steps = script_a.steps.lock().unwrap();
-        steps.clear();
-        steps.push_back(TorStep::Status(StatusCode::SERVICE_UNAVAILABLE, None));
-        steps.push_back(TorStep::Free200(b"unreachable".to_vec()));
-    }
-    assert!(relay_client.execute_response(make_route()).await.is_err());
-    let relay_obs = script_a.observed.lock().unwrap().clone();
-    assert_eq!(
-        relay_obs.len(),
-        1,
-        "Legacy selection relay call makes 1 attempt"
-    );
-    assert_eq!(
-        captured_credentials(&relay_obs[0].0),
-        legacy_creds,
-        "Legacy selection uses deterministic identity token"
-    );
-
     // 4. Interleaved valid 402 with replacement and cache eviction before signing:
     let id_for_hook = id.clone();
     let hook = Arc::new(move || {
@@ -2180,7 +2183,7 @@ async fn tor_unsigned_retry_child() {
                 None,
                 false,
                 Default::default(),
-                SelectionPolicy::Legacy,
+                SelectionPolicy::Fixed,
             );
         }
     });
@@ -2407,12 +2410,7 @@ async fn prior_wallet_liability_suppresses_relay_after_later_unsigned_exhaustion
         .output()
         .await
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::exact::assert_passed(&output);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -112,36 +112,72 @@ pub fn wallets(config: &MetaConfig) -> BTreeSet<String> {
         .filter_map(|listener| listener.wallet.clone())
         .collect()
 }
-pub fn protected_paths(config: &MetaConfig, path: &Path) -> Vec<PathBuf> {
-    let mut paths = vec![path.to_owned()];
-    if let Some(relay) = &config.relay_fallback {
-        paths.extend(
-            relay
-                .provider_paths()
-                .map(|provider| path.parent().unwrap_or(Path::new(".")).join(provider)),
-        );
-    }
-    for source in config.sources.values() {
-        if let Some(file) = source.provider.get("extends").and_then(toml::Value::as_str) {
-            paths.push(path.parent().unwrap_or(Path::new(".")).join(file));
+fn provider_table(config: &MetaConfig, provider: &Path) -> Result<Option<toml::Table>> {
+    // A close on a live SQLite database can release this process's POSIX locks.
+    for listener in config.servers.values() {
+        if let Some(registry) = &listener.source_registry_file {
+            super::store::protect(registry, &[provider.to_owned()])?;
         }
     }
+    // Offline maintenance can proceed when unrelated providers are unavailable.
+    Ok(provider
+        .is_file()
+        .then(|| std::fs::read_to_string(provider).ok())
+        .flatten()
+        .and_then(|text| crate::config_io::parse_toml(&text).ok()))
+}
+
+pub fn protected_paths(config: &MetaConfig, path: &Path) -> Result<Vec<PathBuf>> {
+    let mut paths = vec![path.to_owned()];
+    paths.extend(config.network.trusted_ca_files.iter().cloned());
     if let Some(t) = &config.treasury {
         paths.push(t.key_file.clone());
         paths.push(t.state_dir.clone());
     }
-    paths
+    if !config
+        .servers
+        .values()
+        .any(|l| l.source_registry_file.is_some())
+    {
+        return Ok(paths);
+    }
+    let mut protect = |declaring: &Path, table: &toml::Table| -> Result<()> {
+        paths.extend(crate::config::local_spec(table, declaring));
+        if let Some(file) = table.get("extends").and_then(toml::Value::as_str) {
+            let base = declaring.parent().unwrap_or(Path::new(".")).join(file);
+            if let Some(inherited) = provider_table(config, &base)? {
+                paths.extend(crate::config::local_spec(&inherited, &base));
+            }
+            paths.push(base);
+        }
+        Ok(())
+    };
+    for source in config.sources.values() {
+        protect(path, &source.provider)?;
+    }
+    let mut relays = Vec::new();
+    if let Some(relay) = &config.relay_fallback {
+        for file in relay.provider_paths() {
+            let provider = path.parent().unwrap_or(Path::new(".")).join(file);
+            if let Some(table) = provider_table(config, &provider)? {
+                protect(&provider, &table)?;
+            }
+            relays.push(provider);
+        }
+    }
+    paths.extend(relays);
+    Ok(paths)
 }
 pub fn validate_registry_path(config: &MetaConfig, path: &Path) -> Result<()> {
-    let protected = protected_paths(config, path);
-    for listener in config.servers.values() {
+    let protected = protected_paths(config, path)?;
+    for (id, listener) in &config.servers {
         if let Some(file) = &listener.source_registry_file {
             super::store::protect(file, &protected)?;
             for other in config
                 .servers
-                .values()
-                .filter_map(|listener| listener.source_registry_file.as_ref())
-                .filter(|other| *other != file)
+                .iter()
+                .filter(|(other_id, _)| *other_id != id)
+                .filter_map(|(_, listener)| listener.source_registry_file.as_ref())
             {
                 super::store::protect(file, std::slice::from_ref(other))?;
             }

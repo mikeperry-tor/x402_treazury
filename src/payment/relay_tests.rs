@@ -181,6 +181,16 @@ async fn origin(
             .into_response();
     }
     match kind {
+        "policy405" => (
+            StatusCode::METHOD_NOT_ALLOWED,
+            axum::Json(json!({"tag":"INVALID_REQUEST_BODY","error":"Invalid body"})),
+        )
+            .into_response(),
+        "invalid-body" => (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"tag":"INVALID_REQUEST_BODY","error":"Invalid body"})),
+        )
+            .into_response(),
         "healthy" => ([("content-type", "text/plain")], "origin healthy").into_response(),
         "empty" => StatusCode::NO_CONTENT.into_response(),
         "range" => (
@@ -197,8 +207,10 @@ async fn origin(
         }
         "origin-image-invalid" => ([("content-type", "image/png")], "not a PNG").into_response(),
         "large" => ([("content-type", "text/plain")], "x".repeat(100)).into_response(),
+        "large-challenge" => (StatusCode::PAYMENT_REQUIRED, "PRIVATE_CHALLENGE").into_response(),
         "body-stall" => stalled(StatusCode::OK),
         "body-reset" => interrupted(StatusCode::OK),
+        "challenge-reset" => interrupted(StatusCode::PAYMENT_REQUIRED),
         "terminal404-stall" => stalled(StatusCode::NOT_FOUND),
         "terminal410-reset" => interrupted(StatusCode::GONE),
         "recover" if fixture.events(&case).len() == 1 => StatusCode::FORBIDDEN.into_response(),
@@ -246,6 +258,15 @@ async fn relay(
         signer: signed.clone(),
     });
     if signed.is_none() {
+        if kind == "relay-405" || (kind == "paid-then-unsigned" && provider == 1) {
+            return StatusCode::METHOD_NOT_ALLOWED.into_response();
+        }
+        if kind == "relay-reset" {
+            return interrupted(StatusCode::OK);
+        }
+        if kind == "relay-large-challenge" {
+            return (StatusCode::PAYMENT_REQUIRED, "PRIVATE_CHALLENGE").into_response();
+        }
         let unsigned = fixture
             .events(&case)
             .iter()
@@ -265,7 +286,10 @@ async fn relay(
         fixture.signed_held.cancel();
         fixture.signed_release.cancelled().await;
     }
-    if kind == "uncertain" {
+    if kind == "relay-header-stall" && provider == 0 {
+        return std::future::pending().await;
+    }
+    if matches!(kind, "uncertain" | "paid-then-unsigned") {
         return (StatusCode::BAD_GATEWAY, "PRIVATE_RELAY_ERROR").into_response();
     }
     if kind == "malformed-envelope" {
@@ -390,12 +414,7 @@ fn unsigned_api_relay_policy_and_financial_ownership_in_isolated_processes() {
             .env_clear().envs(std::env::var("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
             .args(["--exact", "payment::relay_tests::unsigned_api_relay_policy_and_financial_ownership_in_isolated_processes", "--nocapture"])
             .env(CHILD, mode).output().unwrap();
-        assert!(
-            output.status.success(),
-            "{mode}: {}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        crate::exact::assert_passed(&output);
     }
 }
 struct ResolveLocal(std::net::SocketAddr);
@@ -552,6 +571,29 @@ async fn managed_handoff(fixture: &Fixture, relay: Arc<SearchRelay>) {
         }
         relay_signatures += signed;
     }
+    let output = client
+        .clone()
+        .with_timeout(Duration::from_millis(500))
+        .execute_response(route("GET", "relay-header-stall"))
+        .await
+        .unwrap();
+    assert!(output.relay_payment_may_have_occurred);
+    assert_eq!(output.bytes, b"relay result");
+    let events = fixture.events("GET-relay-header-stall");
+    assert_eq!(
+        events
+            .iter()
+            .map(|e| (e.provider, e.signer.is_some()))
+            .collect::<Vec<_>>(),
+        [
+            (None, false),
+            (Some(0), false),
+            (Some(0), true),
+            (Some(1), false),
+            (Some(1), true)
+        ]
+    );
+    relay_signatures += 2;
     assert_eq!(fixture.rpc_calls.load(Ordering::SeqCst), 0);
     client.drain().await;
     let unchanged_pool = pool.clone();
@@ -593,11 +635,148 @@ async fn managed_handoff(fixture: &Fixture, relay: Arc<SearchRelay>) {
         .unwrap()
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
-    assert_eq!(payers, vec![wallets[0].1.clone(), wallets[1].1.clone()]);
+    assert_eq!(
+        payers,
+        vec![
+            wallets[0].1.clone(),
+            wallets[1].1.clone(),
+            wallets[1].1.clone(),
+            wallets[1].1.clone()
+        ]
+    );
     drop(db);
     drop(client);
     drop(store);
     worker.await.unwrap();
+}
+
+async fn interrupted_unsigned_bodies(fixture: &Fixture, client: &PaidClient, attempts: usize) {
+    for (kind, status) in [
+        ("challenge-reset", StatusCode::PAYMENT_REQUIRED),
+        ("relay-reset", StatusCode::OK),
+    ] {
+        let progress = SubmissionProgress::default();
+        let (result, logs) = crate::limits::tests::capture(
+            client.execute_response_observed(route("GET", kind), &progress),
+        )
+        .await;
+        let error = result.expect_err("interrupted body");
+        let facts = ResponseFacts::from_error(&error).expect("headers arrived before reset");
+        assert_eq!(facts.provider, Some(status));
+        assert!(facts.destination.is_none() && !facts.unsigned_target);
+        assert!(!progress.possible());
+        let events = fixture.events(&format!("GET-{kind}"));
+        assert!(events.iter().all(|event| event.signer.is_none()));
+        assert_eq!(
+            events.iter().filter(|e| e.provider.is_none()).count(),
+            attempts
+        );
+        if kind == "relay-reset" {
+            for provider in [0, 1] {
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|e| e.provider == Some(provider))
+                        .count(),
+                    attempts
+                );
+            }
+        } else {
+            assert_eq!(events.len(), attempts);
+            assert!(error.is::<reqwest::Error>());
+            assert_eq!(
+                api_error_summary(&error).as_deref(),
+                Some("Provider API HTTP 402 Payment Required: response unavailable.")
+            );
+            assert!(logs.contains("last_http_status=402"), "{logs}");
+        }
+        assert_eq!(
+            crate::discovery_relay::RelayFailure::from_error(&error).status(),
+            Some(status.as_u16())
+        );
+    }
+}
+
+async fn unsigned_method_rejection(fixture: &Fixture) {
+    let relay = SearchRelay::fixture_methods(BTreeMap::from([(
+        "GET".into(),
+        vec![(
+            "curl".into(),
+            "https://spec.example.com/relay/0".into(),
+            Default::default(),
+        )],
+    )]))
+    .unwrap()
+    .with_policy(crate::discovery_relay::Policy {
+        api_requests: true,
+        ..Default::default()
+    });
+    let client = attached(Arc::new(relay));
+    let error = client
+        .execute_response(route("POST", "invalid-body"))
+        .await
+        .unwrap_err();
+    let facts = ResponseFacts::from_error(&error).unwrap();
+    assert_eq!(facts.provider, Some(StatusCode::BAD_REQUEST));
+    assert_eq!(
+        facts.failure,
+        Some(diagnostics::ProviderFailure::InvalidRequestBody)
+    );
+    assert!(
+        fixture
+            .events("POST-invalid-body")
+            .iter()
+            .all(|e| e.provider.is_none() && e.signer.is_none())
+    );
+    // The origin accepts fragments locally, but forwarding them is forbidden.
+    let mut rejected = route("GET", "policy405");
+    rejected.url.push_str("#local");
+    let starts = Arc::new(AtomicUsize::new(0));
+    let seen = starts.clone();
+    let binding = crate::catalog_refresh::Binding::new(move |_| {
+        seen.fetch_add(1, Ordering::SeqCst);
+    });
+    let error = client
+        .execute_rendered_refresh(rejected, None, None, &Default::default(), Some(binding))
+        .await
+        .unwrap_err();
+    let facts = ResponseFacts::from_error(&error).unwrap();
+    assert_eq!(facts.provider, Some(StatusCode::METHOD_NOT_ALLOWED));
+    assert!(facts.destination_rejected && facts.unsigned_target);
+    assert_eq!(
+        facts.failure,
+        Some(diagnostics::ProviderFailure::InvalidRequestBody)
+    );
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+    assert!(!crate::payment::may_have_charged(&error));
+    assert_eq!(fixture.events("GET-policy405").len(), 1);
+
+    // No relay can encode POST. Only the target rejection should refresh the catalog.
+    for (method, kind) in [("POST", "status405"), ("GET", "relay-405")] {
+        let progress = SubmissionProgress::default();
+        let error = client
+            .execute_response_observed(route(method, kind), &progress)
+            .await
+            .unwrap_err();
+        assert!(!progress.possible());
+        let events = fixture.events(&format!("{method}-{kind}"));
+        assert!(events.iter().all(|event| event.signer.is_none()));
+        let facts = ResponseFacts::from_error(&error);
+        if method == "POST" {
+            assert_eq!(events.len(), 1);
+            let facts = facts.unwrap();
+            assert_eq!(facts.provider, Some(StatusCode::METHOD_NOT_ALLOWED));
+            assert!(facts.unsigned_target);
+        } else {
+            assert_eq!(events.last().unwrap().provider, Some(0));
+            assert_eq!(
+                crate::discovery_relay::RelayFailure::from_error(&error).status(),
+                Some(405)
+            );
+            assert!(facts.is_none_or(|facts| !facts.unsigned_target));
+        }
+    }
+    client.drain().await;
 }
 
 async fn fixture(mode: &str) {
@@ -686,6 +865,11 @@ async fn fixture(mode: &str) {
         client.drain().await;
         server.abort();
         return;
+    }
+
+    if matches!(mode, "direct" | "tor1") {
+        interrupted_unsigned_bodies(&fixture, &client, attempts).await;
+        unsigned_method_rejection(&fixture).await;
     }
 
     // Empty manual input is the same origin/paid-relay policy as omitted input.
@@ -918,7 +1102,12 @@ async fn fixture(mode: &str) {
                 progress.possible(),
                 "paid fallback failure retains aggregate financial evidence"
             );
-            assert!(format!("{error:#}").contains("do not automatically repeat"));
+            let facts = error.downcast_ref::<error::ExchangeError>().unwrap();
+            assert!(facts.may_have_charged);
+            assert_eq!(facts.non_read, Some(method == "POST"));
+            let warning = facts.to_string();
+            assert_eq!(error.to_string(), warning);
+            assert_eq!(format!("{error:#}").matches(&warning).count(), 1);
             assert!(!format!("{error:#}").contains("PRIVATE_RELAY_ERROR"));
             let events = fixture.events(&format!("{method}-{kind}"));
             // Curl cannot represent this POST's body; HEAD has its own list.
@@ -953,6 +1142,22 @@ async fn fixture(mode: &str) {
             }
         }
     }
+
+    let progress = SubmissionProgress::default();
+    let error = client
+        .execute_response_observed(route("GET", "paid-then-unsigned"), &progress)
+        .await
+        .unwrap_err();
+    let facts = error.downcast_ref::<error::ExchangeError>().unwrap();
+    assert!(progress.possible() && facts.may_have_charged);
+    assert_eq!(facts.non_read, Some(false));
+    assert_eq!(format!("{error:#}").matches(&facts.to_string()).count(), 1);
+    let events = fixture.events("GET-paid-then-unsigned");
+    let relay_attempts: Vec<_> = events
+        .iter()
+        .filter_map(|e| e.provider.map(|provider| (provider, e.signer.is_some())))
+        .collect();
+    assert_eq!(relay_attempts, [(0, false), (0, true), (1, false)]);
 
     for method in ["GET", "POST"] {
         let progress = SubmissionProgress::default();
@@ -1081,6 +1286,38 @@ async fn fixture(mode: &str) {
     let small = client
         .clone()
         .with_download_limits(8, crate::limits::HELP_BYTES);
+    for kind in ["large-challenge", "relay-large-challenge"] {
+        let progress = SubmissionProgress::default();
+        let (result, logs) = crate::limits::tests::capture(
+            small.execute_response_observed(route("GET", kind), &progress),
+        )
+        .await;
+        let error = result.unwrap_err();
+        let limit = error
+            .downcast_ref::<crate::limits::DownloadLimit>()
+            .unwrap();
+        assert_eq!(
+            (limit.kind, limit.setting, limit.limit),
+            ("payment challenge body", "max_response_bytes", 8)
+        );
+        assert_eq!(
+            ResponseFacts::from_error(&error).unwrap().provider,
+            Some(StatusCode::PAYMENT_REQUIRED)
+        );
+        assert!(!progress.possible());
+        let events = fixture.events(&format!("GET-{kind}"));
+        assert!(events.iter().all(|event| event.signer.is_none()));
+        assert_eq!(
+            events.len(),
+            if kind == "large-challenge" {
+                1
+            } else {
+                attempts + 1
+            }
+        );
+        assert!(logs.contains("failure_kind=\"download_limit\""), "{logs}");
+        assert!(!logs.contains("PRIVATE_CHALLENGE"));
+    }
     let error = small
         .execute_response(route("GET", "large"))
         .await
@@ -1253,7 +1490,7 @@ async fn fixture(mode: &str) {
         "an absent method list grants no implicit provider"
     );
 
-    // A captured ordinary static payer also owns its relay fee after replacement.
+    // Concurrent clients using the same relay each pay their own fee.
     let pinned = attached(configured.clone());
     let in_flight = tokio::spawn({
         let client = pinned.clone();
@@ -1262,7 +1499,20 @@ async fn fixture(mode: &str) {
     tokio::time::timeout(Duration::from_secs(5), fixture.origin_held.cancelled())
         .await
         .unwrap();
-    pinned.replace_payer(payer(182));
+    let next = PaidClient::new(payer(182)).with_document_relay(Some(configured.clone()));
+    next.execute_response(route("GET", "other-payer"))
+        .await
+        .unwrap();
+    let other = payer(182).address.to_ascii_lowercase();
+    assert_eq!(
+        fixture
+            .events("GET-other-payer")
+            .last()
+            .unwrap()
+            .signer
+            .as_deref(),
+        Some(other.as_str())
+    );
     fixture.origin_release.cancel();
     in_flight.await.unwrap().unwrap();
     let expected: crate::payment::signer::EvmSigner = format!("{:064x}", 181).parse().unwrap();

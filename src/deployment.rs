@@ -19,6 +19,7 @@ mod selection_diagnostics;
 mod startup;
 pub use startup::StartupConfig;
 mod bootstrap;
+pub(crate) use bootstrap::bootstrap_loaded;
 pub use bootstrap::{BootstrapSummary, bootstrap_wallets, bootstrap_wallets_with_network};
 mod cache_warm;
 pub(crate) mod existing_read;
@@ -60,6 +61,9 @@ pub struct MetaConfig {
     pub wallet_bootstrap: Option<assignment::BootstrapPolicy>,
     pub servers: BTreeMap<String, ListenerConfig>,
 }
+pub(crate) const SOURCE_WRAPPER_FIELDS: &[&str] =
+    &["send_tools", "wallet", "allow_catalog_failure"];
+
 #[derive(Deserialize, Serialize)]
 pub struct SourceConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -218,6 +222,13 @@ pub struct Deployment {
     wallet_resolution: Resolution,
     config_path: std::path::PathBuf,
 }
+
+pub(crate) fn selector_label(value: &str, setting: &str, index: usize) -> String {
+    catalog::diagnostics::tool_pattern_label(value)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{setting}[{index}]"))
+}
+
 pub(crate) fn pattern(text: &str) -> Result<Regex> {
     ensure!(!text.is_empty(), "empty tool selector");
     // Only '*' and '?' are special; brackets and regex metacharacters are literal.
@@ -230,15 +241,60 @@ pub(crate) fn pattern(text: &str) -> Result<Regex> {
         }
     }
     expression.push('$');
-    Ok(Regex::new(&expression)?)
+    Regex::new(&expression).map_err(|_| anyhow::anyhow!("invalid tool selector pattern"))
+}
+pub(crate) fn validate_names<'a>(
+    section: &str,
+    names: impl Iterator<Item = &'a String>,
+) -> Result<()> {
+    let identifier = Regex::new("^[a-z][a-z0-9_]*$")?;
+    for name in names {
+        ensure!(
+            identifier.is_match(name),
+            "invalid identifier in {section}: use lowercase letters, digits and underscores"
+        );
+    }
+    Ok(())
 }
 impl MetaConfig {
+    /// Map managed transport environment references to their required flag.
+    pub fn managed_transport_env(&self) -> Result<BTreeMap<&str, bool>> {
+        let treasury = self.treasury.as_ref().context("managed treasury missing")?;
+        let funding = self.funding.as_ref().context("managed funding missing")?;
+        Ok(Self::transport_env(treasury, funding))
+    }
+    pub(crate) fn transport_env<'a>(
+        treasury: &'a TreasuryConfig,
+        funding: &'a FundingConfig,
+    ) -> BTreeMap<&'a str, bool> {
+        let mut names = BTreeMap::new();
+        for name in [&treasury.indexer_url_env, &treasury.submission_url_env] {
+            if !name.is_empty() {
+                names.insert(name.as_str(), true);
+            }
+        }
+        names
+            .entry(funding.base_rpc_url_env.as_str())
+            .and_modify(|required| *required |= funding.base_rpc_url_env != "BASE_RPC_URL")
+            .or_insert(funding.base_rpc_url_env != "BASE_RPC_URL");
+        for name in funding
+            .base_rpc_fallback_url_envs
+            .iter()
+            .flatten()
+            .chain(funding.near_api_key_env.iter())
+            .chain(funding.near_user_session_env.iter())
+        {
+            names.insert(name.as_str(), true);
+        }
+        names
+    }
+
     /// Apply invocation-local network and relay overrides before deployment validation.
     pub fn parse_with_network(
         text: &str,
         network_override: Option<&crate::network::NetworkConfig>,
     ) -> Result<Self> {
-        let mut config: Self = toml::from_str(text).context("invalid meta-config")?;
+        let mut config: Self = crate::config_io::parse_toml(text).context("invalid meta-config")?;
         if let Some(policy) = network_override {
             config.network = policy.network.clone();
             if let Some(relay) = &policy.relay_fallback {
@@ -250,18 +306,20 @@ impl MetaConfig {
     pub(crate) fn validate(&self) -> Result<Resolution> {
         self.validate_capabilities(false)
     }
+    fn validate_version(&self) -> Result<()> {
+        ensure!(self.version == 1, "unsupported meta-config version");
+        Ok(())
+    }
+
     fn validate_capabilities(&self, shared_only: bool) -> Result<Resolution> {
+        self.validate_identifiers()?;
         self.startup.validate()?;
         self.network.validate()?;
         crate::discovery::policy::validate(self)?;
         if let Some(relay) = &self.relay_fallback {
             relay.validate(self)?;
         }
-        ensure!(
-            self.version == 1,
-            "unsupported meta-config version {}",
-            self.version
-        );
+        self.validate_version()?;
         ensure!(!self.servers.is_empty(), "at least one server is required");
         self.validate_declarations()?;
         let bindings = EffectiveBindings::resolve(self)?;
@@ -271,20 +329,16 @@ impl MetaConfig {
         Ok(resolution)
     }
 
+    // Only strict resolution requires all declarations. Offline maintenance
+    // can still project selected bindings from an otherwise invalid file.
+    pub(crate) fn validate_identifiers(&self) -> Result<()> {
+        validate_names("sources", self.sources.keys())?;
+        validate_names("wallets", self.wallets.keys())?;
+        validate_names("wallet_templates", self.wallet_templates.keys())?;
+        validate_names("servers", self.servers.keys())
+    }
+
     fn validate_declarations(&self) -> Result<()> {
-        let identifier = Regex::new("^[a-z][a-z0-9_]*$")?;
-        for name in self
-            .sources
-            .keys()
-            .chain(self.wallets.keys())
-            .chain(self.wallet_templates.keys())
-            .chain(self.servers.keys())
-        {
-            ensure!(
-                identifier.is_match(name),
-                "invalid identifier {name}: use lowercase letters, digits and underscores"
-            );
-        }
         for (name, wallet) in &self.wallets {
             wallet
                 .validate()
@@ -294,7 +348,7 @@ impl MetaConfig {
             if let Some(wallet) = &source.wallet {
                 ensure!(
                     self.wallets.contains_key(wallet),
-                    "source {name}: unknown wallet {wallet}"
+                    "source {name}: unknown wallet"
                 );
             }
         }
@@ -327,7 +381,7 @@ impl MetaConfig {
             if let Some(wallet) = &server.wallet {
                 ensure!(
                     self.wallets.contains_key(wallet),
-                    "server {name}: unknown wallet {wallet}"
+                    "server {name}: unknown wallet"
                 );
             }
             ensure!(
@@ -423,7 +477,7 @@ fn configure_metadata_payer(
     bootstrap: Option<&assignment::BootstrapPolicy>,
     wallets: &mut BTreeMap<String, PaidClient>,
 ) {
-    if crate::qualification::active() || catalog_evidence::collecting() {
+    if catalog_evidence::collecting() {
         return;
     }
     let Some(payer) = bootstrap.and_then(|policy| wallets.get(&policy.bootstrap_group)) else {
@@ -513,7 +567,31 @@ fn managed_wallet_policy(
     Ok(policy)
 }
 
+pub struct QualificationDeployment {
+    pub config: MetaConfig,
+    pub resolution: Resolution,
+    inspection: serde_json::Value,
+}
+impl QualificationDeployment {
+    pub fn inspection(&self) -> &serde_json::Value {
+        &self.inspection
+    }
+    pub fn into_parts(self) -> (MetaConfig, serde_json::Value) {
+        (self.config, self.inspection)
+    }
+}
+
 impl Deployment {
+    pub async fn qualification_inputs(path: &Path) -> Result<QualificationDeployment> {
+        let (config, resolution, inspection) =
+            Self::inspect_config_with_network(path, None).await?;
+        Ok(QualificationDeployment {
+            config,
+            resolution,
+            inspection,
+        })
+    }
+
     pub async fn show_config(path: &Path) -> Result<serde_json::Value> {
         Self::show_config_with_network(path, None).await
     }
@@ -521,17 +599,57 @@ impl Deployment {
         path: &Path,
         network_override: Option<&crate::network::NetworkConfig>,
     ) -> Result<serde_json::Value> {
-        let mut config = MetaConfig::parse_with_network(
-            &tokio::fs::read_to_string(path).await.with_context(|| {
-                format!("failed to read deployment config file '{}'", path.display())
-            })?,
-            network_override,
-        )?;
+        let (_, _, shown) = Self::inspect_config_with_network(path, network_override).await?;
+        Ok(shown)
+    }
+
+    pub(crate) async fn validate_config_with_network(
+        path: &Path,
+        network_override: Option<&crate::network::NetworkConfig>,
+    ) -> Result<(MetaConfig, Resolution)> {
+        let (config, wallet_resolution, _) =
+            Self::inspect_config_with_network(path, network_override).await?;
+        Ok((config, wallet_resolution))
+    }
+
+    async fn read_config(
+        path: &Path,
+        network_override: Option<&crate::network::NetworkConfig>,
+    ) -> Result<MetaConfig> {
+        let text = tokio::fs::read_to_string(path).await.with_context(|| {
+            format!("failed to read deployment config file '{}'", path.display())
+        })?;
+        MetaConfig::parse_with_network(&text, network_override)
+    }
+
+    pub(crate) async fn registry_config(
+        path: &Path,
+        network_override: Option<&crate::network::NetworkConfig>,
+    ) -> Result<MetaConfig> {
+        let config = Self::inspection_paths(path, network_override).await?;
+        config.validate_version()?;
+        crate::discovery::policy::validate_registry_path(&config, path)?;
+        Ok(config)
+    }
+
+    async fn inspection_paths(
+        path: &Path,
+        network_override: Option<&crate::network::NetworkConfig>,
+    ) -> Result<MetaConfig> {
+        let mut config = Self::read_config(path, network_override).await?;
         crate::discovery::policy::resolve(&mut config, path);
-        let wallet_resolution = config.validate()?;
         if let Some(t) = &mut config.treasury {
             t.resolve(path);
         }
+        Ok(config)
+    }
+
+    async fn inspect_config_with_network(
+        path: &Path,
+        network_override: Option<&crate::network::NetworkConfig>,
+    ) -> Result<(MetaConfig, Resolution, serde_json::Value)> {
+        let config = Self::inspection_paths(path, network_override).await?;
+        let wallet_resolution = config.validate()?;
         crate::discovery::policy::validate_registry_path(&config, path)?;
         let discovery_wallets = config
             .relay_fallback
@@ -564,12 +682,11 @@ impl Deployment {
             resolved_source["wallet"] = serde_json::to_value(&source.wallet)?;
             resolved.insert(id, resolved_source);
         }
-        Ok(
-            serde_json::json!({"source_bindings":wallet_resolution.source_bindings,"discovery_wallets":discovery_wallets,"relay_fallback":config.relay_fallback,"startup":config.startup,"network":config.network.inspection(),"version":config.version,"treasury":config.treasury,"treasury_identity":config.treasury.as_ref().map(|t| if t.id.is_empty() { "from_wallet_state_at_runtime" } else { "explicit_expected_id" }),"funding":config.funding,"base_rpc_policy":config.funding.as_ref().map(|f| f.base_rpc_policy()),"sources":resolved,"wallets":config.wallets,"servers":config.servers,"wallet_bindings":wallet_resolution.bindings,"wallet_templates":config.wallet_templates,"wallet_assignment":config.wallet_assignment,"wallet_bootstrap":wallet_resolution.bootstrap,"resolved_wallets":wallet_resolution.wallets,"generated_wallets":wallet_resolution.generated,"wallet_summary":wallet_resolution.summary}),
-        )
+        let shown = serde_json::json!({"source_bindings":wallet_resolution.source_bindings,"discovery_wallets":discovery_wallets,"relay_fallback":config.relay_fallback,"startup":config.startup,"network":config.network.inspection(),"version":config.version,"treasury":config.treasury,"treasury_identity":config.treasury.as_ref().map(|t| if t.id.is_empty() { "from_wallet_state_at_runtime" } else { "explicit_expected_id" }),"funding":config.funding,"base_rpc_policy":config.funding.as_ref().map(|f| f.base_rpc_policy()),"sources":resolved,"wallets":config.wallets,"servers":config.servers,"wallet_bindings":wallet_resolution.bindings,"wallet_templates":config.wallet_templates,"wallet_assignment":config.wallet_assignment,"wallet_bootstrap":wallet_resolution.bootstrap,"resolved_wallets":wallet_resolution.wallets,"generated_wallets":wallet_resolution.generated,"wallet_summary":wallet_resolution.summary});
+        Ok((config, wallet_resolution, shown))
     }
     pub async fn load(path: &Path) -> Result<Self> {
-        Self::load_with_purpose(path, startup::CatalogPurpose::Inspection, None, false, None).await
+        Self::load_for_inspection(path, false).await
     }
     /// Strict operator inspection; bypassing advice retains all ordinary filters.
     pub async fn load_for_inspection(path: &Path, all_tools: bool) -> Result<Self> {
@@ -585,18 +702,21 @@ impl Deployment {
             startup::CatalogPurpose::Inspection,
             None,
             all_tools,
-            network_override,
+            Self::read_config(path, network_override).await?,
         )
         .await
     }
     /// Warn for listener-bound sources before catalog I/O, including failed fetches.
     /// Keyless serving keeps provider warnings but cannot bootstrap or pay a relay.
     pub async fn load_for_unsigned_serving(path: &Path) -> Result<Self> {
-        Self::load_with_purpose(path, startup::CatalogPurpose::Serving, None, false, None).await
-    }
-    pub async fn load_for_serving(path: &Path) -> Result<Self> {
-        Self::load_for_serving_with_relay(path, &std::env::vars().collect(), Default::default())
-            .await
+        Self::load_with_purpose(
+            path,
+            startup::CatalogPurpose::Serving,
+            None,
+            false,
+            Self::read_config(path, None).await?,
+        )
+        .await
     }
     pub async fn load_for_serving_with_relay(
         path: &Path,
@@ -616,7 +736,7 @@ impl Deployment {
             startup::CatalogPurpose::Serving,
             Some((env, restriction)),
             false,
-            network_override,
+            Self::read_config(path, network_override).await?,
         )
         .await
     }
@@ -755,15 +875,9 @@ impl Deployment {
             crate::rotation::restriction::FundingRestriction,
         )>,
         all_tools: bool,
-        network_override: Option<&crate::network::NetworkConfig>,
+        mut config: MetaConfig,
     ) -> Result<Self> {
         let purpose = purpose.for_current_operation();
-        let mut config = MetaConfig::parse_with_network(
-            &tokio::fs::read_to_string(path).await.with_context(|| {
-                format!("failed to read deployment config file '{}'", path.display())
-            })?,
-            network_override,
-        )?;
         crate::discovery::policy::resolve(&mut config, path);
         let scoped_funding = relay_env.is_some()
             && !crate::qualification::active()
@@ -949,13 +1063,11 @@ impl Deployment {
             && t.state_dir.exists()
         {
             let dir = t.state_dir.clone();
-            let (treasury_id, pool_names) =
-                tokio::task::spawn_blocking(move || crate::rotation::store::static_ownership(&dir))
-                    .await??;
-            ensure!(
-                t.id.is_empty() || treasury_id == t.id,
-                "state identity mismatch"
-            );
+            let expected = (!t.id.is_empty()).then(|| t.id.clone());
+            let (_treasury_id, pool_names) = tokio::task::spawn_blocking(move || {
+                crate::rotation::store::static_ownership(&dir)
+            })
+            .await??;
             for name in pool_names {
                 ensure!(
                     !self.wallet_resolution.wallets.contains_key(&name),
@@ -1221,12 +1333,11 @@ impl Deployment {
                     "managed Base configuration unavailable; correct configuration and restart",
                 ))
                 .with_unavailable_group(store.clone(), pool.clone());
-            if !crate::qualification::active()
-                && self
-                    .wallet_resolution
-                    .bootstrap
-                    .as_ref()
-                    .is_some_and(|policy| policy.deferred_groups.iter().any(|g| g == name))
+            if self
+                .wallet_resolution
+                .bootstrap
+                .as_ref()
+                .is_some_and(|policy| policy.deferred_groups.iter().any(|g| g == name))
             {
                 client.with_bootstrap_demand(store.clone(), pool)
             } else {
@@ -1238,9 +1349,7 @@ impl Deployment {
     }
 
     fn attach_bootstrap_wrappers(&self, wallets: &mut BTreeMap<String, PaidClient>) {
-        // Qualification retains named destination authority and reviewed allocations.
-        if !crate::qualification::active()
-            && let Some(policy) = &self.wallet_resolution.bootstrap
+        if let Some(policy) = &self.wallet_resolution.bootstrap
             && let Some(bootstrap) = wallets.get(&policy.bootstrap_group).cloned()
         {
             for name in &policy.deferred_groups {
@@ -1308,9 +1417,7 @@ impl Deployment {
                         && !bootstrap_obstructions.contains(name)
                 });
                 owner.configure_funding_discovery(funding_groups);
-                let bootstrap_policy = (!crate::qualification::active())
-                    .then(|| self.wallet_resolution.bootstrap.clone())
-                    .flatten();
+                let bootstrap_policy = self.wallet_resolution.bootstrap.clone();
                 owner.configure_bootstrap_policy(bootstrap_policy.clone());
                 ManagedRuntime::Treasury(Box::new(TreasuryRuntime {
                     direct,
@@ -1710,7 +1817,7 @@ impl Deployment {
             .wallet_resolution
             .bootstrap
             .as_ref()
-            .filter(|_| !crate::qualification::active() && !catalog_evidence::collecting());
+            .filter(|_| !catalog_evidence::collecting());
         validate_selected_cover(&self.wallet_resolution, bootstrap, &self.sources, &selected)?;
         self.selected = selected;
         self.conflicting_tools = conflicts;
@@ -1880,7 +1987,7 @@ impl Deployment {
                 .get(name)
                 .filter(|names| !names.is_empty())
             {
-                instructions.push_str(&format!("\n\nUNAVAILABLE ambiguous tool names: {}. Multiple configured sources define these names; all conflicting bindings are omitted. Configure distinct prefixes or source selections and restart.", conflicts.join(", ")));
+                instructions.push_str(&format!("\n\nUNAVAILABLE ambiguous tool names: {}. Multiple configured sources define these names; all conflicting bindings are omitted. Configure distinct prefixes or source selections and restart.", catalog::diagnostics::conflict_labels(conflicts).join(", ")));
             }
             let mut server =
                 Server::from_bindings(bindings, (!instructions.is_empty()).then_some(instructions));
@@ -2058,7 +2165,7 @@ impl Deployment {
             snapshot.views.insert(name.clone(), tools);
         }
         let catalog = std::sync::Arc::new(crate::catalog_state::CatalogState::new(snapshot));
-        let protected = crate::discovery::policy::protected_paths(&self.config, &self.config_path);
+        let protected = crate::discovery::policy::protected_paths(&self.config, &self.config_path)?;
         let manager = if crate::discovery::policy::enabled(&self.config) {
             Some(
                 crate::discovery::Manager::new_with_search(
@@ -2291,7 +2398,11 @@ enum AvailableTool<'a> {
 }
 impl AvailableTool<'_> {
     fn conflict(&mut self, server: &str, name: &str, source: &str, omit: bool) -> Result<()> {
-        ensure!(omit, "server {server}: duplicate tool {name}");
+        ensure!(
+            omit,
+            "server {server}: duplicate tool {}",
+            catalog::diagnostics::tool_label(name)
+        );
         match self {
             Self::Conflict(owners) => {
                 owners.insert(source.to_owned());
@@ -2365,24 +2476,26 @@ fn listener_tool_inventory(
     let mut compile = |selectors: &[String], setting| -> Result<Vec<Regex>> {
         selectors
             .iter()
-            .map(|text| {
+            .enumerate()
+            .map(|(index, text)| {
                 let re = pattern(text)?;
                 if !available
                     .iter()
                     .any(|(name, binding)| binding.matches(name, &re, setting == "exclude_tools"))
                 {
+                    let label = selector_label(text, setting, index);
                     if setting == "include_tools"
                         && !omit_conflicts
                         && !incomplete
                         && !text.contains(['*', '?'])
                     {
                         return Err(selection_diagnostics::unknown_selector(
-                            name, server, sources, text, &re,
+                            name, server, sources, &label, &re,
                         ));
                     }
                     unmatched.push(selection_diagnostics::UnmatchedSelector {
                         setting,
-                        selector: text.clone(),
+                        selector: label,
                         pattern: re.clone(),
                     });
                 }
@@ -2438,7 +2551,10 @@ fn required_secret(env: &BTreeMap<String, String>, key: &str) -> Result<String> 
     env.get(key)
         .filter(|s| !s.trim().is_empty())
         .cloned()
-        .with_context(|| format!("required environment variable {key} is missing or empty"))
+        .with_context(|| {
+            let key = crate::config_io::diagnostic_env_name(key);
+            format!("required environment variable {key} is missing or empty")
+        })
 }
 
 struct BoundListeners {
@@ -3318,3 +3434,14 @@ mod store_only_tests;
 mod prebind_tests;
 
 mod deferred;
+
+#[tokio::test]
+async fn registry_rejects_future_config_before_opening_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "version = 1\n[servers]").unwrap();
+    Deployment::registry_config(&path, None).await.unwrap();
+    std::fs::write(&path, "version = 2\n[servers]").unwrap();
+    assert!(Deployment::registry_config(&path, None).await.is_err());
+    assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+}

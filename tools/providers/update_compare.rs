@@ -26,9 +26,26 @@ fn diff(before: &Value, after: &Value) -> Vec<Value> {
     result
 }
 fn document(raw: &[u8]) -> Value {
-    serde_json::from_slice(raw)
+    x402_treazury::config_io::parse_json(raw)
         .unwrap_or_else(|_| json!({"text": String::from_utf8_lossy(raw), "sha256": hash(raw)}))
 }
+fn redact_tool(tool: &catalog::ToolSpec) -> std::borrow::Cow<'_, catalog::ToolSpec> {
+    if tool
+        .help_url
+        .as_deref()
+        .is_some_and(|url| display_source(url).is_none())
+    {
+        let mut redacted = tool.clone();
+        redacted.help_url = None;
+        if display_source(&redacted.path).is_none() {
+            redacted.path = "[omitted rejected help_url]".into();
+        }
+        std::borrow::Cow::Owned(redacted)
+    } else {
+        std::borrow::Cow::Borrowed(tool)
+    }
+}
+
 fn tool_view(
     items: std::result::Result<&[catalog::ToolSpec], &anyhow::Error>,
     recommended: &impl Fn(&str) -> bool,
@@ -39,11 +56,12 @@ fn tool_view(
             .iter()
             .filter(|tool| include(tool))
             .map(|tool| {
+                let view = redact_tool(tool);
                 Ok((
-                    format!("{} {}", tool.method.to_uppercase(), tool.path),
+                    format!("{} {}", view.method.to_uppercase(), view.path),
                     serde_json::to_value(catalog::ToolInspection {
-                        tool,
-                        recommended: recommended(&tool.name),
+                        tool: &view,
+                        recommended: recommended(&view.name),
                     })?,
                 ))
             })
@@ -139,8 +157,8 @@ fn projection(cfg: &Config, root: &Value) -> Result<Value> {
                 "masked_tool": masked,
                 "missing_parameter_notes": missing_params,
                 "issues": issues,
-                "unoverridden": tool,
-                "effective": published,
+                "unoverridden": tool.map(redact_tool),
+                "effective": published.map(redact_tool),
             })
         })
         .collect::<Vec<_>>();
@@ -160,11 +178,11 @@ fn projection(cfg: &Config, root: &Value) -> Result<Value> {
         "omitted_operations":omissions,
         "override_map_issues":issues_by_tool.get(&None).map_or(&[][..], Vec::as_slice),
         "overrides":diagnostics,
-        "config":cfg,
+        "config":sanitized_config(cfg)?,
     }))
 }
 fn projected(cfg: &Config, raw: &[u8]) -> Value {
-    match serde_json::from_slice(raw)
+    match x402_treazury::config_io::parse_json(raw)
         .map_err(anyhow::Error::from)
         .and_then(|root| projection(cfg, &root))
     {
@@ -291,14 +309,14 @@ fn pricing_signals(run: &Path, provider: &Provider) -> Vec<Value> {
         let Ok(raw) = bytes(run, read) else {
             continue;
         };
-        let Ok(root) = serde_json::from_slice::<Value>(&raw) else {
+        let Ok(root) = x402_treazury::config_io::parse_json::<Value>(&raw) else {
             continue;
         };
         let (pointers, truncated) = signal_pointers(&root);
         if pointers.is_empty() && !truncated {
             continue;
         }
-        sources.push(json!({"source":read.source,"purpose":read.purpose,"pointers":pointers,"truncated":truncated}));
+        sources.push(json!({"source":display_read_source(read),"purpose":read.purpose,"pointers":pointers,"truncated":truncated}));
     }
     sources.sort_by(|a, b| {
         (a["source"].as_str(), a["purpose"].as_str())
@@ -327,10 +345,12 @@ fn pricing_sources(
             (None, _) => (read.outcome.as_str(), false),
         };
         let shape = raw.as_ref().and_then(|raw| {
-            serde_json::from_slice::<Value>(raw).ok().map(|root| {
-                root.as_object()
-                    .map(|root| root.keys().cloned().collect::<Vec<_>>())
-            })
+            x402_treazury::config_io::parse_json::<Value>(raw)
+                .ok()
+                .map(|root| {
+                    root.as_object()
+                        .map(|root| root.keys().cloned().collect::<Vec<_>>())
+                })
         });
         let mut compared = false;
         let comparison = prior
@@ -363,7 +383,7 @@ fn pricing_sources(
         facts.baseline |= captured && !compared;
         facts.compared |= compared;
         sources.push(json!({
-            "source":read.source,
+            "source":display_read_source(read),
             "purpose":read.purpose,
             "captured":captured,
             "outcome":outcome,
@@ -382,13 +402,35 @@ fn pricing_sources(
                 .any(|new| new.source == old.source && new.purpose == old.purpose)
         })
         .map(|old| {
-            json!({"source":old.source,"purpose":old.purpose,"outcome":"pricing source declaration removed; review relocation"})
+            json!({"source":display_read_source(old),"purpose":old.purpose,"outcome":"pricing source declaration removed; review relocation"})
         })
         .collect();
     facts.changed |= !removed.is_empty();
     facts.compared |= !removed.is_empty();
     (json!({"sources":sources,"removed_sources":removed}), facts)
 }
+fn external_source(provider: &Provider) -> Option<&str> {
+    provider
+        .config
+        .as_ref()?
+        .pricing
+        .as_ref()
+        .map(|p| p.source.as_str())
+        .filter(|s| *s != "catalog")
+}
+
+fn display_source(source: &str) -> Option<&str> {
+    public_source(source).is_ok().then_some(source)
+}
+
+fn comparison_document(raw: &[u8], purpose: &str, hide_config: bool) -> Value {
+    if hide_config && purpose == "provider TOML" {
+        json!({"sha256":hash(raw)})
+    } else {
+        document(raw)
+    }
+}
+
 fn pricing_section(
     run: &Path,
     provider: &Provider,
@@ -398,21 +440,12 @@ fn pricing_section(
     let current = provider
         .config
         .as_ref()
-        .and_then(|cfg| cfg.effective_pricing().ok().flatten());
-    let previous = prior
-        .and_then(|(_, provider)| provider.config.as_ref())
-        .and_then(|cfg| cfg.effective_pricing().ok().flatten());
+        .and_then(|cfg| cfg.pricing.as_ref());
     let catalog_key = runtime["pricing"]["catalog_key"]
         .as_str()
-        .or_else(|| current.as_ref().and_then(|pricing| pricing.catalog_key()));
-    let external_source = current
-        .as_ref()
-        .filter(|pricing| pricing.source != "catalog")
-        .map(|pricing| pricing.source.clone());
-    let previous_external = previous
-        .as_ref()
-        .filter(|pricing| pricing.source != "catalog")
-        .map(|pricing| pricing.source.clone());
+        .or_else(|| current.and_then(|pricing| pricing.catalog_key()));
+    let previous_external = prior.and_then(|(_, p)| external_source(p));
+    let external_source = external_source(provider);
     let priced = runtime["pricing"]["pricing_metadata_operations"]
         .as_u64()
         .unwrap_or(0);
@@ -423,12 +456,12 @@ fn pricing_section(
     facts.changed |= source_changed;
     let packet = json!({
         "catalog_key": catalog_key,
-        "external_source": external_source,
+        "external_source": external_source.and_then(display_source),
         "evidence": evidence["sources"],
         "relocation": {
             "catalog_key_absent": catalog_key_absent,
             "source_changed": source_changed,
-            "previous_external_source": previous_external,
+            "previous_external_source": previous_external.and_then(display_source),
             "removed_sources": evidence["removed_sources"],
         },
         "signals": {
@@ -439,11 +472,78 @@ fn pricing_section(
     });
     (packet, facts)
 }
-fn compare_provider(
+fn is_rejected_remote_url(url: &str) -> bool {
+    let remote = url
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
+        || url
+            .get(..8)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"));
+    remote && display_source(url).is_none()
+}
+
+fn display_read_source(read: &Read) -> Option<&str> {
+    if local_input(&read.purpose) || read.source == "invalid public evidence URL" {
+        Some(read.source.as_str())
+    } else {
+        display_source(&read.source)
+    }
+}
+
+fn has_rejected_config_url(provider: &Provider) -> bool {
+    let Some(cfg) = provider.config.as_ref() else {
+        return false;
+    };
+    external_source(provider).is_some_and(|source| display_source(source).is_none())
+        || is_rejected_remote_url(&cfg.spec)
+        || cfg
+            .help_url
+            .as_deref()
+            .is_some_and(|url| display_source(url).is_none())
+}
+
+fn sanitized_config(cfg: &Config) -> Result<Value> {
+    let mut value = serde_json::to_value(cfg)?;
+    let Some(object) = value.as_object_mut() else {
+        return Ok(value);
+    };
+    if object
+        .get("spec")
+        .and_then(Value::as_str)
+        .is_some_and(is_rejected_remote_url)
+    {
+        object.insert("spec".into(), Value::Null);
+    }
+    if object
+        .get("help_url")
+        .and_then(Value::as_str)
+        .is_some_and(|url| display_source(url).is_none())
+    {
+        object.insert("help_url".into(), Value::Null);
+    }
+    if let Some(pricing) = object.get_mut("pricing").and_then(Value::as_object_mut)
+        && pricing
+            .get("source")
+            .and_then(Value::as_str)
+            .is_some_and(|source| source != "catalog" && display_source(source).is_none())
+    {
+        pricing.insert("source".into(), Value::Null);
+    }
+    Ok(value)
+}
+
+struct InputComparison {
+    sources: Vec<Value>,
+    removed_sources: Vec<Value>,
+    facts: ComparisonFacts,
+}
+
+fn compare_inputs(
     run: &Path,
     provider: &Provider,
     prior: Option<(&Path, &Provider)>,
-) -> Result<Value> {
+    hide_config: bool,
+) -> Result<InputComparison> {
     let multiple_schemas = provider
         .inputs
         .iter()
@@ -474,7 +574,8 @@ fn compare_provider(
             });
         let comparison = match (read.hash.as_ref(), basis) {
             (Some(_), Some((path, old, label))) if old.hash.is_some() => {
-                let changes = diff(&document(&bytes(path, old)?), &document(&bytes(run, read)?));
+                let display = |raw: &[u8]| comparison_document(raw, &read.purpose, hide_config);
+                let changes = diff(&display(&bytes(path, old)?), &display(&bytes(run, read)?));
                 facts.changed |= !local_input(&read.purpose) && !changes.is_empty();
                 facts.compared |= !local_input(&read.purpose);
                 json!({
@@ -498,10 +599,9 @@ fn compare_provider(
             (true, "schema", Some(_), Some(cfg)) => Some(projected(cfg, &bytes(run, read)?)),
             _ => None,
         };
-        sources.push(json!({"source":read.source,"purpose":read.purpose,"response":read.response,"comparison":comparison,"projection":projection}));
+        sources.push(json!({"source":display_read_source(read),"purpose":read.purpose,"response":read.response,"comparison":comparison,"projection":projection}));
     }
-
-    let removed_sources: Vec<_> = prior
+    let removed_sources = prior
         .into_iter()
         .flat_map(|(_, p)| p.inputs.iter())
         .filter(|old| {
@@ -514,9 +614,32 @@ fn compare_provider(
         .map(|read| {
             facts.changed |= !local_input(&read.purpose);
             facts.compared |= !local_input(&read.purpose);
-            json!({"source":read.source,"purpose":read.purpose,"outcome":"source declaration removed; review authority change"})
+            json!({"source":display_read_source(read),"purpose":read.purpose,"outcome":"source declaration removed; review authority change"})
         })
         .collect();
+    Ok(InputComparison {
+        sources,
+        removed_sources,
+        facts,
+    })
+}
+
+struct ProjectionComparison {
+    runtime: Value,
+    previous_runtime: Value,
+    runtime_changes: Value,
+    upstream: Value,
+    previous_upstream: Value,
+    tool_changes: Value,
+    tool_basis: &'static str,
+    asset_changes: Option<Vec<Value>>,
+}
+
+fn compare_projections(
+    run: &Path,
+    provider: &Provider,
+    prior: Option<(&Path, &Provider)>,
+) -> Result<ProjectionComparison> {
     // Runtime history and authority history answer different questions. An authored
     // asset is runtime evidence, never a substitute for historical upstream input.
     let (runtime, upstream) = runtime_and_upstream(run, provider)?;
@@ -546,21 +669,20 @@ fn compare_provider(
             ))
         })
         .transpose()?;
-    let (pricing, pricing_facts) = pricing_section(run, provider, prior, &runtime);
-    // Local provider TOML, override and maintenance-guidance edits surface in
-    // runtime/tool projections; only source, pricing or committed-asset evidence
-    // establishes upstream drift for this outcome label.
-    let changed = facts.changed
-        || pricing_facts.changed
-        || asset_changes
-            .as_ref()
-            .is_some_and(|changes| !changes.is_empty());
-    let compared = facts.compared
-        || pricing_facts.compared
-        || prior.is_some_and(|(_, old)| old.asset.is_some() || provider.asset.is_some());
-    let needs_baseline_review =
-        !compared || (!changed && (facts.baseline || pricing_facts.baseline));
-    let outcome = if provider.config.is_none() {
+    Ok(ProjectionComparison {
+        runtime,
+        previous_runtime,
+        runtime_changes,
+        upstream,
+        previous_upstream: previous,
+        tool_changes,
+        tool_basis,
+        asset_changes,
+    })
+}
+
+fn classify_outcome(provider: &Provider, changed: bool, needs_baseline_review: bool) -> &str {
+    if provider.config.is_none() {
         provider.outcome.as_str()
     } else if provider.inputs.iter().any(|r| r.hash.is_none()) {
         "source unavailable"
@@ -578,9 +700,37 @@ fn compare_provider(
         "no upstream evidence change"
     } else {
         "comparison ready; human review pending"
-    };
+    }
+}
+
+pub(super) fn compare_provider(
+    run: &Path,
+    provider: &Provider,
+    prior: Option<(&Path, &Provider)>,
+) -> Result<Value> {
+    let hide_config = std::iter::once(provider)
+        .chain(prior.map(|(_, p)| p))
+        .any(has_rejected_config_url);
+    let inputs = compare_inputs(run, provider, prior, hide_config)?;
+    let projections = compare_projections(run, provider, prior)?;
+    let (pricing, pricing_facts) = pricing_section(run, provider, prior, &projections.runtime);
+    // Local provider TOML, override and maintenance-guidance edits surface in
+    // runtime/tool projections; only source, pricing or committed-asset evidence
+    // establishes upstream drift for this outcome label.
+    let changed = inputs.facts.changed
+        || pricing_facts.changed
+        || projections
+            .asset_changes
+            .as_ref()
+            .is_some_and(|changes| !changes.is_empty());
+    let compared = inputs.facts.compared
+        || pricing_facts.compared
+        || prior.is_some_and(|(_, old)| old.asset.is_some() || provider.asset.is_some());
+    let needs_baseline_review =
+        !compared || (!changed && (inputs.facts.baseline || pricing_facts.baseline));
+    let outcome = classify_outcome(provider, changed, needs_baseline_review);
     Ok(
-        json!({"provider":provider.id,"outcome":outcome,"accepted":false,"sources":sources,"removed_sources":removed_sources,"runtime":runtime,"previous_runtime":previous_runtime,"runtime_changes":runtime_changes,"asset_changes":asset_changes,"pricing":pricing,"upstream":upstream,"previous_upstream":previous,"tool_changes":tool_changes,"tool_basis":tool_basis,"guidance":provider.evidence.as_ref().map(|e| &e.guidance)}),
+        json!({"provider":provider.id,"outcome":outcome,"accepted":false,"sources":inputs.sources,"removed_sources":inputs.removed_sources,"runtime":projections.runtime,"previous_runtime":projections.previous_runtime,"runtime_changes":projections.runtime_changes,"asset_changes":projections.asset_changes,"pricing":pricing,"upstream":projections.upstream,"previous_upstream":projections.previous_upstream,"tool_changes":projections.tool_changes,"tool_basis":projections.tool_basis,"guidance":provider.evidence.as_ref().map(|e| &e.guidance)}),
     )
 }
 pub(super) fn review(run: &Path, prior: Option<&Path>) -> Result<()> {
@@ -666,11 +816,11 @@ mod tests {
                 .contains("$0.01/call")
         );
 
-        let legacy = Config {
-            pricing_key: Some("x-openapi-price".into()),
+        let configured = Config {
+            pricing: Some(Config::catalog_pricing("x-openapi-price").unwrap()),
             ..cfg()
         };
-        let view = projection(&legacy, &root).unwrap();
+        let view = projection(&configured, &root).unwrap();
         assert_eq!(view["pricing"]["catalog_key"], "pricing");
         assert_eq!(view["pricing"]["pricing_metadata_operations"], 1);
 
@@ -1443,17 +1593,6 @@ mod tests {
             selected: BTreeMap::new(),
             providers: vec![failed, valid],
         };
-        let mut legacy = serde_json::to_value(&report).unwrap();
-        for provider in legacy["providers"].as_array_mut().unwrap() {
-            provider.as_object_mut().unwrap().remove("pricing");
-        }
-        let decoded: Run = serde_json::from_value(legacy).unwrap();
-        assert!(
-            decoded
-                .providers
-                .iter()
-                .all(|provider| provider.pricing.is_empty())
-        );
         std::fs::write(
             run.join("capture.json"),
             serde_json::to_vec(&report).unwrap(),
@@ -1526,7 +1665,7 @@ mod tests {
             json!({"amount":"0.01","currency":"USD"});
         let raw = serde_json::to_vec(&schema).unwrap();
         let mut cfg = cfg();
-        cfg.pricing_key = Some("x-payment-info".into());
+        cfg.pricing = Some(Config::catalog_pricing("x-payment-info").unwrap());
         let mut new = provider(run, &raw);
         new.config = Some(cfg.clone());
         let packet = compare_provider(run, &new, None).unwrap();
@@ -1544,7 +1683,7 @@ mod tests {
         // A configured key that no longer appears is a relocation candidate, not
         // proof that the operation is free.
         let mut moved = cfg;
-        moved.pricing_key = Some("x-new-price".into());
+        moved.pricing = Some(Config::catalog_pricing("x-new-price").unwrap());
         new.config = Some(moved);
         let relocated = compare_provider(run, &new, None).unwrap();
         assert_eq!(
@@ -1571,7 +1710,8 @@ mod tests {
         let raw = serde_json::to_vec(&spec()).unwrap();
         for authored in [false, true] {
             let mut previous = provider(run, &raw);
-            previous.config.as_mut().unwrap().pricing_key = Some("x-payment-info".into());
+            previous.config.as_mut().unwrap().pricing =
+                Some(Config::catalog_pricing("x-payment-info").unwrap());
             if authored {
                 previous.asset = Some(captured(run, "authored.json", "committed asset", &raw));
                 previous.evidence = Some(Evidence {

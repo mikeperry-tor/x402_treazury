@@ -14,12 +14,7 @@ async fn dynamic_wallet_signatures_and_tor_identity_match_listener_scope() {
         .output()
         .await
         .unwrap();
-    assert!(
-        result.status.success(),
-        "{} {}",
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
-    );
+    crate::exact::assert_passed(&result);
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "private process network policy; exercised by parent"]
@@ -119,7 +114,7 @@ async fn scope_child() {
         .unwrap()
         .with_test_root(crate::test_tls::CA),
     );
-    let mut ls = listeners(false);
+    let mut ls = listeners();
     ls.insert("sibling".into(), ls["reader"].clone());
     ls.get_mut("reader").unwrap().wallet = Some("reader_wallet".into());
     let shared = payer();

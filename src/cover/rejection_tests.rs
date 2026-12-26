@@ -33,12 +33,7 @@ fn rejected_padding_and_ranges_are_independent_without_payment_replay() {
         return;
     }
     let out=std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact","cover::rejection_tests::rejected_padding_and_ranges_are_independent_without_payment_replay","--nocapture"]).env("TREAZURY_COVER_REJECTION_CHILD","1").output().unwrap();
-    assert!(
-        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed; 0 failed"),
-        "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    crate::exact::assert_passed(&out);
     let logs = String::from_utf8_lossy(&out.stderr);
     for code in [
         "cover_padding_rejected",

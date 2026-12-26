@@ -23,12 +23,7 @@ async fn tor_retry_wait_preserves_ownership_and_rechecks_authority() {
         .output()
         .await
         .unwrap();
-    assert!(
-        result.status.success(),
-        "{} {}",
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
-    );
+    crate::exact::assert_passed(&result);
 }
 
 #[derive(Clone, Default)]
@@ -160,8 +155,7 @@ async fn tor_retry_wait_child() {
     // honors Retry-After, consumes the free result and remains visible to drain.
     let retained = client();
     let identity =
-        crate::network::IsolationId::evm(&retained.payer.as_ref().unwrap().read().unwrap().address)
-            .unwrap();
+        crate::network::IsolationId::evm(&retained.payer.as_ref().unwrap().address).unwrap();
     let selected = || {
         crate::network::global()
             .http_participating(

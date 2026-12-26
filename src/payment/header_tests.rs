@@ -190,7 +190,7 @@ fn direct_routed_requests_cannot_override_reserved_headers_or_inject_values() {
             Some(&crate::catalog::Unsupported::HeaderReserved)
         );
         let error = presentation::ResponseFacts::default().attach(error);
-        let error = presentation::ApiExecution { non_read: true }.attach(error);
+        let error = crate::payment::error::ExchangeError::api(error, true, false);
         let shown = presentation::present(&error).unwrap();
         assert!(shown.contains("API header is reserved"), "{shown}");
         assert!(!shown.contains("fixture"));
@@ -204,7 +204,7 @@ fn direct_routed_requests_cannot_override_reserved_headers_or_inject_values() {
         error.downcast_ref::<crate::catalog::Unsupported>(),
         Some(&crate::catalog::Unsupported::HeaderName)
     );
-    let error = presentation::ApiExecution { non_read: true }.attach(error);
+    let error = crate::payment::error::ExchangeError::api(error, true, false);
     let shown = presentation::present(&error).unwrap();
     assert!(shown.contains("An API header name is invalid"), "{shown}");
     assert!(!shown.contains("PRIVATE_HEADER_VALUE") && !shown.contains("bad\nname"));
@@ -347,13 +347,15 @@ async fn manual_headers_do_not_replay_signed_failures_or_uncertainty() {
             &progress,
             None,
             false,
-            |output, _facts| Ok((output, true)),
+            |output, _facts, _phase| Ok((output, true)),
         ))
         .await;
         assert!(result.is_err());
         assert!(progress.possible());
         assert!(!logs.contains("manual-secret"));
-        assert!(!format!("{:#}", result.as_ref().unwrap_err()).contains("manual-secret"));
+        assert!(
+            !format!("{:#}", result.as_ref().unwrap_err().diagnostic).contains("manual-secret")
+        );
         assert!(!logs.contains("caller-owned-key"));
         assert!(!logs.contains("quote-from-prior-call"));
         client.drain().await;
@@ -388,7 +390,7 @@ async fn manual_authorization_unsigned_success_has_no_signature_or_automatic_inj
 }
 
 #[tokio::test]
-async fn manual_authorization_survives_cancellation_and_static_payer_replacement() {
+async fn manual_authorization_survives_cancellation_with_a_distinct_successor_client() {
     let (seller, base, server) = fixture(Outcome::Success, true).await;
     let client = client();
     let original = Payer::new(&format!("{:064x}", 109), SpendPolicy::dollars("1").unwrap())
@@ -405,7 +407,8 @@ async fn manual_authorization_survives_cancellation_and_static_payer_replacement
     tokio::time::timeout(Duration::from_secs(10), seller.challenged.notified())
         .await
         .unwrap();
-    client.replace_payer(replacement);
+    let next = PaidClient::new(replacement);
+    assert!(!client.shares_profile_with(&next));
     waiter.abort();
     assert!(waiter.await.unwrap_err().is_cancelled());
     seller.release.notify_one();
@@ -418,8 +421,11 @@ async fn manual_authorization_survives_cancellation_and_static_payer_replacement
         *seller.authorization.lock().unwrap(),
         vec![Some("Bearer manual-secret".into()); 2]
     );
-    assert_ne!(seller.signers.lock().unwrap()[0], replacement_address);
     assert_eq!(seller.seen.lock().unwrap().len(), 2);
+    let (request, headers) = manual_request(&base);
+    seller.release.notify_one();
+    next.execute_manual_raw(request, headers).await.unwrap();
+    assert_eq!(seller.signers.lock().unwrap()[1], replacement_address);
     server.abort();
 }
 

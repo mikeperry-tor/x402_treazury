@@ -205,6 +205,33 @@ fn rejected(depth: usize, nodes: usize, bytes: usize) -> anyhow::Error {
         ))
 }
 
+// The JSON decoder can hit its own recursion limit before shape() runs.
+// RawValue validates framing iteratively. Only complete JSON can turn a
+// decoder error into a local depth rejection.
+pub(super) fn check_decode_depth(bytes: &[u8]) -> Result<()> {
+    let Ok(raw) = crate::strict_json::frame(bytes) else {
+        return Ok(());
+    };
+    let mut depth = 0;
+    let mut quoted = false;
+    let mut chars = raw.get().bytes();
+    while let Some(byte) = chars.next() {
+        match byte {
+            b'\\' if quoted => {
+                chars.next();
+            }
+            b'"' if quoted => quoted = false,
+            _ if quoted || byte.is_ascii_whitespace() => {}
+            b']' | b'}' => depth -= 1,
+            _ if depth > DEPTH => return Err(rejected(depth, 0, 0)),
+            b'[' | b'{' => depth += 1,
+            b'"' => quoted = true,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 impl Budget {
     fn node(&mut self, depth: usize) -> Result<()> {
         self.nodes = self
