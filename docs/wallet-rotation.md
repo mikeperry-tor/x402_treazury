@@ -27,11 +27,12 @@ across sources and listeners.
   pools.
 - **Exclusive process ownership:** One process owns `state_dir` exclusively. A
   serialized treasury actor (`src/treasury/actor.rs`) owns Zingolib sync,
-  preparation, and submission; a dedicated Store worker owns SQLite operations.
-  Database transactions never span remote calls. Accepted actor and Store work
-  survives caller cancellation. Encrypted wallet snapshots and outgoing
-  operations commit atomically with snapshot-revision compare-and-swap (never
-  bypassing this owner with plaintext SDK saves or quick-send helpers).
+  preparation, and submission, while a dedicated wallet store worker owns
+  SQLite operations. Database transactions never span remote calls, and
+  accepted actor and wallet store work survives caller cancellation. Encrypted
+  wallet snapshots and outgoing operations commit atomically with
+  snapshot-revision compare-and-swap (never bypassing this owner with plaintext
+  SDK saves or quick-send helpers).
 
 ### Wallet grouping, rotation, and linkability
 
@@ -95,52 +96,61 @@ serialized actor, accepted-input ownership, encrypted snapshots, and
 signed-byte journal with managed funding.
 
 - **Spending cap (`max_send_zec`):** Optional per-send total debit (principal
-  plus SDK-calculated ZIP-317 network fee) saved with acceptance, verified
+  plus SDK-calculated ZIP-317 network fee) saved at acceptance, verified
   against the proposal and final transaction, and preserved across restarts
-  (omitted or `"none"` is unlimited). Before reserving a new request, the
-  service checks that the cap can cover a positive principal and the minimum
-  SDK fee. It uses the requested principal for native sends. For foreign sends,
-  it checks the quoted principal before accepting the send. A quote that
-  exceeds the cap with the minimum fee leaves a saved rejection without a
-  deposit quote or spending authority. Status and identical retries report
-  the rejection. Applies only to direct sends, never managed funding.
+  (omitted or `"none"` is unlimited; applies only to direct sends, never
+  managed funding). Before reserving a new request, the service verifies that
+  the cap covers a positive principal (requested for native sends, quoted for
+  foreign sends) plus the minimum SDK fee. A quote exceeding that bound saves
+  a rejected operation without a deposit quote or spending permission, and
+  status or identical retries report the rejection.
+- **Saved debit cap and retries:** A native retry can attach a debit cap only
+  for a fresh reservation with no prior source work; it never replaces a
+  missing accepted cap with the current listener policy. A missing or
+  malformed debit field in the saved debit cap blocks preparation and
+  submission, an explicit `null` records an uncapped send, and the retired fee
+  field adds no limit. Signed transactions stay available for chain
+  reconciliation even when the saved debit cap metadata is unreadable.
+- **Request ID lookup index:** Direct-send request IDs depend on the saved
+  lookup index. A conflicting lookup fails, while a missing index entry can
+  appear as a new request; if you suspect database damage, stop retries and
+  inspect the saved operation by operation ID before initiating another send.
 - **Non-executable previews (`swap_preview`):** Request advisory Ironwood
   spendability and ZIP-317 fee via the treasury actor using an unsigned
   proposal (for foreign sends, an internal transparent-output shape and an
   existing shielded refund receiver), then discard the proposal without saving
   snapshots or reserving inputs. `fits` compares total debit with the lesser of
   known spendable balance and `max_send_zec`.
-- **Execution and recovery:** Native send status reports `canonical_confirmation`
-  from a completed Zcash scan. A null height means the transaction lacks the
-  required confirmations in a scan that reached its observed tip. A
-  null observation means status shows the saved source journal. Foreign sends
-  track source confirmation and NEAR delivery independently. Disconnects,
-  disablement, and restarts preserve accepted work and transport identity.
-  Status reports a `never_disclosed` reason when reconstruction finds an
-  accepted input intent with no signed journal or transaction record, or when
-  a foreign quote expires before preparation. Both outcomes preserve the
-  request ID and any saved quote. Valid unstarted sends can resume after
-  restart. The first bound terminal provider outcome blocks input acceptance
-  and first disclosure even if the provider later reports a pending status.
-  A bound `SUCCESS` also closes signed source submission. When an accepted
-  calculation finishes after that outcome, the treasury saves the exact bytes
-  as resolved, including after a later provider correction.
-  If a later scan removes a direct send's confirmation, the source journal
-  retains its confirmation history and the original inputs stay reserved
-  until the transaction is confirmed again or verified past signed expiry.
-  Signed transactions stay in their journal for confirmation or expiry checks.
-  Submission uses the saved quote deadline. Status marks invalid saved source
-  bindings with `binding_invalid`, and discovery continues for other operations.
+- **Execution and recovery:**
+  - Native send status reports `canonical_confirmation` from a completed Zcash
+    scan (null height means fewer than the required confirmations at the
+    observed tip; null observation means status reflects only the saved source
+    journal). Foreign sends track source confirmation and NEAR delivery
+    independently, and disconnects, disablement, and restarts preserve accepted
+    work and transport identity.
+  - Status reports `never_disclosed` when reconstruction finds an accepted
+    input intent with no signed journal or transaction record, or when a
+    foreign quote expires before preparation (preserving the request ID and any
+    saved quote). Valid unstarted sends can resume after restart.
+  - The first bound terminal provider outcome blocks input acceptance and first
+    disclosure even if the provider later reports a pending status, and a bound
+    `SUCCESS` closes signed source submission (if an accepted calculation
+    finishes afterward, its signed bytes are saved as resolved).
+  - If a reorg removes a direct send's confirmation, the source journal retains
+    confirmation history and keeps original inputs reserved until reconfirmed
+    or verified past signed expiry. Submission honors the saved quote deadline;
+    invalid saved source bindings report `binding_invalid` without blocking
+    discovery for sibling operations.
 
 ## Funding limits and fees
 
-Managed funding and direct swaps ask 1Click to wait 3,000 ms for market
-maker quotes. The wait gives solvers time to bid on small swaps and matches
-the example in the [1Click quote API](https://docs.near-intents.org/api-reference/oneclick/request-a-swap-quote#body-quote-waiting-time-ms).
-New quotes must echo the requested wait. Saved requests from earlier
-versions can omit the field. Status polling treats the wait as metadata.
-If you customize the network read timeout, allow time for the quote wait and
-the service's response.
+Managed funding and direct swaps ask 1Click to wait 3,000 ms for market maker
+quotes, giving solvers time to bid on small swaps and matching the example in
+the [1Click quote API](https://docs.near-intents.org/api-reference/oneclick/request-a-swap-quote#body-quote-waiting-time-ms).
+New quotes must echo that requested wait (saved requests from earlier versions
+may omit it, and status polling treats it as metadata); when customizing the
+network read timeout, allow time for both the quote wait and the service's
+response.
 
 Each financial control protects a distinct boundary; there is no daily or
 cumulative ZEC or USDC allocation cap, per-transfer ZEC spending budget, or
@@ -159,29 +169,29 @@ local USD conversion-overhead gate:
 | Precision | ZEC 8 decimals (21M domain); USDC 6 decimals (signed 64-bit micro-USDC). |
 | Qualification budgets | Separately authorized test API caps (`total_test_budget_usdc`) and job counts; no separate ZEC funding budget. |
 
-### Capital, calculation ownership, and Store supervision
+### Capital, calculation ownership, and wallet store supervision
 
 - **Supported capital:** Only confirmed owned Ironwood notes count as spendable
-  capital. Sapling, legacy Orchard, and transparent outputs never authorize
-  spending, shielding, or fallback.
+  capital; Sapling, legacy Orchard, and transparent outputs never authorize
+  spending, shielding, or fallback. Sync observations report only the Ironwood
+  pool balance when known, leaving absent balances unknown.
 - **Offline calculation:** The SDK selects inputs and calculates ZIP-317 fees;
   the application validates exact outputs and fees, journals accepted inputs,
   and runs `create_proposed_transactions` with NU7-aware consensus expiry in
   one dedicated blocking owner that survives caller drop and runtime teardown.
   Completed signed bytes and snapshots commit atomically.
-- **Publication retries and Store supervision:** If Store publication fails
-  after calculation finishes, the blocking owner retains the identical bytes
-  and retries local publication every 60 seconds. Publication must commit an
-  outgoing journal before disclosure. Storage contention logs at `DEBUG`. A
-  persistent write failure reports the exact operation and the impact on
-  treasury preparation. Restore writable storage while the owner retains the
-  signed bytes. Graceful shutdown waits for that publication. Forced shutdown
-  can lose bytes held only in memory, while the saved input record remains.
-  If the Store worker stops, the publication owner retains the exclusive file
-  lock and the original bytes until termination. After an unhealthy SDK
-  mutation, the actor reconstructs from the latest committed snapshot. Offline
-  reconstruction closes an unpublished calculation when the outgoing and
-  factual transaction records are absent.
+- **Publication retries:** If wallet store publication fails after calculation
+  finishes, the blocking owner retains the signed bytes and retries local
+  publication every 60 seconds (committing an outgoing journal before
+  disclosure). Storage contention logs at `DEBUG`, while persistent write
+  failures report the operation and impact so writable storage can be restored.
+- **Wallet store supervision:** Graceful shutdown waits for publication (forced
+  shutdown can lose bytes held only in memory while preserving the saved input
+  record), and if the wallet store worker stops, the publication owner holds
+  the exclusive file lock and signed bytes until exit. After an unhealthy SDK
+  mutation, the actor reconstructs from the latest committed snapshot, and
+  offline reconstruction closes unpublished calculations when outgoing and
+  factual records are absent.
 
 ## Treasury sync coverage
 
@@ -189,7 +199,7 @@ local USD conversion-overhead gate:
   and `funding_assessment` severity levels and fields live in
   [diagnostic context](development.md#diagnostic-context).
 - **Structured sync errors:** Interruption reports include `category`, fixed
-  `reason`, numeric `grpc_code` and `grpc_status` (for example, code `4`
+  `reason`, numeric `grpc_code`, and `grpc_status` (for example, code `4`
   `DeadlineExceeded` vs. code `14` `Unavailable`), and on shard-tree errors the
   exact variant (`shard_root_conflict`, `shard_checkpoint_pruned`,
   `shard_checkpoint_out_of_order`, `shard_tree_incomplete`), `pool` (`sapling`,
@@ -266,33 +276,31 @@ spendable remainders, and one `READY` wallet per fulfilled enabled reserve slot
   scope after challenge validation. An unsigned challenge may hand off to
   another eligible payer suggested by the challenged price (visiting each
   wallet at most once with its own isolated transport).
-- **Atomic promotion and journaling:** Before disclosure, the Store journal
-  rechecks pool ownership, role, reserve claim, cap, payer address, and signed
-  validity, records the authorization, and decrements the advisory estimate
-  once (saturating at zero). Signing with a `READY` wallet atomically moves the
-  prior `ACTIVE` wallet to `RETAINED`, promotes the payer to `ACTIVE`, and
-  advances the reserve claim generation so background funding can refill the
-  vacancy at its next opportunity.
+- **Atomic promotion and journaling:** Before disclosure, the wallet store
+  journal rechecks pool ownership, role, reserve claim, cap, payer address, and
+  signed validity, records the authorization, and decrements the advisory
+  estimate once (saturating at zero). Signing with a `READY` wallet atomically
+  moves the prior `ACTIVE` wallet to `RETAINED`, promotes the payer to
+  `ACTIVE`, and advances the reserve claim generation so background funding can
+  refill the vacancy at its next opportunity.
 
 ### First-use bootstrap participants
 
-When `[wallet_bootstrap]` is configured, a deferred group can start funding
-once the Store saves first-use demand from a validated API call.
-Existing initial credit also makes a group eligible. This applies to queued
-unsigned funding after a configuration change. The treasury continues to
-reconcile any source transactions that were already disclosed.
+When `[wallet_bootstrap]` is configured, a deferred group starts funding once
+the wallet store saves first-use demand from a validated API call or observes
+existing initial credit (including queued unsigned funding after a
+configuration change, while already-disclosed source transactions keep
+reconciling).
 
 - Each API call captures one effective group before unsigned dispatch and stays
   within that group through signing, cover, and cancellation.
-- First-use demand admits the group to the serving refill schedule. An
-  uncredited deferred group starts on the `bootstrap` tier (30 seconds to 2
-  hours) while `bootstrap_group` serves its calls. Paid catalog and directory
-  relays use the bootstrap group and cannot record first-use demand or hand off
-  a deferred group.
-- If SQLite is busy, the Store keeps one pending first-use request per group
-  and retries locally. The API call proceeds with its captured payer, and
-  funding becomes eligible when demand commits. A process restart before
-  commit leaves the next validated API call to request funding again.
+- First-use demand admits the group to the serving refill schedule on the
+  `bootstrap` tier (30 seconds to 2 hours) while `bootstrap_group` serves its
+  calls. Paid catalog and directory relays use the bootstrap group and cannot
+  record first-use demand or hand off a deferred group.
+- If SQLite is busy, the wallet store keeps one pending first-use request per
+  group and retries locally while the API call proceeds (a restart before
+  commit leaves the next validated API call to request funding again).
 - Any historical positive initial USDC credit permanently hands the group over
   to its own wallet and cap across restarts; depletion or refunds never revert
   it to bootstrap. Disabling `auto_fund` pauses allocations without deleting
@@ -300,60 +308,54 @@ reconcile any source transactions that were already disclosed.
 
 ### Early rotation and refill opportunities
 
-Serving arms one refill timer per eligible wallet group with a vacancy. The
-timer can cover multiple reserve slots.
-It draws a lazy delay of 30 seconds to 48 hours when the group has a funded
-`READY` wallet with a usable signer and a positive balance estimate, or a
-healthy `ACTIVE` wallet. It draws a bootstrap delay of 30 seconds to 2 hours
-when an uncredited deferred `[wallet_bootstrap]` group has no funded wallet of
-its own yet. Otherwise it draws an urgent delay of 30-120 seconds when the
-group has no such `READY` wallet and its `ACTIVE` wallet is unavailable, has
-crossed its private threshold, or was flagged after a structured
-insufficient-funds response.
-The signal clears when the payer changes or a usable reserve becomes `READY`.
-Allocation, swap failure or refund, and higher Base balance estimates leave
-the signal in place.
+Serving arms one refill timer per eligible wallet group with a vacancy,
+covering all open reserve slots for that group:
 
-An urgent transition can shorten an armed deadline. The scheduler disarms the
-timer when it observes that all vacancies are filled. A promotion that the
-scheduler makes after observing a full group starts a fresh delay. If a payment
-opens a new vacancy before the scheduler observes that the group was full, the
-group can keep its existing deadline. Serving logs an `INFO` message whenever
-it draws or shortens a refill delay, including the tier (`lazy`, `bootstrap`,
-or `urgent`), target wallet group, and cached `ACTIVE`, `READY`, and `RETAINED`
-USDC balances. A restart draws a fresh delay for each group with a vacancy and
-promptly resumes already allocated work. The lazy delay reduces the timing
-correlation between spending Base USDC and funding the next wallet with a ZEC
-swap.
+- **`lazy` (30 seconds to 48 hours):** Used when the group has a healthy
+  `ACTIVE` wallet or a funded `READY` wallet with a valid signer and a positive
+  balance estimate, weakening timing correlation between USDC spending and the
+  next ZEC swap.
+- **`bootstrap` (30 seconds to 2 hours):** Used for an uncredited deferred
+  `[wallet_bootstrap]` group that has no funded wallet of its own yet.
+- **`urgent` (30-120 seconds):** Used when no healthy `READY` wallet exists and
+  the `ACTIVE` wallet is unavailable, has crossed its private threshold, or was
+  flagged after a structured insufficient-funds response. The signal clears
+  when the payer changes or a funded reserve becomes `READY` (allocation, swap
+  failure or refund, and higher Base estimates leave it active).
 
-- **Proactive rotation:** After a payment or balance change, a used `ACTIVE` wallet (with
-  at least one payment journal entry) may rotate to `RETAINED` while promoting
-  a funded `READY` reserve (small slot first) if its saved estimate is at or
-  below a private threshold. A promotion failure leaves allocation for other
-  eligible slots available.
+An urgent transition can shorten an armed deadline, and the scheduler disarms
+the timer once all vacancies fill (a promotion observed after a full group
+starts a fresh delay, whereas a vacancy opened before full observation may keep
+the existing deadline). Serving logs an `INFO` event whenever it draws or
+shortens a delay (with tier, wallet group, and cached `ACTIVE`, `READY`, and
+`RETAINED` balances), and restarts draw a fresh delay for vacant groups while
+resuming already allocated work promptly.
+
+- **Proactive rotation:** After a payment or balance change, a used `ACTIVE`
+  wallet (with at least one payment journal entry) may rotate to `RETAINED`
+  while promoting a funded `READY` reserve (small slot first) if its saved
+  estimate is at or below a private threshold. A promotion failure leaves
+  allocation for other eligible slots available.
 - **Private threshold:** For immutable first positive credit `F`, integer
   micro-USDC bounds are `L = floor(F / 4)` and `U = floor(F / 2)` (25% to 50%
   of initial credit). The threshold is an unbiased integer in `[L, U]` derived
-  via HMAC-SHA256 with the Store key over a versioned, length-framed treasury,
+  via HMAC-SHA256 with the wallet key over a versioned, length-framed treasury,
   pool, and wallet domain (never persisted or logged; preserved across renames
   and restarts).
 - **Stalled reserve release:** When an enabled group needs capacity and has no
   funded `READY` reserve, serving can retain the wallet behind an uncredited
-  reserve after `swap_timeout_seconds`. The first broadcast sets the clock in
-  `funding_health.started_at`. For older records without that time, the first
-  stall check persists the earliest saved provider observation or the current
-  time in `funding_health.started_at` so stall age survives restarts. The group
-  can have up to `max_unresolved_stalled_swaps` automatic releases awaiting
-  settlement. A late Base credit on an uncredited wallet, conclusive expiry or
-  refund of all outstanding attempts, or manual acknowledgment frees room for
-  another automatic release. An automatic release of a previously credited
-  `READY` wallet stays counted against the limit until its unsettled swap or
-  source closes conclusively or the operator acknowledges it manually. The
-  original wallet keeps its source records and refund receivers, the released
-  slot advances to a new reserve generation, and serving fills the vacancy on
-  the normal refill cadence. An automatic release whose
-  job binding is unreadable counts toward the limit until stored ownership can
-  be recovered or the release settled.
+  reserve after `swap_timeout_seconds`. The first broadcast records
+  `funding_health.started_at` (for older records without it, the first stall
+  check persists the earliest saved provider observation or current time), and
+  only the current operation can clear a completed job's timeout.
+  - **Allowance and release accounting:** Up to `max_unresolved_stalled_swaps`
+    automatic releases may await settlement per group, keeping each original
+    wallet's source records and refund receivers while advancing the slot to a
+    new reserve generation for normal refill. Late Base credit on an uncredited
+    wallet, conclusive expiry or refund of all outstanding attempts, or manual
+    acknowledgment frees room in the allowance (previously credited `READY`
+    releases and unreadable job bindings stay counted until settled,
+    recovered, or manually acknowledged).
   - **Corrupt funding rows (liveness policy):** If a local funding
     record on an occupied reserve slot cannot be decoded, serving still routes
     that slot through the bounded automatic stall release rather than failing
@@ -399,8 +401,8 @@ groups).
   per page, no total-history cap) to verify used nonces or confirmed-chain-time
   expiry. Each attempt reads fresh canonical balances before committing exact
   amounts, anchors, endpoint, and evidence atomically with the role change. The
-  Store can use compatible evidence that advances the anchors without moving
-  either backwards. Retired wallets leave keys and any dust in
+  wallet store can use compatible evidence that advances the anchors without
+  moving either backwards. Retired wallets leave keys and any dust in
   place, stop routine polling and selection, never transfer funds, and stay
   retired (marked disputed if later contradicted). The balance observer can
   record the first Base credit from an accepted successful delivery to a
@@ -409,16 +411,23 @@ groups).
 
 ## Payment reconciliation
 
-- **Insufficient-funds traversal:** Managed `PaidClient` calls may try each
-  remaining eligible wallet once only after a signed attempt receives a pinned
-  structured insufficient-funds `402` response (`PAYMENT-REQUIRED` with exact
+- **Insufficient-funds traversal:** For unrestricted `GET`, `HEAD`, and
+  eligible x402 `POST` calls, a managed client may try each remaining eligible
+  wallet once after a signed attempt receives a pinned structured
+  insufficient-funds `402` (`PAYMENT-REQUIRED` with exact
   `error: insufficient_funds` or failed `PAYMENT-RESPONSE` with that exact
   `errorReason`). Each attempt uses that wallet's own transport and fresh
-  challenge; all prior signed authorizations remain potentially chargeable.
-  Settlement receipts (`PAYMENT-RESPONSE` and `X-PAYMENT-RESPONSE`) take
-  precedence over simultaneous challenges, and duplicate protocol headers never
-  permit a retry. Other HTTP errors, transport errors, malformed replies, and
-  successful responses never trigger another wallet attempt.
+  challenge, leaving all prior signed authorizations potentially chargeable.
+  - **Precedence and non-retry bounds:** Settlement receipts
+    (`PAYMENT-RESPONSE` and `X-PAYMENT-RESPONSE`) take precedence over
+    simultaneous challenges, and duplicate protocol headers or duplicate JSON
+    keys disable retry. Methods outside the retry policy still request balance
+    reconciliation on recognized rejections, while other HTTP errors, transport
+    errors, malformed replies, and successful responses never trigger wallet
+    retry.
+- **Upstream JSON:** Base RPC and NEAR Intents responses with duplicate
+  object keys or numbers that lose precision on decoding cannot supply
+  balance evidence, quote terms, or bridge minimums.
 - **Canonical Base proofs (`rotation/base.rs`):** Verify chain ID, the
   provider's `finalized` anchor (no separate depth setting), block-pinned USDC
   balances, and EIP-3009 nonce usage. Used nonces or confirmed-chain-time
@@ -435,28 +444,36 @@ groups).
 
 ## Funding and source safety
 
-Allocations and operation journals commit atomically. The Store uses exact
-current and archived attempts, canonical confirmations, provider outcomes, and
-recorded Base credit to decide what work can continue and to report funding
-status directly (the legacy schema-23 `funding_progress.phase` and
-`funding_recovery.phase` columns are deprecated and never read). When opening
-an older schema-23 store for writing, the Store records completed, uncredited
-jobs so they remain ineligible for a new deposit. The original operations
-remain available for observation.
+Allocations and operation journals commit atomically. The wallet store uses
+exact current and archived attempts, canonical confirmations, provider
+outcomes, and recorded Base credit to decide what work can continue and to
+report funding status directly (the legacy schema-23 `funding_progress.phase`
+and `funding_recovery.phase` columns are deprecated, never read, and queued
+for removal in the planned schema v24 migration under
+[release follow-ups](plans/deferred/release_followups.md)). When
+opening an older schema-23 store for writing, the wallet store records
+completed, uncredited jobs so they remain ineligible for a new deposit while
+keeping their original operations available for observation.
 
 ### Source ownership, settlement, and closure
 
 - **Journal before disclosure:** Exact selected inputs commit before
-  calculation; completed snapshots and signed bytes commit before broadcast
+  calculation, and completed snapshots and signed bytes commit before broadcast
   authority is granted. Each open calculation or signed original reserves its
-  selected inputs until source closure, including after a full SDK rescan.
-  Other preparations can use disjoint Ironwood notes. Each authenticated
-  readable input in a damaged record still reserves its note. Unknown inputs
-  stop new preparation while observation and publication of accepted work
-  continue. An operator can
-  [quarantine the exact outgoing source](wallet-cli.md#recovery-commands) to waive
-  its unknown-input fence. Readable reservations, unknown inputs from other
-  operations, and pending SDK reconciliation still constrain preparation.
+  selected inputs until source closure (including after a full SDK rescan),
+  while other preparations can use disjoint Ironwood notes.
+- **Damaged input manifests and quarantine:** The note-exclusion reader frames
+  borrowed entries separately so a damaged entry cannot hide a valid note
+  (signing still requires a valid preparation). Readable inputs in a damaged
+  record keep their note reservations while unknown inputs pause new
+  preparation without blocking observation or publication; an operator can
+  [quarantine the exact outgoing source](wallet-cli.md#recovery-commands) to
+  waive its unknown-input fence while other reservations and pending SDK
+  reconciliation stay enforced.
+- **Submission preflight:** The sender checks the chain tip before the wallet
+  store records broadcast intent. Each submission consumes its operation's
+  preflight, and missing or mismatched preflight leaves the outcome unknown
+  without sending.
 - **Unpublished calculation recovery:** After exclusive offline SDK
   reconstruction with no live calculation owned, a calculation without an
   outgoing journal, factual transaction, or prior source disposition closes
@@ -467,7 +484,9 @@ remain available for observation.
 - **Quote refresh:** Requires proof of no accepted calculation and no outgoing
   bytes, archiving the old binding and allocating a fresh operation ID and
   refund receiver. Expired returned quote deadlines block new preparation and
-  first submission (with no extra 5-minute margin).
+  first submission (with no extra 5-minute margin). Scheduling, submission,
+  and explicit rebroadcast use the deadline in the authenticated quote for
+  the original operation, even if the plaintext deadline is missing or stale.
 - **Bound NEAR `SUCCESS`:** Validated `SUCCESS` for the exact saved quote and
   deposit binding closes local source work immediately (even if Zcash
   confirmation is pending or later reorgs), without fabricating a Zcash
@@ -481,12 +500,19 @@ remain available for observation.
   finite inclusive consensus expiry (40 blocks pre-NU7, 120 post-NU7), and one
   completed canonical tip scan beyond expiry plus configured depth; the SDK
   releases expired pending spend links automatically.
+  A saved confirmation takes precedence over an older expiry record. If a
+  reorg removes confirmation for an unresolved source, the wallet store
+  archives the old expiry evidence and reopens the original transaction unless
+  the new scan proves expiry.
 - **Archived swap observation:** After a replacement attempt opens a fresh
   operation ID, archived accepted NEAR requests retain independent exact-ID
   status polling (`DEBUG` while unresolved). A late `SUCCESS` on an archived
   attempt fulfills the initial claim and prevents undisclosed replacement
   broadcasts without closing an already-disclosed replacement's source
-  liability.
+  liability. If Zcash confirms a superseded source after the swap reported
+  `FAILED`, status and credit checks resume even before the wallet store
+  archives the old expiry record, and pending delivery prevents wallet
+  retirement.
 - **No per-job recovery cutoff:** Replacement requires safe original source
   closure, an unconsumed claim, and enabled funding authority. Malformed
   advisory counters, unknown status labels, or unreadable polling timestamps
@@ -501,9 +527,9 @@ remain available for observation.
   continue. Transient SQLite busy and locked inventory reads retry on normal
   cadence without replaying financial commits. If treasury state authenticates
   but the Zcash SDK snapshot or funding-only config (sync, fee, indexer, or
-  NEAR settings) is unusable, serving falls back to a Store-only Base runtime
-  so existing Base wallets keep serving while funding pauses until fixed and
-  restarted.
+  NEAR settings) is unusable, serving falls back to a wallet-store-only Base
+  runtime so existing Base wallets keep serving while funding pauses until
+  fixed and restarted.
 
 ### Funding diagnostics
 
@@ -529,7 +555,10 @@ Ironwood shortfall.
   or malformed plaintext projections cannot delay confirmation or expiry
   recovery or extend broadcast eligibility. Canonical reconciliation can close
   an intact signed direct transaction even when its separate swap record is
-  unreadable. The unreadable record gives no submission permission.
+  unreadable, while the wallet refuses to submit an operation whose swap record
+  is unreadable or whose saved transaction facts are ambiguous. Advisory reads
+  can still use the authenticated quote deadline, and confirmation and expiry
+  recovery remain available from the original transaction.
 - **No unnecessary gates:** Stale projections, provider amount differences, fee
   deductions, and missing optional corroboration never block authorized work or
   reopen completed outcomes. Never add a financial check without naming the
@@ -548,18 +577,15 @@ Ironwood shortfall.
   SDK snapshot before quoting. The SDK integration guide owns the
   [address and discovery rules](zingo-integration.md#ironwood-only-policy).
 - **Managed swap replacement:** A fresh attempt requires enabled funding and
-  the same unused initial funding claim. When a current Zcash scan proves
-  that the exact signed deposit transaction was absent and its signed expiry
-  height is past the required confirmation margin, managed funding can start
-  a fresh attempt even if 1Click reports `REFUNDED`. The treasury keeps the
-  original signed transaction, quote, and refund receiver. It checks the
-  eligible saved receiver after a reported failure or refund when another
-  task scans Zcash. The expired attempt alone creates no refund scan demand.
-  If storage is busy after a scan, the treasury retries receipt observation
-  from the saved wallet snapshot.
-  Before preparing or first broadcasting a replacement, the treasury checks
-  earlier signed attempts on the same claim against the current Zcash scan.
-  A source that the scan finds confirmed requires the refund evidence below.
+  the same unused initial funding claim. When a current Zcash scan proves the
+  exact signed deposit transaction was absent past its signed expiry height
+  plus confirmation margin, managed funding can start a fresh attempt even if
+  1Click reports `REFUNDED` (preserving the original signed bytes, quote, and
+  refund receiver for passive checking during later scans without creating new
+  scan demand; busy storage retries from the saved snapshot).
+  - Before preparing or first broadcasting a replacement, the treasury checks
+    earlier signed attempts on the same claim against the current Zcash scan;
+    any confirmed source requires the refund evidence below.
 - **Confirmed source refunds:** When the source transaction confirmed,
   automatic retry of its claim requires a bound `REFUNDED` outcome, source
   closure, and a confirmed positive Ironwood receipt at the saved receiver. A
@@ -577,8 +603,7 @@ Ironwood shortfall.
   USDC credit belongs to the original wallet, and scans requested by other
   work still check its saved refund receivers.
 - **No transparent shielding:** Returned Ironwood receipts become spendable
-  under normal SDK confirmation rules. Transparent-input shielding and
-  `wallet shield-refunds` are unsupported and fail closed.
+  under normal SDK confirmation rules. The wallet cannot shield transparent inputs.
 - **Encrypted storage and backups:** `rotation/store.rs` stores snapshots, EVM
   keys, funding and outgoing journals, roles, calculations, and authorizations
   in one owner-only SQLite database (schema 23), encrypting sensitive records
@@ -590,11 +615,15 @@ Ironwood shortfall.
 ## Wallet observation policy
 
 Observation scope, cadence, and stop rules belong to the work requesting them.
-If the managed funding worker is absent or exits on its own, the treasury
-continues direct operations and uses completed Zcash scans to close accepted
-managed source transactions on confirmation or verified signed expiry.
-Intervals apply per wallet, operation, or serialized treasury scan (not a
-global RPC rate limit); failed recurring observations back off up to 300
+Base reconciliation publishes verified evidence only for the captured wallets
+and authorizations (leaving unqueried balances untouched and checking each
+wallet's checkpoint when observations overlap), and the wallet store verifies
+that each verified balance matches its target wallet before caching or
+recording credit. If the managed funding worker is absent or exits on its own,
+the treasury continues direct operations and uses completed Zcash scans to
+close accepted managed source transactions on confirmation or verified signed
+expiry. Intervals apply per wallet, operation, or serialized treasury scan (not
+a global RPC rate limit); failed recurring observations back off up to 300
 seconds (90, 180, and 300 seconds for treasury scans) without a sibling event
 shortening the cooldown.
 
@@ -603,12 +632,13 @@ shortening the cooldown.
 | Serving startup (Tor waits on 5s SOCKS check first) | One finite Base pass over eligible managed wallets and active funding recipients; one background ZEC scan when SDK is available | Captured pass finishes; creates no idle recurring watcher |
 | New initial-funding preparation | One scalar Base check in the credit lane before SDK input selection, reusing a recent check for that wallet | The quoted operation reuses its check while it waits for Ironwood. Positive credit consumes the claim, and an advisory RPC error lets preparation proceed. |
 | Unfilled enabled reserve claim waiting for ZEC | Shared ZEC scans (60s after completion; 90s, 180s, and 300s backoff) | Stops when no enabled claim can advance. Rejected quote authentication pauses the unsigned claim's scans while quote retries continue |
-| Accepted initial funding awaiting Base credit | Shared scalar Base recipient check (60s completion floor). The group balance observer checks accepted recipients when the funding worker stops. It also checks archived deliveries and swaps with bound `SUCCESS` while the worker runs. | First positive credit permanently finishes the credit check |
+| Accepted initial funding awaiting Base credit | Shared scalar Base recipient check (60s floor); group balance observer checks accepted recipients when funding stops and checks archived or `SUCCESS` deliveries while running | First positive credit permanently finishes the credit check |
+| Released reserve with credit recorded before release | Group balance observer checks retained wallet for current and archived deliveries (60s floor) | Bound `SUCCESS` with positive advisory balance stops checks; unresolved attempts keep their own checks (never proves a second delivery or permits retirement) |
 | Queued refresh after a recognized signed insufficient-funds `402` | Coalesced asynchronous scalar Base refresh per wallet (60s floor) | Success (including zero) finishes the request; errors retain follow-up |
-| `READY` reserves in a group with no healthy payer or refill vacancy | Wallet-scoped finalized and latest Base balance checks (60s completion floor with error backoff); keeps the saved advisory estimate at `latest` while awaiting finality | A healthy `ACTIVE` payer, a `READY` payer with a usable signer, a positive estimate, and compatible positive finalized evidence, or a refill vacancy ends demand |
+| `READY` reserves in a group with no healthy payer or refill vacancy | Wallet-scoped finalized and latest Base balance checks (60s floor with error backoff); keeps saved estimate at `latest` while awaiting finality | Ends on a healthy `ACTIVE` payer, a `READY` payer with a valid signer, positive estimate, and positive finalized evidence, or a refill vacancy |
 | Eligible `RETAINED` retirement | Candidate-scoped canonical authorization pages and dual balance proof (60s floor with error backoff) | Retirement or verified `latest` above tolerance finishes demand; unresolved obligations defer checks |
 | Validated pending source transaction or stale expiry proof on an eligible funding attempt | Shared 60s ZEC scans; source checks on `poll_seconds` with jitter | Bound NEAR `SUCCESS`, canonical confirmation, or verified finite expiry closes source work |
-| Unresolved managed source with a saved confirmation | Completed ZEC scans recheck the original. The treasury requests one shared scan at `swap_timeout_seconds` from first broadcast request if it would otherwise be idle. | A scan whose starting tip is acquired at or after the threshold completes the aged check for that operation. If a reorg removes confirmation, the treasury restores pending input ownership or records buried signed expiry. |
+| Unresolved managed source with a saved confirmation | Completed ZEC scans recheck the original; one shared scan runs at `swap_timeout_seconds` from first broadcast if otherwise idle | Completes when a scan's starting tip reaches the threshold; reorg loss of confirmation restores pending input ownership or records buried expiry |
 | Submitted swap awaiting NEAR outcome (including archived) | Independent per-operation NEAR status (`poll_seconds` with jitter; 60-300s error backoff) | `SUCCESS` stops; current `FAILED` keeps polling; current `REFUNDED` stops after confirmed receiver receipt. An archived `FAILED` swap resumes polling if Zcash confirms the source that was superseded on expiry |
 | Managed `FAILED` or `REFUNDED` with an eligible refund receiver and a source that can still settle or has confirmed | Shared 60s ZEC scans for current sources and confirmed sources that gate an undisclosed replacement | A confirmed Ironwood receipt, verified expiry, or operator reserve release stops that operation's scan demand |
 | Disclosed native ZEC receive request | Shared 60s ZEC scans (no NEAR status calls) | Confirmed Ironwood receipts reaching the requested amount stop scans |
@@ -638,9 +668,9 @@ invariants:
   parse it, or match it to the saved address, no authorization is journaled
   for that wallet. For unrestricted `GET`, `HEAD`, and x402 `POST`, the
   client tries another eligible wallet from the captured inventory with a
-  fresh challenge on that wallet's transport. Manual headers and direct calls
-  with a bound payer keep their original payer. The client preserves the
-  damaged wallet and its existing liabilities.
+  fresh challenge on that wallet's transport. Calls with nonempty manual
+  headers keep their original payer. The client preserves the damaged
+  wallet and its existing liabilities.
 - **Narrow insufficient-funds fallback:** After signed dispatch, only the
   [pinned x402 insufficient-funds encodings](../tests/fixtures/x402/insufficient-funds.json)
   on a signed `402` earn another wallet attempt (`PAYMENT-REQUIRED` with exact

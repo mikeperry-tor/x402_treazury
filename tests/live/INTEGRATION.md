@@ -70,20 +70,30 @@ target/release/examples/live_integration authorize-registry \
   runs) charge each potentially payable API authorization atomically before
   admission commits; wallet funding is bounded separately by reviewed job
   counts, reserve sizes, and spendable ZEC.
+- Check the [listener, wallet, and budget requirements](INTEGRATION_REFERENCE.md#execution-and-existing-pool-adoption)
+  before preparation. Reserve at least the managed wallet's per-payment
+  cap for each paid case.
 - Existing charges and liabilities cannot be erased by reauthorizing. See
   [authorization details](INTEGRATION_REFERENCE.md#registry-authorization-and-preparation).
 
 ## 3. Prepare complete catalogs
+
+Use a fresh `run_id` for each preparation. Keep registered evidence at its
+original path, including completed private ledgers. If an abandoned local
+directory was never registered, move it aside with a `.old` suffix. See
+[registry schema and historical archives](INTEGRATION_REFERENCE.md#registry-schema-and-historical-archives)
+for older formats.
 
 ```sh
 target/release/examples/live_integration prepare \
   --state-dir /private/treasury/state --manifest /private/run.toml
 ```
 
-Preparation launches an owned Tor process under macOS `sandbox-exec`, freezes
-complete catalogs, and validates every case (execution later launches a fresh
-owned Tor process reusing the same persistent state, with separate control
-evidence; see [owned-Tor qualification](INTEGRATION_REFERENCE.md#owned-tor-qualification)).
+Preparation launches an owned Tor process and confines the catalog inspector
+with macOS `sandbox-exec`. It freezes complete catalogs and validates every
+case. Execution launches a fresh Tor process with the same persistent state
+and separate control evidence. See
+[owned-Tor qualification](INTEGRATION_REFERENCE.md#owned-tor-qualification).
 
 - Preparation continues loading sibling catalogs after a failure and saves
   stage diagnostics while refusing to publish a partial runnable inventory.
@@ -106,16 +116,16 @@ target/release/examples/live_integration report \
 
 - **Exit codes:** `0` = qualified success, `2` = completed failures, `3` =
   incomplete work, `4` = safety, configuration, or process-evidence error.
-- **Execution safety:** Each batch reserves atomically before dispatch.
-  Independent provider phases continue after normal provider failures, while
-  unknown payment outcomes or missing safety evidence stop dependent work and
-  retain charges. Let graceful drain finish and never replay a reserved,
-  uncertain, or completed case.
+- **Execution safety:** Let the runner drain accepted calls after cancellation.
+  Never replay a reserved, uncertain, or completed case. Check the
+  [prerequisites and deadlines](INTEGRATION_REFERENCE.md#execution-and-existing-pool-adoption)
+  if the runner skips a dependent phase.
 - **Payment verification:** Canonical `EXPIRED_UNUSED` and `NOT_SIGNED` stop
   observation with a warning (an MCP success without verified debit cannot pass
   as paid). When a managed call traverses multiple wallets after a structured
-  insufficient-funds `402`, every signed attempt consumes the case permit and
-  retains its own receipt and debit proof.
+  insufficient-funds `402`, each admitted attempt counts against the
+  case permit. Check each attempt for a verified debit or canonical
+  evidence that it expired unused.
 - **Reports:** JSON retains private details; Markdown is sanitized. Neither
   overwrites existing files; omit `--run` to report all runs. Add
   `--eligibility` to inspect windows and run readiness without launching
@@ -146,6 +156,10 @@ variable is unset.
 - [Shielded-refund evidence](INTEGRATION_REFERENCE.md#shielded-refund-evidence-and-qualification):
   inspect retained evidence and `wallet notes` before authorizing any scan or
   controlled refund experiment.
+- [Offline settlement recovery](INTEGRATION_REFERENCE.md#offline-settlement-recovery):
+  after interrupted execution, stop the application and reconcile the
+  original run against local wallet state before preparing new work, then
+  check the report again for pending payments.
 - [Offline Tor re-audit and receipt recovery](INTEGRATION_REFERENCE.md#offline-tor-re-audit):
   re-verify Tor logs or recover missing Base debit proofs without paid calls.
 - [Keyless outage](INTEGRATION_REFERENCE.md#owned-tor-qualification) and

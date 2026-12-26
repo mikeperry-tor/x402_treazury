@@ -222,7 +222,8 @@ index.
 - **Pricing separation:** Declare `[pricing]` (`source = "catalog"` preferred,
   or an explicit HTTPS URL) when the catalog uses a supported format, setting
   `unit = "call"` and `usd_as_usdc = true` only after checking the vendor's
-  billing contract. Add independent `pricing_description` notes for
+  billing contract. Set `key` within the table for nonstandard metadata.
+  Add independent `pricing_description` notes for
   vendor terms the configured source cannot express. MCP descriptions show
   published terms, configured notes, and samples for individual requests.
   Leave dynamic, credit, and metered prices display-only. See

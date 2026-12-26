@@ -67,10 +67,14 @@ A complete plan must:
 
 Run an independent design review before substantive implementation per
 [review.md](review.md#scope-isolation-and-briefs). Resolve material findings
-before building on those decisions; when findings cause substantive plan
-changes, commit the revised plan and run a fresh design review on the revision
-before starting implementation (subject to the
+before building on those decisions; re-run pre-implementation design review
+only when revisions change slice architecture, trust-boundary ownership, or
+financial, network, or security invariants (subject to the
 [3-review-round escalation limit](review.md#convergence-limits-and-combined-diff-exceptions)).
+Localized factual or compatibility corrections to an already-reviewed plan
+(such as pinned SDK fields, existing index or tombstone preservation, concrete
+test filters, or tighter test bounds) do not require another pre-implementation
+design-review cycle; verify them during phase implementation review.
 
 ## Agent handoff and progress updates
 
@@ -130,17 +134,14 @@ diaries, create noisy commit churn, or conflict during boundary squashes:
   reviewers receive the current boundary's provisional commits, unsquashed
   fixups, and prior findings via the reviewer brief and Git history.
 - **Keep raw evidence and private ledgers out of Git:** Store verbose test
-  logs, generated reports, diagnostic outputs, and private financial ledgers in
-  ignored local directories (such as `target/`) or private external storage,
-  and record only a brief outcome summary and local path in the checkpoint row.
-  Plan commits may include small redacted supporting fixtures and documentation
-  corrections (stripping credentials, private keys, and unredacted upstream
-  error prose per
-  [AGENTS.md](../../AGENTS.md#logging-diagnostics-and-output-limits)).
-  If a plan cites a live external provider, Base RPC, or NEAR Intents
-  observation without a committed fixture yet, date the observation and state
-  when its fixture will be added (reviewers treat it as unverified until
-  captured). Unavailable checks count as missing coverage, never passes.
+  logs, generated reports, and private financial ledgers in ignored local
+  directories (such as `target/`) or private external storage, recording only a
+  brief summary and local path in the checkpoint row. Plan commits may include
+  small redacted fixtures and doc corrections (following
+  [AGENTS.md](../../AGENTS.md#logging-diagnostics-and-output-limits)). Date any
+  live external observation that lacks a committed fixture yet (reviewers treat
+  it as unverified until captured), and treat unavailable checks as missing
+  coverage rather than passes.
 - **Keep plan history accurate until cleanup:**
   - Later edits to reviewed work invalidate prior review evidence; reopen
     matching checkpoint rows and revalidate invalidated checks.
@@ -152,19 +153,14 @@ diaries, create noisy commit churn, or conflict during boundary squashes:
   - Update maintained guides alongside the implementation they describe; plan
     notes never replace maintained documentation.
 - **Batch checkpoint commits around integration boundaries:** Never include
-  checkpoint updates in `--fixup` commits, and avoid recording provisional
-  phase SHAs in later phase commits before a boundary squash (autosquash
-  rewrites those SHAs and can conflict on `docs/plans/*.md`). Record the final
-  squashed phase SHAs and boundary review outcome **after** the boundary squash
-  completes -- either in the first phase commit of the next group or in a
-  standalone checkpoint commit after the final boundary. When pausing
-  mid-boundary or handing off before a squash, record the provisional reviewed
-  SHAs, fixup SHAs, validation evidence, and prior dispositions in a standalone
-  checkpoint commit so the next agent inherits committed progress, then refresh
-  rewritten SHAs in place after the boundary squash. Keep distinct
-  plan-creation, pause or handoff checkpoint, and cleanup commits intact on the
-  branch (never squash away plan commits) so Git history preserves the plan and
-  review record.
+  checkpoint updates in `--fixup` commits or record provisional SHAs in later
+  phase commits before a boundary squash (autosquash rewrites SHAs and can
+  conflict on `docs/plans/*.md`). Record final squashed SHAs and boundary
+  review outcomes after the squash (in the next group's first phase commit or a
+  standalone checkpoint commit); when pausing mid-boundary, record provisional
+  SHAs and dispositions in a standalone checkpoint commit and refresh them
+  after squashing. Keep plan-creation, pause, and cleanup commits intact rather
+  than squashing them away.
 
 ### Planned pauses and multi-stage transitions
 
@@ -237,12 +233,13 @@ deleting the plan unless the
 applies:
 
 1. Have a fresh independent reviewer inspect the **net combined diff from the
-   starting baseline (`git diff <base>..HEAD`) as one unit**, along with the
-   summary of prior findings across phases, verifying the plan's acceptance
-   criteria, unchanged boundaries, prior findings for pattern sweeping across
-   the branch, complexity discipline for substantive Rust changes, and
-   maintained guides for factual accuracy, consistency with dependent plans,
-   and [writing style](../writing-style.md) compliance.
+   starting baseline (`git diff <base>..HEAD`) as one unit**, including prior
+   findings and the cross-branch standalone `fix` sweep defined in
+   [review.md](review.md#integration-boundaries-and-simplification). Verify
+   acceptance criteria, unchanged boundaries, complexity discipline for
+   substantive Rust changes, and maintained guides for factual accuracy,
+   consistency with dependent plans, and
+   [writing style](../writing-style.md) compliance.
 2. Evaluate findings and documentation issues against authorized scope and
    preserved financial, network, and state-compatibility invariants.
 3. Resolve material defects (and at most one optional late-stage

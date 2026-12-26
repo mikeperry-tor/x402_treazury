@@ -12,13 +12,9 @@ bounds.
 
 ## Network policy and client pooling
 
-- **Policy resolution:** Commands use the deployment's `[network]` table unless
-  `--network-config FILE` replaces it whole (omitted fields take network
-  defaults). If `--network-config` also contains `[relay_fallback]`, it
-  replaces the deployment's relay table; otherwise the deployment's relay table
-  is preserved. Standalone provider, wallet, and diagnostic commands accept
-  `--network-config` without loading relay providers. Supervised qualification
-  rejects `--network-config` and requires policy inside its pinned deployment.
+- **Policy resolution:** See [configuration file roles](configuration.md#configuration-file-roles)
+  for network and relay overrides and [wallet commands](wallet-cli.md#one-configuration-for-wallet-commands)
+  for local and online behavior.
 - **Base RPC privacy in direct mode:** Direct Base RPC reads expose your public
   IP alongside queried wallet addresses, so direct serving logs a warning. Tor
   mode suppresses that warning (RPC providers still see queried wallet
@@ -29,12 +25,14 @@ bounds.
   no `User-Agent` header and disable HTTP redirects.
 - **HTTP and gRPC transport caches (`HttpTransport` and `GrpcIndexer`):** Each
   `NetworkContext` keeps separate 256-entry LRU caches for outbound HTTP and
-  gRPC clients, keyed by `SelectionPolicy` (`Legacy` vs. `Participating`),
-  protocol flags (`allow_http1`, `allow_tls12`), public-destination
-  enforcement, Tokio runtime, canonical identity, origin, and exact
-  read-inactivity timeout. The mutex guards only lookup and winner publication,
-  never client construction. Eviction drops only cache ownership; active
-  handles finish in-flight work.
+  gRPC clients. HTTP cache keys include selection policy (`Fixed` or
+  `Participating`), protocol flags (`allow_http1`, `allow_tls12`),
+  public-destination enforcement, Tokio runtime, canonical identity, origin,
+  and exact read-inactivity timeout: fixed requests keep the deterministic
+  owner scope for one attempt, while paid clients use participating transports
+  for unsigned and relay requests. Lookup and winner publication hold the cache
+  mutex only briefly (client construction runs outside the lock), and evicted
+  entries finish in-flight work before dropping.
 - **Participating Tor scope retries:** In Tor mode, `http_participating` misses
   and `http_candidate` retries derive fresh owner-bound `tor-scope` isolation
   credentials (`IsolationId::fresh_scope`) with separate connection pools.
@@ -86,8 +84,9 @@ and unsigned API `GET`, `HEAD`, and eligible x402 `POST`:
   failures, connection resets, TLS failures (keeping certificate, hostname, and
   protocol checks enabled), read and connect timeouts, and HTTP `400`, `403`,
   `408`, `429`, `500`, `502`, `503`, and `504`. Valid `Retry-After` on `429`
-  and `503` delays before the next attempt or relay handoff (unrepresentably
-  long delays remain pending and cancellable rather than firing immediately).
+  and `503` delays before the next attempt or relay handoff (long delays remain
+  pending and cancel cleanly on graceful server shutdown rather than blocking
+  drain or triggering a paid relay fallback).
 - **Terminal (never retried on another scope):** Proven local SOCKS connection
   refusal (preserved across the vendored reqwest SOCKS boundary), SOCKS auth
   rejection, HTTP parse, construction, and redirect errors, other `5xx` (such
@@ -125,18 +124,33 @@ followed by ordered paid relay fallback (`[relay_fallback.relays]` `GET`,
     misrouting, custom rate-limit locks, and bot-challenge precondition gates.
   - Local policy, destination, and size errors, unsolicited `206` on complete
     catalogs, and non-blocking `4xx` responses (such as `402`, `404`, `410`,
-    and `422`) are terminal and never pay a relay. Complete non-catalog content
-    (such as an HTML challenge returned with `200`, `302`, or `307`) still
-    falls back for static catalogs. Built-in directory reads require
+    and `422`) are terminal and never pay a relay. A transport failure while
+    reading an unsigned API challenge can still use remaining Tor attempts,
+    though an interrupted final origin `402` body never triggers paid fallback.
+    A catalog exceeding the
+    [structural limits](architecture.md#openapi-schema-projection-and-structural-safety)
+    stops at the origin or current relay (prior signed attempts may still
+    charge), whereas complete non-catalog content (such as an HTML challenge
+    with `200`, `302`, or `307`) falls back for static catalogs and built-in
+    directory reads require
     [complete results](agent-sources.md#external-directory-matching).
-- **Traversal and liability:** Each listed relay runs at most once using its
-  own `relay_format` (`curl`, `agproxy`, `horizonpulse`, `readfetch`) and
-  unsigned Tor retry count, with recursive fallback disabled. Adapters skip
-  requests whose headers or body they cannot preserve before paying. A relay
-  service error, relay `402`, or malformed envelope advances to the next
-  provider while preserving possible charges; a decoded **target** `402` is
-  terminal and never signed. Any prior signed target attempt suppresses API
-  relay fallback.
+- **Traversal order and adapter skipping:** Each listed relay runs at most
+  once using its own `relay_format` (`curl`, `agproxy`, `horizonpulse`,
+  `readfetch`) and unsigned Tor retry count, with recursive fallback disabled.
+  Adapters skip requests whose headers or body they cannot preserve before
+  paying; if no adapter can represent the request, the final origin response
+  still supplies its status and recognized error category. A destination
+  policy rejection prevents a catalog refresh even when the origin returned a
+  removal status.
+- **Advancing relays and payment liability:** A relay service HTTP error
+  (including a final `402`), an eligible transport failure (including an
+  interrupted relay response body after headers arrive), or a malformed
+  envelope advances to the next entry without authorizing a target retry. A
+  local payment refusal stops traversal, including when no eligible managed
+  wallet remains, and receiving a challenge never overrides that refusal. Each
+  entry receives its own challenge while prior authorizations remain
+  potentially chargeable; a decoded **target** `402` is terminal and never
+  signed, and any prior signed target attempt suppresses API relay fallback.
 - **Locking and concurrency:** Static relay requests serialize per relay
   provider across wallets while holding shared cache and gate locks only
   briefly (never across I/O or waits). Tor catalog and relay requests count
@@ -146,7 +160,9 @@ followed by ordered paid relay fallback (`[relay_fallback.relays]` `GET`,
   possible-payment context; `WARN` reports the final exhausted or stopped relay
   using `failure_location` (distinguishing relay service, reported target
   response, target delivery, validation, and local policy) without URLs or
-  upstream prose.
+  upstream prose, keeping provider and reported target statuses separate. A
+  payment warning signals that a signed authorization may still charge, and a
+  write can have side effects even without a payment.
 - **Trust boundary:** All relay connections use `src/network.rs` (Tor never
   falls back to direct). Relays see target URLs, forwarded headers, and
   plaintext responses and may follow redirects remotely. Final URLs and Curl
@@ -298,7 +314,7 @@ pool key:
   weakening certificate, hostname, redirect, or proxy rules. Generic dynamic
   imports and `raw_call` always use the strict defaults; curated dynamic
   imports preserve their bundled flags.
-- **Private trust roots:** `[network].trusted_ca_files` (or embedder
+- **Private trust roots:** `[network].trusted_ca_files` (or internal
   `NetworkContext::with_trusted_roots`) extends both platform HTTP and gRPC
   web-PKI trust stores immutably at startup, including through Tor and
   `catalog warm --direct`. Missing or invalid PEM files fail startup without

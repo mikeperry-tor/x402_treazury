@@ -68,14 +68,14 @@ new candidate so stale proposals never linger.
   never form a baseline.
 - **Raw and compiled diffs:** Packets contain recursive JSON diffs (ignoring
   only object key order), atomic array diffs, exact text and hash diffs for
-  non-JSON files, and production catalog projections. The comparison uses the
-  same operation projection for pricing coverage, unoverridden tools, and
-  effective tools. Incomplete catalogs report a compiler error in both tool
-  views. The diagnostic inventory lists operation omissions and available
-  targets. The comparison reports
-  malformed override tables even if the catalog cannot compile. Parameter
-  diagnostics include the target and the selected path when legacy spellings
-  overlap.
+  non-JSON files, and production catalog projections; if either provider TOML
+  contains a rejected pricing URL, those files compare by hash only without
+  printing the rejected URL while the archive retains exact inputs.
+  - The comparison shares one operation projection across pricing coverage,
+    unoverridden tools, and effective tools, reporting compiler errors in both
+    tool views, malformed override tables even when compilation fails,
+    operation omissions and available targets, and both target and selected
+    paths when legacy parameter spellings overlap.
 - **Runtime vs. upstream drift:** `previous_runtime` and `runtime_changes`
   track local TOML, guidance, and asset changes separately from
   `previous_upstream` and `tool_changes`. Local edits alone report
@@ -90,7 +90,7 @@ always govern payment. See
 
 ### Pricing capture
 
-- Freezes `[pricing]` and `pricing_key` from provider TOML and captures
+- Freezes `[pricing]` from provider TOML and captures
   configured external `[pricing] source` URLs plus `purpose = "pricing"` entries
   from `tools/providers/evidence.toml` as separate advisory reads.
 - Pricing capture failures never block schema candidates or alter schema
@@ -98,6 +98,9 @@ always govern payment. See
   while recording unavailable capture evidence (do not rewrite working TOML for
   that). No paid calls are made, and offline capture marks pricing not
   attempted.
+- Replay requires the pricing-reads array even when empty; archive local
+  capture directories from older builds under unused private names before
+  recapturing.
 
 ### Pricing in packets
 

@@ -17,7 +17,8 @@ operational utilities. Run Make from the repository root (or via
   rustup installation, add them with `rustup component add rustfmt clippy`.
 - **Python:** Not needed for the application or `make test`. Full `make check`,
   `make check-static`, `make check-clippy`, `make check-compat`,
-  `make check-default-remaining`, and complexity scripts require Python 3.11+
+  `make check-default-remaining`, `make check-proving`, `make check-lifecycle`,
+  `make check-codec`, and complexity scripts require Python 3.11+
   (override via `make check PYTHON=python3.13`).
 - **Serial execution:** Targets serialize within one Make invocation even under
   `make -j` because CLI fixtures share `target/debug/x402_treazury`. Coordinate
@@ -49,7 +50,7 @@ operational utilities. Run Make from the repository root (or via
 | `make check-default-remaining` | Metadata-derived complement after still-valid `check-compat` (requires Python 3.11+) |
 | `make coverage` | Default coverage reports (HTML, JSON, text, LCOV) under `target/coverage` |
 | `make coverage-condition` | Pinned condition-only default analysis under `target/coverage-condition` |
-| `make coverage-condition-financial` | Sequential proving, lifecycle, and codec condition supplement |
+| `make coverage-condition-financial` | Sequential proving, balances, fees, notes, outputs, lifecycle, and codec condition supplement |
 | `make coverage-branch` | Nightly branch coverage under `target/coverage-branch` |
 | `make coverage-proving` | Synthetic proving test coverage under `target/coverage-proving` |
 | `make coverage-consensus TEST=NAME` | Single consensus test coverage under `target/coverage-consensus-NAME` |
@@ -98,13 +99,24 @@ Select checks using [validation by change](../docs/testing.md#selecting-validati
 stage even under `make -k`, and always execute when invoked (no cached pass
 state).
 
-- **Combined `make check` flow:** Runs static, tooling, complexity, and
-  provenance checks; `check-clippy`; `check-compat`; `check-default-remaining`
-  (deriving remaining targets from locked Cargo metadata so the four compat
-  targets run once); and then `zcash-testutils` proving (1 thread), lifecycle
-  (`TEST_THREADS`, default 8), and codec (1 thread) with
-  `CARGO_PROFILE_TEST_OPT_LEVEL=2` reusing the shared `target/debug`
-  dependencies.
+- **Combined `make check` flow:** Runs `check-static`, `check-clippy`,
+  `check-compat`, `check-default-remaining` (deriving remaining targets from
+  locked Cargo metadata so the four compat targets run once), and the
+  `zcash-testutils` stages (`check-proving`, `check-lifecycle`, and
+  `check-codec`) with `CARGO_PROFILE_TEST_OPT_LEVEL=2` reusing shared
+  `target/debug` dependencies. See
+  [default development checks](../docs/testing.md#default-development-checks)
+  for the stage selection and thread rules.
+- **Treasury CI experiment:** With `TREASURY_CI_INCREMENTAL=1`, the test
+  runner clears Cargo's global `CI` and `CARGO_INCREMENTAL` overrides for
+  the test command so Cargo passes `CI=true` to its children and enables
+  incremental compilation only for the application package (the separate
+  `protoc` build keeps its original settings). See
+  [GitHub Actions and coverage](../docs/testing.md#github-actions-and-coverage).
+- **Nonempty filtered-test guard (`scripts/require_passed.py`):** Streams a
+  filtered treasury test invocation and fails if zero tests pass (including
+  empty or ignored-only selections); `scripts/diagnose-treasury-sync.py` uses
+  the same summary check.
 - **CI stage wrapper (`scripts/ci-stage.sh CHECK_STAGE`):** Runs one of the
   seven stages, streams combined output, writes logs, elapsed seconds, and exit
   status to `target/ci-checks/`, and appends to `GITHUB_STEP_SUMMARY` when set.
@@ -176,12 +188,10 @@ cargo clippy --locked -p treazury-complexity --target-dir target --all-targets -
   `make test CARGO_ARGS='--test crypto_vectors'`. Normal tests use committed
   vectors without `uv`.
 - **OpenAPI fixtures:** `make run CARGO_ARGS='--example snapshot_spec -- SOURCE OUTPUT'`.
-- **Tor and startup measurement:** `scripts/qualify_tor.py` (macOS live-Tor
+- **Tor qualification:** `scripts/qualify_tor.py` (macOS live-Tor
   observation; tests via
   `python3 -m unittest discover -s scripts/tests -p test_tor_qualification.py`;
-  see [tests/TOR.md](../tests/TOR.md)) and `scripts/measure_startup_tor.py`
-  (unsigned startup timing and peak RSS; see
-  [tests/STARTUP.md](../tests/STARTUP.md)).
+  see [tests/TOR.md](../tests/TOR.md)).
 
 ## Vendor source verification
 

@@ -41,8 +41,12 @@ Authority boundaries:
   or persistence.
 - **Endpoint isolation:** Dynamic registrations belong only to the listener
   that created them and cannot modify configured sources, wallet settings, or
-  spending limits. Persistent listeners must each use a distinct
-  `source_registry_file`; sharing one file across listeners is rejected.
+  spending limits. Each persistent listener must use a distinct
+  `source_registry_file`: deployment validation and registry commands reject
+  dangling symlinks and collisions with other listeners, sidecars, deployment
+  or provider files, local specs, trusted CA files, and treasury paths. On
+  case-insensitive volumes, give each listener its own directory so path
+  checks do not miss alternate spellings of files that do not yet exist.
 - **No wallet allocation or funding:** Listing, searching, probing, and
   registering APIs never create wallet pools or trigger funding. Registered
   APIs share the listener's explicit wallet and its `max_api_payment_usdc` cap.
@@ -177,27 +181,21 @@ shared query limit is 400 characters.
   `prefer=balanced` and `require_verified=false`, filtering by minimum service
   price. Directory data from `x402-list.com` carries a CC BY 4.0 attribution
   requirement.
-- **Agents Trust (`agents-trust`):** Queries `/recommend` for Base API offers
-  with compact results. Requires a query of up to 300 characters containing at
-  least two letters or digits. An Agents Trust-only listener rejects missing
-  or invalid queries before dispatch. In a mixed search that passes shared
-  input validation, an Agents Trust query error affects only its own entry.
-  In a search across multiple directories, the Agents Trust request caps
-  `limit` at five. `max_price_usd`
-  filters recommended offers. A recommendation normally costs 0.01 USDC
-  separately, under the listener's payment cap. A paid answer can arrive
-  before settlement. See the
+- **Agents Trust (`agents-trust`):** Queries `/recommend` for compact Base API
+  offers using a query of up to 300 characters containing at least two letters
+  or digits, filtering by `max_price_usd`. An Agents Trust-only listener
+  rejects invalid queries before dispatch, whereas a mixed search limits the
+  error to the `agents-trust` entry and caps its request `limit` at 5. Each
+  recommendation normally costs 0.01 USDC under the listener's payment cap and
+  can arrive before settlement; see the
   [Agents Trust receipt caveat](../providers/CAVEATS.md#agents-trusttoml--agents-trust).
 
 Responses return a map keyed by directory name (`coinbase`, `coinbase_curated`,
-`x402-list`, `agents-trust`). Each successful entry contains the full upstream
-JSON object. A direct or relayed HTTP `206` or successful response with
-`Content-Range` returns `local_error` with any possible charge preserved.
-Other directories can still return results.
-Relay and attribution advisories sit outside individual directory objects.
-Failed directory entries report `local_error` with `payment_may_have_occurred`.
-The tool returns each directory's response directly and leaves any follow-up
-search to the caller.
+`x402-list`, `agents-trust`), with relay and attribution advisories outside
+individual directory entries. Each successful entry contains the full upstream
+JSON object, while failed entries (including direct or relayed HTTP `206` or
+`Content-Range` responses) report `local_error` and preserve
+`payment_may_have_occurred` without hiding sibling directory results.
 
 ### Registration matching and naming
 
@@ -228,6 +226,10 @@ search to the caller.
   `provider_id` or `spec_url` returns the existing registration without
   refreshing it. Concurrent registrations on the same endpoint share one import
   slot and publish complete snapshots atomically.
+- **Restore conflicts:** Conflicting saved identities, names, or visible tools
+  disable all conflicting registrations on that listener while other
+  registrations remain available. Disabled registrations still count toward the
+  registry document limit.
 - Registered providers use bundled descriptions and instructions as authored.
 
 ## Manual raw headers
@@ -257,6 +259,9 @@ Rules for caller-supplied `headers`:
   body-driven POST retries and recover only from pre-dispatch TLS
   connection-establishment failures; see
   [unsigned x402 retries](architecture.md#unsigned-x402-requests-and-post-retries).
+- **JSON arguments:** Both MCP transports validate requests under the
+  [strict JSON decoding](architecture.md#strict-json-decoding) rules before
+  dispatch, including headers and nested bodies.
 - **No automatic idempotency:** Unlike generated OpenAPI tools, `raw_call` does
   not synthesize or remember `Idempotency-Key` headers; the caller owns any
   idempotency header it passes.
@@ -283,16 +288,18 @@ centralized factory in `src/network.rs`:
   reject undeclared cross-origin routes and cross-origin help URLs. Bundled
   imports keep their reviewed help origin and declared `operation_url_extension`
   public HTTPS targets.
-- **Byte, schema, and registry limits:** Management tool requests cap at 64 KiB.
-  Specs use `max_spec_bytes` (32 MiB) and `document_complexity_limit` (depth 64,
-  500,000 nodes, 64 MiB traversal work); dynamic catalogs also cap at 10,000
-  operations, 256 KiB per generated tool schema, 64 bytes per source name, and
-  512 bytes per tool name, and reject external, unresolved, or cyclic `$ref`s
-  and per-path or per-operation server overrides. Accepted live dynamic
-  documents cap at 128 MiB in memory, and serialized SQLite registries cap at
-  256 MiB. Usage documents use `max_help_bytes` (4 MiB) and API responses use
-  `max_response_bytes` (16 MiB); bundled imports keep their configured provider
-  limits.
+- **Byte, schema, and registry limits:** Management tool requests cap at 64 KiB,
+  specs use `max_spec_bytes` (32 MiB) and `document_complexity_limit` (depth 64,
+  500,000 nodes, 64 MiB traversal work), usage documents use `max_help_bytes`
+  (4 MiB), and API responses use `max_response_bytes` (16 MiB); bundled imports
+  keep their configured provider limits.
+  - Dynamic catalogs also cap at 10,000 operations, 256 KiB per generated tool
+    schema, 64 bytes per source name, and 512 bytes per tool name, rejecting
+    external, unresolved, or cyclic `$ref`s and per-path or per-operation server
+    overrides. Accepted live dynamic documents cap at 128 MiB per listener in
+    memory (never blocking `sources remove`), and each serialized registry
+    snapshot caps at 256 MiB of UTF-8 JSON (excluding SQLite pages and recovery
+    journals).
 - **Timeouts:** Bundled imports preserve the provider's `read_timeout_seconds`
   (falling back to `[network].read_timeout_seconds`, 60 seconds). Generic
   imports, `raw_call`, and `documentation_url` reads inherit
@@ -309,13 +316,22 @@ key is needed). Each record stores the owning listener name, source UUID,
 revision, readable name, canonical `provider_id` or `spec_url`, accepted schema
 bytes, and (for bundled imports) the accepted provider configuration.
 
-On startup, a listener restores its persisted registrations only when at least
-one of `provider_management_local` or `provider_management_remote` is enabled.
-Restored sources rebuild from their saved bytes and settings without network
-fetches. Listener [tool filters](configuration.md#source-selection-and-tool-filters)
-apply to the rebuilt inventory under the registration's `dyn_<name>__` prefix.
-Records belonging to a different listener name fail restoration
-without modifying the database.
+Registration results and inspection show a bundled schema reference only
+when the registration is enabled and the saved reference matches the public
+provider catalog. Both outputs omit references that differ from the catalog.
+
+On startup, only listeners with `provider_management_local` or
+`provider_management_remote` enabled open, lock, or restore
+`source_registry_file` (raw-only and management-disabled listeners never open
+or fail startup on it). Restored sources rebuild offline from saved bytes and
+settings under the listener's
+[tool filters](configuration.md#source-selection-and-tool-filters) and
+`dyn_<name>__` prefix. Snapshots follow the
+[strict JSON decoding](architecture.md#strict-json-decoding) contract: wrong
+listener ownership, ambiguous JSON, or an active bundled source carrying
+generic selectors or a separate specification URL blocks startup, refresh, and
+removal while leaving the database and journals intact (inspection marks that
+source `saved_record_invalid`).
 
 Operator CLI commands (stop `serve` before running `refresh` or `remove`):
 
@@ -326,20 +342,81 @@ x402_treazury sources remove --server toolbox --source NAME --config deployment.
 ```
 
 - `sources inspect`: works while `serve` is running (even when both management
-  flags are disabled) and lists persisted registrations, visible tool counts,
-  enabled status, and any load error without unlocking wallets. An invalid saved
-  catalog reports `tools: null` and `tools_error: "saved_catalog_invalid"`
-  without hiding sibling sources.
+  flags are disabled) without unlocking wallets, listing saved tools before
+  listener filtering alongside `disabled` and `removed` flags (and displaying
+  saved revision `0` even though startup rejects it). Endpoint-ownership,
+  reserved-name, selector, and catalog validation failures report `tools: null`
+  and `tools_error: "saved_catalog_invalid"` without hiding sibling sources,
+  and undecodable records report `saved_record_invalid` with their UUID when
+  available.
 - `sources refresh`: requires at least one of `provider_management_local` or
-  `provider_management_remote` to be enabled on the target listener, re-fetches
-  a generic spec (or adopts the current bundled provider settings and schema
-  together), and saves the updated bytes. External pricing enrichment runs on
-  the next load rather than during offline refresh.
-- `sources remove`: works even when both management flags are disabled, revoking
-  one persisted registration (or every registration on that listener with
-  `--all`) while leaving financial records and wallet history intact. For both
-  `refresh` and `remove`, `--source` matches an exact saved UUID first and then
-  an exact name among non-removed records (ambiguous names fail).
+  `provider_management_remote` to be enabled on the target listener. It
+  rejects saved scope outside that listener, invalid saved source names, and
+  names reserved by static sources on that listener before fetching documents
+  or loading a payer. It then fetches a generic spec or adopts the current
+  bundled settings and schema together, and saves the updated bytes.
+  External pricing enrichment runs on the next load.
+- `sources remove`: works even when both management flags are disabled (and is
+  never blocked by the 128 MiB live-document cap), revoking one persisted
+  registration (or every registration on that listener with `--all`) while
+  leaving financial records and wallet history intact. For both `refresh` and
+  `remove`, `--source` matches an exact saved UUID first and then an exact name
+  among non-removed records (ambiguous names fail).
+
+### Pre-release registry migration
+
+Version 1 stores accepted provider settings with fixed defaults, whereas
+earlier builds wrote runtime configuration and extra candidate fields.
+
+- **Automatic upgrade and compatibility checks:** Valid registries from prior
+  builds upgrade automatically on load: the decoder tolerates legacy
+  endpoint-local candidate fields (`base_url: null`, `visibility: "server"`,
+  empty `targets`, and a bundled `spec_url` matching `provider.settings.spec`)
+  and legacy bundled settings (`http_cache_enabled: false`,
+  `use_recommended_tools: false`, `cover_traffic: null`, and a non-blank
+  `pricing_key` converted to catalog `payment-info` pricing), omitting those
+  retired fields on subsequent saves. Missing or nonpersistent lifetimes,
+  non-local legacy scopes, unprepared provider flags, mismatched bundled
+  `spec_url` values, and unknown fields still block loading the entire file.
+  Future retirement of this temporary compatibility layer is tracked in
+  [release follow-ups](plans/deferred/release_followups.md).
+- **Locking and journal safety:** Startup and operator maintenance verify
+  compatibility under the owner lock, reading a private recovered copy first
+  when SQLite recovery is needed so rejection leaves the original database and
+  its journals untouched. Stopped `sources inspect` shares the owner lock and
+  recovers journals on a private copy, while a live writer holds the lock
+  exclusively and live inspection (or a standalone database without a lock
+  file) uses a read-only SQLite connection. After all registries pass
+  compatibility and ownership checks, startup completes recovery on the
+  originals so live `sources inspect` works before the first write.
+
+If an older pre-release registry still fails validation (for example, due to a
+corrupt record, a non-local candidate scope, or unprepared flags):
+
+1. Stop the server and all registry writers. Check each listener's
+   `source_registry_file`, leaving wallet databases in place.
+2. Move the database and every existing sidecar (`-wal`, `-shm`, `-journal`,
+   and `.owner.lock`) together into a new private `.old/` directory, keeping
+   the original filenames so SQLite can pair them. Choose a fresh directory
+   name if one already exists, never overwrite an archive, and verify no
+   sidecars remain at the original path.
+3. Either repair a working copy of the archive or start fresh:
+   - **Repair a working copy:** Read `SELECT json FROM snapshot WHERE id=1`,
+     preserving owners, revisions, selectors, tombstones, and exclusions on
+     original uncollapsed names. Remove invalid or retired fields (`base_url`,
+     `targets`, and `visibility` on `candidate`; mismatched bundled `spec_url`;
+     `http_cache_enabled`, `use_recommended_tools`, and `cover_traffic` on
+     `candidate.provider.settings`; and convert any `pricing_key` into
+     `pricing` with `source = "catalog"` and `format = "payment-info"`), keep
+     `include_tools` and `exclude_tools` in `candidate.selection` (with
+     `dyn_<name>__` names) for generic sources and in
+     `candidate.provider.settings` (with canonical provider names, filtered
+     before prefixing) for bundled sources, and verify against the
+     [saved record rules](#persistence-and-operator-maintenance) before
+     reusing the copy.
+   - **Start fresh:** Re-register each desired source (including unrelated
+     generic sources). Starting with an empty registry leaves all prior
+     registrations out of service.
 
 ## Endpoint instruction placement
 
@@ -370,15 +447,14 @@ behavior:
   management on its own. Review endpoint summaries and search keywords
   whenever routed sources or capabilities change.
 
-Choose short query phrases for capabilities that existing hints do not cover.
-Use terms a caller would use for the task or data source, such as `Suez Canal`
-or `day-ahead spot prices`. Prefer phrases found verbatim in the intended
-tool's name or canonical description for literal priority, or use distinctive
-tokens from the name, description, or top-level parameter names for BM25.
-Avoid adding API vendor names as search hints. The hint text helps clients
-formulate queries and is outside the ranked fields. Try the phrases with
-`x402_treazury_tools_search` against the destination inventory and inspect the
-first results for competing matches.
+Choose short query phrases for capabilities that existing hints do not cover,
+using task or data-source terms such as `Suez Canal` or `day-ahead spot prices`
+rather than API vendor names. Prefer phrases found verbatim in the intended
+tool's name or canonical description for literal priority, or distinctive
+tokens from the name, description, or top-level parameter names for BM25. Hint
+text helps clients formulate queries without altering ranked fields, so test
+each phrase with `x402_treazury_tools_search` against the destination inventory
+and inspect the top results for competing matches.
 
 ## Tool documentation
 
@@ -401,10 +477,10 @@ descriptions concise, direct, and actionable:
   concrete behavioral constraints (such as avoiding identical repeats of a
   failed call) plainly and constructively without deterring normal use.
 - **Field-specific edits:** Keep behavioral rules in `description` and
-  supplemental billing terms in `pricing_description`. A parameter note edits
-  its named schema description. The published tariff and each input's
-  request contract have their own sources.
-  [Description overrides](configuration.md#observed-prices-and-description-overrides)
+  supplemental billing terms in `pricing_description`, using parameter notes to
+  edit named schema descriptions while leaving published tariffs and request
+  contracts to their own sources. See
+  [description overrides](configuration.md#observed-prices-and-description-overrides).
 - **Keep maintainer notes in docs:** Put compatibility rationale, probe limits,
   and upgrade caveats in `providers/CAVEATS.md` and the owning reference guide,
   not in MCP tool text.

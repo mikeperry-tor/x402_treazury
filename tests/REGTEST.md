@@ -53,16 +53,15 @@ Run each ignored scenario individually with its exact name and
 
 | Test in `treasury::regtest` | What it verifies |
 | --- | --- |
-| `transparent_refund_shielding_is_unsupported` | Wallet API and CLI reject transparent-input shielding without state, mempool, or network side effects |
 | `expired_ambiguous_deposit_releases_only_after_chain_proof` | Authenticated finite expiry requires completed canonical SDK coverage at configured depth; archived bytes cannot submit again |
 | `indexer_non_inclusion_response` | Missing-transaction responses from Zaino stay ambiguous (`Unknown`) |
-| `recovery_cli_lifecycle` | Production Clap parser and recovery handlers in isolated subprocesses: native Ironwood preparation, read-only reconciliation, same-byte rebroadcast, confirmed-rebroadcast refusal, and expiry recovery |
-| `tor_consensus_lifecycle` | Deposit, refund, and expiry flows through authenticated fake SOCKS (must run alone because it installs process network policy) |
+| `recovery_cli_lifecycle` | `wallet recover-expired` refuses early release and succeeds after canonical expiry proof in isolated subprocesses |
+| `tor_consensus_lifecycle` | Deposit and expiry flows through authenticated fake SOCKS (must run alone because it installs process network policy) |
 
 For coverage on one scenario (or synthetic proving without Docker):
 
 ```sh
-make coverage-consensus TEST=transparent_refund_shielding_is_unsupported
+make coverage-consensus TEST=deposit_settlement_and_reorg_recovery
 make coverage-proving
 ```
 
@@ -76,12 +75,11 @@ isolated regtest state by injecting only the test network constructor under
 `cfg(test)` and `zcash-regtest` (never exposed in the shipped binary).
 
 - Each child loads relative paths from a TOML profile containing a missing API
-  spec, proving recovery never loads API sources. Read-only children receive no
-  submission environment variable.
-- The parent verifies zero shielding or read-only broadcast, identical prepared
-  bytes, immutable facts, refusal to rebroadcast a confirmed operation, release
-  only after expiry proof, legible early-expiry errors, and ownership release
-  after both success and failure.
+  spec, proving recovery never loads API sources. Neither child receives
+  a submission environment variable.
+- The parent reopens the wallet after each child, checks the saved inputs
+  and original bytes, and verifies that the expired transaction cannot be
+  submitted again.
 - Runs with a 30-minute outer deadline and a 3-minute per-child deadline:
 
 ```sh

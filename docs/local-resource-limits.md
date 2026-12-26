@@ -36,12 +36,13 @@ responses. Visibility never justifies adding a limit.
 
 | Boundary | Limit | Behavior when exceeded |
 | --- | --- | --- |
+| Incoming MCP stdio line | 16 MiB including newline (rmcp line limit) | Discards the oversized line with a warning and resumes at the next line. |
 | Incoming MCP HTTP body | 4 MiB (`MCP_REQUEST_BYTES` in `src/limits.rs`, enforced in `src/server.rs`) | Rejects with HTTP `413` and `WARN`. |
 | API response body | 16 MiB default (`max_response_bytes`) | Checked on `Content-Length` and stream; rejects whole with `WARN`. |
 | Help and usage documents | 4 MiB default (`max_help_bytes`) | Rejects whole with `WARN` (probes log `DEBUG`). |
-| Remote OpenAPI specs | 32 MiB default (`max_spec_bytes`) | Rejects whole with `WARN`; local spec files are exempt. |
+| Remote OpenAPI specs | 32 MiB default (`max_spec_bytes`) | Rejects whole with `WARN`; governs direct and relayed fetches; local spec files are exempt. |
 | Catalog structural budget | Depth 64, 500,000 nodes, 64 MiB traversal and copy work | Shared across local, remote, cached, and relayed OpenAPI parsing; rejects whole with `WARN`. |
-| Dynamic management requests and catalogs | 64 KiB management request, 10,000 operations, 256 KiB per tool schema, 64-byte source name, 512-byte tool name, 128 MiB live documents, 256 MiB SQLite registry | Enforced in `src/discovery/`; rejects whole with `WARN` rather than truncating or loading partial registrations. |
+| Dynamic management requests and catalogs | 64 KiB management request, 10,000 operations, 256 KiB per tool schema, 64-byte source name, 512-byte tool name, 128 MiB live documents, 256 MiB UTF-8 registry JSON (excluding SQLite pages and journals) | Enforced in `src/discovery/`; rejects whole with `WARN` rather than truncating or loading partial registrations. |
 | MCP image attachments | 4 images, 4 MiB per image, 8 MiB total by default (`image_limits.max_images`, `max_image_bytes`, `max_total_bytes` in `src/output.rs`) | Rejects oversized or excess images with `WARN`; never silently drops or resizes. |
 | Tool descriptions | `max_description_chars` (default unset) | [Marks truncated descriptions and logs compile-time truncation](configuration.md#observed-prices-and-description-overrides). |
 | Base RPC response body | 16 MiB fixed (`src/rotation/base.rs`) | Rejects without retrying that endpoint; may fail over to a fresh view. |

@@ -189,13 +189,14 @@ alongside their `message` rather than rejecting the JSON summary.
   `unsupported_response`, `no_representable_relay`, `provider_unavailable`,
   `qualification_authority`, `funding_denied`, `payer_changed`,
   `unsupported_payment`, `duplicate_payment_challenge_headers`,
-  `conflicting_v1_offers`, `missing_pinned_v1_challenge`,
+  `conflicting_v1_offers`, `ambiguous_payment_challenge`,
+  `invalid_payment_challenge_header`, `missing_pinned_v1_challenge`,
   `missing_pinned_v2_challenge`, `price_limit`, `payment_pending`,
-  `wallet_not_ready`,
-  `funding_unavailable`, `payment_outcome_unknown`, `chain_recovery_required`,
-  and `payment_or_response` (plus the shared HTTP, timeout, and limit codes). A
-  relay payment refusal stays a source failure; missing required wallet
-  initialization fails before acquisition.
+  `wallet_not_ready`, `damaged_payment_signer`, `private_payer_handoff`,
+  `relay_header_capacity`, `funding_unavailable`, `payment_outcome_unknown`,
+  `chain_recovery_required`, and `payment_or_response` (plus the shared HTTP,
+  timeout, and limit codes). A relay payment refusal stays a source failure;
+  missing required wallet initialization fails before acquisition.
 
 ## Framework preparation and activation
 

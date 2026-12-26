@@ -26,44 +26,33 @@ review, squashing mechanics, convergence limits, and review methods;
   behavior, tests, validation, and documentation agree, identifies removable
   responsibilities, and tests whether a simpler design suffices. Resolve
   material findings before building on that decision.
-- **Fresh, non-author isolation:** Every independent review or audit must run
-  in a newly spawned subagent with a fresh conversation and no prior turns or
-  inherited history, so prior context and authorship do not anchor the reviewer
-  to the author's assumptions or hide blind spots. Give the subagent the
-  parent's full inherited capability set (shell commands, Git history,
-  scripting, MCP tools, and network access -- not a limited read-only subagent
-  type that blocks Git history or MCP tools), and instruct it in its brief to
-  perform a read-only review without modifying files or repository state. Never
-  reuse the implementation agent or a prior review conversation, and never have
-  a reviewer review changes they suggested.
-- **Broad review scope and additive coordinator guidance:** Every independent
-  review verifies compliance with `AGENTS.md` rules and inspects freely for
-  other bugs, concurrency or lock races, financial or network regressions,
-  failure-mode gaps, edge cases, or simpler alternate designs -- never limiting
-  the review to a fixed checklist. Pre-existing bugs, simplification
-  opportunities, and documentation or writing-style issues encountered in
-  touched or surrounding code are valid findings (existing code is not
-  precedent). Significant pre-existing bugs or rule violations noticed
-  elsewhere in the repository are also valid findings; do not expand reviews to
-  search unrelated code for minor edge cases or minor style issues.
-  Coordinators may add targeted review questions, risk areas, or audit angles
-  to the brief as suggestive, additive focus areas without restricting what the
-  reviewer may examine or report. When running parallel or multi-angle audits,
-  assign distinct audit questions as additive focus areas (never exclusively)
-  so each auditor still inspects freely for other defects and prior issues, and
-  have each auditor flag scope or method gaps.
-- **Coordinator responsibilities and factual briefs:** The coordinating agent
+- **Fresh, non-author isolation:** Every independent review or audit runs in a
+  newly spawned subagent with a fresh conversation and no prior turns, so
+  authorship never anchors the reviewer or hides blind spots. Give the subagent
+  full inherited capabilities (shell commands, Git history, scripting, MCP
+  tools, and network access) and instruct it to stay read-only without changing
+  files or repository state. Never reuse the implementation agent or a prior
+  review conversation, and never have a reviewer review changes they suggested.
+- **Broad review scope:** Every independent review checks `AGENTS.md`
+  compliance and inspects freely for bugs, concurrency or lock races, financial
+  or network regressions, failure-mode gaps, edge cases, and simpler designs
+  rather than following a fixed checklist. Pre-existing bugs, simplification
+  opportunities, and doc issues in touched or surrounding code (plus
+  significant bugs noticed elsewhere) are valid findings without expanding
+  reviews into unrelated minor style sweeps.
+- **Additive coordinator focus:** Coordinators may add targeted review
+  questions, risk areas, or audit angles as suggestive focus areas without
+  restricting what the reviewer reports. In parallel or multi-angle audits,
+  assign distinct additive focus areas so each auditor still inspects freely
+  and flags scope or method gaps.
+- **Coordinator responsibilities and factual briefs:** The coordinator
   integrates findings, parallelizes independent analysis where useful, assigns
-  clear file ownership for delegated edits, avoids fixed reviewer counts or
-  duplicate checks without a concrete reason, and owns completion. Keep
-  reviewer briefs factual rather than persuasive: supply user intent,
-  constraints, scope, starting baseline SHA, exact reviewed commit SHA or
-  uncommitted snapshot (including new files), preserved financial and network
-  invariants, active plan (when reviewing planned work), owning guides,
-  validation evidence, and known gaps, with access to the checkout and Git
-  history. Include prior findings when the review needs them (such as fixup
-  reviews and integration-boundary sweeps for recurring causes), and omit them
-  when requesting an independent pass without prior findings.
+  clear file ownership for edits, avoids duplicate checks without reason, and
+  owns completion. Keep briefs factual rather than persuasive: include user
+  intent, constraints, scope, baseline SHA, exact commit SHA or uncommitted
+  snapshot, preserved financial and network invariants, active plan, owning
+  guides, validation evidence, and known gaps. Include prior findings when
+  needed (fixup reviews and boundary sweeps) and omit them for fresh passes.
 - **Uncommitted snapshots:** When reviewing an uncommitted snapshot, identify
   the base SHA, exact diff, and contents of new files. Correct findings in the
   uncommitted patch, then independently review the resulting commit SHA once
@@ -74,12 +63,17 @@ review, squashing mechanics, convergence limits, and review methods;
 ### Per-commit and fixup tracking
 
 - Independently review each implementation or phase commit SHA, each review
-  round's `--fixup` commit or commits (multiple `--fixup` commits produced from
-  one review round may be reviewed together in one pass), and each standalone
-  fix commit as work progresses. Each `--fixup` or standalone fix review
-  verifies the fix (and its regression coverage for code or behavioral defects)
-  and checks the touched module or guide and immediate siblings or callers for
-  the same defect class.
+  round's `--fixup` commit or commits (one round's fixups may share a pass),
+  and each standalone fix commit as work progresses. Each fix review verifies
+  the change and regression coverage, then checks the touched module or guide
+  and immediate siblings or callers for the same defect class.
+  - **Split-boundary escalation:** Flag any fix at a split or duplicated
+    boundary (see
+    [Simplification and complexity challenge](#review-method-and-findings)) so
+    recurring failure classes trigger consolidation. Treat a **third**
+    `--fixup` or standalone fix for the same failure class or split boundary on
+    one branch as an immediate stop-and-consolidate trigger instead of landing
+    a fourth local patch.
 - Address review findings for defects introduced by commits in the current
   series with `git commit --fixup=<introducing-SHA>`, including a regression
   test that fails without the fix (for code or behavioral defects). Put each
@@ -99,27 +93,34 @@ review, squashing mechanics, convergence limits, and review methods;
 
 - At each integration boundary, run a fresh independent review over the
   accumulated commits since the previous boundary (or starting baseline), the
-  full unsquashed `--fixup` set, complete call chains, validation evidence, and
-  all prior findings to check for recurring causes, cross-phase interactions,
-  coverage gaps, and complexity, simplification, or alternate-design
-  opportunities.
+  full unsquashed `--fixup` set, complete call chains, validation evidence,
+  and all prior findings, plus an **independent bugfix consolidation pass**
+  over all standalone `fix` commits (pre-existing or unrelated bugs found
+  during testing or review) accumulated in the boundary **and across the
+  branch since the starting baseline (`git log <base>..HEAD`)**. Grouping
+  independent `fix` commits across boundaries catches recurring structural
+  causes that trickle in across phases even when fewer than three land inside
+  one boundary; check for recurring causes, cross-phase interactions, coverage
+  gaps, and complexity, simplification, or alternate-design opportunities.
 - For substantive Rust refactors and architecture boundaries, complete the CogC
   and CycC review in
   [complexity review discipline](../../tests/COMPLEXITY.md#review-discipline)
   and use hotspots to drive simplification.
-- Treat a large or clustered set of fixups as a strong signal that the approach
-  or implementation is too fragile or too complex. When that happens, the
-  reviewer must diagnose the underlying pattern and propose concrete, simpler
-  alternate designs (naming what state, checks, or branches can be removed or
-  collapsed while preserving financial, network, and state-compatibility
-  invariants).
+- Treat a large or clustered set of `--fixup` commits or standalone `fix`
+  commits touching the same boundary or failure class as a strong signal that
+  the approach or implementation is too fragile or too complex. When that
+  happens, the reviewer must diagnose the underlying pattern and propose
+  concrete, simpler alternate designs that collapse the shared boundary
+  (naming what state, checks, or branches can be removed or unified while
+  preserving financial, network, and state-compatibility invariants).
 - When a simpler design removes the recurring failure class, refactor or
-  replace the fragile code (updating the plan if needed) instead of adding more
-  incremental fixups. In each boundary fix round, commit the boundary fixes or
-  refactors as `--fixup` commits targeting the introducing phase commit (or
-  `git commit --fixup=amend:<superseded-SHA>` when replacing an entire phase)
-  and run one fresh boundary re-review covering both the new fixups and the
-  updated boundary diff until zero unresolved material findings remain. If the
+  replace the fragile code (updating the plan or scheduling a consolidation
+  slice if needed) instead of adding more point fixes. Commit fixes for
+  series-introduced work as `--fixup` (or `--fixup=amend:<superseded-SHA>` when
+  replacing a phase), and land boundary consolidation for clustered standalone
+  fixes in a dedicated consolidation commit.
+- Run one fresh boundary re-review covering the new commits and updated
+  boundary diff until zero unresolved material findings remain. If the
   coordinator declines a proposed alternate design, record why the current
   design is necessary.
 
@@ -133,33 +134,24 @@ review, squashing mechanics, convergence limits, and review methods;
   or open-PR branch without rewrite authorization, put fixes in normal
   follow-up commits rather than `--fixup` commits.
 - **Boundary squash and post-squash pass:** Once the integration-boundary
-  review converges, if any `--fixup` or `--fixup=amend` commits exist in the
-  boundary, squash them into their introducing or superseded commits (replacing
-  the superseded commit's message when amending a full phase) on the local
-  unpublished working branch, keeping plan commits, logical implementation
-  commits, and standalone fix commits clean and intact (do not squash away plan
-  commits). Then verify tree parity (`git diff <pre-squash-HEAD> HEAD` is
-  empty), rerun invalidated checks per
+  review converges, squash any `--fixup` or `--fixup=amend` commits in the
+  boundary into their introducing or superseded commits on the local
+  unpublished branch while keeping plan, logical implementation, and standalone
+  fix commits intact. Verify empty tree diff (`git diff <pre-squash-HEAD> HEAD`),
+  rerun invalidated checks per
   [validation order and continuation](../testing.md#validation-order-and-continuation),
-  and run a fresh independent **post-squash review** on the resulting clean
-  squashed commits. Run both the pre-squash boundary review (over unsquashed
-  `--fixup` commits for pattern matching) and the post-squash review (over
-  clean squashed commits) because each form surfaces different bugs.
+  and run a fresh independent **post-squash review** on the clean squashed
+  commits so both unsquashed patterns and clean diffs are inspected.
 - **Zero-fixup boundary:** If zero `--fixup` or `--fixup=amend` commits were
   produced in the boundary, no squash or post-squash review is needed.
-- **Post-convergence defects (post-squash, whole-changeset, or cleanup):** If a
-  post-squash review, whole-changeset review, or plan-free cleanup review finds
-  a material defect after the pre-squash boundary pass has already converged,
-  resolve it with `--fixup` and squash into the introducing or cleanup commit
-  on the local unpublished branch (or use a normal follow-up commit on a pushed
-  or open-PR branch without rewrite authorization), verify tree parity
-  (`git diff <pre-squash-HEAD> HEAD` is empty) when squashing, rerun
-  invalidated checks, and re-review the resulting clean diff in one pass under
-  the 3-review-round limit below. An optional late-stage simplification may be
-  accepted once (still following the same commit or squash, tree-parity
-  verification when squashing, invalidated check reruns, and combined
-  re-review); defer further optional simplifications on subsequent rounds
-  rather than re-triggering the loop.
+- **Post-convergence defects:** If a post-squash, whole-changeset, or plan-free
+  cleanup review finds a material defect after boundary convergence, fix it
+  with `--fixup` and squash on the local unpublished branch (or use a normal
+  follow-up commit on a pushed or open-PR branch without rewrite authorization),
+  verify tree parity when squashing, rerun invalidated checks, and re-review
+  the clean diff in one pass under the 3-round limit. One late-stage optional
+  simplification may follow the same path; defer further optional
+  simplifications on later rounds.
 
 ### Convergence limits and combined-diff exceptions
 
@@ -181,18 +173,13 @@ review, squashing mechanics, convergence limits, and review methods;
   call-site updates often appear only in the net diff, with two narrow
   exceptions:
   - **Small single-commit standalone work:** One review may cover both the
-    exact SHA and the combined state when its brief and inspection explicitly
-    examine both. If Round 1 finds defects, commit the `--fixup` commits and
-    review them in Round 2; if Round 2 is clean, squash into the introducing
-    commit on the local unpublished branch, verify tree parity
-    (`git diff <pre-squash-HEAD> HEAD` is empty), rerun invalidated checks, and
-    run one fresh post-squash review on the clean squashed commit (without a
-    separate pre-squash boundary pass). If Round 2 still finds unresolved
-    material defects, address them with `--fixup` or refactor and run the full
-    integration-boundary simplification review as Round 3; if Round 3 converges
-    cleanly, finish with the boundary squash, tree-parity check, invalidated
-    check reruns, and post-squash review, and if material findings still remain
-    after Round 3 (or if reviewers oscillate), stop and escalate to the user.
+    exact SHA and the combined state when its brief inspects both. If Round 1
+    finds defects, commit `--fixup` fixes for Round 2; if Round 2 is clean,
+    squash locally, verify empty tree diff, rerun invalidated checks, and run
+    one fresh post-squash review. If Round 2 still finds material defects, fix
+    or refactor and run the full integration-boundary simplification review as
+    Round 3 (squashing and post-squash reviewing if clean, or escalating to the
+    user if findings remain or reviewers oscillate).
   - **Unchanged single-boundary diff:** If a post-squash (or zero-fixup) final
     boundary review already examined the unchanged net diff
     (`git diff <base>..HEAD`) as a single unit with no subsequent non-plan
@@ -229,91 +216,73 @@ review, squashing mechanics, convergence limits, and review methods;
   intended scope, acceptance evidence, documented deviations, missing portions,
   unsupported completion claims, and unexplained departures. Agreement with the
   plan does not establish correctness.
-- **Simplification and complexity challenge:** Look for simpler alternate
-  designs, especially ones that rely on existing components, sub-components, or
-  dependency guarantees rather than new state, checks, or wrappers, and
-  especially when fixups cluster in one area. Flag over-engineering, double
-  enforcement (re-checking the same property instead of defense in depth; see
-  [writing style](../writing-style.md#approved-terms)), parallel state, fragile
-  ownership, speculative machinery, or other overly complex behaviors that can
-  be simplified or removed. Evaluate concrete simplifications against the
-  contracts they must preserve without expanding into speculative redesign.
-- **Concrete failure scenarios, strict parsing, concurrency, secrets, and test
-  boundaries:** Exercise failure scenarios tied to the changed contracts (such
-  as concurrent agent calls, competing wallet state resolution, reserve
-  generation release and replacement, cancellation, crash and restart,
-  blockchain reorgs, Tor outages, and offline and online transitions), tracing
-  progress, ownership, recovery, forbidden side effects, and regression
-  coverage without demanding unrelated scenarios.
-  - Verify that active security, financial, network, and policy configuration
-    parsers reject malformed, ambiguous, or unrecognized fields (for example,
-    `#[serde(deny_unknown_fields)]`) rather than silently ignoring them, so
-    typos or malformed settings cannot silently weaken security, financial, or
-    network policy, while preserving documented best-effort handling of
-    unsupported external OpenAPI operations and malformed optional history.
-  - For changes touching shared, file-locked, or async state read under a lock,
-    review by enumeration: list every read site, trace where the value is used
-    after releasing the lock, and verify what protects the value between read
-    and use (holding the lock through mutation, atomic write-and-replace, or
-    generation-tagged recheck on commit).
-  - For secret generation, comparison, persistence, and logging, verify CSPRNG
-    generation for keys and tokens, constant-time comparisons for secrets and
-    authentication material, zeroing of secret and ephemeral key material on
-    drop (`zeroize`), atomic restrictive file creation without world-readable
-    windows, macOS inherited-ACL rejection, permission preservation across
-    backup and restore, redaction of credentials and upstream prose from logs,
-    redaction of secrets from wire outputs, and keeping credentials, upstream
-    error prose, and upstream prose that may carry credentials out of caches,
-    previews, and unencrypted state, to prevent predictable keys, timing leaks,
-    lingering key material in memory, world-readable or ACL-inherited secret
-    windows, and credential leaks.
-  - Treat production code bypasses and test helpers as part of the security and
-    correctness boundary so test shortcuts cannot mask regressions or leak into
-    production: production code must not add test-only bypass switches that
-    weaken listener authentication, network isolation, Ironwood-only rules, or
-    payment caps; positive-path cryptographic and signing tests must exercise
-    production verification pathways rather than plaintext or canned success
-    results; and test helpers must not weaken policy checks or mutate shared
-    process-global state without isolation.
-- **Pattern-sweep prior findings across the branch:** While individual
-  `--fixup` and standalone fix reviews check the touched module or guide and
-  immediate siblings or callers for the same defect class, integration-boundary
-  reviews and final combined review trace all accumulated prior findings (and
-  any remaining unsquashed fixups) across the branch as a collection for
-  recurring causes, shared invalid assumptions, overly complex or fragile
-  design patterns that can be simplified or removed, regression-coverage gaps
-  elsewhere in the branch, and whether recurring patterns require a wider
-  audit, simplification, or design change.
-- **Documentation review (technical first, style last):** Substantive
-  documentation and plan changes state operational, security, and financial
-  facts, so verify technical accuracy before reviewing prose style. Check each
-  claim about behavior, commands, defaults, error conditions, financial and
-  network boundaries, and qualification limits against the implementation,
-  pinned dependencies, and `reference_repos/` checkouts; check that edits
-  preserve current operational procedures, recovery steps, error conditions,
-  security and financial boundaries, and qualification limits; and perform an
-  adversarial check (attacker, gain, and control) on security and financial
-  claims. Findings name the source line that contradicts the text. Then check
-  structure, complexity, scope, single ownership, valid local links and
-  anchors, audience fit (see
-  [human-facing vs. reference guides](../writing-style.md#maintain-current-documentation)),
-  and [writing style](../writing-style.md) compliance.
+- **Simplification and complexity challenge:**
+  - **Prefer existing guarantees:** Look for simpler designs that rely on
+    existing components or dependency guarantees rather than new state,
+    checks, or wrappers, especially when `--fixup` or standalone `fix` commits
+    cluster in one area.
+  - **Collapse split boundaries:** Flag over-engineering, double enforcement
+    (re-checking the same property instead of defense in depth; see
+    [writing style](../writing-style.md#approved-terms)), duplicated validation,
+    untyped `serde_json::Value` internal plumbing, parallel `anyhow` downcast
+    ladders, path re-opens after validation, and speculative machinery. Model
+    legitimate caller differences (access mode, directory policy, method retry
+    rules, or payer capabilities) as a small enum or policy struct passed into
+    one owner rather than parallel wrappers.
+  - **Guard consolidated boundaries:** Pair a consolidated trust boundary
+    (network egress, private SQLite opening, strict untrusted JSON, or
+    parse-boundary secret redaction) with a compile-time witness type or
+    lightweight source-audit test (as in `tests/network_audit.rs`) so future
+    bypasses fail CI. Evaluate concrete simplifications against the contracts
+    they must preserve without expanding into speculative redesign.
+- **Failure scenarios and concurrency:** Exercise concrete failure scenarios
+  tied to changed contracts (concurrent agent calls, competing state
+  resolution, reserve release and replacement, cancellation, crash and restart,
+  reorgs, Tor outages, and offline and online transitions), tracing progress,
+  ownership, recovery, and forbidden side effects. Follow
+  [testing efficiency](../testing.md#testing-efficiency): prefer small
+  parameterized bounds and offline synthetic fixtures over oversized disk
+  fixtures or duplicate suites.
+  - **Strict parsing and untrusted JSON:** Verify compliance with
+    [AGENTS.md](../../AGENTS.md#financial-and-network-boundaries) and
+    [strict JSON decoding](../architecture.md#strict-json-decoding).
+  - **Shared and locked state:** For shared, file-locked, or async state read
+    under a lock, list every read site, trace post-lock use, and verify what
+    protects the value between read and use (holding the lock, atomic replace,
+    or generation-tagged recheck on commit).
+  - **Secrets, permissions, and redaction:** Verify CSPRNG keys and tokens,
+    constant-time comparison, `zeroize` on drop, atomic owner-only file
+    creation, macOS inherited-ACL rejection, permission preservation across
+    backups, and the redaction rules in
+    [AGENTS.md](../../AGENTS.md#logging-diagnostics-and-output-limits).
+  - **Production and test boundaries:** Reject test-only production bypass
+    switches, verify crypto and signing tests exercise production checks, and
+    keep test helpers isolated from process-global state.
+- **Pattern-sweep across the branch:** Individual `--fixup` and standalone fix
+  reviews check the touched module or guide and its immediate siblings;
+  integration-boundary and whole-branch combined reviews also perform the
+  cross-branch standalone `fix` sweep defined in
+  [Integration boundaries and simplification](#integration-boundaries-and-simplification)
+  to catch recurring split boundaries, shared invalid assumptions, and
+  coverage gaps hidden by a flattened diff.
+- **Documentation review (technical first, style last):** Verify technical
+  claims (behavior, commands, defaults, error conditions, financial and network
+  boundaries, and qualification limits) against code, pinned dependencies, and
+  `reference_repos/` before checking prose style, and perform an adversarial
+  check (attacker, gain, control) on security and financial claims (citing the
+  contradicting source line). Then check structure, single ownership, local
+  links and anchors, audience fit
+  ([human-facing vs. reference guides](../writing-style.md#maintain-current-documentation)),
+  and [writing style](../writing-style.md).
 - **Verification discipline:** Reviewers verify from the snapshot, source
-  inspection, and recorded validation evidence; they must not re-run
-  already-run Cargo builds or test suites unless explicitly asked or to confirm
-  a suspected finding with the smallest focused check needed (stating what was
-  not re-run). Avoiding duplicate runs prevents contention on shared
-  `target/debug/x402_treazury` executables, keeps frozen validation artifacts
-  intact, and keeps focus on design and logic flaws that passing tests missed.
-- **Resolving findings and accurate reporting:** Treat reviewer suggestions as
-  proposals rather than automatic scope expansion. Fix material defects before
-  dependent work and before declaring completion, apply simplifications that
-  remove state, checks, or branches while preserving financial and network
-  invariants, explain rejected or deferred items, and re-review when fixes
-  invalidate earlier evidence. Report concrete findings, examined areas with no
-  issues, and explicit review limits (focused checks do not establish
-  repository-wide assurance). Report implementation, validation, and
-  independent review status separately; if subagent tooling or fresh
-  conversations are unavailable, state which requirement could not be met,
-  perform the available checks with their scope and limits, and never claim
-  independent review occurred.
+  inspection, and recorded validation evidence; do not re-run already-run Cargo
+  builds or tests unless explicitly asked or to confirm a suspected finding
+  with the smallest focused check needed (stating what was not re-run).
+- **Resolving findings and accurate reporting:** Treat suggestions as proposals
+  rather than automatic scope expansion. Fix material defects before dependent
+  work or completion, apply simplifications that preserve financial and network
+  invariants, explain rejected or deferred items, and re-review invalidated
+  evidence. Report concrete findings, checked clean areas, and explicit review
+  limits, keeping implementation, validation, and independent review status
+  separate (never claim independent review occurred if fresh subagents were
+  unavailable).

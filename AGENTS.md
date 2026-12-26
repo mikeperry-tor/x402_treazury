@@ -1,10 +1,12 @@
 # Agent instructions for x402_treazury
 
-`x402_treazury` is a Rust executable and library that exposes x402-paid HTTP
-APIs as MCP tools, owns payment credentials, and handles payment challenges,
-signing, and retries. TOML providers compose into sources and authenticated
-listeners. An embedded Zcash treasury funds rotating Base USDC wallets through
-NEAR Intents, and optional Tor routes traffic through the same network layer.
+`x402_treazury` is a Rust executable whose internal library serves the binary,
+repository tools, and tests (there is no supported external Rust API). It
+exposes x402-paid HTTP APIs as MCP tools, composes TOML providers into sources
+and authenticated listeners, owns payment credentials, and handles challenges,
+signing, and retries. An embedded Zcash treasury funds rotating Base USDC
+wallets through NEAR Intents, and optional Tor routes traffic through the same
+network layer.
 
 Treat [financial, network, and state-compatibility boundaries](#financial-and-network-boundaries)
 and [authority limits](#authority-limits) as hard non-negotiables; simplicity,
@@ -30,7 +32,8 @@ contracts and defaults live there rather than in copies here. The
 | Provider TOML, OpenAPI schemas, pricing, caching, or relay | [Provider maintenance](docs/provider-updates.md), [configuration](docs/configuration.md), [provider policy](providers/README.md#provider-policy), [provider caveats](providers/CAVEATS.md) | `src/catalog.rs`, `src/config.rs`, `src/pricing.rs`, `src/pricing/`, `src/http_cache.rs`, `src/discovery_relay.rs` |
 | MCP images, binary output, or truncation | [Output boundaries](docs/architecture.md#mcp-and-output-boundaries), [download and display limits](docs/configuration.md#download-and-display-limits) | `src/output.rs`, `src/server.rs`, `src/server/`, `tests/media.rs` |
 | Optional cover traffic | [Cover policy](docs/cover-traffic.md) | `src/cover/` |
-| Live integration, financial evidence, or qualification reports | [Runbook](tests/live/INTEGRATION.md), [technical reference](tests/live/INTEGRATION_REFERENCE.md), [qualification status](docs/testing.md#qualification-status) | `tests/live/runner/driver.rs`, `tests/integration_preparation.rs` |
+| Private SQLite access, untrusted JSON, or configuration parsing | [Portability](docs/development.md#portability), [logging and diagnostics](docs/development.md#logging-and-diagnostics), [strict JSON decoding](docs/architecture.md#strict-json-decoding) | `src/private_fs/sqlite.rs`, `src/strict_json.rs`, `src/config_io.rs`, `tests/network_audit.rs` |
+| Live integration, financial evidence, or qualification reports | [Runbook](tests/live/INTEGRATION.md), [technical reference](tests/live/INTEGRATION_REFERENCE.md), [qualification status](docs/testing.md#qualification-status) | `src/qualification/`, `tests/live/runner/`, `tests/integration_preparation.rs` |
 | Builds, dependencies, test infrastructure, or release tooling | [Development](docs/development.md), [testing](docs/testing.md), [scripts](scripts/README.md), [vendor provenance](vendor/README.md) | `scripts/`, `tools/`, `vendor/` |
 | Independent subagent review, fixups, and integration boundaries | [Review workflow](docs/workflows/review.md), [complexity review](tests/COMPLEXITY.md#review-discipline) | `docs/workflows/` |
 | Creating, executing, revising, or completing a staged plan | [Planning workflow](docs/workflows/planning.md) | `docs/plans/` |
@@ -89,32 +92,29 @@ before changing estimation, polling, payment, funding, or recovery behavior.
     Listener `swap_control.max_send_zec` bounds only per-call debit for direct
     swap tools, never managed funding or other ZEC usage.
 - **Advisory balances and insufficient-funds retries:** USDC payment selection
-  uses cached balances and price hints as estimates, while payer ownership and
-  the payment cap govern signing. After a structured insufficient-funds
+  treats cached balances and price hints as estimates, while payer ownership
+  and the payment cap govern signing. On a structured insufficient-funds
   response, try each eligible wallet once with its own challenge while balance
-  reconciliation runs independently. Apply the
-  [unsigned x402 GET and POST retry semantics](docs/architecture.md#unsigned-x402-requests-and-post-retries)
-  for method restrictions, drop the unused error body, and treat each signed
-  authorization as potentially chargeable. Other uncertainty does not trigger
-  automatic replay; never create wallets or wait for funding while retrying.
-  Before journal admission, a wallet-local signer failure lets an unrestricted
-  call try the next eligible payer under the same method and isolation rules.
+  reconciliation runs independently, applying
+  [unsigned x402 retry semantics](docs/architecture.md#unsigned-x402-requests-and-post-retries),
+  dropping the unused error body, and treating each signed authorization as
+  potentially chargeable (never replay on other uncertainty, create wallets, or
+  wait for funding). Before journal admission, a wallet-local signer failure
+  may try the next eligible payer under the same method and isolation rules.
 - **Journal before disclosure:** Persist exact accepted inputs, signed bytes,
   original identities, and liabilities across cancellation and restart; missing
   results do not prove nothing happened.
-- **Spendability, claims, and refunds:** Blockchain and SDK state own supported
-  Ironwood spendability; unsupported pool holdings cannot be spent, shielded,
-  or used as a fallback. Each wallet's initial funding claim is consumed by its
-  first positive USDC observation, and low estimates never reopen it or
-  authorize top-ups. Under an unused claim, automatic retry requires verified
-  non-inclusion and signed source expiry (or, for a confirmed source, a bound
-  refund, source closure, and confirmed receipt at the saved receiver).
-  Automatic and offline reserve releases keep the displaced wallet, accepted
-  source work, and settlement liabilities intact, never allocate or fund a
-  replacement directly, and block the released job from starting a new source
-  calculation or first broadcast. See the
-  [refund recovery policy](docs/wallet-rotation.md#refunds-state-and-recovery)
-  and [recovery commands](docs/wallet-cli.md#recovery-commands).
+- **Spendability, claims, and refunds:** Chain and SDK state own Ironwood
+  spendability (unsupported pool holdings cannot be spent, shielded, or used as
+  fallback). A wallet's first positive USDC observation permanently consumes
+  its initial funding claim; under an unused claim, automatic retry requires
+  verified non-inclusion and signed source expiry (or, for a confirmed source,
+  a bound refund, source closure, and confirmed receipt at the saved receiver).
+  Reserve releases preserve the displaced wallet, accepted source work, and
+  settlement liabilities, never fund replacements directly, and block new
+  calculations or first broadcasts on the released job. See
+  [refund recovery](docs/wallet-rotation.md#refunds-state-and-recovery) and
+  [recovery commands](docs/wallet-cli.md#recovery-commands).
 - **Centralized outbound network policy:** All production outbound HTTP and
   gRPC constructors belong in `src/network.rs` to prevent private-network SSRF,
   cross-wallet correlation, and clearnet leaks. Preserve identity-bound
@@ -129,24 +129,26 @@ before changing estimation, polling, payment, funding, or recovery behavior.
   [catalog startup](docs/configuration.md#catalog-loading-and-listener-startup)
   and [framework integration](docs/framework-integration.md).
 - **State, strict parsing, and compatibility:** Preserve stable state formats,
-  generated `auto_v1_` pool names, Tor token domains, and `X402_*` environment
-  contracts across renames. Keep local inspection, backup, recovery, and
-  shutdown independent of unrelated serving config errors so operators can
-  still inspect or recover funds; never invalidate valid persistent state
-  without a demonstrated incompatibility; and make initialization retry-safe
-  with atomic file writes saving authoritative inputs before derived outputs.
-  Active security, financial, network, and policy parsers must reject
-  malformed, ambiguous, or unrecognized fields (`#[serde(deny_unknown_fields)]`)
-  so bad settings cannot silently weaken policy, while preserving documented
-  best-effort handling of unsupported external OpenAPI operations and malformed
-  optional history.
+  `auto_v1_` pool names, Tor token domains, and `X402_*` environment contracts
+  across renames. Keep local inspection, backup, recovery, and shutdown
+  independent of unrelated serving config errors; never invalidate valid
+  persistent state without a demonstrated incompatibility; and keep
+  initialization retry-safe with atomic writes saving authoritative inputs
+  first. Active security, financial, network, and policy parsers must reject
+  unknown or malformed fields (`#[serde(deny_unknown_fields)]`), and untrusted
+  JSON at financial, security, and routing boundaries must follow
+  [strict JSON decoding](docs/architecture.md#strict-json-decoding).
 
 ### Simplicity, portability, and timeouts
 
 - **Simplicity and best-effort execution:** Remove responsibilities before
   adding counters, certificates, recovery ledgers, or workflow frameworks. Check
   component and upstream dependency guarantees before adding wrapper enforcement
-  or patches.
+  or patches. Route each shared trust boundary through one owner returning a
+  typed value or handle rather than duplicating checks, passing untyped JSON
+  internally, or downcasting `anyhow::Error` markers across layers; consolidate
+  split boundaries when defects repeat (see
+  [docs/workflows/review.md](docs/workflows/review.md)).
 - **Platform portability:** Avoid platform-specific code where possible. When
   OS-specific behavior is necessary, isolate it behind a small shared
   abstraction for both Linux and macOS with equivalent correctness and security
@@ -164,14 +166,12 @@ before changing estimation, polling, payment, funding, or recovery behavior.
   polling cadence protect separate boundaries; sibling traffic and keepalives
   cannot renew another response or financial authority.
 - **Low latency and scoped failures:** Avoid preventable agent-call delays and
-  prepare ahead of demand under existing authority without adding unnecessary
+  prepare ahead of demand under existing authority without speculative
   machinery (focused correctness, race, and side-effect tests suffice for
-  straightforward improvements; broader benchmarks belong to resource tuning,
-  complex scheduling, or quantitative performance claims). Scope failures to
-  the failing operation: unsigned outages do not consume transaction recovery
-  attempts, and disconnect, cancellation, or cache eviction must not orphan
-  accepted financial work, duplicate active I/O, or report abandonment as
-  success.
+  straightforward improvements). Scope failures to the failing operation:
+  unsigned outages never consume transaction recovery attempts, and disconnect,
+  cancellation, or cache eviction must never orphan accepted financial work,
+  duplicate active I/O, or report abandonment as success.
 
 ### Provider and tool contracts
 
@@ -194,14 +194,16 @@ and [provider regressions](docs/testing.md#provider-regressions).
 All logs go to stderr (stdout is reserved for the MCP wire or CLI JSON); never
 log credentials or unredacted upstream prose, and never persist credentials,
 upstream error prose, or upstream prose that may carry credentials in logs,
-caches, previews, or unencrypted state. Choose severity by the owning
-capability's outcome after recovery (never emit `WARN` or `ERROR` for
-intermediate failures with retry or fallback remaining, so alerts reflect
-unrecovered degradation), keep `INFO` and higher messages readable without
-source code, and fix logging-policy violations in touched code. Any limit that
-rejects or truncates content must stay visible so consumers do not mistake
-partial output for complete results, and visibility never justifies adding a
-limit. Follow the
+caches, previews, or unencrypted state. Redact rejected config and environment
+values at the parse boundary.
+
+Choose severity by the owning capability's outcome after recovery (never emit
+`WARN` or `ERROR` for intermediate failures with retry or fallback remaining,
+so alerts reflect unrecovered degradation), keep `INFO` and higher messages
+readable without source code, and fix logging-policy violations in touched
+code. Any limit that rejects or truncates content must stay visible so
+consumers do not mistake partial output for complete results, and visibility
+never justifies adding a limit. Follow the
 [logging contract](docs/development.md#logging-and-diagnostics) and
 [resource-limit behavior](docs/local-resource-limits.md#rejection-and-truncation).
 
@@ -228,21 +230,13 @@ review without waiting to be asked; scale review to the change.
 ### Checks and test environment
 
 Run Rust builds and checks from the repo root via
-[Makefile entrypoints](scripts/README.md) for locked dependencies and
-Cargo-managed `protoc`. Local runs use the host toolchain; CI and release
-qualification verify the shared toolchain pin. Zcash is always compiled in
-(static-wallet deployments omit treasury config). Python is dev tooling only,
-keeping the runtime binary self-contained.
-
-| Make command | When to run | Scope and limits |
-| --- | --- | --- |
-| `make build` or `make build-dev` | Release build (`CARGO_INCREMENTAL=0`) or incremental dev build | Selected toolchain and locked dependencies. |
-| `make test` | Targeted (`CARGO_ARGS=...`, `TEST_ARGS=...`) or full test runs | Runs via `scripts/test-runner.sh`; verify filtered runs execute tests. |
-| `make clippy` | All-target Clippy lint check (`--all-targets -- -D warnings`) | Does not run `zcash-regtest` or cover dependency warnings. |
-| `make check-clippy` | Production compiler and all-target `zcash-regtest` warning gate | Pipes builds through `scripts/check_warnings.py`, catching emitted dependency and cached warnings. |
-| `make fmt-check` | Formatting check | Runs `cargo fmt --check`. |
-| `make check` | Full application qualification | Runs ordered `check-*` stages (`check-default-remaining` after `check-compat`), including the synthetic-chain treasury lifecycle. |
-| `make toolchain` | When a command requires the exact CI or release toolchain | Checks Rust and Cargo against `scripts/rust-toolchain-pin.toml`. |
+[Makefile entrypoints](scripts/README.md#common-entrypoints) (`make build`,
+`make build-dev`, `make test`, `make fmt-check`, `make clippy`,
+`make check-clippy`, `make check`, and `make toolchain`) for locked
+dependencies and Cargo-managed `protoc`. Local runs use the host toolchain; CI
+and release qualification verify `scripts/rust-toolchain-pin.toml`. Zcash is
+always compiled in (static-wallet deployments omit treasury config). Python is
+dev tooling only, keeping the runtime binary self-contained.
 
 - **Selection, order, and sandbox permissions:** For documentation-only edits,
   verify local links, heading anchors, and `git diff --check` without running
@@ -296,22 +290,15 @@ keeping the runtime binary self-contained.
   delete `target/`: it can hold private qualification evidence and pinned
   executables as well as build caches.
 - **Staging and commit format:** Commit coherent work locally (standing
-  authorization for local commits); stage only named intended files (never
-  `git add .` or `git add -A`) to avoid staging secrets, state, or unrelated
-  edits, and keep history bisectable by never committing failing intermediate
-  work as a completed phase or adding code that preserves known wrong behavior.
-  Follow
-  [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) and
-  wrap prose to 80 columns (except long URLs, paths, or hashes). Explain the
-  problem, rationale, user-visible effect, and how to verify it (code explains
-  how; the owning guide holds the contract; review history and check output
-  stay in the review and the check). Follow
-  [docs/workflows/review.md](docs/workflows/review.md) for `--fixup` tracking,
-  standalone fix commits, and local-branch boundary squashing;
-  [docs/writing-style.md](docs/writing-style.md) for past-tense problem and
-  present-tense fix paragraphs; and
-  [report state at handoff](docs/workflows/planning.md#report-state-at-handoff)
-  for handoff summaries.
+  authorization for local commits), staging only named intended files (never
+  `git add .` or `git add -A`) and keeping history bisectable. Follow
+  [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) wrapped
+  to 80 columns (except long URLs, paths, or hashes), explaining the problem
+  (past tense), rationale, fix (present tense), user-visible effect, and
+  verification; see [review.md](docs/workflows/review.md) for `--fixup`
+  tracking and squashing, [writing-style.md](docs/writing-style.md) for prose
+  rules, and [planning.md](docs/workflows/planning.md#report-state-at-handoff)
+  for handoffs.
 
 ## Documentation and writing style
 

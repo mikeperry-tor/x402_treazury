@@ -24,9 +24,17 @@ abstraction with equivalent correctness and security contracts.
     parents reject file-inheriting grants (non-inheriting parent grants remain
     valid). Linux owner-only modes constrain POSIX ACL masks (default ACLs can
     remain), and SQLite copies the private database mode to its sidecars.
-  - The HTTP cache validates unlinked SQLite sidecars with zero links for
-    regular-file type, private mode, and macOS ACLs (rejecting multiple links),
-    while standard private-file opens require one link. See
+  - `private_fs::sqlite` opens existing databases with `SQLITE_OPEN_NOFOLLOW`
+    after checking the parent directory and all three sidecars, and stopped
+    snapshots copy each file's full opened length into a private directory
+    while SQLite reconstructs shared memory privately. Wallet, cache, and
+    qualification directories must be owner-only; discovery registries may
+    use existing directories subject to the parent ACL rule above.
+  - Live SQLite checks validate file metadata and macOS ACLs without opening
+    extra database descriptors that could release process SQLite locks. Every
+    database and active sidecar must be a regular file owned by the effective
+    user, private, and free of additional links (optional sidecars may be
+    absent during concurrent removal). See
     [portability assessments](plans/portability_fixes.md) for remaining Unix
     namespace-authority work.
 - **Platform-specific evidence:** [Release reproducibility](reproducible-builds.md)
@@ -40,10 +48,11 @@ Maintained design decisions that are intentionally left as-is unless concrete
 evidence warrants a focused change:
 
 - **SQL archives, visibility, and loaders:** Archive `INSERT` variants preserve
-  one-time vs. idempotent transitions; public Rust items serve library, test,
-  and tooling consumers without exposing MCP tools; loader differences reflect
-  distinct failure contracts; test-hook attributes stay where concrete
-  responsibilities justify them.
+  one-time and idempotent transitions. Public Rust items serve the executable,
+  tests, and repository tools. They do not define a supported external Rust API
+  or expose MCP tools. Loader differences reflect distinct failure contracts.
+  Funding fixtures use operation-bound quote acceptance and the same
+  scoped evidence publication path as the running application.
 - **Compiler baseline and arithmetic:** The application declares its minimum
   Rust version in [`Cargo.toml`](../Cargo.toml). For local toolchain selection,
   see the [build commands](../scripts/README.md#common-entrypoints). Release
@@ -52,8 +61,8 @@ evidence warrants a focused change:
   panic recovery.
 - **File locks and storage guards:** `fs2` locks protect exclusive ownership.
   Registry and treasury storage share an explicit-unlock guard released after
-  the database closes; Store handles retain that guard through accepted work
-  and worker failure so another owner stays excluded until the final handle
+  the database closes; wallet store handles retain that guard through accepted
+  work and worker failure so another owner stays excluded until the final handle
   releases it. The default adjacent `wallet.key` threat boundary (and separate
   `key_file` option) is documented in [wallet CLI](wallet-cli.md).
 - **Deferred follow-ups:** Archive-build dirty provenance, provider-output
@@ -96,7 +105,7 @@ See [release inputs](reproducible-builds.md#prepare-inputs).
 
 ## Application configuration
 
-Zcash support is always compiled into the binary and library; static-wallet and
+Zcash support is always compiled into the binary and internal library. Static-wallet and
 unsigned deployments simply omit `[treasury]`. Only `zcash-testutils`
 (synthetic proving) and `zcash-regtest` (optional Docker consensus) are Cargo
 feature flags (`--no-default-features` does not select a different binary).
@@ -224,6 +233,17 @@ transport error prose at verbose levels. Do not enable verbose SDK logging when
 handling secrets; see [manual raw headers](agent-sources.md#manual-raw-headers).
 The CLI separately sanitizes stdio initialization failures.
 
+- **Configuration diagnostics:** Parse TOML, `--env-file` inputs, and
+  configuration JSON through `config_io`, which discards raw parser causes so
+  rejected values never leak into errors or logs. Diagnostics report only fixed
+  categories and locations (a TOML category and byte offset, or the failing
+  entry position for `--env-file`), and may name an explicit `--provider`
+  argument while omitting paths loaded through `extends` or `[relay_fallback]`.
+- **JSON decoding:** Use `strict_json` or `config_io::{parse_json, decode_json}`
+  at untrusted JSON boundaries; see
+  [strict JSON decoding](architecture.md#strict-json-decoding) for the
+  decoding contract and `tests/network_audit.rs` enforcement.
+
 ### Log severity
 
 Choose log level by the outcome and scope of the owning capability after its
@@ -231,7 +251,7 @@ retry and fallback paths finish:
 
 | Level | Use for | Examples |
 | --- | --- | --- |
-| `ERROR` | Required service or endpoint functionality is unavailable with no recovery remaining in the current lifecycle | Program failure, required catalog unavailable, unreachable Tor SOCKS at startup, fatal Store worker or funding owner failure |
+| `ERROR` | Required service or endpoint functionality is unavailable with no recovery remaining in the current lifecycle | Program failure, required catalog unavailable, unreachable Tor SOCKS at startup, fatal wallet store worker or funding owner failure |
 | `WARN` | A requested operation fails after exhausting recovery, or functionality is unexpectedly lost | Document retrieval fails with no fallback; catalog warming source failure; potentially chargeable payment fails; one-pass CLI command fails; unexpected catalog omissions; oversized resource rejection; `tools/list` above 500 tools |
 | `INFO` | Meaningful user-visible lifecycle, progress, delay, or recovery changes | Startup, catalog ready, endpoint ready, warming progress, funding progress, entering relay fallback, Tor SOCKS reachability recovery, dependency recovery, unmatched exclusions, unused recommendations |
 | `DEBUG` | Routine outcomes, expected negative results, individual attempts, and troubleshooting detail | Successful calls, speculative probe misses, search misses, routine auth rejections, background polling, cache activity, capacity waits, LRU eviction |
@@ -264,13 +284,13 @@ Core severity rules:
   tools or failed acquisition. A listener blocked by an acquisition failure
   emits its own `ERROR`. Catalog warming reports the result for each selected
   source using the [warming diagnostics contract](framework-integration.md#warming-diagnostics).
-- **Store and funding supervision:** Fatal Store worker death emits one
-  immediate `ERROR` (without formatting panic payloads into the event);
-  an unpublished transaction whose Store worker stopped reports the blocked
-  graceful shutdown. Temporary SQLite contention during publication stays at
-  `DEBUG`. A blocked write reports the operation and storage remedy once, and
-  successful publication reports recovery. See
-  [publication and Store supervision](wallet-rotation.md#capital-calculation-ownership-and-store-supervision)
+- **Wallet store and funding supervision:** Fatal wallet store worker death
+  emits one immediate `ERROR` (without formatting panic payloads into the
+  event), and an unpublished transaction whose wallet store worker stopped
+  reports the blocked graceful shutdown. Temporary SQLite contention during
+  publication stays at `DEBUG`, while a blocked write reports the operation and
+  storage remedy once and successful publication reports recovery. See
+  [publication and wallet store supervision](wallet-rotation.md#capital-calculation-ownership-and-wallet-store-supervision)
   for shutdown behavior and [diagnostic context](#diagnostic-context) for group
   warnings and payment outages.
 - **Fix encountered violations:** Fix excessive `INFO`, unclear messages, and
@@ -293,33 +313,41 @@ Core severity rules:
 
 ### Diagnostic context
 
-- **Catalogs, caches, and filters:** File reads, origin fetches, cache hits and
-  writes, shared loads, and shadowed `send_tools` rules log at `DEBUG`.
+- **Catalog lifecycle and filters:** File reads, origin fetches, cache hits
+  and writes, shared loads, and shadowed `send_tools` rules log at `DEBUG`.
   Per-source readiness, startup loading summaries, warming progress, unmatched
-  exclusion selectors, and unused recommendations log at `INFO`. When `serve`
-  waits on `wait_for_catalogs` or `catalog warm` goes 30 seconds without a
-  catalog completing, an `INFO` heartbeat (`catalog_startup_waiting` or
-  `catalog_warm_progress`) reports bounded `downloading` (active origin and
-  paid-relay catalog fetches) and `pending` source lists, `pending_stages`
-  (counts by wait stage for non-downloading pending sources), and in Tor mode
-  `active_tor_slots` and `tor_slot_limit`. For `serve`, the heartbeat also
-  reports waiting `endpoints`, `awaiting_relay_funds`, and `relay_wallets`. When
-  a 30-second Tor heartbeat sees all slots occupied with sources queued for a
-  slot, `catalog_concurrency_ramped` logs at `INFO` as the slot limit steps up
-  to `min(2 * catalog_concurrency, 64)`. If two consecutive 30-second Tor
-  heartbeats (60 seconds) see `active_tor_slots=0` with no active downloads and
-  pending sources outside `retry_delay`, `awaiting_relay_funds`, and
-  `waiting_for_socks`, `catalog_startup_stalled` or `catalog_warm_stalled` logs
-  at `WARN` every 60 seconds until progress resumes. Relay wallet funding blocks
-  that cannot resolve in-process
-  (`relay_wallet_unavailable` and `relay_wallet_insufficient_zec`) log `WARN`
-  and unblock `wait_for_catalogs` listeners according to
-  `allow_catalog_failure`. Catalog failures report source ID, `failure_stage`,
-  fixed plain-language `reason`, and numeric `http_status` without URLs or
-  schemas. See
+  exclusion selectors, and unused recommendations log at `INFO`.
+- **Startup and warm heartbeats (Tor concurrency):** When `serve` waits on
+  `wait_for_catalogs` or `catalog warm` goes 30 seconds without a catalog
+  completing, an `INFO` heartbeat (`catalog_startup_waiting` or
+  `catalog_warm_progress`) reports bounded `downloading` and `pending` source
+  lists, `pending_stages`, and in Tor mode `active_tor_slots` and
+  `tor_slot_limit` (plus waiting `endpoints`, `awaiting_relay_funds`, and
+  `relay_wallets` for `serve`).
+  - **Ramping and stall warnings:** When a 30-second Tor heartbeat sees all
+    slots occupied with queued sources, `catalog_concurrency_ramped` logs at
+    `INFO` as the slot limit steps up to `min(2 * catalog_concurrency, 64)`. If
+    two consecutive 30-second heartbeats (60 seconds) see `active_tor_slots=0`
+    with no active downloads and pending sources outside `retry_delay`,
+    `awaiting_relay_funds`, and `waiting_for_socks`, `catalog_startup_stalled`
+    or `catalog_warm_stalled` logs at `WARN` every 60 seconds until progress
+    resumes.
+- **Catalog failures and relay wallet blocks:** Relay wallet funding blocks
+  that cannot resolve in-process (`relay_wallet_unavailable` and
+  `relay_wallet_insufficient_zec`) log `WARN` and unblock `wait_for_catalogs`
+  listeners according to `allow_catalog_failure`. Catalog failures report
+  source ID, `failure_stage`, fixed plain-language `reason`, and numeric
+  `http_status` without URLs or schemas. See
   [catalog startup](configuration.md#catalog-failures-and-strict-inspection)
-  for listener selection warnings. Disk cache I/O failures log `WARN` with
-  safe OS or SQLite codes while preserving origin responses.
+  for listener selection warnings.
+- **Catalog diagnostic allowlists and cache I/O:** Catalog logs and errors
+  show tool names, prefixes, selector patterns, and override or pricing keys
+  only when they contain ASCII letters, digits, underscores, hyphens, or the
+  wildcard characters `*` and `?`; other selectors report only their setting
+  and index. Catalog and payment diagnostics redact unrecognized HTTP methods,
+  and strict catalog errors show relative operation paths while omitting URLs,
+  query strings, and fragments. Disk cache I/O failures log `WARN` with safe
+  OS or SQLite codes while preserving origin responses.
 - **Acquisition and relay fallback:** Unsigned document fetches carry an
   ephemeral `document_id` and `request_kind`. Entering configured relay
   fallback logs at `INFO`; individual relay exchanges, unsigned relay failures,
@@ -399,12 +427,16 @@ Pinned cohorts in the root lockfile:
 
 ### Security update boundaries
 
-- **Tokio and `ctutils`:** Require `tokio` >= 1.54.1
+- **Tokio, `ctutils`, and `serde_json`:** Require `tokio` >= 1.54.1
   ([RUSTSEC-2026-0386](https://rustsec.org/advisories/RUSTSEC-2026-0386.html);
   1.54.0 is yanked for
-  [RUSTSEC-2026-0384](https://rustsec.org/advisories/RUSTSEC-2026-0384.html))
-  and `ctutils` >= 0.4.8
-  ([RUSTSEC-2026-0385](https://rustsec.org/advisories/RUSTSEC-2026-0385.html)).
+  [RUSTSEC-2026-0384](https://rustsec.org/advisories/RUSTSEC-2026-0384.html)),
+  `ctutils` >= 0.4.8
+  ([RUSTSEC-2026-0385](https://rustsec.org/advisories/RUSTSEC-2026-0385.html)),
+  and `serde_json` >= 1.0.157
+  ([RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649.html)
+  and
+  [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650.html)).
 - **EVM signing isolation:** Production EVM key generation, public-key
   derivation, and signing use native `secp256k1` 0.33.1 (`libsecp256k1`) via
   `payment::signer::EvmSigner` and `SignerLike`, erasing 32-byte keys on drop

@@ -171,12 +171,12 @@ handshake, not treasury funding.
 | Observation | Action |
 | --- | --- |
 | Quote rejected, route unavailable, or rate limited | Inspect the sanitized job error. Bounded retries with backoff run automatically; do not relax caps or switch confidentiality modes. |
-| Insufficient spendable shielded balance | Active EVM wallets stay usable. Fund and sync under operator approval; waiting creates no signed transaction. |
+| Insufficient spendable shielded balance | Active EVM wallets stay ready. Fund and sync under operator approval; waiting creates no signed transaction. |
 | Swap timeout | The health threshold marks pool status degraded while reconciliation keeps polling the same operation. Do not issue a second deposit. |
 | Ambiguous source submission | Stop `serve` and run `x402_treazury wallet reconcile --config FILE --operation-id UUID`. Pass `--rebroadcast` only to resubmit the same signed bytes before expiry. |
 | Expired source transaction | Stop `serve` and run `x402_treazury wallet recover-expired --config FILE --operation-id UUID`. It checks the exact signed transaction against a current Zcash scan and its signed expiry height. Keep the reservation and journal if recovery cannot verify closure. |
 | Failed or refunded swap | Follow the [managed recovery rules](wallet-rotation.md#refunds-state-and-recovery). Verified source expiry can permit another managed attempt. A confirmed source needs a confirmed Ironwood receipt at the saved receiver before replacement. |
-| Interrupted attempt with no accepted preparation or signed bytes | Stop `serve` and run `x402_treazury wallet recover-unprepared --config FILE --job-id UUID` to close the attempt and keep its saved bindings. Then follow the [wallet recovery procedure](wallet-cli.md#recovery-commands) to authorize a replacement under the current funding policy. |
+| Interrupted attempt with no accepted preparation or signed bytes | Stop `serve` and follow the [wallet recovery procedure](wallet-cli.md#recovery-commands) for `recover-unprepared`. |
 | Reorg affecting a recorded spend, refund, or expiry | Let the treasury rescan using the current wallet state, and keep restored backups offline while the original runs. An undisclosed replacement waits for a removed refund to reconfirm if the original deposit remains confirmed. See the [managed recovery rules](wallet-rotation.md#refunds-state-and-recovery). |
 
 Keep private diagnostics and backups local, and report confidentiality,
