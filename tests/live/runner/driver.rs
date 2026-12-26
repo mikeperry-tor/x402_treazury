@@ -1,3 +1,17 @@
+// A disconnected reader must not unwind past child shutdown or registry updates.
+macro_rules! diagnostic {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
+    }};
+}
+macro_rules! output {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        writeln!(std::io::stdout().lock(), $($arg)*)?;
+    }};
+}
+
 #[path = "accounting_baseline.rs"]
 mod accounting_baseline;
 // Shared at crate root by the executable example and its real-executable integration tests.
@@ -74,6 +88,13 @@ struct Args {
 enum Command {
     /// Filter reviewed provider cases offline into a new, unauthorised manifest.
     SelectCases(selection::Options),
+    /// Record canonical Store outcomes for a stopped run without replaying calls.
+    ReconcileSettlement {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        run: String,
+    },
     /// Observe recorded seller receipts through owned Tor; no keys, signing or paid retries.
     ReconcileReceipts {
         #[arg(long)]
@@ -169,12 +190,27 @@ enum Command {
         manifest: PathBuf,
     },
 }
+use x402_treazury::terminal_error;
+
+#[cfg(test)]
+#[test]
+fn runner_diagnostics_omit_rejected_toml_values() {
+    let invalid = manifest::unique(["https://example.invalid/PRIVATE_VALUE"], "pool").unwrap_err();
+    assert!(!terminal_error(&invalid).contains("PRIVATE_VALUE"));
+    let error = x402_treazury::config_io::parse_toml::<manifest::Manifest>("version='PRIVATE_VALUE'")
+        .err()
+        .unwrap();
+    let error = anyhow::Error::new(error).context("loading qualification manifest");
+    assert!(!format!("{error:?}").contains("PRIVATE_VALUE"));
+    assert!(!terminal_error(&error).contains("PRIVATE_VALUE"));
+}
+
 #[tokio::main]
 async fn main() {
     let code = match run().await {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("live integration: {error:#}");
+            diagnostic!("live integration: {}", terminal_error(&error));
             4
         }
     };
@@ -189,10 +225,15 @@ async fn execute(command: Command) -> Result<u8> {
     let now = i64::try_from(x402_treazury::rotation::base::now()?)?;
     match command {
         Command::SelectCases(options) => {
-            println!(
+            output!(
                 "{}",
                 serde_json::to_string_pretty(&selection::write(options).await?)?
             );
+        }
+        Command::ReconcileSettlement { state_dir, run } => {
+            let mut registry = registry::Registry::open(&state_dir, false)?;
+            registry.observe_settlement(&run, true)?;
+            output!("Checked recorded Store outcomes. Inspect the run report for pending cases.");
         }
         Command::ReconcileReceipts {
             state_dir,
@@ -205,7 +246,7 @@ async fn execute(command: Command) -> Result<u8> {
             return receipt_recovery::observe(&task, &digest).await;
         }
         Command::CoverFixture(options) => {
-            println!(
+            output!(
                 "{}",
                 serde_json::to_string_pretty(&cover_fixture::write(options)?)?
             );
@@ -217,18 +258,15 @@ async fn execute(command: Command) -> Result<u8> {
             mcp_port,
         } => {
             files::create_dir(&evidence_dir)?;
-            let profile = evidence_dir.join("client.sb");
-            files::publish(
-                &profile,
-                tor::confinement::profile(socks_port, &mcp_port)?.as_bytes(),
-            )?;
+            let profile = tor::confinement::profile(socks_port, &mcp_port)?;
+            files::publish(&evidence_dir.join("client.sb"), profile.as_bytes())?;
             let result = tor::confinement::qualify(
                 &std::env::current_exe()?.canonicalize()?,
                 &profile,
                 &evidence_dir,
             )
             .await?;
-            println!("{}", serde_json::to_string_pretty(&result)?);
+            output!("{}", serde_json::to_string_pretty(&result)?);
         }
         Command::AuditTor {
             state_dir,
@@ -255,16 +293,16 @@ async fn execute(command: Command) -> Result<u8> {
                     x402_treazury::network::qualification_probe(address, udp).await?,
                 );
             }
-            println!("{}", serde_json::to_string(&results)?);
+            output!("{}", serde_json::to_string(&results)?);
         }
         Command::AuthorizeRegistry {
             state_dir,
             authorization,
         } => {
             let auth: registry::Authorization =
-                toml::from_str(std::str::from_utf8(&files::read(&authorization)?)?)?;
+                x402_treazury::config_io::parse_toml(std::str::from_utf8(&files::read(&authorization)?)?)?;
             let registry = registry::Registry::authorize(&state_dir, &auth, now)?;
-            println!(
+            output!(
                 "{}",
                 serde_json::to_string_pretty(&registry.report(None, now)?)?
             );
@@ -277,13 +315,7 @@ async fn execute(command: Command) -> Result<u8> {
             if input.network.tor_mode == manifest::TorMode::Owned {
                 return tor::session::prepare(&state_dir, &input).await;
             }
-            let mut registry = registry::Registry::open(&state_dir, false)?;
-            let (plan, pins) = preparation::collect_catalogs(&input, &state_dir).await?;
-            registry.prepare(&plan, &pins, now)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&registry.report(Some(&input.run_id), now)?)?
-            );
+            preparation::prepare_direct(&input, &state_dir).await?;
         }
         Command::Report {
             state_dir,
@@ -298,17 +330,7 @@ async fn execute(command: Command) -> Result<u8> {
                 let id = run
                     .as_deref()
                     .ok_or_else(|| anyhow::anyhow!("eligibility requires one --run"))?;
-                let unstarted = registry.require_unstarted(id).is_ok();
-                report["eligibility"] = match registry.manifest(id).and_then(|manifest| {
-                    resumption::inspect(&manifest, &report, u64::try_from(now)?)
-                }) {
-                    Ok(windows) => {
-                        serde_json::json!({"status":"observed","run_unstarted":unstarted,"execution_authorized":false,"windows":windows})
-                    }
-                    Err(error) => {
-                        serde_json::json!({"status":"refused","run_unstarted":unstarted,"execution_authorized":false,"reason":error.to_string()})
-                    }
-                };
+                report["eligibility"]=eligibility_status(&registry,id,now);
             }
             let bytes = match format {
                 reporting::Format::Json => serde_json::to_vec_pretty(&report)?,
@@ -320,7 +342,7 @@ async fn execute(command: Command) -> Result<u8> {
             if let Some(path) = output {
                 files::publish(&path, &bytes)?;
             }
-            println!("{}", String::from_utf8(bytes)?);
+            output!("{}", String::from_utf8(bytes)?);
         }
         Command::Run {
             state_dir,
@@ -340,8 +362,34 @@ async fn execute(command: Command) -> Result<u8> {
         Command::Plan { manifest } => {
             let input = manifest::Manifest::load(&manifest).await?;
             let plan = planner::plan(&input).await?;
-            println!("{}", serde_json::to_string_pretty(&plan)?);
+            output!("{}", serde_json::to_string_pretty(&plan)?);
         }
     }
     Ok(0)
+}
+
+fn print_run(registry:&registry::Registry,run:&str,now:i64)->anyhow::Result<()> {
+    output!("{}",serde_json::to_string_pretty(&registry.report(Some(run),now)?)?);
+    Ok(())
+}
+fn publish_result(registry:&registry::Registry,run:&str,now:i64,directory:&std::path::Path,cover:serde_json::Value,application:Option<&serde_json::Value>)->anyhow::Result<()> {
+    let mut report=registry.report(Some(run),now)?;
+    report["cover_evidence"]=cover;
+    report["application_evidence"]=application.cloned().unwrap_or_else(||serde_json::json!({"status":"invalid_or_incomplete"}));
+    files::publish(&directory.join("results.json"),&serde_json::to_vec_pretty(&report)?)?;
+    Ok(())
+}
+
+fn eligibility_status(registry:&registry::Registry,id:&str,now:i64)->serde_json::Value{
+                let unstarted = registry.require_unstarted(id).is_ok();
+                match registry.manifest(id).and_then(|manifest| {
+                    resumption::eligibility(&manifest, &registry.projection(&manifest,true)?, u64::try_from(now)?)
+                }) {
+                    Ok(windows) => {
+                        serde_json::json!({"status":"observed","run_unstarted":unstarted,"execution_authorized":false,"windows":windows})
+                    }
+                    Err(error) => {
+                        serde_json::json!({"status":"refused","run_unstarted":unstarted,"execution_authorized":false,"reason":error.to_string()})
+                    }
+                }
 }

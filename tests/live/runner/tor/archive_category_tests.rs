@@ -1,4 +1,4 @@
-//! Retired relay configuration remains readable only through the offline archive.
+//! Offline audits require the same deployment fields for all archive scopes.
 use super::*;
 use crate::{
     planner,
@@ -13,21 +13,16 @@ use x402_treazury::{
 };
 
 #[test]
-fn old_relay_config_preserves_offline_managed_identity_audit_without_live_authority() {
+fn offline_audit_rejects_retired_relay_fields_across_scopes() {
     const CHILD: &str = "TREAZURY_ARCHIVE_CATEGORY_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .env_clear()
             .envs(std::env::var("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
             .env(CHILD, "1")
-            .args(["--exact", "tor::archive::category_tests::old_relay_config_preserves_offline_managed_identity_audit_without_live_authority", "--nocapture"])
+            .args(["--exact", "tor::archive::category_tests::offline_audit_rejects_retired_relay_fields_across_scopes", "--nocapture"])
             .output().unwrap();
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        crate::exact::assert_passed(&output);
         return;
     }
     let temporary = tempfile::tempdir().unwrap();
@@ -46,6 +41,7 @@ fn old_relay_config_preserves_offline_managed_identity_audit_without_live_author
     manifest.evidence_dir = temporary.path().join("evidence");
     manifest.network.tor_mode = crate::manifest::TorMode::Owned;
     manifest.network.require_isolation_evidence = true;
+    manifest.network.confinement = crate::manifest::Confinement::MacosSandbox;
     manifest.network.tor_binary = Some("synthetic-tor-not-executed".into());
     let network = NetworkPolicy {
         mode: Mode::Tor,
@@ -58,7 +54,7 @@ fn old_relay_config_preserves_offline_managed_identity_audit_without_live_author
         "funding":{"base_rpc_fallback_url_envs":[]},
         "wallets":{"pool":{"mode":"zcash_rotation","reserves":{"small":{"funding_amount_usdc":"2"}},"max_api_payment_usdc":"0.02"}},
         "sources":{"api":{"spec":"local.json"}},
-        "servers":{"main":{"listen":"127.0.0.1:0","bearer_token_env":"TOKEN","wallet":"pool","sources":["api"]}}
+        "servers":{"main":{"listen":"127.0.0.1:18481","bearer_token_env":"TOKEN","wallet":"pool","sources":["api"]}}
     })).unwrap();
     let resolution = assignment::resolve(&config).unwrap();
     let mut snapshot = json!({"version":1,"deployment":config,
@@ -131,7 +127,8 @@ fn old_relay_config_preserves_offline_managed_identity_audit_without_live_author
             .unwrap();
         artifact_hashes.insert(name.to_owned(), files::hash(&bytes));
     }
-    let mut resolved = json!({"treasury":{"id":treasury_id},"funding":{"confidentiality":"public"},"network":{"mode":"tor"},
+    let mut resolved = json!({"treasury":config.treasury,"funding":{"confidentiality":"public"},"network":config.network,
+        "servers":config.servers,
         "resolved_wallets":{"pool":{"mode":"zcash_rotation","max_api_payment_usdc":"0.02"}},"wallet_bindings":{"main":{"api":{"wallet":"pool"}}}});
     resolved["sources"] = json!({"api":{}});
     let mut pins = Pins {
@@ -184,6 +181,36 @@ fn old_relay_config_preserves_offline_managed_identity_audit_without_live_author
     );
     let baseline: Value = serde_json::from_slice(&std::fs::read(baseline_output).unwrap()).unwrap();
 
+    assert_eq!(baseline["status"], "stream_evidence_verified");
+    // An archive without a scope file must still bind claims to registered sessions.
+    let database_path = state.join("live-integration/registry.sqlite");
+    let db = rusqlite::Connection::open(&database_path).unwrap();
+    db.execute(
+        "INSERT INTO events(run,kind,detail,at) VALUES(?1,'application_claim',?2,1)",
+        rusqlite::params![
+            manifest.run_id,
+            json!({"case":"call","session":"unknown"}).to_string()
+        ],
+    )
+    .unwrap();
+    let seq = db.last_insert_rowid();
+    drop(db);
+    let output = manifest.evidence_dir.join("unknown-session.json");
+    assert!(audit_run(&state, &manifest.run_id, &output).is_err());
+    assert!(!output.exists());
+    rusqlite::Connection::open(&database_path)
+        .unwrap()
+        .execute("DELETE FROM events WHERE seq=?1", [seq])
+        .unwrap();
+    #[cfg(unix)]
+    {
+        let scope = directory.join("session-scope.json");
+        std::os::unix::fs::symlink("absent", &scope).unwrap();
+        let output = manifest.evidence_dir.join("dangling-scope.json");
+        assert!(audit_run(&state, &manifest.run_id, &output).is_err());
+        assert!(!output.exists());
+        std::fs::remove_file(scope).unwrap();
+    }
     let mut retired = vec![
         json!({"provider":"missing-legacy-provider.toml"}),
         json!({"fallbacks":{"GET":["missing-provider.toml"],"POST":[]}}),
@@ -220,27 +247,29 @@ fn old_relay_config_preserves_offline_managed_identity_audit_without_live_author
                 rusqlite::params![raw_pins, files::hash(raw_pins.as_bytes()), manifest.run_id],
             )
             .unwrap();
-        let raw_manifest: String = database
-            .query_row(
-                "SELECT manifest FROM runs WHERE id=?1",
-                [&manifest.run_id],
-                |row| row.get(0),
+        let mut archived = manifest.clone();
+        if ordinal % 2 == 1 {
+            archived.start.pools.clear();
+        }
+        let raw_manifest = serde_json::to_string(&archived).unwrap();
+        database
+            .execute(
+                "UPDATE runs SET manifest=?1 WHERE id=?2",
+                rusqlite::params![raw_manifest, manifest.run_id],
             )
             .unwrap();
+        if ordinal == 2 {
+            publish("session-scope.json", &json!({"version":1}));
+        }
         let event_count: i64 = database
             .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
             .unwrap();
         let output = manifest
             .evidence_dir
             .join(format!("historical-audit-{ordinal}.json"));
-        assert_eq!(audit_run(&state, &manifest.run_id, &output).unwrap(), 0);
-        let observed: Value = serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
-        assert_eq!(observed["stream_checks"], baseline["stream_checks"]);
-        assert_eq!(
-            observed["initial_identities_sha256"],
-            baseline["initial_identities_sha256"]
-        );
-        assert_eq!(observed["identity_export_corrections"], json!([]));
+        let error = audit_run(&state, &manifest.run_id, &output).unwrap_err();
+        assert_eq!(error.to_string(), "unsupported archived deployment");
+        assert!(!output.exists());
         assert_eq!(
             std::fs::read(artifact_directory.join("snapshot.json")).unwrap(),
             bytes
@@ -273,5 +302,64 @@ fn old_relay_config_preserves_offline_managed_identity_audit_without_live_author
             event_count
         );
         assert_eq!(database.query_row("SELECT COUNT(*) FROM events WHERE kind IN ('execution_started','application_claim','application_payment','funding_execution')", [], |row| row.get::<_,i64>(0)).unwrap(), 0);
+    }
+}
+
+#[test]
+fn interval_requires_both_anchors_and_each_original_artifact() {
+    use crate::tor::{control::Observed, seal};
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("fixture-tor-run");
+    files::create_dir(&dir).unwrap();
+    let events = Observed {
+        lines: Vec::new(),
+        digest: files::hash(b""),
+    };
+    let artifacts = [
+        ("identities.json", "{}"),
+        ("identities-final.json", "{}"),
+        ("http-scopes.json", "[]"),
+        (
+            "tor.process.json",
+            r#"{"success":true,"valid_output":true,"forced_kill":false}"#,
+        ),
+        ("confinement.json", r#"{"status":"qualified"}"#),
+        ("client.sb", "profile"),
+        ("tor-events.log", ""),
+        ("tor-binary.sha256", "fixture"),
+    ];
+    for (name, bytes) in artifacts {
+        files::publish(&dir.join(name), bytes.as_bytes()).unwrap();
+    }
+    let mut expected = BTreeMap::new();
+    expected.insert("client.sb", files::hash("other"));
+    assert!(seal::publish(&dir, "fixture", &Default::default(), &events, &expected).is_err());
+    expected.clear();
+    seal::publish(&dir, "fixture", &Default::default(), &events, &expected).unwrap();
+    assert!(seal::verify(&dir, "another").is_err());
+    for name in artifacts.into_iter().map(|(name, _)| name).chain([
+        "control-completion.json",
+        "session-scope.json",
+        "interval-manifest.json",
+    ]) {
+        let path = dir.join(name);
+        let saved = root.path().join("saved");
+        std::fs::rename(&path, &saved).unwrap();
+        assert!(seal::scoped(&dir).unwrap());
+        assert!(seal::verify(&dir, "fixture").is_err(), "{name}");
+        std::fs::rename(&saved, &path).unwrap();
+        let original = files::read_private(&path).unwrap();
+        let mut mixed = original.clone();
+        if matches!(name, "control-completion.json" | "session-scope.json") {
+            let mut value = document(&path).unwrap();
+            value["interval_sha256"] = json!(files::hash("other"));
+            mixed = serde_json::to_vec(&value).unwrap();
+        } else {
+            mixed.push(b' ');
+        }
+        std::fs::write(&path, mixed).unwrap();
+        assert!(seal::verify(&dir, "fixture").is_err(), "{name}");
+        std::fs::write(&path, original).unwrap();
+        seal::verify(&dir, "fixture").unwrap();
     }
 }

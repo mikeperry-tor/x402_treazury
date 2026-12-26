@@ -1,14 +1,10 @@
 //! Read-only verification of retained Tor intervals, including historical continuations.
-use super::{audit, identities, scope};
+use super::{audit, identities, scope, seal};
 use crate::{files, manifest::Manifest};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::{collections::BTreeSet, path::Path};
 
-fn document(path: &Path) -> Result<Value> {
-    files::regular(path)?;
-    Ok(serde_json::from_slice(&files::read(path)?)?)
-}
 fn validate_identity(old: &audit::Identities, derived: &audit::Identities) -> Result<()> {
     for (name, entry) in old {
         let expected = derived
@@ -28,96 +24,50 @@ fn validate_identity(old: &audit::Identities, derived: &audit::Identities) -> Re
     ensure!(
         derived
             .iter()
-            .filter(|(_, v)| v.required)
+            .filter(|(_, v)| v.kind != "evm" || v.required)
             .all(|(name, _)| old.contains_key(name)),
-        "prior Tor map omitted a required identity"
+        "prior Tor map omitted a discovery, treasury, or required wallet identity"
     );
     Ok(())
 }
 fn interval(
     path: &Path,
-    state: &Path,
+    status: &x402_treazury::rotation::store::Status,
     m: &Manifest,
     report: &Value,
     snapshot: &Value,
-    fetched: bool,
 ) -> Result<BTreeSet<String>> {
-    let scope = document(&path.join("session-scope.json"))?;
-    ensure!(
-        scope["version"] == 1,
-        "prior Tor interval lacks supported session scope; observation only"
-    );
-    ensure!(
-        scope["catalogs_fetched"] == fetched,
-        "Tor interval catalog scope differs from its preparation kind"
-    );
-    let raw_ids: Vec<String> = serde_json::from_value(scope["sessions"].clone())?;
-    let ids: BTreeSet<String> = raw_ids.iter().cloned().collect();
-    ensure!(ids.len() == raw_ids.len(), "duplicate Tor interval session");
+    files::directory(path)?;
+    let verified = seal::verify(path, &m.run_id)?;
+    let ids = verified.ids;
     let projected = scope::Sessions::including(report, &ids)?.project(m, report)?;
-    let derived = identities::for_interval(
+    let derived = identities::for_interval_status(
         &projected.manifest,
         snapshot,
-        state,
+        status,
         |name| std::env::var(name).ok(),
         &projected.payments,
-        fetched,
+        false,
     )?;
-    files::directory(path)?;
-    let process = document(&path.join("tor.process.json"))?;
-    ensure!(
-        process["success"] == true
-            && process["valid_output"] == true
-            && process["forced_kill"] == false,
-        "prior Tor process lacks complete clean shutdown evidence"
-    );
-    ensure!(
-        document(&path.join("confinement.json"))?["status"] == "qualified",
-        "prior confinement was not qualified"
-    );
-    let map_path = path.join("identities-final.json");
-    files::regular(&map_path)?;
-    let map: audit::Identities = serde_json::from_slice(&files::read(&map_path)?)?;
-    validate_identity(&map, &derived)?;
-    let bytes = files::read(&path.join("tor-events.log"))?;
-    let text = std::str::from_utf8(&bytes)?;
-    let events: Vec<_> = text.lines().map(str::to_owned).collect();
-    let complete = document(&path.join("control-completion.json"))?;
-    ensure!(
-        complete["version"] == 1
-            && complete["complete"] == true
-            && complete["event_count"].as_u64() == Some(events.len() as u64)
-            && complete["events_sha256"] == files::hash(&bytes),
-        "prior Tor control evidence is incomplete or changed"
-    );
+    validate_identity(&verified.identities, &derived)?;
     let scopes = super::http_scopes::from_report(report, &ids)?;
-    let scope_path = path.join("http-scopes.json");
-    if scope_path.try_exists()? {
-        let archived: Vec<x402_treazury::network::ScopeObservation> =
-            serde_json::from_value(document(&scope_path)?)?;
-        ensure!(
-            archived == scopes,
-            "prior HTTP scopes differ from registered session evidence"
-        );
-    } else {
-        ensure!(scopes.is_empty(), "prior HTTP scope evidence is missing");
-    }
-    audit::verify_with_scopes(&map, &scopes, &events)?;
+    ensure!(
+        verified.scopes == scopes,
+        "prior HTTP scopes differ from registered session evidence"
+    );
+    audit::verify_with_scopes(&verified.identities, &scopes, &verified.events)?;
     Ok(ids)
 }
-fn interval_kind(run: &str, name: &str) -> Option<bool> {
-    if name == format!("{run}-tor-run") {
-        return Some(false);
-    }
-    if name == format!("{run}-tor") {
-        return Some(true);
-    }
-    name.strip_prefix(&format!("{run}-tor-resume_"))
-        .filter(|suffix| uuid::Uuid::parse_str(suffix).is_ok_and(|id| id.to_string() == *suffix))
-        .map(|_| false)
+fn is_interval(run: &str, name: &str) -> bool {
+    name == format!("{run}-tor-run")
+        || name
+            .strip_prefix(&format!("{run}-tor-resume_"))
+            .is_some_and(|suffix| {
+                uuid::Uuid::parse_str(suffix).is_ok_and(|id| id.to_string() == suffix)
+            })
 }
 pub fn verify_intervals(
-    state: &Path,
+    status: &x402_treazury::rotation::store::Status,
     m: &Manifest,
     report: &Value,
     snapshot: &Value,
@@ -129,13 +79,13 @@ pub fn verify_intervals(
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_str().context("non-UTF8 Tor evidence path")?;
-        if let Some(fetched) = interval_kind(&m.run_id, name) {
+        if is_interval(&m.run_id, name) {
             count += 1;
             ensure!(
                 count <= 1000,
                 "resume exceeds 1000 prior Tor intervals; no evidence omitted"
             );
-            let ids = interval(&entry.path(), state, m, report, snapshot, fetched)?;
+            let ids = interval(&entry.path(), status, m, report, snapshot)?;
             for id in ids {
                 ensure!(
                     covered.insert(id),
@@ -162,20 +112,24 @@ mod tests {
     #[test]
     fn other_runs_with_similar_names_are_not_adopted_as_intervals() {
         let suffix = "11111111-1111-4111-8111-111111111111";
-        assert_eq!(interval_kind("run", "run-tor"), Some(true));
-        assert_eq!(
-            interval_kind("run", &format!("run-tor-resume_{suffix}")),
-            Some(false)
-        );
-        assert_eq!(
-            interval_kind("run", &format!("run-tor-resume_{suffix}-tor")),
-            None
-        );
-        assert_eq!(interval_kind("run", "run-tor-resume_not_a_uuid"), None);
-        assert_eq!(interval_kind("run", "other-tor"), None);
+        assert!(is_interval("run", "run-tor-run"));
+        assert!(is_interval("run", &format!("run-tor-resume_{suffix}")));
+        assert!(!is_interval("run", "run-tor"));
+        assert!(!is_interval("run", &format!("run-tor-resume_{suffix}-tor")));
+        assert!(!is_interval("run", "run-tor-resume_not_a_uuid"));
+        assert!(!is_interval("run", "other-tor"));
     }
     #[test]
     fn unsigned_interval_reaudit_uses_registered_scope_and_keyless_permissions() {
+        unsigned_interval("help.test");
+    }
+
+    #[test]
+    fn unsigned_interval_reaudit_uses_the_lonestar_rates_origin() {
+        unsigned_interval("rates.lonestaroracle.xyz");
+    }
+
+    fn unsigned_interval(host: &str) {
         use serde_json::json;
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
@@ -187,25 +141,38 @@ mod tests {
         )
         .unwrap();
         let mut m = crate::tests::manifest();
-        m.treasury_id = store.status().unwrap().treasury_id;
+        let status = store.status().unwrap();
+        m.treasury_id = status.treasury_id.clone();
         m.start.pools.clear();
         m.cases.iter_mut().for_each(|case| case.unsigned = true);
-        let snapshot = json!({"deployment":{"network":{"mode":"tor","socks_endpoint":"127.0.0.1:19050"}},
+        let mut snapshot = json!({"deployment":{"network":{"mode":"tor","socks_endpoint":"127.0.0.1:19050"}},
             "sources":{"api":{"settings":{"help_url":"https://help.test/llms.txt"}}},
             "inventory":[{"server":"main","tools":[{"source":"api","name":"api_read","help_url":"https://help.test/llms.txt"}]}]});
-        let map = identities::unsigned_map_frozen(&m, &snapshot, &state).unwrap();
+        if host == "rates.lonestaroracle.xyz" {
+            identities::use_lonestar_rates(&mut m, &mut snapshot);
+        }
+        let identities_for = |payments: &[Value]| {
+            identities::for_interval_status(&m, &snapshot, &status, |_| None, payments, false)
+        };
+        let map = identities_for(&[]).unwrap();
+        assert!(identities_for(&[json!({"case":m.cases[0].id,"wallet":"w1"})]).is_err());
         let discovery = map
             .values()
-            .find(|identity| identity.targets.contains("help.test:443"))
+            .find(|identity| identity.targets.contains(&format!("{host}:443")))
             .unwrap();
+        assert!(discovery.required);
+        assert!(
+            map.values()
+                .all(|id| !id.targets.contains("lonestaroracle.xyz:443") || !id.required)
+        );
         let scope = x402_treazury::network::ScopeObservation {
             canonical: (discovery.user.clone(), discovery.password.clone()),
             scope: ("scope-user".into(), "public-scope-fixture".into()),
-            origin: "https://help.test".into(),
+            origin: format!("https://{host}"),
         };
         let report = json!({"runtime_events":[
             {"kind":"application_session","detail":{"session":"session"}},
-            {"kind":"application_claim","detail":{"session":"session","case":m.cases[0].id,"server":"main","source":"api","tool":"api_read"}},
+            {"kind":"application_claim","detail":{"session":"session","case":m.cases[0].id,"server":"main","source":"api","tool":m.cases[0].tool}},
             {"kind":"application_network_scope","detail":{"session":"session","observation":scope}}
         ]});
         let evidence = dir.path().join("evidence");
@@ -213,10 +180,9 @@ mod tests {
         let publish = |name: &str, value: Value| {
             files::publish(&evidence.join(name), &serde_json::to_vec(&value).unwrap()).unwrap()
         };
-        publish(
-            "session-scope.json",
-            json!({"version":1,"catalogs_fetched":false,"sessions":["session"]}),
-        );
+        publish("identities.json", serde_json::to_value(&map).unwrap());
+        publish("tor-binary.sha256", json!("fixture"));
+        publish("client.sb", json!("fixture"));
         publish("identities-final.json", serde_json::to_value(&map).unwrap());
         publish("http-scopes.json", json!([scope]));
         publish(
@@ -224,21 +190,48 @@ mod tests {
             json!({"success":true,"valid_output":true,"forced_kill":false}),
         );
         publish("confinement.json", json!({"status":"qualified"}));
-        let events = "650 STREAM 1 NEW 0 help.test:443 PURPOSE=USER SOCKS_USERNAME=scope-user SOCKS_PASSWORD=public-scope-fixture\n650 STREAM 1 SUCCEEDED 11 help.test:443\n";
-        files::publish(&evidence.join("tor-events.log"), events.as_bytes()).unwrap();
-        publish(
-            "control-completion.json",
-            json!({"version":1,"complete":true,"event_count":2,"events_sha256":files::hash(events.as_bytes())}),
+        let events = format!(
+            "650 STREAM 1 NEW 0 {host}:443 PURPOSE=USER SOCKS_USERNAME=scope-user SOCKS_PASSWORD=public-scope-fixture\n650 STREAM 1 SUCCEEDED 11 {host}:443\n"
         );
+        files::publish(&evidence.join("tor-events.log"), events.as_bytes()).unwrap();
+        seal::publish(
+            &evidence,
+            &m.run_id,
+            &BTreeSet::from(["session".into()]),
+            &crate::tor::control::Observed {
+                digest: files::hash(events.as_bytes()),
+                lines: events.lines().map(str::to_owned).collect(),
+            },
+            &Default::default(),
+        )
+        .unwrap();
         assert_eq!(
-            interval(&evidence, &state, &m, &report, &snapshot, false).unwrap(),
+            interval(&evidence, &status, &m, &report, &snapshot).unwrap(),
             BTreeSet::from(["session".into()])
         );
+        if host == "rates.lonestaroracle.xyz" {
+            let mut gateway = snapshot.clone();
+            gateway["inventory"][0]["tools"][0]["request_url"] = Value::Null;
+            assert!(interval(&evidence, &status, &m, &report, &gateway).is_err());
+        }
         // Deliberately tamper with this temporary archive; production evidence
         // publication correctly refuses to overwrite any existing file.
+        #[cfg(unix)]
+        {
+            let log = evidence.join("tor-events.log");
+            let original = evidence.join("original.log");
+            std::fs::rename(&log, &original).unwrap();
+            std::os::unix::fs::symlink(&original, &log).unwrap();
+            assert!(interval(&evidence, &status, &m, &report, &snapshot).is_err());
+            std::fs::rename(original, log).unwrap();
+        }
+        let partial = events.trim_end().as_bytes();
+        std::fs::write(evidence.join("tor-events.log"), partial).unwrap();
+        assert!(crate::tor::archive::read_events(&evidence).is_err());
+        std::fs::write(evidence.join("tor-events.log"), events).unwrap();
         std::fs::write(evidence.join("http-scopes.json"), b"[]").unwrap();
         assert!(
-            interval(&evidence, &state, &m, &report, &snapshot, false).is_err(),
+            interval(&evidence, &status, &m, &report, &snapshot).is_err(),
             "archive mappings must match registered session"
         );
         std::fs::write(
@@ -248,7 +241,7 @@ mod tests {
         .unwrap();
         let mut changed = report;
         changed["runtime_events"][2]["detail"]["session"] = json!("unknown");
-        assert!(interval(&evidence, &state, &m, &changed, &snapshot, false).is_err());
+        assert!(interval(&evidence, &status, &m, &changed, &snapshot).is_err());
     }
     #[test]
     fn retained_maps_cannot_widen_destinations_or_change_credentials() {
@@ -263,6 +256,11 @@ mod tests {
         };
         let derived = audit::Identities::from([("payer".into(), identity)]);
         validate_identity(&derived, &derived).unwrap();
+        let mut optional = derived.clone();
+        optional.get_mut("payer").unwrap().required = false;
+        validate_identity(&audit::Identities::new(), &optional).unwrap();
+        optional.get_mut("payer").unwrap().kind = "discovery".into();
+        assert!(validate_identity(&audit::Identities::new(), &optional).is_err());
         for field in ["host", "password", "permission", "required"] {
             let mut changed = derived.clone();
             let payer = changed.get_mut("payer").unwrap();

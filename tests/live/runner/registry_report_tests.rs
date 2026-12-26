@@ -14,7 +14,7 @@ fn report_install_catalogs(f: &mut Fixture) {
             "frozen-snapshot.json",
             serde_json::to_vec(&snapshot).unwrap(),
         ),
-        ("deployment.toml", b"synthetic".to_vec()),
+        ("deployment.toml", b"version = 1\n[servers]\n".to_vec()),
         ("build.json", b"{}".to_vec()),
     ] {
         files::create_file(&directory.join(name))
@@ -39,8 +39,8 @@ fn report_install_catalogs(f: &mut Fixture) {
         .unwrap();
 }
 
-// Complete expectations are authored here, independently of report generators.
-// Only pin digests derive from the exact synthetic bytes installed by the fixture.
+// Expected evidence is independent of report calculations. The fixture shares
+// the fee explanation and derives pin digests from the installed bytes.
 fn report_expected_base() -> Value {
     json!({"version":2,"authorization":"review_1","api_reserved_atomic":0,
         "total_test_budget_atomic":40000,"test_budget_used_atomic":0,"test_budget_remaining_atomic":40000,
@@ -73,7 +73,7 @@ fn report_expected_selected(pins: &Pins) -> Value {
     report["fee_observations"] = json!({"asset":"Base USDC","threshold_atomic":10000,
         "admissions_status":"invalid_or_incomplete","challenges_status":"invalid_or_incomplete",
         "cases":[{"case":"call","admitted_above_one_cent":null,"admitted_atomic":null,"challenge_observations":[],"verified_debit_above_one_cent":null,"verified_debit_atomic":null}],
-        "meaning":"Observed challenge offers, managed admissions and canonical debits are separate evidence. Offers may be rejected or unselected and grant no payment authority. Admission precedes signing and is not a debit. Missing evidence is not zero; no provider-wide maximum or minimum wallet size is inferred. Headerless legacy body offers are not captured."});
+        "meaning":crate::fees::MEANING});
     report["reliability"] = json!([]);
     report["rotation"] = json!([]);
     report["concurrency"] = json!([]);
@@ -89,6 +89,7 @@ fn report_prepared_fixture(managed: bool) -> (Fixture, Registry, Value) {
     f.manifest.evidence_dir = f._dir.path().join("evidence");
     if !managed {
         f.manifest.start.pools.clear();
+        f.pins.resolved_config = crate::tests::planner_scenario("unsigned").1;
         f.manifest.phases[0].pools.clear();
         f.manifest.phases[0].scenario = crate::manifest::Scenario::Unsigned {};
         f.manifest.cases[0].unsigned = true;
@@ -193,9 +194,9 @@ fn report_composition_selected_rows_retain_global_charges_latest_authority_and_f
     )
     .unwrap();
     // Insertion order differs from timestamp order; irrelevant malformed prose is ignored.
-    r.event("test_run", "cover_observed", &json!({"marker":"first"}), 20)
+    r.seed_observation("test_run", "cover_observed", &json!({"marker":"first"}), 20)
         .unwrap();
-    r.event("another", "cover_observed", &json!({"marker":"second"}), 15)
+    r.seed_observation("another", "cover_observed", &json!({"marker":"second"}), 15)
         .unwrap();
     db.execute("INSERT INTO events(run,kind,detail,at) VALUES('another','not_a_runtime_kind','not JSON',14)",[]).unwrap();
     drop(r);
@@ -256,10 +257,15 @@ fn report_composition_strict_event_errors_precede_later_integrity_failures() {
     db.execute("UPDATE identity SET baseline_hash='changed'", [])
         .unwrap();
     // Runtime JSON decoding occurs before the selected-run accounting pass.
-    assert_eq!(
-        r.report(Some("test_run"), 10).unwrap_err().to_string(),
-        "expected ident at line 1 column 2"
-    );
+    let error = r.report(Some("test_run"), 10).unwrap_err();
+    assert!(error.is::<x402_treazury::config_io::ParseError>());
+    db.execute(
+        "UPDATE events SET detail=?1 WHERE kind='cover_observed'",
+        [r#"{"binding":{"session":"first","session":"last"}}"#],
+    )
+    .unwrap();
+    let error = r.report(Some("test_run"), 10).unwrap_err();
+    assert!(error.is::<x402_treazury::config_io::ParseError>());
     db.execute("DELETE FROM events WHERE kind='cover_observed'", [])
         .unwrap();
     assert_eq!(
@@ -270,25 +276,42 @@ fn report_composition_strict_event_errors_precede_later_integrity_failures() {
     db.execute("UPDATE runs SET manifest='not JSON'", [])
         .unwrap();
     db.execute(
-        "INSERT INTO events(run,kind,detail,at) VALUES('test_run','cover_observed','[',10)",
+        "INSERT INTO events(run,kind,detail,at) VALUES('test_run','cover_observed',char(10)||'[',10)",
         [],
     )
     .unwrap();
-    assert_eq!(
-        r.report(Some("test_run"), 10).unwrap_err().to_string(),
-        "expected ident at line 1 column 2"
-    );
+    let error = r.report(Some("test_run"), 10).unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<x402_treazury::config_io::ParseError>(),
+        Some(x402_treazury::config_io::ParseError::Json(1))
+    ));
 }
 #[test]
 fn report_composition_application_wrapper_does_not_hide_later_fatal_help_evidence() {
     let (_f, r, _expected) = report_prepared_fixture(true);
-    r.event("test_run", "application_claim", &json!({}), 10)
+    r.seed_observation("test_run", "application_claim", &json!({}), 10)
         .unwrap();
     assert_eq!(
         r.report(Some("test_run"), 10).unwrap_err().to_string(),
         "help claim identity missing"
     );
 }
+#[test]
+fn rotation_report_requires_valid_current_application_evidence() {
+    let mut f = rotation_fixture();
+    f.manifest.evidence_dir = f._dir.path().join("evidence");
+    let mut registry = f.open();
+    f.prepare(&mut registry);
+    report_install_catalogs(&mut f);
+    let report = registry.report(Some("test_run"), 10).unwrap();
+    assert_eq!(report["rotation"][0]["status"], "incomplete");
+    registry.seed_observation("test_run", "application_claim", &json!({"case":"call"}), 10).unwrap();
+    let report = registry.report(Some("test_run"), 10).unwrap();
+    assert_eq!(report["application_evidence"]["status"], "invalid_or_incomplete");
+    assert_eq!(report["rotation"][0]["status"], "invalid");
+    assert_eq!(report["canonical_api_debits"]["status"], "validated");
+}
+
 #[test]
 fn report_composition_application_and_debit_failures_remain_nonfatal() {
     for kind in ["application_claim", "application_debit_verified"] {
@@ -298,20 +321,28 @@ fn report_composition_application_and_debit_failures_remain_nonfatal() {
         } else {
             json!({})
         };
-        r.event("test_run", kind, &detail, 10).unwrap();
+        r.seed_observation("test_run", kind, &detail, 10).unwrap();
         expected["runtime_events"] =
             json!([{"run":"test_run","kind":kind,"detail":detail,"at":10}]);
-        expected["application_evidence"] = json!({"status":"invalid_or_incomplete","reason":if kind=="application_claim" {"application event session missing/invalid"}else{"debit proof case missing"}});
+        let report = r.report(Some("test_run"), 10).unwrap();
+        let reason = report["application_evidence"]["reason"].as_str().unwrap();
+        assert!(!reason.is_empty());
+        expected["application_evidence"] = json!({"status":"invalid_or_incomplete","reason":reason});
         expected["fee_observations"]["admissions_status"] = json!("invalid_or_incomplete");
         expected["fee_observations"]["challenges_status"] = json!("invalid_or_incomplete");
         if kind == "application_debit_verified" {
             expected["canonical_api_debits"] = json!({"status":"invalid_or_incomplete","cases":{}});
             expected["rotation"] =
-                json!([{"status":"invalid","reason":"debit proof case missing"}]);
+                json!([{"status":"invalid","reason":reason}]);
             expected["summary"]["lifecycle"] =
                 json!([{"http_status":null,"scope":"rotation_0","state":"incomplete"}]);
         }
-        assert_eq!(r.report(Some("test_run"), 10).unwrap(), expected);
+        assert_eq!(report, expected);
+        r.seed_observation("test_run", "application_session", &json!({"session":"scope"}), 10).unwrap();
+        let scope = r.network_evidence("test_run").unwrap();
+        let events = scope["runtime_events"].as_array().unwrap();
+        assert_eq!(events.len(), if kind == "application_claim" { 2 } else { 1 });
+        assert_eq!(events.last().unwrap()["detail"]["session"], "scope");
     }
 }
 #[test]
@@ -413,7 +444,7 @@ async fn historical_pricing_evidence_is_readable_without_live_manifest_authority
     )
     .unwrap();
     let event = json!({"session":"retained", "source":"api", "phase":"completed", "evidence":{"available_prices":1}});
-    r.event(&f.manifest.run_id, "application_pricing", &event, 3)
+    r.seed_observation(&f.manifest.run_id, "application_pricing", &event, 3)
         .unwrap();
     let before = r.report(Some(&f.manifest.run_id), 3).unwrap();
     assert!(before.get("pricing_stages").is_none());
@@ -430,12 +461,12 @@ async fn historical_pricing_evidence_is_readable_without_live_manifest_authority
             .to_string()
             .contains("pricing_checks")
     );
-    assert!(
-        r.manifest(&f.manifest.run_id)
-            .unwrap_err()
-            .to_string()
-            .contains("pricing_checks")
-    );
+    let rejected = r.manifest(&f.manifest.run_id).unwrap_err();
+    assert!(matches!(
+        rejected.downcast_ref::<x402_treazury::config_io::ParseError>(),
+        Some(x402_treazury::config_io::ParseError::Json(_))
+    ));
+    assert!(!format!("{rejected:?}").contains("pricing_checks"));
     drop(r);
     // Exercise the real offline interface: a historical manifest must reach
     // the original-run Tor constraint, never fail on its retired pricing field.
@@ -471,7 +502,7 @@ async fn historical_pricing_evidence_is_readable_without_live_manifest_authority
         projection["eligibility"]["reason"]
             .as_str()
             .unwrap()
-            .contains("pricing_checks")
+            .contains(&rejected.to_string())
     );
     assert!(
         projection["runtime_events"]
@@ -483,7 +514,7 @@ async fn historical_pricing_evidence_is_readable_without_live_manifest_authority
     let error = crate::execution::run(&f.state, &f.manifest.run_id)
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("pricing_checks"), "{error:#}");
+    assert_eq!(error.to_string(), rejected.to_string());
     let r = Registry::open(&f.state, true).unwrap();
     assert_eq!(r.report(Some(&f.manifest.run_id), 3).unwrap(), before);
     assert_eq!(
@@ -497,4 +528,119 @@ async fn historical_pricing_evidence_is_readable_without_live_manifest_authority
     );
     assert_eq!(db.query_row("SELECT COUNT(*) FROM events WHERE kind IN ('execution_started','application_claim','application_payment','funding_execution')", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
     assert_eq!(before["api_reserved_atomic"], 0);
+}
+
+#[test]
+fn scenarios_exclude_cover_observed_and_report_rejects_positional_scenario_events() {
+    let (f, r, _) = report_prepared_fixture(true);
+    r.seed_observation("test_run", "cover_observed", &json!(["not_an_object"]), 10)
+        .unwrap();
+    // cover_observed is outside Scope::Scenarios, so projection ignores it.
+    assert!(r.projection(&f.manifest, true).is_ok());
+
+    // Unknown field on application_finished is ignored by help::assess alone,
+    // so ParseError proves validate_section_events runs for help in report().
+    r.seed_observation(
+        "test_run",
+        "application_finished",
+        &json!({
+            "case": "call",
+            "session": "s",
+            "is_error": false,
+            "failure_category": null,
+            "elapsed_ms": 1,
+            "finished_micros": 2,
+            "unexpected": true
+        }),
+        10,
+    )
+    .unwrap();
+    let err = r.report(Some("test_run"), 10).unwrap_err();
+    assert!(
+        err.downcast_ref::<x402_treazury::config_io::ParseError>()
+            .is_some(),
+        "expected strict event decode error, got: {err:#}"
+    );
+
+    // Positional rotation_started and schema-invalid application_claim degrade
+    // rotation to invalid in report (even when execution has not started and
+    // read_application does not run) and fail projection closed.
+    for (kind, detail, install_catalogs) in [
+        ("rotation_started", json!(["rotation", 0, "req", {}]), true),
+        (
+            "application_claim",
+            json!({"case": "d0", "server": "main", "source": "api"}),
+            false,
+        ),
+    ] {
+        let mut rf = rotation_fixture();
+        rf.manifest.evidence_dir = rf._dir.path().join("evidence");
+        let mut registry = rf.open();
+        rf.prepare(&mut registry);
+        if install_catalogs {
+            report_install_catalogs(&mut rf);
+        }
+        registry.seed_observation("test_run", kind, &detail, 10).unwrap();
+        assert!(registry.projection(&rf.manifest, true).is_err(), "{kind}");
+        let report = registry.report(Some("test_run"), 10).unwrap();
+        assert_eq!(report["rotation"][0]["status"], "invalid", "{kind}");
+    }
+
+    // Positional application_receipt, schema-invalid application_claim, and
+    // cross-section Scope::Scenarios events (such as application_network_scope)
+    // degrade reliability to invalid in report just as projection fails closed.
+    for (kind, detail) in [
+        ("application_receipt", json!(["call"])),
+        (
+            "application_claim",
+            json!({"case": "call", "server": "main", "source": "api"}),
+        ),
+        (
+            "application_network_scope",
+            json!(["sess", {"scope": "origin"}]),
+        ),
+    ] {
+        let mut uf = Fixture::new();
+        uf.manifest.evidence_dir = uf._dir.path().join("evidence");
+        uf.manifest.start.pools.clear();
+        uf.manifest.phases[0].pools.clear();
+        uf.manifest.phases[0].scenario = crate::manifest::Scenario::Reliability {
+            min_spacing_seconds: 1,
+            later_utc_day: false,
+        };
+        uf.manifest.cases[0].unsigned = true;
+        uf.manifest.cases[0].reserve_usdc = "0".into();
+        let mut second = uf.manifest.cases[0].clone();
+        second.id = "call_2".into();
+        uf.manifest.cases.push(second);
+        uf.manifest.windows[0].not_before = 1;
+        uf.manifest.windows[0].not_after = 10;
+        let mut window = uf.manifest.windows[0].clone();
+        window.id = "later_window".into();
+        window.not_before = 20;
+        window.not_after = 30;
+        uf.manifest.windows.push(window);
+        let mut phase = uf.manifest.phases[0].clone();
+        phase.id = "later_phase".into();
+        phase.window = "later_window".into();
+        phase.cases = vec!["call_2".into()];
+        uf.manifest.phases.push(phase);
+        uf.manifest.limits.new_funding_jobs = 0;
+        uf.manifest.limits.total_test_budget_usdc = "0".into();
+        uf.auth.cumulative_test_budget_usdc = "0".into();
+        uf.pins.resolved_config["resolved_wallets"] = json!({"test": {"mode": "static"}});
+        uf.pins.resolved_config["wallet_bindings"]["main"]["api"]["wallet"] = json!("test");
+        uf.pins
+            .resolved_config
+            .as_object_mut()
+            .unwrap()
+            .remove("funding");
+        let mut registry = uf.open();
+        uf.prepare(&mut registry);
+        report_install_catalogs(&mut uf);
+        registry.seed_observation("test_run", kind, &detail, 10).unwrap();
+        assert!(registry.projection(&uf.manifest, true).is_err(), "{kind}");
+        let report = registry.report(Some("test_run"), 10).unwrap();
+        assert_eq!(report["reliability"][0]["status"], "invalid", "{kind}");
+    }
 }

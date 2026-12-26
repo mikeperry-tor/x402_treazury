@@ -6,11 +6,10 @@ use std::path::PathBuf;
 use x402_treazury::qualification::Binding;
 
 pub(super) struct Launcher<'a> {
-    pub binary: &'a Path,
     pub directory: &'a Path,
     pub frozen: &'a Path,
     pub environment: &'a BTreeMap<String, String>,
-    pub profile: Option<&'a Path>,
+    pub profile: Option<&'a str>,
     pub managed: bool,
     pub new_funding: bool,
     pub expires_at: i64,
@@ -24,6 +23,7 @@ pub(super) struct Session {
 pub(super) struct Application<'a> {
     launcher: Launcher<'a>,
     pub current: Session,
+    pub bundle: crate::preparation::VerifiedBundle,
     completed: Vec<Value>,
 }
 impl<'a> Application<'a> {
@@ -31,10 +31,13 @@ impl<'a> Application<'a> {
         launcher: Launcher<'a>,
         registry: &Registry,
         manifest: &Manifest,
+        bundle: crate::preparation::VerifiedBundle,
+        window: (&CancellationToken, Instant),
     ) -> Result<Self> {
-        let current = launcher.launch(registry, manifest, None)?;
+        let current = launcher.launch(registry, manifest, None, &bundle, window)?;
         Ok(Self {
             launcher,
+            bundle,
             current,
             completed: Vec::new(),
         })
@@ -42,14 +45,8 @@ impl<'a> Application<'a> {
     pub(super) fn running(&mut self) -> Result<&mut Process> {
         self.current.child.running()
     }
-    pub(super) fn config(&self) -> Result<MetaConfig> {
-        ensure!(
-            files::hash_file(self.launcher.frozen)? == self.current.binding.config_sha256,
-            "application configuration changed during run"
-        );
-        Ok(toml::from_str(std::str::from_utf8(&files::read(
-            self.launcher.frozen,
-        )?)?)?)
+    pub(super) fn config(&self) -> std::sync::Arc<MetaConfig> {
+        self.bundle.config.clone()
     }
     pub(super) async fn close(
         &mut self,
@@ -93,7 +90,12 @@ impl<'a> Application<'a> {
         self.current.closed = Some(closed.clone());
         Ok(closed)
     }
-    pub(super) fn reopen(&mut self, registry: &Registry, manifest: &Manifest) -> Result<()> {
+    pub(super) fn reopen(
+        &mut self,
+        registry: &Registry,
+        manifest: &Manifest,
+        window: (&CancellationToken, Instant),
+    ) -> Result<()> {
         let closed = self
             .current
             .closed
@@ -107,21 +109,13 @@ impl<'a> Application<'a> {
             self.completed.len() < manifest.phases.len(),
             "application restarts exceed declared phase bound"
         );
-        let pins = registry.pins(&manifest.run_id)?;
-        let catalogs = pins
-            .catalogs
-            .as_ref()
-            .context("restart catalog pins missing")?;
-        catalogs.verify(manifest, &pins)?;
-        if let Some(profile) = self.launcher.profile {
-            ensure!(
-                catalogs.files.get("client.sb") == Some(&files::hash_file(profile)?),
-                "restart confinement profile changed"
-            );
-        }
-        let next = self
-            .launcher
-            .launch(registry, manifest, Some(&self.current.binding))?;
+        let next = self.launcher.launch(
+            registry,
+            manifest,
+            Some(&self.current.binding),
+            &self.bundle,
+            window,
+        )?;
         self.completed.push(closed.clone());
         self.current = next;
         Ok(())
@@ -160,6 +154,8 @@ impl Launcher<'_> {
         registry: &Registry,
         manifest: &Manifest,
         previous: Option<&Binding>,
+        bundle: &crate::preparation::VerifiedBundle,
+        window: (&CancellationToken, Instant),
     ) -> Result<Session> {
         ensure!(
             now()? < self.expires_at,
@@ -171,7 +167,6 @@ impl Launcher<'_> {
         let directory = self
             .directory
             .join(format!("session-{}", uuid::Uuid::new_v4()));
-        files::create_dir(&directory)?;
         let binding = registry.application_binding(
             &manifest.run_id,
             directory
@@ -179,35 +174,51 @@ impl Launcher<'_> {
                 .context("session name missing")?
                 .to_str()
                 .context("session name must be UTF8")?,
-            files::hash_file(self.frozen)?,
+            bundle.config_digest.clone(),
             self.expires_at,
         )?;
+        ensure!(
+            binding.pin_digest == bundle.pins_digest,
+            "application pins changed"
+        );
         if let Some(previous) = previous {
             unchanged_authority(previous, &binding)?;
         }
+        let binary = bundle.binary.checked_for(window)?;
+        ensure!(
+            now()? < self.expires_at,
+            "application authority expired before publication"
+        );
+        files::create_dir(&directory)?;
         let binding_file = directory.join("binding.json");
         files::publish(&binding_file, &serde_json::to_vec(&binding)?)?;
-        registry.event(
+        let at = now()?;
+        ensure!(
+            at < self.expires_at && !window.0.is_cancelled() && Instant::now() < window.1,
+            "application launch window closed"
+        );
+        registry.record_launch(
             &manifest.run_id,
-            "application_session",
-            &serde_json::to_value(&binding)?,
-            now()?,
-        )?;
-        registry.event(
-            &manifest.run_id,
-            "funding_execution",
+            &binding,
             &json!({"session":binding.session,
             "enabled":self.new_funding,"new_job_limit":manifest.limits.new_funding_jobs,
             "total_test_budget_usdc":manifest.limits.total_test_budget_usdc}),
-            now()?,
+            at,
+            window,
         )?;
+        bundle.binary.verify_identity()?;
+        ensure!(
+            now()? < self.expires_at,
+            "application authority expired before launch"
+        );
         let process = Process::launch_confined(
-            self.binary,
+            binary,
             &self.arguments(&binding_file),
             self.environment,
             self.directory,
             files::DOCUMENT_BYTES,
             self.profile,
+            (window.0, Some(window.1)),
         )?;
         Ok(Session {
             child: ProcessSlot::new(process),
@@ -271,7 +282,6 @@ mod tests {
         for managed in [false, true] {
             for new_funding in [false, true] {
                 let launcher = Launcher {
-                    binary: Path::new("app"),
                     directory: Path::new("private"),
                     frozen: Path::new("frozen.toml"),
                     environment: &environment,

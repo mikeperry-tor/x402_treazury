@@ -19,69 +19,23 @@ fn selected<'a>(state: &'a Value, pool: &str) -> Result<&'a Value> {
         .find(|p| p["id"] == pool)
         .context("rotation pool missing")
 }
-pub(crate) fn refill_ready(state: &Value, pool: &str, job: &str, generation: u64) -> Result<bool> {
-    let selected = selected(state, pool)?;
-    ensure!(
-        selected["generation"].as_u64() == Some(generation),
-        "unexpected promotion while awaiting refill"
-    );
-    let job = state["funding_jobs"]
-        .as_array()
-        .context("refill jobs missing")?
-        .iter()
-        .find(|j| j["id"] == job)
-        .context("replacement job disappeared")?;
-    ensure!(job["pool_id"] == pool, "refill job changed pool");
-    if job["phase"] != "COMPLETE" {
-        return Ok(false);
-    }
-    let wallet = selected["addresses"]
-        .as_array()
-        .context("refill wallets missing")?
-        .iter()
-        .find(|w| w["id"] == job["wallet_id"])
-        .context("replacement wallet missing")?;
-    ensure!(
-        wallet["role"] == "READY"
-            && wallet["address"] == job["recipient"]
-            && wallet["target"] == job["target"],
-        "completed refill wallet binding/role mismatch"
-    );
-    let claim = selected["reserve_claims"]
-        .as_array()
-        .context("refill reserve claims missing")?
-        .iter()
-        .find(|claim| claim["wallet_id"] == wallet["id"])
-        .context("refill current claim missing")?;
-    ensure!(
-        wallet["destination_recorded"] == true
-            && wallet["destination_disputed"].is_null()
-            && claim["enabled"] == true
-            && claim["destination_ready"] == true,
-        "completed refill lacks undisputed destination support"
-    );
-    let source = state["source_operations"]
-        .as_array()
-        .context("refill source evidence missing")?
-        .iter()
-        .find(|o| o["operation_id"] == job["operation_id"])
-        .context("completed refill source operation missing")?;
-    ensure!(
-        source["submission"] == "CONFIRMED" && source["attempts"].as_u64() == Some(1),
-        "refill requires one confirmed source submission"
-    );
-    Ok(true)
-}
-fn event<'a>(events: &'a [Value], kind: &str, field: &str, id: &str) -> Result<Option<&'a Value>> {
+pub(crate) use x402_treazury::qualification::lifecycle::refill_ready;
+pub(crate) fn unique<'a>(
+    events: &'a [Value],
+    kind: &str,
+    field: &str,
+    value: &str,
+) -> Result<Option<(usize, &'a Value)>> {
     let mut found = events
         .iter()
-        .filter(|e| e["kind"] == kind && e["detail"][field] == id);
-    let value = found.next().map(|e| &e["detail"]);
+        .enumerate()
+        .filter(|(_, e)| e["kind"] == kind && e["detail"][field] == value);
+    let result = found.next().map(|(i, e)| (i, &e["detail"]));
     ensure!(
         found.next().is_none(),
         "duplicate rotation evidence: {kind}"
     );
-    Ok(value)
+    Ok(result)
 }
 fn round_index(detail: &Value) -> Result<usize> {
     Ok(usize::try_from(
@@ -90,18 +44,19 @@ fn round_index(detail: &Value) -> Result<usize> {
             .context("rotation round index missing")?,
     )?)
 }
-fn round_event<'a>(
+pub(crate) fn round_event<'a>(
     events: &'a [Value],
     kind: &str,
     phase: &str,
     index: usize,
     count: usize,
-) -> Result<Option<&'a Value>> {
+) -> Result<Option<(usize, &'a Value)>> {
     ensure!(index < count, "requested rotation round is not declared");
     let mut found = None;
-    for event in events
+    for (at, event) in events
         .iter()
-        .filter(|e| e["kind"] == kind && e["detail"]["phase"] == phase)
+        .enumerate()
+        .filter(|(_, e)| e["kind"] == kind && e["detail"]["phase"] == phase)
     {
         let detail = &event["detail"];
         let recorded = round_index(detail)?;
@@ -111,23 +66,56 @@ fn round_event<'a>(
         );
         if recorded == index {
             ensure!(
-                found.replace(detail).is_none(),
+                found.replace((at, detail)).is_none(),
                 "duplicate rotation evidence for round {index}: {kind}"
             );
         }
     }
     Ok(found)
 }
-pub(crate) fn report(registry: &Registry, m: &Manifest, report: &Value) -> Result<Value> {
-    let events = report["runtime_events"]
-        .as_array()
-        .context("runtime events missing")?;
-    let cases = report["cases"]
-        .as_array()
-        .context("rotation cases missing")?;
-    let proofs = registry.verified_debits(&m.run_id)?;
+// Read from the ordered transcript. The registry separately validates
+// the observation against its request, treasury and timing evidence.
+pub(crate) fn round_baseline<'a>(
+    events: &'a [Value],
+    phase: &str,
+    index: usize,
+    count: usize,
+) -> Result<Option<(&'a Value, usize, &'a Value)>> {
+    let Some((at, start)) = round_event(events, "rotation_started", phase, index, count)? else {
+        return Ok(None);
+    };
+    let request = start["request"]
+        .as_str()
+        .context("rotation start request missing")?;
+    let (observed_at, observation) =
+        unique(events, "application_pool_observation", "request", request)?
+            .context("rotation baseline observation missing")?;
+    let session = observation["session"]
+        .as_str()
+        .context("rotation session missing")?;
+    let (registered_at, _) = unique(events, "application_session", "session", session)?
+        .context("rotation session not registered")?;
+    let promotion = round_event(events, "rotation_promotion", phase, index, count)?;
+    ensure!(
+        registered_at < observed_at && observed_at < at && promotion.is_none_or(|(p, _)| at < p),
+        "rotation baseline events are out of order"
+    );
+    Ok(Some((start, observed_at, observation)))
+}
+pub(crate) type PassedRounds = std::collections::BTreeMap<(String, usize), u64>;
+
+use crate::registry::decisions::{Assessment, Section, Status};
+use crate::registry::projection::CaseRow;
+pub(crate) fn assess(
+    registry: &Registry,
+    m: &Manifest,
+    events: &[Value],
+    cases: &[CaseRow],
+    payments: Option<&crate::registry::VerifiedPayments>,
+) -> Result<(Section, PassedRounds)> {
+    let mut passed = PassedRounds::new();
     let config = registry.pins(&m.run_id)?.resolved_config;
-    let mut results = Vec::new();
+    let mut results = Section::default();
     for phase in &m.phases {
         let (rounds, lifecycle) = match &phase.scenario {
             Scenario::Rotation { rounds, .. } | Scenario::RefillService { rounds, .. } => {
@@ -136,51 +124,80 @@ pub(crate) fn report(registry: &Registry, m: &Manifest, report: &Value) -> Resul
             Scenario::Lifecycle { rounds, .. } => (rounds, true),
             _ => continue,
         };
+        let payments = payments.context("invalid application evidence for rotation")?;
         let mut round_results = Vec::new();
         for index in 0..rounds.len() {
-            let mut result =
-                match round_event(events, "rotation_started", &phase.id, index, rounds.len())? {
-                    Some(start) => {
-                        let observation = registry
-                            .pool_observation(
-                                &m.run_id,
-                                start["request"]
-                                    .as_str()
-                                    .context("rotation start request missing")?,
-                            )?
-                            .context("rotation baseline observation missing")?;
-                        phase_result(phase, events, cases, start, &observation, &config, &proofs)?
+            let mut result = match round_baseline(events, &phase.id, index, rounds.len())? {
+                Some((start, _, _)) => {
+                    let observation = registry
+                        .pool_observation(
+                            &m.run_id,
+                            start["request"]
+                                .as_str()
+                                .context("rotation start request missing")?,
+                        )?
+                        .context("rotation baseline observation missing")?;
+                    let (result, generation) =
+                        evaluate_round(phase, events, cases, start, &observation, &config, payments)?;
+                    if let Some(generation) = generation {
+                        passed.insert((phase.id.clone(), index), generation);
                     }
-                    None => json!({"status":"incomplete","reason":"rotation not started"}),
-                };
-            result["round"] = json!(index);
+                    result
+                }
+                None => {
+                    Assessment::new(Status::Incomplete, json!({"reason":"rotation not started"}))
+                }
+            };
+            result.detail["round"] = json!(index);
             round_results.push(result);
         }
         let mut result = if lifecycle {
-            let restart = crate::restart_report::report(events, m, phase)?;
-            json!({"status":if round_results.iter().any(|r| r["rotation_status"] != "passed") || restart["status"] != "passed" {"incomplete"}
-                else if round_results.iter().any(|r| r["status"] == "failed") {"failed"} else {"passed"},
-                "rounds":round_results,"restart":restart})
+            let verified = crate::restart_report::assess(events, m, phase)?;
+            apply_restart(&mut passed, phase, &verified);
+            let restart = verified.evidence;
+            let status = lifecycle_status(&restart, &round_results);
+            Assessment::new(status, json!({"rounds":round_results,"restart":restart}))
         } else {
             round_results
                 .into_iter()
                 .next()
                 .context("rotation round missing")?
         };
-        result["phase"] = json!(phase.id);
-        results.push(result);
+        result.detail["phase"] = json!(phase.id);
+        results.record(&phase.id, result.status);
+        results.rows.push(result);
     }
-    Ok(json!(results))
+    Ok((results, passed))
 }
-fn phase_result(
+pub(crate) fn apply_restart(
+    generations: &mut PassedRounds,
+    phase: &Phase,
+    restart: &crate::restart_report::RestartOutcome,
+) {
+    if !restart.reopened {
+        generations.retain(|(id, _), _| id != &phase.id);
+    }
+}
+fn lifecycle_status(restart: &Assessment, round_results: &[Assessment]) -> Status {
+    if restart.status != Status::Passed
+        || round_results.iter().any(|r| r.status == Status::Incomplete)
+    {
+        Status::Incomplete
+    } else if round_results.iter().any(|r| r.status == Status::Failed) {
+        Status::Failed
+    } else {
+        Status::Passed
+    }
+}
+fn evaluate_round(
     phase: &Phase,
     events: &[Value],
-    cases: &[Value],
+    cases: &[CaseRow],
     start: &Value,
     observation: &Value,
     config: &Value,
-    proofs: &std::collections::BTreeMap<String, Value>,
-) -> Result<Value> {
+    payments: &crate::registry::VerifiedPayments,
+) -> Result<(Assessment, Option<u64>)> {
     let rounds = match &phase.scenario {
         Scenario::Rotation { rounds, .. }
         | Scenario::RefillService { rounds, .. }
@@ -198,9 +215,16 @@ fn phase_result(
         start["estimate"] == estimate,
         "recorded depletion estimate changed"
     );
-    let Some(boundary) = round_event(events, "rotation_promotion", &phase.id, index, rounds.len())?
+    let Some((promoted_at, boundary)) =
+        round_event(events, "rotation_promotion", &phase.id, index, rounds.len())?
     else {
-        return Ok(json!({"status":"incomplete","reason":"promotion not observed"}));
+        return Ok((
+            Assessment::new(
+                Status::Incomplete,
+                json!({"reason":"promotion not observed"}),
+            ),
+            None,
+        ));
     };
     ensure!(
         boundary["before"] == observation["state"]
@@ -210,29 +234,37 @@ fn phase_result(
     let pool = observation["pool"]
         .as_str()
         .context("rotation pool ID missing")?;
-    let Some(job) = replacement_job(boundary, pool, events, &phase.id, index, rounds.len())? else {
-        return Ok(
-            json!({"status":"incomplete","reason":"reserve consumption recorded; replacement readiness not yet observed"}),
-        );
+    let Some((original, claim)) = replacement_job(boundary, pool, events, round)? else {
+        return Ok((
+            Assessment::new(
+                Status::Incomplete,
+                json!({"reason":"replacement allocation continuity not observed"}),
+            ),
+            None,
+        ));
     };
+    let job = original["id"]
+        .as_str()
+        .context("replacement job ID missing")?;
     let promoted = selected(&boundary["after"], pool)?;
     let generation = promoted["generation"]
         .as_u64()
         .context("promoted generation missing")?;
-    let active = promoted["addresses"]
-        .as_array()
-        .context("promoted wallets missing")?
-        .iter()
-        .find(|w| w["role"] == "ACTIVE")
-        .context("promoted active missing")?;
+    let active = active_wallet(promoted)?;
+    let (started_at, _) = round_event(events, "rotation_started", &phase.id, index, rounds.len())?
+        .context("rotation start missing")?;
     let promotion = Promotion {
+        started_at,
+        promoted_at,
+        claim,
         pool,
         generation,
         active,
-        job: &job,
+        job,
     };
     let CaseOutcomes {
         overlap,
+        admission_failed,
         failures,
         unresolved,
         service_wallets,
@@ -243,10 +275,10 @@ fn phase_result(
         cases,
         observation,
         config,
-        proofs,
+        payments,
         &promotion,
     )?;
-    let Some(ready) = round_event(
+    let Some((_, ready)) = round_event(
         events,
         "rotation_refill_ready",
         &phase.id,
@@ -254,57 +286,199 @@ fn phase_result(
         rounds.len(),
     )?
     else {
-        return Ok(
-            json!({"status":"incomplete","reason":"confirmed refill readiness not observed","pending_service":overlap,"failed_cases":failures,"unresolved_cases":unresolved}),
-        );
+        return Ok((
+            Assessment::new(
+                Status::Incomplete,
+                json!({"reason":"confirmed refill readiness not observed","pending_service":overlap,"failed_cases":failures,"unresolved_cases":unresolved}),
+            ),
+            None,
+        ));
     };
-    verify_refill_readiness(ready, boundary, observation, &promotion)?;
+    verify_refill_readiness(ready, boundary, original, &promotion)?;
     let unobserved: Vec<_> = service_wallets.difference(&overlap_wallets).collect();
-    Ok(
-        json!({"status":if !unobserved.is_empty() || !unresolved.is_empty(){"incomplete"}else if !failures.is_empty(){"failed"}else{"passed"},"failed_cases":failures,"unresolved_cases":unresolved,"rotation_status":if !unobserved.is_empty() || !unresolved.is_empty(){"incomplete"}else{"passed"},"pending_service_status":if !unobserved.is_empty(){"not_observed"}else{"observed"},"pending_service":overlap,"unobserved_service_wallets":unobserved,"replacement_job":job,"generation":generation,"promotion":true,"refill_ready":true,"source_submissions":1}),
-    )
+    let passed = !admission_failed && unobserved.is_empty() && unresolved.is_empty();
+    Ok((
+        Assessment::new(
+            if admission_failed {
+                Status::Failed
+            } else if !passed {
+                Status::Incomplete
+            } else if !failures.is_empty() {
+                Status::Failed
+            } else {
+                Status::Passed
+            },
+            json!({"failed_cases":failures,"unresolved_cases":unresolved,"rotation_status":if admission_failed {"failed"} else if !unobserved.is_empty() || !unresolved.is_empty(){"incomplete"}else{"passed"},"pending_service_status":if !unobserved.is_empty(){"not_observed"}else{"observed"},"pending_service":overlap,"unobserved_service_wallets":unobserved,"replacement_job":job,"generation":generation,"promotion":true,"refill_ready":true,"source_submissions":1}),
+        ),
+        passed.then_some(generation),
+    ))
 }
 
-// Keep the original promotion snapshot even when allocation is only seen later.
-fn replacement_job(
+#[cfg(test)]
+fn phase_result(
+    phase: &Phase,
+    events: &[Value],
+    cases: &[Value],
+    start: &Value,
+    observation: &Value,
+    config: &Value,
+    proofs: &std::collections::BTreeMap<String, Value>,
+) -> Result<Value> {
+    let cases: Vec<_> = cases
+        .iter()
+        .map(|row| CaseRow {
+            case: row["case"].as_str().unwrap().into(),
+            execution: row["execution"].as_str().unwrap().into(),
+            phase: phase.id.clone(),
+            semantic: row["semantic"].as_str().unwrap_or_default().into(),
+            settlement: row["settlement"].as_str().unwrap_or_default().into(),
+        })
+        .collect();
+    let (assessment, generation) =
+        evaluate_round(phase, events, &cases, start, observation, config, &crate::registry::VerifiedPayments {
+            proofs: proofs.clone(), outcomes: crate::registry::outcomes(events)?,
+        })?;
+    let result = serde_json::to_value(assessment)?;
+    assert_eq!(generation.is_some(), result["rotation_status"] == "passed");
+    Ok(result)
+}
+fn active_wallet(pool: &Value) -> Result<&Value> {
+    pool["addresses"]
+        .as_array()
+        .context("promoted wallets missing")?
+        .iter()
+        .find(|w| w["role"] == "ACTIVE")
+        .context("promoted active missing")
+}
+
+// Recheck the consumed slot and its generation against the same baseline.
+// Another READY payer could independently satisfy consumed_reserve.
+use x402_treazury::rotation::store::ReserveClaimStatus;
+
+fn allocation<'a>(
     boundary: &Value,
     pool: &str,
-    events: &[Value],
-    phase: &str,
-    index: usize,
-    count: usize,
-) -> Result<Option<String>> {
-    let initial_job = x402_treazury::qualification::lifecycle::consumed_reserve(
-        &boundary["before"],
-        &boundary["after"],
-        pool,
-    )?;
+    state: &'a Value,
+) -> Result<(Option<&'a Value>, ReserveClaimStatus)> {
+    let (job, claim) =
+        x402_treazury::qualification::lifecycle::consumption(&boundary["before"], state, pool)?;
     ensure!(
-        boundary["replacement_job"] == json!(initial_job),
-        "replacement job mismatch"
+        active_wallet(selected(state, pool)?)?["id"]
+            == active_wallet(selected(&boundary["after"], pool)?)?["id"],
+        "refill changed the promoted wallet"
     );
-    let job = if let Some(job) = initial_job {
-        job
-    } else {
-        let Some(ready) = round_event(events, "rotation_refill_ready", phase, index, count)? else {
-            return Ok(None);
-        };
-        let job = x402_treazury::qualification::lifecycle::consumed_reserve(
-            &boundary["before"],
-            &ready["state"],
-            pool,
-        )?
-        .context("replacement allocation missing from readiness observation")?;
-        ensure!(
-            ready["job"] == job,
-            "later replacement correlation mismatch"
-        );
-        job
+    let Some(id) = job else {
+        return Ok((None, claim));
     };
-    Ok(Some(job))
+    state["funding_jobs"]
+        .as_array()
+        .context("refill jobs missing")?
+        .iter()
+        .find(|job| job["id"] == id)
+        .context("replacement job disappeared")
+        .map(|job| (Some(job), claim))
+}
+
+fn same_job(original: &Value, observed: &Value) -> Result<()> {
+    for field in ["id", "pool_id", "wallet_id", "recipient", "operation_id"] {
+        ensure!(
+            original[field] == observed[field],
+            "refill changed its original funding operation/binding"
+        );
+    }
+    Ok(())
+}
+
+fn replacement_snapshot<'a>(
+    event: &'a Value,
+    boundary: &Value,
+    round: &RotationRound,
+) -> Option<(&'a str, &'a Value)> {
+    let detail = &event["detail"];
+    let kind = event["kind"].as_str()?;
+    let same_round = detail["phase"] == boundary["phase"] && detail["round"] == boundary["round"];
+    let state = match kind {
+        "rotation_promotion" if same_round => &detail["after"],
+        "restart_requested" | "rotation_refill_ready" if same_round => &detail["state"],
+        "application_payment" | "application_receipt" => {
+            let case = detail["case"].as_str()?;
+            if !round.service_cases.iter().any(|id| id == case) {
+                return None;
+            }
+            let state = if kind == "application_payment" {
+                &detail["lifecycle"]
+            } else {
+                &detail["receipt"]["lifecycle"]["state"]
+            };
+            if state.is_null() || state["available"] == false {
+                return None;
+            }
+            state
+        }
+        _ => return None,
+    };
+    Some((kind, state))
+}
+
+// The promotion can leave a vacancy. Keep the first observed allocation
+// through service and the restart checkpoint, independently of readiness.
+pub(crate) fn replacement_job<'a>(
+    boundary: &Value,
+    pool: &str,
+    events: &'a [Value],
+    round: &RotationRound,
+) -> Result<Option<(&'a Value, ReserveClaimStatus)>> {
+    let mut original: Option<(&Value, ReserveClaimStatus)> = None;
+    let mut checkpoint = false;
+    let mut snapshots = events
+        .iter()
+        .filter_map(|event| replacement_snapshot(event, boundary, round))
+        .enumerate();
+    while let Some((index, (kind, state))) = snapshots.next() {
+        if kind == "rotation_refill_ready" {
+            ensure!(
+                snapshots.next().is_none(),
+                "refill observation follows readiness"
+            );
+            break;
+        }
+        ensure!(
+            !checkpoint,
+            "service observation follows the restart request"
+        );
+        checkpoint = kind == "restart_requested";
+        let (observed, claim) = allocation(boundary, pool, state)?;
+        if index == 0 {
+            ensure!(
+                kind == "rotation_promotion",
+                "refill observation predates promotion"
+            );
+            ensure!(
+                boundary.get("replacement_job")
+                    == Some(observed.map_or(&Value::Null, |j| &j["id"])),
+                "replacement job mismatch"
+            );
+        }
+        let Some(job) = observed else {
+            ensure!(original.is_none(), "replacement allocation disappeared");
+            continue;
+        };
+        if job["operation_id"].as_str().is_none_or(str::is_empty) {
+            return Ok(None);
+        }
+        if let Some((first, _)) = &original {
+            same_job(first, job)?;
+        } else {
+            original = Some((job, claim));
+        }
+    }
+    Ok(original)
 }
 
 struct Promotion<'a> {
+    started_at: usize,
+    promoted_at: usize,
+    claim: ReserveClaimStatus,
     pool: &'a str,
     generation: u64,
     active: &'a Value,
@@ -313,23 +487,39 @@ struct Promotion<'a> {
 
 struct CaseOutcomes {
     overlap: Vec<Value>,
+    admission_failed: bool,
     failures: Vec<String>,
     unresolved: Vec<String>,
     service_wallets: std::collections::BTreeSet<String>,
     overlap_wallets: std::collections::BTreeSet<String>,
 }
 
+fn resolved_case(case: &CaseRow, has_proof: bool) -> bool {
+    match (case.semantic.as_str(), case.settlement.as_str()) {
+        ("PASSED" | "FAILED", "USED") => has_proof,
+        ("FAILED", "NOT_SIGNED" | "EXPIRED_UNUSED") => !has_proof,
+        _ => false,
+    }
+}
+
 fn case_outcomes(
     round: &RotationRound,
     events: &[Value],
-    cases: &[Value],
+    cases: &[CaseRow],
     observation: &Value,
     config: &Value,
-    proofs: &std::collections::BTreeMap<String, Value>,
+    payments: &crate::registry::VerifiedPayments,
     promotion: &Promotion<'_>,
 ) -> Result<CaseOutcomes> {
+    let crate::registry::VerifiedPayments { proofs, outcomes } = payments;
     let job = promotion.job;
+    let trigger = round.depletion_cases.iter().rev().find(|id| {
+        cases
+            .iter()
+            .any(|case| case.case == **id && case.execution != "SKIPPED_TARGET_REACHED")
+    });
     let mut overlap = Vec::new();
+    let mut admission_failed = false;
     let mut failures = Vec::new();
     let mut unresolved = Vec::new();
     let mut service_wallets = std::collections::BTreeSet::new();
@@ -337,20 +527,20 @@ fn case_outcomes(
     for id in round.depletion_cases.iter().chain(&round.service_cases) {
         let case = cases
             .iter()
-            .find(|c| c["case"] == *id)
+            .find(|c| c.case == *id)
             .context("phase case missing")?;
-        if case["execution"] == "SKIPPED_TARGET_REACHED" {
+        if case.execution == "SKIPPED_TARGET_REACHED" {
             continue;
         } // registry independently validates skipped suffixes
-        if case["semantic"] == "FAILED" {
+        if case.semantic == "FAILED" {
             failures.push(id.clone());
         }
-        if case["execution"] != "COMPLETED" {
+        if case.execution != "COMPLETED" {
             unresolved.push(id.clone());
             continue;
         }
-        let claim =
-            event(events, "application_claim", "case", id)?.context("rotation claim missing")?;
+        let (_, claim) =
+            unique(events, "application_claim", "case", id)?.context("rotation claim missing")?;
         let wallet = &config["wallet_bindings"]
             [claim["server"].as_str().context("claim listener missing")?]
             [claim["source"].as_str().context("claim source missing")?]["wallet"];
@@ -358,85 +548,123 @@ fn case_outcomes(
         if round.service_cases.contains(id) {
             service_wallets.insert(wallet.as_str().unwrap().to_owned());
         }
-        if case["semantic"] == "FAILED" {
-            if !matches!(
-                case["settlement"].as_str(),
-                Some("NOT_SIGNED" | "EXPIRED_UNUSED")
-            ) && !(case["settlement"] == "USED" && proofs.contains_key(id))
-            {
-                unresolved.push(id.clone());
-            }
-            continue;
-        }
-        if case["semantic"] != "PASSED" || case["settlement"] != "USED" || !proofs.contains_key(id)
-        {
+        let failed = case.semantic == "FAILED";
+        if !resolved_case(case, proofs.contains_key(id)) {
             unresolved.push(id.clone());
             continue;
         }
         let payments: Vec<_> = events
             .iter()
-            .filter(|e| e["kind"] == "application_payment" && e["detail"]["case"] == *id)
-            .map(|e| &e["detail"])
+            .enumerate()
+            .filter(|(_, e)| e["kind"] == "application_payment" && e["detail"]["case"] == *id)
+            .map(|(at, e)| (at, &e["detail"]))
             .collect();
-        ensure!(!payments.is_empty(), "rotation admission missing");
-        let mut attempted = std::collections::BTreeSet::new();
-        for payment in payments {
+        ensure!(failed || !payments.is_empty(), "rotation admission missing");
+        if trigger == Some(id)
+            && !proven_consumption(&payments, promotion, round, id, proofs, outcomes)?
+        {
+            unresolved.push(id.clone());
+        }
+        for (at, payment) in payments {
             ensure!(
-                attempted.insert(
-                    payment["attempt_id"]
-                        .as_str()
-                        .context("rotation attempt ID missing")?
-                ),
-                "duplicate rotation evidence: application_payment"
+                at > promotion.started_at
+                    && (at > promotion.promoted_at) == round.service_cases.contains(id),
+                "rotation admission outside its phase"
             );
-            let find = |kind: &str| -> Result<&Value> {
-                let mut rows = events.iter().filter(|e| {
-                    e["kind"] == kind
-                        && e["detail"]["case"] == *id
-                        && e["detail"]["attempt_id"] == payment["attempt_id"]
-                });
-                let found = rows
-                    .next()
-                    .context("rotation attempt observation missing")?;
-                ensure!(
-                    rows.next().is_none(),
-                    "duplicate rotation attempt observation"
-                );
-                Ok(&found["detail"])
-            };
             if !verify_case_admission(payment, wallet, observation, round, id, promotion)? {
-                failures.push(id.clone());
+                admission_failed = true;
+                if !failures.contains(id) {
+                    failures.push(id.clone());
+                }
                 continue;
             }
-            if crate::registry::attempt_outcome(events, id, &payment["attempt_id"])?
-                == Some("EXPIRED_UNUSED")
+            if failed
+                || outcomes
+                    .get(payment["attempt_id"].as_str().context("attempt missing")?)
+                    .map(String::as_str)
+                    == Some("EXPIRED_UNUSED")
             {
                 continue;
             }
-            if round.service_cases.contains(id) {
-                let wallet_name = wallet
-                    .as_str()
-                    .context("service wallet missing")?
-                    .to_owned();
-                service_wallets.insert(wallet_name.clone());
-                let receipt = find("application_receipt")?;
-                let debit = find("application_debit_verified")?;
-                if let Some(evidence) = x402_treazury::qualification::lifecycle::refill_service(
-                    payment, receipt, debit, job,
-                )? {
-                    overlap_wallets.insert(wallet_name);
-                    overlap.push(evidence);
-                }
+            if !round.service_cases.contains(id) {
+                continue;
+            }
+            let wallet_name = wallet
+                .as_str()
+                .context("service wallet missing")?
+                .to_owned();
+            if let Some(evidence) = service_overlap(events, payment, id, job)? {
+                overlap_wallets.insert(wallet_name);
+                overlap.push(evidence);
             }
         }
     }
+    ensure!(trigger.is_some(), "promotion without depletion");
     Ok(CaseOutcomes {
         overlap,
+        admission_failed,
         failures,
         unresolved,
         service_wallets,
         overlap_wallets,
     })
+}
+
+fn service_overlap(
+    events: &[Value],
+    payment: &Value,
+    id: &str,
+    job: &str,
+) -> Result<Option<Value>> {
+    let find = |kind: &str| -> Result<&Value> {
+        let mut rows = events.iter().filter(|e| {
+            e["kind"] == kind
+                && e["detail"]["case"] == id
+                && e["detail"]["attempt_id"] == payment["attempt_id"]
+        });
+        let found = rows
+            .next()
+            .context("rotation attempt observation missing")?;
+        ensure!(
+            rows.next().is_none(),
+            "duplicate rotation attempt observation"
+        );
+        Ok(&found["detail"])
+    };
+    let receipt = find("application_receipt")?;
+    let debit = find("application_debit_verified")?;
+    if payment["lifecycle"]["available"] == false
+        || receipt["receipt"]["lifecycle"]["state"].is_null()
+    {
+        return Ok(None);
+    }
+    x402_treazury::qualification::lifecycle::refill_service(payment, receipt, debit, job)
+}
+
+// An application intent alone can survive a failed journal commit.
+// A complete case total covers every retry with proof or canonical non-use.
+fn proven_consumption(
+    admissions: &[(usize, &Value)],
+    promotion: &Promotion<'_>,
+    round: &RotationRound,
+    id: &str,
+    proofs: &std::collections::BTreeMap<String, Value>,
+    outcomes: &std::collections::BTreeMap<String, String>,
+) -> Result<bool> {
+    for (_, payment) in admissions {
+        let attempt = payment["attempt_id"].as_str().context("attempt missing")?;
+        if payment["payer_role"] == "READY"
+            && payment["pool_name"] == round.pool
+            && payment["reserve_slot"] == promotion.claim.slot
+            && payment["claim_generation"].as_i64() == Some(promotion.claim.generation)
+            && promoted_payer(payment, promotion)?
+            && (proofs.contains_key(id)
+                || outcomes.get(attempt).is_some_and(|s| s == "EXPIRED_UNUSED"))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn verify_case_admission(
@@ -447,12 +675,6 @@ fn verify_case_admission(
     id: &str,
     promotion: &Promotion<'_>,
 ) -> Result<bool> {
-    let Promotion {
-        pool,
-        generation,
-        active,
-        ..
-    } = *promotion;
     ensure!(
         payment["session"] == observation["session"]
             && payment["admitted_micros"]
@@ -466,24 +688,35 @@ fn verify_case_admission(
         "rotation payment wallet scope mismatch"
     );
     if round.service_cases.iter().any(|case| case == id) && *wallet == round.pool {
-        return Ok(payment["pool"] == pool
-            && payment["generation"].as_u64() == Some(generation)
-            && payment["address"]
-                .as_str()
-                .context("service payer missing")?
-                .parse::<Address>()?
-                == active["address"]
-                    .as_str()
-                    .context("promoted address missing")?
-                    .parse::<Address>()?);
+        return promoted_payer(payment, promotion);
     }
     Ok(true)
+}
+
+fn promoted_payer(payment: &Value, promotion: &Promotion<'_>) -> Result<bool> {
+    let Promotion {
+        pool,
+        generation,
+        active,
+        ..
+    } = *promotion;
+    Ok(payment["pool"] == pool
+        && payment["wallet"] == active["id"]
+        && payment["generation"].as_u64() == Some(generation)
+        && payment["address"]
+            .as_str()
+            .context("rotation payer missing")?
+            .parse::<Address>()?
+            == active["address"]
+                .as_str()
+                .context("promoted address missing")?
+                .parse::<Address>()?)
 }
 
 fn verify_refill_readiness(
     ready: &Value,
     boundary: &Value,
-    observation: &Value,
+    original: &Value,
     promotion: &Promotion<'_>,
 ) -> Result<()> {
     let Promotion {
@@ -493,27 +726,14 @@ fn verify_refill_readiness(
         ..
     } = *promotion;
     ensure!(
-        ready["job"] == job && ready["state"]["treasury_id"] == observation["state"]["treasury_id"],
+        ready["job"] == job && ready["state"]["treasury_id"] == boundary["before"]["treasury_id"],
         "refill readiness identity mismatch"
     );
-    let original_job = boundary["after"]["funding_jobs"]
-        .as_array()
-        .context("promotion jobs missing")?
-        .iter()
-        .find(|j| j["id"] == job)
-        .context("promoted job missing")?;
-    let completed_job = ready["state"]["funding_jobs"]
-        .as_array()
-        .context("ready jobs missing")?
-        .iter()
-        .find(|j| j["id"] == job)
-        .context("completed job missing")?;
-    for field in ["pool_id", "wallet_id", "recipient", "operation_id"] {
-        ensure!(
-            !original_job[field].is_null() && original_job[field] == completed_job[field],
-            "refill changed its original funding operation/binding"
-        );
-    }
+    let completed_job = allocation(boundary, pool, &ready["state"])
+        .context("refill changed its original funding operation/binding")?
+        .0
+        .context("ready reserve does not occupy the consumed slot")?;
+    same_job(original, completed_job)?;
     ensure!(
         refill_ready(&ready["state"], pool, job, generation)?,
         "recorded refill is not ready"
@@ -525,7 +745,7 @@ fn verify_refill_readiness(
 mod tests {
     use super::*;
     fn wallet(id: &str, n: u64, role: &str, balance: &str) -> Value {
-        json!({"id":id,"address":format!("0x{n:040x}"),"role":role,"target":"100","balance_estimate_atomic":balance,"destination_recorded":role!="ALLOCATED","destination_disputed":null})
+        json!({"id":id,"address":format!("0x{n:040x}"),"low_balance":false,"role":role,"target":"100","balance_estimate_atomic":balance,"destination_recorded":role!="ALLOCATED","destination_disputed":null})
     }
     fn balance(amount: &str) -> Value {
         json!({"schema_version":2,"confirmed_balance_atomic":amount,"latest_balance_atomic":amount,"conservative_balance_atomic":amount,"block_height":12,"block_hash":format!("0x{:064x}",1),"latest_block_height":24,"latest_block_hash":format!("0x{:064x}",2)})
@@ -541,19 +761,21 @@ mod tests {
     );
     fn fixture() -> Fixture {
         let phase:Phase=serde_json::from_value(json!({"id":"rotation","window":"w","cases":["d","s"],"pools":["pool"],"required":true,"scenario":{"kind":"rotation","refill_slots":1,"rounds":[{"pool":"pool","expected_price_usdc":"0.000010","depletion_cases":["d"],"service_cases":["s"]}]}})).unwrap();
-        let before = json!({"schema_version":2,"treasury_id":"t","pools":[{"id":"p","name":"pool","generation":0,"addresses":[wallet("a",1,"ACTIVE","0"),wallet("b",2,"READY","100")],"reserve_claims":[{"slot":"small","enabled":true,"generation":4,"wallet_id":"b","destination_ready":true}]}],"funding_jobs":[],"source_operations":[]});
-        let after = json!({"schema_version":2,"treasury_id":"t","pools":[{"id":"p","name":"pool","generation":0,"addresses":[wallet("a",1,"RETAINED","0"),wallet("b",2,"ACTIVE","90"),wallet("c",3,"ALLOCATED","0")],"reserve_claims":[{"slot":"small","enabled":true,"generation":5,"wallet_id":"c","destination_ready":false}]}],"funding_jobs":[{"id":"j","pool_id":"p","wallet_id":"c","recipient":format!("0x{:040x}",3),"target":"100","operation_id":"op","phase":"ALLOCATED"}],"source_operations":[]});
+        let before = json!({"schema_version":2,"state_schema_version":23,"treasury_id":"t","pools":[{"id":"p","name":"pool","enabled":true,"retirement_accounting":{"historical_unknown_count":0},"serving_ready":true,"inventory_ready":true,"retained_wallets":0,"retired_wallets":0,"funding_degraded":false,"generation":0,"addresses":[wallet("a",1,"ACTIVE","0"),wallet("b",2,"READY","100")],"reserve_claims":[{"slot":"small","target_atomic":"100","maximum_output_atomic":"2000000","enabled":true,"generation":4,"wallet_id":"b","destination_ready":true}]}],"funding_jobs":[],"source_operations":[]});
+        let after = json!({"schema_version":2,"state_schema_version":23,"treasury_id":"t","pools":[{"id":"p","name":"pool","enabled":true,"retirement_accounting":{"historical_unknown_count":0},"serving_ready":true,"inventory_ready":true,"retained_wallets":0,"retired_wallets":0,"funding_degraded":false,"generation":0,"addresses":[wallet("a",1,"RETAINED","0"),wallet("b",2,"ACTIVE","90"),wallet("c",3,"ALLOCATED","0")],"reserve_claims":[{"slot":"small","target_atomic":"100","maximum_output_atomic":"2000000","enabled":true,"generation":5,"wallet_id":"c","destination_ready":false}]}],"funding_jobs":[{"id":"j","pool_id":"p","pool_name":"pool","wallet_id":"c","recipient":format!("0x{:040x}",3),"target":"100","operation_id":"op","complete":false,"quoted":false,"source_status":null,"credit_recorded":false,"provider_outcome":null,"timed_out":false}],"source_operations":[]});
         let observation = json!({"session":"session","pool":"p","pool_name":"pool","observed_micros":10,"state":before,"balances":{"schema_version":2,"block_height":12,"block_hash":format!("0x{:064x}",1),"wallets":{"a":balance("0"),"b":balance("100")},"unresolved":{}}});
         let start = json!({"phase":"rotation","round":0,"request":"request","estimate":x402_treazury::qualification::depletion_estimate(&observation,"10",1).unwrap()});
         let mut ready = after.clone();
         ready["pools"][0]["addresses"][2] = wallet("c", 3, "READY", "100");
         ready["pools"][0]["reserve_claims"][0]["destination_ready"] = json!(true);
-        ready["funding_jobs"][0]["phase"] = json!("COMPLETE");
-        ready["source_operations"] =
-            json!([{"operation_id":"op","submission":"CONFIRMED","attempts":1}]);
+        ready["funding_jobs"][0]["complete"] = json!(true);
+        ready["funding_jobs"][0]["credit_recorded"] = json!(true);
+        ready["funding_jobs"][0]["source_status"] = json!("CONFIRMED");
+        ready["funding_jobs"][0]["quoted"] = json!(true);
+        ready["source_operations"] = json!([{"operation_id":"op","submission":"CONFIRMED","attempts":1,"facts":{"txid":"tx","expiry_height":200,"amount_zatoshis":100,"fee_zatoshis":10,"deadline":5000},"prepared_record_sha256":"ab".repeat(32)}]);
         let mut events = vec![
+            json!({"kind":"rotation_started","detail":start}),
             json!({"kind":"rotation_promotion","detail":{"phase":"rotation","round":0,"before":before,"after":after,"replacement_job":"j","skipped":[]}}),
-            json!({"kind":"rotation_refill_ready","detail":{"phase":"rotation","round":0,"job":"j","state":ready}}),
         ];
         let mut cases = Vec::new();
         let mut proofs = std::collections::BTreeMap::new();
@@ -562,7 +784,7 @@ mod tests {
                 json!({"case":id,"execution":"COMPLETED","semantic":"PASSED","settlement":"USED"}),
             );
             events.push(json!({"kind":"application_claim","detail":{"case":id,"server":"main","source":"api","session":"session"}}));
-            let payment = json!({"case":id,"session":"session","attempt_id":id,"pool":"p","pool_name":"pool","generation":0,"address":format!("0x{:040x}",2),"amount":"10","admitted_micros":20,"lifecycle":after});
+            let payment = json!({"payer_role":if id=="d" {"READY"}else{"ACTIVE"},"reserve_slot":"small","claim_generation":4,"case":id,"session":"session","attempt_id":id,"pool":"p","pool_name":"pool","wallet":"b","generation":0,"address":format!("0x{:040x}",2),"amount":"10","admitted_micros":20,"lifecycle":after});
             let receipt = json!({"case":id,"session":"session","attempt_id":id,"receipt":{"classification":"seller_success","transaction":id,"signed_request_started_micros":30,"response_observed_micros":40,"lifecycle":{"observed_micros":50,"state":after}}});
             let debit = json!({"case":id,"session":"session","attempt_id":id,"status":"verified","proof":{"payer":payment["address"],"amount_atomic":"10","transaction":id}});
             proofs.insert(id.into(), debit["proof"].clone());
@@ -574,6 +796,9 @@ mod tests {
                 events.push(json!({"kind":kind,"detail":detail}));
             }
         }
+        let promotion = events.remove(1);
+        events.insert(5, promotion);
+        events.push(json!({"kind":"rotation_refill_ready","detail":{"phase":"rotation","round":0,"job":"j","state":ready}}));
         (
             phase,
             events,
@@ -584,6 +809,29 @@ mod tests {
             proofs,
         )
     }
+    #[test]
+    fn single_round_baseline_orders_the_registered_observation_start_and_promotion() {
+        let events = [
+            json!({"kind":"application_session","detail":{"session":"s"}}),
+            json!({"kind":"application_pool_observation","detail":{"session":"s","request":"q"}}),
+            json!({"kind":"rotation_started","detail":{"phase":"rotation","round":0,"request":"q"}}),
+            json!({"kind":"rotation_promotion","detail":{"phase":"rotation","round":0}}),
+        ];
+        for len in 2..=4 {
+            assert_eq!(
+                round_baseline(&events[..len], "rotation", 0, 1)
+                    .unwrap()
+                    .is_some(),
+                len >= 3
+            );
+        }
+        for at in 0..3 {
+            let mut swapped = events.clone();
+            swapped.swap(at, at + 1);
+            assert!(round_baseline(&swapped, "rotation", 0, 1).is_err());
+        }
+    }
+
     #[test]
     fn promotion_service_and_confirmed_refill_are_all_required() {
         let (phase, events, cases, start, observation, config, mut proofs) = fixture();
@@ -622,8 +870,8 @@ mod tests {
             .iter_mut()
             .find(|e| e["kind"] == "application_receipt" && e["detail"]["case"] == "s")
             .unwrap();
-        receipt["detail"]["receipt"]["lifecycle"]["state"]["funding_jobs"][0]["phase"] =
-            json!("COMPLETE");
+        receipt["detail"]["receipt"]["lifecycle"]["state"]["funding_jobs"][0]["complete"] =
+            json!(true);
         let result = phase_result(
             &phase,
             &fast,
@@ -678,6 +926,29 @@ mod tests {
         .unwrap();
         assert_ne!(result["status"], "passed");
         assert_eq!(result["failed_cases"], json!(["s"]));
+        assert_eq!(result["rotation_status"], "failed");
+    }
+
+    #[test]
+    fn valid_overlap_cannot_mask_another_admission() {
+        let mut f = fixture();
+        assert_eq!(assess(&f).unwrap()["rotation_status"], "passed");
+        let mut wrong =
+            f.1.iter()
+                .find(|e| e["kind"] == "application_payment" && e["detail"]["case"] == "s")
+                .unwrap()
+                .clone();
+        wrong["detail"]["generation"] = json!(1);
+        wrong["detail"]["attempt_id"] = json!("second");
+        let ready =
+            f.1.iter()
+                .position(|e| e["kind"] == "rotation_refill_ready")
+                .unwrap();
+        f.1.insert(ready, wrong);
+        for semantic in ["PASSED", "FAILED"] {
+            f.2[1]["semantic"] = json!(semantic);
+            assert_eq!(assess(&f).unwrap()["rotation_status"], "failed");
+        }
     }
     #[test]
     fn each_service_wallet_must_be_observed_during_the_pending_refill() {
@@ -722,7 +993,7 @@ mod tests {
                 }
                 _ => unreachable!(),
             }
-            events.push(event);
+            events.insert(events.len() - 1, event);
         }
         assert_eq!(
             phase_result(
@@ -741,8 +1012,8 @@ mod tests {
             .iter_mut()
             .find(|e| e["kind"] == "application_receipt" && e["detail"]["case"] == "peer")
             .unwrap();
-        receipt["detail"]["receipt"]["lifecycle"]["state"]["funding_jobs"][0]["phase"] =
-            json!("COMPLETE");
+        receipt["detail"]["receipt"]["lifecycle"]["state"]["funding_jobs"][0]["complete"] =
+            json!(true);
         let result = phase_result(
             &phase,
             &events,
@@ -759,7 +1030,7 @@ mod tests {
     #[test]
     fn readiness_requires_current_destination_and_one_confirmed_source_submission() {
         let (_, events, _, _, _, _, _) = fixture();
-        let state = &events[1]["detail"]["state"];
+        let state = &events.last().unwrap()["detail"]["state"];
         assert!(refill_ready(state, "p", "j", 0).unwrap());
         for (pointer, value) in [
             ("/pools/0/addresses/2/destination_recorded", json!(false)),
@@ -796,11 +1067,40 @@ mod tests {
                 "{pointer}"
             );
         }
+        let mut omitted_dispute = state.clone();
+        omitted_dispute["pools"][0]["addresses"][2]
+            .as_object_mut()
+            .unwrap()
+            .remove("destination_disputed");
+        assert_eq!(
+            refill_ready(&omitted_dispute, "p", "j", 0)
+                .unwrap_err()
+                .to_string(),
+            "invalid lifecycle snapshot"
+        );
+        for field in [
+            "complete",
+            "timed_out",
+            "quoted",
+            "credit_recorded",
+            "source_status",
+            "provider_outcome",
+        ] {
+            let mut malformed = state.clone();
+            malformed["funding_jobs"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            assert!(
+                refill_ready(&malformed, "p", "j", 0).is_err(),
+                "{field} omission must fail fast"
+            );
+        }
         let mut estimate = state.clone();
         estimate["pools"][0]["addresses"][2]["balance_estimate_atomic"] = json!("0");
         assert!(refill_ready(&estimate, "p", "j", 0).unwrap());
         let mut pending = state.clone();
-        pending["funding_jobs"][0]["phase"] = json!("VERIFYING_CREDIT");
+        pending["funding_jobs"][0]["complete"] = json!(false);
         assert!(!refill_ready(&pending, "p", "j", 0).unwrap());
     }
     #[test]
@@ -853,7 +1153,7 @@ mod tests {
                 .is_none()
         );
         let mut invalid = events.clone();
-        invalid.push(events[0].clone());
+        invalid.push(events[5].clone());
         assert!(round_event(&invalid, "rotation_promotion", "rotation", 0, 2).is_err());
         invalid.last_mut().unwrap()["detail"]["round"] = json!(2);
         assert!(round_event(&invalid, "rotation_promotion", "rotation", 0, 2).is_err());
@@ -862,10 +1162,8 @@ mod tests {
     }
     #[test]
     fn provider_failure_does_not_discard_later_verified_rotation_and_refill() {
-        let (phase, events, mut cases, start, observation, config, mut proofs) = fixture();
+        let (phase, events, mut cases, start, observation, config, proofs) = fixture();
         cases[0]["semantic"] = json!("FAILED");
-        cases[0]["settlement"] = json!("NOT_SIGNED");
-        proofs.remove("d");
         let result = phase_result(
             &phase,
             &events,
@@ -944,7 +1242,7 @@ mod tests {
                 if !proof {
                     f.6.remove("d");
                 }
-                let unresolved = settlement == "UNKNOWN" || (settlement == "USED" && !proof);
+                let unresolved = settlement != "USED" || !proof;
                 let mut expected = assess(&fixture()).unwrap();
                 expected["failed_cases"] = json!(["d"]);
                 expected["status"] = json!(if unresolved { "incomplete" } else { "failed" });
@@ -959,9 +1257,51 @@ mod tests {
         f.2[0] = json!({"case":"d","execution":"SKIPPED_TARGET_REACHED","semantic":"FAILED"});
         f.1.retain(|e| e["detail"]["case"] != "d");
         f.6.remove("d");
-        assert_eq!(assess(&f).unwrap(), assess(&fixture()).unwrap());
+        assert!(assess(&f).is_err());
         f.2.remove(0);
         assert_eq!(assess(&f).unwrap_err().to_string(), "phase case missing");
+    }
+
+    #[test]
+    fn promotion_requires_the_consumed_ready_admission() {
+        for (key, value) in [
+            ("pool", json!("other")),
+            ("wallet", json!("a")),
+            ("address", json!(format!("0x{:040x}", 1))),
+            ("payer_role", json!("ACTIVE")),
+            ("generation", json!(1)),
+            ("reserve_slot", json!("large")),
+            ("claim_generation", json!(5)),
+        ] {
+            let mut f = fixture();
+            f.1[2]["detail"][key] = value;
+            assert_ne!(assess(&f).unwrap()["rotation_status"], "passed", "{key}");
+        }
+        for at in [0, 5] {
+            let mut f = fixture();
+            f.1.swap(2, at);
+            assert!(assess(&f).is_err());
+        }
+        let mut f = fixture();
+        f.1.push(json!({"kind":"payment_observed","detail":{"case":"d","owner_closed":true,"outcome":"EXPIRED_UNUSED","attempts":[{"attempt_id":"d","resolution":{"attempt_id":"d","outcome":"EXPIRED_UNUSED","height":1,"block_time":1,"hash":format!("0x{:064x}",1)}}]}}));
+        f.6.remove("d");
+        f.2[0]["semantic"] = json!("FAILED");
+        f.2[0]["settlement"] = json!("EXPIRED_UNUSED");
+        assert_eq!(assess(&f).unwrap()["rotation_status"], "passed");
+
+        // An earlier expired authorization can be the consuming attempt,
+        // even if another payer was tried later in the same case.
+        let mut retry = f.1[2].clone();
+        retry["detail"]["attempt_id"] = json!("later");
+        retry["detail"]["payer_role"] = json!("ACTIVE");
+        retry["detail"]["wallet"] = json!("a");
+        retry["detail"]["address"] = json!(format!("0x{:040x}", 1));
+        f.1.insert(3, retry);
+        f.2[0]["settlement"] = json!("USED");
+        f.6.insert("d".into(), json!({"attempts":[{"attempt_id":"later"}]}));
+        assert_eq!(assess(&f).unwrap()["rotation_status"], "passed");
+        f.1[2]["detail"]["reserve_slot"] = json!("large");
+        assert_ne!(assess(&f).unwrap()["rotation_status"], "passed");
     }
 
     #[test]
@@ -1009,9 +1349,12 @@ mod tests {
             ),
         ] {
             let mut f = fixture();
-            let mut events = json!(f.1);
-            *events.pointer_mut(pointer).unwrap() = value;
-            f.1 = events.as_array().unwrap().clone();
+            let index = if pointer.starts_with("/0/") {
+                5
+            } else {
+                f.1.len() - 1
+            };
+            *f.1[index].pointer_mut(&pointer[2..]).unwrap() = value;
             assert_eq!(assess(&f).unwrap_err().to_string(), error, "{pointer}");
         }
         for kind in [
@@ -1026,15 +1369,8 @@ mod tests {
                     .find(|e| e["kind"] == kind && e["detail"]["case"] == "s")
                     .unwrap()
                     .clone();
-            f.1.push(duplicate);
-            assert_eq!(
-                assess(&f).unwrap_err().to_string(),
-                if matches!(kind, "application_receipt" | "application_debit_verified") {
-                    "duplicate rotation attempt observation".to_owned()
-                } else {
-                    format!("duplicate rotation evidence: {kind}")
-                }
-            );
+            f.1.insert(f.1.len() - 1, duplicate);
+            assert!(assess(&f).is_err(), "duplicate {kind}");
         }
         // Case lookup deliberately retains the first match.
         let mut f = fixture();
@@ -1042,35 +1378,174 @@ mod tests {
         assert_eq!(assess(&f).unwrap(), assess(&fixture()).unwrap());
     }
 
-    #[test]
-    fn delayed_replacement_allocation_does_not_rewrite_the_promotion_snapshot() {
+    fn delayed() -> Fixture {
         let mut f = fixture();
-        let before = f.4["state"].clone();
-        let after = f.1[0]["detail"]["after"].clone();
-        let mut vacant = after.clone();
+        let promotion = &mut f.1[5]["detail"];
+        promotion["replacement_job"] = Value::Null;
+        let vacant = &mut promotion["after"];
         vacant["pools"][0]["addresses"]
             .as_array_mut()
             .unwrap()
             .pop();
         vacant["pools"][0]["reserve_claims"][0]["wallet_id"] = Value::Null;
         vacant["funding_jobs"] = json!([]);
-        f.4["state"] = before.clone();
-        f.3["estimate"] = x402_treazury::qualification::depletion_estimate(&f.4, "10", 1).unwrap();
-        f.1[0]["detail"]["before"] = before;
-        f.1[0]["detail"]["after"] = vacant;
-        f.1[0]["detail"]["replacement_job"] = Value::Null;
-        f.1[1]["detail"]["state"] = after;
-        // Skip cases to isolate the correlation between promotion and later allocation.
-        for case in &mut f.2 {
-            case["execution"] = json!("SKIPPED_TARGET_REACHED");
+        f
+    }
+
+    fn service_state<'a>(f: &'a mut Fixture, kind: &str) -> &'a mut Value {
+        let event =
+            f.1.iter_mut()
+                .find(|e| e["kind"] == kind && e["detail"]["case"] == "s")
+                .unwrap();
+        if kind == "application_payment" {
+            &mut event["detail"]["lifecycle"]
+        } else {
+            &mut event["detail"]["receipt"]["lifecycle"]["state"]
         }
-        let ready = f.1.remove(1);
-        assert_eq!(
-            assess(&f).unwrap(),
-            json!({"status":"incomplete",
-            "reason":"reserve consumption recorded; replacement readiness not yet observed"})
-        );
+    }
+
+    #[test]
+    fn delayed_allocation_uses_pending_service_without_rewriting_promotion() {
+        let mut f = delayed();
+        let promotion = f.1[0].clone();
+        assert_eq!(assess(&f).unwrap(), assess(&fixture()).unwrap());
+        assert_eq!(f.1[0], promotion);
+        let ready = f.1.pop().unwrap();
+        let pending = assess(&f).unwrap();
+        assert_eq!(pending["status"], "incomplete");
+        assert_eq!(pending["pending_service"][0]["job"], "j");
         f.1.insert(1, ready);
-        assert_eq!(assess(&f).unwrap_err().to_string(), "promoted job missing");
+        assert!(
+            assess(&f).is_err(),
+            "pending service cannot follow readiness"
+        );
+    }
+
+    #[test]
+    fn service_timeout_evidence_is_independent_of_allocation_identity() {
+        for kind in ["application_payment", "application_receipt"] {
+            for timeout in [
+                None,
+                Some(Value::Null),
+                Some(json!("false")),
+                Some(json!(1)),
+            ] {
+                let mut f = delayed();
+                let job = &mut service_state(&mut f, kind)["funding_jobs"][0];
+                if let Some(value) = timeout {
+                    job["timed_out"] = value;
+                } else {
+                    job.as_object_mut().unwrap().remove("timed_out");
+                }
+                assert_eq!(assess(&f).unwrap()["status"], "incomplete");
+                service_state(&mut f, kind)["funding_jobs"][0]["recipient"] = json!("changed");
+                assert!(assess(&f).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn readiness_cannot_supply_missing_pending_service_evidence() {
+        let mut f = delayed();
+        let vacant = f.1[0]["detail"]["after"].clone();
+        *service_state(&mut f, "application_payment") = vacant.clone();
+        // Allocation during the call cannot prove a full pending interval.
+        let result = assess(&f).unwrap();
+        assert_eq!(result["status"], "incomplete");
+        assert_eq!(result["pending_service_status"], "not_observed");
+        *service_state(&mut f, "application_receipt") = vacant;
+        assert_eq!(assess(&f).unwrap()["status"], "incomplete");
+        let mut f = delayed();
+        service_state(&mut f, "application_payment")["funding_jobs"][0]["operation_id"] =
+            Value::Null;
+        assert_eq!(assess(&f).unwrap()["status"], "incomplete");
+        for kind in ["application_payment", "application_receipt"] {
+            let mut f = delayed();
+            *service_state(&mut f, kind) = if kind == "application_payment" {
+                json!({"available":false,"reason":"status_observation_unavailable"})
+            } else {
+                Value::Null
+            };
+            assert_eq!(assess(&f).unwrap()["status"], "incomplete");
+        }
+    }
+
+    #[test]
+    fn another_valid_promotion_cannot_supply_the_delayed_replacement() {
+        let mut f = delayed();
+        let mut other = service_state(&mut f, "application_payment").clone();
+        let boundary = &mut f.1[5]["detail"];
+        let large = json!({"slot":"large","target_atomic":"100","maximum_output_atomic":"2000000","enabled":true,"generation":9,"wallet_id":"d","destination_ready":true});
+        for state in ["before", "after"] {
+            let pool = &mut boundary[state]["pools"][0];
+            pool["addresses"]
+                .as_array_mut()
+                .unwrap()
+                .push(wallet("d", 4, "READY", "100"));
+            pool["reserve_claims"]
+                .as_array_mut()
+                .unwrap()
+                .push(large.clone());
+        }
+        let pool = &mut other["pools"][0];
+        pool["addresses"][1] = wallet("b", 2, "READY", "100");
+        pool["addresses"]
+            .as_array_mut()
+            .unwrap()
+            .push(wallet("d", 4, "ACTIVE", "90"));
+        pool["reserve_claims"] = json!([
+            boundary["before"]["pools"][0]["reserve_claims"][0],
+            {"slot":"large","target_atomic":"100","maximum_output_atomic":"2000000","enabled":true,"generation":10,"wallet_id":"c","destination_ready":false}
+        ]);
+        assert!(
+            allocation(boundary, "p", &boundary["after"])
+                .unwrap()
+                .0
+                .is_none()
+        );
+        assert_eq!(
+            x402_treazury::qualification::lifecycle::consumed_reserve(
+                &boundary["before"],
+                &other,
+                "p"
+            )
+            .unwrap()
+            .as_deref(),
+            Some("j")
+        );
+        assert!(allocation(boundary, "p", &other).is_err());
+    }
+
+    #[test]
+    fn delayed_allocation_rejects_changed_service_or_readiness_evidence() {
+        for (path, value) in [
+            ("/pools/0/reserve_claims/0/generation", json!(6)),
+            ("/pools/0/reserve_claims/0/slot", json!("large")),
+            ("/funding_jobs/0/id", json!("other")),
+            ("/funding_jobs/0/operation_id", json!("other")),
+            ("/funding_jobs/0/wallet_id", json!("other")),
+            ("/funding_jobs/0/recipient", json!(format!("0x{:040x}", 4))),
+        ] {
+            for kind in [
+                "application_payment",
+                "application_receipt",
+                "rotation_refill_ready",
+            ] {
+                let mut f = delayed();
+                let state = if kind == "rotation_refill_ready" {
+                    &mut f.1.last_mut().unwrap()["detail"]["state"]
+                } else {
+                    service_state(&mut f, kind)
+                };
+                *state.pointer_mut(path).unwrap() = value.clone();
+                assert!(assess(&f).is_err(), "{kind} {path}");
+            }
+        }
+        // Consistent admission and receipt still have to match readiness.
+        let mut f = delayed();
+        for kind in ["application_payment", "application_receipt"] {
+            service_state(&mut f, kind)["funding_jobs"][0]["operation_id"] = json!("other");
+        }
+        assert!(assess(&f).is_err());
     }
 }

@@ -1,16 +1,10 @@
 //! Project application-recorded HTTP scopes into one registered Tor interval.
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use x402_treazury::network::ScopeObservation;
+use x402_treazury::qualification::events::ApplicationNetworkScope;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Detail {
-    session: String,
-    observation: ScopeObservation,
-}
 pub fn from_report(report: &Value, sessions: &BTreeSet<String>) -> Result<Vec<ScopeObservation>> {
     let events = report["runtime_events"]
         .as_array()
@@ -37,7 +31,8 @@ pub fn from_report(report: &Value, sessions: &BTreeSet<String>) -> Result<Vec<Sc
         .iter()
         .filter(|event| event["kind"] == "application_network_scope")
     {
-        let detail: Detail = serde_json::from_value(event["detail"].clone())?;
+        let detail: ApplicationNetworkScope =
+            x402_treazury::qualification::records::decode(&event["detail"])?;
         ensure!(
             registered.contains(&detail.session),
             "HTTP scope belongs to an unregistered application session"

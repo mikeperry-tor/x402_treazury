@@ -65,6 +65,22 @@ bearer_token_env="TOKEN"
     })).unwrap();
     (m, state)
 }
+fn add_relay_fixture(m: &manifest::Manifest) -> std::io::Result<()> {
+    let root = m.deployment.parent().unwrap();
+    std::fs::write(
+        root.join("relay.json"),
+        r#"{"paths":{"/curl":{"post":{}}}}"#,
+    )?;
+    std::fs::write(
+        root.join("base.toml"),
+        "relay_format='curl'\nspec='relay.json'\nbase_url='https://relay.example.com'\n",
+    )?;
+    std::fs::write(root.join("relay.toml"), "extends='base.toml'")?;
+    let mut config = std::fs::read_to_string(&m.deployment)?;
+    config.push_str("\n[relay_fallback]\nprovider_metadata=false\napi_requests=true\nrelays.GET=['relay.toml']\nrelays.POST=['relay.toml']\n");
+    std::fs::write(&m.deployment, config)
+}
+
 #[tokio::test]
 async fn production_startup_preserves_inventory_without_endpoint_pricing_probes() {
     use std::sync::{
@@ -120,7 +136,11 @@ async fn production_startup_preserves_inventory_without_endpoint_pricing_probes(
             .replace("https://example.invalid", &base)
             .replace("127.0.0.1:18777", &addr.to_string());
         std::fs::write(&m.deployment, text).unwrap();
+        add_relay_fixture(&m).unwrap();
         let (plan, pins) = preparation::collect_catalogs(&m, &state).await.unwrap();
+        // The registered application must have no dependency on the original relay files.
+        std::fs::write(tmp.path().join("base.toml"), "invalid").unwrap();
+        std::fs::write(tmp.path().join("relay.json"), "invalid").unwrap();
         let auth = registry::Authorization {
             version: 1,
             id: "reviewed".into(),
@@ -178,6 +198,29 @@ async fn production_catalogs_are_frozen_validated_and_bound_to_registry() {
         r.report(Some(&m.run_id), 3).unwrap()["execution_available"],
         true
     );
+    let deployment = artifacts.directory.join("deployment.toml");
+    let original = files::read_private(&deployment).unwrap();
+    std::fs::write(
+        &deployment,
+        [original.as_slice(), b"\n# changed\n"].concat(),
+    )
+    .unwrap();
+    assert!(
+        r.application_binding(
+            &m.run_id,
+            "changed",
+            files::hash_private(&deployment).unwrap(),
+            100
+        )
+        .is_err()
+    );
+    assert!(
+        artifacts
+            .read("deployment.toml", files::DOCUMENT_BYTES)
+            .is_err()
+    );
+    r.require_unstarted(&m.run_id).unwrap();
+    std::fs::write(deployment, original).unwrap();
     // Vendor changes after preparation do not change the frozen documents.
     std::fs::write(tmp.path().join("spec.json"), "{}").unwrap();
     artifacts.verify(&m, &pins).unwrap();
@@ -185,11 +228,145 @@ async fn production_catalogs_are_frozen_validated_and_bound_to_registry() {
     assert!(
         artifacts
             .verify(&m, &pins)
-            .unwrap_err()
+            .err()
+            .expect("changed artifact accepted")
             .to_string()
             .contains("artifact changed")
     );
 }
+#[tokio::test]
+async fn registered_child_rejects_changed_frozen_source_before_serving() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (m, state) = fixture(tmp.path());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let config = std::fs::read_to_string(&m.deployment)?
+        .replace("127.0.0.1:18777", &listener.local_addr()?.to_string());
+    std::fs::write(&m.deployment, config)?;
+    add_relay_fixture(&m)?;
+    let (mut registry, pins) = prepare_unsigned(&m, &state).await;
+    let catalogs = pins.catalogs.unwrap();
+    let now = i64::try_from(x402_treazury::rotation::base::now()?)?;
+    let end = registry.begin_execution(&m.run_id, now)?;
+    let binding = registry.application_binding(
+        &m.run_id,
+        "child",
+        catalogs.files["deployment.toml"].clone(),
+        end,
+    )?;
+    registry.event(&m.run_id, "application_session", &json!(binding), now)?;
+    let directory = &catalogs.directory;
+    files::publish(
+        &directory.join("binding.json"),
+        &serde_json::to_vec(&binding)?,
+    )?;
+    let snapshot = catalogs.snapshot("snapshot.json")?;
+    let relays = &snapshot["deployment"]["relay_fallback"]["relays"];
+    assert_eq!(relays["GET"], relays["POST"]);
+    drop(listener);
+    for name in ["source-api.json", "relay-0.toml", "relay-0.json"] {
+        let path = directory.join(name);
+        let original = catalogs.read(name, files::CATALOG_BYTES)?;
+        let changed = if name.ends_with(".toml") {
+            std::str::from_utf8(&original)?
+                .replace("relay.example.com", "changed.example.com")
+                .into_bytes()
+        } else {
+            [original.as_slice(), b" "].concat()
+        };
+        assert_ne!(changed, original);
+        std::fs::write(&path, changed)?;
+        let child = process::Process::launch(
+            &m.binary,
+            &[
+                "serve",
+                "--config",
+                directory.join("deployment.toml").to_str().unwrap(),
+                "--qualification-unsigned",
+                "--qualification-parent-stdin",
+                "--qualification-binding",
+                "binding.json",
+                "--qualification-no-new-funding",
+            ]
+            .map(String::from),
+            &std::collections::BTreeMap::from([("TOKEN".into(), "fixture".into())]),
+            directory,
+            files::DOCUMENT_BYTES,
+            (&tokio_util::sync::CancellationToken::new(), None),
+        )?;
+        let result = child
+            .wait(
+                std::time::Duration::from_secs(m.limits.call_seconds),
+                std::time::Duration::from_secs(m.limits.cleanup_seconds),
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await?;
+        assert_eq!(result.reason, "exited");
+        assert!(!result.success && result.valid_output() && !result.forced_kill);
+        assert_eq!(registry.execution_state(&m.run_id, "read")?, "UNATTEMPTED");
+        std::fs::write(&path, original)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn catalog_inspection_uses_the_planned_provider_and_checks_the_private_copy()
+-> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (m, state) = fixture(tmp.path());
+    let dir = tmp.path().join("provider");
+    std::fs::create_dir(&dir)?;
+    let provider = dir.join("source.toml");
+    std::fs::write(&provider, "spec = '../spec.json'")?;
+    let text = std::fs::read_to_string(&m.deployment)?
+        .replace("spec=\"spec.json\"", "extends='provider/source.toml'");
+    std::fs::write(&m.deployment, text)?;
+    let inputs = preparation::collect(&m, &state).await?;
+    // Change an inherited setting between planning and the first child.
+    std::fs::write(&provider, "spec = 'missing.json'")?;
+    let result = preparation::collect_catalogs_confined(
+        &m,
+        inputs,
+        None,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    assert!(result.is_err());
+    let evidence = m.evidence_dir.join(&m.run_id);
+    let snapshot: serde_json::Value =
+        serde_json::from_slice(&files::read_private(&evidence.join("catalog.stdout"))?)?;
+    assert!(snapshot["sources"]["api"]["document"]["paths"]["/read"].is_object());
+
+    let copy = evidence.join("inspection.toml");
+    let original = files::read_private(&copy)?;
+    let changed = std::str::from_utf8(&original)?
+        .replace("https://example.invalid", "https://changed.invalid");
+    assert_ne!(original, changed.as_bytes());
+    std::fs::write(&copy, changed)?;
+    for (digest, success) in [
+        (files::hash(&original), false),
+        (files::hash_private(&copy)?, true),
+    ] {
+        let output = tokio::process::Command::new(&m.binary)
+            .env_clear()
+            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
+            .args(["config", "check", "--config"])
+            .arg(&copy)
+            .args([
+                "--qualification-snapshot",
+                "--qualification-config-sha256",
+                &digest,
+            ])
+            .output()
+            .await?;
+        assert_eq!(output.status.success(), success);
+        let snapshot: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        if !success {
+            assert_eq!(snapshot["catalog_stages"], json!([]));
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn filtered_tool_and_invalid_arguments_never_prepare() {
     let tmp = tempfile::tempdir().unwrap();
@@ -249,7 +426,17 @@ async fn runner_executes_concurrent_keyless_cases_once_and_retains_failures() {
     let count = Arc::new(AtomicUsize::new(0));
     let active = Arc::new(AtomicUsize::new(0));
     let maximum = Arc::new(AtomicUsize::new(0));
-    let mut app = Router::new();
+    let prices = Arc::new(AtomicUsize::new(0));
+    let seen = prices.clone();
+    let mut app = Router::new()
+        .route("/gone", get(|| async { StatusCode::GONE }))
+        .route(
+            "/prices",
+            get(move || async move {
+                seen.fetch_add(1, Ordering::SeqCst);
+                "{}"
+            }),
+        );
     for (path, paid) in [("/read", false), ("/paid", true)] {
         let count = count.clone();
         let active = active.clone();
@@ -292,34 +479,33 @@ async fn runner_executes_concurrent_keyless_cases_once_and_retains_failures() {
         .unwrap()
         .replace("https://example.invalid", &base)
         .replace("127.0.0.1:18777", &addr.to_string());
+    let text =
+        format!("{text}\n[sources.api.pricing]\nsource='{base}/prices'\nformat='x402-discovery'\n");
     std::fs::write(&m.deployment, text).unwrap();
     let spec_path = tmp.path().join("spec.json");
     let mut spec: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&spec_path).unwrap()).unwrap();
+    spec["paths"]["/gone"] = json!({"get":{}});
     spec["paths"]["/paid"] = json!({"get":{}});
     std::fs::write(spec_path, spec.to_string()).unwrap();
     let mut case = m.cases[0].clone();
     case.id = "rejected".into();
     case.tool = "api_paid".into();
     case.arguments.clear();
+    m.cases.push(case.clone());
+    case.id = "removed".into();
+    case.tool = "api_gone".into();
     m.cases.push(case);
-    m.limits.max_in_flight = 2;
+    m.limits.max_in_flight = 3;
+    m.phases[0].cases.push("removed".into());
     m.phases[0].cases.push("rejected".into());
     m.phases[0].scenario = manifest::Scenario::Concurrency {
-        batches: vec![vec!["read".into(), "rejected".into()]],
+        batches: vec![vec!["removed".into(), "read".into(), "rejected".into()]],
     };
-    let (plan, pins) = preparation::collect_catalogs(&m, &state).await.unwrap();
-    let auth = registry::Authorization {
-        version: 1,
-        id: "reviewed".into(),
-        treasury_id: m.treasury_id.clone(),
-        cumulative_test_budget_usdc: "0".into(),
-        cumulative_new_jobs: 0,
-    };
-    let mut r = registry::Registry::authorize(&state, &auth, 2).unwrap();
-    r.prepare(&plan, &pins, 2).unwrap();
+    let (r, pins) = prepare_unsigned(&m, &state).await;
+    let digest = pins.catalogs.unwrap().files["deployment.toml"].clone();
     let binding = r
-        .application_binding(&m.run_id, "path_check", "0".repeat(64), 100)
+        .application_binding(&m.run_id, "path_check", digest, 100)
         .unwrap();
     assert_eq!(
         binding.registry,
@@ -332,6 +518,8 @@ async fn runner_executes_concurrent_keyless_cases_once_and_retains_failures() {
     assert_eq!(execution::run(&state, &m.run_id).await.unwrap(), 2);
     assert_eq!(count.load(Ordering::SeqCst), 2);
     assert_eq!(maximum.load(Ordering::SeqCst), 2);
+    // A final unsigned 410 cannot refresh a frozen source or fetch new prices.
+    assert_eq!(prices.load(Ordering::SeqCst), 0);
     assert!(
         execution::run(&state, &m.run_id)
             .await
@@ -350,10 +538,14 @@ async fn runner_executes_concurrent_keyless_cases_once_and_retains_failures() {
             .all(|c| c["execution"] == "COMPLETED" && c["settlement"] == "NOT_SIGNED")
     );
     assert_eq!(report["api_reserved_atomic"], 0);
-    assert_eq!(r.application_evidence(&m.run_id).unwrap()["claims"], 2);
+    assert_eq!(r.application_evidence(&m.run_id).unwrap()["claims"], 3);
+    // Simulate lost evidence between reports, outside the owner's snapshot.
+    drop(r);
     let db = rusqlite::Connection::open(state.join("live-integration/registry.sqlite")).unwrap();
     db.execute("DELETE FROM events WHERE kind='application_finished'", [])
         .unwrap();
+    drop(db);
+    let r = registry::Registry::open(&state, true).unwrap();
     assert!(
         r.application_evidence(&m.run_id)
             .unwrap_err()
@@ -419,17 +611,8 @@ async fn runner_response_limit_and_timeout_are_visible_and_never_replayed() {
     m.phases[0].cases.push("slow".into());
     m.limits.result_bytes = 2000;
     m.limits.call_seconds = 1;
-    let (plan, pins) = preparation::collect_catalogs(&m, &state).await.unwrap();
-    let auth = registry::Authorization {
-        version: 1,
-        id: "reviewed".into(),
-        treasury_id: m.treasury_id.clone(),
-        cumulative_test_budget_usdc: "0".into(),
-        cumulative_new_jobs: 0,
-    };
-    let mut r = registry::Registry::authorize(&state, &auth, 2).unwrap();
-    r.prepare(&plan, &pins, 2).unwrap();
-    drop(r);
+    let (registry, pins) = prepare_unsigned(&m, &state).await;
+    drop(registry);
     assert_eq!(execution::run(&state, &m.run_id).await.unwrap(), 3);
     assert_eq!(count.load(Ordering::SeqCst), 2);
     let r = registry::Registry::open(&state, true).unwrap();
@@ -600,13 +783,7 @@ fn identity_fixture_child(name: &str) {
         .args(["--ignored", "--exact", name, "--nocapture"])
         .output()
         .unwrap();
-    assert!(
-        result.status.success()
-            && String::from_utf8_lossy(&result.stdout).contains("1 passed; 0 failed"),
-        "{} {}",
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
-    );
+    crate::exact::assert_passed(&result);
 }
 #[test]
 #[ignore = "isolated network owner; invoked by parent"]
@@ -945,12 +1122,13 @@ async fn large_catalog_evidence_preserves_full_documents_without_raising_result_
         // Normal result/document reads retain their smaller explicit bound.
         let error = files::read(&path).unwrap_err().to_string();
         assert!(error.contains("16777216 byte limit"));
-        let snapshot: serde_json::Value =
-            serde_json::from_slice(&files::read_catalog(&path).unwrap()).unwrap();
+        let snapshot = artifacts.snapshot(name).unwrap();
         assert_eq!(snapshot["sources"]["api"]["document"], document);
     }
     let frozen: serde_json::Value = serde_json::from_slice(
-        &files::read_catalog(&artifacts.directory.join("source-api.json")).unwrap(),
+        &artifacts
+            .read("source-api.json", files::CATALOG_BYTES)
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(frozen, document);
@@ -1144,17 +1322,7 @@ async fn runner_skips_closed_windows_and_failed_dependencies_but_runs_independen
         phase.depends_on = dependencies;
         m.phases.push(phase);
     }
-    let (plan, pins) = preparation::collect_catalogs(&m, &state).await.unwrap();
-    let auth = registry::Authorization {
-        version: 1,
-        id: "reviewed".into(),
-        treasury_id: m.treasury_id.clone(),
-        cumulative_test_budget_usdc: "0".into(),
-        cumulative_new_jobs: 0,
-    };
-    let mut registry = registry::Registry::authorize(&state, &auth, 2).unwrap();
-    registry.prepare(&plan, &pins, 2).unwrap();
-    drop(registry);
+    drop(prepare_unsigned(&m, &state).await);
     assert_eq!(execution::run(&state, &m.run_id).await.unwrap(), 3);
     assert_eq!(*seen.lock().unwrap(), ["read", "independent"]);
     let registry = registry::Registry::open(&state, true).unwrap();
@@ -1186,20 +1354,122 @@ async fn runner_skips_closed_windows_and_failed_dependencies_but_runs_independen
 
 #[cfg(unix)]
 #[tokio::test]
-#[ignore = "owned subprocess helper for runner cancellation characterization"]
-async fn runner_cancellation_subprocess_helper() {
-    let Some(state) = std::env::var_os("X402_TEST_CANCELLATION_STATE") else {
+#[ignore = "isolated preparation supervisor invoked by parent"]
+async fn preparation_signal_helper() {
+    let Some(root) = std::env::var_os("X402_TEST_PREPARE_ROOT") else {
         return;
     };
-    assert_eq!(
-        execution::run(Path::new(&state), "prepared").await.unwrap(),
-        3
+    let root = Path::new(&root);
+    assert!(
+        execute(Command::Prepare {
+            state_dir: root.join("state"),
+            manifest: root.join("manifest.toml"),
+        })
+        .await
+        .is_err()
     );
 }
 
 #[cfg(unix)]
 #[tokio::test]
+async fn direct_preparation_signal_drains_inspector_without_admitting_run() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let (mut m, state) = fixture(root);
+    m.binary = root.join("inspector");
+    std::fs::write(&m.binary, "#!/bin/sh\n: > started\nread line || exit 0\n")?;
+    std::fs::set_permissions(&m.binary, std::fs::Permissions::from_mode(0o700))?;
+    std::fs::write(root.join("manifest.toml"), toml::to_string(&m)?)?;
+    let auth = registry::Authorization {
+        version: 1,
+        id: m.registry_authorization.clone(),
+        treasury_id: m.treasury_id.clone(),
+        cumulative_test_budget_usdc: "0".into(),
+        cumulative_new_jobs: 0,
+    };
+    drop(registry::Registry::authorize(&state, &auth, 2)?);
+    let mut supervisor = tokio::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "preparation_signal_helper",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env_clear()
+        .envs(std::env::var("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
+        .env("X402_TEST_PREPARE_ROOT", root)
+        .kill_on_drop(true)
+        .spawn()?;
+    let dir = m.evidence_dir.join(&m.run_id);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(m.limits.run_seconds),
+        async {
+            while !dir.join("started").exists() {
+                assert!(supervisor.try_wait().unwrap().is_none());
+                tokio::task::yield_now().await;
+            }
+        },
+    )
+    .await?;
+    // Only signal the supervisor. The inspector exits on EOF during cleanup.
+    assert!(
+        std::process::Command::new("kill")
+            .args(["-TERM", &supervisor.id().unwrap().to_string()])
+            .status()?
+            .success()
+    );
+    let status = tokio::time::timeout(
+        std::time::Duration::from_secs(m.limits.run_seconds),
+        supervisor.wait(),
+    )
+    .await??;
+    assert!(status.success());
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("build.process.json"))?)?;
+    assert_eq!(record["reason"], "cancelled");
+    assert_eq!(record["success"], true);
+    assert_eq!(record["forced_kill"], false);
+    let registry = registry::Registry::open(&state, false)?;
+    assert!(registry.manifest(&m.run_id).is_err());
+    assert!(registry.pins(&m.run_id).is_err());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "owned subprocess helper for runner cancellation characterization"]
+async fn runner_cancellation_subprocess_helper() {
+    let Some(state) = std::env::var_os("X402_TEST_CANCELLATION_STATE") else {
+        return;
+    };
+    let result = execution::run(Path::new(&state), "prepared").await;
+    if std::env::var_os("X402_TEST_DISCONNECTED").is_some() {
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+        // The test harness would itself write to the closed stdout pipe.
+        std::process::exit(0);
+    }
+    assert_eq!(result.unwrap(), 3);
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn runner_cancellation_retains_completed_peer_and_pending_claim_while_draining_child() {
+    cancellation_with_output(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn runner_cancellation_drains_after_output_disconnects() {
+    cancellation_with_output(true).await;
+}
+
+#[cfg(unix)]
+async fn cancellation_with_output(disconnected: bool) {
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -1267,18 +1537,12 @@ async fn runner_cancellation_retains_completed_peer_and_pending_claim_while_drai
     m.phases[0].scenario = manifest::Scenario::Concurrency {
         batches: vec![vec!["read".into(), "pending".into()]],
     };
-    let (plan, pins) = preparation::collect_catalogs(&m, &state).await.unwrap();
-    let auth = registry::Authorization {
-        version: 1,
-        id: "reviewed".into(),
-        treasury_id: m.treasury_id.clone(),
-        cumulative_test_budget_usdc: "0".into(),
-        cumulative_new_jobs: 0,
-    };
-    let mut registry = registry::Registry::authorize(&state, &auth, 2).unwrap();
-    registry.prepare(&plan, &pins, 2).unwrap();
-    drop(registry);
-    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+    drop(prepare_unsigned(&m, &state).await);
+    let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+    if disconnected {
+        command.env("X402_TEST_DISCONNECTED", "1");
+    }
+    let mut child = command
         .args([
             "--exact",
             "runner_cancellation_subprocess_helper",
@@ -1286,7 +1550,11 @@ async fn runner_cancellation_retains_completed_peer_and_pending_claim_while_drai
             "--nocapture",
         ])
         .env("X402_TEST_CANCELLATION_STATE", &state)
-        .stdout(std::process::Stdio::null())
+        .stdout(if disconnected {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()
@@ -1299,9 +1567,7 @@ async fn runner_cancellation_retains_completed_peer_and_pending_claim_while_drai
         let mut lines = tokio::io::BufReader::new(stderr).lines();
         let mut text = String::new();
         while let Some(line) = lines.next_line().await.unwrap() {
-            if line.contains(
-                "qualification stopping: draining the supervised application deliberately",
-            ) {
+            if line.contains("X402_TEST_CANCEL_OBSERVED") {
                 notify.notify_one();
             }
             assert!(
@@ -1344,6 +1610,13 @@ async fn runner_cancellation_retains_completed_peer_and_pending_claim_while_drai
     })
     .await
     .unwrap();
+    if disconnected {
+        drain.abort();
+        while !drain.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        drop(child.stdout.take());
+    }
     // Signal only the helper whose process handle we still own. Its production
     // signal handler cancels execution and drains the separately owned app.
     assert!(
@@ -1353,23 +1626,36 @@ async fn runner_cancellation_retains_completed_peer_and_pending_claim_while_drai
             .unwrap()
             .success()
     );
-    tokio::time::timeout(std::time::Duration::from_secs(10), stopping.notified())
-        .await
-        .unwrap();
+    let cancelled = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        if !disconnected {
+            return stopping.notified().await;
+        }
+        let db = rusqlite::Connection::open_with_flags(
+            state.join("live-integration/registry.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ).unwrap();
+        while !db.query_row::<bool,_,_>(
+            "SELECT execution='TRANSPORT_UNCERTAIN' FROM cases WHERE run='prepared' AND id='pending'",
+            [], |r| r.get(0),
+        ).unwrap() {
+            tokio::task::yield_now().await;
+        }
+    }).await;
     release.notify_one();
     let status = tokio::time::timeout(std::time::Duration::from_secs(20), child.wait())
         .await
         .unwrap()
         .unwrap();
-    let diagnostics = tokio::time::timeout(std::time::Duration::from_secs(10), drain)
-        .await
-        .unwrap()
-        .unwrap();
+    let diagnostics = if disconnected {
+        String::new()
+    } else {
+        tokio::time::timeout(std::time::Duration::from_secs(10), drain)
+            .await
+            .unwrap()
+            .unwrap()
+    };
     assert!(status.success(), "{diagnostics}");
-    assert!(
-        diagnostics.contains("qualification cancelled") || diagnostics.contains("case cancelled"),
-        "must observe explicit cancellation, not a coincident deadline: {diagnostics}"
-    );
+    assert!(cancelled.is_ok(), "{diagnostics}");
     assert_eq!(count.load(Ordering::SeqCst), 2);
     let registry = registry::Registry::open(&state, true).unwrap();
     let report = registry.report(Some(&m.run_id), 3).unwrap();
@@ -1379,10 +1665,18 @@ async fn runner_cancellation_retains_completed_peer_and_pending_claim_while_drai
         "COMPLETED"
     );
     let pending = cases.iter().find(|c| c["case"] == "pending").unwrap();
-    assert!(matches!(
-        pending["execution"].as_str(),
-        Some("DISPATCHING" | "TRANSPORT_UNCERTAIN")
-    ));
+    assert_eq!(pending["execution"], "TRANSPORT_UNCERTAIN");
+    for kind in ["mcp_failure", "mcp_finished"] {
+        assert_eq!(
+            report["runtime_events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e["kind"] == kind && e["detail"]["case"] == "pending")
+                .count(),
+            1
+        );
+    }
     assert_eq!(pending["reservation_atomic"], 0);
     assert!(
         pending["result_hash"].is_null(),
@@ -1410,4 +1704,140 @@ async fn runner_cancellation_retains_completed_peer_and_pending_claim_while_drai
     );
     assert_eq!(count.load(Ordering::SeqCst), 2);
     server.abort();
+}
+
+#[cfg(test)]
+#[path = "support/exact.rs"]
+mod exact;
+
+async fn prepare_unsigned(
+    m: &manifest::Manifest,
+    state: &Path,
+) -> (registry::Registry, registry::Pins) {
+    let (plan, pins) = preparation::collect_catalogs(m, state).await.unwrap();
+    let auth = registry::Authorization {
+        version: 1,
+        id: "reviewed".into(),
+        treasury_id: m.treasury_id.clone(),
+        cumulative_test_budget_usdc: "0".into(),
+        cumulative_new_jobs: 0,
+    };
+    let mut r = registry::Registry::authorize(state, &auth, 2).unwrap();
+    r.prepare(&plan, &pins, 2).unwrap();
+    (r, pins)
+}
+
+#[test]
+fn restart_and_refill_follow_serialized_store_evidence() -> anyhow::Result<()> {
+    use x402_treazury::qualification::lifecycle::restart::{self, Checkpoint::*};
+    use x402_treazury::rotation::store::Store;
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("state");
+    let mut store = Store::create(&state, &tmp.path().join("key"), 1, b"fixture")?;
+    let pool = capacity_fixture::declare_and_allocate!(
+        store,
+        "pool",
+        capacity_fixture::two_reserves("1"),
+        Some(alloy_primitives::U256::from(1_000_000u64)),
+        0
+    )?;
+    let job = store.funding_jobs()?.remove(0);
+    let snapshot = store.qualification_lifecycle()?;
+    assert!(restart::observed(&snapshot, &pool, &job.id, QueuedRefill)?);
+    assert!(!rotation_report::refill_ready(
+        &snapshot, &pool, &job.id, 0
+    )?);
+    let db = rusqlite::Connection::open(state.join("state.sqlite"))?;
+    db.execute(
+        "UPDATE funding_progress SET quote=x'01' WHERE job_id=?1",
+        [&job.id],
+    )?;
+    db.execute(
+        "INSERT INTO outgoing VALUES (?1,'RESOLVED',x'01',1,x'02')",
+        [&job.operation_id],
+    )?;
+    let facts = json!({"txid":"a".repeat(64),"expiry_height":100,"amount_zatoshis":8,"fee_zatoshis":2,"deadline":1000});
+    db.execute(
+        "INSERT INTO treasury_operations VALUES (?1,?2,'CONFIRMED',1)",
+        rusqlite::params![job.operation_id, facts.to_string()],
+    )?;
+    for status in ["BROADCAST_REQUESTED", "UNKNOWN", "BROADCAST", "CONFIRMED"] {
+        db.execute("UPDATE treasury_operations SET submission=?1", [status])?;
+        let snapshot = store.qualification_lifecycle()?;
+        assert!(!restart::missed(
+            &snapshot["funding_jobs"][0],
+            SubmittedDeposit
+        ));
+        assert_eq!(
+            restart::observed(&snapshot, &pool, &job.id, SubmittedDeposit)?,
+            matches!(status, "BROADCAST" | "CONFIRMED")
+        );
+    }
+    let confirmed = store.qualification_lifecycle()?;
+    assert!(restart::observed(
+        &confirmed,
+        &pool,
+        &job.id,
+        SubmittedDeposit
+    )?);
+    // Real serialized expired operations project submission='EXPIRED' with 0 or 1 attempts.
+    db.execute(
+        "INSERT INTO expired_operations VALUES (?1,101,1)",
+        [&job.operation_id],
+    )?;
+    for (submission, attempts) in [("PREPARED", 0), ("UNKNOWN", 1)] {
+        db.execute(
+            "UPDATE treasury_operations SET submission=?1,attempts=?2",
+            rusqlite::params![submission, attempts],
+        )?;
+        let expired = store.qualification_lifecycle()?;
+        assert_eq!(expired["funding_jobs"][0]["source_status"], "EXPIRED");
+        assert_eq!(expired["source_operations"][0]["submission"], "EXPIRED");
+        assert!(restart::missed(
+            &expired["funding_jobs"][0],
+            SubmittedDeposit
+        ));
+        assert!(!restart::observed(
+            &expired,
+            &pool,
+            &job.id,
+            SubmittedDeposit
+        )?);
+    }
+    db.execute(
+        "DELETE FROM expired_operations WHERE id=?1",
+        [&job.operation_id],
+    )?;
+    db.execute(
+        "UPDATE treasury_operations SET submission='CONFIRMED',attempts=1",
+        [],
+    )?;
+    db.execute(
+        "UPDATE funding_progress SET provider_success=1 WHERE job_id=?1",
+        [&job.id],
+    )?;
+    let advanced = store.qualification_lifecycle()?;
+    assert!(!restart::observed(
+        &advanced,
+        &pool,
+        &job.id,
+        SubmittedDeposit
+    )?);
+    db.execute(
+        "UPDATE wallets SET role='READY' WHERE id=?1",
+        [&job.wallet_id],
+    )?;
+    db.execute("UPDATE funding_jobs SET state='COMPLETE',completion_outcome='SUCCESS',readiness_operation=?2,readiness_requirement='1' WHERE id=?1",rusqlite::params![job.id, job.operation_id])?;
+    let ready = store.qualification_lifecycle()?;
+    assert!(rotation_report::refill_ready(&ready, &pool, &job.id, 0)?);
+    assert!(restart::missed(
+        &advanced["funding_jobs"][0],
+        SubmittedDeposit
+    ));
+    assert!(!restart::missed(&snapshot["funding_jobs"][0], QueuedRefill));
+    assert!(!restart::missed(
+        &confirmed["funding_jobs"][0],
+        SubmittedDeposit
+    ));
+    Ok(())
 }

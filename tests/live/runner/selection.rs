@@ -38,14 +38,16 @@ pub struct Options {
 
 pub async fn write(options: Options) -> Result<Value> {
     let input = Manifest::load(&options.manifest).await?;
-    let config = x402_treazury::deployment::Deployment::show_config(&input.deployment).await?;
-    planner::build(&input, &config)?;
+    let deployment =
+        x402_treazury::deployment::Deployment::qualification_inputs(&input.deployment).await?;
+    planner::compile(&input, &deployment)?;
+    let config = deployment.inspection();
     let input_hash = files::hash(toml::to_string(&input)?);
-    let (selected, omitted) = select(&input, &config, &options)?;
-    let plan = planner::build(&selected, &config)?;
+    let (selected, omitted) = select(&input, config, &options)?;
+    let plan = planner::compile(&selected, &deployment)?;
     let bytes = toml::to_string_pretty(&selected)?;
     if bytes.len() > 4 * 1024 * 1024 {
-        eprintln!("selected manifest exceeds 4194304 byte limit; no output published");
+        diagnostic!("selected manifest exceeds 4194304 byte limit; no output published");
         anyhow::bail!("selected manifest exceeds 4194304 byte limit; split the reviewed input");
     }
     files::publish(&options.output, bytes.as_bytes())?;
@@ -89,13 +91,13 @@ fn select(
     for source in options.source.iter().chain(&options.exclude_source) {
         ensure!(
             sources.contains(source.as_str()),
-            "unknown source selector {source}"
+            "unknown source selector"
         );
     }
     for case in options.cases.iter().chain(&options.exclude_cases) {
         ensure!(
             cases.contains(case.as_str()),
-            "unknown case selector {case}"
+            "unknown case selector"
         );
     }
     let mut tags: BTreeMap<&str, Vec<String>> = BTreeMap::new();
@@ -106,14 +108,14 @@ fn select(
             if value.is_null() {
                 Vec::new()
             } else {
-                serde_json::from_value(value.clone())?
+                x402_treazury::config_io::decode_json(value)?
             },
         );
     }
     for tag in &options.exclude_reliability_tag {
         ensure!(
             tags.values().any(|v| v.contains(tag)),
-            "unknown reliability tag selector {tag}"
+            "unknown reliability tag selector"
         );
     }
     let mut selected = input.clone();
@@ -325,7 +327,7 @@ spec="https://must-not-fetch.invalid/openapi.json"
 spec="https://must-not-fetch.invalid/other.json"
 reliability_tags=["slow_pricing"]
 [servers.main]
-listen="127.0.0.1:0"
+listen="127.0.0.1:18481"
 sources=["api","other"]
 wallet="static_wallet"
 bearer_token_env="NEVER_READ_ME_EITHER"

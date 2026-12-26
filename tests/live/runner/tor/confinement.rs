@@ -1,24 +1,10 @@
 //! macOS profile with positive and denied local egress controls.
 use crate::{files, process::Process};
 use anyhow::{Context, Result, ensure};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-    time::Duration,
-};
+use std::{collections::BTreeMap, path::Path, time::Duration};
 use tokio_util::sync::CancellationToken;
 pub fn profile(socks: u16, mcp: &[u16]) -> Result<String> {
-    ensure!(
-        socks != 0 && mcp.iter().all(|p| *p != 0),
-        "confinement ports must be nonzero"
-    );
-    let mut seen = BTreeSet::from([socks]);
-    for port in mcp {
-        ensure!(
-            seen.insert(*port),
-            "confinement SOCKS/MCP ports must be distinct"
-        );
-    }
+    x402_treazury::qualification::contract::confinement_ports(socks, mcp.iter().copied())?;
     let mut result = format!(
         "(version 1)\n(allow default)\n(deny network*)\n(allow network-outbound (remote tcp \"localhost:{socks}\"))\n"
     );
@@ -27,15 +13,16 @@ pub fn profile(socks: u16, mcp: &[u16]) -> Result<String> {
     }
     Ok(result)
 }
-pub async fn qualify(runner: &Path, profile: &Path, evidence: &Path) -> Result<serde_json::Value> {
+pub async fn qualify(runner: &Path, profile: &str, evidence: &Path) -> Result<serde_json::Value> {
     let signals = crate::process::StopSignals::install()?;
-    qualify_with_cancel(runner, profile, evidence, signals.stop.clone()).await
+    qualify_with_cancel(runner, profile, evidence, signals.stop.clone(), None).await
 }
 pub async fn qualify_with_cancel(
     runner: &Path,
-    profile: &Path,
+    profile: &str,
     evidence: &Path,
     stop: CancellationToken,
+    deadline: Option<tokio::time::Instant>,
 ) -> Result<serde_json::Value> {
     ensure!(
         cfg!(target_os = "macos") && Path::new("/usr/bin/sandbox-exec").is_file(),
@@ -55,10 +42,14 @@ pub async fn qualify_with_cancel(
             evidence,
             65536,
             confinement,
+            (&stop, deadline),
         )?;
         let output = process
             .wait(
-                Duration::from_secs(15),
+                deadline.map_or(Duration::from_secs(15), |end| {
+                    end.saturating_duration_since(tokio::time::Instant::now())
+                        .min(Duration::from_secs(15))
+                }),
                 Duration::from_secs(5),
                 stop.clone(),
             )
@@ -76,10 +67,12 @@ pub async fn qualify_with_cancel(
             &serde_json::to_vec_pretty(&output)?,
         )?;
         ensure!(
-            output.success && output.valid_output() && !output.forced_kill && !stop.is_cancelled(),
+            output.completed_in_time()
+                && deadline.is_none_or(|end| tokio::time::Instant::now() < end)
+                && !stop.is_cancelled(),
             "{label} egress probe failed or lost output evidence"
         );
-        let values: serde_json::Value = serde_json::from_slice(&output.stdout.bytes)?;
+        let values: serde_json::Value = x402_treazury::config_io::parse_json(&output.stdout.bytes)?;
         ensure!(
             values
                 .as_object()
@@ -102,10 +95,16 @@ pub async fn qualify_with_cancel(
         // handshake check, not a proxy-connect failure used as proof of confinement.
         let until = tokio::time::Instant::now() + Duration::from_secs(1);
         while probes.counts().contains(&0) && tokio::time::Instant::now() < until {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::select! {
+                _ = stop.cancelled() => anyhow::bail!("probe cancelled"),
+                _ = tokio::time::sleep_until(deadline.unwrap_or(until).min(until)) => break,
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
         }
         ensure!(
-            probes.counts() == [1, 1, 1, 1],
+            !stop.is_cancelled()
+                && deadline.is_none_or(|end| tokio::time::Instant::now() < end)
+                && probes.counts() == [1, 1, 1, 1],
             "forbidden traffic reached local control listeners or positive controls were incomplete"
         );
     }
@@ -119,6 +118,56 @@ pub async fn qualify_with_cancel(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn expired_outage_cannot_run_even_the_positive_probe() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let result = qualify_with_cancel(
+            Path::new("/usr/bin/true"),
+            &profile(19050, &[18000])?,
+            dir.path(),
+            CancellationToken::new(),
+            Some(tokio::time::Instant::now()),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(std::fs::read_dir(dir.path())?.next().is_none());
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn confined_launch_uses_the_generated_profile_after_evidence_changes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let text = profile(19050, &[18000])?;
+        let evidence = dir.path().join("evidence");
+        files::create_dir(&evidence)?;
+        let path = evidence.join("client.sb");
+        files::publish(&path, text.as_bytes())?;
+        std::fs::write(&path, "invalid profile")?;
+        for (policy, success) in [(text.as_str(), true), ("invalid profile", false)] {
+            let child = Process::launch_confined(
+                Path::new("/usr/bin/true"),
+                &[],
+                &BTreeMap::new(),
+                &evidence,
+                files::DOCUMENT_BYTES,
+                Some(policy),
+                (&CancellationToken::new(), None),
+            )?;
+            let result = child
+                .wait(
+                    Duration::from_secs(15),
+                    Duration::from_secs(5),
+                    CancellationToken::new(),
+                )
+                .await?;
+            assert_eq!(result.reason, "exited");
+            assert_eq!(result.success, success);
+        }
+        Ok(())
+    }
+
     #[test]
     fn profile_only_allows_socks_egress_and_declared_inbound_ports() {
         let text = profile(19050, &[18000, 18001]).unwrap();

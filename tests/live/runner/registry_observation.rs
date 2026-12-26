@@ -1,6 +1,5 @@
 //! Explicit fresh snapshots answered by the managed application's normal reconciliation.
 use super::*;
-use rusqlite::OptionalExtension;
 impl Registry {
     pub fn request_pool_observation(
         &mut self,
@@ -14,8 +13,8 @@ impl Registry {
             m.start.pools.iter().any(|p| p == pool_name),
             "observation pool is not selected"
         );
-        let session: String = self.db.query_row("SELECT detail FROM events WHERE run=?1 AND kind='application_session' ORDER BY seq DESC LIMIT 1",[run],|r|r.get(0))?;
-        let binding: x402_treazury::qualification::Binding = serde_json::from_str(&session)?;
+        let session: String = self.db.query_row(&format!("SELECT {} FROM events WHERE run=?1 AND kind='application_session' ORDER BY seq DESC LIMIT 1", document_column("detail")),[run],|r|row_document(r, 0))?;
+        let binding: x402_treazury::qualification::Binding = events::object(&session)?;
         ensure!(
             binding.run == run && identifier(&binding.session) && identifier(pool),
             "invalid pool observation session or pool binding"
@@ -24,9 +23,8 @@ impl Registry {
             now >= 0 && now < binding.expires_at,
             "observation request outside application window"
         );
-        let pending: i64 = self.db.query_row("SELECT COUNT(*) FROM events r WHERE r.run=?1 AND r.kind='pool_observation_requested' AND json_extract(CASE WHEN json_valid(r.detail) THEN r.detail END,'$.pool')=?2 AND json_extract(CASE WHEN json_valid(r.detail) THEN r.detail END,'$.session')=?3 AND NOT EXISTS(SELECT 1 FROM events e WHERE e.run=r.run AND e.kind='application_pool_observation' AND json_extract(CASE WHEN json_valid(e.detail) THEN e.detail END,'$.request')=json_extract(CASE WHEN json_valid(r.detail) THEN r.detail END,'$.request'))",params![run,pool,binding.session],|r|r.get(0))?;
         ensure!(
-            pending == 0,
+            events::pending_pool(&self.db, run, &binding.session, pool)?.is_none(),
             "pool observation already pending; await its response, do not issue another request"
         );
         let count: i64 = self.db.query_row(
@@ -48,39 +46,45 @@ impl Registry {
         Ok(request)
     }
     pub fn pool_observation(&self, run: &str, request: &str) -> Result<Option<Value>> {
-        let raw: String = self.db.query_row("SELECT detail FROM events WHERE run=?1 AND kind='pool_observation_requested' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.request')=?2",params![run,request],|r|r.get(0))?;
-        let asked: Value = serde_json::from_str(&raw)?;
-        let mut query = self.db.prepare("SELECT detail FROM events WHERE run=?1 AND kind='application_pool_observation' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.request')=?2 ORDER BY seq LIMIT 2")?;
-        let rows = query
-            .query_map(params![run, request], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        ensure!(rows.len() <= 1, "duplicate pool observation response");
-        let Some(raw) = rows.into_iter().next() else {
+        let asked = events::unique(
+            &self.db,
+            run,
+            "pool_observation_requested",
+            |r: &events::PoolObservationRequested| r.request == request,
+        )?
+        .context("unknown pool observation request")?;
+        let Some(observed) = events::unique(
+            &self.db,
+            run,
+            "application_pool_observation",
+            |r: &events::ApplicationPoolObservation| r.request == request,
+        )?
+        else {
             return Ok(None);
         };
-        let observed: Value = serde_json::from_str(&raw)?;
-        for field in ["request", "session", "pool", "pool_name"] {
-            ensure!(
-                asked[field] == observed[field],
-                "pool observation correlation mismatch"
-            );
-        }
         ensure!(
-            observed["state"]["treasury_id"] == self.observed_manifest(run)?.treasury_id,
+            asked.session == observed.session
+                && asked.pool == observed.pool
+                && asked.pool_name == observed.pool_name,
+            "pool observation correlation mismatch"
+        );
+        ensure!(
+            observed.state["treasury_id"] == self.observed_manifest(run)?.treasury_id,
             "pool observation treasury mismatch"
         );
         ensure!(
-            observed["query_started_micros"]
-                .as_u64()
-                .zip(observed["observed_micros"].as_u64())
-                .is_some_and(|(a, b)| a <= b),
+            observed.query_started_micros <= observed.observed_micros,
             "pool observation timing invalid"
         );
-        let registered: Option<String> = self.db.query_row("SELECT detail FROM events WHERE run=?1 AND kind='application_session' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.session')=?2",params![run,observed["session"].as_str()],|r|r.get(0)).optional()?;
         ensure!(
-            registered.is_some(),
+            events::unique(&self.db, run, "application_session", |b: &Binding| b
+                .session
+                == observed.session
+                && b.run == run)?
+            .is_some(),
             "pool observation lacks application session"
         );
+        let observed = serde_json::to_value(observed)?;
         Ok(Some(observed))
     }
 }

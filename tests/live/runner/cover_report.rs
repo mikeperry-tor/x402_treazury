@@ -36,7 +36,7 @@ pub fn collect(config: &MetaConfig, manifest: &Manifest, evidence: &Evidence) ->
         reports.len() == 1,
         "expected exactly one cover shutdown summary; absent/duplicate evidence cannot qualify"
     );
-    let envelope: Envelope = serde_json::from_slice(reports[0])?;
+    let envelope: Envelope = x402_treazury::qualification::records::parse(reports[0])?;
     ensure!(
         envelope.version == 1 && envelope.connection_affinity == "pooled_best_effort_unobserved",
         "unsupported cover evidence version/affinity"
@@ -81,7 +81,8 @@ pub fn collect(config: &MetaConfig, manifest: &Manifest, evidence: &Evidence) ->
                 continue;
             }
             if let Some(table) = source.provider.get("cover_traffic") {
-                let cover: x402_treazury::cover::Config = table.clone().try_into()?;
+                let cover: x402_treazury::cover::Config =
+                    x402_treazury::config_io::decode_toml(table.clone())?;
                 range_requested |= cover.ranges_enabled;
                 padding_requested |= cover.padding.is_some();
             }
@@ -155,19 +156,7 @@ mod tests {
         assert!(combine(&[b]).is_err());
         assert!(combine(&[]).is_err());
     }
-    fn manifest() -> Manifest {
-        serde_json::from_value(json!({
-        "version":1,"run_id":"test_run","treasury_id":"11111111-1111-4111-8111-111111111111",
-        "deployment":"deploy.toml","binary":"x402_treazury","evidence_dir":"evidence","registry_authorization":"review_1",
-        "start":{"mode":"funded_pools","pools":["pool"]},
-        "network":{"tor_mode":"direct","confinement":"none","require_isolation_evidence":false},
-        "limits":{"total_test_budget_usdc":"0.04","new_funding_jobs":0,"max_in_flight":2,"run_seconds":900,"phase_seconds":600,"call_seconds":300,"cleanup_seconds":900,"result_bytes":1000},
-        "catalog":{"execution":"frozen","record_live_discovery":true},
-        "windows":[{"id":"now","not_before":1,"not_after":1000}],
-        "cases":[{"id":"call","server":"main","source":"api","tool":"api_read","arguments":{},"reserve_usdc":"0.02","reviewed_read_only":true}],
-        "phases":[{"id":"smoke","window":"now","cases":["call"],"pools":["pool"],"required":true,"scenario":{"kind":"smoke"}}]
-    })).unwrap()
-    }
+    use crate::tests::manifest;
     #[test]
     fn complete_unique_summary_and_accounting_are_required() {
         let mut config: MetaConfig =
@@ -205,6 +194,12 @@ mod tests {
         };
         evidence.stderr.bytes = format!("{REPORT_PREFIX}{}\n", json!({"version":1,"connection_affinity":"pooled_best_effort_unobserved","metrics":metrics})).into_bytes();
         assert!(collect(&config, &manifest, &evidence).is_err());
+        let positional = format!(
+            "{REPORT_PREFIX}{}\n",
+            json!([1, "pooled_best_effort_unobserved", Metrics::default()])
+        );
+        evidence.stderr.bytes = positional.into_bytes();
+        assert!(collect(&config, &manifest, &evidence).is_err());
         config.network.cover_traffic_enabled = Some(false);
         assert!(collect(&config, &manifest, &evidence).is_err());
         evidence.stderr.bytes.clear();
@@ -219,5 +214,10 @@ mod tests {
         let mut m = serde_json::to_value(Metrics::default()).unwrap();
         m["unverified"] = json!(true);
         assert!(serde_json::from_value::<Metrics>(m).is_err());
+        let positional = json!([1, "pooled_best_effort_unobserved", Metrics::default()]);
+        assert!(x402_treazury::qualification::records::parse::<Envelope>(
+            positional.to_string().as_bytes()
+        )
+        .is_err());
     }
 }

@@ -62,7 +62,13 @@ impl Registry {
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE run=?1 AND kind='rotation_promotion' AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.phase')=?2 AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.round')=?3)",params![run,phase_id,i64::try_from(index)?],|r|r.get(0))?;
+        let exists = events::unique(
+            &tx,
+            run,
+            "rotation_promotion",
+            |p: &events::RotationPromotion| p.phase == phase_id && p.round == index,
+        )?
+        .is_some();
         ensure!(!exists, "rotation boundary already recorded; observe only");
         let mut skipped = Vec::new();
         let mut attempted = 0;
@@ -109,9 +115,9 @@ impl Registry {
             "INSERT INTO events(run,kind,detail,at) VALUES(?1,'rotation_promotion',?2,?3)",
             params![run, detail, now],
         )?;
-        validate(&tx, &m, run)?;
+        validate(&tx, &m, run, false)?;
         tx.commit()?;
-        eprintln!(
+        diagnostic!(
             "qualification phase {phase_id} round {index}: promotion recorded; {} unused depletion calls skipped, attempted reservations retained",
             skipped.len()
         );
@@ -120,13 +126,17 @@ impl Registry {
     /// Recompute skipped-case legitimacy from the immutable manifest and retained snapshots.
     pub fn validated_skips(&self, run: &str) -> Result<BTreeSet<String>> {
         let m = self.observed_manifest(run)?;
-        validate(&self.db, &m, run)
+        validate(&self.db, &m, run, false)
+    }
+    pub(super) fn check_report_skips(&self, run: &str) -> Result<()> {
+        validate(&self.db, &self.observed_manifest(run)?, run, true)?;
+        Ok(())
     }
 }
-fn validate(db: &Connection, m: &Manifest, run: &str) -> Result<BTreeSet<String>> {
-    let mut query = db.prepare("SELECT detail FROM events WHERE run=?1 AND kind='rotation_promotion' ORDER BY seq LIMIT 10001")?;
+fn validate(db: &Connection, m: &Manifest, run: &str, historical: bool) -> Result<BTreeSet<String>> {
+    let mut query = db.prepare(&format!("SELECT {} FROM events WHERE run=?1 AND kind='rotation_promotion' ORDER BY seq LIMIT 10001", document_column("detail")))?;
     let rows = query
-        .query_map([run], |r| r.get::<_, String>(0))?
+        .query_map([run], |r| row_document(r, 0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     ensure!(
         rows.len() <= 10000,
@@ -138,9 +148,9 @@ fn validate(db: &Connection, m: &Manifest, run: &str) -> Result<BTreeSet<String>
     let mut consumed = BTreeSet::new();
     let mut generations = std::collections::BTreeMap::new();
     for raw in rows {
-        let event: Value = serde_json::from_str(&raw)?;
-        let phase_id = event["phase"].as_str().context("promotion phase missing")?;
-        let index = usize::try_from(event["round"].as_u64().context("promotion round missing")?)?;
+        let event: events::RotationPromotion = events::object(&raw)?;
+        let phase_id = event.phase.as_str();
+        let index = event.round;
         ensure!(
             boundaries.insert((phase_id.to_owned(), index)),
             "duplicate rotation boundary"
@@ -155,8 +165,8 @@ fn validate(db: &Connection, m: &Manifest, run: &str) -> Result<BTreeSet<String>
             "rotation boundaries out of order"
         );
         let round = round(phase, index)?;
-        let job = binding(m, phase, index, &event["before"], &event["after"])?;
-        let pool = event["before"]["pools"]
+        let job = binding(m, phase, index, &event.before, &event.after)?;
+        let pool = event.before["pools"]
             .as_array()
             .context("promotion pools missing")?
             .iter()
@@ -178,7 +188,7 @@ fn validate(db: &Connection, m: &Manifest, run: &str) -> Result<BTreeSet<String>
                 "replacement job reused across rotation boundaries"
             );
         }
-        let after_pool = event["after"]["pools"]
+        let after_pool = event.after["pools"]
             .as_array()
             .context("consumption pools missing")?
             .iter()
@@ -197,10 +207,10 @@ fn validate(db: &Connection, m: &Manifest, run: &str) -> Result<BTreeSet<String>
             "reserve consumption reused across boundaries"
         );
         ensure!(
-            event["replacement_job"] == json!(job),
+            event.replacement_job == job,
             "promotion replacement evidence changed"
         );
-        let ids: Vec<String> = serde_json::from_value(event["skipped"].clone())?;
+        let ids = event.skipped;
         ensure!(
             ids.len() < round.depletion_cases.len() && round.depletion_cases.ends_with(&ids),
             "skipped calls must be the unused suffix after at least one depletion call"
@@ -220,6 +230,53 @@ fn validate(db: &Connection, m: &Manifest, run: &str) -> Result<BTreeSet<String>
             ensure!(skipped.insert(id), "case skipped by multiple boundaries");
         }
     }
+    validate_skips(db,run,&skipped,historical)?;
+    Ok(skipped)
+}
+fn validate_skips(db:&Connection,run:&str,skipped:&BTreeSet<String>,historical:bool)->Result<()>{
+    let mut accepted_cases = std::collections::BTreeSet::new();
+    if historical && !skipped.is_empty() {
+        // Historical charges can predate complete admission records.
+        #[derive(Deserialize)]
+        struct Attribution { case: String }
+        for kind in ["application_claim", "application_payment", "mcp_dispatch_intent"] {
+            events::visit(db, run, kind, |_, _, row: Attribution| {
+                ensure!(identifier(&row.case), "invalid historical case identifier");
+                accepted_cases.insert(row.case);
+                Ok(())
+            })?;
+        }
+    } else if !skipped.is_empty() {
+        events::visit(
+            db,
+            run,
+            "application_claim",
+            |_, _, c: events::ApplicationClaim| {
+                accepted_cases.insert(c.case);
+                Ok(())
+            },
+        )?;
+        events::visit(
+            db,
+            run,
+            "application_payment",
+            |_, _, p: events::ApplicationPayment| {
+                accepted_cases.insert(p.case);
+                Ok(())
+            },
+        )?;
+        events::visit(
+            db,
+            run,
+            "mcp_dispatch_intent",
+            |_, _, m: events::McpDispatchIntent| {
+                accepted_cases.insert(m.case);
+                Ok(())
+            },
+        )?;
+    }
+    ensure!(accepted_cases.is_disjoint(skipped), "skipped case was accepted or dispatched");
+    let mut found = 0;
     let mut cases =
         db.prepare("SELECT id,execution,semantic,settlement,result_hash FROM cases WHERE run=?1")?;
     for row in cases.query_map([run], |r| {
@@ -241,13 +298,109 @@ fn validate(db: &Connection, m: &Manifest, run: &str) -> Result<BTreeSet<String>
                 semantic == "NOT_EXECUTED" && settlement == "NOT_SIGNED" && result.is_none(),
                 "skipped case has execution evidence"
             );
-            let accepted: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE run=?1 AND kind IN ('application_claim','mcp_dispatch_intent','application_payment') AND json_extract(CASE WHEN json_valid(detail) THEN detail END,'$.case')=?2)",params![run,id],|r|r.get(0))?;
+            found += 1;
             let reserved: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM batches, json_each(batches.members) member WHERE batches.run=?1 AND member.value=?2)",params![run,id],|r|r.get(0))?;
             ensure!(
-                !accepted && !reserved,
-                "skipped case was reserved, accepted or dispatched"
+                !reserved,
+                "skipped case was reserved"
             );
         }
     }
-    Ok(skipped)
+    ensure!(found == skipped.len(), "missing skipped case");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn rotation_promotion_rejects_positional_and_unknown_field_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let store = x402_treazury::rotation::store::Store::create(
+            &state,
+            &dir.path().join("key"),
+            1,
+            b"rotation promotion fixture",
+        )
+        .unwrap();
+        let mut m = crate::tests::manifest();
+        m.treasury_id = store.id().to_owned();
+        drop(store);
+        m.start.pools.clear();
+        m.phases[0].pools.clear();
+        m.phases[0].scenario = crate::manifest::Scenario::Unsigned {};
+        m.cases[0].unsigned = true;
+        m.cases[0].reserve_usdc = "0".into();
+        m.limits.new_funding_jobs = 0;
+        m.limits.total_test_budget_usdc = "0".into();
+        let auth = crate::registry::Authorization {
+            version: 1,
+            id: m.registry_authorization.clone(),
+            treasury_id: m.treasury_id.clone(),
+            cumulative_test_budget_usdc: "0".into(),
+            cumulative_new_jobs: 0,
+        };
+        let now = x402_treazury::rotation::base::now().unwrap() as i64;
+        m.windows[0].not_after = now as u64 + 120;
+        let mut registry = crate::registry::Registry::authorize(&state, &auth, now).unwrap();
+        let resolved = json!({
+            "servers": {"main": {"listen": "127.0.0.1:8765", "provider_management_local": false, "provider_management_remote": false, "raw_url_calls": false}},
+            "sources": {},
+            "resolved_wallets": {"test": {"mode": "static"}},
+            "wallet_bindings": {"main": {"api": {"wallet": "test"}}},
+            "treasury": {"id": m.treasury_id, "state_dir": "state"},
+            "network": {"mode": "direct"}
+        });
+        let pins = crate::registry::Pins {
+            binary_sha256: "b".repeat(64),
+            cargo_lock_sha256: "c".repeat(64),
+            source_revision: "rev".into(),
+            source_dirty: false,
+            resolved_config: resolved,
+            qualification: "configuration_only".into(),
+            catalogs: None,
+        };
+        let plan = crate::planner::build(&m, &pins.resolved_config).unwrap();
+        registry.prepare(&plan, &pins, now).unwrap();
+        for (detail, expect_parse_error) in [
+            (json!(["smoke", 0, {}, {}, null, []]), false),
+            (
+                json!({
+                    "phase": "smoke",
+                    "round": 0,
+                    "before": {},
+                    "after": {},
+                    "replacement_job": null,
+                    "skipped": [],
+                    "unexpected": true
+                }),
+                true,
+            ),
+        ] {
+            let db = &registry.db;
+            db.execute("DELETE FROM events WHERE kind='rotation_promotion'", [])
+                .unwrap();
+            db.execute(
+                "INSERT INTO events(run,kind,detail,at) VALUES(?1,'rotation_promotion',?2,?3)",
+                params![m.run_id, detail.to_string(), now],
+            )
+            .unwrap();
+            let err = validate(db, &m, &m.run_id, false).unwrap_err();
+            if expect_parse_error {
+                assert!(
+                    err.downcast_ref::<x402_treazury::config_io::ParseError>()
+                        .is_some(),
+                    "expected strict record parse error, got: {err:#}"
+                );
+            } else {
+                assert!(
+                    err.to_string().contains("expected a qualification event object"),
+                    "expected named-record object rejection, got: {err:#}"
+                );
+            }
+        }
+    }
 }

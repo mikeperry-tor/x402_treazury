@@ -1,5 +1,6 @@
 //! Help retrieval/cache evidence, independent of outer MCP success.
 use crate::manifest::Manifest;
+use crate::registry::decisions::{Assessment, Check, Status};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -12,16 +13,17 @@ pub enum ExpectedCache {
     Shared,
 }
 
-pub fn report(m: &Manifest, r: &Value) -> Result<Value> {
+pub(crate) fn assess(
+    m: &Manifest,
+    events: &[Value],
+    claim_count: Option<usize>,
+) -> Result<Vec<Check>> {
     let cases: BTreeMap<_, _> = m.cases.iter().map(|c| (c.id.as_str(), c)).collect();
     let mut claims = BTreeMap::new();
     let mut closed = BTreeSet::new();
     let mut starts = BTreeMap::new();
     let mut ends = BTreeMap::new();
-    for event in r["runtime_events"]
-        .as_array()
-        .context("help runtime events missing")?
-    {
+    for event in events {
         let e = &event["detail"];
         match event["kind"].as_str() {
             Some("application_claim") => {
@@ -99,41 +101,41 @@ pub fn report(m: &Manifest, r: &Value) -> Result<Value> {
             _ => (),
         }
     }
-    let valid = r["application_evidence"]["claims"].as_u64() == Some(claims.len() as u64);
+    let valid = claim_count == Some(claims.len());
     let rows:Vec<_>=m.cases.iter().filter(|c|c.help_cache.is_some() || starts.contains_key(c.id.as_str())).map(|c| {
         let end=ends.get(c.id.as_str());
         let expected=c.help_cache.map(|v|serde_json::to_value(v).expect("enum"));
         let status=match end.filter(|_|valid) {
-            None=>"incomplete",
-            Some(end) if end["result"]["status"]=="failed" || expected.as_ref().is_some_and(|v|*v!=end["cache"])=>"failed",
-            Some(_)=>"passed",
+            None=>Status::Incomplete,
+            Some(end) if end["result"]["status"]=="failed" || expected.as_ref().is_some_and(|v|*v!=end["cache"])=>Status::Failed,
+            Some(_)=>Status::Passed,
         };
-        json!({"case":c.id,"required":expected.is_some(),"expected_cache":expected,"status":status,
+        Check{case:c.id.clone(),required:expected.is_some(),assessment:Assessment::new(status,json!({"expected_cache":expected,
             "cache":end.filter(|_|valid).map(|e|e["cache"].clone()),
             "result":end.filter(|_|valid).map(|e|e["result"].clone()),
-            "meaning":"Application cache-path observation, not proof of Tor stream isolation or same-channel reuse."})
+            "meaning":"Application cache-path observation, not proof of Tor stream isolation or same-channel reuse."}))}
     }).collect();
-    Ok(json!(rows))
+    Ok(rows)
 }
-pub fn qualification(r: &Value, selected: Option<&[String]>) -> Result<(bool, bool)> {
-    let rows = r["help_stages"]
-        .as_array()
-        .context("help stage report missing")?;
-    let required: Vec<_> = rows
-        .iter()
-        .filter(|r| {
-            r["required"] == true
-                && selected.is_none_or(|ids| ids.iter().any(|id| r["case"] == *id))
-        })
-        .collect();
-    Ok((
-        required
-            .iter()
-            .all(|r| matches!(r["status"].as_str(), Some("passed" | "failed"))),
-        required.iter().all(|r| r["status"] == "passed"),
-    ))
+#[cfg(test)]
+fn report(m: &Manifest, r: &Value) -> Result<Value> {
+    Ok(serde_json::to_value(assess(
+        m,
+        r["runtime_events"]
+            .as_array()
+            .context("help runtime events missing")?,
+        r["application_evidence"]["claims"]
+            .as_u64()
+            .map(|n| n as usize),
+    )?)?)
 }
-
+#[cfg(test)]
+fn qualification(r: &Value, selected: Option<&[String]>) -> Result<(bool, bool)> {
+    let checks = crate::registry::decisions::Scenarios::fixture(
+        &json!({"provider_semantics":[],"help_stages":r["help_stages"]}),
+    )?;
+    Ok(checks.qualification(selected))
+}
 #[cfg(test)]
 mod tests {
     use super::*;

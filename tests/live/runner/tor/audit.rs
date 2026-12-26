@@ -632,16 +632,7 @@ mod tests {
                 ])
                 .output()
                 .unwrap();
-            assert!(
-                output.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(
-                String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-                "isolated exact test must execute"
-            );
+            crate::exact::assert_passed(&output);
             return;
         }
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {

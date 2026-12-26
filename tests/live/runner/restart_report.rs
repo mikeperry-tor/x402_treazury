@@ -1,6 +1,7 @@
 //! Authenticate the supervisor's restart transcript against registered sessions,
 //! process completion, round baselines and durable funding continuity.
 use crate::manifest::{Manifest, Phase, Restart, Scenario};
+use crate::rotation_report::{round_baseline, unique};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use x402_treazury::qualification::{
@@ -8,21 +9,28 @@ use x402_treazury::qualification::{
     lifecycle::restart::{self, Checkpoint},
 };
 
-fn unique<'a>(
-    events: &'a [Value],
-    kind: &str,
-    field: &str,
-    value: &str,
-) -> Result<Option<(usize, &'a Value)>> {
-    let mut found = events
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| e["kind"] == kind && e["detail"][field] == value);
-    let result = found.next().map(|(i, e)| (i, &e["detail"]));
-    ensure!(found.next().is_none(), "duplicate restart evidence: {kind}");
-    Ok(result)
+use crate::registry::decisions::{Assessment, Status};
+#[cfg(test)]
+fn report(events: &[Value], m: &Manifest, phase: &Phase) -> Result<Value> {
+    Ok(serde_json::to_value(assess(events, m, phase)?.evidence)?)
 }
-pub(crate) fn report(events: &[Value], manifest: &Manifest, phase: &Phase) -> Result<Value> {
+pub(crate) struct RestartOutcome {
+    pub evidence: Assessment,
+    pub reopened: bool,
+}
+impl RestartOutcome {
+    fn incomplete(reason: &str, reopened: bool) -> Self {
+        Self {
+            evidence: Assessment::new(Status::Incomplete, json!({"reason":reason})),
+            reopened,
+        }
+    }
+}
+pub(crate) fn assess(
+    events: &[Value],
+    manifest: &Manifest,
+    phase: &Phase,
+) -> Result<RestartOutcome> {
     let Scenario::Lifecycle {
         restart,
         ref rounds,
@@ -31,26 +39,47 @@ pub(crate) fn report(events: &[Value], manifest: &Manifest, phase: &Phase) -> Re
     else {
         anyhow::bail!("restart report requires lifecycle")
     };
-    let Some((requested_at, requested)) = unique(events, "restart_requested", "phase", &phase.id)?
-    else {
-        return Ok(json!({"status":"incomplete","reason":"restart checkpoint not observed"}));
-    };
-    let Some((drained_at, drained)) = unique(events, "restart_drained", "phase", &phase.id)? else {
-        return Ok(json!({"status":"incomplete","reason":"graceful drain not verified"}));
-    };
-    let Some((completed_at, completed)) = unique(events, "restart_completed", "phase", &phase.id)?
-    else {
-        return Ok(json!({"status":"incomplete","reason":"application reopening not verified"}));
-    };
-    for detail in [requested, drained, completed] {
-        ensure!(detail["round"] == 0, "restart belongs to another round");
+    let mut state = crate::registry::projection::RestartState::default();
+    for (at, event) in events.iter().enumerate() {
+        if event["detail"]["phase"] != phase.id {
+            continue;
+        }
+        if let Some(kind @ ("restart_requested" | "restart_drained" | "restart_completed")) =
+            event["kind"].as_str()
+        {
+            ensure!(
+                event["detail"]["round"] == 0,
+                "restart belongs to another round"
+            );
+            state.record(kind, at)?;
+        }
     }
+    let Some(requested_at) = state.requested else {
+        return Ok(RestartOutcome::incomplete(
+            "restart checkpoint not observed",
+            false,
+        ));
+    };
+    let Some(drained_at) = state.drained else {
+        return Ok(RestartOutcome::incomplete(
+            "graceful drain not verified",
+            false,
+        ));
+    };
+    let Some(completed_at) = state.completed else {
+        return Ok(RestartOutcome::incomplete(
+            "application reopening not verified",
+            false,
+        ));
+    };
+    let [requested, drained, completed] =
+        [requested_at, drained_at, completed_at].map(|at| &events[at]["detail"]);
     ensure!(
         requested["checkpoint"] == serde_json::to_value(restart)?,
         "restart checkpoint differs from manifest"
     );
-    let previous: Binding = serde_json::from_value(requested["binding"].clone())?;
-    let next: Binding = serde_json::from_value(completed["binding"].clone())?;
+    let previous: Binding = x402_treazury::qualification::records::decode(&requested["binding"])?;
+    let next: Binding = x402_treazury::qualification::records::decode(&completed["binding"])?;
     ensure!(
         previous.version == 1
             && next.version == 1
@@ -102,43 +131,34 @@ pub(crate) fn report(events: &[Value], manifest: &Manifest, phase: &Phase) -> Re
     );
     let pool = requested["pool"].as_str().context("restart pool missing")?;
     let job = requested["job"].as_str().context("restart job missing")?;
-    let selected = requested["state"]["pools"]
-        .as_array()
-        .context("restart pools missing")?
+    let snapshot = x402_treazury::qualification::lifecycle::snapshot(&requested["state"])?;
+    let selected = snapshot
+        .pools
         .iter()
-        .find(|p| p["id"] == pool)
+        .find(|p| p.id == pool)
         .context("restart selected pool missing")?;
-    let mut promotions = events.iter().filter(|e| {
-        e["kind"] == "rotation_promotion"
-            && e["detail"]["phase"] == phase.id
-            && e["detail"]["round"] == 0
-    });
-    let promotion = &promotions
-        .next()
-        .context("restart first promotion missing")?["detail"];
-    ensure!(
-        promotions.next().is_none(),
-        "duplicate restart first promotion"
-    );
-    let promoted = promotion["after"]["pools"]
-        .as_array()
-        .context("promoted pools missing")?
-        .iter()
-        .find(|p| p["id"] == pool)
-        .context("promoted pool missing")?;
+    let event = |kind, index| {
+        crate::rotation_report::round_event(events, kind, &phase.id, index, rounds.len())
+    };
+    let (promoted_at, promotion) =
+        event("rotation_promotion", 0)?.context("restart first promotion missing")?;
+    ensure!(promoted_at < requested_at, "restart preceded promotion");
     ensure!(
         rounds.len() == 2
-            && selected["name"] == rounds[0].pool
-            && requested["state"]["treasury_id"] == manifest.treasury_id
-            && promotion["replacement_job"] == job
-            && promoted["generation"] == selected["generation"]
-            && x402_treazury::qualification::lifecycle::consumed_reserve(
-                &promotion["before"],
-                &promotion["after"],
-                pool
-            )?
-            .as_deref()
-                == Some(job),
+            && selected.name == rounds[0].pool
+            && snapshot.treasury_id == manifest.treasury_id,
+        "restart does not belong to the first rotation pool"
+    );
+    let Some((original, _)) =
+        crate::rotation_report::replacement_job(promotion, pool, events, &rounds[0])?
+    else {
+        return Ok(RestartOutcome::incomplete(
+            "replacement allocation continuity not observed",
+            false,
+        ));
+    };
+    ensure!(
+        original["id"] == job,
         "restart does not belong to the first verified replacement"
     );
     let checkpoint = match restart {
@@ -157,39 +177,40 @@ pub(crate) fn report(events: &[Value], manifest: &Manifest, phase: &Phase) -> Re
         completed["continuity"] == continuity,
         "recorded restart continuity differs from durable evidence"
     );
+    // The rotation report owns the readiness proof. Check its position
+    // against the restart transcript whenever the event is present.
+    let ready_at = event("rotation_refill_ready", 0)?.map(|(at, _)| at);
+    ensure!(
+        ready_at.is_none_or(|at| completed_at < at),
+        "first refill readiness preceded restart completion"
+    );
     for (index, expected_session) in [(0, &previous.session), (1, &next.session)] {
-        let mut starts = events.iter().enumerate().filter(|(_, e)| {
-            e["kind"] == "rotation_started"
-                && e["detail"]["phase"] == phase.id
-                && e["detail"]["round"] == index
-        });
-        let Some((at, start)) = starts.next() else {
-            return Ok(
-                json!({"status":"incomplete","reason":"rotation round lacks a session baseline"}),
-            );
+        let Some((_, observed_at, observation)) =
+            round_baseline(events, &phase.id, index, rounds.len())?
+        else {
+            return Ok(RestartOutcome::incomplete(
+                "rotation round lacks a session baseline",
+                index == 1 && ready_at.is_some(),
+            ));
         };
-        ensure!(starts.next().is_none(), "duplicate restart round baseline");
-        let request = start["detail"]["request"]
-            .as_str()
-            .context("round observation request missing")?;
-        let (_, observation) = unique(events, "application_pool_observation", "request", request)?
-            .context("restart round observation missing")?;
         ensure!(
             observation["session"] == *expected_session,
             "rotation used another restart session"
         );
-        ensure!(
-            if index == 0 {
-                at < requested_at
-            } else {
-                at > completed_at
-            },
-            "rotation baseline lies outside its restart interval"
-        );
+        if index == 1 {
+            ensure!(
+                ready_at.is_some_and(|at| at < observed_at),
+                "second round observation preceded reopening or first refill readiness"
+            );
+        }
     }
-    Ok(
-        json!({"status":"passed","checkpoint":restart,"from_session":previous.session,"to_session":next.session,"continuity":continuity}),
-    )
+    Ok(RestartOutcome {
+        reopened: true,
+        evidence: Assessment::new(
+            Status::Passed,
+            json!({"checkpoint":restart,"from_session":previous.session,"to_session":next.session,"continuity":continuity}),
+        ),
+    })
 }
 
 #[cfg(test)]
@@ -212,12 +233,12 @@ mod tests {
                 })
                 .collect(),
         };
-        let wallet = |id: &str, n: u64, role: &str| json!({"id":id,"address":format!("0x{n:040x}"),"role":role,"target":"100","destination_recorded":role!="ALLOCATED"});
-        let before = json!({"schema_version":2,"treasury_id":"t","pools":[{"id":"p","name":"pool","generation":0,
-            "addresses":[wallet("a",1,"ACTIVE"),wallet("b",2,"READY")],"reserve_claims":[{"slot":"small","enabled":true,"generation":0,"wallet_id":"b","destination_ready":true}]}],"funding_jobs":[],"source_operations":[]});
-        let state = json!({"schema_version":2,"treasury_id":"t","pools":[{"id":"p","name":"pool","generation":0,
-            "addresses":[wallet("a",1,"RETAINED"),wallet("b",2,"ACTIVE"),wallet("c",3,"ALLOCATED")],"reserve_claims":[{"slot":"small","enabled":true,"generation":1,"wallet_id":"c","destination_ready":false}]}],
-            "funding_jobs":[{"id":"j","pool_id":"p","wallet_id":"c","recipient":format!("0x{:040x}",3),"target":"100","operation_id":"op","phase":"DEPOSIT_PENDING"}],
+        let wallet = |id: &str, n: u64, role: &str| json!({"id":id,"address":format!("0x{n:040x}"),"balance_estimate_atomic":"0","low_balance":false,"destination_disputed":null,"role":role,"target":"100","destination_recorded":role!="ALLOCATED"});
+        let before = json!({"schema_version":2,"state_schema_version":23,"treasury_id":"t","pools":[{"id":"p","name":"pool","enabled":true,"retirement_accounting":{"historical_unknown_count":0},"serving_ready":true,"inventory_ready":true,"retained_wallets":0,"retired_wallets":0,"funding_degraded":false,"generation":0,
+            "addresses":[wallet("a",1,"ACTIVE"),wallet("b",2,"READY")],"reserve_claims":[{"slot":"small","target_atomic":"100","maximum_output_atomic":"2000000","enabled":true,"generation":0,"wallet_id":"b","destination_ready":true}]}],"funding_jobs":[],"source_operations":[]});
+        let state = json!({"schema_version":2,"state_schema_version":23,"treasury_id":"t","pools":[{"id":"p","name":"pool","enabled":true,"retirement_accounting":{"historical_unknown_count":0},"serving_ready":true,"inventory_ready":true,"retained_wallets":0,"retired_wallets":0,"funding_degraded":false,"generation":0,
+            "addresses":[wallet("a",1,"RETAINED"),wallet("b",2,"ACTIVE"),wallet("c",3,"ALLOCATED")],"reserve_claims":[{"slot":"small","target_atomic":"100","maximum_output_atomic":"2000000","enabled":true,"generation":1,"wallet_id":"c","destination_ready":false}]}],
+            "funding_jobs":[{"id":"j","pool_id":"p","pool_name":"pool","wallet_id":"c","recipient":format!("0x{:040x}",3),"target":"100","operation_id":"op","complete":false,"quoted":true,"source_status":"BROADCAST","credit_recorded":false,"provider_outcome":null,"timed_out":false}],
             "source_operations":[{"operation_id":"op","submission":"BROADCAST","attempts":1,"facts":{"txid":"tx","expiry_height":200,"amount_zatoshis":100,"fee_zatoshis":10,"deadline":5000},"prepared_record_sha256":"ab".repeat(32)}]});
         let binding = |session: &str| {
             json!({"version":1,"run":m.run_id,"session":session,"registry":"registry.sqlite",
@@ -265,6 +286,10 @@ mod tests {
                 json!({"phase":"lifecycle","round":0,"previous_binding":old,"binding":new,"state":state,"continuity":continuity}),
             ),
             event(
+                "rotation_refill_ready",
+                json!({"phase":"lifecycle","round":0}),
+            ),
+            event(
                 "application_pool_observation",
                 json!({"request":"q1","session":"new"}),
             ),
@@ -276,16 +301,185 @@ mod tests {
         (m, phase, events)
     }
     #[test]
+    fn first_generation_needs_verified_reopening_before_next_observation() {
+        let (m, phase, mut events) = fixture();
+        events.truncate(10);
+        let reopened = assess(&events, &m, &phase).unwrap();
+        assert!(reopened.reopened);
+        assert_eq!(reopened.evidence.status, Status::Incomplete);
+        let mut generations =
+            crate::rotation_report::PassedRounds::from([((phase.id.clone(), 0), 17)]);
+        crate::rotation_report::apply_restart(&mut generations, &phase, &reopened);
+        assert_eq!(generations.len(), 1);
+        events.remove(8);
+        let missing = assess(&events, &m, &phase).unwrap();
+        crate::rotation_report::apply_restart(&mut generations, &phase, &missing);
+        assert!(generations.is_empty());
+    }
+    #[test]
+    fn positional_drained_records_cannot_prove_reopening() {
+        let (m, phase, events) = fixture();
+        assert!(assess(&events, &m, &phase).unwrap().reopened);
+        let state = &events[6]["detail"]["state"];
+        let recipient = &state["funding_jobs"][0]["recipient"];
+        for (pointer, tuple) in [
+            (
+                "",
+                json!([
+                    2,
+                    23,
+                    "t",
+                    state["pools"],
+                    state["funding_jobs"],
+                    state["source_operations"],
+                    []
+                ]),
+            ),
+            (
+                "/funding_jobs/0",
+                json!([
+                    "j",
+                    "p",
+                    "pool",
+                    "c",
+                    recipient,
+                    "100",
+                    "op",
+                    true,
+                    "BROADCAST",
+                    false,
+                    false,
+                    null,
+                    false
+                ]),
+            ),
+            (
+                "/source_operations/0",
+                json!([
+                    "op",
+                    "BROADCAST",
+                    1,
+                    state["source_operations"][0]["facts"],
+                    "ab".repeat(32)
+                ]),
+            ),
+            (
+                "/source_operations/0/facts",
+                json!(["tx", 200, 100, 10, 5000]),
+            ),
+            (
+                "/pools/0/reserve_claims/0",
+                json!(["small", true, 1, "c", "100", "2000000", false, null]),
+            ),
+            (
+                "/pools/0/addresses/2",
+                json!([
+                    "c",
+                    recipient,
+                    "ALLOCATED",
+                    "100",
+                    "0",
+                    false,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    false,
+                    null,
+                    null,
+                    null
+                ]),
+            ),
+        ] {
+            let mut wrong = events.clone();
+            *wrong[6]["detail"]["state"].pointer_mut(pointer).unwrap() = tuple;
+            assert!(assess(&wrong, &m, &phase).is_err(), "{pointer}");
+        }
+    }
+
+    #[test]
     fn authenticated_ordered_sessions_and_clean_drain_prove_restart_continuity() {
         let (m, phase, events) = fixture();
         assert_eq!(report(&events, &m, &phase).unwrap()["status"], "passed");
-        for len in [0, 5, 8, 9] {
+        for len in [0, 5, 8, 9, 10] {
             assert_eq!(
                 report(&events[..len], &m, &phase).unwrap()["status"],
                 "incomplete"
             );
         }
     }
+    #[test]
+    fn each_session_observes_the_pool_before_starting_and_promoting() {
+        let (m, phase, mut ordered) = fixture();
+        ordered.push(json!({"kind":"rotation_promotion","detail":{"phase":"lifecycle","round":1}}));
+        assert_eq!(report(&ordered, &m, &phase).unwrap()["status"], "passed");
+        for at in [0, 1, 2, 10, 11] {
+            let mut swapped = ordered.clone();
+            swapped.swap(at, at + 1);
+            assert!(
+                report(&swapped, &m, &phase).is_err(),
+                "accepted swap at {at}"
+            );
+        }
+    }
+
+    #[test]
+    fn first_refill_readiness_follows_reopening_and_precedes_round_two() {
+        let (m, phase, mut events) = fixture();
+        let ready = events.remove(9);
+        assert!(report(&events, &m, &phase).is_err());
+        for index in [5, 8, 9, 10, 11] {
+            let mut observed = events.clone();
+            observed.insert(index, ready.clone());
+            let result = report(&observed, &m, &phase);
+            if index == 9 {
+                assert_eq!(result.unwrap()["status"], "passed");
+            } else {
+                assert!(result.is_err(), "accepted readiness at {index}");
+            }
+        }
+    }
+
+    #[test]
+    fn restart_can_first_observe_allocation_in_the_vacant_slot() {
+        let (m, phase, mut events) = fixture();
+        let promotion = &mut events[3]["detail"];
+        promotion["replacement_job"] = Value::Null;
+        let vacant = &mut promotion["after"];
+        vacant["pools"][0]["addresses"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        vacant["pools"][0]["reserve_claims"][0]["wallet_id"] = Value::Null;
+        vacant["funding_jobs"] = json!([]);
+        vacant["source_operations"] = json!([]);
+        let vacant = vacant.clone();
+        assert_eq!(report(&events, &m, &phase).unwrap()["status"], "passed");
+        let mut wrong = events.clone();
+        for i in [4, 6, 8] {
+            wrong[i]["detail"]["state"]["pools"][0]["reserve_claims"][0]["generation"] = json!(2);
+        }
+        assert!(report(&wrong, &m, &phase).is_err());
+        let mut missing = events.clone();
+        missing[4]["detail"]["state"] = vacant;
+        assert_eq!(
+            report(&missing, &m, &phase).unwrap()["status"],
+            "incomplete"
+        );
+
+        // A consistent restart transcript can still disagree with the
+        // replacement observed during paid service.
+        let state = events[4]["detail"]["state"].clone();
+        events.insert(
+            4,
+            json!({"kind":"application_payment","detail":{"case":"s0","lifecycle":state}}),
+        );
+        assert_eq!(report(&events, &m, &phase).unwrap()["status"], "passed");
+        events[4]["detail"]["lifecycle"]["funding_jobs"][0]["operation_id"] = json!("other");
+        assert!(report(&events, &m, &phase).is_err());
+    }
+
     #[test]
     fn restart_rejects_extended_authority_forced_exit_mixed_baselines_and_extra_submissions() {
         let (m, phase, events) = fixture();
@@ -295,7 +489,13 @@ mod tests {
             (8, "/detail/binding/pin_digest", json!("changed")),
             (5, "/detail/forced_kill", json!(true)),
             (5, "/detail/valid_output", json!(false)),
-            (9, "/detail/session", json!("old")),
+            (10, "/detail/session", json!("old")),
+            (6, "/detail/state/funding_jobs/0/source_status", Value::Null),
+            (
+                8,
+                "/detail/state/funding_jobs/0/source_status",
+                json!("PREPARING"),
+            ),
             (8, "/detail/state/source_operations/0/attempts", json!(2)),
             (
                 8,

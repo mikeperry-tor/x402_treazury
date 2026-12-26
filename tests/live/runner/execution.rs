@@ -26,56 +26,36 @@ mod restart;
 mod rotation;
 #[path = "execution_session.rs"]
 mod session;
-fn now() -> Result<i64> {
+pub(crate) fn now() -> Result<i64> {
     Ok(i64::try_from(x402_treazury::rotation::base::now()?)?)
 }
 
+#[cfg(test)]
 pub async fn run(state: &Path, run: &str) -> Result<u8> {
-    run_confined(state, run, None).await
+    run_with_funding(state,run,false).await
 }
-pub async fn run_with_funding(state: &Path, run_id: &str, allow_funding: bool) -> Result<u8> {
-    if !allow_funding {
-        return run(state, run_id).await;
-    }
-    run_inner(state, run_id, None, None, true).await
+pub async fn run_with_funding(state: &Path, run: &str, allow: bool) -> Result<u8> {
+    let mut registry=Registry::open(state,false)?;
+    let signals=crate::process::StopSignals::install()?;
+    run_inner(&mut registry,run,None,allow,signals.stop.clone()).await
 }
-pub async fn run_confined(state: &Path, run: &str, profile: Option<&Path>) -> Result<u8> {
-    run_inner(state, run, profile, None, false).await
+pub async fn run_owned_with_funding(registry:&mut Registry,run:&str,runtime:&mut crate::tor::session::Runtime,bundle:crate::preparation::VerifiedBundle,allow:bool)->Result<u8>{
+    let stop=runtime.stop.clone();
+    run_inner(registry,run,Some((runtime,bundle)),allow,stop).await
 }
-pub async fn run_owned(
-    state: &Path,
-    run: &str,
-    profile: &Path,
-    runtime: &mut crate::tor::session::Runtime,
-) -> Result<u8> {
-    run_inner(state, run, Some(profile), Some(runtime), false).await
-}
-pub async fn run_owned_with_funding(
-    state: &Path,
-    run: &str,
-    profile: &Path,
-    runtime: &mut crate::tor::session::Runtime,
-    allow: bool,
-) -> Result<u8> {
-    if !allow {
-        return run_owned(state, run, profile, runtime).await;
-    }
-    run_inner(state, run, Some(profile), Some(runtime), true).await
-}
-
 async fn run_inner(
-    state: &Path,
-    run: &str,
-    profile: Option<&Path>,
-    mut runtime: Option<&mut crate::tor::session::Runtime>,
-    allow_funding: bool,
-) -> Result<u8> {
-    let mut registry = Registry::open(state, false)?;
+    registry:&mut Registry,
+    run:&str,
+    owned:Option<(&mut crate::tor::session::Runtime,crate::preparation::VerifiedBundle)>,
+    allow_funding:bool,
+    stop:CancellationToken,
+)->Result<u8>{
+    let (mut runtime,prepared)=owned.unzip();
     registry.require_unstarted(run)?;
     let manifest = registry.manifest(run)?;
     ensure!(
         (manifest.network.tor_mode == crate::manifest::TorMode::Owned)
-            == (profile.is_some() && runtime.is_some()),
+            == runtime.is_some(),
         "owned Tor runs require the live supervised confinement context"
     );
     ensure!(
@@ -83,68 +63,125 @@ async fn run_inner(
         "positive funding requires --allow-funding as well as reviewed registry authority"
     );
     let managed = !manifest.start.pools.is_empty();
-    let pins = registry.pins(run)?;
+    let (pins, digest) = registry.pins_with_digest(run)?;
     let catalogs = pins
         .catalogs
         .as_ref()
         .context("run requires complete prepare artifacts")?;
-    eprintln!("qualification verifying frozen catalog and executable provenance before serving");
-    catalogs.verify(&manifest, &pins)?;
-    if let Some(profile) = profile {
+    diagnostic!("qualification verifying frozen catalog and executable provenance before serving");
+    let bundle=match prepared{
+        Some(bundle)=>bundle,
+        None=>catalogs.verify_with_digest(&manifest,&pins,digest.clone())?,
+    };
+    ensure!(bundle.pins_digest==digest,"execution pins changed");
+    let profile = runtime.as_ref().map(|r| r.profile.clone());
+    if let Some(profile) = &profile {
         ensure!(
-            files::hash_file(profile)?
-                == *catalogs
-                    .files
-                    .get("client.sb")
-                    .context("pinned confinement profile missing")?,
+            catalogs.files.get("client.sb") == Some(&files::hash(profile)),
             "confinement profile differs from preparation"
         );
     }
-    ensure!(
-        manifest.limits.result_bytes <= files::DOCUMENT_BYTES,
-        "runner result_bytes exceeds supported {}-byte evidence limit; lower it explicitly",
-        files::DOCUMENT_BYTES
-    );
-    ensure!(
-        manifest.phases.iter().all(|p| matches!(
-            p.scenario,
-            Scenario::Unsigned {}
-                | Scenario::Smoke {}
-                | Scenario::ProviderSweep {}
-                | Scenario::Reliability { .. }
-                | Scenario::Concurrency { .. }
-                | Scenario::TorOutage { .. }
-                | Scenario::Rotation { .. }
-                | Scenario::RefillService { .. }
-                | Scenario::Lifecycle { .. }
-        )),
-        "this runner does not yet implement the requested scenario assertions"
-    );
-    let inspection = crate::resumption::inspect(
-        &manifest,
-        &registry.report(Some(run), now()?)?,
-        u64::try_from(now()?)?,
-    )?;
-    if inspection["eligible"]
-        .as_array()
-        .context("eligible cases missing")?
-        .is_empty()
-    {
-        eprintln!(
-            "no untouched cases in an open execution window; no child started; prior work remains observation-only"
-        );
-        return summarize(&registry, &manifest);
+    if !has_eligible_cases(registry, &manifest)? {
+        return summarize(registry, &manifest);
     }
-    let end = registry.begin_execution(run, now()?)?;
-    let seconds = end
-        .checked_sub(now()?)
-        .filter(|s| *s > 0)
-        .context("run execution deadline expired; no new work allowed")?;
-    let deadline = Instant::now() + Duration::from_secs(seconds as u64);
     let frozen = catalogs.directory.join("deployment.toml");
-    let config: MetaConfig = toml::from_str(std::str::from_utf8(&files::read(&frozen)?)?)?;
+    let config=bundle.config.clone();
+    let end = registry.admit_execution(run,&stop,now)?;
+    let (_, deadline) = execution_deadline(u64::try_from(end)?, manifest.limits.run_seconds)?;
+    ensure!(Instant::now() < deadline, "run execution deadline expired; no new work allowed");
     let new_funding = funding_enabled(&manifest, &config, allow_funding)?;
     let mut environment = BTreeMap::new();
+    let clients=listener_clients(&manifest,&config,&mut environment)?;
+    if managed {
+        managed_environment(&config, &mut environment, |name| std::env::var(name).ok())?;
+    }
+    let launcher = session::Launcher {
+        directory: &catalogs.directory,
+        frozen: &frozen,
+        environment: &environment,
+        profile: profile.as_deref(),
+        managed,
+        new_funding,
+        expires_at: end,
+    };
+    let mut application=session::Application::start(launcher,registry,&manifest,bundle,(&stop,deadline))?;
+    // The execution owner drains dispatched calls and reaps owned processes.
+    let outcome = execute(registry, &manifest, &clients, &mut application, deadline, &stop, &mut runtime).await;
+    #[cfg(test)]
+    if stop.is_cancelled() {
+        diagnostic!("X402_TEST_CANCEL_OBSERVED");
+    }
+    application
+        .close(
+            registry,
+            &manifest,
+            &config,
+            if outcome.is_ok() {
+                "cases_finished"
+            } else {
+                "execution_failure"
+            },
+        )
+        .await?;
+    let cover = publish_completion(registry, run, managed, &application)?;
+    finalize_run_exit(registry, &manifest, outcome, &stop, &cover)
+}
+
+fn finalize_run_exit(
+    registry: &Registry,
+    manifest: &Manifest,
+    outcome: Result<()>,
+    stop: &CancellationToken,
+    cover: &Value,
+) -> Result<u8> {
+    if let Err(error) = outcome.and_then(|_| check_stop(stop)) {
+        diagnostic!(
+            "qualification incomplete: {}",
+            crate::terminal_error(&error)
+        );
+        crate::print_run(registry, &manifest.run_id, now()?)?;
+        return Ok(3);
+    }
+    if let Err(error) = cover_report::require_samples(cover) {
+        diagnostic!(
+            "qualification incomplete: {}",
+            crate::terminal_error(&error)
+        );
+        crate::print_run(registry, &manifest.run_id, now()?)?;
+        return Ok(3);
+    }
+    summarize(registry, manifest)
+}
+fn publish_completion(
+    registry: &mut Registry,
+    run: &str,
+    managed: bool,
+    application: &session::Application<'_>,
+) -> Result<Value> {
+    let sessions = application.summaries();
+    let complete = !sessions.is_empty() && sessions.iter().all(|s| s["complete"] == true);
+    let cover = cover_report::combine(&sessions);
+    let cover_value = cover
+        .as_ref()
+        .cloned()
+        .unwrap_or_else(|_| json!({"status":"invalid_or_incomplete","sessions":sessions}));
+    if managed {
+        registry.observe_settlement(run, true)?;
+    }
+    let application_evidence = registry.application_evidence(run);
+    if managed && complete && application_evidence.is_ok() {
+        registry.capture_accounting(run, &application.current.binding.session, now()?)?;
+    }
+    crate::publish_result(registry,run,now()?,&application.current.directory,cover_value,application_evidence.as_ref().ok())?;
+    ensure!(
+        complete,
+        "child did not finish with complete evidence; see private process record"
+    );
+    application_evidence?;
+    cover
+}
+
+fn listener_clients(manifest:&Manifest,config:&MetaConfig,environment:&mut BTreeMap<String,String>)->Result<BTreeMap<String,mcp::Client>>{
     let mut clients = BTreeMap::new();
     let local = NetworkContext::new(NetworkPolicy::default())?;
     for (name, listener) in &config.servers {
@@ -171,183 +208,35 @@ async fn run_inner(
             },
         );
     }
-    if managed {
-        managed_environment(&config, &mut environment, |name| std::env::var(name).ok())?;
-    }
-    let launcher = session::Launcher {
-        binary: &manifest.binary,
-        directory: &catalogs.directory,
-        frozen: &frozen,
-        environment: &environment,
-        profile,
-        managed,
-        new_funding,
-        expires_at: end,
-    };
-    let mut application = session::Application::start(launcher, &registry, &manifest)?;
-    let stop = runtime
-        .as_ref()
-        .map_or_else(CancellationToken::new, |r| r.stop.clone());
-    let signals = tokio::spawn(signal_stop(stop.clone()));
-    let faults = runtime
-        .as_ref()
-        .map(|r| r.faults())
-        .transpose()?
-        .unwrap_or_else(|| [CancellationToken::new(), CancellationToken::new()]);
-    let outcome = tokio::select! {
-        result = execute(&mut registry, &manifest, &clients, &mut application, deadline, &stop, &mut runtime) => result,
-        _ = stop.cancelled() => Err(anyhow::anyhow!("qualification cancelled; accepted calls remain reserved")),
-        _ = faults[0].cancelled() => Err(anyhow::anyhow!("owned Tor output evidence failed; stopping dispatch")),
-        _ = faults[1].cancelled() => Err(anyhow::anyhow!("owned Tor control observer failed; stopping dispatch")),
-    };
-    signals.abort();
-    eprintln!(
-        "qualification stopping: draining the supervised application deliberately; accepted work and durable reservations are preserved"
-    );
-    application
-        .close(
-            &registry,
-            &manifest,
-            &config,
-            if outcome.is_ok() {
-                "cases_finished"
-            } else {
-                "execution_failure"
-            },
-        )
-        .await?;
-    let sessions = application.summaries();
-    let complete = !sessions.is_empty() && sessions.iter().all(|s| s["complete"] == true);
-    let cover = cover_report::combine(&sessions);
-    let cover_value = cover
-        .as_ref()
-        .cloned()
-        .unwrap_or_else(|_| json!({"status":"invalid_or_incomplete","sessions":sessions}));
-    let application_evidence = registry.application_evidence(run);
-    if managed && complete && application_evidence.is_ok() {
-        registry.observe_settlement(run, true)?;
-        registry.capture_accounting(run, &application.current.binding.session, now()?)?;
-    }
-    let mut report = registry.report(Some(run), now()?)?;
-    report["cover_evidence"] = cover_value;
-    report["application_evidence"] = match &application_evidence {
-        Ok(value) => value.clone(),
-        Err(_) => json!({"status":"invalid_or_incomplete"}),
-    };
-    files::publish(
-        &application.current.directory.join("results.json"),
-        &serde_json::to_vec_pretty(&report)?,
-    )?;
-    ensure!(
-        complete,
-        "child did not finish with complete evidence; see private process record"
-    );
-    application_evidence?;
-    cover_report::require_samples(&cover?)?;
-    if let Err(error) = outcome {
-        eprintln!("qualification incomplete: {error:#}");
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&registry.report(Some(run), now()?)?)?
+    Ok(clients)
+}
+pub(crate) fn has_eligible_cases(registry: &Registry, m: &Manifest) -> Result<bool> {
+    let inspection =
+        crate::resumption::eligibility(m, &registry.projection(m, true)?, u64::try_from(now()?)?)?;
+    if inspection.eligible.is_empty() {
+        diagnostic!(
+            "no untouched cases in an open execution window; no child started; prior work remains observation-only"
         );
-        return Ok(3);
+        return Ok(false);
     }
-    summarize(&registry, &manifest)
+    Ok(true)
 }
-async fn signal_stop(stop: CancellationToken) {
-    #[cfg(unix)]
-    {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut term) => {
-                tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
-            }
-            Err(_) => {
-                let _ = tokio::signal::ctrl_c().await;
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
-    stop.cancel();
-}
-fn summarize(registry: &Registry, m: &Manifest) -> Result<u8> {
-    let report = registry.report(Some(&m.run_id), now()?)?;
-    registry.application_evidence(&m.run_id)?;
-    let outage_qualified = report["runtime_events"]
-        .as_array()
-        .is_some_and(|events| events.iter().any(|e| e["kind"] == "tor_outage_qualified"));
-    if outage_qualified {
+
+pub(crate) fn summarize(registry: &Registry, m: &Manifest) -> Result<u8> {
+    let projection=registry.projection(m,true)?;
+    use crate::registry::decisions::Outcome;
+    let outcome=projection.summary(m)?;
+    if projection.evaluation.as_ref().is_some_and(|e|e.outage){
         for phase in &m.phases {
             if matches!(phase.scenario, Scenario::TorOutage { .. }) {
                 crate::tor::outage::results(registry, m, phase)?;
             }
         }
     }
-    let cases = report["cases"].as_array().context("report cases missing")?;
-    let skipped = registry.validated_skips(&m.run_id)?;
-    let debits = registry.verified_debits(&m.run_id)?;
-    let concurrency = report["concurrency"]
-        .as_array()
-        .context("concurrency report missing")?;
-    let concurrency_complete = concurrency
-        .iter()
-        .all(|c| matches!(c["status"].as_str(), Some("passed" | "failed")));
-    let rotation = report["rotation"]
-        .as_array()
-        .context("rotation report missing")?;
-    let rotation_complete = rotation
-        .iter()
-        .all(|r| matches!(r["status"].as_str(), Some("passed" | "failed")));
-    let (provider_complete, provider_passed) = crate::semantics::qualification(&report, None)?;
-    let (help_complete, help_passed) = crate::help::qualification(&report, None)?;
-    let (reliability_complete, reliability_passed) = crate::reliability::qualification(&report)?;
-    let complete = help_complete
-        && reliability_complete
-        && provider_complete
-        && rotation_complete
-        && concurrency_complete
-        && cases.iter().all(|c| {
-            if c["case"].as_str().is_some_and(|id| skipped.contains(id)) {
-                return true;
-            }
-            c["execution"] == "COMPLETED"
-                && matches!(
-                    c["settlement"].as_str(),
-                    Some("NOT_SIGNED" | "USED" | "EXPIRED_UNUSED")
-                )
-                && debit_complete(c, m, &debits)
-        });
-    let passed = help_passed
-        && reliability_passed
-        && provider_passed
-        && rotation.iter().all(|r| r["status"] == "passed")
-        && concurrency.iter().all(|c| c["status"] == "passed")
-        && cases.iter().all(|c| {
-            if c["case"].as_str().is_some_and(|id| skipped.contains(id)) {
-                return true;
-            }
-            (c["semantic"] == "PASSED"
-                || (c["case"]
-                    .as_str()
-                    .is_some_and(|id| crate::tor::outage::uncached(m, id))
-                    && c["semantic"] == "FAILED"
-                    && outage_qualified))
-                && matches!(
-                    c["settlement"].as_str(),
-                    Some("NOT_SIGNED" | "USED" | "EXPIRED_UNUSED")
-                )
-        });
-    println!("{}", serde_json::to_string_pretty(&report)?);
-    Ok(if !complete {
-        3
-    } else if !passed {
-        2
-    } else {
-        0
-    })
+    crate::print_run(registry,&m.run_id,now()?)?;
+    Ok(match outcome{Outcome::Incomplete=>3,Outcome::Failed=>2,Outcome::Passed=>0})
 }
+#[cfg(test)]
 pub(crate) fn debit_complete(
     case: &Value,
     manifest: &Manifest,
@@ -356,11 +245,56 @@ pub(crate) fn debit_complete(
     let Some(id) = case["case"].as_str() else {
         return false;
     };
+    has_debit(id,case["settlement"].as_str(),case["semantic"].as_str(),manifest,debits)
+}
+pub(crate) fn has_debit(id:&str,settlement:Option<&str>,semantic:Option<&str>,manifest:&Manifest,debits:&BTreeMap<String,Value>)->bool{
     let requires_payment = manifest.cases.iter().any(|c| c.id == id && !c.unsigned);
-    if case["settlement"] == "USED" || (requires_payment && case["semantic"] == "PASSED") {
-        case["settlement"] == "USED" && debits.contains_key(id)
+    if settlement==Some("USED")||(requires_payment && semantic==Some("PASSED")){
+        settlement==Some("USED") && debits.contains_key(id)
     } else {
         true
+    }
+}
+
+fn check_stop(stop: &CancellationToken) -> Result<()> {
+    ensure!(!stop.is_cancelled(), "qualification cancelled, accepted calls remain reserved");
+    Ok(())
+}
+
+fn check_application(child: &mut Process, stop: &CancellationToken) -> Result<()> {
+    check_stop(stop)?;
+    ensure!(!child.exited()? && !child.fault.is_cancelled(), "application failed during qualification observation");
+    Ok(())
+}
+
+// A store or registry read can outlive the wait that started it.
+fn check_observation(child: &mut Process, deadline: Instant, stop: &CancellationToken) -> Result<()> {
+    check_application(child, stop)?;
+    ensure!(Instant::now() < deadline, "qualification observation deadline reached");
+    Ok(())
+}
+
+// Validate readiness after the evidence has been assembled. Facts about
+// completed work and cleanup must remain recordable even after expiry.
+fn record_observation(
+    registry: &Registry,
+    run: &str,
+    kind: &str,
+    detail: &Value,
+    child: &mut Process,
+    deadline: Instant,
+    stop: &CancellationToken,
+) -> Result<()> {
+    check_observation(child, deadline, stop)?;
+    registry.event(run, kind, detail, now()?)
+}
+
+async fn inventory(client: &mcp::Client, expected: &Value, limit: usize, deadline: Instant, stop: &CancellationToken) -> Result<()> {
+    tokio::select! {
+        biased;
+        _ = stop.cancelled() => anyhow::bail!("inventory cancelled"),
+        _ = tokio::time::sleep_until(deadline) => anyhow::bail!("inventory deadline exceeded"),
+        result = client.check_inventory(expected,limit) => result,
     }
 }
 
@@ -385,13 +319,10 @@ async fn ready(
             };
             match ready {
                 Ok(_) => break,
-                Err(e)
-                    if e.downcast_ref::<reqwest::Error>()
-                        .is_some_and(|e| e.is_connect()) =>
-                {
+                Err(mcp::Failure::Transport { connect: true, .. }) => {
                     tokio::time::sleep(Duration::from_millis(50)).await
                 }
-                Err(e) => return Err(e.context("MCP initialization failed")),
+                Err(e) => return Err(e).context("MCP initialization failed"),
             }
         }
         let expected = snapshot["inventory"]
@@ -400,9 +331,8 @@ async fn ready(
             .iter()
             .find(|i| i["server"] == *name)
             .context("missing prepared listener")?;
-        tokio::time::timeout_at(deadline, client.check_inventory(expected, limit))
-            .await
-            .context("inventory deadline exceeded")??;
+        inventory(client, expected, limit, deadline, stop).await?;
+        check_observation(child, deadline, stop)?;
     }
     Ok(())
 }
@@ -425,29 +355,20 @@ async fn execute(
         stop,
     };
     for phase in &m.phases {
+        check_stop(stop)?;
         let Some(phase_deadline) = phase_deadline(m, phase, deadline)? else {
             continue;
         };
-        if !m.start.pools.is_empty() && !phase.depends_on.is_empty() {
-            bootstrap::wait_evidence(
-                registry,
-                m,
-                Some(phase),
-                child.running()?,
-                phase_deadline,
-                stop,
-            )
-            .await?;
+        if !phase.depends_on.is_empty()
+            && !execution.prerequisites_ready(
+                registry, phase, child.running()?, phase_deadline, deadline,
+            ).await?
+        {
+            continue;
         }
         prepare_outage(
-            registry,
-            m,
-            (phase, phase_deadline),
-            clients,
-            &snapshot,
-            runtime,
-        )
-        .await?;
+            registry, &execution, phase, phase_deadline, child.running()?, runtime,
+        ).await?;
         let round_count = match &phase.scenario {
             Scenario::Lifecycle { rounds, .. } => rounds.len(),
             _ => 1,
@@ -459,7 +380,10 @@ async fn execute(
         }
         if matches!(&phase.scenario, Scenario::TorOutage { .. }) {
             let evidence = crate::tor::outage::results(registry, m, phase)?;
-            registry.event(&m.run_id, "tor_outage_qualified", &evidence, now()?)?;
+            record_observation(
+                registry, &m.run_id, "tor_outage_qualified", &evidence,
+                child.running()?, phase_deadline, stop,
+            )?;
             runtime
                 .as_mut()
                 .context("owned runtime missing")?
@@ -467,7 +391,15 @@ async fn execute(
         }
     }
     if !m.start.pools.is_empty() {
-        bootstrap::wait_evidence(registry, m, None, child.running()?, deadline, stop).await?;
+        bootstrap::wait_evidence(
+            registry,
+            m,
+            bootstrap::WaitScope::All,
+            child.running()?,
+            deadline,
+            stop,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -486,6 +418,41 @@ enum BatchOutcome {
 }
 
 impl ExecutionContext<'_> {
+    // Decide before starting rotation or stopping Tor. Reservation still
+    // checks the evidence for each batch.
+    async fn prerequisites_ready(
+        &self,
+        registry: &mut Registry,
+        phase: &Phase,
+        child: &mut Process,
+        phase_deadline: Instant,
+        run_deadline: Instant,
+    ) -> Result<bool> {
+        let m = self.manifest;
+        let waited = if m.start.pools.is_empty() {
+            bootstrap::WaitOutcome::Finished
+        } else {
+            bootstrap::wait_evidence(
+                registry, m, bootstrap::WaitScope::Dependencies(phase),
+                child, phase_deadline, self.stop,
+            ).await?
+        };
+        let ready = matches!(waited, bootstrap::WaitOutcome::Finished)
+            && registry.dependencies_ready(&m.run_id, &phase.id)?;
+        check_observation(child, run_deadline, self.stop)?;
+        if Instant::now() >= phase_deadline {
+            diagnostic!(
+                "phase {} skipped because its deadline passed while checking prerequisites",
+                phase.id
+            );
+            return Ok(false);
+        }
+        if !ready {
+            diagnostic!("phase {} skipped because prerequisites have not passed", phase.id);
+        }
+        Ok(ready)
+    }
+
     async fn run_round(
         &self,
         registry: &mut Registry,
@@ -494,6 +461,7 @@ impl ExecutionContext<'_> {
         child: &mut session::Application<'_>,
         phase_deadline: Instant,
     ) -> Result<()> {
+        check_stop(self.stop)?;
         let mut rotation = rotation::Controller::start(
             registry,
             self.manifest,
@@ -515,6 +483,7 @@ impl ExecutionContext<'_> {
         }
         if let Some(controller) = rotation {
             if round_index == 0 && matches!(phase.scenario, Scenario::Lifecycle { .. }) {
+                check_stop(self.stop)?;
                 restart::perform(
                     registry,
                     self.manifest,
@@ -562,21 +531,27 @@ impl ExecutionContext<'_> {
             // No replay, even after a reservation/dispatch crash.
             return Ok(BatchOutcome::Continue);
         }
-        ensure!(
-            Instant::now() < phase_deadline
-                && !self.stop.is_cancelled()
-                && !child.running()?.fault.is_cancelled()
-                && !child.running()?.exited()?,
-            "phase deadline/cancellation/child failure prevents dispatch"
-        );
+        check_application(child.running()?, self.stop)?;
+        if Instant::now() >= phase_deadline {
+            diagnostic!(
+                "phase {} stopped before dispatch because its deadline passed",
+                phase.id
+            );
+            return Ok(BatchOutcome::StopRound);
+        }
         if let Some(controller) = rotation.as_ref() {
             ensure!(ids.len() == 1, "rotation dispatch must be sequential");
             controller.before_case(&ids[0])?;
         }
         let batch = format!("batch_{}", files::hash(ids.join(":")));
         // Refusal stops this round's batches, but the controller still finalizes.
-        if let Err(error) = registry.reserve_batch(&m.run_id, &batch, ids, now()?) {
-            eprintln!("phase {} cannot dispatch: {error:#}", phase.id);
+        if let Err(error) = registry.reserve_at(&m.run_id, &batch, ids, ||{ ensure!(Instant::now()<phase_deadline&&!self.stop.is_cancelled(),"phase closed before reservation"); now() }) {
+            check_stop(self.stop)?;
+            diagnostic!(
+                "phase {} cannot dispatch: {}",
+                phase.id,
+                crate::terminal_error(&error)
+            );
             return Ok(BatchOutcome::StopRound);
         }
         let mut tasks = dispatch_batch(
@@ -589,6 +564,7 @@ impl ExecutionContext<'_> {
             self.stop,
         )?;
         drain_batch(registry, m, &mut tasks).await?;
+        check_stop(self.stop)?;
         if let Some(controller) = rotation.as_mut() {
             controller
                 .after_case(
@@ -619,7 +595,31 @@ fn round_batches(phase: &Phase, round_index: usize) -> Vec<Vec<String>> {
     }
 }
 
-type McpCompletion = (String, Result<(Vec<u8>, bool)>, Option<u128>, u128);
+struct McpCompletion {
+    id: String,
+    result: Result<(Vec<u8>, bool), mcp::Failure>,
+    began: Option<u128>,
+    ended: u128,
+    late: bool,
+}
+
+impl McpCompletion {
+    fn capture(
+        id: String,
+        result: Result<(Vec<u8>, bool), mcp::Failure>,
+        began: Option<u128>,
+        origin: Instant,
+        deadline: Instant,
+    ) -> Self {
+        // timeout_at may return a ready result after a long final poll.
+        let finished = Instant::now();
+        Self {
+            id, result, began,
+            ended: finished.duration_since(origin).as_millis(),
+            late: finished >= deadline,
+        }
+    }
+}
 
 fn dispatch_batch(
     registry: &mut Registry,
@@ -655,20 +655,22 @@ fn dispatch_batch(
         tasks.spawn(async move {
             let mut began = None;
             let result = tokio::select! {
-                _ = stop.cancelled() => Err(anyhow::anyhow!("case cancelled")),
-                _ = fault.cancelled() => Err(anyhow::anyhow!("child output failure")),
+                biased;
+                _ = stop.cancelled() => Err(mcp::Failure::Request("case cancelled")),
+                _ = fault.cancelled() => Err(mcp::Failure::Request("child output failure")),
                 result = tokio::time::timeout_at(end, async {
                     barrier.wait().await;
+                    if stop.is_cancelled() || fault.is_cancelled() {
+                        return Err(mcp::Failure::Request("case closed before dispatch"));
+                    }
+                    if Instant::now() >= end {
+                        return Err(mcp::Failure::Deadline);
+                    }
                     began = Some(execution_origin.elapsed().as_millis());
                     client.call(&case.id, &case.tool, Value::Object(case.arguments), limit).await
-                }) => result.context("case deadline exceeded").and_then(|r|r),
+                }) => result.unwrap_or(Err(mcp::Failure::Deadline)),
             };
-            (
-                case.id,
-                result,
-                began,
-                execution_origin.elapsed().as_millis(),
-            )
+            McpCompletion::capture(case.id, result, began, execution_origin, end)
         });
     }
     Ok(tasks)
@@ -681,61 +683,50 @@ async fn drain_batch(
 ) -> Result<()> {
     let mut progress = tokio::time::interval(Duration::from_secs(15));
     progress.tick().await;
+    let mut first_error = None;
     while !tasks.is_empty() {
         let result = tokio::select! {
             value = tasks.join_next() => value.context("missing MCP task result")?,
             _ = progress.tick() => {
-                eprintln!("qualification awaiting {} in-flight MCP calls within their deadlines; reservations remain held", tasks.len());
+                diagnostic!("qualification awaiting {} in-flight MCP calls within their deadlines; reservations remain held", tasks.len());
                 continue;
             }
         };
-        let completion =
-            result.context("MCP driver task failed; reserved cases remain uncertain")?;
-        record_completion(registry, m, completion)?;
+        if let Err(error) = result.context("MCP driver task failed, reserved cases remain uncertain")
+            .and_then(|completion| record_completion(registry, m, completion)) {
+            first_error.get_or_insert(error);
+        }
     }
-    Ok(())
+    first_error.map_or(Ok(()), Err)
+}
+
+#[cfg(test)]
+pub(crate) fn record_expired_response(registry: &mut Registry, m: &Manifest, bytes: &[u8]) -> Result<()> {
+    let end = Instant::now();
+    let call = McpCompletion::capture("call".into(), Ok((bytes.to_vec(), true)), Some(0), end, end);
+    record_completion(registry, m, call)
 }
 
 fn record_completion(
     registry: &mut Registry,
     m: &Manifest,
-    (id, result, began, ended): McpCompletion,
+    McpCompletion { id, result, began, ended, late }: McpCompletion,
 ) -> Result<()> {
-    match result {
-        Ok((bytes, passed)) => {
-            if m.cases.iter().any(|c| c.id == id && c.unsigned) {
-                registry.finish_unsigned(&m.run_id, &id, &bytes, passed)?
-            } else {
-                registry.finish_managed(&m.run_id, &id, Some(&bytes), passed)?
-            }
-        }
-        Err(error) => {
-            eprintln!("case {id} incomplete: {error:#}");
-            if m.cases.iter().any(|c| c.id == id && c.unsigned) {
-                registry.uncertain_unsigned(&m.run_id, &id)?;
-            } else {
-                registry.finish_managed(&m.run_id, &id, None, false)?;
-            }
-            let category = if error
-                .downcast_ref::<reqwest::Error>()
-                .is_some_and(|e| e.is_timeout())
-            {
-                "mcp_transport_timeout"
-            } else if error
-                .downcast_ref::<tokio::time::error::Elapsed>()
-                .is_some()
-            {
-                "case_deadline"
-            } else {
-                "mcp_request_failure"
-            };
-            registry.event(
-                &m.run_id,
-                "mcp_failure",
-                &json!({"case":id,"category":category,"error":format!("{error:#}")}),
-                now()?,
-            )?;
-        }
+    let unsigned = m.cases.iter().find(|c| c.id == id).context("unknown case")?.unsigned;
+    let (bytes, passed, failure) = match result {
+        Ok((bytes, _)) if late => (Some(bytes), None, Some(mcp::Failure::Deadline)),
+        Ok((bytes, passed)) => (Some(bytes), Some(passed), None),
+        Err(error) => (None, None, Some(error)),
+    };
+    registry.record_result(&m.run_id, &id, bytes.as_deref(), passed, unsigned)?;
+    if let Some(error) = failure {
+        diagnostic!("case {id} incomplete: {error}");
+        registry.event(
+            &m.run_id,
+            "mcp_failure",
+            &json!({"case":id,"category":error.category(),"error":error.to_string()}),
+            now()?,
+        )?;
     }
     registry.event(&m.run_id, "mcp_finished", &json!({"case":id,"mcp_started_ms":began,"mcp_finished_ms":ended,"scope":"MCP request interval, not payment/signature interval"}), now()?)?;
     Ok(())
@@ -756,7 +747,7 @@ async fn settle_batch(
             Instant::now() + wait <= phase_deadline,
             "post-batch wait cannot fit within remaining phase/run/window deadline"
         );
-        eprintln!(
+        diagnostic!(
             "qualification settling for {} ms after batch; no new API calls are dispatched",
             m.limits.post_batch_wait_ms
         );
@@ -770,13 +761,12 @@ async fn settle_batch(
         tokio::select! {
             _ = stop.cancelled() => anyhow::bail!("post-batch wait cancelled"),
             _ = fault.cancelled() => anyhow::bail!("child evidence failed during post-batch wait"),
+            _ = tokio::time::sleep_until(phase_deadline) => anyhow::bail!("post-batch deadline reached"),
             _ = tokio::time::sleep(wait) => {},
         }
-        registry.event(
-            &m.run_id,
-            "post_batch_wait_completed",
-            &json!({"batch":batch}),
-            now()?,
+        record_observation(
+            registry, &m.run_id, "post_batch_wait_completed", &json!({"batch":batch}),
+            child.running()?, phase_deadline, stop,
         )?;
     }
     if !m.start.pools.is_empty() {
@@ -791,15 +781,9 @@ async fn prepare_execution(
     child: &mut session::Application<'_>,
     deadline: Instant,
     stop: &CancellationToken,
-) -> Result<Value> {
-    let pins = registry.pins(&m.run_id)?;
-    let dir = &pins
-        .catalogs
-        .as_ref()
-        .context("catalog pins missing")?
-        .directory;
-    let snapshot: Value =
-        serde_json::from_slice(&files::read_catalog(&dir.join("snapshot.json"))?)?;
+)->Result<std::sync::Arc<Value>>{
+    let pins=registry.pins(&m.run_id)?;
+    let snapshot=child.bundle.snapshot.clone();
     ready(
         clients,
         &snapshot,
@@ -825,79 +809,77 @@ async fn prepare_execution(
     Ok(snapshot)
 }
 
+fn remaining_budget(wall: Duration, expires: u64, limit: u64) -> Duration {
+    Duration::from_secs(expires)
+        .saturating_sub(wall)
+        .min(Duration::from_secs(limit))
+}
+
+fn execution_deadline(expires: u64, limit: u64) -> Result<(u64, Instant)> {
+    // Sample the monotonic clock first so sampling cannot extend the window.
+    let start = Instant::now();
+    let wall = std::time::UNIX_EPOCH.elapsed()?;
+    Ok((wall.as_secs(), start + remaining_budget(wall, expires, limit)))
+}
+
 fn phase_deadline(m: &Manifest, phase: &Phase, deadline: Instant) -> Result<Option<Instant>> {
     let window = m
         .windows
         .iter()
         .find(|w| w.id == phase.window)
         .context("phase window missing")?;
-    let time = now()? as u64;
+    let (time, end) = execution_deadline(window.not_after, m.limits.phase_seconds)?;
     if time < window.not_before {
-        eprintln!(
+        diagnostic!(
             "phase {} waiting_window; no daemon or automatic scheduling",
             phase.id
         );
         return Ok(None);
     }
     if time >= window.not_after {
-        eprintln!("phase {} expired_window; no calls dispatched", phase.id);
+        diagnostic!("phase {} expired_window; no calls dispatched", phase.id);
         return Ok(None);
     }
-    let end = deadline
-        .min(Instant::now() + Duration::from_secs(m.limits.phase_seconds))
-        .min(Instant::now() + Duration::from_secs(window.not_after - time));
-    Ok(Some(end))
+    Ok(Some(deadline.min(end)))
 }
 
 async fn prepare_outage(
-    registry: &mut Registry,
-    m: &Manifest,
-    (phase, phase_deadline): (&Phase, Instant),
-    clients: &BTreeMap<String, mcp::Client>,
-    snapshot: &Value,
+    registry: &Registry,
+    execution: &ExecutionContext<'_>,
+    phase: &Phase,
+    phase_deadline: Instant,
+    child: &mut Process,
     runtime: &mut Option<&mut crate::tor::session::Runtime>,
 ) -> Result<()> {
+    let m = execution.manifest;
+    let stop = execution.stop;
     if let Scenario::TorOutage { warm_case, .. } = &phase.scenario {
         ensure!(
             m.start.pools.is_empty(),
             "refusing Tor outage while a managed application is running; use a separate keyless deployment"
         );
-        registry
-            .dependencies_ready(&m.run_id, &phase.id)
-            .context("outage prerequisites failed; refusing planned Tor shutdown")?;
         let warm = registry.response(&m.run_id, warm_case)?;
         ensure!(
             warm["result"]["isError"] != true,
             "warm help failed; refusing outage qualification"
         );
-        tokio::time::timeout_at(
-            phase_deadline,
-            runtime
-                .as_mut()
-                .context("Tor outage requires owned runtime")?
-                .outage(),
-        )
-        .await
-        .context("outage preparation deadline exceeded")??;
-        for (name, client) in clients {
-            let expected = snapshot["inventory"]
+        check_observation(child, phase_deadline, stop)?;
+        runtime.as_mut().context("Tor outage requires owned runtime")?.outage(phase_deadline).await?;
+        for (name, client) in execution.clients {
+            let expected = execution.snapshot["inventory"]
                 .as_array()
                 .context("inventory missing")?
                 .iter()
                 .find(|i| i["server"] == *name)
                 .context("listener missing")?;
-            tokio::time::timeout_at(
-                phase_deadline,
-                client.check_inventory(expected, m.limits.result_bytes),
-            )
-            .await
-            .context("outage tools/list deadline exceeded")??;
+            inventory(client, expected, m.limits.result_bytes, phase_deadline, stop).await?;
         }
-        registry.event(
+        record_observation(
+            registry,
             &m.run_id,
             "tor_outage_started",
             &json!({"phase":phase.id,"socks_closed":true,"inventory_unchanged":true}),
-            now()?,
+            child, phase_deadline, stop,
         )?;
     }
     Ok(())
@@ -922,30 +904,7 @@ fn managed_environment(
     environment: &mut BTreeMap<String, String>,
     lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<()> {
-    let treasury = config
-        .treasury
-        .as_ref()
-        .context("managed treasury missing")?;
-    let funding = config.funding.as_ref().context("managed funding missing")?;
-    let mut names = BTreeMap::new();
-    for name in [&treasury.indexer_url_env, &treasury.submission_url_env] {
-        if !name.is_empty() {
-            names.insert(name.as_str(), true);
-        }
-    }
-    names
-        .entry(funding.base_rpc_url_env.as_str())
-        .and_modify(|required| *required |= funding.base_rpc_url_env != "BASE_RPC_URL")
-        .or_insert(funding.base_rpc_url_env != "BASE_RPC_URL");
-    for name in funding
-        .base_rpc_fallback_url_envs
-        .iter()
-        .flatten()
-        .chain(funding.near_api_key_env.iter())
-        .chain(funding.near_user_session_env.iter())
-    {
-        names.insert(name.as_str(), true);
-    }
+    let names = config.managed_transport_env()?;
     for (name, required) in names {
         ensure!(
             !environment.contains_key(name),
@@ -990,6 +949,14 @@ pub(crate) fn funding_enabled(
 #[cfg(test)]
 mod environment_tests {
     use super::*;
+    #[test]
+    fn cancelled_before_start_has_no_dispatch_interval() {
+        use x402_treazury::qualification::events::{McpFinished, object};
+        let detail = json!({"case":"pending","mcp_started_ms":null,"mcp_finished_ms":3,"scope":"MCP"});
+        let event: McpFinished = object(&detail.to_string()).unwrap();
+        assert!(event.mcp_started_ms.is_none());
+    }
+
     #[test]
     fn managed_child_receives_only_explicit_transport_environment() {
         let mut config: MetaConfig =

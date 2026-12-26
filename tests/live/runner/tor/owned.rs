@@ -13,6 +13,7 @@ pub struct Tor {
     process: Process,
     pub control: Control,
     _ownership: files::Ownership,
+    pub binary: String,
 }
 impl Tor {
     #[cfg(test)]
@@ -38,8 +39,7 @@ impl Tor {
         // before launch so persistent data and control files keep their identity.
         let evidence_path = evidence.canonicalize()?;
         let evidence = evidence_path.as_path();
-        let binary_path = binary.canonicalize()?;
-        let binary = binary_path.as_path();
+        let executable = files::Executable::load(binary)?;
         if !data.try_exists()? {
             files::create_dir(data)?;
         }
@@ -51,12 +51,14 @@ impl Tor {
             files::create_file(&lock)?.sync_all()?;
         }
         let ownership = files::lock(&lock)?;
+        let checked = executable.checked()?;
         let version = Process::launch(
-            binary,
+            checked,
             &["--version".into()],
             &BTreeMap::new(),
             evidence,
             16384,
+            (&stop, None),
         )?
         .wait(
             Duration::from_secs(10),
@@ -66,15 +68,13 @@ impl Tor {
         .await?;
         save(evidence, "tor-version", &version)?;
         ensure!(
-            version.success
-                && version.valid_output()
-                && !version.forced_kill
+            version.completed_in_time()
                 && !stop.is_cancelled(),
             "cannot qualify installed Tor version"
         );
         files::publish(
             &evidence.join("tor-binary.sha256"),
-            files::hash_file(binary)?.as_bytes(),
+            executable.digest.as_bytes(),
         )?;
         let config = evidence.join("torrc");
         files::publish(
@@ -133,18 +133,20 @@ impl Tor {
             "--Log".into(),
             "notice stdout".into(),
         ];
+        let checked = executable.checked()?;
         let mut process = Process::launch(
-            binary,
+            checked,
             &args,
             &BTreeMap::new(),
             evidence,
             files::DOCUMENT_BYTES,
+            (&stop, None),
         )?;
         let result = tokio::select! {
             _ = stop.cancelled() => Err(anyhow::anyhow!("Tor bootstrap cancelled; incomplete qualification")),
             result = tokio::time::timeout(
             Duration::from_secs(300),
-            bootstrap(&mut process, &port, &cookie, evidence, socks),
+            bootstrap(&mut process, &port, &cookie, evidence, socks,&stop),
         ) => result
         .context("Tor bootstrap exceeded its single 300-second budget")
         .and_then(|r| r),
@@ -154,6 +156,7 @@ impl Tor {
                 process,
                 control,
                 _ownership: ownership,
+                binary: executable.digest,
             }),
             Err(error) => {
                 let output = process
@@ -173,10 +176,15 @@ impl Tor {
         );
         Ok(())
     }
-    pub fn faults(&self) -> [CancellationToken; 2] {
-        [self.process.fault.clone(), self.control.fault.clone()]
+    pub async fn stop(self, evidence: &Path) -> Result<Vec<String>> {
+        let (events, _) = self.stop_observed(evidence).await?;
+        super::seal::complete(evidence, &events, None)?;
+        Ok(events.lines)
     }
-    pub async fn stop(mut self, evidence: &Path) -> Result<Vec<String>> {
+    pub async fn stop_observed(
+        mut self,
+        evidence: &Path,
+    ) -> Result<(super::control::Observed, String)> {
         let previously_healthy = self.healthy().is_ok();
         self.control.expect_shutdown();
         // Tor may close immediately instead of sending a final 250 reply.
@@ -185,13 +193,13 @@ impl Tor {
             .process
             .shutdown("owned_tor_shutdown", Duration::from_secs(10))
             .await?;
-        save(evidence, "tor", &output)?;
+        let process = save(evidence, "tor", &output)?;
         let events = self.control.finish().await;
         ensure!(
             previously_healthy && output.success && output.valid_output() && !output.forced_kill,
             "owned Tor did not stop with complete qualification evidence"
         );
-        events
+        Ok((events?, process))
     }
 }
 async fn bootstrap(
@@ -200,6 +208,7 @@ async fn bootstrap(
     cookie: &Path,
     evidence: &Path,
     socks: std::net::SocketAddr,
+    stop: &CancellationToken,
 ) -> Result<Control> {
     let deadline = Instant::now() + Duration::from_secs(300);
     loop {
@@ -216,9 +225,7 @@ async fn bootstrap(
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    files::regular(port)?;
-    files::regular(cookie)?;
-    let port_text = String::from_utf8(files::read(port)?)?;
+    let port_text = String::from_utf8(files::read_private(port)?)?;
     let address = port_text
         .trim()
         .strip_prefix("PORT=")
@@ -226,8 +233,9 @@ async fn bootstrap(
         .parse()?;
     let mut control = Control::connect(
         address,
-        &files::read(cookie)?,
+        &files::read_private(cookie)?,
         &evidence.join("tor-events.log"),
+        stop.clone(),
     )
     .await?;
     let settings = control.command("GETCONF SocksPort").await?;
@@ -266,7 +274,7 @@ async fn bootstrap(
             .parse::<u8>()?;
         ensure!(progress <= 100, "invalid Tor bootstrap percentage");
         if last != Some(progress) {
-            eprintln!(
+            diagnostic!(
                 "dedicated Tor bootstrap: {progress}% (one 300-second budget; persistent state retained)"
             );
             last = Some(progress);
@@ -279,7 +287,7 @@ async fn bootstrap(
     control.command("SETEVENTS STREAM CIRC").await?;
     Ok(control)
 }
-fn save(directory: &Path, label: &str, output: &Evidence) -> Result<()> {
+fn save(directory: &Path, label: &str, output: &Evidence) -> Result<String> {
     files::publish(
         &directory.join(format!("{label}.stdout")),
         &output.stdout.bytes,
@@ -291,10 +299,9 @@ fn save(directory: &Path, label: &str, output: &Evidence) -> Result<()> {
     let record = serde_json::json!({"success":output.success,"exit_code":output.exit_code,"forced_kill":output.forced_kill,"reason":output.reason,"valid_output":output.valid_output(),
         "stdout_limit_exceeded":output.stdout.limit_exceeded,"stderr_limit_exceeded":output.stderr.limit_exceeded,
         "stdout_read_error":output.stdout.read_error,"stderr_read_error":output.stderr.read_error,"stdout_pipe_incomplete":output.stdout.pipe_incomplete,"stderr_pipe_incomplete":output.stderr.pipe_incomplete});
-    files::publish(
-        &directory.join(format!("{label}.process.json")),
-        &serde_json::to_vec_pretty(&record)?,
-    )
+    let bytes = serde_json::to_vec_pretty(&record)?;
+    files::publish(&directory.join(format!("{label}.process.json")), &bytes)?;
+    Ok(files::hash(bytes))
 }
 
 #[cfg(all(test, unix))]
@@ -400,7 +407,7 @@ exec {} --exact tor::owned::tests::fake_tor --ignored --nocapture
             ..Default::default()
         };
         let data = root.join("persistent");
-        for n in 1..=2 {
+        for n in 1..=4 {
             let evidence = root.join(format!("session-{n}"));
             files::create_dir(&evidence).unwrap();
             let mut tor = Tor::start(&script, &data, &evidence, &policy)
@@ -411,13 +418,30 @@ exec {} --exact tor::owned::tests::fake_tor --ignored --nocapture
                 std::fs::read_to_string(data.join("fixture-starts")).unwrap(),
                 n.to_string()
             );
-            assert!(tor.stop(&evidence).await.unwrap().is_empty());
+            let marker = evidence.join("control-completion.json");
+            if n == 2 {
+                crate::tor::session::cancel_during_shutdown(tor, &evidence, socks).await;
+                assert!(!marker.exists());
+            } else if n == 4 {
+                std::fs::hard_link(evidence.join("tor-events.log"), evidence.join("alias"))
+                    .unwrap();
+                assert!(tor.stop(&evidence).await.is_err());
+                assert!(!marker.exists());
+            } else if n == 3 {
+                std::fs::write(evidence.join("tor-events.log"), b"unobserved\n").unwrap();
+                assert!(tor.stop(&evidence).await.is_err());
+                assert!(!marker.exists());
+            } else {
+                assert!(tor.stop(&evidence).await.unwrap().is_empty());
+                assert!(marker.exists());
+            }
             // The owned listener is closed, and the next instance can reuse the data/port.
             let probe = tokio::net::TcpListener::bind(socks).await.unwrap();
             drop(probe);
-            let result: serde_json::Value =
-                serde_json::from_slice(&files::read(&evidence.join("tor.process.json")).unwrap())
-                    .unwrap();
+            let result: serde_json::Value = serde_json::from_slice(
+                &files::read_private(&evidence.join("tor.process.json")).unwrap(),
+            )
+            .unwrap();
             assert_eq!(result["forced_kill"], false);
             assert_eq!(result["success"], true);
         }
@@ -444,9 +468,10 @@ exec {} --exact tor::owned::tests::fake_tor --ignored --nocapture
         assert!(result.err().unwrap().to_string().contains("cancelled"));
         let probe = tokio::net::TcpListener::bind(socks).await.unwrap();
         drop(probe);
-        let result: serde_json::Value =
-            serde_json::from_slice(&files::read(&evidence.join("tor.process.json")).unwrap())
-                .unwrap();
+        let result: serde_json::Value = serde_json::from_slice(
+            &files::read_private(&evidence.join("tor.process.json")).unwrap(),
+        )
+        .unwrap();
         assert_eq!(result["forced_kill"], false);
         assert_eq!(result["valid_output"], true);
     }

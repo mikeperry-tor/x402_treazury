@@ -14,12 +14,12 @@ pub(super) fn manifest() -> Manifest {
     })).unwrap()
 }
 fn config() -> Value {
-    json!({"resolved_wallets":{"pool":{"mode":"zcash_rotation","max_api_payment_usdc":"0.02"},"unused":{"mode":"zcash_rotation","max_api_payment_usdc":"0.02"}},"wallet_bindings":{"main":{"api":{"wallet":"pool"}}},"treasury":{"id":"11111111-1111-4111-8111-111111111111"},"funding":{"confidentiality":"public"},"network":{"mode":"direct"}})
+    json!({"servers":{"main":{"listen":"127.0.0.1:8765"}},"resolved_wallets":{"pool":{"mode":"zcash_rotation","max_api_payment_usdc":"0.02"},"unused":{"mode":"zcash_rotation","max_api_payment_usdc":"0.02"}},"wallet_bindings":{"main":{"api":{"wallet":"pool"}}},"treasury":{"id":"11111111-1111-4111-8111-111111111111","state_dir":"state"},"funding":{"confidentiality":"public"},"network":{"mode":"direct"}})
 }
 #[test]
 fn qualification_rejects_explicitly_unauthenticated_listeners() {
     let mut config = config();
-    config["servers"] = json!({"main":{"auth":false}});
+    config["servers"]["main"]["auth"] = json!(false);
     assert!(planner::build(&manifest(), &config).err().unwrap().to_string().contains("authenticated listeners"));
 }
 #[test]
@@ -178,7 +178,7 @@ max_api_payment_usdc="0.02"
 [sources.api]
 spec="https://unreachable.invalid/openapi.json"
 [servers.main]
-listen="127.0.0.1:0"
+listen="127.0.0.1:8765"
 bearer_token_env="UNSET_TOKEN"
 wallet="pool"
 sources=["api"]
@@ -189,6 +189,51 @@ sources=["api"]
     let loaded = Manifest::load(&dir.path().join("run.toml")).await.unwrap();
     assert!(loaded.binary.is_absolute());
     assert!(planner::plan(&loaded).await.unwrap().offline);
+    use x402_treazury::{deployment::Deployment, qualification::contract::QualificationContract};
+    let deployment = Deployment::qualification_inputs(&loaded.deployment)
+        .await
+        .unwrap();
+    let check = |m: &Manifest, accepted: bool| {
+        let inputs = m.inputs(false);
+        let bound =
+            QualificationContract::validate(&deployment.config, &deployment.resolution, &inputs);
+        let prepared = QualificationContract::validate_pins(deployment.inspection(), &inputs);
+        assert_eq!(bound.is_ok(), accepted);
+        assert_eq!(prepared.is_ok(), accepted);
+        assert_eq!(planner::compile(m, &deployment).is_ok(), accepted);
+    };
+    for (bytes, accepted) in [
+        (0, false),
+        (crate::files::DOCUMENT_BYTES, true),
+        (crate::files::DOCUMENT_BYTES + 1, false),
+    ] {
+        let mut m = loaded.clone();
+        m.limits.result_bytes = bytes;
+        check(&m, accepted);
+    }
+    let mut m = loaded.clone();
+    m.catalog.execution = x402_treazury::qualification::contract::CatalogMode::Live;
+    check(&m, false);
+    for changed in [
+        config.replace("UNSET_INDEXER","UNSET_TOKEN"),
+        config.replace("UNSET_SUBMISSION","UNSET_TOKEN"),
+        config.replace("[funding]", "[funding]\nbase_rpc_url_env='UNSET_TOKEN'"),
+        config.replace("[funding]", "[funding]\nbase_rpc_fallback_url_envs=['UNSET_TOKEN']"),
+        config.replace("[funding]", "[funding]\nnear_api_key_env='UNSET_TOKEN'"),
+        config.replace("[funding]", "[funding]\nnear_user_session_env='UNSET_TOKEN'"),
+        config.replace("127.0.0.1:8765","127.0.0.1:0"),
+        config.replace("wallet=\"pool\"", "allowed_hosts=['localhost']\nwallet=\"pool\""),
+        config.replace("[sources.api]","[wallets.other]\nmode='zcash_rotation'\nmax_api_payment_usdc='0.02'\n[wallet_bootstrap]\nbootstrap_group='pool'\ndeferred_groups=['other']\n[sources.api]"),
+    ] {
+        std::fs::write(&loaded.deployment,&changed).unwrap();
+        assert!(planner::plan(&loaded).await.is_err());
+        assert!(crate::preparation::collect(&loaded, dir.path()).await.is_err());
+        if let Ok(changed) = Deployment::qualification_inputs(&loaded.deployment).await {
+            let inputs=loaded.inputs(false);
+            assert!(QualificationContract::validate(&changed.config,&changed.resolution,&inputs).is_err());
+            assert!(QualificationContract::validate_pins(changed.inspection(),&inputs).is_err());
+        }
+    }
     assert!(!dir.path().join("absent_state").exists());
     assert!(!dir.path().join("evidence").exists());
 }
@@ -223,6 +268,10 @@ fn outage_plan_requires_owned_tor_final_phase_and_warm_dependency() {
     m.network.tor_binary = Some("/tor".into());
     let mut cfg = config();
     cfg["network"]["mode"] = json!("tor");
+    cfg["network"]["socks_endpoint"] = json!("127.0.0.1:9050");
+    cfg["funding"]["auto_fund"] = json!(false);
+    m.network.require_isolation_evidence = true;
+    m.network.confinement = Confinement::MacosSandbox;
     let error = planner::build(&m, &cfg).err().unwrap();
     assert!(error.to_string().contains("no managed wallets"));
     cfg["resolved_wallets"] = json!({"pool":{"mode":"static","max_api_payment_usdc":"0.02"}});
@@ -314,36 +363,102 @@ fn funding_launch_requires_explicit_flag_and_zero_authority_never_enables_it() {
 
 #[test]
 fn payment_wait_observes_successful_peers_without_waiting_for_undispatched_work() {
+    use super::execution::bootstrap::WaitScope::{All, Dependencies, Round};
     let m = manifest();
     let mut report = json!({"cases":[
-        {"case":"call","execution":"COMPLETED","semantic":"PASSED","settlement":"PENDING"},
-        {"case":"other","execution":"COMPLETED","semantic":"FAILED","settlement":"PENDING"}],
+        {"case":"call","phase":"smoke","execution":"COMPLETED","semantic":"PASSED","settlement":"PENDING"},
+        {"case":"other","phase":"second","execution":"COMPLETED","semantic":"FAILED","settlement":"PENDING"}],
         "runtime_events":[{"kind":"application_payment","detail":{"case":"call"}}]});
     let empty = std::collections::BTreeMap::new();
     let waiting = |r: &Value, phase, proofs| {
         super::execution::bootstrap::waiting_count(r, &m, phase, proofs).unwrap()
     };
-    assert_eq!(waiting(&report, None, &empty), 1);
+    assert_eq!(waiting(&report, All, &empty), 1);
+    let previous = round("d0", "call");
+    let unrelated = round("d1", "s1");
+    assert_eq!(waiting(&report, Round(&previous), &empty), 1);
+    assert_eq!(waiting(&report, Round(&unrelated), &empty), 0);
     let mut dependent = m.phases[0].clone();
     dependent.depends_on = vec!["smoke".into()];
-    assert_eq!(waiting(&report, Some(&dependent), &empty), 1);
+    report["provider_semantics"] = json!([{"case":"call","required":true,"status":"passed"}]);
+    report["help_stages"] = json!([]);
+    assert_eq!(waiting(&report, Dependencies(&dependent), &empty), 1);
+    report["provider_semantics"][0]["status"] = json!("failed");
+    assert_eq!(waiting(&report, Dependencies(&dependent), &empty), 0);
+    assert_eq!(waiting(&report, All, &empty), 1);
+    report["provider_semantics"][0]["status"] = json!("passed");
+    let mut peer = m.clone();
+    let mut case = peer.cases[0].clone();
+    case.id = "other".into();
+    peer.cases.push(case);
+    let mut second = peer.phases[0].clone();
+    second.id = "second".into();
+    second.cases = vec!["other".into()];
+    peer.phases.push(second);
+    let mut both = dependent.clone();
+    both.depends_on.push("second".into());
+    report["provider_semantics"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"case":"other","required":false}));
+    report["cases"][1]["semantic"] = json!("PASSED");
+    let peer_wait = |report: &Value, manifest: &Manifest| {
+        super::execution::bootstrap::waiting_count(report, manifest, Dependencies(&both), &empty)
+            .unwrap()
+    };
+    // An MCP success without an admission cannot acquire a debit during
+    // this session, even while owner closure is pending.
+    assert_eq!(peer_wait(&report, &peer), 0);
+    assert_eq!(waiting(&report, All, &empty), 1);
+    report["cases"][1]["settlement"] = json!("EXPIRED_UNUSED");
+    assert_eq!(peer_wait(&report, &peer), 0);
+    assert_eq!(waiting(&report, All, &empty), 1);
+    peer.cases[1].unsigned = true;
+    report["cases"][1]["settlement"] = json!("NOT_SIGNED");
+    assert_eq!(peer_wait(&report, &peer), 1);
+    let mut concurrent = peer.clone();
+    let mut third = concurrent.cases[1].clone();
+    third.id = "third".into();
+    concurrent.cases.push(third);
+    let ids = vec!["other".to_owned(), "third".to_owned()];
+    concurrent.phases[1].cases = ids.clone();
+    concurrent.phases[1].scenario = Scenario::Concurrency {
+        batches: vec![ids.clone()],
+    };
+    let mut evidence = report.clone();
+    let mut row = evidence["cases"][1].clone();
+    row["case"] = json!("third");
+    evidence["cases"].as_array_mut().unwrap().push(row);
+    evidence["provider_semantics"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"case":"third","required":false}));
+    evidence["concurrency"] = json!([{"phase":"second","cases":ids,"status":"failed"}]);
+    assert_eq!(peer_wait(&evidence, &concurrent), 0);
+    evidence["concurrency"][0]["status"] = json!("incomplete");
+    assert_eq!(peer_wait(&evidence, &concurrent), 1);
     report["cases"][0]["settlement"] = json!("USED");
-    assert_eq!(waiting(&report, None, &empty), 1);
+    assert_eq!(waiting(&report, All, &empty), 1);
     let verified = std::collections::BTreeMap::from([("call".into(), json!({}))]);
-    assert_eq!(waiting(&report, None, &verified), 0);
+    assert_eq!(waiting(&report, All, &verified), 0);
+    assert_eq!(waiting(&report, Round(&previous), &verified), 0);
     for terminal in ["EXPIRED_UNUSED", "NOT_SIGNED"] {
         report["cases"][0]["settlement"] = json!(terminal);
-        assert_eq!(waiting(&report, None, &empty), 0);
-        assert_eq!(waiting(&report, Some(&dependent), &empty), 0);
-        assert!(!super::execution::debit_complete(&report["cases"][0], &m, &empty));
+        assert_eq!(waiting(&report, All, &empty), 0);
+        assert_eq!(waiting(&report, Dependencies(&dependent), &empty), 0);
+        assert!(!super::execution::debit_complete(
+            &report["cases"][0],
+            &m,
+            &empty
+        ));
     }
     // Missing evidence for an actually consumed authorization still needs observation.
     report["cases"][0]["settlement"] = json!("USED");
-    assert_eq!(waiting(&report, None, &empty), 1);
+    assert_eq!(waiting(&report, All, &empty), 1);
     report["runtime_events"] = json!([]);
-    assert_eq!(waiting(&report, None, &empty), 0);
+    assert_eq!(waiting(&report, All, &empty), 0);
     report["cases"][0]["execution"] = json!("UNATTEMPTED");
-    assert_eq!(waiting(&report, Some(&dependent), &empty), 0);
+    assert_eq!(waiting(&report, Dependencies(&dependent), &empty), 0);
 }
 
 fn round(depletion: &str, service: &str) -> RotationRound {

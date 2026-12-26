@@ -5,19 +5,27 @@ use super::{
     planner::Plan,
 };
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs::File,
     path::{Path, PathBuf},
 };
+use x402_treazury::config_io::parse_json;
+use x402_treazury::private_fs::sqlite::{self, ParentPolicy::*};
+use x402_treazury::qualification::{Binding,events,document_column,row_document};
 #[path = "registry_accounting.rs"]
 mod accounting;
 #[path = "registry_application.rs"]
 mod application;
 #[path = "registry_baseline.rs"]
 mod baseline;
+/// Dispatch has ended. Only COMPLETED carries a semantic verdict.
+pub(crate) fn dispatch_finished(state: &str) -> bool {
+    matches!(state, "COMPLETED" | "TRANSPORT_UNCERTAIN" | "RESPONSE_SAVED")
+}
+
 #[path = "registry_cases.rs"]
 mod cases;
 #[path = "registry_debits.rs"]
@@ -26,11 +34,18 @@ mod debits;
 mod lifecycle;
 #[path = "registry_observation.rs"]
 mod observation;
+#[path = "registry_decisions.rs"]
+pub(crate) mod decisions;
+#[path = "registry_projection.rs"]
+pub(crate) mod projection;
 #[path = "registry_settlement.rs"]
 mod settlement;
 #[cfg(test)]
 pub use cases::Outcome;
-pub(crate) use settlement::attempt_outcome;
+#[cfg(test)]
+pub(crate) use settlement::outcomes;
+pub(crate) use debits::VerifiedPayments;
+pub(crate) use debits::by_attempt;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -48,7 +63,7 @@ impl Authorization {
             "invalid authorization version/id"
         );
         ensure!(
-            !uuid::Uuid::parse_str(&self.treasury_id)?.is_nil(),
+            !x402_treazury::config_io::treasury_id(&self.treasury_id)?.is_nil(),
             "nil treasury UUID"
         );
         usdc(&self.cumulative_test_budget_usdc)?;
@@ -89,6 +104,10 @@ impl Pins {
 }
 pub struct Registry {
     db: Connection,
+    // Close SQLite before removing any disposable snapshot, and keep ownership
+    // until both have dropped.
+    _snapshot: Option<x402_treazury::private_fs::TempDir>,
+    _inspection: Option<files::Ownership>,
     _lock: files::Ownership,
     root: PathBuf,
 }
@@ -110,14 +129,8 @@ impl Registry {
         let root = state.join("live-integration");
         if root.try_exists()? || root.is_symlink() {
             let mut registry = Self::open(state, false)?;
-            let _treasury_lock = files::lock(&state.join("owner.lock"))?;
-            ensure!(
-                x402_treazury::rotation::store::status(
-                    state,
-                    x402_treazury::rotation::store::ExpectedIdentity::MustMatch(&auth.treasury_id),
-                )?.treasury_id == auth.treasury_id,
-                "current treasury differs from registry authority"
-            );
+            let treasury_lock = files::lock(&state.join("owner.lock"))?;
+            x402_treazury::rotation::store::status_owned(state,&treasury_lock,x402_treazury::rotation::store::ExpectedIdentity::MustMatch(&auth.treasury_id))?;
             registry.add_authorization(auth, now)?;
             return Ok(registry);
         }
@@ -128,10 +141,8 @@ impl Registry {
         files::create_file(&root.join("owner.lock"))?.sync_all()?;
         files::create_file(&root.join("registry.sqlite"))?.sync_all()?;
         let lock = files::lock(&root.join("owner.lock"))?;
-        let mut db = Connection::open_with_flags(
-            root.join("registry.sqlite"),
-            OpenFlags::SQLITE_OPEN_READ_WRITE,
-        )?;
+        let mut db = sqlite::open_exclusive(&root.join("registry.sqlite"), StrictPrivateDir, &lock)?;
+        db.busy_timeout(x402_treazury::qualification::REGISTRY_BUSY_TIMEOUT)?;
         db.execute_batch(
             "PRAGMA synchronous=FULL; PRAGMA journal_mode=DELETE; PRAGMA foreign_keys=ON;",
         )?;
@@ -146,6 +157,8 @@ impl Registry {
         tx.commit()?;
         let mut registry = Self {
             db,
+            _snapshot: None,
+            _inspection: None,
             _lock: lock,
             root,
         };
@@ -160,44 +173,43 @@ impl Registry {
         // Bindings cross the child working-directory boundary; retain an absolute
         // registry location on both creation and reopen.
         let root = root.canonicalize()?;
-        for name in [
-            "owner.lock",
-            "registry.sqlite",
-            "registry.sqlite-journal",
-            "registry.sqlite-wal",
-            "registry.sqlite-shm",
-        ] {
-            let p = root.join(name);
-            if p.try_exists()? || p.is_symlink() {
-                files::regular(&p)?;
-            }
-        }
         let lock = files::lock(&root.join("owner.lock"))?;
-        let db = Connection::open_with_flags(
-            root.join("registry.sqlite"),
-            if read_only {
-                OpenFlags::SQLITE_OPEN_READ_ONLY
-            } else {
-                OpenFlags::SQLITE_OPEN_READ_WRITE
-            },
-        )?;
-        let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        ensure!(
-            version == 2 || (read_only && version == 1),
-            "unsupported integration registry schema: historical ZEC-budget registries are read-only; preserve their evidence and use a separately authorized registry for new USDC-budget execution"
-        );
-        db.execute_batch("PRAGMA foreign_keys=ON;")?;
-        if !read_only {
-            db.execute_batch("PRAGMA synchronous=FULL; PRAGMA journal_mode=DELETE;")?;
-            db.execute_batch(x402_treazury::qualification::funding::SCHEMA)?;
-        }
-        let check: String = db.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
-        ensure!(check == "ok", "integration registry integrity failure");
-        Ok(Self {
+        // A child draining after supervisor loss no longer has an owner.lock
+        // holder. Exclude it while relying on stopped database files.
+        let inspection = files::Ownership::acquire(
+            x402_treazury::private_fs::directory(&root)?,
+            "qualification",
+        )
+        .context("a supervised application still has the registry open")?;
+        let readonly = x402_treazury::qualification::open_readonly_registry(&root)?;
+        let (db, snapshot) = if read_only {
+            readonly
+        } else {
+            drop(readonly);
+            let db = sqlite::open_exclusive(&root.join("registry.sqlite"), StrictPrivateDir, &lock)?;
+            db.busy_timeout(x402_treazury::qualification::REGISTRY_BUSY_TIMEOUT)?;
+            (db, None)
+        };
+        // Establish the drop order before any fallible checks, keeping the
+        // exclusive directory lock through writable recovery and integrity checks.
+        let mut registry = Self {
             db,
+            _snapshot: snapshot,
+            _inspection: Some(inspection),
             _lock: lock,
             root,
-        })
+        };
+        registry.db.execute_batch("PRAGMA foreign_keys=ON;")?;
+        if !read_only {
+            registry.db.execute_batch("PRAGMA synchronous=FULL; PRAGMA journal_mode=DELETE;")?;
+            registry.db.execute_batch(x402_treazury::qualification::funding::SCHEMA)?;
+        }
+        let check: String = registry.db.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+        ensure!(check == "ok", "integration registry integrity failure");
+        if !read_only {
+            registry._inspection = None;
+        }
+        Ok(registry)
     }
     fn add_authorization(&mut self, a: &Authorization, now: i64) -> Result<()> {
         ensure!(now >= 0, "invalid registry timestamp");
@@ -231,8 +243,23 @@ impl Registry {
         tx.commit()?;
         Ok(())
     }
+    #[cfg(test)]
     pub fn prepare(&mut self, plan: &Plan, pins: &Pins, now: i64) -> Result<()> {
-        ensure!(now >= 0, "invalid registry timestamp");
+        self.prepare_at(plan, pins, &tokio_util::sync::CancellationToken::new(), || Ok(now))
+    }
+
+    pub fn prepare_with_stop(
+        &mut self, plan: &Plan, pins: &Pins,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> Result<()> {
+        self.prepare_at(plan, pins, stop, crate::execution::now)
+    }
+
+    pub(crate) fn prepare_at(
+        &mut self, plan: &Plan, pins: &Pins,
+        stop: &tokio_util::sync::CancellationToken,
+        clock: impl FnOnce() -> Result<i64>,
+    ) -> Result<()> {
         pins.validate()?;
         let m = &plan.manifest;
         m.validate()?;
@@ -266,6 +293,8 @@ impl Registry {
                 && m.limits.new_funding_jobs <= jobs,
             "run limits exceed cumulative authority"
         );
+        let now = clock()?;
+        ensure!(now >= 0, "invalid registry timestamp");
         ensure!(
             m.windows.iter().any(|w| w.not_after > now as u64),
             "all prepared execution windows have expired"
@@ -298,8 +327,15 @@ impl Registry {
         }
         tx.execute(
             "INSERT INTO events(run,kind,detail,at) VALUES(?1,'prepared',?2,?3)",
-            params![m.run_id, pins.qualification, now],
+            params![
+                m.run_id,
+                bounded_json(&events::Prepared {
+                    qualification: pins.qualification.clone()
+                })?,
+                now
+            ],
         )?;
+        ensure!(!stop.is_cancelled(), "catalog preparation cancelled before commit");
         tx.commit()?;
         Ok(())
     }
@@ -311,11 +347,12 @@ impl Registry {
         expires_at: i64,
     ) -> Result<x402_treazury::qualification::Binding> {
         ensure!(identifier(session), "invalid application session ID");
-        let pin_digest = self.db.query_row(
-            "SELECT digest FROM pins WHERE run=?1 ORDER BY revision DESC LIMIT 1",
-            [run],
-            |r| r.get(0),
-        )?;
+        let (pins, pin_digest) = self.pins_with_digest(run)?;
+        let catalogs = pins.catalogs.context("catalog pins missing")?;
+        ensure!(
+            catalogs.files.get("deployment.toml") == Some(&config_sha256),
+            "application configuration differs from preparation"
+        );
         Ok(x402_treazury::qualification::Binding {
             version: 1,
             run: run.into(),
@@ -336,7 +373,11 @@ impl Registry {
         );
         Ok(())
     }
-    pub fn begin_execution(&mut self, run: &str, now: i64) -> Result<i64> {
+    #[cfg(test)]
+    pub fn begin_execution(&mut self,run:&str,now:i64)->Result<i64>{
+        self.admit_execution(run,&tokio_util::sync::CancellationToken::new(),||Ok(now))
+    }
+    pub fn admit_execution(&mut self,run:&str,stop:&tokio_util::sync::CancellationToken,clock:impl FnOnce()->Result<i64>)->Result<i64>{
         let m = self.manifest(run)?;
         self.db.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS application_claim_once ON events(run,json_extract(detail,'$.case')) WHERE kind='application_claim';
         DROP INDEX IF EXISTS application_payment_case_once;
@@ -344,10 +385,10 @@ impl Registry {
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let auth: String = tx.query_row(
-            "SELECT id FROM authorizations ORDER BY seq DESC LIMIT 1",
+        let (auth, budget): (String, i64) = tx.query_row(
+            "SELECT id,budget FROM authorizations ORDER BY seq DESC LIMIT 1",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         ensure!(
             auth == m.registry_authorization,
@@ -358,6 +399,7 @@ impl Registry {
             [run],
             |r| r.get(0),
         )?;
+        let now=clock()?;
         ensure!(
             now >= latest,
             "wall clock moved backwards; execution refused"
@@ -368,11 +410,20 @@ impl Registry {
             |r| r.get(0),
         )?;
         ensure!(start.is_none(), "run already started; observation only");
+        // A previous run may have exhausted this authority since preparation.
+        // Do not consume the single start or launch funding for an impossible run.
+        if m.cases.iter().any(|case| !case.unsigned) {
+            ensure!(
+                x402_treazury::qualification::budget::used(&tx, None)? < budget.try_into()?,
+                "paid run cannot start with an exhausted cumulative API budget"
+            );
+        }
         let start = now;
         let end = start
             .checked_add(i64::try_from(m.limits.run_seconds)?)
             .context("execution deadline overflow")?;
         ensure!(now < end, "run execution deadline expired");
+        ensure!(!stop.is_cancelled(),"execution cancelled before admission");
         tx.execute(
             "INSERT INTO events(run,kind,detail,at) VALUES(?1,?2,'{}',?3)",
             params![run, "execution_started", now],
@@ -381,21 +432,46 @@ impl Registry {
         Ok(end)
     }
     pub fn pins(&self, run: &str) -> Result<Pins> {
+        Ok(self.pins_with_digest(run)?.0)
+    }
+    pub(crate) fn pins_with_digest(&self, run: &str) -> Result<(Pins, String)> {
         let (raw, digest): (String, String) = self.db.query_row(
-            "SELECT payload,digest FROM pins WHERE run=?1 ORDER BY revision DESC LIMIT 1",
+            &format!("SELECT {},digest FROM pins WHERE run=?1 ORDER BY revision DESC LIMIT 1", document_column("payload")),
             [run],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((row_document(r, 0)?, r.get(1)?)),
         )?;
         ensure!(files::hash(&raw) == digest, "registry pin digest mismatch");
-        Ok(serde_json::from_str(&raw)?)
+        Ok((events::object(&raw)?, digest))
+    }
+    pub fn record_launch(&self, run: &str, binding: &Binding, funding: &Value, at: i64,
+        (stop,deadline): (&tokio_util::sync::CancellationToken,tokio::time::Instant)) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        self.event(run, "application_session", &serde_json::to_value(binding)?, at)?;
+        self.event(run, "funding_execution", funding, at)?;
+        ensure!(!stop.is_cancelled() && tokio::time::Instant::now() < deadline, "launch window closed before commit");
+        tx.commit()?;
+        Ok(())
     }
     pub fn event(&self, run: &str, kind: &str, detail: &Value, now: i64) -> Result<()> {
+        let raw=bounded_json(detail)?;
+        let event=events::QualificationEvent::decode(kind,&raw)?;
+        self.append(run,event.kind(),raw,now)
+    }
+    #[cfg(test)]
+    pub fn seed_observation(&self,run:&str,kind:&str,detail:&Value,now:i64)->Result<()>{
+        self.append(run,kind,bounded_json(detail)?,now)
+    }
+    fn append(&self,run:&str,kind:&str,raw:String,now:i64)->Result<()> {
         ensure!(now >= 0 && identifier(kind), "invalid registry event");
         self.db.execute(
             "INSERT INTO events(run,kind,detail,at) VALUES(?1,?2,?3,?4)",
-            params![run, kind, bounded_json(detail)?, now],
+            params![run, kind, raw, now],
         )?;
         Ok(())
+    }
+    #[cfg(test)]
+    pub(crate) fn when_busy(&mut self, handler: fn(i32) -> bool) {
+        self.db.busy_handler(Some(handler)).unwrap();
     }
     pub fn execution_state(&self, run: &str, id: &str) -> Result<String> {
         Ok(self.db.query_row(
@@ -405,36 +481,22 @@ impl Registry {
         )?)
     }
     pub fn manifest(&self, run: &str) -> Result<Manifest> {
-        Ok(serde_json::from_str(&self.db.query_row::<String, _, _>(
-            "SELECT manifest FROM runs WHERE id=?1",
+        let raw = self.db.query_row::<String, _, _>(
+            &format!("SELECT {} FROM runs WHERE id=?1", document_column("manifest")),
             [run],
-            |r| r.get(0),
-        )?)?)
+            |r| row_document(r, 0),
+        )?;
+        Ok(x402_treazury::qualification::records::parse(raw.as_bytes())?)
     }
     /// Decode only retained observations. The stored bytes and pins stay intact;
     /// execution continues to use the strict current manifest reader above.
     pub(super) fn observed_manifest(&self, run: &str) -> Result<Manifest> {
         let raw: String =
             self.db
-                .query_row("SELECT manifest FROM runs WHERE id=?1", [run], |r| r.get(0))?;
-        let mut value: Value = serde_json::from_str(&raw)?;
-        if let Some(fields) = value.as_object_mut() {
-            fields.remove("pricing_checks");
-        }
-        Ok(serde_json::from_value(value)?)
+                .query_row(&format!("SELECT {} FROM runs WHERE id=?1", document_column("manifest")), [run], |r| row_document(r, 0))?;
+        x402_treazury::qualification::archive::manifest(&raw)
     }
     pub fn report(&self, run: Option<&str>, now: i64) -> Result<Value> {
-        let version: i64 = self.db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version == 1 {
-            let (authorization, api, source, jobs): (String, i64, i64, i64) = self.db.query_row(
-                "SELECT id,api,source,jobs FROM authorizations ORDER BY seq DESC LIMIT 1",
-                [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
-            let cases: i64 = self.db.query_row("SELECT COUNT(*) FROM cases WHERE ?1 IS NULL OR run=?1", [run], |r| r.get(0))?;
-            return Ok(json!({"version":1,"historical_registry":true,"execution_available":false,
-                "authorization":authorization,"historical_api_ceiling_atomic":api,
-                "historical_source_ceiling_zatoshis":source,"new_job_ceiling":jobs,"case_count":cases,
-                "next_step":"Historical ZEC-budget evidence remains unchanged and read-only; its monetary values are not USDC test-budget authority. Use a separately authorized registry for new execution."}));
-        }
         self.check_report_bounds(run)?;
         let rows = self.report_case_rows(run, now)?;
         let consumed: i64 = self.db.query_row(
@@ -445,21 +507,10 @@ impl Registry {
             "SELECT id,budget,jobs FROM authorizations ORDER BY seq DESC LIMIT 1",
             [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
         let revisions = self.report_pin_revisions(run)?;
-        if let Some(id) = run {
-            self.validated_skips(id)?;
-        }
         let runtime_events = self.report_runtime_events(run)?;
         let execution_available = match run {
             Some(id) => self.pins(id)?.catalogs.is_some(),
             None => false,
-        };
-        let application_evidence = if execution_available {
-            match self.application_evidence(run.context("run missing")?) {
-                Ok(value) => value,
-                Err(error) => json!({"status":"invalid_or_incomplete","reason":error.to_string()}),
-            }
-        } else {
-            Value::Null
         };
         let managed = run
             .map(|id| {
@@ -487,9 +538,9 @@ impl Registry {
                 ),
             };
         let funding_jobs_reserved = funding_usage(&self.db)?;
-        let mut report = json!({"funding_jobs_reserved":funding_jobs_reserved,"version":2,"authorization":auth,"api_reserved_atomic":consumed,"total_test_budget_atomic":ceiling,"test_budget_used_atomic":used,"new_job_ceiling":job_ceiling,"test_budget_remaining_atomic":u64::try_from(ceiling)?.checked_sub(used).context("registry test-budget integrity failure")?,"cases":rows,"pin_revisions":revisions,"execution_available":execution_available,"runtime_events":runtime_events,"application_evidence":application_evidence,"qualification_scope":qualification_scope,"tor_isolation":"not_qualified","funding_permits_available":funding_permits_available,"baseline":"immutable private evidence; live reconciliation required","next_step":next_step});
+        let mut report = json!({"funding_jobs_reserved":funding_jobs_reserved,"version":2,"authorization":auth,"api_reserved_atomic":consumed,"total_test_budget_atomic":ceiling,"test_budget_used_atomic":used,"new_job_ceiling":job_ceiling,"test_budget_remaining_atomic":u64::try_from(ceiling)?.checked_sub(used).context("registry test-budget integrity failure")?,"cases":rows,"pin_revisions":revisions,"execution_available":execution_available,"runtime_events":runtime_events,"application_evidence":Value::Null,"qualification_scope":qualification_scope,"tor_isolation":"not_qualified","funding_permits_available":funding_permits_available,"baseline":"immutable private evidence; live reconciliation required","next_step":next_step});
         if let Some(run) = run {
-            self.append_run_report_sections(run, &mut report)?;
+            self.append_run_report_sections(run, &mut report, execution_available)?;
             report["summary"] = serde_json::to_value(crate::report_model::build(
                 &self.observed_manifest(run)?,
                 &self.pins(run)?.resolved_config,
@@ -528,12 +579,16 @@ impl Registry {
             let state:String=r.get(5)?;let start:i64=r.get(3)?;let end:i64=r.get(4)?;
             Ok(json!({"run":r.get::<_,String>(0)?,"case":r.get::<_,String>(1)?,"reservation_atomic":r.get::<_,i64>(2)?,"charged_reservation_atomic":if matches!(state.as_str(),"UNATTEMPTED"|"SKIPPED_TARGET_REACHED"){0}else{r.get::<_,i64>(2)?},"execution":state,"semantic":r.get::<_,String>(6)?,"settlement":r.get::<_,String>(7)?,"result_hash":r.get::<_,Option<String>>(8)?,"eligibility":if state!="UNATTEMPTED"{"observe_only"}else if now<start{"waiting_window"}else if now>=end{"expired_window"}else{"requires_execution_qualification"}}))
         })?.collect::<rusqlite::Result<Vec<_>>>()?;
-        for id in rows
-            .iter()
-            .filter_map(|r| r["run"].as_str())
-            .collect::<std::collections::BTreeSet<_>>()
-        {
-            self.validated_skips(id)?;
+        // A promotion can survive loss of every case row in its run.
+        if let Some(id) = run {
+            self.check_report_skips(id)?;
+        } else {
+            let mut runs = self.db.prepare(
+                "SELECT run FROM cases UNION SELECT run FROM events WHERE kind='rotation_promotion'"
+            )?;
+            for id in runs.query_map([], |row| row.get::<_, String>(0))? {
+                self.check_report_skips(&id?)?;
+            }
         }
         Ok(rows)
     }
@@ -545,58 +600,154 @@ impl Registry {
     }
 
     fn report_runtime_events(&self, run: Option<&str>) -> Result<Vec<Value>> {
-        let mut events = self.db.prepare("SELECT run,kind,detail,at FROM events WHERE (?1 IS NULL OR run=?1) AND kind IN ('execution_started','execution_resumed','cover_observed','funding_execution','bootstrap_wait_started','bootstrap_wait_progress','bootstrap_ready','mcp_dispatch_intent','mcp_finished','mcp_failure','child_finished','application_pricing','application_network_scope','application_claim','application_help','application_challenge','application_payment','application_receipt','application_debit_check','application_debit_verified','application_finished','payment_observed','tor_outage_started','tor_outage_qualified','rotation_promotion','pool_observation_requested','application_pool_observation','rotation_started','rotation_refill_ready','application_session','restart_requested','restart_drained','restart_completed','restart_checkpoint_unobserved','outage_backup_completed') ORDER BY seq LIMIT 50001")?;
-        let runtime_events = events
-            .query_map([run], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, i64>(3)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        ensure!(
-            runtime_events.len() <= 50000,
-            "report exceeds 50000 runtime events; select a single run"
-        );
-        let runtime_events = runtime_events.into_iter().map(|(run,kind,detail,at)| Ok(json!({"run":run,"kind":kind,"detail":serde_json::from_str::<Value>(&detail)?,"at":at}))).collect::<Result<Vec<_>>>()?;
-        Ok(runtime_events)
+        let mut events = self.db.prepare(&format!("SELECT run,kind,{},at FROM events WHERE (?1 IS NULL OR run=?1) AND kind IN ('execution_started','execution_resumed','cover_observed','funding_execution','bootstrap_wait_started','bootstrap_wait_progress','bootstrap_ready','mcp_dispatch_intent','mcp_finished','mcp_failure','child_finished','application_pricing','application_network_scope','application_claim','application_help','application_challenge','application_payment','application_receipt','application_debit_check','application_debit_verified','application_finished','payment_observed','tor_outage_started','tor_outage_qualified','rotation_promotion','pool_observation_requested','application_pool_observation','rotation_started','rotation_refill_ready','application_session','restart_requested','restart_drained','restart_completed','restart_checkpoint_unobserved','outage_backup_completed') ORDER BY seq LIMIT 50001", document_column("detail")))?;
+        let mut rows=events.query([run])?;
+        let mut retained=Vec::new();
+        while let Some(row)=rows.next()? {
+            ensure!(retained.len()<50000,"report exceeds 50000 runtime events; select a single run");
+            retained.push((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row_document(row, 2)?,row.get::<_,i64>(3)?));
+        }
+        retained.into_iter().map(|(run,kind,raw,at)| {
+            x402_treazury::qualification::archive::observation(run,kind,&raw,at)
+        }).collect()
     }
 
-    fn append_run_report_sections(&self, run: &str, report: &mut Value) -> Result<()> {
+    fn append_run_report_sections(&self, run: &str, report: &mut Value, execution_available: bool) -> Result<()> {
         report["treasury_accounting"] = self.accounting_report(run)?;
         report["catalog_stages"] =
             crate::catalog_stages::report(&self.pins(run)?, &self.observed_manifest(run)?)?;
-        report["provider_semantics"] =
-            crate::semantics::report(self, &self.observed_manifest(run)?, report)?;
-        report["canonical_api_debits"] = match self.verified_debits(run) {
-            Ok(proofs) => {
-                json!({"status":"validated", "cases":proofs.into_iter().map(|(case, proof)| (case, proof["verified_total_atomic"].clone())).collect::<std::collections::BTreeMap<_,_>>() })
+        let manifest=self.observed_manifest(run)?;
+        use decisions::Application;
+        let mut records = Vec::new();
+        let verified = self.current_events(run, projection::Scope::Payments).and_then(|rows| {
+            records = rows;
+            debits::verified(&records)
+        });
+        let application = if execution_available {
+            let observation = verified.as_ref().map_err(|error| anyhow::anyhow!("{error}"))
+                .and_then(|payments| self.read_application(run, records, &payments.proofs));
+            match observation {
+                Ok((value, count, _)) => {
+                    report["application_evidence"] = value;
+                    Application::Verified(count)
+                }
+                Err(error) => {
+                    report["application_evidence"] = json!({"status":"invalid_or_incomplete","reason":error.to_string()});
+                    Application::Invalid
+                }
             }
-            Err(_) => json!({"status":"invalid_or_incomplete","cases":{}}),
+        } else {
+            Application::Unavailable
         };
-        report["help_stages"] = crate::help::report(&self.observed_manifest(run)?, report)?;
-        report["fee_observations"] = crate::fees::report(report)?;
-        report["reliability"] =
-            match crate::reliability::report(&self.observed_manifest(run)?, report) {
-                Ok(value) => value,
-                Err(error) => json!([{"status":"invalid","reason":error.to_string()}]),
-            };
-        report["rotation"] =
-            match crate::rotation_report::report(self, &self.observed_manifest(run)?, report) {
-                Ok(value) => value,
-                Err(error) => json!([{"status":"invalid","reason":error.to_string()}]),
-            };
-        report["concurrency"] = match crate::concurrency::report(
-            &self.observed_manifest(run)?,
-            &self.pins(run)?.resolved_config,
-            report,
-        ) {
-            Ok(value) => value,
-            Err(error) => json!([{"status":"invalid","reason":error.to_string()}]),
+        let cases: Vec<projection::CaseRow> =
+            x402_treazury::qualification::records::decode(&report["cases"])?;
+        let events=report["runtime_events"].as_array().context("missing runtime evidence")?;
+        let decisions=self.evaluate_scenarios(&manifest,&cases,events,application,verified.as_ref(),false)?;
+        report["canonical_api_debits"]=match &verified {
+            Ok(payments)=>json!({"status":"validated","cases":payments.proofs.iter().map(|(id,p)|(id,p["verified_total_atomic"].clone())).collect::<std::collections::BTreeMap<_,_>>()}),
+            Err(_)=>json!({"status":"invalid_or_incomplete","cases":{}}),
         };
+        decisions.render(report)?;
+        report["fee_observations"]=crate::fees::report(report)?;
         Ok(())
+    }
+    fn validate_section_events(events: &[Value], kinds: &[&str]) -> Result<()> {
+        for event in events {
+            if let Some(kind) = event["kind"].as_str()
+                && kinds.contains(&kind)
+            {
+                events::QualificationEvent::decode_value(kind, &event["detail"])?;
+            }
+        }
+        Ok(())
+    }
+    fn evaluate_scenarios(
+        &self,
+        m: &Manifest,
+        cases: &[projection::CaseRow],
+        events: &[Value],
+        application: decisions::Application,
+        payments: Result<&VerifiedPayments, &anyhow::Error>,
+        validated_events: bool,
+    ) -> Result<decisions::Scenarios> {
+        use crate::manifest::Scenario;
+        use decisions::{Scenarios, Section};
+        let provider = crate::semantics::assess(self, m, cases)?;
+        let claims = match application {
+            decisions::Application::Verified(n) => Some(n),
+            _ => None,
+        };
+        if !validated_events {
+            Self::validate_section_events(events, &["application_help", "application_finished"])?;
+        }
+        let help = crate::help::assess(m, events, claims)?;
+        let has_reliability = m
+            .phases
+            .iter()
+            .any(|p| matches!(p.scenario, Scenario::Reliability { .. }));
+        let has_rotation = m.phases.iter().any(|p| {
+            matches!(
+                p.scenario,
+                Scenario::Rotation { .. }
+                    | Scenario::RefillService { .. }
+                    | Scenario::Lifecycle { .. }
+            )
+        });
+        let has_concurrency = m
+            .phases
+            .iter()
+            .any(|p| matches!(p.scenario, Scenario::Concurrency { .. }));
+        let scenario_events =
+            if validated_events || !(has_reliability || has_rotation || has_concurrency) {
+                Ok(())
+            } else {
+                Self::validate_section_events(events, projection::SCENARIO_EVENT_KINDS)
+            };
+        let require_scenario_events = |active: bool| -> Result<()> {
+            if active {
+                scenario_events.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+            }
+            Ok(())
+        };
+        let reliability = require_scenario_events(has_reliability)
+            .and_then(|()| {
+                crate::reliability::assess(
+                    m,
+                    cases,
+                    events,
+                    &provider,
+                    payments.ok().map(|p| &p.proofs),
+                )
+            })
+            .unwrap_or_else(Section::invalid);
+        let admissions = payments
+            .ok()
+            .filter(|_| !matches!(application, decisions::Application::Invalid));
+        let (rotation, generations) = payments
+            .map_err(|e| anyhow::anyhow!("{e}"))
+            .and_then(|_| {
+                require_scenario_events(has_rotation)?;
+                crate::rotation_report::assess(self, m, events, cases, admissions)
+            })
+            .unwrap_or_else(|error| (Section::invalid(error), Default::default()));
+        let concurrency = require_scenario_events(has_concurrency)
+            .and_then(|()| {
+                crate::concurrency::assess(
+                    m,
+                    &self.pins(&m.run_id)?.resolved_config,
+                    events,
+                    admissions.map(|p| &p.outcomes),
+                )
+            })
+            .unwrap_or_else(Section::invalid);
+        Ok(Scenarios {
+            provider,
+            help,
+            reliability,
+            rotation,
+            generations,
+            concurrency,
+        })
     }
 }
 fn bounded_json(value: &impl Serialize) -> Result<String> {

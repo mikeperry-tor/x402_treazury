@@ -29,7 +29,77 @@ fn event<'a>(events: &'a [Value], kind: &str, case: &str) -> Result<Option<&'a V
     );
     Ok(found)
 }
-fn batch(m: &Manifest, config: &Value, events: &[Value], ids: &[String]) -> Result<Value> {
+fn add_debit(
+    nonces: &mut BTreeSet<(alloy_primitives::Address, alloy_primitives::B256)>,
+    totals: &mut BTreeMap<String, alloy_primitives::U256>,
+    wallet: &str,
+    proof: &Value,
+) -> Result<()> {
+    let payer = proof["payer"]
+        .as_str()
+        .context("proof payer missing")?
+        .parse::<alloy_primitives::Address>()?;
+    let nonce = proof["nonce"]
+        .as_str()
+        .context("proof nonce missing")?
+        .parse::<alloy_primitives::B256>()?;
+    ensure!(
+        nonces.insert((payer, nonce)),
+        "concurrent calls reused an authorization nonce"
+    );
+    let amount = proof["amount_atomic"]
+        .as_str()
+        .context("proof amount missing")?
+        .parse::<alloy_primitives::U256>()?;
+    let total = totals.entry(wallet.to_owned()).or_default();
+    *total = total
+        .checked_add(amount)
+        .context("concurrent debit total overflow")?;
+    Ok(())
+}
+use crate::registry::decisions::{Assessment, Section, Status};
+fn attempt_event<'a>(
+    events: &'a [Value],
+    id: &str,
+    attempt: &Value,
+    kind: &str,
+) -> Result<Option<&'a Value>> {
+    let mut rows = events.iter().filter(|e| {
+        e["kind"] == kind && e["detail"]["case"] == id && e["detail"]["attempt_id"] == *attempt
+    });
+    let found = rows.next().map(|e| &e["detail"]);
+    ensure!(rows.next().is_none(), "duplicate attempt evidence: {kind}");
+    Ok(found)
+}
+fn payment_intervals(
+    payment: &Value,
+    receipt: &Value,
+    app: Interval,
+) -> Result<Option<(Interval, Interval)>> {
+    // Older evidence is still useful, but cannot prove these interval assertions.
+    if payment.get("admitted_micros").is_none()
+        || receipt.get("signed_request_started_micros").is_none()
+        || receipt.get("response_observed_micros").is_none()
+    {
+        return Ok(None);
+    }
+    let paid = interval(
+        &json!({"start":payment["admitted_micros"],"end":receipt["response_observed_micros"]}),
+        "start",
+        "end",
+    )?;
+    let signed = interval(
+        receipt,
+        "signed_request_started_micros",
+        "response_observed_micros",
+    )?;
+    ensure!(
+        app.0 <= paid.0 && paid.0 <= signed.0 && signed.1 <= app.1,
+        "payment timing lies outside application interval"
+    );
+    Ok(Some((paid, signed)))
+}
+fn batch(m: &Manifest, config: &Value, events: &[Value], ids: &[String], outcomes: &BTreeMap<String, String>) -> Result<Assessment> {
     let mut mcp = Vec::new();
     let mut application = Vec::new();
     let mut payment_work = Vec::new();
@@ -47,13 +117,22 @@ fn batch(m: &Manifest, config: &Value, events: &[Value], ids: &[String]) -> Resu
             .find(|c| &c.id == id)
             .context("concurrency case missing")?;
         let Some(driver) = event(events, "mcp_finished", id)? else {
-            return Ok(json!({"status":"incomplete","reason":"missing MCP interval"}));
+            return Ok(Assessment::new(
+                Status::Incomplete,
+                json!({"reason":"missing MCP interval"}),
+            ));
         };
         let Some(claim) = event(events, "application_claim", id)? else {
-            return Ok(json!({"status":"incomplete","reason":"missing application acceptance"}));
+            return Ok(Assessment::new(
+                Status::Incomplete,
+                json!({"reason":"missing application acceptance"}),
+            ));
         };
         let Some(done) = event(events, "application_finished", id)? else {
-            return Ok(json!({"status":"incomplete","reason":"missing application completion"}));
+            return Ok(Assessment::new(
+                Status::Incomplete,
+                json!({"reason":"missing application completion"}),
+            ));
         };
         let session = claim["session"]
             .as_str()
@@ -81,33 +160,37 @@ fn batch(m: &Manifest, config: &Value, events: &[Value], ids: &[String]) -> Resu
             .map(|e| &e["detail"])
             .collect();
         if payments.is_empty() {
-            return Ok(json!({"status":"incomplete","reason":"missing payment admission"}));
+            return Ok(Assessment::new(
+                Status::Incomplete,
+                json!({"reason":"missing payment admission"}),
+            ));
         }
         for payment in payments {
-            let find = |kind: &str| -> Result<Option<&Value>> {
-                let mut rows = events.iter().filter(|e| {
-                    e["kind"] == kind
-                        && e["detail"]["case"] == *id
-                        && e["detail"]["attempt_id"] == payment["attempt_id"]
-                });
-                let found = rows.next().map(|e| &e["detail"]);
-                ensure!(rows.next().is_none(), "duplicate attempt evidence: {kind}");
-                Ok(found)
+            let Some(receipt) =
+                attempt_event(events, id, &payment["attempt_id"], "application_receipt")?
+            else {
+                return Ok(Assessment::new(
+                    Status::Incomplete,
+                    json!({"reason":"missing seller observation for an attempted authorization"}),
+                ));
             };
-            let Some(receipt) = find("application_receipt")? else {
-                return Ok(
-                    json!({"status":"incomplete","reason":"missing seller observation for an attempted authorization"}),
-                );
-            };
-            let debit = find("application_debit_verified")?;
-            let unused = crate::registry::attempt_outcome(events, id, &payment["attempt_id"])?
+            let debit = attempt_event(
+                events,
+                id,
+                &payment["attempt_id"],
+                "application_debit_verified",
+            )?;
+            let unused = outcomes
+                .get(payment["attempt_id"].as_str().context("attempt missing")?)
+                .map(String::as_str)
                 == Some("EXPIRED_UNUSED");
             if unused {
                 ensure!(debit.is_none(), "unused authorization has a debit proof");
             } else if debit.is_none() {
-                return Ok(
-                    json!({"status":"incomplete","reason":"attempt lacks canonical debit or proven non-use"}),
-                );
+                return Ok(Assessment::new(
+                    Status::Incomplete,
+                    json!({"reason":"attempt lacks canonical debit or proven non-use"}),
+                ));
             }
             for correlated in [Some(payment), Some(receipt), debit].into_iter().flatten() {
                 ensure!(
@@ -125,58 +208,22 @@ fn batch(m: &Manifest, config: &Value, events: &[Value], ids: &[String]) -> Resu
             );
             wallets.insert(wallet.to_owned());
             if payment.get("balance_evidence").is_none() {
-                return Ok(
-                    json!({"status":"incomplete","reason":"admission balance accounting not recorded by this application build"}),
-                );
+                return Ok(Assessment::new(
+                    Status::Incomplete,
+                    json!({"reason":"admission balance accounting not recorded by this application build"}),
+                ));
             }
             x402_treazury::qualification::validate_admission_balance(payment)?;
             if let Some(debit) = debit {
-                let proof = &debit["proof"];
-                let payer = proof["payer"]
-                    .as_str()
-                    .context("proof payer missing")?
-                    .parse::<alloy_primitives::Address>()?;
-                let nonce = proof["nonce"]
-                    .as_str()
-                    .context("proof nonce missing")?
-                    .parse::<alloy_primitives::B256>()?;
-                ensure!(
-                    nonces.insert((payer, nonce)),
-                    "concurrent calls reused an authorization nonce"
-                );
-                let amount = proof["amount_atomic"]
-                    .as_str()
-                    .context("proof amount missing")?
-                    .parse::<alloy_primitives::U256>()?;
-                let total = totals.entry(wallet.to_owned()).or_default();
-                *total = total
-                    .checked_add(amount)
-                    .context("concurrent debit total overflow")?;
+                add_debit(&mut nonces, &mut totals, wallet, &debit["proof"])?;
             }
             let receipt = &receipt["receipt"];
-            // Older evidence is still useful, but cannot prove these interval assertions.
-            if payment.get("admitted_micros").is_none()
-                || receipt.get("signed_request_started_micros").is_none()
-                || receipt.get("response_observed_micros").is_none()
-            {
-                return Ok(
-                    json!({"status":"incomplete","reason":"payment timing not recorded by this application build"}),
-                );
-            }
-            let paid = interval(
-                &json!({"start":payment["admitted_micros"],"end":receipt["response_observed_micros"]}),
-                "start",
-                "end",
-            )?;
-            let signed = interval(
-                receipt,
-                "signed_request_started_micros",
-                "response_observed_micros",
-            )?;
-            ensure!(
-                app.0 <= paid.0 && paid.0 <= signed.0 && signed.1 <= app.1,
-                "payment timing lies outside application interval"
-            );
+            let Some((paid, signed)) = payment_intervals(payment, receipt, app)? else {
+                return Ok(Assessment::new(
+                    Status::Incomplete,
+                    json!({"reason":"payment timing not recorded by this application build"}),
+                ));
+            };
             payment_work.push(paid);
             signed_requests.push(signed);
         }
@@ -187,41 +234,50 @@ fn batch(m: &Manifest, config: &Value, events: &[Value], ids: &[String]) -> Resu
     );
     let mcp_overlap = overlap(&mcp);
     let app_overlap = overlap(&application);
-    Ok(
-        json!({"status":if mcp_overlap && app_overlap {"passed"} else {"failed"},
+    Ok(Assessment::new(
+        if mcp_overlap && app_overlap {
+            Status::Passed
+        } else {
+            Status::Failed
+        },
+        json!({
         "mcp_overlap":mcp_overlap,"application_overlap":app_overlap,
         "payment_work_overlap":overlap(&payment_work),"signed_request_future_overlap":overlap(&signed_requests),
         "paid_calls":signed_requests.len(),"wallets":wallets,"servers":servers,"sources":sources,
         "balance_accounting":"saved balances are advisory; every attempted authorization retains its own charge and canonical proof requirement",
         "verified_debits_atomic":totals.into_iter().map(|(k,v)|(k,v.to_string())).collect::<BTreeMap<_,_>>(),
         "scope":"Interval overlap within one session; signed-request future timing includes connection and final headers, not socket-byte or signature-computation timing"}),
-    )
+    ))
 }
-pub fn report(m: &Manifest, config: &Value, report: &Value) -> Result<Value> {
-    if m.phases
-        .iter()
-        .any(|p| matches!(p.scenario, Scenario::Concurrency { .. }))
-    {
-        ensure!(
-            report["application_evidence"]["status"] != "invalid_or_incomplete",
-            "application/payment evidence failed validation; concurrency cannot qualify"
-        );
-    }
-    let events = report["runtime_events"]
-        .as_array()
-        .context("runtime events missing")?;
-    let mut results = Vec::new();
+pub(crate) fn assess(
+    m: &Manifest,
+    config: &Value,
+    events: &[Value],
+    outcomes: Option<&BTreeMap<String, String>>,
+) -> Result<Section> {
+    let mut results = Section::default();
     for phase in &m.phases {
         if let Scenario::Concurrency { batches } = &phase.scenario {
+            let outcomes = outcomes.context("application/payment evidence failed validation; concurrency cannot qualify")?;
             for ids in batches {
-                let mut result = batch(m, config, events, ids)?;
-                result["phase"] = json!(phase.id);
-                result["cases"] = json!(ids);
-                results.push(result);
+                let mut result = batch(m, config, events, ids, outcomes)?;
+                result.detail["phase"] = json!(phase.id);
+                result.detail["cases"] = json!(ids);
+                results.record(&phase.id, result.status);
+                results.rows.push(result);
             }
         }
     }
-    Ok(json!(results))
+    Ok(results)
+}
+#[cfg(test)]
+fn report(m: &Manifest, config: &Value, r: &Value) -> Result<Value> {
+    let events = r["runtime_events"].as_array().context("runtime events missing")?;
+    let outcomes = crate::registry::outcomes(events)?;
+    Ok(serde_json::to_value(
+        assess(m, config, events, (r["application_evidence"]["status"] != "invalid_or_incomplete").then_some(&outcomes))?
+        .rows,
+    )?)
 }
 
 #[cfg(test)]
@@ -375,7 +431,7 @@ mod tests {
             report(&m, &config, &evidence).unwrap()[0]["status"],
             "incomplete"
         );
-        evidence["runtime_events"].as_array_mut().unwrap().push(json!({"kind":"payment_observed","detail":{"case":"a","attempts":[{"attempt_id":"a","resolution":{"attempt_id":"a","outcome":"EXPIRED_UNUSED","height":10,"hash":"canonical","block_time":100}}]}}));
+        evidence["runtime_events"].as_array_mut().unwrap().push(json!({"kind":"payment_observed","detail":{"case":"a","outcome":"EXPIRED_UNUSED","owner_closed":true,"attempts":[{"attempt_id":"a","resolution":{"attempt_id":"a","outcome":"EXPIRED_UNUSED","height":10,"hash":format!("0x{:064x}",1),"block_time":100}}]}}));
         let result = report(&m, &config, &evidence).unwrap();
         assert_eq!(result[0]["status"], "passed");
         assert_eq!(result[0]["paid_calls"], 2);

@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path, time::Duration};
 use x402_treazury::{
     network::{self, IsolationId, NetworkContext, NetworkPolicy},
-    qualification::receipt_expectation,
+    qualification::{receipt_expectation, state::QualificationState},
     rotation::{base::BaseRpc, config::FundingConfig, store},
 };
 
@@ -41,7 +41,7 @@ fn present_rpc_env<'de, D: serde::Deserializer<'de>>(
 }
 impl ArchivedBaseSettings {
     fn config(self) -> Result<FundingConfig> {
-        Ok(serde_json::from_value(serde_json::to_value(self)?)?)
+        Ok(x402_treazury::config_io::decode_json(&serde_json::to_value(self)?)?)
     }
 }
 
@@ -50,9 +50,9 @@ impl ArchivedBaseSettings {
 struct Task {
     version: u32,
     policy: NetworkPolicy,
-    urls: Vec<String>,
+    rpc_digest: String,
 
-    snapshot: Value,
+    snapshot: QualificationState,
     candidates: Vec<Candidate>,
 }
 #[derive(Serialize, Deserialize)]
@@ -62,33 +62,22 @@ struct Candidate {
     receipt: Value,
 }
 
-fn select(report: &Value, snapshot: &Value) -> Result<Vec<Candidate>> {
+fn select(report: &Value, snapshot: &QualificationState) -> Result<Vec<Candidate>> {
     let events = report["runtime_events"]
         .as_array()
         .context("runtime evidence missing")?;
+    let verified=crate::registry::by_attempt(events,"application_debit_verified")?;
+    let receipts=crate::registry::by_attempt(events,"application_receipt")?;
     let mut candidates = Vec::new();
     for event in events.iter().filter(|e| e["kind"] == "application_payment") {
         let payment = &event["detail"];
-        if events.iter().any(|e| {
-            e["kind"] == "application_debit_verified"
-                && e["detail"]["attempt_id"] == payment["attempt_id"]
-        }) {
-            continue;
-        }
-        let mut receipts = events.iter().filter(|e| {
-            e["kind"] == "application_receipt" && e["detail"]["attempt_id"] == payment["attempt_id"]
-        });
-        let Some(receipt) = receipts.next() else {
-            continue;
-        };
-        ensure!(receipts.next().is_none(), "duplicate receipt observation");
-        let receipt = &receipt["detail"];
+        let id=payment["attempt_id"].as_str().context("payment attempt missing")?;
+        if verified.contains_key(id){continue;}
+        let Some(&receipt)=receipts.get(id) else{continue};
         if receipt["receipt"]["classification"] != "seller_success" {
             continue;
         }
-        let state: x402_treazury::qualification::state::QualificationState =
-            x402_treazury::qualification::records::decode(snapshot)?;
-        receipt_expectation(payment, receipt, &state)?;
+        receipt_expectation(payment, receipt, snapshot)?;
         candidates.push(Candidate {
             payment: payment.clone(),
             receipt: receipt.clone(),
@@ -100,10 +89,27 @@ fn select(report: &Value, snapshot: &Value) -> Result<Vec<Candidate>> {
     );
     Ok(candidates)
 }
-fn identities(task: &Task) -> Result<tor::audit::Identities> {
+// Only the confined child receives this packet. A fresh private nonce keeps
+// the public digest from serving as a verifier for guessed endpoint tokens.
+fn rpc_input(urls: &[String]) -> Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(&(uuid::Uuid::new_v4().to_string(), urls))?;
+    ensure!(bytes.len() <= files::DOCUMENT_BYTES, "RPC input exceeds the 16 MiB document limit");
+    Ok(bytes)
+}
+
+fn read_rpc_input(input: impl std::io::Read, digest: &str) -> Result<Vec<String>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    input.take(files::DOCUMENT_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= files::DOCUMENT_BYTES, "RPC input exceeds the 16 MiB document limit");
+    ensure!(files::hash(&bytes) == digest, "receipt RPC input mismatch");
+    let (_, urls): (String, Vec<String>) = x402_treazury::config_io::parse_json(&bytes)?;
+    Ok(urls)
+}
+
+fn identities(task: &Task, urls: &[String]) -> Result<tor::audit::Identities> {
     let context = NetworkContext::new(task.policy.clone())?;
-    let targets: std::collections::BTreeSet<String> = task
-        .urls
+    let targets: std::collections::BTreeSet<String> = urls
         .iter()
         .map(|url| {
             let url = reqwest::Url::parse(url)?;
@@ -116,10 +122,8 @@ fn identities(task: &Task) -> Result<tor::audit::Identities> {
         })
         .collect::<Result<_>>()?;
     let mut map = tor::audit::Identities::new();
-    let state: x402_treazury::qualification::state::QualificationState =
-        x402_treazury::qualification::records::decode(&task.snapshot)?;
     for candidate in &task.candidates {
-        let expected = receipt_expectation(&candidate.payment, &candidate.receipt, &state)?;
+        let expected = receipt_expectation(&candidate.payment, &candidate.receipt, &task.snapshot)?;
         let address = expected.payer.to_string();
         let (user, password) = context.credentials(&IsolationId::evm(&address)?);
         map.insert(
@@ -139,24 +143,26 @@ fn identities(task: &Task) -> Result<tor::audit::Identities> {
 }
 /// Hidden subprocess entry point: receives public journal facts, no wallet key or registry handle.
 pub async fn observe(path: &Path, digest: &str) -> Result<u8> {
-    files::regular(path)?;
-    let bytes = files::read(path)?;
+    observe_with_input(path, digest, std::io::stdin()).await
+}
+
+async fn observe_with_input(path: &Path, digest: &str, input: impl std::io::Read) -> Result<u8> {
+    let bytes = files::read_private(path)?;
     ensure!(files::hash(&bytes) == digest, "receipt task hash mismatch");
-    let task: Task = serde_json::from_slice(&bytes)?;
+    let task: Task = x402_treazury::qualification::records::parse(&bytes)?;
     ensure!(
-        task.version == 1 && task.candidates.len() <= 10000,
+        task.version == 2 && task.candidates.len() <= 10000,
         "invalid receipt task version or 10000-candidate limit exceeded"
     );
     ensure!(
         task.policy.mode == network::Mode::Tor,
         "receipt observer requires Tor"
     );
-    let state: x402_treazury::qualification::state::QualificationState =
-        x402_treazury::qualification::records::decode(&task.snapshot)?;
+    let urls = read_rpc_input(input, &task.rpc_digest)?;
     let expected = task
         .candidates
         .iter()
-        .map(|c| receipt_expectation(&c.payment, &c.receipt, &state))
+        .map(|c| receipt_expectation(&c.payment, &c.receipt, &task.snapshot))
         .collect::<Result<Vec<_>>>()?;
     let scopes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let observed = scopes.clone();
@@ -168,10 +174,10 @@ pub async fn observe(path: &Path, digest: &str) -> Result<u8> {
         Ok(())
     })?;
     network::install(task.policy)?;
-    let rpc = BaseRpc::with_fallbacks(&task.urls)?;
+    let rpc = BaseRpc::with_fallbacks(&urls)?;
     let mut results = Vec::new();
     for (index, expected) in expected.iter().enumerate() {
-        eprintln!(
+        diagnostic!(
             "Read-only receipt observation {}/{}; no signing or paid requests",
             index + 1,
             task.candidates.len()
@@ -185,7 +191,7 @@ pub async fn observe(path: &Path, digest: &str) -> Result<u8> {
         };
         results.push(result);
     }
-    println!(
+    output!(
         "{}",
         json!({"version":1,"task_sha256":digest,"results":results,"http_scopes":*scopes.lock().expect("receipt scopes poisoned")})
     );
@@ -209,10 +215,8 @@ fn validate_results(
         "receipt observation incomplete"
     );
     let mut result = Vec::new();
-    let state: x402_treazury::qualification::state::QualificationState =
-        x402_treazury::qualification::records::decode(&task.snapshot)?;
     for (candidate, row) in task.candidates.iter().zip(rows) {
-        let expected = receipt_expectation(&candidate.payment, &candidate.receipt, &state)?;
+        let expected = receipt_expectation(&candidate.payment, &candidate.receipt, &task.snapshot)?;
         ensure!(
             matches!(
                 row["status"].as_str(),
@@ -259,49 +263,8 @@ fn validate_results(
     Ok(result)
 }
 
-pub async fn reconcile(state: &Path, run: &str, evidence: &Path) -> Result<u8> {
-    let mut signals = StopSignals::install()?;
-    let registry = Registry::open(state, false)?;
-    let _owner = files::lock(&state.join("owner.lock"))?;
-    let manifest = registry.manifest(run)?;
-    ensure!(
-        manifest.network.tor_mode == crate::manifest::TorMode::Owned,
-        "receipt recovery requires an owned-Tor run"
-    );
-    let pins = registry.pins(run)?;
-    let catalogs = pins.catalogs.as_ref().context("catalog pins missing")?;
-    let archive = catalogs.verify_archive(&manifest)?;
-    registry.application_evidence(run)?;
-    let snapshot = serde_json::to_value(store::qualification_state(
-        state,
-        store::ExpectedIdentity::Unbound,
-    )?)?;
-    ensure!(
-        snapshot["treasury_status"]["treasury_id"] == manifest.treasury_id,
-        "receipt recovery treasury mismatch"
-    );
-    let config: ObservationConfig = serde_json::from_value(archive["deployment"].clone())?;
-    let funding = config.funding.config()?;
-    let candidates = select(&registry.report(Some(run), now()?)?, &snapshot)?;
-    if candidates.is_empty() {
-        println!("No unverified successful seller receipts to observe; no requests sent");
-        return Ok(0);
-    }
-    let task = Task {
-        version: 1,
-        policy: config.network,
-        urls: funding.base_rpc_urls(|name| std::env::var(name).ok())?,
-
-        snapshot,
-        candidates,
-    };
-    ensure!(
-        task.policy.mode == network::Mode::Tor,
-        "receipt recovery requires Tor policy"
-    );
-    let expected = identities(&task)?;
-    files::create_dir(evidence)?;
-    let evidence = evidence.canonicalize()?;
+fn publish_task(evidence: &Path, runner: &Path, run: &str, snapshot_hash: &str,
+    task: &Task, expected: &tor::audit::Identities) -> Result<(String, [String; 5])> {
     let bytes = serde_json::to_vec(&task)?;
     let digest = files::hash(&bytes);
     let task_path = evidence.join("task.json");
@@ -310,29 +273,79 @@ pub async fn reconcile(state: &Path, run: &str, evidence: &Path) -> Result<u8> {
         &evidence.join("identities.json"),
         &serde_json::to_vec_pretty(&expected)?,
     )?;
-    let runner = std::env::current_exe()?.canonicalize()?;
     files::publish(
         &evidence.join("observer.json"),
         &serde_json::to_vec_pretty(
-            &json!({"version":1,"run":run,"binary_sha256":files::hash_file(&runner)?,"catalog_snapshot_sha256":catalogs.files["snapshot.json"],"task_sha256":digest,"read_only":true}),
+            &json!({"version":1,"run":run,"binary_sha256":files::hash_file(runner)?,"catalog_snapshot_sha256":snapshot_hash,"task_sha256":digest,"read_only":true}),
         )?,
     )?;
-    let profile = evidence.join("client.sb");
-    files::publish(
-        &profile,
-        tor::confinement::profile(
-            task.policy
-                .socks_endpoint
-                .as_ref()
-                .context("SOCKS endpoint missing")?
-                .tcp()
-                .context("owned Tor requires a TCP SOCKS endpoint")?
-                .1,
-            &[],
-        )?
-        .as_bytes(),
+    let args = [
+                "observe-receipts".into(),
+                "--task".into(),
+                task_path.to_str().context("task path must be UTF8")?.into(),
+                "--digest".into(),
+                digest.clone(),
+            ];
+    Ok((digest, args))
+}
+
+pub async fn reconcile(state: &Path, run: &str, evidence: &Path) -> Result<u8> {
+    let signals = StopSignals::install()?;
+    let registry = Registry::open(state, false)?;
+    let owner = files::lock(&state.join("owner.lock"))?;
+    let manifest = registry.manifest(run)?;
+    ensure!(
+        manifest.network.tor_mode == crate::manifest::TorMode::Owned,
+        "receipt recovery requires an owned-Tor run"
+    );
+    let pins = registry.pins(run)?;
+    let catalogs = pins.catalogs.as_ref().context("catalog pins missing")?;
+    let (archive, _) = catalogs.verify_archive(&manifest)?;
+    let snapshot = store::qualification_state_owned(
+        state,
+        &owner,
+        x402_treazury::rotation::store::ExpectedIdentity::MustMatch(&manifest.treasury_id),
     )?;
-    tor::confinement::qualify_with_cancel(&runner, &profile, &evidence, signals.stop.clone())
+
+    let config: ObservationConfig =
+        x402_treazury::qualification::records::decode(&archive["deployment"])?;
+    let funding = config.funding.config()?;
+    let candidates = select(&registry.receipt_evidence_for_recovery(run)?, &snapshot)?;
+    if candidates.is_empty() {
+        output!("No unverified successful seller receipts to observe; no requests sent");
+        return Ok(0);
+    }
+    let urls = funding.base_rpc_urls(|name| std::env::var(name).ok())?;
+    let input = rpc_input(&urls)?;
+    let task = Task {
+        version: 2,
+        policy: config.network,
+        rpc_digest: files::hash(&input),
+
+        snapshot,
+        candidates,
+    };
+    ensure!(
+        task.policy.mode == network::Mode::Tor,
+        "receipt recovery requires Tor policy"
+    );
+    let expected = identities(&task, &urls)?;
+    files::create_dir(evidence)?;
+    let evidence = evidence.canonicalize()?;
+    let runner = std::env::current_exe()?.canonicalize()?;
+    let (digest, args) = publish_task(&evidence, &runner, run, &catalogs.files["snapshot.json"], &task, &expected)?;
+    let profile = tor::confinement::profile(
+        task.policy
+            .socks_endpoint
+            .as_ref()
+            .context("SOCKS endpoint missing")?
+            .tcp()
+            .context("owned Tor requires a TCP SOCKS endpoint")?
+            .1,
+        &[],
+    )?;
+    files::publish(&evidence.join("client.sb"), profile.as_bytes())?;
+    tor::confinement::qualify_with_cancel(&runner, &profile, &evidence, signals.stop.clone(), None)
         .await?;
     let tor = tor::owned::Tor::start_with_cancel(
         manifest
@@ -346,24 +359,19 @@ pub async fn reconcile(state: &Path, run: &str, evidence: &Path) -> Result<u8> {
         signals.stop.clone(),
     )
     .await?;
-    signals.observe_faults(tor.faults());
     let outcome = async {
         let child = Process::launch_confined(
             &runner,
-            &[
-                "observe-receipts".into(),
-                "--task".into(),
-                task_path.to_str().context("task path must be UTF8")?.into(),
-                "--digest".into(),
-                digest.clone(),
-            ],
+            &args,
             &BTreeMap::new(),
             &evidence,
             files::DOCUMENT_BYTES,
             Some(&profile),
+            (&signals.stop,None),
         )?;
         let result = child
-            .wait(
+            .wait_with_input(
+                &input,
                 Duration::from_secs(900),
                 Duration::from_secs(10),
                 signals.stop.clone(),
@@ -376,15 +384,13 @@ pub async fn reconcile(state: &Path, run: &str, evidence: &Path) -> Result<u8> {
             &serde_json::to_vec_pretty(&result)?,
         )?;
         ensure!(
-            result.success
-                && result.valid_output()
-                && !result.forced_kill
+            result.completed_in_time()
                 && !signals.stop.is_cancelled(),
             "receipt observer incomplete; no proofs imported, paid cases never replayed"
         );
-        let output: Value = serde_json::from_slice(&result.stdout.bytes)?;
+        let output: Value = x402_treazury::config_io::parse_json(&result.stdout.bytes)?;
         let scopes: Vec<network::ScopeObservation> =
-            serde_json::from_value(output["http_scopes"].clone())?;
+            x402_treazury::qualification::records::decode(&output["http_scopes"])?;
         let observations = validate_results(&task, &digest, &output, &digest)?;
         files::publish(
             &evidence.join("http-scopes.json"),
@@ -395,12 +401,6 @@ pub async fn reconcile(state: &Path, run: &str, evidence: &Path) -> Result<u8> {
     .await;
     // Always reap the owned Tor, including launch/parse/cancellation failures.
     let events = tor.stop(&evidence).await?;
-    files::publish(
-        &evidence.join("control-completion.json"),
-        &serde_json::to_vec_pretty(
-            &json!({"version":1,"complete":true,"event_count":events.len(),"events_sha256":files::hash_file(&evidence.join("tor-events.log"))?}),
-        )?,
-    )?;
     let (observations, scopes) = outcome?;
     let audit = tor::audit::verify_with_scopes(&expected, &scopes, &events)?;
     files::publish(
@@ -416,7 +416,7 @@ pub async fn reconcile(state: &Path, run: &str, evidence: &Path) -> Result<u8> {
         .iter()
         .filter(|e| e["status"] == "verified")
         .count();
-    println!(
+    output!(
         "Read-only Tor receipt recovery: {verified}/{} canonical debits verified; no payments replayed or reservations released",
         observations.len()
     );
@@ -429,6 +429,95 @@ fn now() -> Result<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn receipt_task_rejection_drops_policy_input_after_digest_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("task.json");
+        let bytes = br#"{"version":1,"policy":{"mode":"PRIVATE_VALUE"},"urls":[],"snapshot":{},"candidates":[]}"#;
+        std::io::Write::write_all(&mut files::create_file(&path).unwrap(), bytes).unwrap();
+        let error = observe(&path, &files::hash(bytes)).await.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<x402_treazury::config_io::ParseError>(),
+            Some(x402_treazury::config_io::ParseError::Json(_))
+        ));
+        assert!(!format!("{error:?} {}", x402_treazury::terminal_error(&error)).contains("PRIVATE_VALUE"));
+        let positional = br#"[2,{"mode":"tor"},"digest",{},[]]"#;
+        let positional_path = dir.path().join("positional.json");
+        std::io::Write::write_all(&mut files::create_file(&positional_path).unwrap(), positional)
+            .unwrap();
+        let error = observe(&positional_path, &files::hash(positional))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<x402_treazury::config_io::ParseError>(),
+            Some(x402_treazury::config_io::ParseError::Json(_))
+        ));
+    }
+
+    #[test]
+    fn private_rpc_packet_binds_order_and_paths_without_saving_credentials() {
+        let urls = vec!["https://a.example/PATH_MARKER?token=QUERY_MARKER".to_owned(),
+                        "https://b.example/".to_owned()];
+        let bytes = rpc_input(&urls).unwrap();
+        let task = Task { version: 2, policy: NetworkPolicy::default(), rpc_digest: files::hash(&bytes),
+                          candidates: vec![], snapshot: empty_snapshot(vec![]) };
+        let public = serde_json::to_string(&task).unwrap();
+        assert!(!public.contains("MARKER") && !public.contains("https://"));
+        assert_ne!(rpc_input(&urls).unwrap(), bytes);
+        assert_eq!(read_rpc_input(bytes.as_slice(), &task.rpc_digest).unwrap(), urls);
+        let mut wrong = bytes;
+        let start = wrong.iter().position(|byte| *byte == b'?').unwrap();
+        wrong[start - 1] = b'X';
+        let error = read_rpc_input(wrong.as_slice(), &task.rpc_digest).unwrap_err();
+        assert!(!format!("{error:#}").contains("MARKER"));
+        assert!(read_rpc_input(&[][..], &task.rpc_digest).is_err());
+    }
+
+    #[tokio::test]
+    async fn rpc_evidence_excludes_secrets_on_launch_and_observer_failure() -> Result<()> {
+        let urls = vec!["https://rpc.example/PATH_MARKER?key=QUERY_MARKER".to_owned()];
+        let input = rpc_input(&urls)?;
+        let (report, snapshot) = fixture();
+        let task = Task { version: 2, policy: NetworkPolicy::default(), rpc_digest: files::hash(&input),
+                          candidates: select(&report,&snapshot)?, snapshot };
+        let expected = identities(&task, &urls)?;
+        assert_eq!(expected.len(), 1);
+        let payer = expected.values().next().unwrap();
+        assert_eq!(payer.targets, ["rpc.example:443".to_owned()].into());
+        assert_eq!(payer.kind, "evm");
+        let other = rpc_input(&["https://wrong.example/PATH_MARKER?token=QUERY_MARKER".into()])?;
+        assert!(read_rpc_input(other.as_slice(),&task.rpc_digest).is_err());
+        let mut confined = task;
+        confined.policy.mode = network::Mode::Tor;
+        for exit in [None, Some(1), Some(0)] {
+            let dir = tempfile::tempdir()?;
+            let root = &dir.path().join("private"); files::create_dir(root)?;
+            let (_, args) = publish_task(root, Path::new("/bin/sh"), "fixture", "snapshot", &confined, &expected)?;
+            assert!(args.iter().all(|s| !s.contains("MARKER")));
+            let error = observe_with_input(Path::new(&args[2]), &args[4], other.as_slice()).await.unwrap_err();
+            assert_eq!(error.to_string(), "receipt RPC input mismatch");
+            assert!(!x402_treazury::terminal_error(&error).contains("MARKER"));
+            let stop = tokio_util::sync::CancellationToken::new();
+            let binary = if exit.is_none() { root.join("missing") } else { "/bin/sh".into() };
+            let child = Process::launch(&binary, &["-c".into(), format!("cat >/dev/null && exit {}", exit.unwrap_or(1))],
+                &BTreeMap::new(), root, 1024, (&stop,None));
+            match child {
+                Ok(child) => {
+                    let evidence = child.wait_with_input(&input,Duration::from_secs(5),Duration::from_secs(1),stop).await?;
+                    assert_eq!(evidence.exit_code,exit);
+                    files::publish(&root.join("observer.stdout"), &evidence.stdout.bytes)?;
+                    files::publish(&root.join("observer.stderr"), &evidence.stderr.bytes)?;
+                    files::publish(&root.join("observer.process.json"), &serde_json::to_vec(&evidence)?)?;
+                }
+                Err(error) => assert!(exit.is_none() && !format!("{error:#}").contains("MARKER")),
+            }
+            for entry in std::fs::read_dir(root)? {
+                assert!(!std::fs::read_to_string(entry?.path())?.contains("MARKER"));
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn archived_observation_reads_only_network_and_funding_without_live_config_aliases() {
         let network: NetworkPolicy = serde_json::from_value(json!({
@@ -497,10 +586,59 @@ mod tests {
         assert_eq!(defaults.base_rpc_fallback_url_envs, None);
     }
 
-    fn fixture() -> (Value, Value) {
+    fn empty_snapshot(
+        attempts: Vec<x402_treazury::qualification::state::PaymentAttempt>,
+    ) -> QualificationState {
+        QualificationState {
+            wallet_observations: Vec::new(),
+            lifecycle: x402_treazury::qualification::state::LifecycleSnapshot {
+                schema_version: 2,
+                state_schema_version: 23,
+                treasury_id: "treasury".into(),
+                pools: Vec::new(),
+                funding_jobs: Vec::new(),
+                source_operations: Vec::new(),
+                reserve_releases: Vec::new(),
+            },
+            treasury_status: x402_treazury::rotation::store::Status {
+                schema_version: 2,
+                state_schema_version: 23,
+                treasury_id: "treasury".into(),
+                birthday: 0,
+                snapshot_revision: 1,
+                pools: Vec::new(),
+                sync: None,
+                outgoing_pending: false,
+                sync_complete: false,
+                treasury_operations: Vec::new(),
+                funding_jobs: Vec::new(),
+                reserve_releases: Vec::new(),
+            },
+            payment_attempts: attempts,
+            payment_resolutions: Vec::new(),
+            source_preparations: Vec::new(),
+            pending_source_operations: Vec::new(),
+            unprepared_archives: Vec::new(),
+        }
+    }
+
+    fn fixture() -> (Value, QualificationState) {
         let payment = json!({"case":"case","session":"session","attempt_id":"attempt","pool":"pool","wallet":"wallet","generation":0,"amount":"7","requirements_hash":"hash","address":format!("0x{:040x}",1)});
         let receipt = json!({"case":"case","session":"session","attempt_id":"attempt","receipt":{"classification":"seller_success","network":"eip155:8453","transaction":format!("0x{:064x}",2)}});
-        let snapshot = json!({"payment_attempts":[{"id":"attempt","pool":"pool","wallet":"wallet","generation":0,"amount":"7","requirements_hash":"hash","state":"RESOLVED","payer":format!("0x{:040x}",1),"payee":format!("0x{:040x}",3),"nonce":format!("0x{:064x}",4)}]});
+        let snapshot = empty_snapshot(vec![x402_treazury::qualification::state::PaymentAttempt {
+            id: "attempt".into(),
+            pool: "pool".into(),
+            wallet: "wallet".into(),
+            generation: 0,
+            amount: "7".into(),
+            requirements_hash: Some("hash".into()),
+            state: "RESOLVED".into(),
+            payer: Some(format!("0x{:040x}", 1)),
+            payee: Some(format!("0x{:040x}", 3)),
+            nonce: Some(format!("0x{:064x}", 4)),
+            valid_after: None,
+            valid_before: None,
+        }]);
         (
             json!({"runtime_events":[{"kind":"application_payment","detail":payment},{"kind":"application_receipt","detail":receipt}]}),
             snapshot,
@@ -531,19 +669,17 @@ mod tests {
     fn recovered_proofs_must_match_task_and_journal_in_full() {
         let (report, snapshot) = fixture();
         let task = Task {
-            version: 1,
+            version: 2,
             policy: NetworkPolicy::default(),
-            urls: vec![],
+            rpc_digest: String::new(),
 
             candidates: select(&report, &snapshot).unwrap(),
             snapshot,
         };
-        let state: x402_treazury::qualification::state::QualificationState =
-            x402_treazury::qualification::records::decode(&task.snapshot).unwrap();
         let expected = receipt_expectation(
             &task.candidates[0].payment,
             &task.candidates[0].receipt,
-            &state,
+            &task.snapshot,
         )
         .unwrap();
         let output = json!({"version":1,"task_sha256":"digest","results":[{"status":"verified","proof":{"transaction":expected.transaction.to_string(),"payer":expected.payer.to_string(),"payee":expected.payee.to_string(),"amount_atomic":"7","nonce":expected.nonce.to_string(),"block_height":1,"block_hash":format!("0x{:064x}",5)}}]});

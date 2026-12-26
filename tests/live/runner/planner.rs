@@ -30,19 +30,33 @@ fn checked_sum(mut values: impl Iterator<Item = u64>) -> Result<u64> {
 }
 pub async fn plan(m: &Manifest) -> Result<Plan> {
     m.validate()?;
-    let config = Deployment::show_config(&m.deployment).await?;
-    build(m, &config)
+    let deployment = Deployment::qualification_inputs(&m.deployment).await?;
+    compile(m, &deployment)
 }
+
+pub fn compile(
+    m: &Manifest,
+    deployment: &x402_treazury::deployment::QualificationDeployment,
+) -> Result<Plan> {
+    m.validate()?;
+    x402_treazury::qualification::contract::QualificationContract::validate(
+        &deployment.config,
+        &deployment.resolution,
+        &m.inputs(m.network.tor_mode == TorMode::Owned),
+    )?;
+    expand(m, deployment.inspection())
+}
+
+// Reconstruct a plan from retained inspection evidence without reloading files.
 pub fn build(m: &Manifest, config: &Value) -> Result<Plan> {
     m.validate()?;
-    if let Some(servers) = config.get("servers").and_then(Value::as_object) {
-        ensure!(
-            servers
-                .values()
-                .all(|server| server.get("auth") != Some(&Value::Bool(false))),
-            "live qualification requires authenticated listeners"
-        );
-    }
+    x402_treazury::qualification::contract::QualificationContract::validate_pins(
+        config,
+        &m.inputs(m.network.tor_mode == TorMode::Owned),
+    )?;
+    expand(m, config)
+}
+fn expand(m: &Manifest, config: &Value) -> Result<Plan> {
     let wallets = config["resolved_wallets"]
         .as_object()
         .context("resolved wallets missing")?;
@@ -51,24 +65,6 @@ pub fn build(m: &Manifest, config: &Value) -> Result<Plan> {
         .filter(|(_, v)| v["mode"] == "zcash_rotation")
         .map(|(k, _)| k.clone())
         .collect();
-    for pool in &m.start.pools {
-        ensure!(declared.contains(pool), "unknown managed pool {pool}");
-    }
-    if !m.start.pools.is_empty() {
-        ensure!(
-            config["treasury"]["id"].as_str() == Some(&m.treasury_id),
-            "treasury UUID does not match deployment"
-        );
-        ensure!(
-            config["funding"]["confidentiality"] == "public",
-            "initial runner supports public swaps only"
-        );
-    }
-    let tor = config["network"]["mode"] == "tor";
-    ensure!(
-        tor == (m.network.tor_mode != TorMode::Direct),
-        "manifest/deployment network modes differ"
-    );
     let cases: BTreeMap<_, _> = m.cases.iter().map(|c| (c.id.as_str(), c)).collect();
     let bindings = case_bindings(m, config, wallets)?;
     let total = checked_sum(
@@ -77,7 +73,7 @@ pub fn build(m: &Manifest, config: &Value) -> Result<Plan> {
             .map(|c| usdc(&c.reserve_usdc).expect("validated")),
     )?;
     let ceiling = usdc(&m.limits.total_test_budget_usdc)?;
-    let expansion = expand_phases(m, config, &declared, &cases, &bindings)?;
+    let expansion = expand_phases(m, config, &cases, &bindings)?;
     let jobs = expansion.new_jobs;
     crate::reliability::validate(m)?;
     ensure!(
@@ -93,6 +89,10 @@ pub fn build(m: &Manifest, config: &Value) -> Result<Plan> {
         "funding allowance without a planned allocation is forbidden"
     );
     let only_unsigned = m.cases.iter().all(|c| c.unsigned);
+    ensure!(
+        only_unsigned || ceiling > 0,
+        "paid cases require a positive total_test_budget_usdc"
+    );
     ensure!(
         !only_unsigned
             || (m.start.mode == StartMode::FundedPools && m.start.pools.is_empty() && jobs == 0),
@@ -111,7 +111,7 @@ pub fn build(m: &Manifest, config: &Value) -> Result<Plan> {
         prerequisites: vec![
             "prepare must pin binaries/config/catalogs and validate selected tool schemas and arguments",
             "registry authorization and immutable treasury baseline required before execution",
-            "reviewed startup inventory required; treasury-only bootstrap waits for enabled reserve claims, while every payment needs eligible single-wallet capacity after liabilities and fresh canonical evidence",
+            "review startup inventory before execution. Treasury-only bootstrap waits for enabled reserve claims. Balance estimates guide payer selection. Paid success requires a verified debit after the call.",
             "the running total test budget bounds API payment authorizations; funding uses reviewed job counts and reserve sizes, current spendable ZEC and SDK-calculated transaction fees",
             "all declared pools must be preserved; unused pools receive no new allocation authority",
         ],
@@ -143,11 +143,11 @@ fn case_bindings(
             let cap = usdc(
                 profile
                     .get("max_api_payment_usdc")
-                    .or_else(|| profile.get("max_price_usd"))
                     .unwrap_or(&Value::Null)
                     .as_str()
                     .context("wallet cap missing")?,
             )?;
+            ensure!(cap > 0, "case {} requires a positive wallet cap", c.id);
             ensure!(
                 reserve >= cap,
                 "case {} reservation is below effective wallet cap",
@@ -168,7 +168,6 @@ struct PhaseExpansion {
 fn expand_phases(
     m: &Manifest,
     config: &Value,
-    declared: &[String],
     cases: &BTreeMap<&str, &Case>,
     bindings: &BTreeMap<String, Value>,
 ) -> Result<PhaseExpansion> {
@@ -189,7 +188,7 @@ fn expand_phases(
         for dependency in &p.depends_on {
             ensure!(
                 seen.contains(dependency),
-                "phase {} dependency {dependency} must precede it (no cycles/forward dependencies)",
+                "phase {} dependency must precede it (no cycles/forward dependencies)",
                 p.id
             );
         }
@@ -198,7 +197,7 @@ fn expand_phases(
         for pool in &p.pools {
             ensure!(
                 m.start.pools.contains(pool),
-                "phase {} references unselected pool {pool}",
+                "phase {} references unselected pool",
                 p.id
             );
         }
@@ -211,7 +210,7 @@ fn expand_phases(
         for id in &p.cases {
             let c = cases
                 .get(id.as_str())
-                .with_context(|| format!("unknown phase case {id}"))?;
+                .context("unknown phase case")?;
             ensure!(
                 used.insert(id.clone()),
                 "case {id} appears more than once; expand distinct case IDs explicitly"
@@ -226,7 +225,7 @@ fn expand_phases(
                 );
             }
         }
-        validate_scenario(m, p, phase_unsigned, declared, config, &seen, bindings)?;
+        validate_scenario(m, p, phase_unsigned, config, &seen, bindings)?;
         jobs = jobs
             .checked_add(p.scenario.refill_slots())
             .context("funding slots overflow")?;
@@ -244,7 +243,6 @@ fn validate_scenario(
     m: &Manifest,
     p: &Phase,
     phase_unsigned: bool,
-    declared: &[String],
     config: &Value,
     seen: &BTreeSet<String>,
     bindings: &BTreeMap<String, Value>,
@@ -265,13 +263,7 @@ fn validate_scenario(
             uncached_case,
         } => {
             ensure!(
-                m.start.pools.is_empty()
-                    && declared.is_empty()
-                    && config["funding"]["auto_fund"] != true,
-                "Tor outage requires a separate keyless deployment with no managed wallets or automatic funding"
-            );
-            ensure!(
-                m.network.tor_mode == TorMode::Owned && phase_unsigned && p.pools.is_empty(),
+                phase_unsigned && p.pools.is_empty(),
                 "Tor outage requires owned Tor and unsigned cases"
             );
             ensure!(
@@ -355,7 +347,6 @@ fn validate_rounds(
         let cap = usdc(
             config["resolved_wallets"][&round.pool]
                 .get("max_api_payment_usdc")
-                .or_else(|| config["resolved_wallets"][&round.pool].get("max_price_usd"))
                 .unwrap_or(&Value::Null)
                 .as_str()
                 .context("rotation pool cap missing")?,
@@ -417,7 +408,7 @@ fn validate_batches(m: &Manifest, p: &Phase, batches: &[Vec<String>]) -> Result<
         for id in batch {
             ensure!(
                 p.cases.contains(id) && members.insert(id),
-                "batch contains unknown or repeated case {id}"
+                "batch contains unknown or repeated case"
             );
         }
     }

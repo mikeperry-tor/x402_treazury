@@ -2,16 +2,8 @@ use super::*;
 use std::collections::BTreeMap;
 pub(super) fn capture(state: &Path, treasury: &str) -> Result<(files::Ownership, Value)> {
     let owner = files::lock(&state.join("owner.lock"))?;
-    let mut snapshot = serde_json::to_value(
-        x402_treazury::rotation::store::qualification_state(
-            state,
-            x402_treazury::rotation::store::ExpectedIdentity::MustMatch(treasury),
-        )?,
-    )?;
-    ensure!(
-        snapshot["treasury_status"]["treasury_id"] == treasury,
-        "authorization treasury does not match existing state"
-    );
+    let mut snapshot = serde_json::to_value(x402_treazury::rotation::store::qualification_state_owned(state, &owner, x402_treazury::rotation::store::ExpectedIdentity::MustMatch(treasury))?)?;
+
     let mut hashes = BTreeMap::new();
     let mut locks = vec![];
     legacy(state, state, 0, &mut hashes, &mut locks)?;
@@ -50,10 +42,9 @@ fn legacy(
             .is_some_and(|x| matches!(x.to_str(), Some("sqlite" | "json" | "jsonl" | "toml")))
         {
             ensure!(hashes.len() < 256, "baseline exceeds 256 evidence files");
-            files::regular(&path)?;
             hashes.insert(
                 path.strip_prefix(root)?.to_string_lossy().into_owned(),
-                files::hash_file(&path)?,
+                files::hash_private(&path)?,
             );
             // Journals affect a SQLite baseline too; never treat the main file hash as complete.
             if path.extension().is_some_and(|x| x == "sqlite") {
@@ -64,10 +55,9 @@ fn legacy(
                             hashes.len() < 256,
                             "baseline exceeds 256 evidence files including SQLite sidecars"
                         );
-                        files::regular(&sidecar)?;
                         hashes.insert(
                             sidecar.strip_prefix(root)?.to_string_lossy().into_owned(),
-                            files::hash_file(&sidecar)?,
+                            files::hash_private(&sidecar)?,
                         );
                     }
                 }

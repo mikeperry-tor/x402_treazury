@@ -1,100 +1,126 @@
 //! Private, bounded evidence and registry filesystem operations.
 use anyhow::{Context, Result, ensure};
-use fs2::FileExt;
 use sha2::{Digest, Sha256};
-#[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::{
-    fs::{File, OpenOptions},
+    fs::File,
     io::{Read, Write},
     path::Path,
 };
-pub const DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
+pub const DOCUMENT_BYTES: usize = x402_treazury::qualification::LIMIT;
 pub const CATALOG_BYTES: usize = x402_treazury::deployment::QUALIFICATION_SNAPSHOT_BYTES;
+pub type Ownership = x402_treazury::private_fs::ExclusiveLock;
+#[cfg(test)]
 pub fn regular(path: &Path) -> Result<()> {
-    let m = std::fs::symlink_metadata(path)?;
-    ensure!(
-        m.is_file() && !m.file_type().is_symlink(),
-        "expected ordinary file: {}",
-        path.display()
-    );
-    #[cfg(unix)]
-    ensure!(
-        m.nlink() == 1 && m.mode() & 0o077 == 0 && m.uid() == unsafe { libc::geteuid() },
-        "file must be owner-only and singly linked: {}",
-        path.display()
-    );
+    x402_treazury::private_fs::open_file(path, false).with_context(|| {
+        format!(
+            "file must be owner-only and singly linked: {}",
+            path.display()
+        )
+    })?;
     Ok(())
 }
 pub fn directory(path: &Path) -> Result<()> {
-    let m = std::fs::symlink_metadata(path)?;
-    ensure!(
-        m.is_dir() && !m.file_type().is_symlink(),
-        "expected ordinary directory"
-    );
-    #[cfg(unix)]
-    ensure!(
-        m.mode() & 0o077 == 0 && m.uid() == unsafe { libc::geteuid() },
-        "directory must be owner-only"
-    );
+    x402_treazury::private_fs::directory(path)?;
     Ok(())
 }
 pub fn create_dir(path: &Path) -> Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    builder.mode(0o700);
-    builder.create(path)?;
+    x402_treazury::private_fs::create_dir(path)?;
     File::open(path.parent().context("missing parent")?)?.sync_all()?;
     Ok(())
 }
 pub fn create_file(path: &Path) -> Result<File> {
-    let mut options = OpenOptions::new();
-    options.write(true).read(true).create_new(true);
-    #[cfg(unix)]
-    options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    Ok(options.open(path)?)
-}
-pub struct Ownership(File);
-impl Drop for Ownership {
-    fn drop(&mut self) {
-        let _ = fs2::FileExt::unlock(&self.0);
-    }
+    x402_treazury::private_fs::create_file(path)
 }
 pub fn lock(path: &Path) -> Result<Ownership> {
-    regular(path)?;
-    let mut options = OpenOptions::new();
-    options.read(true).write(true);
-    #[cfg(unix)]
-    options.custom_flags(libc::O_NOFOLLOW);
-    let file = options.open(path)?;
-    file.try_lock_exclusive()
-        .context("another process owns this registry/treasury")?;
-    Ok(Ownership(file))
+    let file = x402_treazury::private_fs::open_file(path, true)?;
+    x402_treazury::private_fs::ExclusiveLock::acquire(file, "qualification")
+        .context("another process owns this registry/treasury")
 }
 pub fn read(path: &Path) -> Result<Vec<u8>> {
+    x402_treazury::qualification::read_document(File::open(path)?, path, DOCUMENT_BYTES)
+}
+pub fn read_private(path: &Path) -> Result<Vec<u8>> {
     read_bounded(path, DOCUMENT_BYTES)
 }
-pub fn read_catalog(path: &Path) -> Result<Vec<u8>> {
-    read_bounded(path, CATALOG_BYTES)
-}
 fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    File::open(path)?
-        .take(limit as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() <= limit,
-        "document exceeds {limit} byte limit: {}",
-        path.display()
-    );
-    Ok(bytes)
+    let file = x402_treazury::private_fs::open_file(path, false)?;
+    x402_treazury::qualification::read_document(file, path, limit)
 }
 pub fn hash(bytes: impl AsRef<[u8]>) -> String {
     alloy_primitives::hex::encode(Sha256::digest(bytes.as_ref()))
 }
+/// Portable launch uses a canonical path. Recheck its content and file
+/// identity just before each spawn, including preliminary version probes.
+pub struct Executable {
+    path: std::path::PathBuf,
+    identity: x402_treazury::private_fs::FileIdentity,
+    pub digest: String,
+    #[cfg(test)]
+    pub cancel_after_hash: Option<tokio_util::sync::CancellationToken>,
+}
+impl Executable {
+    pub fn load(path: &Path) -> Result<Self> {
+        Self::load_canonical(path.canonicalize()?)
+    }
+    fn load_canonical(path: std::path::PathBuf) -> Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        use x402_treazury::private_fs::FileIdentity;
+        let identity = FileIdentity::at(&path)?;
+        let file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)?;
+        ensure!(
+            identity == FileIdentity::of(&file)?,
+            "executable changed during open"
+        );
+        let digest = hash_from(file)?;
+        Ok(Self {
+            path,
+            identity,
+            digest,
+            #[cfg(test)]
+            cancel_after_hash: None,
+        })
+    }
+    pub fn verify_identity(&self) -> Result<()> {
+        ensure!(
+            x402_treazury::private_fs::FileIdentity::at(&self.path)? == self.identity,
+            "executable replaced before spawn"
+        );
+        Ok(())
+    }
+    pub fn checked(&self) -> Result<&Path> {
+        let current = Self::load_canonical(self.path.clone())?;
+        ensure!(
+            current.identity == self.identity && current.digest == self.digest,
+            "executable changed before launch"
+        );
+        #[cfg(test)]
+        if let Some(stop) = &self.cancel_after_hash {
+            stop.cancel();
+        }
+        Ok(&self.path)
+    }
+    pub fn checked_for(
+        &self,
+        (stop, deadline): (&tokio_util::sync::CancellationToken, tokio::time::Instant),
+    ) -> Result<&Path> {
+        let path = self.checked()?;
+        ensure!(!stop.is_cancelled(), "child launch cancelled");
+        ensure!(tokio::time::Instant::now() < deadline, "child launch deadline exceeded");
+        Ok(path)
+    }
+}
+
 pub fn hash_file(path: &Path) -> Result<String> {
+    hash_from(File::open(path)?)
+}
+pub fn hash_private(path: &Path) -> Result<String> {
+    hash_from(x402_treazury::private_fs::open_file(path, false)?)
+}
+pub(crate) fn hash_from(mut file: File) -> Result<String> {
     const LIMIT: u64 = 2 * 1024 * 1024 * 1024;
-    let mut file = File::open(path)?;
     let mut hash = Sha256::new();
     let mut count = 0u64;
     let mut buf = [0u8; 65536];
@@ -151,5 +177,33 @@ mod tests {
         );
         assert!(publish_bounded(&path, b"12", 4).is_err());
         assert_eq!(read_bounded(&path, 4).unwrap(), b"1234");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn launch_rejects_content_change_replacement_and_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("binary");
+    std::fs::write(&path, b"first").unwrap();
+    let pin = Executable::load(&path).unwrap();
+    pin.checked().unwrap();
+    std::fs::write(&path, b"other").unwrap();
+    assert!(pin.checked().is_err());
+    let old = dir.path().join("old");
+    std::fs::rename(&path, &old).unwrap();
+    std::fs::write(&path, b"first").unwrap();
+    assert!(pin.checked().is_err());
+    #[cfg(unix)]
+    {
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let linked = Executable::load(&link).unwrap();
+        assert_eq!(linked.checked().unwrap(), path.canonicalize().unwrap());
+        let moved = dir.path().join("moved");
+        std::fs::rename(&path, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &path).unwrap();
+        assert!(linked.verify_identity().is_err());
+        assert!(linked.checked().is_err());
     }
 }
