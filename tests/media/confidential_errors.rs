@@ -22,7 +22,6 @@ fn payer() -> PaidClient {
 #[tokio::test]
 async fn fetch_help_payment_and_rpc_errors_exclude_url_credentials() {
     tls::install_trust();
-    tls::install_trust();
     let http = reqwest::Client::builder()
         .no_proxy()
         .tls_certs_merge([reqwest::Certificate::from_pem(tls::CA).unwrap()])

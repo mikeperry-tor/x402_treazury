@@ -7,40 +7,42 @@ use serde_json::Value;
 pub fn response_json(body: &[u8], content_type: &str) -> Result<Vec<u8>> {
     match content_type.split(';').next().unwrap_or("").trim() {
         "application/json" => Ok(body.to_vec()),
-        "text/event-stream" => {
-            let text = std::str::from_utf8(body).context("MCP SSE response is not UTF-8")?;
-            let mut data = String::new();
-            let mut terminal = None;
-            for line in text.lines() {
-                if line.is_empty() {
-                    if data.is_empty() {
-                        continue;
-                    }
-                    let message: Value =
-                        serde_json::from_str(&data).context("invalid MCP SSE message")?;
-                    ensure!(message["jsonrpc"] == "2.0", "invalid MCP SSE protocol");
-                    if message.get("result").is_some() || message.get("error").is_some() {
-                        ensure!(terminal.is_none(), "multiple terminal MCP responses");
-                        terminal = Some(std::mem::take(&mut data).into_bytes());
-                    } else {
-                        ensure!(
-                            message.get("method").is_some() && message.get("id").is_none(),
-                            "unexpected MCP SSE message"
-                        );
-                        data.clear();
-                    }
-                } else if let Some(value) = line.strip_prefix("data:") {
-                    if !data.is_empty() {
-                        data.push('\n');
-                    }
-                    data.push_str(value.strip_prefix(' ').unwrap_or(value));
-                }
-            }
-            ensure!(data.is_empty(), "incomplete MCP SSE event");
-            terminal.context("MCP stream ended without a terminal response")
-        }
+        "text/event-stream" => parse_sse_response(body),
         _ => anyhow::bail!("unsupported MCP response content type"),
     }
+}
+
+fn parse_sse_response(body: &[u8]) -> Result<Vec<u8>> {
+    let text = std::str::from_utf8(body).context("MCP SSE response is not UTF-8")?;
+    let mut data = String::new();
+    let mut terminal = None;
+    for line in text.lines() {
+        if line.is_empty() {
+            if data.is_empty() {
+                continue;
+            }
+            let message: Value =
+                crate::strict_json::value_str(&data).context("invalid MCP SSE message")?;
+            ensure!(message["jsonrpc"] == "2.0", "invalid MCP SSE protocol");
+            if message.get("result").is_some() || message.get("error").is_some() {
+                ensure!(terminal.is_none(), "multiple terminal MCP responses");
+                terminal = Some(std::mem::take(&mut data).into_bytes());
+            } else {
+                ensure!(
+                    message.get("method").is_some() && message.get("id").is_none(),
+                    "unexpected MCP SSE message"
+                );
+                data.clear();
+            }
+        } else if let Some(value) = line.strip_prefix("data:") {
+            if !data.is_empty() {
+                data.push('\n');
+            }
+            data.push_str(value.strip_prefix(' ').unwrap_or(value));
+        }
+    }
+    ensure!(data.is_empty(), "incomplete MCP SSE event");
+    terminal.context("MCP stream ended without a terminal response")
 }
 
 /// Convenience for local fixtures; production evidence readers apply byte bounds first.
@@ -58,7 +60,7 @@ impl McpResponse for reqwest::Response {
             .unwrap_or("")
             .to_owned();
         let bytes = self.bytes().await?;
-        Ok(serde_json::from_slice(&response_json(
+        Ok(crate::strict_json::from_slice(&response_json(
             &bytes,
             &content_type,
         )?)?)
@@ -68,6 +70,12 @@ impl McpResponse for reqwest::Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ambiguous_notification_invalidates_stream() {
+        let data = b"data: {\"jsonrpc\":\"2.0\",\"method\":\"a\",\"method\":\"b\"}\n\ndata: {\"jsonrpc\":\"2.0\",\"result\":{}}\n\n";
+        assert!(response_json(data, "text/event-stream").is_err());
+    }
+
     #[test]
     fn sse_comments_multiline_and_terminal_completeness() {
         let body = b": keepalive\r\n\r\nevent: message\r\ndata: {\"jsonrpc\":\"2.0\",\r\ndata: \"id\":1,\"result\":{}}\r\n\r\n";

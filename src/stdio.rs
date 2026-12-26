@@ -17,24 +17,8 @@ pub fn transport() -> io::Result<(Input, tokio::io::Stdout)> {
     std::thread::Builder::new()
         .name("mcp-stdin".into())
         .spawn(move || {
-            use io::Read;
-            let input = io::stdin();
-            let mut input = input.lock();
-            loop {
-                let mut bytes = vec![0; 8192];
-                let result = match input.read(&mut bytes) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        bytes.truncate(n);
-                        Ok(bytes)
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) => Err(e),
-                };
-                let failed = result.is_err();
-                if send.blocking_send(result).is_err() || failed {
-                    break;
-                }
+            if let Err(error) = forward(io::stdin().lock(), &send) {
+                let _ = send.blocking_send(Err(error));
             }
         })?;
     Ok((
@@ -45,6 +29,74 @@ pub fn transport() -> io::Result<(Input, tokio::io::Stdout)> {
         },
         tokio::io::stdout(),
     ))
+}
+
+fn forward(
+    mut input: impl io::BufRead,
+    send: &mpsc::Sender<io::Result<Vec<u8>>>,
+) -> io::Result<()> {
+    use io::{BufRead, Read};
+    use rmcp::transport::async_rw::DEFAULT_MAX_LINE_LENGTH as LIMIT;
+    let mut line = Vec::new();
+    while !send.is_closed() {
+        line.clear();
+        let n = (&mut input)
+            .take(LIMIT as u64)
+            .read_until(b'\n', &mut line)?;
+        if !line.ends_with(b"\n") {
+            if n < LIMIT {
+                if !line.is_empty() {
+                    tracing::warn!(
+                        bytes = line.len(),
+                        category = "mcp_stdio_truncated_eof",
+                        "Discarding trailing MCP stdio input without terminating newline at EOF"
+                    );
+                }
+                break;
+            }
+            tracing::warn!(limit_bytes = LIMIT, "Discarding oversized MCP input line");
+            input.skip_until(b'\n')?;
+            continue;
+        }
+        // Match rmcp's optional single UTF-8 BOM. Reject invalid syntax and
+        // ambiguous requests with an empty invalid-request frame so rmcp fails
+        // visibly without echoing rejected input, and drop ambiguous
+        // notifications so no unsolicited JSON-RPC error response is sent.
+        let json = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&line);
+        if json.trim_ascii().is_empty() {
+            continue;
+        }
+        let frame = match x402_treazury::classify_mcp_stdio(json) {
+            x402_treazury::McpStdioFrame::Valid => line.as_slice(),
+            x402_treazury::McpStdioFrame::AmbiguousNotification => {
+                tracing::warn!(
+                    category = "mcp_stdio_ambiguous_notification",
+                    "Discarding ambiguous MCP stdio JSON notification"
+                );
+                continue;
+            }
+            x402_treazury::McpStdioFrame::AmbiguousRequest => {
+                tracing::warn!(
+                    category = "mcp_stdio_ambiguous_json",
+                    "Rejecting ambiguous MCP stdio JSON frame"
+                );
+                b"{}\n"
+            }
+            x402_treazury::McpStdioFrame::InvalidSyntax => {
+                tracing::warn!(
+                    category = "mcp_stdio_invalid_json",
+                    "Rejecting malformed MCP stdio JSON frame"
+                );
+                b"{}\n"
+            }
+        };
+        for chunk in frame.chunks(8192) {
+            if send.blocking_send(Ok(chunk.to_vec())).is_err() {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
 }
 
 pub struct Input {
@@ -76,5 +128,33 @@ impl AsyncRead for Input {
         buffer.put_slice(&self.bytes[self.position..self.position + n]);
         self.position += n;
         Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forward_filters_ambiguous_malformed_and_incomplete_eof_frames() {
+        let input = concat!(
+            "\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"params\":{\"a\":1,\"a\":2}}\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"a\":1,\"a\":2}}\n",
+            "{not json\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":3"
+        );
+        let (send, mut receive) = mpsc::channel(8);
+        forward(io::Cursor::new(input.as_bytes()), &send).unwrap();
+        drop(send);
+        let mut out = Vec::new();
+        while let Ok(chunk) = receive.try_recv() {
+            out.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n{}\n{}\n"
+        );
     }
 }
