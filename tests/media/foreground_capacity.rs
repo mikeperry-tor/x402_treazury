@@ -24,19 +24,9 @@ use x402_treazury::{
     server::{Server, http_app},
 };
 
-async fn serve_provider(app: axum::Router) -> (String, tokio::task::JoinHandle<()>) {
-    tls::install_trust();
-    let (address, task) = tls::serve(app).await;
-    (format!("https://{address}"), task)
-}
-async fn serve(app: Router) -> (String, tokio::task::JoinHandle<()>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    (
-        url,
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() }),
-    )
-}
+use crate::loopback;
+use loopback::serve;
+use tls::serve_provider;
 async fn until(mut predicate: impl FnMut() -> bool) -> Result<(), tokio::time::error::Elapsed> {
     tokio::time::timeout(Duration::from_secs(15), async {
         while !predicate() {

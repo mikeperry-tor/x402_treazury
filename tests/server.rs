@@ -19,21 +19,10 @@ use x402_treazury::{
     server::{Server, http_app},
 };
 
-async fn serve_provider(app: axum::Router) -> (String, tokio::task::JoinHandle<()>) {
-    tls::install_trust();
-    let (address, task) = tls::serve(app).await;
-    (format!("https://{address}"), task)
-}
-async fn serve(app: Router) -> (String, tokio::task::JoinHandle<()>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    (
-        url,
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        }),
-    )
-}
+#[path = "support/loopback.rs"]
+mod loopback;
+use loopback::serve;
+use tls::serve_provider;
 
 #[tokio::test]
 async fn direct_and_discovered_api_errors_keep_status_without_diagnostic_chains() {
@@ -467,6 +456,14 @@ async fn authenticated_stateless_http_initializes_lists_and_calls() {
     assert_eq!(status["publication_stopped"], false);
     assert!(!refreshed.to_string().contains("Private other listener"));
     assert_eq!(refreshed["result"]["tools"], listed["result"]["tools"]);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    for arguments in [r#"{"x":1,"\u0078":2}"#, r#"{"x":0.1000000000000000001}"#] {
+        let message = format!(
+            r#"{{"jsonrpc":"2.0","id":91,"method":"tools/call","params":{{"name":"test_hello","arguments":{arguments}}}}}"#
+        );
+        let response = request(json!({})).body(message).send().await.unwrap();
+        assert_eq!(response.status(), 415);
+    }
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     for (name, expected) in [
         ("test_hello", "hello"),

@@ -9,7 +9,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicUsize, Ordering},
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -20,33 +20,16 @@ use x402_treazury::{
     payment::{PaidClient, Payer, SpendPolicy},
     server::{Server, http_app},
 };
-#[derive(Clone)]
-struct Capture(Arc<Mutex<Vec<u8>>>);
-impl std::io::Write for Capture {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
+#[path = "support/capture.rs"]
+mod capture;
+use capture::Capture;
 fn payer() -> PaidClient {
     PaidClient::new(Payer::new(&format!("{:064x}", 1), SpendPolicy::dollars("1").unwrap()).unwrap())
 }
-async fn serve_provider(app: axum::Router) -> (String, tokio::task::JoinHandle<()>) {
-    tls::install_trust();
-    let (address, task) = tls::serve(app).await;
-    (format!("https://{address}"), task)
-}
-async fn serve(app: Router) -> (String, tokio::task::JoinHandle<()>) {
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", l.local_addr().unwrap());
-    (
-        url,
-        tokio::spawn(async move { axum::serve(l, app).await.unwrap() }),
-    )
-}
+#[path = "support/loopback.rs"]
+mod loopback;
+use loopback::serve;
+use tls::serve_provider;
 async fn call(http: &reqwest::Client, url: &str, name: &str) -> Value {
     http.post(format!("{url}/mcp")).bearer_auth("fixture").header("accept","application/json, text/event-stream")
         .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":{}}}))
@@ -512,9 +495,10 @@ async fn remote_catalog_expansion_rejection_is_visible_and_never_cached() {
         ..Default::default()
     };
     for _ in 0..2 {
-        let error = x402_treazury::catalog::load_json_discovery(&config)
-            .await
-            .unwrap_err();
+        let error =
+            x402_treazury::catalog::load_json_discovery_bounded(&config, network::global(), None)
+                .await
+                .expect_err("complexity limit");
         let detail = format!("{error:#}");
         assert!(detail.contains("document_complexity_limit"));
         assert!(detail.contains("500000"));

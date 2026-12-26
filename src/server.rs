@@ -96,7 +96,7 @@ impl Server {
     ) -> Result<String> {
         self.invoke_output(name, args).await?.into_text()
     }
-    pub async fn invoke_output(
+    pub(crate) async fn invoke_output(
         &self,
         name: &str,
         args: &Map<String, serde_json::Value>,
@@ -393,7 +393,7 @@ impl Server {
             Ok(Invocation::Provider(output)) => CallToolResult::success(output.into_content()),
             Ok(Invocation::BuiltinJson(value)) => CallToolResult::structured(value),
             Ok(Invocation::BuiltinOutput(output)) => {
-                let structured = serde_json::from_str(&output.text).ok();
+                let structured = crate::strict_json::from_str(&output.text).ok();
                 let mut result = CallToolResult::success(output.into_content());
                 result.structured_content = structured;
                 result
@@ -420,6 +420,34 @@ impl Server {
         }
         Ok(result.into())
     }
+}
+
+// Validate lazily so rmcp can reject headers before polling the body.
+fn strict_mcp_body(body: axum::body::Body) -> axum::body::Body {
+    use axum::body::{Body, Bytes};
+    use futures_util::{StreamExt, stream};
+    Body::from_stream(
+        stream::once(async move {
+            let mut stream = body.into_data_stream();
+            let mut bytes = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                let Ok(chunk) = chunk else {
+                    return vec![Err(std::io::Error::other("MCP body read failed"))];
+                };
+                if chunk.len() > crate::limits::MCP_REQUEST_BYTES - bytes.len() {
+                    // Let rmcp produce its normal 413 without copying the overflow.
+                    return vec![Ok(Bytes::from(bytes)), Ok(chunk)];
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            if crate::validate_mcp_message(&bytes).is_err() {
+                // rmcp reports a malformed body without echoing rejected values.
+                bytes.clear();
+            }
+            vec![Ok(Bytes::from(bytes))]
+        })
+        .flat_map(stream::iter),
+    )
 }
 
 pub fn http_app(server: Server, token: String) -> Result<axum::Router> {
@@ -453,6 +481,11 @@ pub fn http_app_with_auth(server: Server, token: Option<String>) -> Result<axum:
             )
                 .into_response();
         }
+        let request = if request.method() == axum::http::Method::POST {
+            request.map(strict_mcp_body)
+        } else {
+            request
+        };
         let response = next.run(request).await;
         if response.status() == StatusCode::PAYLOAD_TOO_LARGE {
             tracing::warn!(
@@ -485,8 +518,8 @@ pub fn http_app_with_auth(server: Server, token: Option<String>) -> Result<axum:
 
 pub const FORCE_SHUTDOWN_MESSAGE: &str = "forced shutdown; unfinished paid operations may have unknown outcomes; reservations remain for recovery";
 
-/// Only explicit operator force requests may bypass process teardown. Library
-/// callers receive this marker; the executable exits without joining workers.
+/// Only explicit operator force requests may bypass process teardown.
+/// The executable handles this marker by exiting without joining workers.
 #[derive(Debug)]
 pub struct ForcedShutdown;
 impl std::fmt::Display for ForcedShutdown {
@@ -502,41 +535,12 @@ pub(crate) fn log_http_shutdown() {
     );
 }
 
-/// Stop admission on an external trigger and retain accepted calls until done.
-/// Operator force signals are registered after that trigger completes. For an
-/// uninterrupted first/second operator-signal handoff, use `serve_http_with_signals`.
-pub async fn serve_http(
-    listener: tokio::net::TcpListener,
-    server: Server,
-    token: Option<String>,
-    shutdown: impl std::future::Future<Output = std::io::Result<()>>,
-) -> Result<()> {
-    serve_http_inner(listener, server, token, shutdown, None).await
-}
-
 /// Serve with one operator-signal subscription across shutdown and drain.
 pub async fn serve_http_with_signals(
     listener: tokio::net::TcpListener,
     server: Server,
     token: Option<String>,
-    signals: crate::shutdown::ShutdownSignals,
-) -> Result<()> {
-    serve_http_inner(
-        listener,
-        server,
-        token,
-        std::future::pending(),
-        Some(signals),
-    )
-    .await
-}
-
-async fn serve_http_inner(
-    listener: tokio::net::TcpListener,
-    server: Server,
-    token: Option<String>,
-    shutdown: impl std::future::Future<Output = std::io::Result<()>>,
-    mut signals: Option<crate::shutdown::ShutdownSignals>,
+    mut signals: crate::shutdown::ShutdownSignals,
 ) -> Result<()> {
     use anyhow::Context;
     use std::future::IntoFuture;
@@ -549,31 +553,11 @@ async fn serve_http_inner(
     tokio::pin!(serving);
     let signal = tokio::select! {
         result = &mut serving => return Ok(result?),
-        signal = async {
-            match signals.as_mut() {
-                Some(signals) => signals.recv().await,
-                None => shutdown.await,
-            }
-        } => signal,
-    };
-    let signals = match signals {
-        Some(signals) => Ok(signals),
-        None => crate::shutdown::ShutdownSignals::new(),
+        signal = signals.recv() => signal,
     };
     log_http_shutdown();
     work.close();
     stop.cancel();
-    // Registration errors still close admission and request graceful shutdown.
-    // Accepted calls retain their independent work owner on this error path.
-    let mut signals = match signals {
-        Ok(signals) => signals,
-        Err(error) => {
-            if let Some(engine) = &crate::network::global().cover {
-                engine.stop_ranges().await;
-            }
-            return Err(error.into());
-        }
-    };
     tokio::select! {
         result = async {
             if let Some(engine) = &crate::network::global().cover {
@@ -622,13 +606,6 @@ pub(crate) async fn drain_or_force<T>(
         result = wait_with_progress(stage, work) => result,
         signal = signals.recv() => { signal?; anyhow::bail!(ForcedShutdown); }
     }
-}
-
-/// A second operator signal is explicit force, independent of network progress.
-/// This one-shot compatibility helper creates a new subscription; owners that
-/// handle successive signals should retain `ShutdownSignals` instead.
-pub async fn force_signal() -> std::io::Result<()> {
-    crate::shutdown::ShutdownSignals::new()?.recv().await
 }
 
 #[cfg(test)]

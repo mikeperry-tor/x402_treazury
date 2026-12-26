@@ -148,3 +148,16 @@ fn config(versions: &[&'static rustls::SupportedProtocolVersion], alpn: &[&[u8]]
     config.alpn_protocols = alpn.iter().map(|v| v.to_vec()).collect();
     config
 }
+
+pub async fn serve_provider(app: axum::Router) -> (String, tokio::task::JoinHandle<()>) {
+    install_trust();
+    let (address, task) = serve(app).await;
+    (format!("https://{address}"), task)
+}
+
+pub fn fixture_network_config(directory: &std::path::Path) -> std::path::PathBuf {
+    let path = directory.join("fixture-network.toml");
+    let ca = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tls/ca.pem");
+    std::fs::write(&path, format!("[network]\ntrusted_ca_files=[{ca:?}]\n")).unwrap();
+    path
+}

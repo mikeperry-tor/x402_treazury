@@ -27,12 +27,7 @@ use tokio::{
 use x402_treazury::mcp_wire::McpResponse;
 use x402_treazury::network;
 
-fn fixture_network_config(directory: &std::path::Path) -> std::path::PathBuf {
-    let path = directory.join("fixture-network.toml");
-    let ca = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tls/ca.pem");
-    std::fs::write(&path, format!("[network]\ntrusted_ca_files=[{ca:?}]\n")).unwrap();
-    path
-}
+use tls::fixture_network_config;
 
 #[derive(Clone, Default)]
 struct Vendor {
@@ -309,6 +304,70 @@ async fn stdio_explicit_force_reports_ambiguous_paid_calls_without_replay() {
     stdio_scenario(false, true, true).await;
 }
 
+fn stdio_child(dir: &std::path::Path, config: &std::path::Path) -> tokio::process::Child {
+    tokio::process::Command::new(env!("CARGO_BIN_EXE_x402_treazury"))
+        .env_clear()
+        .envs(std::env::var("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
+        .env("EVM_PRIVATE_KEY", format!("{:064x}", 1))
+        .args(["serve", "--provider"])
+        .arg(config)
+        .arg("--network-config")
+        .arg(fixture_network_config(dir))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap()
+}
+#[tokio::test]
+async fn stdio_signal_during_initialization_exits_with_open_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("provider.toml");
+    std::fs::write(
+        dir.path().join("spec.json"),
+        json!({"paths":{"/pay":{"post":{}}}}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        &config,
+        "spec='spec.json'\nbase_url='https://api.example.com'\nprefix='test'\n",
+    )
+    .unwrap();
+    let mut child = stdio_child(dir.path(), &config);
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+    let ping = json!({"jsonrpc":"2.0","id":9,"method":"ping"});
+    input
+        .write_all(format!("{ping}\n").as_bytes())
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(15), output.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&reply).unwrap()["id"],
+        9
+    );
+    assert!(
+        std::process::Command::new("/bin/kill")
+            .args(["-TERM", &child.id().unwrap().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(15), child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    drop(input);
+}
+
 async fn stdio_scenario(before_signing: bool, signal: bool, force: bool) {
     let vendor = Vendor::default();
     vendor
@@ -335,20 +394,7 @@ async fn stdio_scenario(before_signing: bool, signal: bool, force: bool) {
         format!("spec = 'spec.json'\nbase_url = '{base}'\nprefix = 'test'\n"),
     )
     .unwrap();
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_x402_treazury"))
-        .env_clear()
-        .envs(std::env::var("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
-        .env("EVM_PRIVATE_KEY", format!("{:064x}", 1))
-        .args(["serve", "--provider"])
-        .arg(&config)
-        .arg("--network-config")
-        .arg(fixture_network_config(dir.path()))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+    let mut child = stdio_child(dir.path(), &config);
     let mut input = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
     let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1"}}});
