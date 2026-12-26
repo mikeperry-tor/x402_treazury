@@ -330,10 +330,11 @@ async fn obsolete_send_field_is_rejected_with_or_without_send_tools() {
         value["sources"]["alias"]["send"] = json!([{"to":"one"}]);
         std::fs::write(&path, toml::to_string(&config(&value)).unwrap()).unwrap();
         let error = Deployment::show_config(&path).await.err().unwrap();
-        assert!(
-            format!("{error:#}").contains("unknown field `send`"),
-            "{error:#}"
-        );
+        assert!(matches!(
+            error.downcast_ref::<crate::config_io::ParseError>(),
+            Some(crate::config_io::ParseError::Toml("unknown field", _))
+        ));
+        assert!(!format!("{error:?}").contains("`send`"));
     }
 }
 

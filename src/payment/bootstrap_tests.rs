@@ -132,17 +132,14 @@ async fn unavailable_base_keeps_the_effective_bootstrap_group_for_diagnostics() 
         .with_unavailable_bootstrap(&unavailable(bootstrap.clone()));
     let captured = client.capture_effective(false).await.unwrap();
     assert!(captured.require_available().is_err());
-    assert_eq!(captured.unavailable_group.as_ref().unwrap().pool, bootstrap);
+    assert_eq!(captured.unavailable_group_pool().unwrap(), bootstrap);
     assert!(!fixture.demand().await);
     drop(captured);
 
     fixture.credit(1).await;
     let captured = client.capture_effective(true).await.unwrap();
     assert!(captured.require_available().is_err());
-    assert_eq!(
-        captured.unavailable_group.as_ref().unwrap().pool,
-        destination
-    );
+    assert_eq!(captured.unavailable_group_pool().unwrap(), destination);
     assert!(!fixture.demand().await);
     drop((captured, client));
     fixture.close().await;
@@ -163,7 +160,7 @@ async fn first_use_captures_bootstrap_without_waiting_for_a_contending_writer() 
     .expect("first use must finish before SQLite's busy timeout")
     .unwrap();
     assert!(Arc::ptr_eq(
-        captured.managed.as_ref().unwrap(),
+        &captured.managed_pool().unwrap(),
         &fixture.bootstrap
     ));
     assert!(!fixture.demand().await);
@@ -204,7 +201,7 @@ async fn concurrent_capture_coalesces_demand_and_partial_credit_never_reopens_bo
     .with_bootstrap(fixture.bootstrap.clone());
     let metadata = client.capture_effective(false).await.unwrap();
     assert!(Arc::ptr_eq(
-        metadata.managed.as_ref().unwrap(),
+        &metadata.managed_pool().unwrap(),
         &fixture.bootstrap
     ));
     assert!(!fixture.demand().await);
@@ -225,28 +222,27 @@ async fn concurrent_capture_coalesces_demand_and_partial_credit_never_reopens_bo
     );
     for selected in [&one, &two, &other_one, &other_two] {
         assert!(Arc::ptr_eq(
-            selected.managed.as_ref().unwrap(),
+            &selected.managed_pool().unwrap(),
             &fixture.bootstrap
         ));
     }
     fixture.credit(1).await;
     let direct = client.capture_effective(true).await.unwrap();
     assert!(Arc::ptr_eq(
-        direct.managed.as_ref().unwrap(),
+        &direct.managed_pool().unwrap(),
         &fixture.destination
     ));
     let other_direct = other_client.capture_effective(true).await.unwrap();
     assert!(Arc::ptr_eq(
-        other_direct.managed.as_ref().unwrap(),
+        &other_direct.managed_pool().unwrap(),
         &fixture.bootstrap
     ));
     assert!(
         Arc::ptr_eq(
-            one.capture_effective(false)
+            &one.capture_effective(false)
                 .await
                 .unwrap()
-                .managed
-                .as_ref()
+                .managed_pool()
                 .unwrap(),
             &fixture.bootstrap
         ),
@@ -254,12 +250,11 @@ async fn concurrent_capture_coalesces_demand_and_partial_credit_never_reopens_bo
     );
     fixture.credit(0).await;
     assert!(Arc::ptr_eq(
-        client
+        &client
             .capture_effective(false)
             .await
             .unwrap()
-            .managed
-            .as_ref()
+            .managed_pool()
             .unwrap(),
         &fixture.destination
     ));
@@ -314,12 +309,11 @@ async fn directory_and_relay_capture_do_not_activate_and_readiness_uses_effectiv
     assert_eq!(changes.len(), 2, "both route candidates can wake readiness");
     let without = client.clone().without_bootstrap();
     assert!(Arc::ptr_eq(
-        without
+        &without
             .capture_effective(false)
             .await
             .unwrap()
-            .managed
-            .as_ref()
+            .managed_pool()
             .unwrap(),
         &fixture.destination
     ));
@@ -456,15 +450,14 @@ async fn participant_help_reads_healthy_origin_while_wallet_store_is_busy() {
 async fn metadata_relays_stay_on_bootstrap_while_api_relay_uses_captured_destination() {
     use crate::{
         discovery_relay::{self, Purpose, document},
-        network::acquisition::{Failure, FallbackPolicy},
+        network::acquisition::Failure,
     };
     let fixture = Fixture::new("1", "1");
     let bootstrap = fixture
         .bootstrap
-        .candidate()
+        .documentation_address()
         .await
         .unwrap()
-        .address
         .to_ascii_lowercase();
     let destination = fixture.job.recipient.to_ascii_lowercase();
     let target = "https://example.com/openapi.json";
@@ -491,7 +484,6 @@ async fn metadata_relays_stay_on_bootstrap_while_api_relay_uses_captured_destina
             anyhow::anyhow!("fixture origin unavailable"),
             reqwest::StatusCode::SERVICE_UNAVAILABLE,
             &reqwest::header::HeaderMap::new(),
-            FallbackPolicy::BlockingFailures,
         )
     };
     let options = document::Options::new(
@@ -519,7 +511,7 @@ async fn metadata_relays_stay_on_bootstrap_while_api_relay_uses_captured_destina
     assert!(!fixture.demand().await);
     let before_credit = fixture.client().capture_effective(false).await.unwrap();
     assert!(Arc::ptr_eq(
-        before_credit.managed.as_ref().unwrap(),
+        &before_credit.managed_pool().unwrap(),
         &fixture.bootstrap
     ));
     drop((before_credit, client));
@@ -536,7 +528,7 @@ async fn metadata_relays_stay_on_bootstrap_while_api_relay_uses_captured_destina
         .with_relay_purpose(Purpose::SourceDiscovery)
         .relay_authority();
     assert!(Arc::ptr_eq(
-        after_credit.managed.as_ref().unwrap(),
+        &after_credit.managed_pool().unwrap(),
         &fixture.bootstrap
     ));
     drop(after_credit);
@@ -603,10 +595,9 @@ async fn effective_caps_and_unsigned_handoff_keep_the_original_payer() {
         let fixture = Fixture::new(bootstrap_cap, "0.5");
         let initial_address = fixture
             .bootstrap
-            .candidate()
+            .documentation_address()
             .await
             .unwrap()
-            .address
             .to_ascii_lowercase();
         let destination_address = fixture.job.recipient.to_ascii_lowercase();
         let signed = Arc::new(Mutex::new(Vec::new()));
@@ -705,10 +696,9 @@ async fn signed_retry_stays_in_bootstrap_inventory_and_later_payment_opens_desti
     let fixture = Fixture::new("1", "1");
     let initial = fixture
         .bootstrap
-        .candidate()
+        .documentation_address()
         .await
         .unwrap()
-        .address
         .to_ascii_lowercase();
     let destination = fixture.job.recipient.to_ascii_lowercase();
     let signed = Arc::new(Mutex::new(Vec::new()));

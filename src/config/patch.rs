@@ -60,13 +60,13 @@ pub(super) fn compose(
         }
 
         let original = inherited.remove(name);
-        let mut table = to_table(original, name)?;
+        let mut table = to_table(original).context(name)?;
         let mut leaves = BTreeMap::new();
         let path = format!("/{name}");
         if let Some(origin) = origins.get(name) {
             record_origins(map, &table, &path, origin, &mut leaves);
         }
-        if apply(map, &mut table, patch, &path, declaring, &mut leaves)? {
+        if apply(map, &mut table, patch, &path, declaring, &mut leaves).context(patch_name)? {
             let mut owners = leaves.values();
             let origin = match owners.next() {
                 Some(first) if owners.all(|owner| owner == first) => first.as_str(),
@@ -83,11 +83,11 @@ pub(super) fn compose(
     Ok(())
 }
 
-fn to_table(value: Option<Value>, path: &str) -> Result<Table> {
+fn to_table(value: Option<Value>) -> Result<Table> {
     match value {
         None => Ok(Table::new()),
         Some(Value::Table(table)) => Ok(table),
-        Some(_) => anyhow::bail!("{path} must be a table to apply a patch"),
+        Some(_) => anyhow::bail!("patch target must be a table"),
     }
 }
 
@@ -131,11 +131,14 @@ fn apply(
     leaves: &mut BTreeMap<String, String>,
 ) -> Result<bool> {
     let mut changed = false;
-    for (key, value) in patch {
+    for (index, (key, value)) in patch.into_iter().enumerate() {
+        // Origin pointers contain arbitrary keys. Use table positions in errors.
+        let position = || format!("patch entry {}", index + 1);
         let path = child_pointer(path, &key);
         let entry = map
             .entry(&key)
-            .with_context(|| format!("unknown override patch field {path}"))?;
+            .context("unknown override patch field")
+            .with_context(position)?;
         if value == Value::Boolean(false) {
             if inherited.remove(&key).is_some() {
                 drop_origins(leaves, &path);
@@ -149,8 +152,9 @@ fn apply(
                     continue;
                 }
                 let existed = inherited.contains_key(&key);
-                let mut nested = to_table(inherited.remove(&key), &path)?;
-                let edited = apply(branch, &mut nested, patch, &path, source, leaves)?;
+                let mut nested = to_table(inherited.remove(&key)).with_context(position)?;
+                let edited = apply(branch, &mut nested, patch, &path, source, leaves)
+                    .with_context(position)?;
                 if edited {
                     leaves.remove(&path);
                     changed = true;
@@ -164,8 +168,8 @@ fn apply(
                 inherited.insert(key, value);
                 changed = true;
             }
-            (Entry::Text, _) => anyhow::bail!("{path} must be a string or false"),
-            _ => anyhow::bail!("{path} must be a table or false"),
+            (Entry::Text, _) => anyhow::bail!("{} must be a string or false", position()),
+            _ => anyhow::bail!("{} must be a table or false", position()),
         }
     }
     Ok(changed)

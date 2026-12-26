@@ -6,9 +6,13 @@ prefix = "degenscan"
 include = ["/v1", ""]
 # Credential issuance/prepaid subscriptions and MCP transport are separate workflows.
 exclude = ["/v1/keys", "/mcp"]
-pricing_key = "x-price-usd"
 help_url = "https://intel.degenscan.io/llms.txt"
 instructions_text = "Preserve event timestamps, sources and heuristic confidence. Forecast submission returns forecast_id; use the forecast status read to poll until done or failed. A queued or running response is not a completed forecast."
+
+[pricing]
+source = "catalog"
+format = "payment-info"
+key = "x-price-usd"
 
 # The guide documents keyless x402 prices omitted by the subscription-oriented schema.
 [overrides.degenscan_carry_funding_matrix]

@@ -224,7 +224,7 @@ impl BoundTool {
     ) -> Result<String> {
         self.invoke_output(args).await?.into_text()
     }
-    #[tracing::instrument(level = "warn", name = "tool_call", skip_all, fields(tool = %self.tool.name, source = self.source.as_ref().map(|(id, _)| id.as_str())))]
+    #[tracing::instrument(level = "warn", name = "tool_call", skip_all, fields(tool = crate::catalog::diagnostics::tool_pattern_label(&self.tool.name), source = self.source.as_ref().map(|(id, _)| id.as_str())))]
     pub async fn invoke_output(
         &self,
         args: &serde_json::Map<String, serde_json::Value>,
@@ -262,7 +262,7 @@ impl BoundTool {
     }
 }
 /// Opaque process-local source metadata published with the tools it describes.
-/// Default preserves construction of static-only snapshots by library consumers.
+/// Static-only snapshots use an empty registration set.
 #[derive(Clone, Default)]
 pub struct RegisteredSources {
     pub(crate) owners: BTreeMap<String, Vec<crate::discovery::PublishedRegistration>>,

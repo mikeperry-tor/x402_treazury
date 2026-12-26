@@ -18,12 +18,7 @@ fn directory_relay_preserves_json_fee_visibility_and_complete_origin_results() {
         .env("TREAZURY_DIRECTORY_RELAY_CHILD", "1")
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::exact::assert_passed(&output);
 }
 
 async fn directory_relay_fixture() {
@@ -145,7 +140,7 @@ async fn directory_relay_fixture() {
         Default::default(),
     ));
     let manager = Manager::new_with_search(
-        listeners(false),
+        listeners(),
         BTreeMap::from([("shared".into(), payer())]),
         Arc::new(CatalogState::default()),
         vec![],
@@ -233,7 +228,7 @@ async fn directory_relay_fixture() {
         );
     }
     assert!(
-        manager.inner.lock().unwrap().state.records.is_empty(),
+        manager.inner.lock().unwrap().all_records().is_empty(),
         "directory discovery never registers or funds a source"
     );
     // The same public directory URL remains an ordinary API destination for raw calls.
@@ -265,7 +260,7 @@ async fn directory_relay_fixture() {
                     ..Default::default()
                 },
             ));
-            let listeners = listeners(false);
+            let listeners = listeners();
             let snapshot = CatalogSnapshot {
                 views: listeners
                     .keys()
@@ -365,7 +360,7 @@ async fn directory_relay_fixture() {
                 .await
                 .unwrap();
             assert_eq!(healthy["listing"]["service"]["name"], "Origin listing");
-            assert!(m.inner.lock().unwrap().state.records.is_empty());
+            assert!(m.inner.lock().unwrap().all_records().is_empty());
             // Registering a schema at the built-in directory path grants only ordinary API purpose.
             let before = paid_calls.lock().unwrap().len();
             m.invoke("writer", "x402_treazury_providers_add_remote", json!({
@@ -402,7 +397,7 @@ async fn directory_relay_fixture() {
                     .all(|(url, _)| url == "https://api.example.com/api/v1/services")
             );
             drop(calls);
-            assert_eq!(m.inner.lock().unwrap().state.records.len(), 1);
+            assert_eq!(m.inner.lock().unwrap().all_records().len(), 1);
         }
     }
     let before = paid_calls.lock().unwrap().len();
@@ -414,7 +409,7 @@ async fn directory_relay_fixture() {
         )
         .await
         .unwrap_err();
-    assert!(error.is::<crate::discovery_relay::document::PossiblePayment>());
+    assert!(crate::payment::may_have_charged(&error));
     let failure = crate::discovery_relay::RelayFailure::retained(&error).unwrap();
     assert_eq!(failure.kind(), "partial_response");
     assert_eq!(failure.status(), Some(200));

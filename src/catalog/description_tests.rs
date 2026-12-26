@@ -30,7 +30,7 @@ fn observed_rendering_keeps_generated_fixed_range_and_unknown_prices() {
     ] {
         let tool = tool(
             Config {
-                pricing_key: Some("x-price".into()),
+                pricing: Some(Config::catalog_pricing("x-price").unwrap()),
                 ..Default::default()
             },
             json!({"description":"Search company records; a $9 returned value is data.","x-price":pricing}),
@@ -55,7 +55,7 @@ fn observed_rendering_keeps_generated_fixed_range_and_unknown_prices() {
 fn exact_generated_suffix_is_replaced_once_without_parsing_vendor_prose() {
     let tool = tool(
         Config {
-            pricing_key: Some("x-price".into()),
+            pricing: Some(Config::catalog_pricing("x-price").unwrap()),
             ..Default::default()
         },
         json!({"description":"Search. Cost: ~$0.01/call [spec].", "x-price":{"amount":"0.01","currency":"USD","unit":"call"}}),
@@ -74,7 +74,7 @@ fn observed_rendering_preserves_the_whole_owned_credit_section() {
             credit_cost_key: "x-credit".into(),
             usdc_per_credit: "0.014".into(),
         }),
-        pricing_key: Some("x-price".into()),
+        pricing: Some(Config::catalog_pricing("x-price").unwrap()),
         ..Default::default()
     };
     let mut operation = json!({"description":"Find posts.","x-price":"Original credit conditions.","x-credit":{
@@ -232,7 +232,7 @@ fn description_and_pricing_overrides_edit_independent_fields() {
     ] {
         let selected = tool(
             Config {
-                pricing_key: Some("x-price".into()),
+                pricing: Some(Config::catalog_pricing("x-price").unwrap()),
                 overrides: json!({"api_read":patch}),
                 ..Default::default()
             },
@@ -247,10 +247,30 @@ fn description_and_pricing_overrides_edit_independent_fields() {
 }
 
 #[test]
+fn free_catalog_heading_replaces_zero_cost_copies_without_losing_conditions() {
+    let selected = tool(
+        Config {
+            pricing: Some(Config::catalog_pricing("x-price").unwrap()),
+            overrides: json!({"api_read":{"pricing_description":"Cost: ~$0.00/call [spec]. Registration required."}}),
+            ..Default::default()
+        },
+        json!({
+            "description":"Read. Cost: ~$0.00/call [spec].",
+            "x-price":{"authMode":"free","amount":"0.00","currency":"USD","unit":"call"}
+        }),
+    );
+    assert_eq!(
+        selected.description,
+        "Read. Listed: free [spec]. Registration required."
+    );
+    assert_eq!(selected.advertised_pricing.amount(), Some(U256::ZERO));
+}
+
+#[test]
 fn legacy_usdc_tariff_in_catalog_prose_is_rendered_once() {
     let selected = tool(
         Config {
-            pricing_key: Some("x-price".into()),
+            pricing: Some(Config::catalog_pricing("x-price").unwrap()),
             ..Default::default()
         },
         json!({
@@ -297,7 +317,7 @@ fn legacy_tariff_deduplication_preserves_distinct_currency_and_extra_terms() {
     ] {
         let selected = tool(
             Config {
-                pricing_key: Some("x-price".into()),
+                pricing: Some(Config::catalog_pricing("x-price").unwrap()),
                 overrides: json!({"api_read":{"pricing_description":note}}),
                 ..Default::default()
             },
@@ -331,7 +351,7 @@ fn legacy_ranges_match_only_with_a_known_unit() {
         }
         let selected = tool(
             Config {
-                pricing_key: Some("x-price".into()),
+                pricing: Some(Config::catalog_pricing("x-price").unwrap()),
                 overrides: json!({"api_read":{"pricing_description":
                     "Cost: ~$0.01–$0.10/call [spec]. Some calls are free."}}),
                 ..Default::default()
@@ -349,7 +369,7 @@ fn legacy_ranges_match_only_with_a_known_unit() {
 fn billing_terms_with_offer_like_text_keep_a_distinct_configured_price() {
     let selected = tool(
         Config {
-            pricing_key: Some("x-price".into()),
+            pricing: Some(Config::catalog_pricing("x-price").unwrap()),
             overrides: json!({"api_read":{"pricing_description":"Cost: ~$0.01/call [spec]."}}),
             ..Default::default()
         },
@@ -369,7 +389,7 @@ fn billing_terms_with_offer_like_text_keep_a_distinct_configured_price() {
 fn the_legacy_dynamic_label_matches_a_metered_tariff() {
     let selected = tool(
         Config {
-            pricing_key: Some("x-price".into()),
+            pricing: Some(Config::catalog_pricing("x-price").unwrap()),
             overrides: json!({"api_read":{"pricing_description":
                 "Cost: ~$0.01/call [spec, dynamic]. Empty results are free."}}),
             ..Default::default()

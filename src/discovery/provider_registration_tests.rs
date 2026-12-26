@@ -3,7 +3,7 @@ use super::*;
 
 async fn without_wallets() -> Arc<Manager> {
     Manager::new(
-        listeners(false),
+        listeners(),
         BTreeMap::new(),
         Arc::new(CatalogState::default()),
         vec![],
@@ -59,14 +59,14 @@ async fn public_local_tools_dispatch_offline_with_complete_json() {
         "public local search must not need a wallet or documentation identity"
     );
     assert!(m.fetches.lock().unwrap().is_empty());
-    assert!(m.inner.lock().unwrap().state.records.is_empty());
+    assert!(m.inner.lock().unwrap().all_records().is_empty());
 }
 
 #[tokio::test]
 async fn public_provider_repeat_retains_accepted_configuration_after_bundle_removal() {
     let m = manager(None).await;
     let id = super::curated_tests::commit_curated(&m, "retired").await;
-    let before = serde_json::to_value(&m.inner.lock().unwrap().state.records[&id]).unwrap();
+    let before = serde_json::to_value(m.inner.lock().unwrap().record(&id)).unwrap();
     let result = m
         .invoke(
             "writer",
@@ -78,7 +78,7 @@ async fn public_provider_repeat_retains_accepted_configuration_after_bundle_remo
     assert_eq!(result["name"], "retired");
     assert_eq!(result["provider_id"], "retired-provider-not-in-bundle");
     assert_eq!(
-        serde_json::to_value(&m.inner.lock().unwrap().state.records[&id]).unwrap(),
+        serde_json::to_value(m.inner.lock().unwrap().record(&id)).unwrap(),
         before
     );
     assert!(m.fetches.lock().unwrap().is_empty());
@@ -146,7 +146,7 @@ async fn local_search_and_list_work_without_any_wallet_or_network_client() {
         );
     }
     assert!(m.fetches.lock().unwrap().is_empty());
-    assert!(m.inner.lock().unwrap().state.records.is_empty());
+    assert!(m.inner.lock().unwrap().all_records().is_empty());
 }
 
 #[tokio::test]
@@ -173,13 +173,13 @@ async fn local_arguments_and_authority_reject_before_wallet_lookup() {
         8
     );
     assert!(m.fetches.lock().unwrap().is_empty());
-    assert!(m.inner.lock().unwrap().state.records.is_empty());
+    assert!(m.inner.lock().unwrap().all_records().is_empty());
 }
 
 #[tokio::test]
 async fn curated_details_match_without_documentation_identity_or_probes() {
     let m = Manager::new(
-        listeners(false),
+        listeners(),
         BTreeMap::from([("shared".into(), PaidClient::unsigned())]),
         Arc::new(CatalogState::default()),
         vec![],
@@ -199,7 +199,7 @@ async fn curated_details_match_without_documentation_identity_or_probes() {
         assert_eq!(output["url_discovery"]["results"], json!([]));
     }
     assert!(m.fetches.lock().unwrap().is_empty());
-    assert!(m.inner.lock().unwrap().state.records.is_empty());
+    assert!(m.inner.lock().unwrap().all_records().is_empty());
 }
 
 #[tokio::test]
@@ -267,14 +267,14 @@ async fn local_provider_add_uses_bundled_schema_and_stable_short_registration_na
         "dyn_relayshield-phone-reputation__phone_reputation"
     );
     assert!(m.fetches.lock().unwrap().is_empty());
-    assert_eq!(m.inner.lock().unwrap().state.records.len(), 1);
+    assert_eq!(m.inner.lock().unwrap().all_records().len(), 1);
 }
 
 fn netintel_document() -> Value {
     json!({"openapi":"3.0.3","servers":[{"url":"https://broken.invalid"}],"paths":{"/dns/lookup":{"post":{"summary":"DNS lookup"}}}})
 }
 
-fn seed_netintel(m: &Manager) {
+pub(super) fn seed_netintel(m: &Manager) {
     let provider = AcceptedProvider::current("netintel").unwrap();
     let (client, authority) = m.source_client("writer").unwrap().pin_document_authority();
     let cell = OnceCell::new();
@@ -320,7 +320,7 @@ async fn known_spec_and_provider_selectors_share_registration_under_racing_adds(
         ),
     );
     assert_eq!(by_id.unwrap(), by_url.unwrap());
-    assert_eq!(m.inner.lock().unwrap().state.records.len(), 1);
+    assert_eq!(m.inner.lock().unwrap().all_records().len(), 1);
     let snapshot = m.catalog.read();
     assert!(
         snapshot.views["writer"]
@@ -344,9 +344,8 @@ async fn legacy_generic_url_repeat_wins_even_when_curated_source_coexists() {
         .config
         .spec
         .clone();
-    let mut c: Candidate =
-        serde_json::from_value(candidate("legacy", "process", "server")).unwrap();
-    c.spec_url = url.clone();
+    let mut c: Candidate = serde_json::from_value(candidate("legacy", "process")).unwrap();
+    c.set_url(url.clone());
     let mut legacy_document = netintel_document();
     legacy_document["servers"] = json!([{ "url":"https://api.example.com" }]);
     let doc = legacy_document.to_string();
@@ -366,7 +365,6 @@ async fn legacy_generic_url_repeat_wins_even_when_curated_source_coexists() {
             format: FORMAT,
             accepted_at: epoch(),
             updated_at: epoch(),
-            removed: false,
             disabled: None,
         },
     )
@@ -389,7 +387,7 @@ async fn legacy_generic_url_repeat_wins_even_when_curated_source_coexists() {
         .unwrap();
     assert_eq!(repeat["name"], "legacy");
     assert!(repeat.get("provider_id").is_none());
-    assert_eq!(m.inner.lock().unwrap().state.records.len(), 2);
+    assert_eq!(m.inner.lock().unwrap().all_records().len(), 2);
 }
 
 #[tokio::test]
@@ -420,7 +418,7 @@ async fn provider_add_rejects_unknown_null_mixed_and_unauthorized_inputs_before_
         .is_err()
     );
     assert!(m.fetches.lock().unwrap().is_empty());
-    assert!(m.inner.lock().unwrap().state.records.is_empty());
+    assert!(m.inner.lock().unwrap().all_records().is_empty());
 }
 
 #[test]

@@ -37,12 +37,7 @@ fn concurrent_paid_operation_urls_keep_targets_arguments_and_price_hints_separat
         ])
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::exact::assert_passed(&output);
 }
 
 #[derive(Clone)]

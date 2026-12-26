@@ -1,34 +1,37 @@
-//! Static calls snapshot the payer before HTTP. Managed calls load a signer after
+//! Static clients own an immutable payer. Managed calls load a signer after
 //! validating its challenge and journal each authorization before dispatch.
 use crate::catalog::{RoutedRequest, arg_text};
 use crate::payment::signer::EvmSigner;
 use crate::rotation::error::WalletSignerFailure;
 use alloy_primitives::U256;
 use anyhow::{Context, Result, ensure};
+#[cfg(test)]
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use tracing::Instrument;
-use x402_chain_eip155::{V2Eip155ExactClient, V2Eip155UptoClient};
-use x402_reqwest::X402Client;
-use x402_types::scheme::client::{PaymentCandidate, PaymentSelector};
 #[cfg(test)]
 mod bootstrap_tests;
-mod challenge;
+pub(crate) mod challenge;
 pub use challenge::X402Version;
-pub(crate) use challenge::{PinError, bound_challenge};
+use challenge::{ParsedChallenge, PayerCapabilities};
+pub(crate) use challenge::{PinError, bound_challenge, decode_receipt_header};
+
 #[cfg(test)]
 mod challenge_tests;
 mod document_identity;
 mod lifetime;
 pub(crate) mod signer;
-pub(crate) use lifetime::{BoundedClient, MAX_AUTHORITY_SECONDS};
+pub(crate) use lifetime::MAX_AUTHORITY_SECONDS;
+pub(crate) mod error;
 mod presentation;
+mod retry;
 #[cfg(test)]
 pub(crate) use presentation::RETRY_GUIDANCE;
 pub(crate) use presentation::{
-    ApiExecution, ResponseFacts, present as present_api_error, summary as api_error_summary,
+    ResponseFacts, present as present_api_error, summary as api_error_summary,
 };
+use retry::MethodRetryPolicy;
 mod v1;
 pub(crate) use document_identity::Authority;
 pub(crate) use v1::V1ExactClient;
@@ -47,30 +50,24 @@ impl std::fmt::Display for HttpFailure {
 }
 impl std::error::Error for HttpFailure {}
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) enum IncompleteResponse {
+    Catalog(u16),
+    Document(u16),
     Relay,
     Directory,
 }
 impl std::fmt::Display for IncompleteResponse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            Self::Catalog(_) => "catalog partial_response",
+            Self::Document(_) => "document partial_response",
             Self::Relay => "relay service partial_response",
             Self::Directory => "the directory returned an incomplete response",
         })
     }
 }
 impl std::error::Error for IncompleteResponse {}
-/// Operation-scoped refusal, with a fixed safe diagnostic reason.
-#[derive(Debug)]
-struct PrivatePayerHandoff;
-impl std::fmt::Display for PrivatePayerHandoff {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("private headers cannot follow another wallet")
-    }
-}
-impl std::error::Error for PrivatePayerHandoff {}
-
 #[cfg(test)]
 mod best_effort_tests;
 #[cfg(test)]
@@ -110,17 +107,9 @@ impl SpendPolicy {
         })
     }
 }
-impl PaymentSelector for SpendPolicy {
-    fn select<'a>(&self, candidates: &'a [PaymentCandidate]) -> Option<&'a PaymentCandidate> {
-        candidates.iter().find(|c| {
-            c.chain_id.to_string() == "eip155:8453"
-                && c.asset.eq_ignore_ascii_case(USDC)
-                && self.max_atomic.is_none_or(|max| c.amount <= max)
-        })
-    }
-}
 pub struct Payer {
-    client: X402Client<SpendPolicy>,
+    signer: Arc<EvmSigner>,
+    policy: SpendPolicy,
     pub address: String,
 }
 impl Payer {
@@ -130,16 +119,41 @@ impl Payer {
             .map_err(|_| anyhow::anyhow!("invalid EVM private key"))?;
         let address = signer.address().to_string();
         let signer = Arc::new(signer);
-        let client = X402Client::new()
-            .register(BoundedClient(V1ExactClient::new(signer.clone())))
-            .register(BoundedClient(V2Eip155ExactClient::new(signer.clone())))
-            .register(BoundedClient(V2Eip155UptoClient::new(signer)))
-            .with_selector(policy);
-        Ok(Self { client, address })
+        Ok(Self {
+            signer,
+            policy,
+            address,
+        })
+    }
+    async fn payment_headers(
+        &self,
+        response: ParsedChallenge,
+    ) -> Result<reqwest::header::HeaderMap> {
+        let (required, offer, _) = response.prepare(&self.policy, PayerCapabilities::Static)?;
+        diagnostics::stage("signing");
+        let (signature, _) = offer
+            .sign(self.signer.clone(), &self.address, &required)
+            .await?;
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            if offer.version == 1 {
+                "x-payment"
+            } else {
+                "payment-signature"
+            },
+            signature.parse()?,
+        );
+        Ok(headers)
     }
 }
 mod submission;
-pub(crate) use submission::{PossiblePayment, SubmissionProgress, with_payment_context};
+use error::{CallFailure, CallResult, Phase};
+#[cfg(test)]
+pub(crate) use submission::with_submission;
+pub(crate) use submission::{Attempt, SubmissionProgress, with_payment_context};
+pub(crate) fn may_have_charged(error: &anyhow::Error) -> bool {
+    error::ExchangeError::capture(error).may_have_charged
+}
 
 pub(crate) mod diagnostics;
 pub(crate) mod ownership;
@@ -158,31 +172,97 @@ struct UnavailableGroup {
 }
 
 #[derive(Clone)]
+struct UnavailableAuthority {
+    error: crate::rotation::error::AdmissionError,
+    group: Option<UnavailableGroup>,
+    /// Store-only activation remains available when the payment transport is not.
+    bootstrap_demand: Option<(crate::rotation::store::StoreHandle, String)>,
+}
+
+#[derive(Clone)]
+enum PayerAuthority {
+    Unsigned,
+    Static(Arc<Payer>),
+    Managed {
+        pool: Arc<crate::rotation::manager::ManagedPool>,
+        /// Ordinary group used until this destination has its first positive credit.
+        bootstrap: Option<Arc<crate::rotation::manager::ManagedPool>>,
+    },
+    Unavailable(Box<UnavailableAuthority>),
+}
+
+impl PayerAuthority {
+    fn without_bootstrap(&self) -> Self {
+        match self {
+            Self::Unsigned => Self::Unsigned,
+            Self::Static(payer) => Self::Static(payer.clone()),
+            Self::Managed { pool, .. } => Self::Managed {
+                pool: pool.clone(),
+                bootstrap: None,
+            },
+            Self::Unavailable(unavailable) => Self::Unavailable(Box::new(UnavailableAuthority {
+                error: unavailable.error,
+                group: unavailable.group.clone().map(|mut group| {
+                    group.bootstrap = None;
+                    group
+                }),
+                bootstrap_demand: None,
+            })),
+        }
+    }
+
+    fn static_payer(&self) -> Option<&Payer> {
+        match self {
+            Self::Static(payer) => Some(payer),
+            _ => None,
+        }
+    }
+
+    fn managed_pool(&self) -> Option<&Arc<crate::rotation::manager::ManagedPool>> {
+        match self {
+            Self::Managed { pool, .. } => Some(pool),
+            _ => None,
+        }
+    }
+
+    fn is_unsigned(&self) -> bool {
+        matches!(self, Self::Unsigned)
+    }
+}
+
+pub(crate) async fn capture_bootstrap_demand(
+    store: &crate::rotation::store::StoreHandle,
+    destination: String,
+    activate: bool,
+) -> Result<bool> {
+    store
+        .call(move |state| {
+            let credited = state.has_initial_credit(&destination)?;
+            if activate && !credited {
+                state.activate_bootstrap_demand(&destination)?;
+            }
+            Ok(credited)
+        })
+        .await
+}
+
+#[derive(Clone)]
 pub struct PaidClient {
     work: crate::server::work::Work,
     source_identity: Arc<str>,
     cover: Option<(Arc<crate::cover::Config>, crate::cover::Scope)>,
-    unsigned_only: bool,
     /// Relay exchanges use common unsigned transport recovery and never recurse.
     relay_call: bool,
     document_relay: Option<Arc<crate::discovery_relay::SearchRelay>>,
     relay_purpose: crate::discovery_relay::Purpose,
     attempt_capacity: Vec<Arc<crate::network::DiscoveryCapacity>>,
-    unavailable: Option<crate::rotation::error::AdmissionError>,
-    unavailable_group: Option<UnavailableGroup>,
-    selection: crate::network::SelectionPolicy,
     transport: crate::network::HttpPolicy,
     x402_version: Option<X402Version>,
     public_only: bool,
     timeout: Option<std::time::Duration>,
     max_response_bytes: usize,
     max_help_bytes: usize,
-    payer: Option<Arc<RwLock<Arc<Payer>>>>,
-    managed: Option<Arc<crate::rotation::manager::ManagedPool>>,
-    /// Ordinary group used until this destination has its first positive credit.
-    bootstrap: Option<Arc<crate::rotation::manager::ManagedPool>>,
-    /// Store-only activation remains available when the payment transport is not.
-    bootstrap_demand: Option<(crate::rotation::store::StoreHandle, String)>,
+    authority: PayerAuthority,
     /// Fixed infrastructure payer, independent of API first-use handoff.
     metadata_payer: Option<Arc<PaidClient>>,
     /// Invocation-local advertised amount; never payment authority or learned data.
@@ -196,15 +276,17 @@ impl PaidClient {
         )
     }
 
-    fn check_response_completeness(&self, response: &reqwest::Response) -> Result<()> {
-        if response.status() == reqwest::StatusCode::PARTIAL_CONTENT
-            || response
-                .headers()
-                .contains_key(reqwest::header::CONTENT_RANGE)
+    fn check_response_completeness(
+        &self,
+        status: reqwest::StatusCode,
+        headers: &reqwest::header::HeaderMap,
+    ) -> Result<()> {
+        if status == reqwest::StatusCode::PARTIAL_CONTENT
+            || headers.contains_key(reqwest::header::CONTENT_RANGE)
         {
             ensure!(!self.relay_call, IncompleteResponse::Relay);
             ensure!(
-                !(self.directory_response() && response.status().is_success()),
+                !(self.directory_response() && status.is_success()),
                 IncompleteResponse::Directory
             );
         }
@@ -217,14 +299,26 @@ impl PaidClient {
     }
 
     pub(crate) fn managed_pool(&self) -> Option<Arc<crate::rotation::manager::ManagedPool>> {
-        self.managed.clone()
+        self.authority.managed_pool().cloned()
+    }
+
+    #[cfg(test)]
+    fn unavailable_group_pool(&self) -> Option<&str> {
+        match &self.authority {
+            PayerAuthority::Unavailable(unavailable) => {
+                unavailable.group.as_ref().map(|group| group.pool.as_str())
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn with_bootstrap(
         mut self,
         pool: Arc<crate::rotation::manager::ManagedPool>,
     ) -> Self {
-        self.bootstrap = self.managed.as_ref().map(|_| pool);
+        if let PayerAuthority::Managed { bootstrap, .. } = &mut self.authority {
+            *bootstrap = Some(pool);
+        }
         self
     }
 
@@ -233,16 +327,14 @@ impl PaidClient {
         store: crate::rotation::store::StoreHandle,
         pool: String,
     ) -> Self {
-        self.bootstrap_demand = Some((store, pool));
+        if let PayerAuthority::Unavailable(unavailable) = &mut self.authority {
+            unavailable.bootstrap_demand = Some((store, pool));
+        }
         self
     }
 
     pub(crate) fn without_bootstrap(mut self) -> Self {
-        self.bootstrap = None;
-        self.bootstrap_demand = None;
-        if let Some(group) = self.unavailable_group.as_mut() {
-            group.bootstrap = None;
-        }
+        self.authority = self.authority.without_bootstrap();
         self
     }
 
@@ -255,53 +347,43 @@ impl PaidClient {
                 self.relay_purpose,
                 crate::discovery_relay::Purpose::ApiRequests
             );
-        if let Some(group) = client.unavailable_group.as_mut() {
-            let destination = group.pool.clone();
-            let bootstrap = group.bootstrap.take();
-            let activate_demand = activate && self.bootstrap_demand.is_some();
-            if bootstrap.is_some() || activate_demand {
-                let credited = group
-                    .store
-                    .call(move |s| {
-                        let credited = s.has_initial_credit(&destination)?;
-                        if activate_demand && !credited {
-                            s.activate_bootstrap_demand(&destination)?;
+        match &mut client.authority {
+            PayerAuthority::Unavailable(unavailable) => {
+                let demand = unavailable.bootstrap_demand.take();
+                if let Some(group) = unavailable.group.as_mut() {
+                    let bootstrap = group.bootstrap.take();
+                    let activate_demand = activate && demand.is_some();
+                    if bootstrap.is_some() || activate_demand {
+                        let credited = capture_bootstrap_demand(
+                            &group.store,
+                            group.pool.clone(),
+                            activate_demand,
+                        )
+                        .await?;
+                        if !credited && let Some(bootstrap) = bootstrap {
+                            group.pool = bootstrap;
                         }
-                        Ok(credited)
-                    })
-                    .await?;
-                if !credited && let Some(bootstrap) = bootstrap {
-                    group.pool = bootstrap;
+                    }
+                } else if activate && let Some((store, pool)) = demand {
+                    capture_bootstrap_demand(&store, pool, true).await?;
                 }
             }
-            client.bootstrap_demand = None;
-        } else if activate && let Some((store, pool)) = &self.bootstrap_demand {
-            let pool = pool.clone();
-            store
-                .call(move |state| {
-                    if !state.has_initial_credit(&pool)? {
-                        state.activate_bootstrap_demand(&pool)?;
-                    }
-                    Ok(())
-                })
-                .await?;
-            client.bootstrap_demand = None;
-        } else {
-            client.bootstrap_demand = None;
-        }
-        if let (Some(destination), Some(bootstrap)) = (&self.managed, &self.bootstrap) {
-            client.managed = Some(destination.capture_effective(bootstrap, activate).await?);
-            client.bootstrap = None;
+            PayerAuthority::Managed { pool, bootstrap } => {
+                if let Some(bootstrap_pool) = bootstrap.take() {
+                    *pool = pool.capture_effective(&bootstrap_pool, activate).await?;
+                }
+            }
+            PayerAuthority::Static(_) | PayerAuthority::Unsigned => {}
         }
         Ok(client)
     }
 
     pub(crate) fn startup_funding_pool(&self) -> Option<Self> {
-        self.require_available().ok()?;
-        let pool = self.managed.as_ref()?;
+        let PayerAuthority::Managed { pool, bootstrap } = &self.authority else {
+            return None;
+        };
         (pool.has_finite_payment_limit()
-            || self
-                .bootstrap
+            || bootstrap
                 .as_ref()
                 .is_some_and(|pool| pool.has_finite_payment_limit()))
         .then(|| self.clone())
@@ -310,124 +392,86 @@ impl PaidClient {
     pub(crate) async fn startup_funding_ready(clients: &[Self]) -> Result<bool> {
         let pools = clients
             .iter()
-            .filter_map(|client| {
-                client
-                    .managed
-                    .as_ref()
-                    .map(|pool| (pool.clone(), client.bootstrap.clone()))
+            .filter_map(|client| match &client.authority {
+                PayerAuthority::Managed { pool, bootstrap } => {
+                    Some((pool.clone(), bootstrap.clone()))
+                }
+                _ => None,
             })
             .collect::<Vec<_>>();
         crate::rotation::manager::ManagedPool::startup_funding_ready(&pools).await
     }
 
-    pub fn new(payer: Payer) -> Self {
+    fn with_authority(authority: PayerAuthority) -> Self {
         Self {
             work: Default::default(),
             source_identity: Arc::from("standalone"),
             cover: None,
-            unsigned_only: false,
             relay_call: false,
             document_relay: None,
             relay_purpose: Default::default(),
             attempt_capacity: Vec::new(),
-            unavailable: None,
-            unavailable_group: None,
-            selection: crate::network::SelectionPolicy::Participating,
             transport: Default::default(),
             x402_version: None,
             public_only: false,
             max_response_bytes: crate::limits::RESPONSE_BYTES,
             max_help_bytes: crate::limits::HELP_BYTES,
             timeout: None,
-            payer: Some(Arc::new(RwLock::new(Arc::new(payer)))),
-            managed: None,
-            bootstrap: None,
-            bootstrap_demand: None,
+            authority,
             metadata_payer: None,
             initial_price: None,
         }
     }
+
+    pub fn new(payer: Payer) -> Self {
+        Self::with_authority(PayerAuthority::Static(Arc::new(payer)))
+    }
     pub fn managed(pool: Arc<crate::rotation::manager::ManagedPool>) -> Self {
-        Self {
-            work: Default::default(),
-            source_identity: Arc::from("standalone"),
-            cover: None,
-            unsigned_only: false,
-            relay_call: false,
-            document_relay: None,
-            relay_purpose: Default::default(),
-            attempt_capacity: Vec::new(),
-            unavailable: None,
-            unavailable_group: None,
-            selection: crate::network::SelectionPolicy::Participating,
-            transport: Default::default(),
-            x402_version: None,
-            public_only: false,
-            max_response_bytes: crate::limits::RESPONSE_BYTES,
-            max_help_bytes: crate::limits::HELP_BYTES,
-            timeout: None,
-            payer: None,
-            managed: Some(pool),
+        Self::with_authority(PayerAuthority::Managed {
+            pool,
             bootstrap: None,
-            bootstrap_demand: None,
-            metadata_payer: None,
-            initial_price: None,
-        }
+        })
     }
     /// Keyless qualification client. Challenges are never parsed for signing or retried.
     pub fn unsigned() -> Self {
-        Self {
-            work: Default::default(),
-            source_identity: Arc::from("standalone"),
-            cover: None,
-            unsigned_only: true,
-            relay_call: false,
-            document_relay: None,
-            relay_purpose: Default::default(),
-            attempt_capacity: Vec::new(),
-            unavailable: None,
-            unavailable_group: None,
-            selection: crate::network::SelectionPolicy::Participating,
-            transport: Default::default(),
-            x402_version: None,
-            public_only: false,
-            max_response_bytes: crate::limits::RESPONSE_BYTES,
-            max_help_bytes: crate::limits::HELP_BYTES,
-            timeout: None,
-            payer: None,
-            managed: None,
-            bootstrap: None,
-            bootstrap_demand: None,
-            metadata_payer: None,
-            initial_price: None,
-        }
+        Self::with_authority(PayerAuthority::Unsigned)
     }
     /// Preserve the configured tool binding without any transport or signing
     /// capability when its managed connection policy is unavailable.
     pub(crate) fn unavailable(reason: crate::rotation::error::AdmissionError) -> Self {
-        let mut client = Self::unsigned();
-        client.unsigned_only = false;
-        client.unavailable = Some(reason);
-        client
+        Self::with_authority(PayerAuthority::Unavailable(Box::new(
+            UnavailableAuthority {
+                error: reason,
+                group: None,
+                bootstrap_demand: None,
+            },
+        )))
     }
     pub(crate) fn with_unavailable_group(
         mut self,
         store: crate::rotation::store::StoreHandle,
         pool: String,
     ) -> Self {
-        self.unavailable_group = Some(UnavailableGroup {
-            store,
-            pool,
-            bootstrap: None,
-        });
+        if let PayerAuthority::Unavailable(unavailable) = &mut self.authority {
+            unavailable.group = Some(UnavailableGroup {
+                store,
+                pool,
+                bootstrap: None,
+            });
+        }
         self
     }
     pub(crate) fn with_unavailable_bootstrap(mut self, bootstrap: &Self) -> Self {
-        if let Some(group) = self.unavailable_group.as_mut() {
-            group.bootstrap = bootstrap
-                .unavailable_group
-                .as_ref()
-                .map(|group| group.pool.clone());
+        let bootstrap_pool = match &bootstrap.authority {
+            PayerAuthority::Unavailable(unavailable) => {
+                unavailable.group.as_ref().map(|group| group.pool.clone())
+            }
+            _ => None,
+        };
+        if let PayerAuthority::Unavailable(unavailable) = &mut self.authority
+            && let Some(group) = unavailable.group.as_mut()
+        {
+            group.bootstrap = bootstrap_pool;
         }
         self
     }
@@ -440,37 +484,43 @@ impl PaidClient {
         if crate::qualification::active() {
             return;
         }
-        if let Some(pool) = &self.managed {
-            pool.report_funding_outage(rejected, trigger).await;
-        } else if let Some(group) = &self.unavailable_group {
-            let pool = group.pool.clone();
-            let _ = group
-                .store
-                .call(move |s| s.report_group_health(&pool, &rejected, trigger))
-                .await;
+        match &self.authority {
+            PayerAuthority::Managed { pool, .. } => {
+                pool.report_funding_outage(rejected, trigger).await;
+            }
+            PayerAuthority::Unavailable(unavailable) => {
+                if let Some(group) = &unavailable.group {
+                    let pool = group.pool.clone();
+                    let _ = group
+                        .store
+                        .call(move |s| s.report_group_health(&pool, &rejected, trigger))
+                        .await;
+                }
+            }
+            _ => {}
         }
     }
 
     fn require_available(&self) -> Result<()> {
-        if let Some(error) = self.unavailable {
-            return Err(error.into());
+        if let PayerAuthority::Unavailable(unavailable) = &self.authority {
+            return Err(unavailable.error.into());
         }
         Ok(())
     }
     pub(crate) async fn discovery_changes(&self) -> Result<Vec<Arc<tokio::sync::Notify>>> {
         self.require_available()?;
         let mut changes = Vec::new();
-        if let Some(pool) = &self.managed {
+        if let PayerAuthority::Managed { pool, bootstrap } = &self.authority {
             changes.push(pool.discovery_changes().await?);
-        }
-        if let Some(pool) = &self.bootstrap {
-            changes.push(pool.discovery_changes().await?);
+            if let Some(pool) = bootstrap {
+                changes.push(pool.discovery_changes().await?);
+            }
         }
         Ok(changes)
     }
     pub(crate) async fn discovery_requires_creation(&self) -> Result<bool> {
         let client = self.capture_effective(false).await?;
-        match &client.managed {
+        match client.authority.managed_pool() {
             Some(pool) => pool.discovery_requires_creation().await,
             None => Ok(false),
         }
@@ -480,7 +530,7 @@ impl PaidClient {
         funding_stopped: bool,
     ) -> Result<Option<&'static str>> {
         let client = self.capture_effective(false).await?;
-        match &client.managed {
+        match client.authority.managed_pool() {
             Some(pool) => pool.discovery_funding_obstruction(funding_stopped).await,
             None => Ok(None),
         }
@@ -488,11 +538,11 @@ impl PaidClient {
     pub(crate) async fn discovery_ready(&self) -> Result<bool> {
         self.require_available()?;
         let client = self.capture_effective(false).await?;
-        match &client.managed {
-            Some(pool) => pool.discovery_ready().await,
-            None => {
-                ensure!(client.payer.is_some(), "discovery relay requires a payer");
-                Ok(true)
+        match &client.authority {
+            PayerAuthority::Managed { pool, .. } => pool.discovery_ready().await,
+            PayerAuthority::Static(_) => Ok(true),
+            PayerAuthority::Unsigned | PayerAuthority::Unavailable(_) => {
+                anyhow::bail!("discovery relay requires a payer")
             }
         }
     }
@@ -515,7 +565,6 @@ impl PaidClient {
         self.initial_price = None;
         self.relay_call = true;
         self.document_relay = None;
-        self.selection = crate::network::SelectionPolicy::Participating;
         self
     }
     /// Existing acquisition gates apply to active attempts, never retry delays.
@@ -541,11 +590,6 @@ impl PaidClient {
             }
         }
         Ok(permits)
-    }
-    #[cfg(test)]
-    pub(crate) fn with_selection(mut self, selection: crate::network::SelectionPolicy) -> Self {
-        self.selection = selection;
-        self
     }
     pub fn with_transport(mut self, transport: crate::network::HttpPolicy) -> Self {
         self.transport = transport;
@@ -579,17 +623,12 @@ impl PaidClient {
     pub(crate) async fn documentation_identity(&self) -> Result<crate::network::IsolationId> {
         self.require_available()?;
         let client = self.capture_effective(false).await?;
-        let address = if let Some(pool) = &client.managed {
-            pool.documentation_address().await?
-        } else {
-            client
-                .payer
-                .as_ref()
-                .context("documentation wallet unavailable")?
-                .read()
-                .expect("payer lock poisoned")
-                .address
-                .clone()
+        let address = match &client.authority {
+            PayerAuthority::Managed { pool, .. } => pool.documentation_address().await?,
+            PayerAuthority::Static(payer) => payer.address.clone(),
+            PayerAuthority::Unsigned | PayerAuthority::Unavailable(_) => {
+                anyhow::bail!("documentation wallet unavailable")
+            }
         };
         crate::network::IsolationId::evm(&address)
     }
@@ -600,22 +639,16 @@ impl PaidClient {
     }
     #[cfg(test)]
     pub(crate) fn shares_profile_with(&self, other: &Self) -> bool {
-        match (&self.payer, &other.payer, &self.managed, &other.managed) {
-            (Some(a), Some(b), _, _) => Arc::ptr_eq(a, b),
-            (_, _, Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        match (&self.authority, &other.authority) {
+            (PayerAuthority::Static(a), PayerAuthority::Static(b)) => Arc::ptr_eq(a, b),
+            (PayerAuthority::Managed { pool: a, .. }, PayerAuthority::Managed { pool: b, .. }) => {
+                Arc::ptr_eq(a, b)
+            }
             _ => false,
         }
     }
     pub fn timeout(&self) -> Option<std::time::Duration> {
         self.timeout
-    }
-    pub fn replace_payer(&self, payer: Payer) {
-        *self
-            .payer
-            .as_ref()
-            .expect("static payer replacement only")
-            .write()
-            .expect("payer lock poisoned") = Arc::new(payer);
     }
     pub async fn execute(&self, route: RoutedRequest) -> Result<String> {
         self.execute_finished(
@@ -624,12 +657,13 @@ impl PaidClient {
             &SubmissionProgress::default(),
             None,
             false,
-            |output, _status| {
+            |output, _status, _phase| {
                 let text = output.render(None, &Default::default())?.into_text()?;
                 Ok((text, true))
             },
         )
         .await
+        .map_err(CallFailure::into_diagnostic)
     }
     pub async fn execute_response(
         &self,
@@ -686,9 +720,10 @@ impl PaidClient {
             operation,
             true,
             refresh,
-            move |output, _status| Ok((output.render(mapping.as_ref(), &limits)?, true)),
+            move |output, _status, _phase| Ok((output.render(mapping.as_ref(), &limits)?, true)),
         )
         .await
+        .map_err(CallFailure::into_diagnostic)
     }
     pub(crate) async fn execute_response_scoped(
         &self,
@@ -698,23 +733,48 @@ impl PaidClient {
     ) -> Result<crate::output::HttpOutput> {
         self.execute_response_scoped_status(route, progress, operation)
             .await
-            .map(|(output, _status)| output)
+            .map(|(output, _status, _phase)| output)
+            .map_err(CallFailure::into_diagnostic)
     }
-    pub(crate) async fn execute_response_scoped_status(
+    pub(crate) async fn execute_relay(
+        &self,
+        route: RoutedRequest,
+        progress: &SubmissionProgress,
+    ) -> std::result::Result<
+        (
+            crate::output::HttpOutput,
+            Option<reqwest::StatusCode>,
+            Phase,
+        ),
+        error::ExchangeError,
+    > {
+        self.execute_response_scoped_status(route, progress, None)
+            .await
+            .map_err(|failure| failure.facts)
+    }
+
+    async fn execute_response_scoped_status(
         &self,
         route: RoutedRequest,
         progress: &SubmissionProgress,
         operation: Option<crate::pricing::runtime::OperationKey>,
-    ) -> Result<(crate::output::HttpOutput, Option<reqwest::StatusCode>)> {
+    ) -> CallResult<(
+        crate::output::HttpOutput,
+        Option<reqwest::StatusCode>,
+        Phase,
+    )> {
         self.execute_finished(
             route,
             Default::default(),
             progress,
             operation,
             false,
-            |output, facts| {
+            |output, facts, phase| {
                 let valid = output.is_valid_unmapped();
-                Ok(((output, facts.and_then(|facts| facts.provider)), valid))
+                Ok((
+                    (output, facts.and_then(|facts| facts.provider), phase),
+                    valid,
+                ))
             },
         )
         .await
@@ -735,9 +795,10 @@ impl PaidClient {
             &SubmissionProgress::default(),
             None,
             true,
-            |output, _status| Ok((output.render(None, &Default::default())?, true)),
+            |output, _status, _phase| Ok((output.render(None, &Default::default())?, true)),
         )
         .await
+        .map_err(CallFailure::into_diagnostic)
     }
 
     async fn execute_finished<T: Send + 'static>(
@@ -747,10 +808,14 @@ impl PaidClient {
         progress: &SubmissionProgress,
         operation: Option<crate::pricing::runtime::OperationKey>,
         activate: bool,
-        finish: impl FnOnce(crate::output::HttpOutput, Option<ResponseFacts>) -> Result<(T, bool)>
+        finish: impl FnOnce(
+            crate::output::HttpOutput,
+            Option<ResponseFacts>,
+            Phase,
+        ) -> Result<(T, bool)>
         + Send
         + 'static,
-    ) -> Result<T> {
+    ) -> CallResult<T> {
         self.execute_finished_refresh(route, headers, progress, operation, activate, None, finish)
             .await
     }
@@ -764,18 +829,21 @@ impl PaidClient {
         operation: Option<crate::pricing::runtime::OperationKey>,
         activate: bool,
         refresh: Option<Arc<crate::catalog_refresh::Binding>>,
-        finish: impl FnOnce(crate::output::HttpOutput, Option<ResponseFacts>) -> Result<(T, bool)>
+        finish: impl FnOnce(
+            crate::output::HttpOutput,
+            Option<ResponseFacts>,
+            Phase,
+        ) -> Result<(T, bool)>
         + Send
         + 'static,
-    ) -> Result<T> {
+    ) -> CallResult<T> {
         let client = self.clone();
         let progress = progress.clone();
         let span = diagnostics::span(&self.source_identity, &route.method);
-        let execution = ApiExecution {
-            non_read: !matches!(route.method.as_str(), "GET" | "HEAD"),
-        };
+        let method = MethodRetryPolicy::for_method(&route.method, headers.is_private());
         self.run_owned(
             diagnostics::scope(async move {
+                let mut attempt = progress.attempt();
                 let mut observed_price = None;
                 let mut final_facts = None;
                 let mut admitted = false;
@@ -784,7 +852,6 @@ impl PaidClient {
                         binding.check()?;
                     }
                     admitted = true;
-                    let private = headers.is_private();
                     let mut request = build_request(route)?;
                     let padding = client.cover.as_ref().and_then(|(config, _)| {
                         config
@@ -799,8 +866,8 @@ impl PaidClient {
                     effective
                         .execute_response_owned(
                             request,
-                            private,
-                            &progress,
+                            method,
+                            &mut attempt,
                             operation,
                             &mut observed_price,
                         )
@@ -811,29 +878,30 @@ impl PaidClient {
                     final_facts = status;
                     output.observed_price = observed_price;
                     diagnostics::stage("output_conversion");
-                    let (output, valid) = finish(output, status).map_err(|error| match status {
-                        Some(facts) => error.context(facts),
-                        None => error,
-                    })?;
+                    let (output, valid) =
+                        finish(output, status, attempt.phase).map_err(|error| match status {
+                            Some(facts) => error.context(facts),
+                            None => error,
+                        })?;
                     if valid && let Some((selected, transport)) = unsigned_promotion {
                         crate::network::global().promote_http(&selected, &transport);
                     }
                     Ok(output)
                 });
+                let result = result.map_err(|mut failure| {
+                    if let Some(price) = observed_price {
+                        failure.diagnostic = price.attach(failure.diagnostic);
+                    }
+                    failure.finish(&attempt, method, client.relay_call)
+                });
                 if admitted && let Some(binding) = &refresh {
-                    binding.observe(final_facts, result.as_ref().err());
+                    binding.observe(
+                        final_facts,
+                        result.as_ref().err().map(|failure| &failure.facts),
+                    );
                 }
-                diagnostics::finish(&result, &progress, client.relay_call);
-                with_payment_context(
-                    progress.possible(),
-                    result.map_err(|error| {
-                        let error = match observed_price {
-                            Some(price) => price.attach(error),
-                            None => error,
-                        };
-                        execution.attach(error)
-                    }),
-                )
+                diagnostics::finish_call(&result, &progress, client.relay_call);
+                result
             })
             .instrument(span),
         )
@@ -855,8 +923,8 @@ impl PaidClient {
         failed: String,
         status: reqwest::StatusCode,
         cost: alloy_primitives::U256,
-        private: bool,
-    ) -> Result<crate::rotation::manager::PaymentCandidateHandle> {
+        policy: &ChallengePolicy<'_>,
+    ) -> CallResult<crate::rotation::manager::PaymentCandidateHandle> {
         use crate::rotation::store::HealthTrigger;
         // Retain this rejection only on local exits before the next exchange.
         let rejected = ResponseFacts {
@@ -865,10 +933,17 @@ impl PaidClient {
         };
         retry.rejected.push(failed.clone());
         let _ = retry.pool.note_insufficient(failed.clone()).await;
-        if private {
+        if !policy.method.can_retry_with_another_payer() {
             self.report_funding_outage(retry.rejected.clone(), HealthTrigger::Exhausted)
                 .await;
-            return Err(anyhow::Error::new(PrivatePayerHandoff).context(rejected));
+            if !policy.method.unrestricted {
+                return Err(CallFailure::refused(rejected));
+            }
+            return Err(anyhow::anyhow!(
+                "insufficient_funds: this method cannot be retried after signing"
+            )
+            .context(rejected)
+            .into());
         }
         retry.attempted.push(failed);
         let next = retry
@@ -882,7 +957,7 @@ impl PaidClient {
             return Err(anyhow::anyhow!(
                 "insufficient_funds: captured eligible wallets exhausted; earlier authorizations may still charge or execute"
             )
-            .context(rejected));
+            .context(rejected).into());
         };
         Ok(next)
     }
@@ -891,19 +966,23 @@ impl PaidClient {
         &self,
         retry: &mut ManagedRetryState<'_>,
         failed_wallet: String,
-        error: anyhow::Error,
-        signer_fallback: bool,
+        error: CallFailure,
+        method: MethodRetryPolicy,
         observed_price: Option<&crate::output::ObservedPrice>,
         challenge_facts: ResponseFacts,
-    ) -> Result<crate::rotation::manager::PaymentCandidateHandle> {
+    ) -> CallResult<crate::rotation::manager::PaymentCandidateHandle> {
         use crate::rotation::store::HealthTrigger;
-        let Some(reason) = error.downcast_ref::<WalletSignerFailure>() else {
+        let error::Cause::Signer(reason) = error.facts.cause else {
             return Err(error);
         };
-        if !signer_fallback {
+        if !method.can_retry_with_another_payer() {
             self.report_funding_outage(retry.rejected.clone(), HealthTrigger::DamagedSigner)
                 .await;
-            return Err(error);
+            return Err(if method.unrestricted {
+                error
+            } else {
+                error.private_handoff()
+            });
         }
         retry.attempted.push(failed_wallet.clone());
         let next = retry
@@ -931,15 +1010,194 @@ impl PaidClient {
     }
 }
 
+enum ChallengeOutcome {
+    Retry {
+        candidate: crate::rotation::manager::PaymentCandidateHandle,
+        paid_submission: bool,
+        extensions_omitted: bool,
+    },
+    Paid {
+        response: reqwest::Response,
+        extensions_omitted: bool,
+    },
+}
+
+struct ChallengeStage {
+    selected: Arc<crate::network::HttpTransport>,
+    transport: Arc<crate::network::HttpTransport>,
+    retry: reqwest::Request,
+    response: UnsignedResponse,
+    receipt: Option<crate::pricing::runtime::Receipt>,
+}
+
+struct ChallengePolicy<'a> {
+    method: MethodRetryPolicy,
+    unsigned_only: bool,
+    progress: &'a mut Attempt,
+    operation: Option<crate::pricing::runtime::OperationKey>,
+    observed_price: &'a mut Option<crate::output::ObservedPrice>,
+}
+
 impl PaidClient {
+    async fn handle_challenge(
+        &self,
+        stage: ChallengeStage,
+        cover: Option<&mut crate::cover::runtime::Call>,
+        attempt_capacity: &mut Vec<crate::network::DiscoveryPermit>,
+        retry_state: Option<&mut ManagedRetryState<'_>>,
+        candidate: Option<crate::rotation::manager::PaymentCandidateHandle>,
+        mut policy: ChallengePolicy<'_>,
+    ) -> CallResult<ChallengeOutcome> {
+        diagnostics::stage("challenge_preparation");
+        if policy.unsigned_only {
+            let facts = ResponseFacts::provider(stage.response.status());
+            crate::qualification::record_challenge(stage.response.headers())
+                .await
+                .context(facts)?;
+            tracing::warn!(
+                code = "qualification_payment_denied",
+                "unsigned qualification case refused HTTP 402; no payment signed or retried"
+            );
+            return Err(anyhow::anyhow!("qualification_payment_denied: unsigned-only mode; HTTP 402 received; no payment signed or retried").context(facts).into());
+        }
+        let challenge_facts = ResponseFacts::provider(stage.response.status());
+        let original_headers = stage.response.headers().clone();
+        let bounded = match stage.response {
+            UnsignedResponse::Streaming(response) => {
+                bound_challenge(response, self.max_response_bytes, self.x402_version).await
+            }
+            UnsignedResponse::Buffered { headers, bytes, .. } => {
+                challenge::bound_challenge_parts(headers, &bytes, self.x402_version)
+            }
+        };
+        crate::qualification::record_challenge(
+            bounded
+                .as_ref()
+                .map_or(&original_headers, |response| response.headers()),
+        )
+        .await
+        .context(challenge_facts)?;
+        let response = bounded.context(challenge_facts)?;
+        // The unsigned response is complete. The signed attempt gets its
+        // own permits; no acquisition slot spans retry/handoff delays.
+        attempt_capacity.clear();
+        *attempt_capacity = self
+            .acquire_attempt_capacity(&stage.transport)
+            .await
+            .context(challenge_facts)?;
+        let Some(pool) = self.authority.managed_pool() else {
+            let response = static_payment(
+                self.authority.static_payer(),
+                &stage.selected,
+                &stage.transport,
+                stage.retry,
+                response,
+                cover.as_deref(),
+                policy.progress,
+            )
+            .await?;
+            return Ok(ChallengeOutcome::Paid {
+                response,
+                extensions_omitted: false,
+            });
+        };
+        let retry_state = retry_state.expect("managed retry state");
+        let candidate = candidate.expect("managed candidate");
+        let failed_wallet = candidate.wallet.clone();
+        match pool
+            .pay_with_cover_observed(
+                &stage.transport.client,
+                candidate,
+                stage.retry,
+                response,
+                cover.as_deref(),
+                crate::rotation::manager::AdmissionObservation {
+                    observed_price: Some(&mut *policy.observed_price),
+                    progress: policy.progress,
+                    hint: policy.operation.take().zip(stage.receipt),
+                    promotion: Some((&stage.selected, &stage.transport)),
+                    through: retry_state.through,
+                    attempted: &retry_state.attempted,
+                },
+            )
+            .await
+        {
+            Ok(crate::rotation::manager::PaymentOutcome::Signed(paid, omitted, cost)) => {
+                if paid.status() == reqwest::StatusCode::PAYMENT_REQUIRED
+                    && insufficient_funds(paid.headers())
+                {
+                    let status = paid.status();
+                    let version = paid.version();
+                    // Structured headers classify this failure. Its
+                    // unused body must not delay or veto fallback.
+                    drop(paid);
+                    attempt_capacity.clear();
+                    if let Some(call) = cover {
+                        call.protocol(version);
+                        call.rejected_padding(status);
+                        call.response_headers();
+                        call.complete();
+                    }
+                    let next = self
+                        .fallback_after_insufficient_funds(
+                            retry_state,
+                            failed_wallet,
+                            status,
+                            cost,
+                            &policy,
+                        )
+                        .await?;
+                    return Ok(ChallengeOutcome::Retry {
+                        candidate: next,
+                        paid_submission: true,
+                        extensions_omitted: omitted,
+                    });
+                }
+                Ok(ChallengeOutcome::Paid {
+                    response: paid,
+                    extensions_omitted: omitted,
+                })
+            }
+            Ok(crate::rotation::manager::PaymentOutcome::Handoff(next)) => {
+                if !policy.method.unrestricted {
+                    return Err(CallFailure::refused(challenge_facts));
+                }
+                retry_state.attempted.push(failed_wallet);
+                Ok(ChallengeOutcome::Retry {
+                    candidate: next,
+                    paid_submission: false,
+                    extensions_omitted: false,
+                })
+            }
+            Err(error) => {
+                attempt_capacity.clear();
+                let next = self
+                    .fallback_after_damaged_signer(
+                        retry_state,
+                        failed_wallet,
+                        error.into(),
+                        policy.method,
+                        policy.observed_price.as_ref(),
+                        challenge_facts,
+                    )
+                    .await?;
+                Ok(ChallengeOutcome::Retry {
+                    candidate: next,
+                    paid_submission: false,
+                    extensions_omitted: false,
+                })
+            }
+        }
+    }
+
     async fn execute_response_owned(
         &self,
         request: reqwest::Request,
-        private: bool,
-        progress: &SubmissionProgress,
+        method: MethodRetryPolicy,
+        attempt: &mut Attempt,
         operation: Option<crate::pricing::runtime::OperationKey>,
         observed_price: &mut Option<crate::output::ObservedPrice>,
-    ) -> Result<(
+    ) -> CallResult<(
         crate::output::HttpOutput,
         Option<(
             Arc<crate::network::HttpTransport>,
@@ -952,21 +1210,15 @@ impl PaidClient {
         if let Err(error) = self.require_available() {
             self.report_funding_outage(Vec::new(), HealthTrigger::Exhausted)
                 .await;
-            return Err(error);
+            return Err(error.into());
         }
-        // Pin static signer before any I/O; replacement affects only later calls.
-        let payer = self
-            .payer
-            .as_ref()
-            .map(|p| p.read().expect("payer lock poisoned").clone());
-        let unsigned_only = self.unsigned_only || crate::qualification::unsigned_case();
-        let through = match &self.managed {
+        let unsigned_only = self.authority.is_unsigned() || crate::qualification::unsigned_case();
+        let managed = self.authority.managed_pool();
+        let through = match managed {
             Some(pool) if !unsigned_only => pool.inventory_boundary().await?,
             _ => 0,
         };
-        let mut retry_state = self
-            .managed
-            .as_ref()
+        let mut retry_state = managed
             .filter(|_| !unsigned_only)
             .map(|pool| ManagedRetryState {
                 pool,
@@ -977,9 +1229,7 @@ impl PaidClient {
         let mut paid_submission = false;
         let mut extensions_omitted = false;
         // Each new payer must get its own challenge on its own transport.
-        let signer_fallback =
-            !private && matches!(request.method().as_str(), "GET" | "HEAD" | "POST");
-        let mut candidate = match &self.managed {
+        let mut candidate = match managed {
             Some(pool) if !unsigned_only => {
                 let candidate = pool
                     .next_candidate(
@@ -994,8 +1244,10 @@ impl PaidClient {
                 let Some(candidate) = candidate else {
                     self.report_funding_outage(Vec::new(), HealthTrigger::Exhausted)
                         .await;
-                    return Err(crate::rotation::error::AdmissionError::WalletNotReady(
-                        "no eligible payment identity",
+                    return Err(anyhow::Error::new(
+                        crate::rotation::error::AdmissionError::WalletNotReady(
+                            "no eligible payment identity",
+                        ),
                     )
                     .into());
                 };
@@ -1003,15 +1255,12 @@ impl PaidClient {
             }
             _ => None,
         };
+        let mut destination_rejected = false;
         let (response, mut cover, unsigned_promotion, _attempt_capacity) = loop {
+            attempt.phase = Phase::Unsigned;
+            let progress = &attempt.progress;
             let stage = self
-                .unsigned_stage(
-                    &request,
-                    private,
-                    unsigned_only,
-                    candidate.as_ref(),
-                    payer.as_deref(),
-                )
+                .unsigned_stage(&request, method, unsigned_only, candidate.as_ref())
                 .await;
             let UnsignedStage {
                 selected,
@@ -1024,177 +1273,81 @@ impl PaidClient {
             } = match stage {
                 Ok(stage) => stage,
                 Err(failure) => {
-                    if private {
-                        return Err(failure.error);
+                    if !method.unrestricted {
+                        return Err(failure.error.into());
                     }
                     return self
-                        .relay_after_unsigned_failure(
-                            failure,
-                            &request,
-                            payer.as_ref(),
-                            progress,
-                            unsigned_only,
-                        )
+                        .relay_after_unsigned_failure(failure, &request, progress, unsigned_only)
                         .await
-                        .map(|(output, facts)| (output, None, facts));
+                        .map(|(output, facts)| (output, None, facts))
+                        .map_err(Into::into);
                 }
             };
+            match self.relay_for_response(&request, method, unsigned_only, progress, &response) {
+                Ok(Some(plan)) => {
+                    let delay =
+                        crate::network::parse_retry_after(response.status(), response.headers())
+                            .map(crate::network::RetryAfter::after);
+                    drop((response, cover, attempt_capacity));
+                    return plan
+                        .acquire(progress, &self.attempt_capacity, delay)
+                        .await
+                        .map(|(output, facts)| (output, None, facts))
+                        .map_err(Into::into);
+                }
+                Err(error) => {
+                    destination_rejected = crate::discovery_relay::api::rejects_destination(&error)
+                }
+                Ok(None) => {}
+            }
             let mut stage_paid = false;
             if response.status() == reqwest::StatusCode::PAYMENT_REQUIRED {
-                diagnostics::stage("challenge_preparation");
-                if unsigned_only {
-                    let facts = ResponseFacts::provider(response.status());
-                    crate::qualification::record_challenge(response.headers())
-                        .await
-                        .context(facts)?;
-                    tracing::warn!(
-                        code = "qualification_payment_denied",
-                        "unsigned qualification case refused HTTP 402; no payment signed or retried"
-                    );
-                    return Err(anyhow::anyhow!("qualification_payment_denied: unsigned-only mode; HTTP 402 received; no payment signed or retried").context(facts));
-                }
-                let challenge_facts = ResponseFacts::provider(response.status());
-                let original_headers = response.headers().clone();
-                let bounded =
-                    bound_challenge(response, self.max_response_bytes, self.x402_version).await;
-                crate::qualification::record_challenge(
-                    bounded
-                        .as_ref()
-                        .map_or(&original_headers, |response| response.headers()),
-                )
-                .await
-                .context(challenge_facts)?;
-                response = bounded.context(challenge_facts)?;
-                // The unsigned response is complete. The signed attempt gets its
-                // own permits; no acquisition slot spans retry/handoff delays.
-                attempt_capacity.clear();
-                attempt_capacity = self
-                    .acquire_attempt_capacity(&transport)
-                    .await
-                    .context(challenge_facts)?;
-                if let Some(pool) = &self.managed {
-                    match pool
-                        .pay_with_cover_observed(
-                            &transport.client,
-                            candidate.clone().expect("managed candidate"),
+                match self
+                    .handle_challenge(
+                        ChallengeStage {
+                            selected: selected.clone(),
+                            transport: transport.clone(),
                             retry,
                             response,
-                            cover.as_ref(),
-                            crate::rotation::manager::AdmissionObservation {
-                                observed_price: Some(&mut *observed_price),
-                                progress,
-                                hint: operation.clone().zip(receipt),
-                                promotion: Some((&selected, &transport)),
-                                through,
-                                attempted: &retry_state
-                                    .as_ref()
-                                    .expect("managed retry state")
-                                    .attempted,
-                            },
-                        )
-                        .await
-                    {
-                        Ok((paid, omitted, cost)) => {
-                            extensions_omitted |= omitted;
-                            paid_submission = true;
-                            stage_paid = true;
-                            if paid.status() == reqwest::StatusCode::PAYMENT_REQUIRED
-                                && insufficient_funds(paid.headers())
-                            {
-                                let status = paid.status();
-                                let version = paid.version();
-                                // Structured headers classify this failure. Its
-                                // unused body must not delay or veto fallback.
-                                drop(paid);
-                                attempt_capacity.clear();
-                                if let Some(call) = &mut cover {
-                                    call.protocol(version);
-                                    call.rejected_padding(status);
-                                    call.response_headers();
-                                    call.complete();
-                                }
-                                let failed = candidate
-                                    .as_ref()
-                                    .expect("managed candidate")
-                                    .wallet
-                                    .clone();
-                                candidate = Some(
-                                    self.fallback_after_insufficient_funds(
-                                        retry_state.as_mut().expect("managed retry state"),
-                                        failed,
-                                        status,
-                                        cost,
-                                        private,
-                                    )
-                                    .await?,
-                                );
-                                continue;
-                            }
-                            response = paid;
-                        }
-                        Err(error) if error.is::<crate::rotation::manager::PayerHandoff>() => {
-                            ensure!(
-                                !private,
-                                anyhow::Error::new(PrivatePayerHandoff).context(challenge_facts)
-                            );
-                            retry_state
-                                .as_mut()
-                                .expect("managed retry state")
-                                .attempted
-                                .push(
-                                    candidate
-                                        .as_ref()
-                                        .expect("managed candidate")
-                                        .wallet
-                                        .clone(),
-                                );
-                            candidate = Some(
-                                error
-                                    .downcast_ref::<crate::rotation::manager::PayerHandoff>()
-                                    .expect("typed handoff")
-                                    .0
-                                    .clone(),
-                            );
-                            continue;
-                        }
-                        Err(error) => {
-                            attempt_capacity.clear();
-                            let failed_wallet = candidate
-                                .as_ref()
-                                .expect("managed candidate")
-                                .wallet
-                                .clone();
-                            candidate = Some(
-                                self.fallback_after_damaged_signer(
-                                    retry_state.as_mut().expect("managed retry state"),
-                                    failed_wallet,
-                                    error,
-                                    signer_fallback,
-                                    observed_price.as_ref(),
-                                    challenge_facts,
-                                )
-                                .await?,
-                            );
-                            continue;
-                        }
-                    }
-                } else {
-                    response = static_payment(
-                        payer.as_deref(),
-                        &selected,
-                        &transport,
-                        retry,
-                        response,
-                        cover.as_ref(),
-                        progress,
+                            receipt,
+                        },
+                        cover.as_mut(),
+                        &mut attempt_capacity,
+                        retry_state.as_mut(),
+                        candidate.clone(),
+                        ChallengePolicy {
+                            method,
+                            unsigned_only,
+                            progress: attempt,
+                            operation: operation.clone(),
+                            observed_price,
+                        },
                     )
-                    .await?;
-                    paid_submission = true;
-                    stage_paid = true;
+                    .await?
+                {
+                    ChallengeOutcome::Retry {
+                        candidate: next,
+                        paid_submission: paid,
+                        extensions_omitted: omitted,
+                    } => {
+                        paid_submission |= paid;
+                        extensions_omitted |= omitted;
+                        candidate = Some(next);
+                        continue;
+                    }
+                    ChallengeOutcome::Paid {
+                        response: paid,
+                        extensions_omitted: omitted,
+                    } => {
+                        extensions_omitted |= omitted;
+                        paid_submission = true;
+                        stage_paid = true;
+                        response = UnsignedResponse::Streaming(paid);
+                    }
                 }
             }
-            crate::network::log_http(&response, "payment_result");
-            diagnostics::response(&response);
+            crate::network::log_http_version(response.version(), "payment_result");
+            diagnostics::response_parts(response.status(), response.headers());
             if let Some(c) = &cover {
                 c.protocol(response.version());
                 c.rejected_padding(response.status());
@@ -1203,7 +1356,7 @@ impl PaidClient {
                 call.response_headers();
             }
             if stage_paid {
-                self.check_response_completeness(&response)
+                self.check_response_completeness(response.status(), response.headers())
                     .context(ResponseFacts::provider(response.status()))?;
             }
             break (
@@ -1216,7 +1369,8 @@ impl PaidClient {
         diagnostics::stage("response_body");
         let status = response.status();
         let facts = ResponseFacts {
-            unsigned_target: unsigned_promotion.is_some(),
+            unsigned_target: !self.relay_call && unsigned_promotion.is_some(),
+            destination_rejected,
             ..ResponseFacts::provider(status)
         };
         let result = self
@@ -1229,6 +1383,7 @@ impl PaidClient {
             .map_err(|error| {
                 let facts = ResponseFacts {
                     unsigned_target: facts.unsigned_target,
+                    destination_rejected,
                     ..ResponseFacts::from_error(&error).unwrap_or(facts)
                 };
                 error.context(facts)
@@ -1239,11 +1394,31 @@ impl PaidClient {
             call.complete();
         }
         let result = result.map(|output| (output, unsigned_promotion, Some(facts)));
-        if extensions_omitted {
+        (if extensions_omitted {
             result.context(crate::rotation::manager::OMITTED_EXTENSIONS)
         } else {
             result
+        })
+        .map_err(Into::into)
+    }
+
+    fn relay_for_response(
+        &self,
+        request: &reqwest::Request,
+        method: MethodRetryPolicy,
+        unsigned_only: bool,
+        progress: &SubmissionProgress,
+        response: &UnsignedResponse,
+    ) -> Result<Option<crate::discovery_relay::api::PreparedApi>> {
+        if method.can_retry_with_another_payer()
+            && !self.relay_call
+            && !unsigned_only
+            && !progress.possible()
+            && crate::network::acquisition::blocking_status(response.status().as_u16())
+        {
+            return crate::discovery_relay::api::prepare(self, request);
         }
+        Ok(None)
     }
 
     /// A failed unsigned phase can hand off without entering target signing.
@@ -1252,7 +1427,6 @@ impl PaidClient {
         &self,
         failure: crate::network::acquisition::Failure,
         request: &reqwest::Request,
-        payer: Option<&Arc<Payer>>,
         progress: &SubmissionProgress,
         unsigned_only: bool,
     ) -> Result<(crate::output::HttpOutput, Option<ResponseFacts>)> {
@@ -1261,15 +1435,17 @@ impl PaidClient {
         }
         // An earlier signed wallet remains chargeable, even on a later wallet's
         // unsigned failure. Qualification's unsigned-only mode grants no fee.
-        if unsigned_only || progress.possible() {
+        // A transport failure while reading the final origin challenge does
+        // not authorize a relay fee, even after unsigned Tor retries.
+        if unsigned_only
+            || progress.possible()
+            || ResponseFacts::from_error(&failure.error)
+                .is_some_and(|facts| facts.provider == Some(reqwest::StatusCode::PAYMENT_REQUIRED))
+        {
             return Err(failure.error);
         }
-        let mut relay_client = self.clone();
-        if let Some(payer) = payer {
-            relay_client.payer = Some(Arc::new(RwLock::new(payer.clone())));
-        }
         crate::discovery_relay::api::fallback(
-            &relay_client,
+            self,
             request,
             failure,
             progress,
@@ -1281,18 +1457,17 @@ impl PaidClient {
     async fn unsigned_stage(
         &self,
         request: &reqwest::Request,
-        private: bool,
+        method: MethodRetryPolicy,
         unsigned_only: bool,
         candidate: Option<&crate::rotation::manager::PaymentCandidateHandle>,
-        payer: Option<&Payer>,
     ) -> std::result::Result<UnsignedStage, crate::network::acquisition::Failure> {
-        use crate::network::acquisition::{self, Failure, FallbackPolicy};
+        use crate::network::acquisition::{self, Failure};
         let identity = if unsigned_only {
             crate::network::IsolationId::discovery(request.url().as_str())
         } else {
             let address = candidate
                 .map(|c| c.address.as_str())
-                .or_else(|| payer.map(|p| p.address.as_str()))
+                .or_else(|| self.authority.static_payer().map(|p| p.address.as_str()))
                 .context("network_identity_missing: payer")
                 .map_err(Failure::local)?;
             crate::network::IsolationId::evm(address)
@@ -1301,23 +1476,19 @@ impl PaidClient {
         let factory = crate::network::global();
         diagnostics::stage("transport_selection");
         let selected = factory
-            .http_transport(
+            .http_participating(
                 &identity,
                 request.url().as_str(),
                 self.timeout,
                 self.public_only,
                 self.transport,
-                self.selection,
             )
             .map_err(Failure::local)?;
-        let participating_tor = self.selection == crate::network::SelectionPolicy::Participating
-            && factory.policy.mode == crate::network::Mode::Tor;
+        let participating_tor = factory.policy.mode == crate::network::Mode::Tor;
         // Manual writes can act without a payment gate. Only their TLS setup
         // failures retain ordinary recovery; never retry their status/body.
-        let response_replay = matches!(request.method().as_str(), "GET" | "HEAD")
-            || (!private && request.method() == reqwest::Method::POST);
-        let runtime_relay = !private && response_replay && self.request_relay().is_some();
-        let common_transport = self.relay_call || response_replay;
+        let runtime_relay = method.can_retry_with_another_payer() && self.request_relay().is_some();
+        let common_transport = self.relay_call || method.unsigned_replay;
         let collect_unsigned = (runtime_relay || (participating_tor && common_transport))
             .then_some((self.max_response_bytes, unsigned_only));
         let acquired = acquisition::run(
@@ -1341,35 +1512,16 @@ impl PaidClient {
                 let (response, retry, receipt) =
                     unsigned_response(&transport, request, cover.as_mut(), self, collect_unsigned)
                         .await
-                        .map_err(|error| {
-                            // TLS can fail after a write executes, even before response
-                            // headers arrive. Only connection setup proves this attempt
-                            // could not have delivered the request.
-                            let ordinary_retry =
-                                error.downcast_ref::<reqwest::Error>().is_some_and(|error| {
-                                    error.is_connect() && crate::network::tls_failure(error)
-                                });
-                            let mut failure = if error.is::<IncompleteResponse>() {
-                                Failure::validation(error)
-                            } else {
-                                Failure::body(error)
-                            };
-                            if !common_transport {
-                                failure.retry &= ordinary_retry;
-                                failure.fallback = false;
-                            }
-                            failure
-                        })?;
-                diagnostics::response(&response);
+                        .map_err(|error| error::unsigned_failure(error, common_transport))?;
                 let status = response.status();
                 let relay_rejected = self.relay_call
                     && !status.is_success()
                     && status != reqwest::StatusCode::PAYMENT_REQUIRED;
                 if relay_rejected
                     || (participating_tor
-                        && response_replay
+                        && method.unsigned_replay
+                        && (attempt < max_attempts || !runtime_relay)
                         && crate::network::eligible_retry_status(status))
-                    || (runtime_relay && acquisition::blocking_status(status.as_u16()))
                 {
                     let error = HttpFailure {
                         status,
@@ -1381,16 +1533,14 @@ impl PaidClient {
                         }
                         .into(),
                     };
-                    let failure = Failure::status(
-                        error.into(),
-                        status,
-                        response.headers(),
-                        if self.relay_call {
-                            FallbackPolicy::RemoteFailures
-                        } else {
-                            FallbackPolicy::BlockingFailures
-                        },
-                    );
+                    let facts = ResponseFacts {
+                        unsigned_target: !self.relay_call,
+                        ..ResponseFacts::provider(status)
+                    };
+                    let mut failure =
+                        Failure::status(facts.attach(error.into()), status, response.headers());
+                    // A service rejection can advance the configured relay list.
+                    failure.fallback |= relay_rejected;
                     drop(response);
                     drop(cover);
                     drop(attempt_capacity);
@@ -1453,22 +1603,22 @@ impl PaidClient {
 
     async fn response_output(
         &self,
-        response: reqwest::Response,
+        response: UnsignedResponse,
         paid_submission: bool,
         head: bool,
     ) -> Result<crate::output::HttpOutput> {
-        diagnostics::response(&response);
+        diagnostics::response_parts(response.status(), response.headers());
         let status = response.status();
         let mime_type = response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .map(|v| v.split(';').next().unwrap().trim().to_ascii_lowercase());
-        let detail = response
-            .headers()
-            .get("payment-required")
-            .and_then(|h| STANDARD.decode(h.as_bytes()).ok())
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        let mut challenges = response.headers().get_all("payment-required").iter();
+        let detail = challenges
+            .next()
+            .filter(|_| challenges.next().is_none())
+            .and_then(|h| challenge::decode_header(h.as_bytes()).ok().map(|c| c.view))
             .and_then(|v| v.get("error").cloned());
         let facts = ResponseFacts {
             insufficient_funds: status == reqwest::StatusCode::PAYMENT_REQUIRED
@@ -1478,10 +1628,13 @@ impl PaidClient {
         let payment_error = (!status.is_success())
             .then(|| diagnostics::payment_response_error(response.headers()))
             .flatten();
-        let bytes = crate::limits::read(response, self.max_response_bytes, "API response", "max_response_bytes")
-            .await.map_err(|error| if paid_submission {
+        let bytes = response
+            .into_bytes(self.max_response_bytes, "API response", "max_response_bytes")
+            .await
+            .map_err(|error| if paid_submission {
                 error.context("API response unavailable; a payment may already have settled. Do not automatically retry a paid request")
-            } else { error }).context(facts)?;
+            } else { error })
+            .context(facts)?;
         if !status.is_success() {
             let body = String::from_utf8_lossy(&bytes);
             let mut detail = format!("{} {body}", detail.unwrap_or(Value::Null));
@@ -1512,6 +1665,51 @@ impl PaidClient {
     }
 }
 
+enum UnsignedResponse {
+    Streaming(reqwest::Response),
+    Buffered {
+        status: reqwest::StatusCode,
+        version: reqwest::Version,
+        headers: reqwest::header::HeaderMap,
+        bytes: Vec<u8>,
+    },
+}
+
+impl UnsignedResponse {
+    fn status(&self) -> reqwest::StatusCode {
+        match self {
+            Self::Streaming(response) => response.status(),
+            Self::Buffered { status, .. } => *status,
+        }
+    }
+
+    fn version(&self) -> reqwest::Version {
+        match self {
+            Self::Streaming(response) => response.version(),
+            Self::Buffered { version, .. } => *version,
+        }
+    }
+
+    fn headers(&self) -> &reqwest::header::HeaderMap {
+        match self {
+            Self::Streaming(response) => response.headers(),
+            Self::Buffered { headers, .. } => headers,
+        }
+    }
+
+    async fn into_bytes(
+        self,
+        limit: usize,
+        kind: &'static str,
+        setting: &'static str,
+    ) -> Result<Vec<u8>> {
+        match self {
+            Self::Streaming(response) => crate::limits::read(response, limit, kind, setting).await,
+            Self::Buffered { bytes, .. } => Ok(bytes),
+        }
+    }
+}
+
 // Capture receipt time before challenge handling, and release unsigned padding
 // before recording response protocol observations.
 async fn unsigned_response(
@@ -1521,7 +1719,7 @@ async fn unsigned_response(
     client: &PaidClient,
     collect_unsigned: Option<(usize, bool)>,
 ) -> Result<(
-    reqwest::Response,
+    UnsignedResponse,
     reqwest::Request,
     Option<crate::pricing::runtime::Receipt>,
 )> {
@@ -1547,9 +1745,9 @@ async fn unsigned_response(
         c.rejected_padding(response.status());
     }
     crate::network::log_http(&response, "payment_challenge");
+    diagnostics::response(&response);
     client
-        .check_response_completeness(&response)
-        .inspect_err(|_| diagnostics::response(&response))
+        .check_response_completeness(response.status(), response.headers())
         .context(ResponseFacts::provider(response.status()))?;
     // Collect successful unsigned bodies inside the same finite attempt sequence. A body
     // failure cannot restart payer selection or enter the signed dispatch path.
@@ -1563,17 +1761,25 @@ async fn unsigned_response(
         {
             c.response_headers();
         }
-        let mut buffered = axum::http::Response::builder()
-            .status(response.status())
-            .version(response.version());
-        *buffered.headers_mut().expect("valid status") = response.headers().clone();
         let status = response.status();
-        let bytes = crate::limits::read(response, limit, "API response", "max_response_bytes")
+        let version = response.version();
+        let headers = response.headers().clone();
+        let kind = if status == reqwest::StatusCode::PAYMENT_REQUIRED {
+            "payment challenge body"
+        } else {
+            "API response"
+        };
+        let bytes = crate::limits::read(response, limit, kind, "max_response_bytes")
             .await
             .context(ResponseFacts::provider(status))?;
-        buffered.body(bytes)?.into()
+        UnsignedResponse::Buffered {
+            status,
+            version,
+            headers,
+            bytes,
+        }
     } else {
-        response
+        UnsignedResponse::Streaming(response)
     };
     Ok((response, retry, receipt))
 }
@@ -1581,7 +1787,7 @@ async fn unsigned_response(
 struct UnsignedStage {
     selected: Arc<crate::network::HttpTransport>,
     transport: Arc<crate::network::HttpTransport>,
-    response: reqwest::Response,
+    response: UnsignedResponse,
     retry: reqwest::Request,
     receipt: Option<crate::pricing::runtime::Receipt>,
     cover: Option<crate::cover::runtime::Call>,
@@ -1593,21 +1799,16 @@ async fn static_payment(
     selected: &Arc<crate::network::HttpTransport>,
     transport: &Arc<crate::network::HttpTransport>,
     retry: reqwest::Request,
-    mut response: reqwest::Response,
+    response: ParsedChallenge,
     cover: Option<&crate::cover::runtime::Call>,
-    progress: &SubmissionProgress,
+    progress: &mut Attempt,
 ) -> Result<reqwest::Response> {
     diagnostics::stage("challenge_preparation");
-    let facts = ResponseFacts::provider(response.status());
-    sanitize_challenge(&mut response).context(facts)?;
-    // Selection (asset/network/cap) happens inside the SDK before signing.
-    diagnostics::stage("signing");
+    let facts = ResponseFacts::provider(reqwest::StatusCode::PAYMENT_REQUIRED);
     let headers = payer
         .expect("static payer")
-        .client
-        .make_payment_headers(response)
+        .payment_headers(response)
         .await
-        .context("x402 challenge rejected or signing failed")
         .context(facts)?;
     crate::network::global().promote_http(selected, transport);
     let mut retry = retry;
@@ -1694,33 +1895,6 @@ fn reserve_runtime_headers(request: &mut reqwest::Request, padding: Option<&str>
         .map_err(crate::catalog::headers::capacity_error)
 }
 
-fn sanitize_challenge(response: &mut reqwest::Response) -> Result<()> {
-    if let Some(header) = response.headers().get("payment-required") {
-        let mut challenge: Value = serde_json::from_slice(&STANDARD.decode(header.as_bytes())?)?;
-        if let Some(desc) = challenge.pointer_mut("/resource/description")
-            && let Some(text) = desc.as_str()
-        {
-            if text.chars().count() > 500 {
-                tracing::debug!(
-                    limit_chars = 500,
-                    "x402 challenge description truncated for facilitator protocol compatibility"
-                );
-            }
-            *desc = Value::String(text.chars().take(500).collect());
-        }
-        let encoded = serde_json::to_vec(&challenge)?;
-        response
-            .headers_mut()
-            .insert("payment-required", STANDARD.encode(&encoded).parse()?);
-        if challenge["x402Version"] == 1 {
-            let mut envelope = axum::http::Response::builder().status(response.status());
-            *envelope.headers_mut().expect("valid status") = response.headers().clone();
-            *response = envelope.body(encoded)?.into();
-        }
-    }
-    Ok(())
-}
-
 /// Structured forms emitted by the pinned x402 HTTP resource server. Call only
 /// after this payer's signed dispatch; an unsigned challenge never earns retry.
 fn insufficient_funds(headers: &reqwest::header::HeaderMap) -> bool {
@@ -1736,9 +1910,7 @@ fn insufficient_funds(headers: &reqwest::header::HeaderMap) -> bool {
     {
         return false;
     }
-    let decoded = |name: &str| -> Option<serde_json::Value> {
-        serde_json::from_slice(&STANDARD.decode(headers.get(name)?.as_bytes()).ok()?).ok()
-    };
+    let decoded = |name: &str| decode_receipt_header(headers.get(name)?.as_bytes());
     // A receipt describes settlement of this signed attempt. A simultaneous
     // challenge cannot override success, another failure or an unreadable receipt.
     if let Some(name) = receipts
@@ -1757,11 +1929,15 @@ fn insufficient_funds(headers: &reqwest::header::HeaderMap) -> bool {
                 && v["transaction"].is_string()
         });
     }
-    decoded("payment-required").is_some_and(|v| {
-        (v["x402Version"] == 1 || v["x402Version"] == 2)
-            && v["error"] == "insufficient_funds"
-            && v["accepts"].is_array()
-    })
+    headers
+        .get("payment-required")
+        .and_then(|h| challenge::decode_header(h.as_bytes()).ok())
+        .is_some_and(|c| {
+            let v = c.view;
+            (v["x402Version"] == 1 || v["x402Version"] == 2)
+                && v["error"] == "insufficient_funds"
+                && v["accepts"].is_array()
+        })
 }
 
 #[cfg(test)]

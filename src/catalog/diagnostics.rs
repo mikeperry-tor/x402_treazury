@@ -1,6 +1,43 @@
 //! Only fixed, authored explanations and numeric HTTP status may enter logs.
 use super::LoadStage;
 
+pub(crate) fn tool_pattern_label(value: &str) -> Option<&str> {
+    (!value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'*' | b'?')))
+    .then_some(value)
+}
+
+pub(crate) fn tool_label(value: &str) -> &str {
+    tool_pattern_label(value).unwrap_or("[redacted]")
+}
+
+pub(crate) fn conflict_labels(names: &[String]) -> Vec<&str> {
+    names.iter().map(|name| tool_label(name)).collect()
+}
+
+pub(super) fn path_label(path: &str) -> &str {
+    if path.starts_with('/')
+        && !path.starts_with("//")
+        && !path.contains(['?', '#', ':', '@', '\\'])
+        && !path.chars().any(char::is_control)
+    {
+        path
+    } else {
+        "[redacted]"
+    }
+}
+
+pub(crate) fn method_label(method: &str) -> &str {
+    match method {
+        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS" | "TRACE" | "CONNECT" => {
+            method
+        }
+        _ => "[redacted]",
+    }
+}
+
 pub(super) fn report_omissions(issues: &[super::OperationIssue]) {
     if issues.is_empty() {
         return;
@@ -36,119 +73,136 @@ impl std::fmt::Display for Problem {
 }
 impl std::error::Error for Problem {}
 
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Failure {
     pub stage: &'static str,
     pub reason: &'static str,
     pub http_status: Option<u16>,
-    retained_code: Option<&'static str>,
+    code: &'static str,
 }
+fn stage_failure(stage: &str) -> (&'static str, &'static str) {
+    match stage {
+        "local_read" => (
+            "local_read_failed",
+            "Could not read the catalog file; check that it exists and is readable",
+        ),
+        "parse" => ("invalid_json", "The catalog document is not valid JSON"),
+        "configuration" => (
+            "configuration_failed",
+            "Could not prepare the catalog configuration; check provider settings and the API base URL",
+        ),
+        "generation" => (
+            "generation_failed",
+            "Could not create tools from the catalog; check its API schemas and provider filters",
+        ),
+        "selection" => (
+            "selection_failed",
+            "The catalog could not be used by the configured listeners; check tool selectors, reserved names and cover settings",
+        ),
+        "publication" => (
+            "publication_failed",
+            "Could not publish the catalog tools; the previous tool inventory is still available to ready endpoints",
+        ),
+        "body" => (
+            "body_failed",
+            "Could not read the complete catalog response",
+        ),
+        _ => (
+            "acquisition_failed",
+            "Could not obtain the catalog document; check network and discovery settings",
+        ),
+    }
+}
+
+fn transport_failure(transport: &str) -> (&'static str, &'static str) {
+    match transport {
+        "tls_failure" => (
+            "tls_failure",
+            "Could not establish a secure connection to the catalog server",
+        ),
+        "connection_timeout" => (
+            "connection_timeout",
+            "The connection to the catalog server timed out",
+        ),
+        "read_inactivity" => (
+            "response_inactivity",
+            "The catalog server stopped sending data before the response was complete",
+        ),
+        "connection" => (
+            "connection_failed",
+            "Could not connect to the catalog server or configured proxy",
+        ),
+        _ => (
+            "request_failed",
+            "The catalog HTTP request failed before a complete response was received",
+        ),
+    }
+}
+
 impl Failure {
     /// Stable codes for machine consumers; authored prose remains display-only.
     pub fn code(&self) -> &'static str {
-        if let Some(code) = self.retained_code {
-            return code;
-        }
-        if self
-            .reason
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b == b'_')
-        {
-            return self.reason;
-        }
-        if self.http_status.is_some() {
-            return "http_status";
-        }
-        match self.reason {
-            "The catalog exceeds the configured download size limit; no partial catalog was accepted" => {
-                "download_limit"
-            }
-            "Selected API operations have unsupported input contracts; complete inspection requires resolving or explicitly excluding the reported operations" => {
-                "unsupported_operations"
-            }
-            "The server returned only part of the catalog; a complete document is required" => {
-                "incomplete_document"
-            }
-            "The connection to the catalog server timed out" => "connection_timeout",
-            "The catalog server stopped sending data before the response was complete" => {
-                "response_inactivity"
-            }
-            "Could not connect to the catalog server or configured proxy" => "connection_failed",
-            "The catalog HTTP request failed before a complete response was received" => {
-                "request_failed"
-            }
-            _ => match self.stage {
-                "local_read" => "local_read_failed",
-                "parse" => "invalid_json",
-                "configuration" => "configuration_failed",
-                "generation" => "generation_failed",
-                "selection" => "selection_failed",
-                "publication" => "publication_failed",
-                "body" => "body_failed",
-                _ => "acquisition_failed",
-            },
-        }
+        self.code
     }
     pub fn from_error(error: &anyhow::Error, fallback_stage: &'static str) -> Self {
         let stage = error
             .downcast_ref::<LoadStage>()
             .map(|stage| stage.label())
             .unwrap_or(fallback_stage);
-        let http = error.downcast_ref::<reqwest::Error>();
-        let relay = crate::discovery_relay::RelayFailure::retained(error);
-        let http_status =
-            crate::discovery_relay::document::SharedFailure::capture(error, "catalog_unavailable")
-                .status();
-        let reason = if let Some(problem) = error.downcast_ref::<Problem>() {
-            problem.0
-        } else if let Some(configuration) = error.downcast_ref::<super::ToolConfigurationError>() {
-            configuration.reason
-        } else if error.is::<crate::limits::DownloadLimit>() {
-            "The catalog exceeds the configured download size limit; no partial catalog was accepted"
-        } else if error.is::<super::IncompleteCatalog>() {
-            "Selected API operations have unsupported input contracts; complete inspection requires resolving or explicitly excluding the reported operations"
-        } else if error.is::<super::IncompleteRelayCatalog>() {
-            "The server returned only part of the catalog; a complete document is required"
-        } else if let Some(relay) = relay {
-            relay.explanation()
-        } else if http_status.is_some() {
-            "The catalog server returned an unsuccessful HTTP status"
-        } else if let Some(http) = http {
-            if http.is_timeout() && http.is_connect() {
-                "The connection to the catalog server timed out"
-            } else if http.is_timeout() {
-                "The catalog server stopped sending data before the response was complete"
-            } else if http.is_connect() {
-                "Could not connect to the catalog server or configured proxy"
-            } else {
-                "The catalog HTTP request failed before a complete response was received"
-            }
+        let captured =
+            crate::discovery_relay::document::SharedFailure::capture(error, "catalog_unavailable");
+        let exchange = captured.exchange;
+        let relay = exchange
+            .relay()
+            .or_else(|| crate::discovery_relay::RelayFailure::retained(error));
+        let http_status = captured.status();
+        let (default_code, default_reason) = stage_failure(stage);
+        let fallback_code = if http_status.is_some() {
+            "http_status"
         } else {
-            match stage {
-                "local_read" => {
-                    "Could not read the catalog file; check that it exists and is readable"
-                }
-                "parse" => "The catalog document is not valid JSON",
-                "configuration" => {
-                    "Could not prepare the catalog configuration; check provider settings and the API base URL"
-                }
-                "generation" => {
-                    "Could not create tools from the catalog; check its API schemas and provider filters"
-                }
-                "selection" => {
-                    "The catalog could not be used by the configured listeners; check tool selectors, reserved names and cover settings"
-                }
-                "publication" => {
-                    "Could not publish the catalog tools; the previous tool inventory is still available to ready endpoints"
-                }
-                "body" => "Could not read the complete catalog response",
-                _ => "Could not obtain the catalog document; check network and discovery settings",
-            }
+            default_code
+        };
+        let (code, reason) = if let Some(problem) = error.downcast_ref::<Problem>() {
+            let is_code = !problem.0.is_empty()
+                && problem
+                    .0
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b == b'_');
+            (if is_code { problem.0 } else { fallback_code }, problem.0)
+        } else if let Some(configuration) = error.downcast_ref::<super::ToolConfigurationError>() {
+            (fallback_code, configuration.reason)
+        } else if exchange.limit().is_some() {
+            (
+                "download_limit",
+                "The catalog exceeds the configured download size limit; no partial catalog was accepted",
+            )
+        } else if error.is::<super::IncompleteCatalog>() {
+            (
+                "unsupported_operations",
+                "Selected API operations have unsupported input contracts; complete inspection requires resolving or explicitly excluding the reported operations",
+            )
+        } else if exchange.incomplete().is_some() {
+            (
+                "incomplete_document",
+                "The server returned only part of the catalog; a complete document is required",
+            )
+        } else if let Some(relay) = relay {
+            (relay.kind(), relay.explanation())
+        } else if captured.rejection_status().is_some() {
+            (
+                "http_status",
+                "The catalog server returned an unsuccessful HTTP status",
+            )
+        } else if let Some(transport) = captured.transport() {
+            transport_failure(transport)
+        } else {
+            (fallback_code, default_reason)
         };
         Self {
             stage,
             reason,
             http_status,
-            retained_code: relay.map(|relay| relay.kind()),
+            code,
         }
     }
 }
@@ -383,7 +437,10 @@ mod incomplete_contract_tests {
         let failure = Failure::from_error(&operation, "generation");
         assert!(failure.reason.contains("unsupported input contracts"));
         assert!(!failure.reason.contains("private_path"));
-        let partial = anyhow::Error::new(super::super::IncompleteRelayCatalog);
+        let partial = anyhow::Error::new(crate::payment::IncompleteResponse::Catalog(206));
+        let diagnostic = Failure::from_error(&partial, "body");
+        assert_eq!(diagnostic.http_status, Some(206));
+        assert_eq!(diagnostic.code(), "incomplete_document");
         assert!(
             Failure::from_error(&partial, "body")
                 .reason

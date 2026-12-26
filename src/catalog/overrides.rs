@@ -1,5 +1,6 @@
 //! Apply optional configuration edits without changing the routed contract.
 use super::ToolSpec;
+use crate::catalog::diagnostics::tool_pattern_label;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -27,6 +28,14 @@ pub enum OverrideProblem {
 }
 
 impl OverrideIssue {
+    fn tool_label(&self) -> Option<&str> {
+        self.tool.as_deref().and_then(tool_pattern_label)
+    }
+
+    fn target_label(&self) -> Option<&str> {
+        self.target.as_deref().and_then(tool_pattern_label)
+    }
+
     pub(crate) fn discarded(&self) -> bool {
         self.problem != OverrideProblem::Ambiguous
     }
@@ -34,11 +43,11 @@ impl OverrideIssue {
 
 impl std::fmt::Display for OverrideIssue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if let Some(tool) = &self.tool {
+        if let Some(tool) = self.tool_label() {
             write!(f, "tool {tool} ")?;
         }
         write!(f, "override {}", self.field)?;
-        if let Some(target) = &self.target {
+        if let Some(target) = self.target_label() {
             write!(f, " {target:?}")?;
         }
         let reason = match self.problem {
@@ -50,9 +59,6 @@ impl std::fmt::Display for OverrideIssue {
             OverrideProblem::HelpTariff => "help has no operation tariff",
         };
         write!(f, " ({reason})")?;
-        if let Some(selected) = &self.selected {
-            write!(f, ", using {selected:?}")?;
-        }
         Ok(())
     }
 }
@@ -250,10 +256,10 @@ pub(crate) fn report_discarded(source: Option<&str>, prefix: &str, issues: &[Ove
     for issue in issues.iter().filter(|issue| issue.discarded()) {
         tracing::warn!(
             source,
-            prefix,
-            tool = issue.tool.as_deref(),
+            prefix = tool_pattern_label(prefix),
+            tool = issue.tool_label(),
             field = issue.field,
-            target = issue.target.as_deref(),
+            target = issue.target_label(),
             problem = ?issue.problem,
             "The catalog ignored an override ({issue})"
         );

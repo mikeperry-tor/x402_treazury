@@ -16,19 +16,36 @@ impl SubmissionProgress {
 /// Apply the acquisition's existing fee fact through final publication/output.
 pub(crate) fn with_payment_context<T>(possible: bool, result: Result<T>) -> Result<T> {
     result.map_err(|error| {
-        if possible && !error.is::<PossiblePayment>() {
-            error.context(PossiblePayment)
+        if possible {
+            with_submission(error)
         } else {
             error
         }
     })
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct PossiblePayment;
-impl std::fmt::Display for PossiblePayment {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("A payment may already have settled; an authorization may still charge or execute; do not automatically repeat this logical call")
+pub(crate) fn with_submission(error: anyhow::Error) -> anyhow::Error {
+    let mut exchange = super::error::ExchangeError::capture(&error);
+    exchange.may_have_charged = true;
+    error.context(exchange)
+}
+
+/// The current wallet starts unsigned even when a previous attempt may charge.
+pub(crate) struct Attempt {
+    pub progress: SubmissionProgress,
+    pub phase: super::error::Phase,
+}
+impl SubmissionProgress {
+    pub(crate) fn attempt(&self) -> Attempt {
+        Attempt {
+            progress: self.clone(),
+            phase: super::error::Phase::Unsigned,
+        }
     }
 }
-impl std::error::Error for PossiblePayment {}
+impl Attempt {
+    pub(crate) fn mark_possible(&mut self) {
+        self.phase = super::error::Phase::Signed;
+        self.progress.mark_possible();
+    }
+}

@@ -130,7 +130,7 @@ mod tests {
         let error = ObservedPrice::omit(error);
         assert!(ObservedPrice::from_error(&error).is_none());
         assert_eq!(error.to_string(), display);
-        assert!(error.is::<crate::payment::PossiblePayment>());
+        assert!(crate::payment::may_have_charged(&error));
         assert!(error.is::<std::io::Error>());
         let error = price.attach(error);
         assert_eq!(ObservedPrice::from_error(&error), Some(price));

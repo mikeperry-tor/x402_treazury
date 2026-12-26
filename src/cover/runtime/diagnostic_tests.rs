@@ -42,7 +42,7 @@ async fn deadline_cleanup_reports_actual_capability_without_warn_on_available_sh
                     None,
                     false,
                     HttpPolicy::default(),
-                    crate::network::SelectionPolicy::Legacy,
+                    crate::network::SelectionPolicy::Fixed,
                 )
                 .unwrap();
             let owner = Owner::from_transport(&transport);
@@ -138,7 +138,7 @@ async fn capacity_refusal_summaries_warn_without_reclassifying_normal_completion
             None,
             false,
             HttpPolicy::default(),
-            crate::network::SelectionPolicy::Legacy,
+            crate::network::SelectionPolicy::Fixed,
         )
         .unwrap();
     let mut config = crate::cover::tests::example_config();
@@ -248,7 +248,7 @@ async fn scheduler_and_cleanup_preserve_completed_facts_at_local_deadlines() {
                         None,
                         false,
                         HttpPolicy::default(),
-                        crate::network::SelectionPolicy::Legacy,
+                        crate::network::SelectionPolicy::Fixed,
                     )
                     .unwrap();
                 let owner = Owner::from_transport(&transport);

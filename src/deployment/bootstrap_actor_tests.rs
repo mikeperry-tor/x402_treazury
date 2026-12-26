@@ -136,7 +136,7 @@ async fn prepared_bootstrap_owner() -> (
     let waiting = quote(&second, instant);
     let original = first.clone();
     let original_quote = serde_json::to_vec(&accepted).unwrap();
-    let waiting_id = second.id.clone();
+    let waiting_job = second.clone();
     let waiting_quote = serde_json::to_vec(&waiting).unwrap();
     store
         .call(move |s| {
@@ -163,7 +163,7 @@ async fn prepared_bootstrap_owner() -> (
             )?;
             let attempt = s.request_broadcast(&original.operation_id, instant, 2_000_000, false)?;
             s.broadcast_result(&original.operation_id, attempt, false)?;
-            s.save_funding_quote(&waiting_id, &waiting_quote)?;
+            s.save_funding_quote(&waiting_job.id, &waiting_quote)?;
             Ok(())
         })
         .await
@@ -290,7 +290,9 @@ async fn occupied_treasury_sync_does_not_block_proven_funding_completion() {
     let reopened = crate::rotation::store::Store::open(
         &state,
         &key,
-        &crate::rotation::store::status(&state).unwrap().treasury_id,
+        &crate::rotation::store::status(&state)
+            .unwrap()
+            .treasury_id,
     )
     .unwrap();
     assert!(!reopened.operation_pending(&first.operation_id).unwrap());
@@ -455,7 +457,9 @@ async fn pending_bootstrap_completes_captured_credit_while_source_stays_owned() 
     let reopened = crate::rotation::store::Store::open(
         &state,
         &key,
-        &crate::rotation::store::status(&state).unwrap().treasury_id,
+        &crate::rotation::store::status(&state)
+            .unwrap()
+            .treasury_id,
     )
     .unwrap();
     assert!(reopened.operation_pending(&first.operation_id).unwrap());

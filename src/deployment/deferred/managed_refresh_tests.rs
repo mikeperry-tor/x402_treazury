@@ -72,7 +72,7 @@ async fn shared_refresh_preserves_bootstrap_work_and_follows_destination_rotatio
     };
     let bootstrap_manager = managed(bootstrap.clone());
     let destination_manager = managed(destination.clone());
-    let bootstrap_address = bootstrap_manager.candidate().await.unwrap().address;
+    let bootstrap_address = bootstrap_manager.documentation_address().await.unwrap();
     let client = PaidClient::managed(destination_manager.clone())
         .with_bootstrap(bootstrap_manager.clone())
         .with_metadata_payer(Arc::new(PaidClient::managed(bootstrap_manager.clone())));
@@ -301,7 +301,11 @@ async fn shared_refresh_preserves_bootstrap_work_and_follows_destination_rotatio
         .invoke_output(&Default::default())
         .await
         .unwrap();
-    let active = destination_manager.candidate().await.unwrap();
+    let active = destination_manager
+        .next_candidate(None, i64::MAX, &[])
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(
         signatures.lock().unwrap()[1]["payload"]["authorization"]["from"]
             .as_str()
@@ -327,7 +331,11 @@ async fn shared_refresh_preserves_bootstrap_work_and_follows_destination_rotatio
         .invoke_output(&Default::default())
         .await
         .unwrap();
-    let rotated = destination_manager.candidate().await.unwrap();
+    let rotated = destination_manager
+        .next_candidate(None, i64::MAX, &[])
+        .await
+        .unwrap()
+        .unwrap();
     assert_ne!(rotated.wallet, active.wallet);
     assert_eq!(
         signatures.lock().unwrap()[2]["payload"]["authorization"]["from"]

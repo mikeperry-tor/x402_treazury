@@ -159,7 +159,7 @@ fn candidate(run: &Path, provider: &Provider) -> Result<Option<Vec<u8>>> {
         "vendor-copy requires exactly one complete schema authority"
     );
     let raw = bytes(run, schemas[0])?;
-    let root: Value = serde_json::from_slice(&raw)?;
+    let root: Value = x402_treazury::config_io::parse_json(&raw)?;
     ensure!(
         root["paths"].is_object() && root["openapi"].is_string(),
         "complete OpenAPI document required"
@@ -174,8 +174,8 @@ fn candidate(run: &Path, provider: &Provider) -> Result<Option<Vec<u8>>> {
 }
 fn semantically_equal(left: &[u8], right: &[u8]) -> bool {
     match (
-        serde_json::from_slice::<Value>(left),
-        serde_json::from_slice::<Value>(right),
+        x402_treazury::config_io::parse_json::<Value>(left),
+        x402_treazury::config_io::parse_json::<Value>(right),
     ) {
         (Ok(left), Ok(right)) => left == right,
         _ => left == right,

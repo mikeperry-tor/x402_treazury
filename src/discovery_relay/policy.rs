@@ -94,7 +94,7 @@ impl Policy {
         for source in &self.sources {
             ensure!(
                 config.sources.contains_key(source),
-                "relay_fallback: unknown source {source}"
+                "relay_fallback: unknown source"
             );
         }
         Ok(())

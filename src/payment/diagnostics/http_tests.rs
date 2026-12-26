@@ -77,7 +77,7 @@ async fn observed_failures_explain_safe_causes_at_warn_without_replay_authority(
         ] {
             let response = axum::http::Response::builder().status(status).body(body).unwrap();
             stage("response_body");
-            let result = super::super::PaidClient::unsigned().response_output(response.into(), true, false).await;
+            let result = super::super::PaidClient::unsigned().response_output(super::super::UnsignedResponse::Streaming(response.into()), true, false).await;
             assert!(result.is_err());
             finish(&result, &progress, false);
         }
@@ -281,7 +281,7 @@ async fn private_payment_explanations_never_enter_logs_or_grant_replay() {
             let response = axum::http::Response::builder().status(402)
                 .header("payment-response", STANDARD.encode(json!({"success":false,"errorReason":reason,"errorMessage":"PRIVATE_EXPLANATION","payer":"PRIVATE_PAYER","transaction":"PRIVATE_TRANSACTION"}).to_string()))
                 .body("{}").unwrap();
-            let result = super::super::PaidClient::unsigned().response_output(response.into(), true, false).await;
+            let result = super::super::PaidClient::unsigned().response_output(super::super::UnsignedResponse::Streaming(response.into()), true, false).await;
             let result = super::super::with_payment_context(progress.possible(), result);
             let error = format!("{:#}", result.as_ref().unwrap_err());
             assert!(error.contains(reason));
@@ -293,7 +293,7 @@ async fn private_payment_explanations_never_enter_logs_or_grant_replay() {
         }
         let response = axum::http::Response::builder().status(503)
             .body(r#"{"status":"unavailable","reason":"inline-refresh-failed","charged":false,"endpointId":"PRIVATE_ENDPOINT"}"#).unwrap();
-        let result = super::super::PaidClient::unsigned().response_output(response.into(), true, false).await;
+        let result = super::super::PaidClient::unsigned().response_output(super::super::UnsignedResponse::Streaming(response.into()), true, false).await;
         finish(&result, &progress, false);
     }).with_subscriber(subscriber).await;
     let logs = std::fs::read_to_string(log.path()).unwrap();

@@ -94,7 +94,13 @@ impl std::fmt::Display for IncompleteCatalog {
             self.0.len()
         )?;
         for issue in &self.0 {
-            write!(f, "; {} {}: {}", issue.method, issue.path, issue.reason)?;
+            write!(
+                f,
+                "; {} {}: {}",
+                super::diagnostics::method_label(&issue.method),
+                super::diagnostics::path_label(&issue.path),
+                issue.reason
+            )?;
         }
         Ok(())
     }
@@ -419,6 +425,91 @@ pub(super) fn schema(root: &Value, node: &Value, budget: &mut expansion::Budget)
     )
 }
 
+fn projected_reference<'a>(
+    root: &'a Value,
+    node: &'a Value,
+    context: SchemaContext<'a>,
+    depth: usize,
+    budget: &mut expansion::Budget,
+    active: &mut BTreeSet<*const Value>,
+) -> Result<Value> {
+    let fields = node.as_object().ok_or(Unsupported::InputSchema)?;
+    let value = fields.get("$ref").ok_or(Unsupported::InputReference)?;
+    let annotations = reference_annotations(root, node, context);
+    if root["openapi"]
+        .as_str()
+        .is_none_or(|version| !version.starts_with("3.0"))
+        && fields.len() != 1
+        && annotations.is_none()
+    {
+        return Err(Unsupported::SchemaReferenceSiblings.into());
+    }
+    let reference = value.as_str().ok_or(Unsupported::InputReference)?;
+    budget.reference(reference, depth + 1)?;
+    let fragment = expansion::local_fragment(root, reference, context.resource_root)
+        .ok_or(Unsupported::InputReference)?;
+    let (target, target_context) = schema_target(root, context.resource_root, fragment)?;
+    let target_context = context.merge(target_context).enter(root, target);
+    if annotations.is_some() && !target_context.standard {
+        return Err(Unsupported::SchemaReferenceSiblings.into());
+    }
+    let target_depth = if let Some(annotations) = annotations {
+        let keys: Vec<_> = annotations
+            .keys()
+            .filter(|key| *key != "$ref")
+            .map(String::as_str)
+            .collect();
+        budget.generated_node(&["allOf"], depth)?;
+        budget.generated_node(&[], depth + 1)?;
+        budget.generated_node(&keys, depth + 2)?;
+        for (key, value) in annotations {
+            if key != "$ref" {
+                budget.copying_at(value, depth + 3)?;
+            }
+        }
+        depth + 2
+    } else {
+        depth + 1
+    };
+    let target = if std::ptr::eq(target_context.resource_root, root)
+        && target_context.standard
+        && unrestricted_json(target, reference, target_depth, budget)?
+    {
+        if let Some(description) = target.get("description") {
+            budget.generated_node(&["description"], target_depth)?;
+            budget.copying_at(description, target_depth + 1)?;
+            Value::Object(serde_json::Map::from_iter([(
+                "description".into(),
+                description.clone(),
+            )]))
+        } else {
+            budget.generated_node(&[], target_depth)?;
+            Value::Object(serde_json::Map::new())
+        }
+    } else {
+        let target_ptr = target as *const Value;
+        if !active.insert(target_ptr) {
+            return Err(Unsupported::InputReference.into());
+        }
+        let result = projected(root, target, target_context, target_depth, budget, active);
+        active.remove(&target_ptr);
+        result?
+    };
+    Ok(if let Some(annotations) = annotations {
+        let annotations: serde_json::Map<_, _> = annotations
+            .iter()
+            .filter(|(key, _)| *key != "$ref")
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        Value::Object(serde_json::Map::from_iter([(
+            "allOf".into(),
+            Value::Array(vec![target, Value::Object(annotations)]),
+        )]))
+    } else {
+        target
+    })
+}
+
 // Every descent charges its strictly increasing depth before looking up a ref or
 // constructing output. The shared depth bound also bounds this recursion, even
 // for long flat reference chains. Opaque copies are inspected before cloning.
@@ -435,80 +526,8 @@ fn projected<'a>(
         return Ok(node.clone());
     }
     let fields = node.as_object().ok_or(Unsupported::InputSchema)?;
-    if let Some(value) = fields.get("$ref") {
-        let annotations = reference_annotations(root, node, context);
-        if root["openapi"]
-            .as_str()
-            .is_none_or(|version| !version.starts_with("3.0"))
-            && fields.len() != 1
-            && annotations.is_none()
-        {
-            return Err(Unsupported::SchemaReferenceSiblings.into());
-        }
-        let reference = value.as_str().ok_or(Unsupported::InputReference)?;
-        budget.reference(reference, depth + 1)?;
-        let fragment = expansion::local_fragment(root, reference, context.resource_root)
-            .ok_or(Unsupported::InputReference)?;
-        let (target, target_context) = schema_target(root, context.resource_root, fragment)?;
-        let target_context = context.merge(target_context).enter(root, target);
-        if annotations.is_some() && !target_context.standard {
-            return Err(Unsupported::SchemaReferenceSiblings.into());
-        }
-        let target_depth = if let Some(annotations) = annotations {
-            let keys: Vec<_> = annotations
-                .keys()
-                .filter(|key| *key != "$ref")
-                .map(String::as_str)
-                .collect();
-            budget.generated_node(&["allOf"], depth)?;
-            budget.generated_node(&[], depth + 1)?;
-            budget.generated_node(&keys, depth + 2)?;
-            for (key, value) in annotations {
-                if key != "$ref" {
-                    budget.copying_at(value, depth + 3)?;
-                }
-            }
-            depth + 2
-        } else {
-            depth + 1
-        };
-        let target = if std::ptr::eq(target_context.resource_root, root)
-            && target_context.standard
-            && unrestricted_json(target, reference, target_depth, budget)?
-        {
-            if let Some(description) = target.get("description") {
-                budget.generated_node(&["description"], target_depth)?;
-                budget.copying_at(description, target_depth + 1)?;
-                Value::Object(serde_json::Map::from_iter([(
-                    "description".into(),
-                    description.clone(),
-                )]))
-            } else {
-                budget.generated_node(&[], target_depth)?;
-                Value::Object(serde_json::Map::new())
-            }
-        } else {
-            let target_ptr = target as *const Value;
-            if !active.insert(target_ptr) {
-                return Err(Unsupported::InputReference.into());
-            }
-            let result = projected(root, target, target_context, target_depth, budget, active);
-            active.remove(&target_ptr);
-            result?
-        };
-        return Ok(if let Some(annotations) = annotations {
-            let annotations: serde_json::Map<_, _> = annotations
-                .iter()
-                .filter(|(key, _)| *key != "$ref")
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect();
-            Value::Object(serde_json::Map::from_iter([(
-                "allOf".into(),
-                Value::Array(vec![target, Value::Object(annotations)]),
-            )]))
-        } else {
-            target
-        });
+    if fields.contains_key("$ref") {
+        return projected_reference(root, node, context, depth, budget, active);
     }
     // OpenAPI3.0 ref replacement above still ignores unused siblings.
     if fields.contains_key("$dynamicRef") || fields.contains_key("$recursiveRef") {

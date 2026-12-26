@@ -30,22 +30,31 @@ pub struct SendToolsRule {
 /// Origins are independent of wallet origins and never enter automatic identities.
 #[derive(Default, Serialize)]
 pub struct EffectiveBindings(pub BTreeMap<String, BTreeMap<String, Vec<String>>>);
-impl EffectiveBindings {
-    /// Project known edges even when unrelated declarations are invalid. Observation
-    /// uses this projection, while serving additionally validates declarations.
-    pub fn project(config: &MetaConfig) -> Self {
-        let mut edges: BTreeMap<_, BTreeMap<String, Vec<String>>> = config
-            .servers
-            .keys()
-            .map(|name| (name.clone(), BTreeMap::new()))
-            .collect();
-        for (name, listener) in &config.servers {
-            for (index, source) in listener.sources.iter().enumerate() {
-                if config
-                    .sources
-                    .get(source)
-                    .is_some_and(|s| s.send_tools.is_none())
-                {
+pub(crate) struct BindingInputs<'a> {
+    pub servers: BTreeMap<&'a String, &'a Vec<String>>,
+    pub sources: BTreeMap<&'a String, Option<&'a Vec<SendToolsRule>>>,
+}
+impl<'a> BindingInputs<'a> {
+    fn from_config(config: &'a MetaConfig) -> Self {
+        Self {
+            servers: config
+                .servers
+                .iter()
+                .map(|(name, server)| (name, &server.sources))
+                .collect(),
+            sources: config
+                .sources
+                .iter()
+                .map(|(name, source)| (name, source.send_tools.as_ref()))
+                .collect(),
+        }
+    }
+    fn project(self) -> EffectiveBindings {
+        let mut edges = BTreeMap::new();
+        for (name, declared) in self.servers {
+            edges.insert(name.clone(), BTreeMap::<String, Vec<String>>::new());
+            for (index, source) in declared.iter().enumerate() {
+                if matches!(self.sources.get(source), Some(None)) {
                     edges
                         .get_mut(name)
                         .unwrap()
@@ -55,8 +64,8 @@ impl EffectiveBindings {
                 }
             }
         }
-        for (source, settings) in &config.sources {
-            for (index, rule) in settings.send_tools.iter().flatten().enumerate() {
+        for (source, settings) in self.sources {
+            for (index, rule) in settings.into_iter().flatten().enumerate() {
                 if rule.to.excluded() {
                     continue;
                 }
@@ -70,38 +79,47 @@ impl EffectiveBindings {
                 }
             }
         }
-        Self(edges)
+        EffectiveBindings(edges)
     }
 
-    pub fn resolve(config: &MetaConfig) -> Result<Self> {
-        let routed = config.sources.values().any(|s| s.send_tools.is_some());
+    pub(crate) fn resolve(self) -> Result<EffectiveBindings> {
+        let routed = self.sources.values().any(Option::is_some);
         ensure!(
-            !routed || !config.servers.contains_key("exclude"),
+            !routed || !self.servers.keys().any(|name| name.as_str() == "exclude"),
             "server name exclude is reserved when sources use send_tools"
         );
-        for (id, source) in &config.sources {
-            if let Some(rules) = &source.send_tools {
-                validate_rules(id, rules, config)?;
+        for (id, source) in &self.sources {
+            if let Some(rules) = source {
+                validate_rules(id, rules, &self.servers)?;
             }
         }
-        for (name, server) in &config.servers {
+        for (name, server) in &self.servers {
             let mut seen = BTreeSet::new();
-            for source in &server.sources {
-                let settings = config
+            for source in server.iter() {
+                let settings = self
                     .sources
                     .get(source)
-                    .with_context(|| format!("server {name}: unknown source {source}"))?;
+                    .with_context(|| format!("server {name}: unknown source"))?;
                 ensure!(
                     seen.insert(source),
                     "server {name}: duplicate source {source}"
                 );
                 ensure!(
-                    settings.send_tools.is_none(),
+                    settings.is_none(),
                     "server {name}: routed source {source} cannot also appear in sources"
                 );
             }
         }
-        Ok(Self::project(config))
+        Ok(self.project())
+    }
+}
+impl EffectiveBindings {
+    /// Observation can project known edges with unrelated invalid declarations.
+    pub fn project(config: &MetaConfig) -> Self {
+        BindingInputs::from_config(config).project()
+    }
+    pub fn resolve(config: &MetaConfig) -> Result<Self> {
+        BindingInputs::from_config(config).resolve()
     }
 
     /// Internal listener views only; the authored deployment remains serializable.
@@ -124,7 +142,11 @@ impl EffectiveBindings {
     }
 }
 
-fn validate_rules(id: &str, rules: &[SendToolsRule], config: &MetaConfig) -> Result<()> {
+fn validate_rules(
+    id: &str,
+    rules: &[SendToolsRule],
+    servers: &BTreeMap<&String, &Vec<String>>,
+) -> Result<()> {
     ensure!(!rules.is_empty(), "source {id}: send_tools cannot be empty");
     for (index, rule) in rules.iter().enumerate() {
         ensure!(
@@ -135,8 +157,8 @@ fn validate_rules(id: &str, rules: &[SendToolsRule], config: &MetaConfig) -> Res
         if !rule.to.excluded() {
             for target in rule.to.names() {
                 ensure!(
-                    target != "exclude" && config.servers.contains_key(target),
-                    "source {id}: send_tools[{index}] unknown destination {target}"
+                    target != "exclude" && servers.contains_key(target),
+                    "source {id}: send_tools[{index}] unknown destination"
                 );
                 ensure!(
                     seen.insert(target),
@@ -257,8 +279,20 @@ impl<'a> CompiledRules<'a> {
             wins[self.tool_decision(tool).rule_index] += 1;
         }
         for (index, rule) in self.rules.iter().enumerate() {
-            for (selector, regex) in rule.tools.iter().flatten().zip(&self.patterns[index]) {
+            for (position, (selector, regex)) in rule
+                .tools
+                .iter()
+                .flatten()
+                .zip(&self.patterns[index])
+                .enumerate()
+            {
                 if !suffixes.iter().any(|suffix| regex.is_match(suffix)) {
+                    let wildcard = selector.contains(['*', '?']);
+                    let selector = super::selector_label(
+                        selector,
+                        &format!("send_tools[{index}].tools"),
+                        position,
+                    );
                     if rule.to.excluded() {
                         tracing::info!(
                             source = id,
@@ -269,11 +303,11 @@ impl<'a> CompiledRules<'a> {
                     } else if tolerate_missing {
                         notices.push(catalog::SelectionNotice {
                             setting: "send_tools",
-                            selector: selector.clone(),
+                            selector,
                         });
                     } else {
                         ensure!(
-                            selector.contains(['*', '?']),
+                            wildcard,
                             "source {id}: send_tools[{index}] unknown tool selector {selector}"
                         );
                         tracing::debug!(

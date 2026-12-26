@@ -112,19 +112,31 @@ pub async fn bootstrap_wallets_with_network(
     path: &Path,
     network_override: Option<&crate::network::NetworkConfig>,
 ) -> Result<BootstrapSummary> {
-    ensure!(
-        !crate::qualification::active() && !catalog_evidence::collecting(),
-        "wallet bootstrap is unavailable during qualification"
-    );
-    let mut config = MetaConfig::parse_with_network(
+    let config = MetaConfig::parse_with_network(
         &tokio::fs::read_to_string(path).await.with_context(|| {
             format!("failed to read deployment config file '{}'", path.display())
         })?,
         network_override,
     )?;
+    bootstrap_config(path, config, false).await
+}
+pub(crate) async fn bootstrap_loaded(path: &Path, config: MetaConfig) -> Result<BootstrapSummary> {
+    bootstrap_config(path, config, true).await
+}
+async fn bootstrap_config(
+    path: &Path,
+    mut config: MetaConfig,
+    network_installed: bool,
+) -> Result<BootstrapSummary> {
+    ensure!(
+        !crate::qualification::active() && !catalog_evidence::collecting(),
+        "wallet bootstrap is unavailable during qualification"
+    );
     crate::discovery::policy::resolve(&mut config, path);
     let wallet_resolution = config.validate()?;
-    crate::network::install(config.network.clone())?;
+    if !network_installed {
+        crate::network::install(config.network.clone())?;
+    }
     if let Some(treasury) = &mut config.treasury {
         treasury.resolve(path);
     }
@@ -150,7 +162,9 @@ pub async fn bootstrap_wallets_with_network(
         selection_errors: BTreeMap::new(),
         config_path: path.to_owned(),
     };
-    deployment.bootstrap(&std::env::vars().collect()).await
+    deployment
+        .bootstrap(&crate::config_io::environment()?)
+        .await
 }
 
 impl Deployment {
@@ -758,11 +772,12 @@ mod tests {
         .unwrap();
         let jobs = state.funding_jobs().unwrap();
         state
-            .defer_funding(
+            .record_funding_observation_health(
                 &jobs[0].id,
+                &jobs[0].operation_id,
                 0,
+                1,
                 Some("treasury_insufficient_spendable_funds; private fixture prose"),
-                false,
             )
             .unwrap();
         state
@@ -784,11 +799,12 @@ mod tests {
         let blocked = jobs[1].id.clone();
         store
             .call(move |s| {
-                s.defer_funding(
+                s.record_funding_observation_health(
                     &blocked,
+                    &s.funding_job(&blocked)?.unwrap().operation_id,
                     0,
+                    1,
                     Some("funding_amount_limit_exceeded; private fixture prose"),
-                    false,
                 )?;
                 let operation = s.funding_job(&blocked)?.unwrap().operation_id;
                 s.observe_funding_condition(

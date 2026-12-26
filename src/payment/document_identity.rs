@@ -59,14 +59,8 @@ impl PaidClient {
         if !matches!(purpose, crate::discovery_relay::Purpose::ApiRequests)
             && let Some(payer) = &self.metadata_payer
         {
-            client.payer = payer.payer.clone();
-            client.managed = payer.managed.clone();
+            client.authority = payer.authority.without_bootstrap();
             client.cover = payer.cover.clone();
-            client.unavailable = payer.unavailable;
-            client.unavailable_group = payer.unavailable_group.clone();
-            client.unsigned_only = payer.unsigned_only;
-            client.bootstrap = None;
-            client.bootstrap_demand = None;
         }
         client.metadata_payer = None;
         client.relay_purpose = purpose;
@@ -74,18 +68,14 @@ impl PaidClient {
     }
 
     pub(crate) fn pin_document_authority(&self) -> (Self, Authority) {
-        let mut client = self
+        let client = self
             .clone()
             .with_relay_purpose(crate::discovery_relay::Purpose::ProviderMetadata)
             .relay_authority();
-        let authority = if let Some(payer) = &client.payer {
-            let payer = payer.read().expect("payer lock poisoned").clone();
-            client.payer = Some(Arc::new(RwLock::new(payer.clone())));
-            Authority::Static(payer)
-        } else if let Some(pool) = &client.managed {
-            Authority::Managed(pool.clone())
-        } else {
-            Authority::Unsigned
+        let authority = match &client.authority {
+            PayerAuthority::Static(payer) => Authority::Static(payer.clone()),
+            PayerAuthority::Managed { pool, .. } => Authority::Managed(pool.clone()),
+            PayerAuthority::Unsigned | PayerAuthority::Unavailable(_) => Authority::Unsigned,
         };
         (client, authority)
     }
@@ -116,9 +106,10 @@ impl PaidClient {
             .filter(|relay| relay.enabled(self.relay_purpose))
     }
     pub(crate) fn has_document_authority(&self) -> bool {
-        !self.unsigned_only
-            && self.unavailable.is_none()
-            && (self.payer.is_some() || self.managed.is_some())
+        matches!(
+            self.authority,
+            PayerAuthority::Static(_) | PayerAuthority::Managed { .. }
+        )
     }
     pub(crate) fn response_limit(&self) -> usize {
         self.max_response_bytes

@@ -117,10 +117,8 @@ fn start(
     load: impl std::future::Future<Output = Result<crate::catalog::LoadedCatalog>> + Send + 'static,
     ready: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> Option<tokio::task::JoinHandle<Result<()>>> {
-    let Ok(Some(config)) = cfg.effective_pricing() else {
-        return None;
-    };
-    if config.source == "catalog" {
+    let config = cfg.pricing.clone()?;
+    if config.source == "catalog" || config.validate().is_err() {
         return None;
     }
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
@@ -146,7 +144,7 @@ fn start(
     // before attaching the task owner, so the commit fence introduces no cycle.
     let publication = outputs[0].1.clone();
     let parent_expires = cfg.catalog_pricing_expires;
-    let source = cfg.discovery_source.clone().or_else(|| cfg.prefix.clone());
+    let source = cfg.diagnostic_source().to_owned();
     let settings = cfg.clone();
     let root = root.clone();
     let base = base.to_owned();
@@ -189,7 +187,7 @@ fn start(
                         for (identity, price) in prices {
                             if let Some(cells) = targets.remove(&operations[identity]) {
                                 for cell in cells {
-                                    cell.replace(price.clone(), config.source.clone(), until);
+                                    cell.replace(price.clone(), until);
                                 }
                             }
                         }
@@ -226,9 +224,7 @@ fn static_task(
     phase: Option<crate::catalog::CatalogPhase>,
     ready: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> Option<tokio::task::JoinHandle<Result<()>>> {
-    let Ok(Some(pricing)) = cfg.effective_pricing() else {
-        return None;
-    };
+    let pricing = cfg.pricing.clone()?;
     if pricing.source == "catalog" {
         return None;
     }
@@ -274,9 +270,7 @@ fn dynamic_task(
     client: crate::payment::PaidClient,
     ready: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> Option<tokio::task::JoinHandle<Result<()>>> {
-    let Ok(Some(pricing)) = cfg.effective_pricing() else {
-        return None;
-    };
+    let pricing = cfg.pricing.clone()?;
     if pricing.source == "catalog" {
         return None;
     }

@@ -154,6 +154,10 @@ async fn unix_socks_https_enforces_trust_h2_identity_and_no_direct_fallback() {
         .await
         .unwrap_err();
     assert!(tls_failure(&error));
+    assert_eq!(
+        crate::catalog::diagnostics::Failure::from_error(&error.into(), "acquisition").code(),
+        "tls_failure"
+    );
     assert_eq!(requests.load(Ordering::SeqCst), 0);
 
     let trusted = NetworkContext::new(policy.clone())
@@ -389,7 +393,7 @@ async fn evicted_transport_handle_finishes_sibling_http2_streams_without_recreat
             Duration::from_secs(3),
             false,
             HttpPolicy::default(),
-            SelectionPolicy::Legacy,
+            SelectionPolicy::Fixed,
         )
         .unwrap();
     let mut held = tokio::task::JoinSet::new();
@@ -420,7 +424,7 @@ async fn evicted_transport_handle_finishes_sibling_http2_streams_without_recreat
             Duration::from_secs(3),
             false,
             HttpPolicy::default(),
-            SelectionPolicy::Legacy,
+            SelectionPolicy::Fixed,
         )
         .unwrap();
     }

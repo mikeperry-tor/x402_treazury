@@ -61,7 +61,7 @@ impl DeferredDocument {
                     }
                     catalog::CatalogLoad::RelayPending(pending) => PreparedDocument::Relay(pending),
                 })
-                .map_err(|error| SharedFailure(Arc::new(error)))
+                .map_err(SharedFailure::capture)
             })
             .await;
         match prepared {
@@ -137,9 +137,6 @@ impl PendingSource {
         if !source.tools.is_empty() {
             acquired.commit().await;
         }
-        if let Some(hints) = &acquired.hints {
-            hints.slot.record_configuration(&source.config).await;
-        }
         for tool in &mut source.tools {
             tool.catalog_hints = acquired.hints.clone();
         }
@@ -148,29 +145,44 @@ impl PendingSource {
     }
 }
 
-// Preserve the original typed failure across aliases without a second request.
+// Alias waiters share only the safe diagnostic and the original warm-up decision.
 #[derive(Clone, Debug)]
-struct SharedFailure(Arc<anyhow::Error>);
+struct SharedFailure {
+    diagnostic: catalog::diagnostics::Failure,
+    exchange: crate::payment::error::ExchangeError,
+    remote: bool,
+}
+impl SharedFailure {
+    fn capture(error: anyhow::Error) -> Self {
+        Self {
+            remote: warm_remote_failure(&error),
+            exchange: crate::payment::error::ExchangeError::capture(&error),
+            diagnostic: catalog::diagnostics::Failure::from_error(&error, "acquisition"),
+        }
+    }
+}
 impl std::fmt::Display for SharedFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.0, f)
+        match self.exchange.cause {
+            crate::payment::error::Cause::Limit(limit) => write!(f, "{limit}"),
+            _ => f.write_str(self.diagnostic.reason),
+        }
     }
 }
 impl std::error::Error for SharedFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.0.as_ref().as_ref())
+        Some(&self.exchange)
     }
 }
 
-// Shared downloads preserve the typed cause behind Arc; never display its prose.
 pub(super) fn catalog_failure(
-    mut error: &anyhow::Error,
+    error: &anyhow::Error,
     stage: &'static str,
 ) -> catalog::diagnostics::Failure {
-    while let Some(shared) = error.downcast_ref::<SharedFailure>() {
-        error = shared.0.as_ref();
+    match error.downcast_ref::<SharedFailure>() {
+        Some(shared) => shared.diagnostic,
+        None => catalog::diagnostics::Failure::from_error(error, stage),
     }
-    catalog::diagnostics::Failure::from_error(error, stage)
 }
 #[derive(Clone, Debug)]
 enum Download {
@@ -207,6 +219,8 @@ impl CatalogPurpose {
 
 #[derive(Default)]
 struct SharedDownload {
+    // All sources finish configuration before any shared download starts.
+    revisions: Mutex<BTreeMap<String, String>>,
     phase: catalog::CatalogPhase,
     claimed: std::sync::atomic::AtomicBool,
     result: OnceCell<DownloadResult>,
@@ -249,7 +263,8 @@ impl Downloads {
             self.purpose.for_current_operation(),
             CatalogPurpose::Serving | CatalogPurpose::Warming
         );
-        cfg.cache_revision = Some(crate::http_cache::configuration_revision(&cfg));
+        let revision = crate::http_cache::configuration_revision(&cfg);
+        cfg.cache_revisions = BTreeMap::from([(id.to_owned(), revision.clone())]);
         if self.all_tools {
             cfg.use_recommended_tools = false;
         }
@@ -273,13 +288,12 @@ impl Downloads {
                 .is_none_or(|t| t >= Duration::from_millis(1)),
             "HTTP read inactivity timeout must be at least 1ms"
         );
-        if let Some(slot) =
-            crate::http_cache::Slot::new(&cfg, &cfg.spec, "catalog", cfg.max_spec_bytes)
-        {
-            slot.check_revision().await;
-        }
-        for slot in crate::discovery_relay::slots(&cfg, &cfg.spec, "catalog", cfg.max_spec_bytes) {
-            slot.check_revision().await;
+        if cfg.spec.starts_with("https://") || cfg.spec.starts_with("http://") {
+            self.shared_entry(Self::download_key(&cfg)?)
+                .revisions
+                .lock()
+                .expect("catalog revisions poisoned")
+                .insert(id.to_owned(), revision);
         }
         Ok(cfg)
     }
@@ -334,8 +348,15 @@ impl Downloads {
         entry
             .result
             .get_or_init(|| async {
+                let mut config = cfg.clone();
+                config.cache_revisions.extend(
+                    entry
+                        .revisions
+                        .lock()
+                        .expect("catalog revisions poisoned")
+                        .clone(),
+                );
                 if self.defer {
-                    let mut config = cfg.clone();
                     config.wait_for_startup_socks = true;
                     Ok(Download::Deferred(DeferredDocument(Arc::new(
                         DeferredLoad {
@@ -346,14 +367,14 @@ impl Downloads {
                     ))))
                 } else {
                     catalog::load_json_discovery_tracked(
-                        cfg,
+                        &config,
                         crate::network::global(),
                         self.gate.clone(),
                         Some(&entry.phase),
                     )
                     .await
                     .map(|document| Download::Ready(Arc::new(document)))
-                    .map_err(|error| SharedFailure(Arc::new(error)))
+                    .map_err(SharedFailure::capture)
                 }
             })
             .await
@@ -656,9 +677,6 @@ impl Source {
         ) || !source.tools.is_empty()
         {
             acquired.commit().await;
-        }
-        if let Some(hints) = &acquired.hints {
-            hints.slot.record_configuration(&source.config).await;
         }
         for tool in &mut source.tools {
             tool.catalog_hints = acquired.hints.clone();
@@ -1122,9 +1140,9 @@ fn report_warming_progress(
     );
 }
 
-fn warm_remote_failure(mut error: &anyhow::Error) -> bool {
-    while let Some(shared) = error.downcast_ref::<SharedFailure>() {
-        error = shared.0.as_ref();
+fn warm_remote_failure(error: &anyhow::Error) -> bool {
+    if let Some(shared) = error.downcast_ref::<SharedFailure>() {
+        return shared.remote;
     }
     let local_configuration = error
         .downcast_ref::<catalog::LoadStage>()
@@ -1151,12 +1169,12 @@ async fn warm_source(
     else {
         anyhow::bail!("cache warming cannot defer catalog discovery");
     };
-    let pricing_config = source.config.effective_pricing()?;
+    let pricing_config = &source.config.pricing;
     let mut pricing = CacheWarmPricing {
         status: match pricing_config {
             None => "not_configured",
             Some(_) if !source.tools.iter().any(|tool| tool.help_url.is_none()) => "not_attempted",
-            Some(ref cfg) if cfg.source == "catalog" => "catalog",
+            Some(cfg) if cfg.source == "catalog" => "catalog",
             Some(_) => "ready",
         },
         failure: None,
@@ -1183,7 +1201,7 @@ async fn warm_source(
         && let Some(pricing_config) = pricing_config
     {
         let mut cfg = source.config.clone();
-        cfg.spec = pricing_config.source;
+        cfg.spec = pricing_config.source.clone();
         pricing.catalog_cache = Some(catalog_cache_status(&cfg).await);
     }
     let catalog_cache = catalog_cache_status(&source.config).await;
@@ -1367,10 +1385,11 @@ mod deferred_tests {
                 .unwrap(),
         );
         let error = response.error_for_status().unwrap_err();
-        let shared = SharedFailure(Arc::new(
-            anyhow::Error::new(error).context(catalog::LoadStage::Headers),
-        ));
+        let shared =
+            SharedFailure::capture(anyhow::Error::new(error).context(catalog::LoadStage::Headers));
+        assert!(!format!("{shared:?}").contains("private upstream prose"));
         let error = anyhow::Error::new(shared).context("private source context");
+        assert!(warm_remote_failure(&error));
         let failure = catalog_failure(&error, "fetch_parse");
         assert_eq!(failure.stage, "headers");
         assert_eq!(failure.http_status, Some(503));
@@ -1379,13 +1398,23 @@ mod deferred_tests {
             "The catalog server returned an unsuccessful HTTP status"
         );
 
-        let error = anyhow::Error::new(SharedFailure(Arc::new(
+        let error = anyhow::Error::new(SharedFailure::capture(
             anyhow::anyhow!("private malformed body").context(catalog::LoadStage::Parse),
-        )));
+        ));
         assert_eq!(
             catalog_failure(&error, "fetch_parse").reason,
             "The catalog document is not valid JSON"
         );
+    }
+
+    #[test]
+    fn shared_failure_preserves_submission() {
+        let original = crate::payment::with_submission(anyhow::anyhow!("private detail"));
+        let shared = anyhow::Error::new(SharedFailure::capture(original)).context("shared load");
+        assert!(crate::payment::may_have_charged(&shared));
+        let warning = crate::payment::error::ExchangeError::capture(&shared).to_string();
+        assert_eq!(format!("{shared:#}").matches(&warning).count(), 1);
+        assert!(!format!("{shared:#}").contains("private detail"));
     }
 
     #[tokio::test]
@@ -1507,11 +1536,20 @@ mod price_alias_tests {
             };
             // Preflight both revisions before either alias starts its shared download.
             let a = downloads.configure("a", &first, &path, false).await;
+            // A writer prevents the changed alias from invalidating during
+            // configuration. The shared read must check both aliases itself.
+            let writer = (round == 1).then(|| {
+                let db =
+                    rusqlite::Connection::open(root.path().join("http-cache/discovery-v1.sqlite"))
+                        .unwrap();
+                db.execute_batch("BEGIN IMMEDIATE").unwrap();
+                db
+            });
             let b = downloads.configure("b", &second, &path, false).await;
-            let (a, b) = tokio::join!(
-                load_one("a", &first, a, &downloads),
-                load_one("b", &second, b, &downloads)
-            );
+            drop(writer);
+            // Force the unchanged alias to win the shared acquisition.
+            let a = load_one("a", &first, a, &downloads).await;
+            let b = load_one("b", &second, b, &downloads).await;
             let (SourceLoad::Ready(a, _), SourceLoad::Ready(b, _)) = (a.unwrap(), b.unwrap())
             else {
                 panic!("expected catalogs");

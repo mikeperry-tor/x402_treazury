@@ -29,12 +29,7 @@ fn cover_distribution_matrix() {
         .env("TREAZURY_COVER_MATRIX_CHILD", "1")
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::exact::assert_passed(&output);
 }
 fn dist(family: &str, unit: &str, min: u64, max: u64) -> sampling::Distribution {
     let mut v = json!({"distribution":family});

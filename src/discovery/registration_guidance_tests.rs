@@ -2,7 +2,7 @@ use super::*;
 
 #[tokio::test]
 async fn registration_guidance_tracks_visible_tools_without_changing_registration() {
-    let mut configured = listeners(false);
+    let mut configured = listeners();
     configured.get_mut("writer").unwrap().exclude_tools = vec!["dyn_hidden__*".into()];
     let m = manager_with(configured).await;
     let visible = register_spec(&m, "writer", "visible", "visible.json", spec())
@@ -21,7 +21,7 @@ async fn registration_guidance_tracks_visible_tools_without_changing_registratio
     assert!(next.contains("operator"));
     assert!(next.contains("without source_name"));
     assert!(!next.contains("then invoke"));
-    let before = m.inner.lock().unwrap().state.records.len();
+    let before = m.inner.lock().unwrap().all_records().len();
     let repeated = m
         .invoke(
             "writer",
@@ -31,7 +31,7 @@ async fn registration_guidance_tracks_visible_tools_without_changing_registratio
         .await
         .unwrap();
     assert_eq!(repeated, hidden);
-    assert_eq!(m.inner.lock().unwrap().state.records.len(), before);
+    assert_eq!(m.inner.lock().unwrap().all_records().len(), before);
     let scope = m
         .invoke(
             "writer",
@@ -57,11 +57,11 @@ async fn disabled_registration_guidance_requires_operator_repair() {
     let dir = tempfile::tempdir().unwrap();
     let registry = dir.path().join("registry.sqlite");
     let m = manager(Some(registry.clone())).await;
-    let original = add(&m, "broken", "", "").await;
+    let original = add(&m, "broken").await;
     let id = registered_id(&m, &original);
     {
         let mut inner = m.inner.lock().unwrap();
-        let mut state = inner.state.clone();
+        let mut state = inner.states["writer"].clone();
         state
             .records
             .get_mut(&id)
@@ -99,6 +99,6 @@ async fn disabled_registration_guidance_requires_operator_repair() {
         disabled
     );
     assert!(m.catalog.read().views.values().all(Vec::is_empty));
-    assert_eq!(m.inner.lock().unwrap().state.records.len(), 1);
+    assert_eq!(m.inner.lock().unwrap().all_records().len(), 1);
     eprintln!("Disabled registration result: {disabled}");
 }

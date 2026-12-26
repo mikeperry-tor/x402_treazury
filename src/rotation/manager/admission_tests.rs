@@ -22,11 +22,57 @@ struct Fixture {
     worker: tokio::task::JoinHandle<()>,
     server: tokio::task::JoinHandle<()>,
 }
+impl PaymentOutcome {
+    fn signed(self) -> reqwest::Response {
+        let Self::Signed(response, _, _) = self else {
+            panic!("expected a signed request")
+        };
+        response
+    }
+}
+impl ManagedPool {
+    pub(crate) async fn admit_fixture(
+        &self,
+        http: &reqwest::Client,
+        payer: PaymentCandidateHandle,
+        retry: reqwest::Request,
+        challenge: reqwest::Response,
+    ) -> Result<PaymentOutcome> {
+        let challenge =
+            crate::payment::bound_challenge(challenge, crate::limits::RESPONSE_BYTES, None).await?;
+        self.pay_with_cover_observed(
+            http,
+            payer,
+            retry,
+            challenge,
+            None,
+            AdmissionObservation {
+                observed_price: None,
+                progress: &mut crate::payment::SubmissionProgress::default().attempt(),
+                hint: None,
+                promotion: None,
+                through: self.inventory_boundary().await?,
+                attempted: &[],
+            },
+        )
+        .await
+    }
+}
 impl Fixture {
+    fn route(&self) -> crate::catalog::RoutedRequest {
+        crate::catalog::RoutedRequest {
+            method: "GET".into(),
+            url: self.url.clone(),
+            headers: Default::default(),
+            query: Default::default(),
+            body: None,
+            json_media_type: None,
+        }
+    }
     fn db(&self) -> rusqlite::Connection {
         rusqlite::Connection::open(self.dir.path().join("state/state.sqlite")).unwrap()
     }
-    async fn pay(&self) -> Result<(reqwest::Response, bool)> {
+    async fn pay(&self) -> Result<PaymentOutcome> {
         let http = crate::network::NetworkContext::new(Default::default())?
             .with_test_root(crate::test_tls::CA)
             .http(
@@ -37,11 +83,10 @@ impl Fixture {
         let retry = http.get(&self.url).build()?;
         let challenge = http.execute(retry.try_clone().unwrap()).await?;
         self.pool
-            .pay(&http, self.payer.clone(), retry, challenge)
+            .admit_fixture(&http, self.payer.clone(), retry, challenge)
             .await
     }
     async fn close(self) {
-        self.pool.drain_direct_payments().await;
         drop(self.pool);
         self.worker.await.unwrap();
         self.server.abort();
@@ -52,7 +97,7 @@ async fn fixture() -> Fixture {
 }
 
 #[tokio::test]
-async fn direct_cleartext_retry_cannot_create_payment_liability() {
+async fn managed_payment_binds_the_original_offer_even_with_wide_metadata() {
     let f = fixture().await;
     let http = crate::network::NetworkContext::new(Default::default())
         .unwrap()
@@ -63,15 +108,147 @@ async fn direct_cleartext_retry_cannot_create_payment_liability() {
             None,
         )
         .unwrap();
-    let mut retry = http.get(&f.url).build().unwrap();
-    let challenge = http.execute(retry.try_clone().unwrap()).await.unwrap();
-    retry.url_mut().set_scheme("http").unwrap();
-    let error = f
-        .pool
-        .pay(&http, f.payer.clone(), retry, challenge)
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("HTTPS"));
+    let original = format!(
+        r#"{{"scheme":"exact","network":"eip155:8453","asset":"{USDC}","amount":"7","payTo":"0x0000000000000000000000000000000000000003","maxTimeoutSeconds":60,"extra":{{"name":"USD Coin","version":"2","opaque":1e400}},"outputSchema":{{"example":18446744073709551617}}}}"#
+    );
+    let app = Router::new().route(
+        "/wide",
+        get({
+            let original = original.clone();
+            let payer = f.payer.address.clone();
+            move |headers: HeaderMap| {
+                let original = original.clone();
+                let payer = payer.clone();
+                async move {
+                    let bytes = STANDARD
+                        .decode(headers["payment-signature"].as_bytes())
+                        .unwrap();
+                    let mut fields: std::collections::BTreeMap<String, &RawValue> =
+                        serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(fields.remove("accepted").unwrap().get(), original);
+                    let payload = serde_json::to_value(fields).unwrap();
+                    assert_eq!(
+                        crate::test_signatures::recover_exact(&payload).to_string(),
+                        payer
+                    );
+                    assert_eq!(payload["payload"]["authorization"]["value"], "7");
+                    "paid"
+                }
+            }
+        }),
+    );
+    let (address, server) = crate::test_tls::serve(app).await;
+    let url = format!("https://{address}/wide");
+    for (offer, allowed) in [
+        (original.replace(r#""7""#, r#""101""#), false),
+        (
+            original.replace(r#""outputSchema":"#, r#""amount":"7","outputSchema":"#),
+            false,
+        ),
+        (original.clone(), true),
+    ] {
+        let body =
+            format!(r#"{{"x402Version":2,"resource":{{"url":"{url}"}},"accepts":[null,{offer}]}}"#);
+        let response = axum::http::Response::builder()
+            .status(402)
+            .header("payment-required", STANDARD.encode(body))
+            .body(Vec::<u8>::new())
+            .unwrap()
+            .into();
+        let result = f
+            .pool
+            .admit_fixture(
+                &http,
+                f.payer.clone(),
+                http.get(&url).build().unwrap(),
+                response,
+            )
+            .await;
+        assert_eq!(
+            matches!(result, Ok(PaymentOutcome::Signed(..))),
+            allowed,
+            "{result:?}"
+        );
+        assert!(!matches!(result, Ok(PaymentOutcome::Handoff(_))));
+        let hashes: Vec<String> = f
+            .db()
+            .prepare("SELECT requirements_hash FROM payment_attempts")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        if allowed {
+            assert_eq!(hashes, [keccak256(original.as_bytes()).to_string()]);
+        } else {
+            assert!(hashes.is_empty());
+        }
+    }
+    server.abort();
+    f.close().await;
+}
+
+#[tokio::test]
+async fn managed_payment_rejects_conflicting_wide_v1_before_admission() {
+    use crate::payment::{PaidClient, PinError, X402Version};
+    let f = fixture().await;
+    let signed = f.signed.clone();
+    let app = Router::new().route("/pay", get(move |headers: HeaderMap| {
+        let signed = signed.clone();
+        async move {
+            if headers.contains_key("x-payment") || headers.contains_key("payment-signature") {
+                signed.fetch_add(1, Ordering::SeqCst);
+                return "paid".into_response();
+            }
+            let header = serde_json::json!({"x402Version":1,"accepts":[{
+                "scheme":"exact","network":"base","asset":USDC,"maxAmountRequired":"7",
+                "resource":"https://localhost/pay","description":"legacy fixture","mimeType":"application/json",
+                "payTo":format!("0x{:040x}",3),"maxTimeoutSeconds":60,"extra":{"name":"USD Coin","version":"2"}
+            }]}).to_string();
+            let body = header.replacen('{', r#"{"annotation":1e400,"#, 1).replace(r#""7""#, r#""8""#);
+            (StatusCode::PAYMENT_REQUIRED,[("payment-required",STANDARD.encode(header))],body).into_response()
+        }
+    }));
+    let (address, server) = crate::test_tls::serve(app).await;
+    let client =
+        PaidClient::managed(Arc::new(f.pool.clone())).with_x402_version(Some(X402Version::V1));
+    let mut request = f.route();
+    request.url = format!("https://{address}/pay");
+    let error = client.execute(request).await.unwrap_err();
+    client.drain().await;
+    drop(client);
+    assert_eq!(
+        error.downcast_ref::<PinError>(),
+        Some(&PinError::AmbiguousJson),
+        "{error:#}"
+    );
+    assert_eq!(f.signed.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        f.db()
+            .query_row("SELECT count(*) FROM payment_attempts", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    server.abort();
+    f.close().await;
+}
+
+#[tokio::test]
+async fn managed_cleartext_request_cannot_create_payment_liability() {
+    let f = fixture().await;
+    let client = crate::payment::PaidClient::managed(Arc::new(f.pool.clone()));
+    let mut request = f.route();
+    request.url = request.url.replacen("https:", "http:", 1);
+    let error = client.execute(request).await.unwrap_err();
+    client.drain().await;
+    drop(client);
+    assert!(
+        error
+            .chain()
+            .any(|cause| cause.to_string() == "provider URLs require HTTPS"),
+        "{error:#}"
+    );
     assert_eq!(f.signed.load(Ordering::SeqCst), 0);
     assert_eq!(
         f.db()
@@ -84,7 +261,7 @@ async fn direct_cleartext_retry_cannot_create_payment_liability() {
 }
 
 #[tokio::test]
-async fn direct_payment_header_overflow_creates_no_liability_or_dispatch() {
+async fn managed_payment_header_overflow_creates_no_liability_or_dispatch() {
     let f = fixture().await;
     let http = crate::network::NetworkContext::new(Default::default())
         .unwrap()
@@ -113,7 +290,7 @@ async fn direct_payment_header_overflow_creates_no_liability_or_dispatch() {
     }
     let error = f
         .pool
-        .pay(&http, f.payer.clone(), retry, challenge)
+        .admit_fixture(&http, f.payer.clone(), retry, challenge)
         .await
         .unwrap_err();
     assert!(error.to_string().contains("representation capacity"));
@@ -256,7 +433,7 @@ async fn fixture_with_held_response(hold: bool) -> Fixture {
 async fn qualification_canonical_loop_ignores_bad_historical_readiness_and_resolves_later_wallet() {
     let mut f = fixture().await;
     f.pool.base = BaseRpc::new(&f.url.replace("/pay", "/rpc")).unwrap();
-    f.pay().await.unwrap().0.text().await.unwrap();
+    f.pay().await.unwrap().signed().text().await.unwrap();
     let other: PaymentCandidateHandle = f
         .db()
         .query_row(
@@ -288,10 +465,10 @@ async fn qualification_canonical_loop_ignores_bad_historical_readiness_and_resol
     let request = http.get(&f.url).build().unwrap();
     let challenge = http.execute(request.try_clone().unwrap()).await.unwrap();
     f.pool
-        .pay(&http, other, request, challenge)
+        .admit_fixture(&http, other, request, challenge)
         .await
         .unwrap()
-        .0
+        .signed()
         .text()
         .await
         .unwrap();
@@ -361,8 +538,9 @@ async fn malformed_text_address_hands_off_without_signing_to_a_healthy_sibling()
             .unwrap();
         assert_eq!(initial.wallet, other.wallet);
         assert_eq!(initial.address, other.address);
-        let error = f.pay().await.err().unwrap();
-        let selected = error.downcast_ref::<PayerHandoff>().unwrap().0.clone();
+        let PaymentOutcome::Handoff(selected) = f.pay().await.unwrap() else {
+            panic!("expected unsigned handoff")
+        };
         assert_eq!(selected.wallet, other.wallet);
         assert_eq!(selected.address, other.address);
         assert_eq!(f.signed.load(Ordering::SeqCst), 0);
@@ -375,7 +553,7 @@ async fn malformed_text_address_hands_off_without_signing_to_a_healthy_sibling()
             0
         );
         f.payer = selected;
-        assert!(f.pay().await.unwrap().0.status().is_success());
+        assert!(f.pay().await.unwrap().signed().status().is_success());
         assert_eq!(f.signed.load(Ordering::SeqCst), 1);
         let attempted: Vec<String> = f
             .db()
@@ -402,7 +580,7 @@ async fn old_low_missing_and_malformed_estimates_and_readiness_do_not_gate_signi
         )
         .unwrap();
         drop(db);
-        assert!(f.pay().await.unwrap().0.status().is_success());
+        assert!(f.pay().await.unwrap().signed().status().is_success());
         let after: String = f
             .db()
             .query_row(
@@ -427,7 +605,7 @@ async fn old_low_missing_and_malformed_estimates_and_readiness_do_not_gate_signi
             [&f.payer.wallet],
         )
         .unwrap();
-    assert!(f.pay().await.unwrap().0.status().is_success());
+    assert!(f.pay().await.unwrap().signed().status().is_success());
     assert_eq!(f.signed.load(Ordering::SeqCst), 5);
     f.close().await;
 }
@@ -488,7 +666,7 @@ async fn estimate_replacement_during_signing_is_used_without_revision_gate() {
             }
         })
     }));
-    assert!(f.pay().await.unwrap().0.status().is_success());
+    assert!(f.pay().await.unwrap().signed().status().is_success());
     assert_eq!(
         f.db()
             .query_row(
@@ -538,7 +716,7 @@ async fn new_advisory_authorization_can_resolve_and_unknown_estimate_refreshes_t
             [&f.payer.wallet],
         )
         .unwrap();
-    assert!(f.pay().await.unwrap().0.status().is_success());
+    assert!(f.pay().await.unwrap().signed().status().is_success());
     let endpoint = f.url.replace("/pay", "/rpc");
     f.pool.base = BaseRpc::new(&endpoint).unwrap();
     let pool = f.pool.pool.clone();
@@ -552,7 +730,7 @@ async fn new_advisory_authorization_can_resolve_and_unknown_estimate_refreshes_t
     let pool = f.pool.pool.clone();
     f.pool
         .store
-        .call(move |s| s.reconcile_pool(&pool, view))
+        .call(move |s| s.publish_scoped_evidence(&pool, view))
         .await
         .unwrap();
     let (balance, pending, resolutions): (String,i64,i64) = f.db().query_row("SELECT balance,(SELECT count(*) FROM payment_attempts WHERE state='POSSIBLY_SUBMITTED'),(SELECT count(*) FROM payment_resolutions) FROM wallets WHERE id=?1",[&f.payer.wallet],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();

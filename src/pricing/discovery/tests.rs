@@ -409,6 +409,18 @@ async fn fixture(delay: bool) -> (String, Origin, tokio::task::JoinHandle<()>) {
     (base, state, task)
 }
 
+fn pricing_slot(cfg: &crate::catalog::Config) -> crate::http_cache::Slot {
+    let mut settings = cfg.clone();
+    settings.spec = cfg.pricing.as_ref().unwrap().source.clone();
+    crate::http_cache::Slot::new(
+        &settings,
+        &settings.spec,
+        "catalog",
+        settings.max_spec_bytes,
+    )
+    .unwrap()
+}
+
 #[tokio::test]
 async fn static_external_acquisition_is_optional_cached_and_refreshes_independently() {
     let (base, state, task) = fixture(true).await;
@@ -429,13 +441,7 @@ async fn static_external_acquisition_is_optional_cached_and_refreshes_independen
     attach_static(&cfg, &root, &base, &mut cached, None);
     eventually(|| cached[0].advertised_pricing.amount().is_some()).await;
     assert_eq!(state.calls.load(Ordering::SeqCst), 1);
-    let slot = crate::http_cache::Slot::new(
-        &cfg,
-        &cfg.pricing.as_ref().unwrap().source,
-        "catalog",
-        cfg.max_spec_bytes,
-    )
-    .unwrap();
+    let slot = pricing_slot(&cfg);
     let mut entry = slot.read().await.unwrap();
     entry.metadata.expires = 0;
     slot.write(Some(entry)).await;
@@ -530,13 +536,7 @@ async fn invalid_external_pricing_never_replaces_accepted_cache() {
     let mut cfg = config(&format!("{base}/prices"));
     cfg.http_cache_directory = Some(directory.path().join("cache"));
     let root = Arc::new(schema());
-    let slot = crate::http_cache::Slot::new(
-        &cfg,
-        &cfg.pricing.as_ref().unwrap().source,
-        "catalog",
-        cfg.max_spec_bytes,
-    )
-    .unwrap();
+    let slot = pricing_slot(&cfg);
     let mut rejected = tools(&cfg, &root);
     assert!(
         refresh_static(&cfg, &root, &base, &mut rejected, None)
@@ -666,6 +666,7 @@ async fn static_paid_relay(stall: bool, failure_log: Option<&std::path::Path>) {
         .with_test_root(crate::test_tls::CA),
     );
     let mut cfg = config(&url);
+    cfg.prefix = Some("https://example.invalid/PRIVATE_PREFIX".into());
     cfg.relay_fallback = Some(relay.clone());
     let root = Arc::new(schema());
     let mut selected = tools(&cfg, &root);
@@ -697,6 +698,7 @@ async fn static_paid_relay(stall: bool, failure_log: Option<&std::path::Path>) {
             "{logs}"
         );
         assert!(!logs.contains("the catalog is unavailable"), "{logs}");
+        assert!(!logs.contains("PRIVATE_PREFIX"), "{logs}");
         // The same failed relay remains a required-catalog failure when called
         // by that consumer. Its retained failure grants no automatic replay.
         let mut required = cfg.clone();
@@ -899,7 +901,7 @@ async fn retired_optional_pricing_cannot_replace_current_cache() {
     let directory = tempfile::tempdir().unwrap();
     let mut cfg = config(&format!("{base}/prices"));
     cfg.http_cache_directory = Some(directory.path().join("cache"));
-    cfg.cache_revision = Some("audit-fixed-source-revision".into());
+    crate::http_cache::set_test_revision(&mut cfg, "audit-fixed-source-revision".into());
     cfg.catalog_cache_force_refresh = true;
     let root = Arc::new(schema());
     let mut metadata_cfg = cfg.clone();

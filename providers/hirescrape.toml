@@ -6,10 +6,14 @@ base_url = "https://hirescrape.com"
 prefix = "hirescrape"
 exclude = ["/api/skills/search", "/api/skills/runs", "/api/snapshots", "/api/reports", "/api/scraper-requests"]
 include = ["/api/tools", ""]
-pricing_key = "x-payment-info"
 read_timeout_seconds = 120
 help_url = "https://hirescrape.com/llms.txt"
 instructions_text = "Keep total requested records well below 200 and avoid async discovery modes: snapshots require unsupported same-wallet SIWX authentication and cookies. Follow tool schemas for mode and limit/maxResults rather than legacy names in vendor guides."
+
+[pricing]
+source = "catalog"
+format = "payment-info"
+key = "x-payment-info"
 
 [overrides.hirescrape_help]
 description = "Read HireScrape's guide. Legacy modes and parameter names may differ from exposed schemas. Snapshot polling requires unsupported SIWX authentication; keep requests synchronous."

@@ -3,7 +3,7 @@ use super::*;
 
 impl Manager {
     pub(super) fn refresh_binding(&self, record: &Record) -> Arc<crate::catalog_refresh::Binding> {
-        let key = (record.id.clone(), record.revision);
+        let key = (record.owner.clone(), record.id.clone(), record.revision);
         let mut bindings = self.refresh_bindings.lock().unwrap();
         // Snapshots and accepted work own gates. Failed publication, removal and
         // obsolete captured tools leave no separate retention responsibility here.
@@ -21,7 +21,7 @@ impl Manager {
             let key = identity.clone();
             let tasks = manager.refresh_tasks.clone();
             tasks.spawn(async move {
-                let result = manager.refresh_registered(&key.0, key.1).await;
+                let result = manager.refresh_registered(&key.0, &key.1, key.2).await;
                 match result {
                     Ok(()) => binding.retire(),
                     Err(error) => {
@@ -29,7 +29,7 @@ impl Manager {
                         let diagnostic =
                             crate::catalog::diagnostics::Failure::from_error(&error, "refresh");
                         tracing::warn!(
-                            source = key.0,
+                            source = key.1,
                             http_status = failure.status(),
                             failure_stage = diagnostic.stage,
                             authorization_may_charge = failure.possible_payment(),
@@ -56,19 +56,27 @@ impl Manager {
         futures_util::future::join_all(self.payers.values().map(PaidClient::drain)).await;
     }
 
-    async fn refresh_registered(self: &Arc<Self>, id: &str, revision: u64) -> Result<()> {
+    async fn refresh_registered(
+        self: &Arc<Self>,
+        owner_name: &str,
+        id: &str,
+        revision: u64,
+    ) -> Result<()> {
         let record = self
             .inner
             .lock()
             .unwrap()
-            .state
-            .records
-            .get(id)
+            .states
+            .get(owner_name)
+            .and_then(|state| state.records.get(id))
             .cloned()
             .context("source_removed")?;
-        if record.removed || record.revision != revision {
+        if record.removed() || record.revision != revision {
             return Ok(());
         }
+        let listener = self.listeners.get(&record.owner).context("owner_removed")?;
+        require_management(listener)?;
+        record.validate_for_listener(&record.owner, listener)?;
         let binding = self.refresh_binding(&record);
         let client = self.document_client(&record.owner)?;
         let owner = client.clone();
@@ -92,15 +100,11 @@ impl Manager {
         // new bytes, while the binding already coalesces this exact revision.
         let document = match record.candidate.remote_spec() {
             Some(url) => {
-                self.fetch_document(url, record.candidate.provider.as_ref(), &client)
+                self.fetch_document(url, record.candidate.provider(), &client)
                     .await?
             }
             None => Document::local(curated::local_document(
-                record
-                    .candidate
-                    .provider
-                    .as_ref()
-                    .context("provider_required")?,
+                record.candidate.provider().context("provider_required")?,
             )?),
         };
         let result = async {
@@ -132,30 +136,33 @@ impl Manager {
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 let mut inner = manager.inner.lock().unwrap();
-                let Some(current) = inner.state.records.get(&record.id) else {
+                let Some(current) = inner
+                    .states
+                    .get(&record.owner)
+                    .and_then(|state| state.records.get(&record.id))
+                else {
                     return Ok(());
                 };
-                if current.removed || current.revision != revision {
+                if current.removed() || current.revision != revision {
                     return Ok(());
                 }
-                let mut state = inner.state.clone();
+                let mut states = inner.states.clone();
                 let id = record.id.clone();
                 let owner = record.owner.clone();
-                state.records.insert(id.clone(), record);
-                state.generation = state
+                let generation = inner
                     .generation
                     .max(manager.catalog.read().generation)
                     .checked_add(1)
                     .context("generation exhausted")?;
-                let snapshot = manager.snapshot(&state, &inner.base, state.generation)?;
+                let owner_state = states.entry(owner.clone()).or_default();
+                owner_state.records.insert(id.clone(), record);
+                owner_state.generation = generation;
+                let snapshot = manager.snapshot(&states, &inner.base, generation)?;
                 if let Some(store) = inner.stores.get_mut(&owner) {
-                    let mut saved = state.clone();
-                    saved.records.retain(|_, record| {
-                        record.owner == owner && record.candidate.lifetime == Lifetime::Persistent
-                    });
-                    store.save(&saved)?;
+                    store.save_owner(&owner, &states[&owner])?;
                 }
-                inner.state = state;
+                inner.states = states;
+                inner.generation = generation;
                 manager.catalog.publish_retiring(snapshot, Some(&binding));
                 if let Some(pricing) = pricing {
                     let _ = pricing.send(());
@@ -164,7 +171,7 @@ impl Manager {
                     .refresh_bindings
                     .lock()
                     .unwrap()
-                    .remove(&(id, revision));
+                    .remove(&(owner, id, revision));
                 Ok(())
             })
             .await?
@@ -187,13 +194,14 @@ mod tests {
             "provider_management_remote":true,
         }))
         .unwrap();
+        let peer = listener.clone();
         let mut listener = listener;
         listener.source_registry_file = file;
         let manager = Manager::new(
-            BTreeMap::from([("owner".into(), listener)]),
+            BTreeMap::from([("owner".into(), listener), ("peer".into(), peer)]),
             BTreeMap::from([("shared".into(), PaidClient::unsigned())]),
             Arc::new(CatalogState::new(CatalogSnapshot {
-                views: BTreeMap::from([("owner".into(), vec![])]),
+                views: BTreeMap::from([("owner".into(), vec![]), ("peer".into(), vec![])]),
                 ..Default::default()
             })),
             vec![],
@@ -203,7 +211,6 @@ mod tests {
         let candidate: Candidate = serde_json::from_value(json!({
             "name":"saved", "spec_url":"https://api.example.com/openapi.json",
             "lifetime": if manager.inner.lock().unwrap().stores.is_empty() { "process" } else { "persistent" },
-            "visibility":"server",
         })).unwrap();
         let document = json!({"openapi":"3.0.3","servers":[{"url":"https://api.example.com"}],
             "paths":{"/old":{"get":{}}}})
@@ -224,7 +231,6 @@ mod tests {
                     format: FORMAT,
                     accepted_at: epoch(),
                     updated_at: epoch(),
-                    removed: false,
                     disabled: None,
                     built: None,
                 },
@@ -240,7 +246,7 @@ mod tests {
         let file = dir.path().join("sources.sqlite");
         let (manager, id) = manager(Some(file.clone())).await;
         let old = manager.catalog.read().views["owner"][0].clone();
-        let before = manager.inner.lock().unwrap().state.records[&id].clone();
+        let before = manager.inner.lock().unwrap().record(&id).clone();
         let hits = Arc::new(AtomicUsize::new(0));
         let seen = hits.clone();
         let (address, task) = crate::test_tls::serve(Router::new().route(
@@ -285,11 +291,11 @@ mod tests {
                 "old admission must end before visibility"
             );
         }));
-        manager.refresh_registered(&id, 1).await.unwrap();
+        manager.refresh_registered("owner", &id, 1).await.unwrap();
         manager.catalog.before_publish.lock().unwrap().take();
         assert!(same.check().is_err());
         assert_eq!(hits.load(Ordering::SeqCst), 1);
-        let after = manager.inner.lock().unwrap().state.records[&id].clone();
+        let after = manager.inner.lock().unwrap().record(&id).clone();
         assert_eq!(after.revision, 2);
         assert_eq!(after.accepted_at, before.accepted_at);
         assert_eq!(
@@ -299,7 +305,7 @@ mod tests {
         let tools = &manager.catalog.read().views["owner"];
         assert_eq!(tools[0].tool.path, "/new");
         assert!(!Arc::ptr_eq(tools[0].refresh.as_ref().unwrap(), &same));
-        manager.refresh_registered(&id, 1).await.unwrap();
+        manager.refresh_registered("owner", &id, 1).await.unwrap();
         assert_eq!(
             hits.load(Ordering::SeqCst),
             1,
@@ -318,30 +324,34 @@ mod tests {
 
     fn configure_external_pricing(manager: &Manager, id: &str) {
         let mut inner = manager.inner.lock().unwrap();
-        let mut state = inner.state.clone();
-        let record = state.records.get_mut(id).unwrap();
-        record.candidate.provider = Some(AcceptedProvider::new(
-            "fixture",
-            crate::catalog::Config {
-                spec: "https://api.example.com/spec".into(),
-                prefix: Some("fixture".into()),
-                pricing: Some(crate::pricing::advertised::PricingConfig {
-                    source: "https://api.example.com/prices".into(),
-                    format: crate::pricing::advertised::PricingFormat::X402Resources,
-                    key: None,
-                    unit: Some("call".into()),
-                    usd_as_usdc: false,
-                }),
-                ..Default::default()
-            },
-        ));
+        let mut states = inner.states.clone();
+        let record = states
+            .values_mut()
+            .find_map(|state| state.records.get_mut(id))
+            .unwrap();
+        record.candidate.source = import::CandidateSource::Bundled {
+            provider: Box::new(AcceptedProvider::new(
+                "fixture",
+                crate::catalog::Config {
+                    spec: "https://api.example.com/spec".into(),
+                    prefix: Some("fixture".into()),
+                    pricing: Some(crate::pricing::advertised::PricingConfig {
+                        source: "https://api.example.com/prices".into(),
+                        format: crate::pricing::advertised::PricingFormat::X402Resources,
+                        key: None,
+                        unit: Some("call".into()),
+                        usd_as_usdc: false,
+                    }),
+                    ..Default::default()
+                },
+            )),
+        };
         record.built = None;
         record.prepare().unwrap();
-        state.generation += 1;
-        let snapshot = manager
-            .snapshot(&state, &inner.base, state.generation)
-            .unwrap();
-        inner.state = state;
+        let generation = inner.generation + 1;
+        let snapshot = manager.snapshot(&states, &inner.base, generation).unwrap();
+        inner.states = states;
+        inner.generation = generation;
         manager.catalog.publish(snapshot);
     }
 
@@ -411,14 +421,14 @@ mod tests {
                 *manager.pricing_prepared.lock().unwrap() = Some(prepared);
                 let owner = manager.clone();
                 let identity = id.clone();
-                let refresh = tokio::spawn(async move { owner.refresh_registered(&identity, 1).await });
+                let refresh = tokio::spawn(async move { owner.refresh_registered("owner", &identity, 1).await });
                 let proposed = tokio::time::timeout(Duration::from_secs(5), ready).await.unwrap().unwrap();
                 assert!(proposed[0].advertised_pricing.has_acquisition_owner());
                 {
                     let mut inner = manager.inner.lock().unwrap();
                     match refusal {
-                        "removed" => inner.state.records.get_mut(&id).unwrap().removed = true,
-                        "newer" => inner.state.records.get_mut(&id).unwrap().revision += 1,
+                        "removed" => inner.record_mut(&id).remove(),
+                        "newer" => inner.record_mut(&id).revision += 1,
                         "snapshot" => inner.base.views.clear(),
                         "save" => inner.stores["owner"].reject_writes(),
                         _ => unreachable!(),
@@ -443,17 +453,17 @@ mod tests {
                 let (manager, id) = manager(Some(directory.path().join("sources.sqlite"))).await;
                 configure_external_pricing(&manager, &id);
                 let previous = manager.catalog.read();
-                let mut record = manager.inner.lock().unwrap().state.records[&id].clone();
+                let mut record = manager.inner.lock().unwrap().record(&id).clone();
                 record.built = None;
                 {
                     let mut inner = manager.inner.lock().unwrap();
                     match refusal {
                         "registration_snapshot" => {
-                            inner.state.records.clear();
+                            inner.states.clear();
                             inner.base.views.clear();
                         }
                         "registration_save" => {
-                            inner.state.records.clear();
+                            inner.states.clear();
                             inner.stores["owner"].reject_writes();
                         }
                         "restore_conflict" => {
@@ -467,7 +477,7 @@ mod tests {
                 if refusal == "restore_conflict" {
                     let owner = manager.clone();
                     tokio::task::spawn_blocking(move || owner.restore()).await.unwrap().unwrap();
-                    assert!(manager.inner.lock().unwrap().state.records[&id].disabled.is_some());
+                    assert!(manager.inner.lock().unwrap().record(&id).disabled.is_some());
                 } else {
                     assert!(manager.commit("owner".into(), false, record).await.is_err());
                     assert!(Arc::ptr_eq(&previous, &manager.catalog.read()));
@@ -489,11 +499,21 @@ mod tests {
                 configure_external_pricing(&manager, &id);
                 {
                     let mut inner = manager.inner.lock().unwrap();
-                    let record = inner.state.records.get_mut(&id).unwrap();
+                    let record = inner.record_mut(&id);
                     record.document = document.lock().unwrap().to_string();
                     record.hash = hash(record.document.as_bytes());
                     record.updated_at = 0;
-                    record.candidate.provider.as_mut().unwrap().settings.catalog_cache_ttl_seconds = 120.into();
+                    record.candidate.provider_mut().settings.catalog_cache_ttl_seconds = 120.into();
+                    let mut clash=record.clone();
+                    clash.owner="peer".into();
+                    clash.targets=vec!["peer".into()];
+                    clash.id=Uuid::new_v4().to_string();
+                    let mut other=clash.clone();
+                    other.id=Uuid::new_v4().to_string();
+                    other.candidate.name="distinct".into();
+                    let peer_records = &mut inner.states.entry("peer".into()).or_default().records;
+                    peer_records.insert(clash.id.clone(),clash);
+                    peer_records.insert(other.id.clone(),other);
                 }
                 let observed_prices = prices.clone();
                 *manager.catalog.before_publish.lock().unwrap() = Some(Arc::new(move || {
@@ -503,6 +523,10 @@ mod tests {
                 tokio::task::spawn_blocking(move || owner.restore()).await.unwrap().unwrap();
                 entered.notified().await;
                 manager.catalog.before_publish.lock().unwrap().take();
+                assert!(manager.catalog.read().views["peer"].is_empty());
+                let saved=manager.inner.lock().unwrap().record(&id).clone();
+                assert!(manager.existing_registration("peer", saved.candidate.registration_key()).is_err());
+                assert_eq!(manager.inner.lock().unwrap().all_records().into_iter().filter(|r|r.owner=="peer" && r.disabled.is_some()).count(),2);
                 let current = manager.catalog.read().views["owner"][0].clone();
                 assert_eq!(current.tool.path, "/new");
                 assert_eq!(current.invoke_output(&Default::default()).await.unwrap().text, "repaired");
@@ -514,8 +538,8 @@ mod tests {
                 }).await.unwrap();
                 assert!(current.tool.advertised_pricing.external_description().is_none());
                 assert!(current.tool.advertised_pricing.amount().is_none());
-                assert_eq!(current.tool.advertised_pricing.source().as_deref(), Some("https://api.example.com/prices"));
-                assert_eq!(manager.inner.lock().unwrap().state.records[&id].updated_at, 0);
+                assert!(current.tool.advertised_pricing.is_external());
+                assert_eq!(manager.inner.lock().unwrap().record(&id).updated_at, 0);
                 manager.drain_owned_work().await;
             }
             for retire_before_completion in [false, true] {
@@ -575,19 +599,17 @@ mod tests {
     async fn invalid_runtime_refresh_retains_complete_previous_publication() {
         let (manager, id) = manager(None).await;
         let before = manager.catalog.read();
-        let document = manager.inner.lock().unwrap().state.records[&id]
-            .document
-            .clone();
+        let document = manager.inner.lock().unwrap().record(&id).document.clone();
         let (address, task) =
             crate::test_tls::serve(Router::new().route("/spec", get(|| async { "invalid json" })))
                 .await;
         *manager.fixture_endpoint.lock().unwrap() = Some(format!("https://{address}/spec"));
-        assert!(manager.refresh_registered(&id, 1).await.is_err());
+        assert!(manager.refresh_registered("owner", &id, 1).await.is_err());
         assert!(Arc::ptr_eq(&before, &manager.catalog.read()));
         {
             let inner = manager.inner.lock().unwrap();
-            assert_eq!(inner.state.records[&id].revision, 1);
-            assert_eq!(inner.state.records[&id].document, document);
+            assert_eq!(inner.record(&id).revision, 1);
+            assert_eq!(inner.record(&id).document, document);
         }
         task.abort();
         let _ = task.await;
@@ -702,7 +724,7 @@ mod tests {
             search.get("hint").is_none(),
             "terminal failure must not promise an active refresh"
         );
-        assert_eq!(manager.inner.lock().unwrap().state.records[&id].revision, 1);
+        assert_eq!(manager.inner.lock().unwrap().record(&id).revision, 1);
         assert_eq!(
             hits.load(Ordering::SeqCst),
             1,
@@ -727,7 +749,7 @@ mod tests {
         assert!(futures_util::poll!(drain.as_mut()).is_pending());
         release.notify_one();
         drain.await;
-        assert_eq!(manager.inner.lock().unwrap().state.records[&id].revision, 2);
+        assert_eq!(manager.inner.lock().unwrap().record(&id).revision, 2);
         assert!(!binding.refreshing());
         task.abort();
         let _ = task.await;
@@ -746,9 +768,14 @@ mod tests {
             entered.notified().await;
             let generation = {
                 let mut inner = manager.inner.lock().unwrap();
-                let mut state = inner.state.clone();
-                let record = state.records.get_mut(&id).unwrap();
-                record.removed = removed;
+                let mut states = inner.states.clone();
+                let record = states
+                    .values_mut()
+                    .find_map(|state| state.records.get_mut(&id))
+                    .unwrap();
+                if removed {
+                    record.remove();
+                }
                 record.document = r#"{"openapi":"3.0.3","servers":[{"url":"https://api.example.com"}],"paths":{"/current":{"get":{}}}}"#.into();
                 record.hash = hash(record.document.as_bytes());
                 record.built = None;
@@ -756,10 +783,10 @@ mod tests {
                 if !removed {
                     record.prepare().unwrap();
                 }
-                state.generation += 1;
-                let generation = state.generation;
-                let snapshot = manager.snapshot(&state, &inner.base, generation).unwrap();
-                inner.state = state;
+                let generation = inner.generation + 1;
+                let snapshot = manager.snapshot(&states, &inner.base, generation).unwrap();
+                inner.states = states;
+                inner.generation = generation;
                 manager.catalog.publish(snapshot);
                 generation
             };
@@ -773,7 +800,7 @@ mod tests {
             } else {
                 assert_eq!(snapshot.views["owner"][0].tool.path, "/current");
             }
-            assert_eq!(manager.inner.lock().unwrap().state.records[&id].revision, 2);
+            assert_eq!(manager.inner.lock().unwrap().record(&id).revision, 2);
             assert!(!binding.trigger());
             task.abort();
             let _ = task.await;
@@ -783,7 +810,7 @@ mod tests {
     #[tokio::test]
     async fn failed_snapshot_gates_have_no_independent_retention() {
         let (manager, id) = manager(None).await;
-        let record = manager.inner.lock().unwrap().state.records[&id].clone();
+        let record = manager.inner.lock().unwrap().record(&id).clone();
         let mut proposed = record.clone();
         proposed.revision += 1;
         let gate = manager.refresh_binding(&proposed);

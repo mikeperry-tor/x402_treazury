@@ -1,5 +1,6 @@
 //! Safe observations only; these fields never grant payment or retry authority.
 use super::SubmissionProgress;
+#[cfg(test)]
 use anyhow::Result;
 use std::{cell::Cell, future::Future};
 mod http;
@@ -20,7 +21,7 @@ pub(crate) enum ProviderFailure {
 impl ProviderFailure {
     #[cfg(test)]
     pub(super) fn from_body(body: &[u8]) -> Option<Self> {
-        let body: serde_json::Value = serde_json::from_slice(body).ok()?;
+        let body: serde_json::Value = crate::strict_json::value(body).ok()?;
         Self::from_json(&body)
     }
 
@@ -123,6 +124,7 @@ pub(crate) async fn scope<T>(work: impl Future<Output = T>) -> T {
 pub(crate) fn span(source: &str, method: &str) -> tracing::Span {
     // Keep correlation on WARN events when the operator filters out INFO.
     // Creating a span does not itself emit an event.
+    let method = crate::catalog::diagnostics::method_label(method);
     tracing::warn_span!("payment_call", call_id = %uuid::Uuid::new_v4(), source, method)
 }
 
@@ -176,12 +178,16 @@ pub(crate) fn transport_reason(error: &reqwest::Error) -> &'static str {
 }
 
 pub(crate) fn response(response: &reqwest::Response) {
+    response_parts(response.status(), response.headers());
+}
+
+pub(crate) fn response_parts(status: reqwest::StatusCode, headers: &reqwest::header::HeaderMap) {
     let _ = OBSERVATION.try_with(|cell| {
         cell.set(Observation {
-            last_http_status: Some(response.status().as_u16()),
-            payment_required: HeaderFacts::read(response.headers(), &["payment-required"], "error"),
+            last_http_status: Some(status.as_u16()),
+            payment_required: HeaderFacts::read(headers, &["payment-required"], "error"),
             payment_response: HeaderFacts::read(
-                response.headers(),
+                headers,
                 &["payment-response", "x-payment-response"],
                 "errorReason",
             ),
@@ -192,7 +198,7 @@ pub(crate) fn response(response: &reqwest::Response) {
 }
 
 pub(super) fn response_body(body: &[u8]) -> Option<ProviderFailure> {
-    let value = serde_json::from_slice::<serde_json::Value>(body).ok();
+    let value = crate::strict_json::value(body).ok();
     let kind = http::body_kind(body, value.as_ref());
     let _ = OBSERVATION.try_with(|cell| {
         cell.set(Observation {
@@ -214,82 +220,70 @@ pub(crate) fn omitted_extensions(extensions: &serde_json::Map<String, serde_json
     });
 }
 
-pub(crate) fn finish<T>(result: &Result<T>, progress: &SubmissionProgress, relay_call: bool) {
-    let pin = result
-        .as_ref()
-        .err()
-        .and_then(|error| error.downcast_ref::<super::PinError>())
-        .copied();
-    let relay = result
-        .as_ref()
-        .err()
-        .and_then(crate::discovery_relay::RelayFailure::retained);
-    let signer = result
-        .as_ref()
-        .err()
-        .and_then(|error| error.downcast_ref::<super::WalletSignerFailure>())
-        .copied();
-    let kind = pin
-        .map(super::PinError::code)
-        .or_else(|| relay.map(|failure| failure.kind()))
-        .or_else(|| signer.map(|_| "damaged_payment_signer"))
-        .unwrap_or_else(|| match result {
-            Err(error) if error.is::<super::PrivatePayerHandoff>() => "private_payer_handoff",
-            Err(error) if error.is::<super::IncompleteResponse>() => "partial_response",
-            Err(error) if error.is::<super::HttpFailure>() => "http_status",
-            Err(error) if error.is::<crate::rotation::error::AdmissionError>() => {
-                "payment_admission_or_dispatch"
-            }
-            Err(error) if error.is::<reqwest::Error>() => "http_transport_or_body",
-            _ => "operation",
-        });
-    let transport = result
-        .as_ref()
-        .err()
-        .and_then(|error| error.downcast_ref::<reqwest::Error>());
-    let reason = result
-        .as_ref()
-        .err()
-        .and_then(|error| error.downcast_ref::<crate::rotation::error::AdmissionError>())
-        .map(admission_reason);
-    let http_failure = result
-        .as_ref()
-        .err()
-        .and_then(|error| error.downcast_ref::<super::HttpFailure>());
-    let provider_failure = http_failure.and_then(|error| error.provider_failure);
-    let reason = pin
-        .map(super::PinError::reason)
-        .or_else(|| relay.map(|failure| failure.explanation()))
-        .or_else(|| signer.map(super::WalletSignerFailure::reason))
-        .or(reason)
-        .or_else(|| provider_failure.map(ProviderFailure::reason))
-        .or_else(|| {
-            http_failure
-                .filter(|error| error.status == reqwest::StatusCode::PAYMENT_REQUIRED)
-                .map(|_| "The provider rejected payment; the cause and settlement outcome remain unconfirmed")
-        });
+pub(super) fn finish_call<T>(
+    result: &super::error::CallResult<T>,
+    progress: &SubmissionProgress,
+    relay_call: bool,
+) {
+    finish_exchange(
+        result.as_ref().err().map(|e| (e.facts, &e.diagnostic)),
+        progress,
+        relay_call,
+    )
+}
+
+#[cfg(test)]
+fn finish<T>(result: &Result<T>, progress: &SubmissionProgress, relay_call: bool) {
+    finish_exchange(
+        result
+            .as_ref()
+            .err()
+            .map(|e| (super::error::ExchangeError::capture(e), e)),
+        progress,
+        relay_call,
+    )
+}
+
+fn find_reqwest(error: &anyhow::Error) -> Option<&reqwest::Error> {
+    error.downcast_ref::<reqwest::Error>().or_else(|| {
+        error.chain().find_map(|cause| {
+            cause
+                .downcast_ref::<crate::network::acquisition::Failure>()
+                .and_then(|failure| find_reqwest(&failure.error))
+        })
+    })
+}
+
+fn finish_exchange(
+    failure: Option<(super::error::ExchangeError, &anyhow::Error)>,
+    progress: &SubmissionProgress,
+    relay_call: bool,
+) {
+    use super::error::Cause;
+    let exchange = failure.map(|(facts, _)| facts);
+    let provider_failure = exchange.and_then(|e| e.response?.failure);
+    let transport = failure.and_then(|(_, e)| find_reqwest(e));
+    let (kind,reason) = match exchange.map(|e|e.cause) {
+        Some(Cause::Pin(pin)) => (pin.code(),Some(pin.reason())),
+        Some(Cause::Signer(signer)) => ("damaged_payment_signer",Some(signer.reason())),
+        Some(Cause::Relay(reason)) => (reason.code(), Some(reason.explanation())),
+        Some(Cause::Admission(admission,_)) => ("payment_admission_or_dispatch", Some(admission_reason(&admission))),
+        Some(Cause::Transport(_)) => ("http_transport_or_body",None),
+        Some(Cause::Http) => ("http_status",provider_failure.map(ProviderFailure::reason).or_else(|| {
+            (exchange?.status==Some(402)).then_some("The provider rejected payment; the cause and settlement outcome remain unconfirmed")
+        })),
+        Some(Cause::Other) | None => ("operation",None),
+        Some(cause) => (cause.code(),None),
+    };
     emit(
-        result.is_ok(),
+        failure.is_none(),
         kind,
         transport,
+        exchange.and_then(|e| e.cause.transport()),
         progress,
         relay_call,
         reason,
         provider_failure.map(ProviderFailure::code),
-    );
-}
-
-/// Direct callers own body consumption; observe only the returned headers here.
-pub(crate) fn finish_response(response: &reqwest::Response, progress: &SubmissionProgress) {
-    self::response(response);
-    emit(
-        response.status().is_success(),
-        "http_status",
-        None,
-        progress,
-        false,
-        None,
-        None,
     );
 }
 
@@ -335,6 +329,7 @@ fn failure_reason(kind: &str, transport: Option<&str>) -> &'static str {
         (_, Some(_)) => "The HTTP request or response failed during transport",
         ("http_status", None) => "The server returned an unsuccessful HTTP status",
         ("partial_response", None) => "The server returned an incomplete response",
+        ("download_limit", None) => "The response exceeded the configured download limit",
         ("private_payer_handoff", None) => {
             "Private request headers cannot be sent under another wallet; this call has stopped"
         }
@@ -342,10 +337,12 @@ fn failure_reason(kind: &str, transport: Option<&str>) -> &'static str {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit(
     success: bool,
     failure_kind: &'static str,
     transport: Option<&reqwest::Error>,
+    transport_reason: Option<&'static str>,
     progress: &SubmissionProgress,
     relay_call: bool,
     reason: Option<&'static str>,
@@ -359,7 +356,6 @@ fn emit(
     let wallet_id = observation
         .signer_wallet_id
         .filter(|_| failure_kind == "damaged_payment_signer");
-    let transport_reason = transport.map(transport_reason);
     let reason = reason.unwrap_or_else(|| failure_reason(failure_kind, transport_reason));
     let io = transport.and_then(|error| {
         let mut cause = std::error::Error::source(error);
@@ -481,7 +477,7 @@ mod tests {
             let response = reqwest::Response::from(response);
             self::response(&response);
             let result = super::super::PaidClient::unsigned()
-                .response_output(response, true, false)
+                .response_output(super::super::UnsignedResponse::Streaming(response), true, false)
                 .await;
             let error = result.as_ref().unwrap_err();
             assert_eq!(
@@ -624,6 +620,7 @@ mod tests {
                 .with_writer(log.reopen().unwrap())
                 .finish();
             scope(async {
+                let _span = span("fixture", "PRIVATE_METHOD").entered();
                 // A later output/preparation failure must not blame an earlier 402.
                 OBSERVATION.with(|cell| {
                     cell.set(Observation {
@@ -648,6 +645,8 @@ mod tests {
             .with_subscriber(subscriber)
             .await;
             let logs = std::fs::read_to_string(log.path()).unwrap();
+            assert!(!logs.contains("PRIVATE_METHOD"));
+            assert!(logs.contains("[redacted]"));
             assert_eq!(logs.contains("Payment call completed"), debug, "{logs}");
             assert_eq!(
                 logs.contains("Relay payment attempt failed"),
@@ -679,5 +678,18 @@ mod tests {
             }
             assert!(!logs.contains("PRIVATE_"), "{logs}");
         }
+    }
+
+    #[tokio::test]
+    async fn find_reqwest_unwraps_acquisition_failure() {
+        let reqwest_error = reqwest::Client::new()
+            .get("://invalid")
+            .send()
+            .await
+            .unwrap_err();
+        let wrapped = anyhow::Error::new(crate::network::acquisition::Failure::body(
+            anyhow::Error::new(reqwest_error),
+        ));
+        assert!(find_reqwest(&wrapped).is_some());
     }
 }

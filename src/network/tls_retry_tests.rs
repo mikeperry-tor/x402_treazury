@@ -515,12 +515,7 @@ fn tls_failures_retry_only_unsigned_tor_consumers_in_isolated_process() {
                 .envs(std::env::var("LLVM_PROFILE_FILE").map(|v|("LLVM_PROFILE_FILE",v)))
                 .env("TREAZURY_TLS_RETRY_CHILD",mode)
                 .args(["--exact","network::tls_retry_tests::tls_failures_retry_only_unsigned_tor_consumers_in_isolated_process","--nocapture"]).output().unwrap();
-            assert!(
-                output.status.success(),
-                "{mode}: {}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+            crate::exact::assert_passed(&output);
         }
         return;
     }
@@ -648,7 +643,9 @@ async fn fixture() {
                             http_cache_enabled: false,
                             ..Default::default()
                         };
-                        crate::catalog::load_json_discovery(&cfg).await.is_ok()
+                        crate::catalog::load_and_commit_json_discovery(&cfg, global())
+                            .await
+                            .is_ok()
                     }
                     "api" => crate::payment::PaidClient::new(payer)
                         .execute_response(crate::catalog::RoutedRequest {
@@ -935,13 +932,16 @@ async fn body_cases(
             .http_participating(&identity, &endpoint, None, false, HttpPolicy::COMPATIBLE)
             .unwrap();
         let success = match consumer {
-            "catalog" => crate::catalog::load_json_discovery(&crate::catalog::Config {
-                spec: endpoint.clone(),
-                allow_http1: true,
-                allow_tls12: true,
-                http_cache_enabled: false,
-                ..Default::default()
-            })
+            "catalog" => crate::catalog::load_and_commit_json_discovery(
+                &crate::catalog::Config {
+                    spec: endpoint.clone(),
+                    allow_http1: true,
+                    allow_tls12: true,
+                    http_cache_enabled: false,
+                    ..Default::default()
+                },
+                global(),
+            )
             .await
             .is_ok(),
             "base" => crate::rotation::base::BaseRpc::new(&endpoint)

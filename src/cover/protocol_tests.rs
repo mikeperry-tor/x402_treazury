@@ -30,12 +30,7 @@ fn stream_limits_and_faults_in_isolated_process() {
         .env("TREAZURY_COVER_PROTOCOL_CHILD", "1")
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::exact::assert_passed(&output);
 }
 async fn run() {
     let capture: wire::Capture = Arc::default();

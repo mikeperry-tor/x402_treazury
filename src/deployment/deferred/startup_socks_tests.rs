@@ -36,13 +36,7 @@ async fn late_socks_endpoint_recovers_serving_discovery() {
         .output()
         .await
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    crate::exact::assert_passed(&output);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

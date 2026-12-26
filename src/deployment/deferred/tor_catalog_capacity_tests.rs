@@ -81,13 +81,7 @@ async fn retry_waits_release_catalog_slots_in_serving_inspection_and_warming() {
         .output()
         .await
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    crate::exact::assert_passed(&output);
 }
 
 #[tokio::test]
@@ -240,13 +234,7 @@ async fn pricing_and_deferred_catalogs_share_actual_socks_scope_capacity() {
         .output()
         .await
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    crate::exact::assert_passed(&output);
 }
 
 #[tokio::test]

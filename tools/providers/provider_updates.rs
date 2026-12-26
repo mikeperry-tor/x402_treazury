@@ -101,7 +101,6 @@ struct Provider {
     config: Option<Config>,
     inputs: Vec<Read>,
     asset: Option<Read>,
-    #[serde(default)]
     pricing: Vec<Read>,
     evidence: Option<Evidence>,
     outcome: String,
@@ -249,7 +248,7 @@ async fn capture_provider(
     evidence: Option<Evidence>,
 ) -> Result<Provider> {
     let raw = std::fs::read(path)?;
-    let table: toml::Table = toml::from_str(std::str::from_utf8(&raw)?)?;
+    let table: toml::Table = x402_treazury::config_io::parse_toml(std::str::from_utf8(&raw)?)?;
     // Bundled definitions cannot extend files; never discover unselected inputs.
     ensure!(
         !table.contains_key("extends"),
@@ -283,11 +282,11 @@ async fn capture_provider(
     // The configured external pricing document is the provider's own authority.
     // Pricing evidence is advisory, so it stays out of the schema-affecting inputs.
     let mut pricing = vec![];
-    if let Ok(Some(configured)) = cfg.effective_pricing()
+    if let Some(configured) = &cfg.pricing
         && configured.source != "catalog"
     {
         pricing.push(pending_read(&Source {
-            url: configured.source,
+            url: configured.source.clone(),
             purpose: "pricing".into(),
         }));
     }
@@ -334,7 +333,8 @@ async fn capture(ids: Vec<String>, offline: bool) -> Result<PathBuf> {
         );
     }
     let metadata_raw = std::fs::read("tools/providers/evidence.toml")?;
-    let metadata: BTreeMap<String, Evidence> = toml::from_str(std::str::from_utf8(&metadata_raw)?)?;
+    let metadata: BTreeMap<String, Evidence> =
+        x402_treazury::config_io::parse_toml(std::str::from_utf8(&metadata_raw)?)?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_nanos();
@@ -482,7 +482,8 @@ async fn capture_completions(
     Ok(())
 }
 fn replay(run: &Path) -> Result<Run> {
-    let report: Run = serde_json::from_slice(&std::fs::read(run.join("capture.json"))?)?;
+    let report: Run =
+        x402_treazury::config_io::parse_json(&std::fs::read(run.join("capture.json"))?)?;
     ensure!(report.format == 1, "unsupported capture version");
     bytes(run, &report.metadata)?;
     Ok(report)
@@ -743,7 +744,11 @@ mod tests {
     #[tokio::test]
     async fn query_bearing_pricing_source_is_unavailable_but_does_not_fail_the_provider() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("spec.json"), "{}").unwrap();
+        std::fs::write(
+            dir.path().join("spec.json"),
+            r#"{"openapi":"3.1.0","info":{"title":"Demo","version":"1.0"},"servers":[{"url":"https://api.example.com"}],"paths":{"/one":{"get":{"responses":{"200":{"description":"ok"}}}}}}"#,
+        )
+        .unwrap();
         std::fs::write(dir.path().join("guide.md"), "guide").unwrap();
         let path = dir.path().join("provider.toml");
         std::fs::write(
@@ -766,6 +771,129 @@ mod tests {
             "source unavailable: invalid public evidence URL"
         );
         assert!(provider.pricing[0].hash.is_none());
+        let config = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, config.replace("token=x", "token=changed")).unwrap();
+        let current = capture_provider(
+            dir.path(),
+            "demo",
+            path.to_str().unwrap(),
+            provider.evidence.clone(),
+        )
+        .await
+        .unwrap();
+        for (prior, changed) in [(&provider, true), (&current, false)] {
+            let packet =
+                compare::compare_provider(dir.path(), &current, Some((dir.path(), prior))).unwrap();
+            assert!(
+                packet["runtime"]["effective"]["GET /one"].is_object(),
+                "fixture must compile so runtime.config is emitted: {packet}"
+            );
+            let serialized = packet.to_string();
+            assert!(
+                !serialized.contains("token="),
+                "leaked pricing URL: {serialized}"
+            );
+            assert_eq!(packet["pricing"]["relocation"]["source_changed"], changed);
+            assert!(packet["pricing"]["external_source"].is_null());
+            assert!(packet["pricing"]["relocation"]["previous_external_source"].is_null());
+            assert!(packet["runtime"]["config"]["pricing"]["source"].is_null());
+        }
+
+        // Replayed evidence with a hashed query-bearing pricing read also redacts
+        // pricing.signals.sources via display_read_source.
+        let mut replayed = current.clone();
+        let body = br#"{"price":"0.01"}"#;
+        replayed.pricing[0].source = "https://example.com/pricing?token=replayed_secret".into();
+        replayed.pricing[0].hash = Some(store(dir.path(), body).unwrap());
+        replayed.pricing[0].outcome = "captured".into();
+        let replayed_packet = compare::compare_provider(dir.path(), &replayed, None).unwrap();
+        let signals = replayed_packet["pricing"]["signals"]["sources"]
+            .as_array()
+            .unwrap();
+        assert_eq!(signals.len(), 1);
+        assert!(
+            !replayed_packet.to_string().contains("replayed_secret"),
+            "leaked replayed pricing signal URL: {replayed_packet}"
+        );
+
+        // Rejected help_url (including uppercase scheme and [overrides.*]) and
+        // rejected remote spec URLs are omitted from packets, overrides, and raw diffs.
+        let help_path = dir.path().join("provider-help.toml");
+        std::fs::write(
+            &help_path,
+            "spec='spec.json'\nprefix='demo'\nhelp_url='HTTPS://example.com/help?help_secret=1'\n[overrides.demo_help]\ndescription='Custom help note'\n",
+        )
+        .unwrap();
+        let help_prior = capture_provider(
+            dir.path(),
+            "demo",
+            help_path.to_str().unwrap(),
+            provider.evidence.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(help_prior.outcome, "source unavailable");
+        std::fs::write(
+            &help_path,
+            "spec='spec.json'\nprefix='demo'\nhelp_url='HTTPS://example.com/help?help_secret=2'\n[overrides.demo_help]\ndescription='Updated help note'\n",
+        )
+        .unwrap();
+        let help_current = capture_provider(
+            dir.path(),
+            "demo",
+            help_path.to_str().unwrap(),
+            provider.evidence.clone(),
+        )
+        .await
+        .unwrap();
+        let help_packet =
+            compare::compare_provider(dir.path(), &help_current, Some((dir.path(), &help_prior)))
+                .unwrap();
+        assert!(help_packet["runtime"]["effective"]["GET /one"].is_object());
+        assert!(help_packet["runtime"]["overrides"][0]["effective"].is_object());
+        let help_serialized = help_packet.to_string();
+        assert!(
+            !help_serialized.contains("help_secret="),
+            "leaked help_url: {help_serialized}"
+        );
+        assert!(help_packet["runtime"]["config"]["help_url"].is_null());
+
+        let spec_path = dir.path().join("provider-spec.toml");
+        std::fs::write(
+            &spec_path,
+            "spec='https://example.com/spec.json?spec_secret=1'\nprefix='demo'\n",
+        )
+        .unwrap();
+        let spec_prior = capture_provider(
+            dir.path(),
+            "demo",
+            spec_path.to_str().unwrap(),
+            provider.evidence.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(spec_prior.outcome, "source unavailable");
+        std::fs::write(
+            &spec_path,
+            "spec='https://example.com/spec.json?spec_secret=2'\nprefix='demo'\n",
+        )
+        .unwrap();
+        let spec_current = capture_provider(
+            dir.path(),
+            "demo",
+            spec_path.to_str().unwrap(),
+            provider.evidence.clone(),
+        )
+        .await
+        .unwrap();
+        let spec_packet =
+            compare::compare_provider(dir.path(), &spec_current, Some((dir.path(), &spec_prior)))
+                .unwrap();
+        let spec_serialized = spec_packet.to_string();
+        assert!(
+            !spec_serialized.contains("spec_secret="),
+            "leaked spec URL: {spec_serialized}"
+        );
     }
 
     #[test]

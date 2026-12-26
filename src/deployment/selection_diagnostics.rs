@@ -37,6 +37,7 @@ pub(super) fn report_completed(
             && let Some(names) = conflicts.get(name).filter(|names| !names.is_empty())
             && previous_conflicts.get(name) != Some(names)
         {
+            let names = catalog::diagnostics::conflict_labels(names);
             tracing::warn!(
                 server = name,
                 category = "ambiguous_tool_names",
@@ -151,7 +152,12 @@ fn removal_causes(removals: &BTreeMap<String, Vec<String>>, pattern: &Regex) -> 
             names
                 .iter()
                 .find(|name| pattern.is_match(name))
-                .map(|name| format!("{reason} (removes {name})"))
+                .map(|name| {
+                    format!(
+                        "{reason} (removes {})",
+                        catalog::diagnostics::tool_label(name)
+                    )
+                })
         })
         .collect()
 }
@@ -206,9 +212,10 @@ fn source_filter_removals(id: &str, source: &Source) -> Result<BTreeMap<String, 
         cfg.prefix.as_deref().unwrap(),
     )?;
     let mut rules = Vec::new();
-    for excluded in &cfg.exclude_tools {
+    for (index, excluded) in cfg.exclude_tools.iter().enumerate() {
+        let label = super::selector_label(excluded, "exclude_tools", index);
         rules.push((
-            format!("sources.{id}.exclude_tools contains {excluded:?}"),
+            format!("sources.{id}.exclude_tools contains {label:?}"),
             vec![pattern(excluded)?],
             true,
         ));
@@ -439,6 +446,99 @@ mod tests {
         assert!(actual[0].explanation.contains(
             "sources.alias.exclude_tools contains \"vendor_help\" (removes vendor_help)"
         ));
+    }
+
+    #[tokio::test]
+    async fn unmatched_selector_diagnostics_use_positions_for_arbitrary_values() {
+        if crate::test_log_capture::run_in_child(
+            "deployment::selection_diagnostics::tests::unmatched_selector_diagnostics_use_positions_for_arbitrary_values",
+        ) {
+            return;
+        }
+        let marker = "https://example.invalid/PRIVATE_SELECTOR";
+        let (_, logs) = crate::limits::tests::capture(async {
+            let routed = source(&format!("exclude_tools=['{marker}','ordinary_name']"))
+                .with_send_tools(
+                    "alias",
+                    Some(
+                        serde_json::from_value(json!([
+                            {"to":"exclude","tools":[marker]}, {"to":"main"}
+                        ]))
+                        .unwrap(),
+                    ),
+                )
+                .unwrap();
+            let sources = BTreeMap::from([("alias".into(), routed)]);
+            let mut server = listener();
+            server.exclude_tools = vec![marker.into()];
+            report_test_selection(
+                &BTreeMap::from([("main".into(), server.clone())]),
+                &sources,
+                None,
+            );
+            server.include_tools = vec![marker.into()];
+            let listener =
+                listener_tool_inventory("main", &server, &sources, &BTreeMap::new(), false)
+                    .err()
+                    .unwrap();
+            let routing = source("")
+                .with_send_tools(
+                    "alias",
+                    Some(
+                        serde_json::from_value(json!([
+                            {"to":"main","tools":[marker]}, {"to":"main"}
+                        ]))
+                        .unwrap(),
+                    ),
+                )
+                .err()
+                .unwrap();
+            let mut config = sources["alias"].config.clone();
+            config.include_tools = vec![marker.into()];
+            let provider = catalog::build_tools(&config, &sources["alias"].document, "vendor")
+                .err()
+                .unwrap();
+            for error in [listener, routing, provider] {
+                assert!(!format!("{error:?}").contains("PRIVATE_SELECTOR"));
+            }
+            let mut a = source("");
+            a.tools[0].name = marker.into();
+            let mut b = source("");
+            b.tools[0].name = marker.into();
+            let sources = BTreeMap::from([("alias".into(), a), ("other".into(), b)]);
+            server.sources.push("other".into());
+            server.exclude_tools.clear();
+            let strict =
+                listener_tool_inventory("main", &server, &sources, &BTreeMap::new(), false)
+                    .err()
+                    .unwrap();
+            assert!(!format!("{strict:?}").contains("PRIVATE_SELECTOR"));
+            let inventory =
+                listener_tool_inventory("main", &server, &sources, &BTreeMap::new(), true).unwrap();
+            assert_eq!(inventory.conflicts, [marker]);
+            let removal = removal_causes(
+                &BTreeMap::from([("excluded".into(), inventory.conflicts.clone())]),
+                &pattern(marker).unwrap(),
+            );
+            assert_eq!(removal.len(), 1);
+            assert!(!removal[0].contains("PRIVATE_SELECTOR"));
+            let selected = selection("main", &server, &sources);
+            report_completed(
+                &BTreeMap::from([("main".into(), server)]),
+                &sources,
+                &BTreeMap::new(),
+                &BTreeMap::from([("main".into(), selected)]),
+                &BTreeMap::from([("main".into(), inventory.conflicts)]),
+                &BTreeMap::new(),
+                None,
+            );
+        })
+        .await;
+        assert!(!logs.contains("PRIVATE_SELECTOR"));
+        assert!(logs.contains("ambiguous_tool_names"));
+        assert!(logs.contains("ordinary_name"));
+        assert!(logs.contains("send_tools[0].tools[0]"));
+        assert!(logs.contains("exclude_tools[0]"));
     }
 
     #[tokio::test]

@@ -27,10 +27,7 @@ async fn actual_builds_are_reused_across_unrelated_add_static_publication_and_re
         .await
         .unwrap();
     let id = registered_id(&m, &first);
-    let built = m.inner.lock().unwrap().state.records[&id]
-        .built
-        .clone()
-        .unwrap();
+    let built = m.inner.lock().unwrap().record(&id).built.clone().unwrap();
     let (tool_name, help) = {
         let snapshot = m.catalog.read();
         let tool = &snapshot.views["writer"][0];
@@ -43,13 +40,12 @@ async fn actual_builds_are_reused_across_unrelated_add_static_publication_and_re
     assert_eq!(builds.load(Ordering::SeqCst), 2);
     assert!(Arc::ptr_eq(
         &built,
-        m.inner.lock().unwrap().state.records[&id]
-            .built
-            .as_ref()
-            .unwrap()
+        m.inner.lock().unwrap().record(&id).built.as_ref().unwrap()
     ));
     let base = m.static_snapshot().await.unwrap();
-    m.replace_static(base.generation, base).await.unwrap();
+    m.replace_static_retiring(base.generation, base, None)
+        .await
+        .unwrap();
     assert_eq!(builds.load(Ordering::SeqCst), 2);
     let current_help = m.catalog.read().views["writer"]
         .iter()
@@ -63,6 +59,7 @@ async fn actual_builds_are_reused_across_unrelated_add_static_publication_and_re
             "writer",
             import::RegistrationKey::Specification("https://api.example.com/first.json"),
         )
+        .unwrap()
         .unwrap();
     assert_eq!(result["omitted_operations"][0]["path"], "/unsupported");
     drop(m);
@@ -78,6 +75,7 @@ async fn actual_builds_are_reused_across_unrelated_add_static_publication_and_re
             "writer",
             import::RegistrationKey::Specification("https://api.example.com/first.json"),
         )
+        .unwrap()
         .unwrap();
     assert_eq!(result["omitted_operations"][0]["path"], "/unsupported");
 }
@@ -131,12 +129,14 @@ async fn generated_name_builds_once_under_the_final_name_and_keeps_failure_atomi
     );
     let mut record = {
         let lock = m.inner.lock().unwrap();
-        lock.state.records.values().next().unwrap().clone()
+        lock.all_records().into_iter().next().unwrap().clone()
     };
     record.id = Uuid::new_v4().to_string();
     record.candidate.name = "api-example-com".into();
-    record.candidate.spec_url = "https://api.example.com/third.json".into();
-    record.candidate.selection.include_tools = vec!["dyn_api-example-com__read".into()];
+    record
+        .candidate
+        .set_url("https://api.example.com/third.json".into());
+    record.candidate.selection_mut().include_tools = vec!["dyn_api-example-com__read".into()];
     record.built = None;
     let before = m.catalog.read();
     assert!(
@@ -144,12 +144,12 @@ async fn generated_name_builds_once_under_the_final_name_and_keeps_failure_atomi
         "final name must reapply name-based selections before persistence"
     );
     assert!(Arc::ptr_eq(&before, &m.catalog.read()));
-    assert_eq!(m.inner.lock().unwrap().state.records.len(), 2);
+    assert_eq!(m.inner.lock().unwrap().all_records().len(), 2);
 }
 
 #[test]
 fn compact_tag_projection_matches_operation_inventory_without_schema_rebuilds() {
-    let c: Candidate = serde_json::from_value(candidate("tags", "process", "server")).unwrap();
+    let c: Candidate = serde_json::from_value(candidate("tags", "process")).unwrap();
     let mut doc = spec();
     doc["paths"]["/read"]["GET"] = json!({"tags":["ignored-uppercase"]});
     doc["paths"]["/untagged"] = json!({"get":{}});
@@ -175,7 +175,7 @@ fn compact_tag_projection_matches_operation_inventory_without_schema_rebuilds() 
         (vec!["READ"], vec![]),
         (vec!["ignored-uppercase"], vec![]),
     ] {
-        let mut listener = listeners(false).remove("writer").unwrap();
+        let mut listener = listeners().remove("writer").unwrap();
         listener.tags = include.into_iter().map(str::to_owned).collect();
         listener.exclude_tags = exclude.into_iter().map(str::to_owned).collect();
         let expected: Vec<_> = built
@@ -208,7 +208,7 @@ async fn changed_serialized_inputs_rebuild_and_never_persist_derived_results() {
         .unwrap();
     let id = registered_id(&m, &response);
     let lock = m.inner.lock().unwrap();
-    let record = &lock.state.records[&id];
+    let record = lock.record(&id);
     let original = record.built.clone().unwrap();
     let saved = serde_json::to_value(record).unwrap();
     assert!(saved.get("built").is_none());
@@ -217,7 +217,11 @@ async fn changed_serialized_inputs_rebuild_and_never_persist_derived_results() {
         let mut saved = saved.clone();
         match field {
             "name" => saved["candidate"]["name"] = json!("changed"),
-            "base_url" => saved["candidate"]["base_url"] = json!("https://other.example.com"),
+            "base_url" => {
+                let mut doc = spec();
+                doc["servers"][0]["url"] = json!("https://other.example.com");
+                saved["document"] = json!(doc.to_string());
+            }
             "selection" => saved["candidate"]["selection"]["include"] = json!(["/read"]),
             "document" => {
                 let mut doc = spec();
@@ -242,7 +246,7 @@ async fn changed_serialized_inputs_rebuild_and_never_persist_derived_results() {
             ),
             "base_url" => assert_eq!(
                 record.built.as_ref().unwrap().base,
-                "https://other.example.com"
+                "https://other.example.com/"
             ),
             "selection" => assert_eq!(record.built.as_ref().unwrap().tools.len(), 1),
             "document" => assert_eq!(record.built.as_ref().unwrap().tools.len(), 3),

@@ -73,22 +73,20 @@ impl Binding {
     pub(crate) fn observe(
         self: &Arc<Self>,
         facts: Option<crate::payment::ResponseFacts>,
-        error: Option<&anyhow::Error>,
+        error: Option<&crate::payment::error::ExchangeError>,
     ) {
-        let Some(facts) =
-            facts.or_else(|| error.and_then(crate::payment::ResponseFacts::from_error))
-        else {
+        use crate::payment::error::{Attribution, Phase};
+        let Some(facts) = facts.or_else(|| error.and_then(|e| e.response)) else {
             return;
         };
-        if !facts.unsigned_target {
+        if !facts.unsigned_target || facts.destination_rejected {
             return;
         }
-        // A decoded destination belongs to the API. A failed relay envelope does not.
-        let status = facts.destination.or_else(|| {
-            (!error.is_some_and(|e| crate::discovery_relay::RelayFailure::retained(e).is_some()))
-                .then_some(facts.provider)
-                .flatten()
-        });
+        let status = match error.map(|e| (e.attribution, e.phase)) {
+            Some((Attribution::RelayService, _) | (Attribution::Origin, Phase::Signed)) => return,
+            Some((Attribution::RelayTarget, _)) => facts.destination,
+            _ => facts.destination.or(facts.provider),
+        };
         if status.is_some_and(|s| matches!(s.as_u16(), 404 | 405 | 410)) {
             self.trigger();
         }
@@ -157,12 +155,11 @@ mod tests {
         assert!(hints.operation("GET", "/first").get().is_some());
         binding.retire();
         let price = crate::pricing::advertised::NormalizedPrice::parse(
-            &crate::pricing::advertised::PricingConfig::legacy(""),
+            &crate::pricing::advertised::PricingConfig::catalog("pricing"),
             &serde_json::json!({"price":{"currency":"USD","amount":"9"}}),
         );
         for tool in &tools {
-            tool.advertised_pricing
-                .replace(price.clone(), "late-document".into(), None);
+            tool.advertised_pricing.replace(price.clone(), None);
             assert!(tool.advertised_pricing.amount().is_none());
             assert!(tool.advertised_pricing.external_description().is_none());
             assert!(

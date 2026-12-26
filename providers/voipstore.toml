@@ -7,9 +7,13 @@ include = ["/agent/v1", ""]
 # Prepaid funding is deliberately unavailable to avoid persistent balance linkage
 # and upfront spending beyond individual purchases.
 exclude = ["/agent/v1/topup"]
-pricing_key = "x-payment-info"
 help_url = "https://api.voipstore.xyz/llms.txt"
 instructions_text = "Find service_id and country_id in the catalog, obtain a quote, then purchase using the returned quote ID and matching service, country and operator. Poll the returned order_id for SMS status. Purchases use direct x402 payment; prepaid funding is unavailable."
+
+[pricing]
+source = "catalog"
+format = "payment-info"
+key = "x-payment-info"
 
 [overrides.voipstore_quote]
 description = "Get a price quote for service_id and country_id from the catalog, with an optional operator preference. Quotes lock the price for five minutes. Pass the returned quote ID as X-Quote-Id when purchasing with the same selection."

@@ -97,11 +97,7 @@ fn external_pricing_enriches_live_descriptions_without_becoming_observed() {
     let price = NormalizedPrice::payment_requirements(&json!([{
         "scheme":"exact", "network":"eip155:8453", "asset":crate::payment::USDC, "amount":"10000"
     }]));
-    tool.advertised_pricing.replace(
-        price,
-        "https://api.example.com/.well-known/x402".into(),
-        None,
-    );
+    tool.advertised_pricing.replace(price, None);
     assert_eq!(
         tool.render_description(None),
         "Read records. Advertised exact offer: ~$0.01/request [external pricing]. Configured pricing: Vendor lists $0.05 per record."
@@ -158,8 +154,7 @@ fn legacy_external_offer_alias_preserves_differing_and_sample_only_prices() {
             record["unit"] = json!("record");
         }
         let price = NormalizedPrice::parse(&pricing, &record);
-        tool.advertised_pricing
-            .replace(price, pricing.source.clone(), None);
+        tool.advertised_pricing.replace(price, None);
         let rendered = tool.render_description(None);
         assert_eq!(
             rendered.contains("Configured pricing:"),
@@ -211,8 +206,7 @@ fn legacy_external_tariffs_match_current_listed_pricing() {
         .unwrap()
         .remove(0);
         let price = NormalizedPrice::parse(&pricing, &metadata);
-        tool.advertised_pricing
-            .replace(price, pricing.source.clone(), None);
+        tool.advertised_pricing.replace(price, None);
         assert_eq!(
             tool.render_description(None),
             format!("Read. Listed: {listed}. Empty results are free.")
@@ -269,8 +263,7 @@ fn external_pricing_collapses_a_copied_legacy_tariff_and_exact_offer() {
         )
         .unwrap()
         .remove(0);
-        tool.advertised_pricing
-            .replace(price.clone(), price_config.source.clone(), None);
+        tool.advertised_pricing.replace(price.clone(), None);
         assert_eq!(
             tool.render_description(None),
             format!(
@@ -298,8 +291,7 @@ fn external_pricing_collapses_a_copied_legacy_tariff_and_exact_offer() {
             "accepts":[{"scheme":"exact","network":"eip155:8453","asset":crate::payment::USDC,"amount":"1000"}]
         }),
     );
-    tool.advertised_pricing
-        .replace(conflict, price_config.source, None);
+    tool.advertised_pricing.replace(conflict, None);
     assert!(tool.advertised_pricing.amount().is_none());
     assert_eq!(
         tool.render_description(None),
@@ -327,7 +319,7 @@ fn digest_tariffs_work_by_default_and_defer_to_external_pricing() {
     assert!(tool.description.ends_with("Cost: unknown."));
     assert!(tool.advertised_pricing.amount().is_none());
     let cfg = Config {
-        pricing_key: Some("x-declared".into()),
+        pricing: Some(Config::catalog_pricing("x-declared").unwrap()),
         ..Default::default()
     };
     for cfg in [Config::default(), cfg] {
@@ -343,7 +335,7 @@ fn digest_tariffs_work_by_default_and_defer_to_external_pricing() {
 #[test]
 fn a_partial_metered_range_remains_visible_during_an_observed_call() {
     let cfg = Config {
-        pricing_key: Some("x-price".into()),
+        pricing: Some(Config::catalog_pricing("x-price").unwrap()),
         ..Default::default()
     };
     let root = json!({"paths":{"/read":{"get":{"summary":"Read records.",
@@ -387,8 +379,7 @@ fn expiry_of_external_pricing_keeps_local_credit_terms() {
     let offer = NormalizedPrice::payment_requirements(&json!([
         {"scheme":"exact","network":"eip155:8453","asset":crate::payment::USDC,"amount":"10000"}
     ]));
-    tool.advertised_pricing
-        .replace(offer, cfg.pricing.unwrap().source, None);
+    tool.advertised_pricing.replace(offer, None);
     assert!(tool.render_description(None).contains("[external pricing]"));
     tool.advertised_pricing.set_expires(0);
     assert_eq!(tool.render_description(None), tool.description);

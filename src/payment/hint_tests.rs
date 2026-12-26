@@ -513,7 +513,7 @@ async fn managed_mcp_outputs_keep_their_offer_across_success_media_and_errors() 
     let f = fixture().await;
     let mut tools = crate::catalog::build_tools(
         &crate::catalog::Config {
-            pricing_key: Some("x-price".into()),
+            pricing: Some(crate::catalog::Config::catalog_pricing("x-price").unwrap()),
             ..Default::default()
         },
         &json!({"paths":{"/items":{"get":{
@@ -689,7 +689,7 @@ async fn managed_body_rejection_retains_offer_status_and_liability_without_repla
         Some(reqwest::StatusCode::OK)
     );
     assert!(error.is::<crate::limits::DownloadLimit>());
-    assert!(error.is::<super::PossiblePayment>());
+    assert!(crate::payment::may_have_charged(&error));
     let presented = super::present_api_error(&error).unwrap();
     assert!(presented.contains("max_response_bytes=1024"));
     assert_eq!(f.unsigned.load(Ordering::SeqCst), 1);

@@ -12,12 +12,7 @@ use x402_treazury::{
     network::{IsolationId, Mode, NetworkContext, NetworkPolicy},
 };
 
-fn fixture_network_config(directory: &std::path::Path) -> std::path::PathBuf {
-    let path = directory.join("fixture-network.toml");
-    let ca = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tls/ca.pem");
-    std::fs::write(&path, format!("[network]\ntrusted_ca_files=[{ca:?}]\n")).unwrap();
-    path
-}
+use tls::fixture_network_config;
 
 struct PendingBody {
     id: usize,
@@ -338,11 +333,7 @@ async fn parallel_discovery_keeps_origin_credentials() {
         .output()
         .await
         .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
+    crate::exact::assert_passed(&result);
 }
 #[tokio::test]
 #[ignore = "subprocess helper owns immutable Tor policy"]
@@ -961,3 +952,7 @@ async fn optional_remote_base_url_failures_are_isolated_but_authored_urls_are_st
     assert!(Deployment::load_for_unsigned_serving(&path).await.is_err());
     server.abort();
 }
+
+#[cfg(test)]
+#[path = "support/exact.rs"]
+mod exact;
