@@ -1,6 +1,6 @@
 # Deferred qualification session launch handoff
 
-**Status:** Deferred (baseline inspected at `27714610`). Follow the
+**Status:** Deferred (baseline inspected at `8ba999d1`). Follow the
 [planning workflow](../../workflows/planning.md) and
 [review workflow](../../workflows/review.md) if activated.
 
