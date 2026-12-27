@@ -1290,8 +1290,7 @@ impl PaidClient {
             match self.relay_for_response(&request, method, unsigned_only, progress, &response) {
                 Ok(Some(plan)) => {
                     let delay =
-                        crate::network::parse_retry_after(response.status(), response.headers())
-                            .map(crate::network::RetryAfter::after);
+                        crate::network::parse_retry_after(response.status(), response.headers());
                     drop((response, cover, attempt_capacity));
                     return plan
                         .acquire(progress, &self.attempt_capacity, delay)

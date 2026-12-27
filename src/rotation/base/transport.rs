@@ -206,8 +206,7 @@ async fn attempt(
             public: RpcFailure::new(method, "HTTP rejection", "headers", Some(status.as_u16())),
             retryable: false,
             isolated_retryable: crate::network::eligible_retry_status(status),
-            retry_after: crate::network::parse_retry_after(status, response.headers())
-                .map(crate::network::RetryAfter::after),
+            retry_after: crate::network::parse_retry_after(status, response.headers()),
         };
         // No error body supplies RPC evidence or retry authority, even at exhaustion.
         drop(response);

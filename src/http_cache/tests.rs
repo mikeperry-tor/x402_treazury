@@ -1374,47 +1374,56 @@ fn metadata_directive_quoting_does_not_hide_real_policy() {
 
 #[test]
 fn retry_after_parses_seconds_and_http_dates_and_ignores_invalid_or_conflicting_headers() {
+    use crate::network::RetryAfter;
     let status_429 = reqwest::StatusCode::TOO_MANY_REQUESTS;
     let status_503 = reqwest::StatusCode::SERVICE_UNAVAILABLE;
     let status_403 = reqwest::StatusCode::FORBIDDEN;
+    let remaining = |parsed: Option<RetryAfter>| match parsed.unwrap() {
+        RetryAfter::At(at) => at.saturating_duration_since(tokio::time::Instant::now()),
+        RetryAfter::BeyondClock => panic!("expected finite deadline"),
+    };
 
-    assert_eq!(
-        crate::network::parse_retry_after(status_429, &headers(&[("retry-after", "2")])),
-        Some(Duration::from_secs(2))
-    );
-    assert_eq!(
-        crate::network::parse_retry_after(status_503, &headers(&[("retry-after", " 1 ")])),
-        Some(Duration::from_secs(1))
-    );
-    assert_eq!(
-        crate::network::parse_retry_after(status_403, &headers(&[("retry-after", "2")])),
-        None
+    let two = remaining(crate::network::parse_retry_after(
+        status_429,
+        &headers(&[("retry-after", "2")]),
+    ));
+    assert!(two > Duration::from_secs(1) && two <= Duration::from_secs(2));
+    let one = remaining(crate::network::parse_retry_after(
+        status_503,
+        &headers(&[("retry-after", " 1 ")]),
+    ));
+    assert!(one > Duration::ZERO && one <= Duration::from_secs(1));
+    assert!(
+        crate::network::parse_retry_after(status_403, &headers(&[("retry-after", "2")])).is_none()
     );
     for invalid in ["0", "-1", "abc", "", "Sun, 06 Nov 1994 08:49:37 GMT"] {
-        assert_eq!(
-            crate::network::parse_retry_after(status_429, &headers(&[("retry-after", invalid)])),
-            None,
+        assert!(
+            crate::network::parse_retry_after(status_429, &headers(&[("retry-after", invalid)]))
+                .is_none(),
             "{invalid}"
         );
     }
+    assert!(matches!(
+        crate::network::parse_retry_after(
+            status_429,
+            &headers(&[("retry-after", "999999999999999999999999999999")])
+        ),
+        Some(RetryAfter::BeyondClock)
+    ));
     let future_date = httpdate::fmt_http_date(SystemTime::now() + Duration::from_secs(5));
-    let parsed_date =
-        crate::network::parse_retry_after(status_503, &headers(&[("retry-after", &future_date)]))
-            .unwrap();
+    let parsed_date = remaining(crate::network::parse_retry_after(
+        status_503,
+        &headers(&[("retry-after", &future_date)]),
+    ));
     assert!(parsed_date > Duration::ZERO && parsed_date <= Duration::from_secs(5));
 
     let mut dup_same = headers(&[("retry-after", "1")]);
     dup_same.append("retry-after", " 1 ".parse().unwrap());
-    assert_eq!(
-        crate::network::parse_retry_after(status_429, &dup_same),
-        Some(Duration::from_secs(1))
-    );
+    let dup_delay = remaining(crate::network::parse_retry_after(status_429, &dup_same));
+    assert!(dup_delay > Duration::ZERO && dup_delay <= Duration::from_secs(1));
     let mut dup_conflict = headers(&[("retry-after", "1")]);
     dup_conflict.append("retry-after", "2".parse().unwrap());
-    assert_eq!(
-        crate::network::parse_retry_after(status_429, &dup_conflict),
-        None
-    );
+    assert!(crate::network::parse_retry_after(status_429, &dup_conflict).is_none());
 }
 
 #[tokio::test]

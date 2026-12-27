@@ -849,8 +849,7 @@ impl Entry {
                 failure.exchange.retry_after = crate::network::parse_retry_after(
                     StatusCode::from_u16(response.status).expect("adapter validated HTTP status"),
                     &response.headers,
-                )
-                .map(crate::network::RetryAfter::after);
+                );
                 tracing::debug!(
                     relay_format = label(self.format),
                     relay_position = self.position + 1,

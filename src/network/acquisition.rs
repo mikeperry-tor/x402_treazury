@@ -73,7 +73,7 @@ impl Failure {
             kind: FailureKind::HttpStatus(status),
             retry: super::eligible_retry_status(status),
             fallback: blocking_status(status.as_u16()),
-            retry_after: super::parse_retry_after(status, headers).map(RetryAfter::after),
+            retry_after: super::parse_retry_after(status, headers),
         }
     }
 

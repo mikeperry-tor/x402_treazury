@@ -38,18 +38,25 @@ impl Origin {
 
 #[tokio::test]
 async fn unrepresentable_retry_after_is_pending_instead_of_missing() {
-    let mut headers = HeaderMap::new();
-    headers.insert("retry-after", u64::MAX.to_string().parse().unwrap());
-    for status in [
-        StatusCode::TOO_MANY_REQUESTS,
-        StatusCode::SERVICE_UNAVAILABLE,
+    for raw in [
+        u64::MAX.to_string(),
+        "999999999999999999999999999999".to_owned(),
     ] {
-        let delay = network::parse_retry_after(status, &headers).unwrap();
-        let deadline = network::RetryAfter::after(delay);
-        assert!(matches!(deadline, network::RetryAfter::BeyondClock));
-        let wait = network::sleep_retry_after(Some(deadline));
-        tokio::pin!(wait);
-        assert!(futures_util::poll!(&mut wait).is_pending());
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after", raw.parse().unwrap());
+        for status in [
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            let deadline = network::parse_retry_after(status, &headers).unwrap();
+            assert!(
+                matches!(deadline, network::RetryAfter::BeyondClock),
+                "{raw}"
+            );
+            let wait = network::sleep_retry_after(Some(deadline));
+            tokio::pin!(wait);
+            assert!(futures_util::poll!(&mut wait).is_pending());
+        }
     }
 }
 

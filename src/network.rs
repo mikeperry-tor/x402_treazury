@@ -973,7 +973,7 @@ fn eligible_retry_cause(mut error: &(dyn std::error::Error + 'static)) -> bool {
 pub(crate) fn parse_retry_after(
     status: reqwest::StatusCode,
     headers: &reqwest::header::HeaderMap,
-) -> Option<Duration> {
+) -> Option<RetryAfter> {
     if !matches!(status.as_u16(), 429 | 503) {
         return None;
     }
@@ -988,14 +988,21 @@ pub(crate) fn parse_retry_after(
         }
     }
     if first.bytes().all(|b| b.is_ascii_digit()) {
-        let secs = first.parse::<u64>().ok()?;
-        return (secs > 0).then(|| Duration::from_secs(secs));
+        return match first.parse::<u64>() {
+            Ok(0) => None,
+            Ok(secs) => Some(RetryAfter::after(Duration::from_secs(secs))),
+            Err(error) if *error.kind() == std::num::IntErrorKind::PosOverflow => {
+                Some(RetryAfter::BeyondClock)
+            }
+            Err(_) => None,
+        };
     }
     let target = httpdate::parse_http_date(first).ok()?;
     target
         .duration_since(std::time::SystemTime::now())
         .ok()
         .filter(|delay| !delay.is_zero())
+        .map(RetryAfter::after)
 }
 
 /// Retain a valid server delay even when the platform cannot represent its
