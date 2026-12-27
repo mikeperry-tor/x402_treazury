@@ -490,7 +490,9 @@ lists versions before 0.23.9 as unaffected, including the downloader's
 locked 0.21.12. The application locks 0.23.46, which includes the fix.
 Zingolib's uninvoked parameter downloader retains `rustls` 0.21 in
 `Cargo.lock` through `zcash_proofs` and `minreq` 2.14.1. The application
-leaves Reqwest's optional Brotli HTTP response decompression disabled.
+disables Reqwest's optional HTTP response decompression (`no_gzip`,
+`no_brotli`, `no_zstd`, and `no_deflate`) in `src/network.rs` even when
+transitive dependencies unify those features.
 
 ### TLS security updates
 

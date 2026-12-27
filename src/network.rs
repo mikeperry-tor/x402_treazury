@@ -743,8 +743,17 @@ impl NetworkContext {
             } else {
                 key.identity.clone()
             };
+        // Disable automatic response decompression explicitly: transitive
+        // dependencies (such as zl-netutils's Nym client) can unify reqwest's
+        // gzip, brotli, zstd, and deflate features, which would otherwise
+        // inject Accept-Encoding headers and strip Content-Encoding before
+        // cover-range validation and response-size checks.
         let mut builder = reqwest::Client::builder()
             .no_proxy()
+            .no_gzip()
+            .no_brotli()
+            .no_zstd()
+            .no_deflate()
             .retry(reqwest::retry::never())
             .read_timeout(key.read_timeout)
             .connect_timeout(self.policy.connect_timeout())
