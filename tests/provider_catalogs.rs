@@ -3134,12 +3134,8 @@ async fn horizonpulse_free_write_atomic_price_and_current_company_facts() {
     assert!(!cfg.response_mappings.contains_key("GET /api/screenshot"));
     let jobs = tools.iter().find(|t| t.path == "/api/bls/jobs").unwrap();
     assert!(jobs.description.contains("start/end year") && jobs.description.contains("20 years"));
-    assert!(
-        jobs.input_schema["properties"]
-            .as_object()
-            .unwrap()
-            .is_empty()
-    );
+    let job_props = jobs.input_schema["properties"].as_object().unwrap();
+    assert!(job_props.contains_key("start") && job_props.contains_key("end"));
     let facts = tools
         .iter()
         .find(|t| t.path == "/api/sec/company-facts")
@@ -3152,6 +3148,23 @@ async fn horizonpulse_free_write_atomic_price_and_current_company_facts() {
         .unwrap();
     assert_eq!(route.body, Some(args));
     assert!(route.query.is_empty());
+
+    let full_tools = catalog::build_tools(&cfg, &vendor, "horizonpulse").unwrap();
+    assert!(!full_tools.iter().any(|t| t.path == "/api/listing-review"));
+    let audit = full_tools
+        .iter()
+        .find(|t| t.path == "/api/audit/security")
+        .unwrap();
+    assert_eq!(audit.method, "GET");
+    assert!(audit.input_schema["properties"].get("target").is_some());
+    let package = full_tools
+        .iter()
+        .find(|t| t.path == "/api/package/check")
+        .unwrap();
+    assert_eq!(package.method, "GET");
+    for field in ["ecosystem", "name", "version"] {
+        assert!(package.input_schema["properties"].get(field).is_some());
+    }
 }
 
 #[tokio::test]

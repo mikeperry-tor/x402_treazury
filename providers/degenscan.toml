@@ -1,4 +1,6 @@
 description = "Cross-asset event intelligence, exposure graphs, crypto market data, funding carry and probability forecasts."
+# Help, catalog, and tested same-origin static paths ignore unsigned byte ranges; disable optional cover.
+cover_traffic_enabled = false
 spec = "https://intel.degenscan.io/openapi.json"
 name = "Degenscan Intel"
 base_url = "https://intel.degenscan.io"

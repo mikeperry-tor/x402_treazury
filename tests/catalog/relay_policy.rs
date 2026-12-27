@@ -386,7 +386,11 @@ fn horizon_lockfile_nonce_incompatibility_excludes_only_unsupported_operation() 
     let document: Value = serde_json::from_str(provider.local_schema.unwrap()).unwrap();
     let lockfile = &document["paths"]["/api/vuln/lockfile"]["post"];
     assert!(lockfile.is_object(), "retain the complete vendor operation");
-    assert!(lockfile.get("requestBody").is_none());
+    assert!(
+        lockfile["description"]
+            .as_str()
+            .is_some_and(|description| description.contains("lockfileBindingNonce"))
+    );
 
     let tools =
         x402_treazury::catalog::build_tools(&provider.config, &document, "horizonpulse").unwrap();

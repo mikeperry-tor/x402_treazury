@@ -19,6 +19,8 @@ exclude_operations = [
   "POST /v1/web3-assurance",
   "POST /v1/transactions/{id}/audit-token",
   "POST /v1/transactions/{id}/dispute",
+  # Retired upstream in Strale's live OpenAPI catalog.
+  "GET /x402/v2/country-trade-data",
 ]
 help_url = "https://api.strale.io/llms-full.txt"
 

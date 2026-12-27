@@ -1,4 +1,6 @@
 description = "Geocoding, routing, customs classification, web evidence and network checks."
+# Help, catalog, and tested same-origin static paths ignore unsigned byte ranges; disable optional cover.
+cover_traffic_enabled = false
 spec = "https://tools.halowerk.com/openapi.json"
 name = "HALOWERK Agent Tools"
 base_url = "https://tools.halowerk.com"

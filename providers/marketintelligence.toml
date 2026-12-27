@@ -1,4 +1,6 @@
 description = "Market signals, token risk, on-chain trade flow, SEC filings, macro rates, DeFi yields and portfolio analytics."
+# Help, catalog, and tested same-origin static paths ignore unsigned byte ranges or are under 1 KiB; disable optional cover.
+cover_traffic_enabled = false
 spec = "https://api.marketintelligenceapi.com/openapi.json"
 name = "Market Intelligence API"
 base_url = "https://api.marketintelligenceapi.com"

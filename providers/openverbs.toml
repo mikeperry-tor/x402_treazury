@@ -1,4 +1,6 @@
 description = "Single-purpose utility APIs across 93 verb families: crypto, finance, network, geospatial, text, encoding, web and reference checks."
+# Catalog and tested same-origin static paths ignore unsigned byte ranges; disable optional cover.
+cover_traffic_enabled = false
 spec = "https://openverbs.com/openapi.json"
 name = "OpenVerbs"
 base_url = "https://openverbs.com"

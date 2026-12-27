@@ -1,4 +1,6 @@
 description = "Cited cross-source research across filings, economics, news, science and time-series data."
+# Help, catalog, and tested same-origin static paths ignore unsigned byte ranges; disable optional cover.
+cover_traffic_enabled = false
 
 # Reusable Rust provider settings. Paths are relative to this file.
 spec = "openapi.json"

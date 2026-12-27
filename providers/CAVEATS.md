@@ -27,9 +27,12 @@ primary resources verified for 1,024-byte `206` reads:
 
 | Provider | Primary | Fallback |
 | --- | --- | --- |
+| Blockchain Money Map | `https://api.blockchainmoneymap.com/favicon.ico` | None (help and catalog ignore ranges) |
+| Deepline | `https://stable-deepline.dev/` | None (catalog ignores ranges) |
 | PDL | `https://stablepeopledata.dev/` | None |
 | StableEnrich | `https://stableenrich.dev/` | None |
 | StableFinance | `https://stablefinance.dev/` | None |
+| StableTravel | `https://stabletravel.dev/openapi.json` | None (help ignores ranges) |
 | Otto (automatic) | `https://x402.ottoai.services/llms-full.txt` | Catalog (ignores ranges) |
 | Vaaya (automatic) | `https://vaaya.ai/llms.txt` | Catalog (ignores ranges) |
 | x402stock (automatic; currently offline `402 DEPLOYMENT_DISABLED`) | Help | Catalog (both honor ranges when online) |
@@ -37,12 +40,15 @@ primary resources verified for 1,024-byte `206` reads:
 
 Providers opting out of cover (`cover_traffic_enabled = false`) because their
 checked static resources return `200`, redirect, are missing, are shorter than
-1,024 bytes, or use HTTP/1.1: AgOSINT, AgentFund, AgentUtility, APEX Faucet,
-Arkham, Atlas Google Patents, Atlas Market Data, Banking Compliance, BotSmith, Claw402,
-CompanyRecords, Curl, Duo Leads, Exa, ForgeMesh, Glim, Global Legal
-Entities, IPIntel, Kronos, Locus, LoneStarOracle, Maxwell, NetIntel,
-Onchaincheck, RelayShield (and phone companion), SiftingIO, SocialFetch,
-Strale, and Vextorium.
+1,024 bytes, or use HTTP/1.1: AgOSINT, AGProxy, AgentFund, AgentUtility, APEX
+Faucet, API Direct, Arkham, Atlas Biomedical Grants, Atlas Google Patents,
+Atlas Market Data, Banking Compliance, BotSmith, Brazilayer, Claw402,
+CompanyRecords, Concordance, Curl, Degenscan, Duo Leads, Exa,
+FindMyDirectDoctor, ForgeMesh, Glim, Global Legal Entities, Google Trends,
+HALOWERK, HealthTravel, IPIntel, Kronos, Locus, LoneStarOracle, Market
+Intelligence, Maxwell, medRxiv Preprint Details, NetIntel, Onchaincheck,
+OpenVerbs, RelayShield (and phone companion), ShopSocial, SiftingIO,
+SmartPerps, SocialFetch, Strale, Trade & Energy, and Vextorium.
 Deployments may re-enable cover by supplying a verified same-origin range
 resource (for HTTP/2 providers).
 
@@ -166,7 +172,7 @@ API changes.
 | Exa | Exact `POST /search` and `POST /contents` payable island. |
 | Glassnode | Hand-authored 4-route metadata-to-metric gateway; deeper `/bulk` subpaths unsupported. |
 | HireScrape | Excludes SIWX skills, runs, snapshots, reports, and scraper requests. |
-| Horizon Pulse | Default `POST` twins; excludes `POST /api/feedback` and `POST /api/vuln/lockfile`. |
+| Horizon Pulse | Default `POST` twins (8); excludes `POST /api/feedback`, `POST /api/vuln/lockfile`, schemaless `POST /api/audit/security` and `POST /api/package/check` twins, and `GET /api/listing-review`. |
 | Kronos | `/api/v1` anchor with `""` fallback for public stats and methodology. |
 | Locus | Local catalog with free `locus_list` and `locus_call` gateway; excludes participation writes and async job routes. |
 | LoneStarOracle, x402stock | Full catalogs with optional compact recommendations. |
@@ -593,7 +599,10 @@ make test CARGO_ARGS='--offline --example snapshot_agentutility'
   (`query`, `precise_x_search`), project (`project_id` or `contract_address`,
   `include_team`, `include_investors`), org (`org_id`, `include_team`,
   `include_investments`), and funding (Unix-second `start_time` and `end_time`,
-  `min_amount` and `max_amount`, `project_id`, `page`, `page_size`).
+  `min_amount` and `max_amount`, `project_id`, `page`, `page_size`). Upstream
+  CoinAnk routes currently fail with HTTP `401` after payment and RootData
+  routes return `"Authentication Failed"` (`result: 110`) inside HTTP `200`,
+  while `nofx_*` and `vergex_*` routes remain operational.
 
 ## openverbs.toml | OpenVerbs combined catalog
 
@@ -637,6 +646,9 @@ Live [OpenAPI](https://tools.ipintel.ai/openapi.json) and lazy `llms.txt` help.
 
 - Guide advertises `$0.001-$0.17` while current operation prices span
   `$0.001-$0.09` (satellite $0.09).
+- `/ip-lookup` currently returns an upstream `ip-api.com` expired-key error
+  inside HTTP `200` (`ok: false`) after payment; `/satellite` remains
+  operational.
 - Satellite returns hosted PNG links (`date = null` means latest; `fallback = true`
   may pick a nearby scene; keep Copernicus attribution).
 - HTTP latency accepts `HEAD` or `GET` from a Cloudflare Worker edge (not ICMP
@@ -743,12 +755,16 @@ x402).
 
 ## horizonpulse.toml | Horizon Pulse
 
-Pinned `horizonpulse-openapi.json` (`/api` anchor with `""` fallback, 7 default
+Pinned `horizonpulse-openapi.json` (`/api` anchor with `""` fallback, 8 default
 `POST` twins).
 
-- **Excluded:** `POST /api/feedback` (unprotected persistent write) and
-  `POST /api/vuln/lockfile` (missing `requestBody` and requires body-bound
-  `lockfileBindingNonce` incompatible with random EIP-3009 nonces).
+- **Excluded:** `POST /api/feedback` (unprotected persistent write),
+  `POST /api/vuln/lockfile` (requires body-bound `lockfileBindingNonce`
+  incompatible with random EIP-3009 nonces), `POST /api/audit/security` and
+  `POST /api/package/check` (empty input schemas that would shadow their typed
+  `GET` twins under `prefer_post`), and `GET /api/listing-review` (manual
+  24-hour service order whose polling schema requires `url` while forbidding it
+  with `job`).
 - **Pricing:** Omits `[pricing]` because `x-payment-info.amount` holds atomic
   units (`10000` for $0.01) while `priceUsd` and `x-premium-payment-info` are
   unconsumed by the generic adapter; `/.well-known/x402` is advisory only.
@@ -758,10 +774,8 @@ Pinned `horizonpulse-openapi.json` (`/api` anchor with `""` fallback, 7 default
   responses are billed data; `/api/fetch` returns cleaned text, not raw
   responses.
 - **Data notes:** SEC company facts return separate annual and 3-month flows
-  (2s can return fiscal YTD; keep period dates). BLS jobs omits query param
-  names (20-year max); `/api/domain/precheck` declares no params or body
-  (arguments route as query parameters). Seller report retains checked URLs
-  and addresses for 90 days.
+  (2s can return fiscal YTD; keep period dates). Seller report retains checked
+  URLs and addresses for 90 days.
 
 ## voipstore.toml | VoIPStore
 
@@ -810,7 +824,9 @@ Scoped contract fixtures live in `tests/fixtures/catalogs/*-contracts.json`.
 - **Degenscan:** Six Carry reads accept keyless x402 ($0.03 observed on
   funding-matrix; tariffs in `pricing_description`). Public oracle submit and
   free status poll stay exposed (poll until done or failed). Excludes
-  credential issuance, prepaid keys, and MCP transport.
+  credential issuance, prepaid keys, and MCP transport. `/v1/whales` and
+  `/whale-transfers` currently report Blockscout HTTP `403` in
+  `sources_unavailable` with zero transfers.
 - **Market Intelligence:** Excludes `GET /api/v1/decision` and
   `GET /api/v1/decision/{symbol}` (comma-separated `include` array requires
   `explode=false`, unsupported by repeated-key query routing), credit
@@ -911,6 +927,7 @@ complex-input operations (`api-health-check`, `api-mock-response`,
   number (company name fails `400`); Finnish PRH is a company registry (not
   patents); beneficial ownership is UK PSC only; MiCA registers can report
   unavailable inside HTTP `200` (no match is not compliance clearance).
+  Upstream retired `GET /x402/v2/country-trade-data`.
 
 ## Maxwell International (`maxwell.toml`)
 
@@ -1238,6 +1255,9 @@ aggregate catalog for three reasons:
 
 - `orthogonal-rocketreach.toml` retains `GET /person/checkStatus` because it is
   an unauthenticated, free status poll keyed by a returned lookup ID.
+- `orthogonal-crustdata.toml` bills `social_post_search` per post returned and
+  charges `$0.15625` even at `limit = 1`; the provider sets
+  `pricing_description` accordingly.
 - `orthogonal-trestle.toml` data is not a consumer report and must not be used
   for FCRA-regulated decisions.
 

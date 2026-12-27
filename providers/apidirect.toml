@@ -1,4 +1,6 @@
 description = "Public social posts and profiles, web and local search, news, Amazon catalog data, and Trustpilot reviews."
+# Help, catalog, and tested same-origin static paths ignore unsigned byte ranges; disable optional cover.
+cover_traffic_enabled = false
 name = "API Direct"
 spec = "https://x402.apidirect.io/openapi.json"
 base_url = "https://x402.apidirect.io"

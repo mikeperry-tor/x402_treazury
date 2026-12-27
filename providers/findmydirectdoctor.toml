@@ -1,4 +1,6 @@
 description = "US doctor and clinic directories, DPC and concierge memberships, hospital self-pay prices, community health centers, financial assistance and uninsured-care guides."
+# Help, catalog, and tested same-origin static paths ignore unsigned byte ranges; disable optional cover.
+cover_traffic_enabled = false
 spec = "https://api.findmydirectdoctor.com/openapi.json"
 name = "FindMyDirectDoctor"
 base_url = "https://api.findmydirectdoctor.com"

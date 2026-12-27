@@ -1,4 +1,6 @@
 description = "Google Trends keyword interest over time and by region, related queries and topics."
+# Help, catalog, and tested same-origin static paths ignore unsigned byte ranges; disable optional cover.
+cover_traffic_enabled = false
 # Reusable Rust provider settings. Paths are relative to this file.
 spec = "https://google-trends.use.x402atlas.com/openapi.json"
 name = "Google Trends SEO Keyword Data (x402 Atlas)"

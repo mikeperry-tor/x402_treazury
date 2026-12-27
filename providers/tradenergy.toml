@@ -1,4 +1,6 @@
 description = "Electricity grids and prices, energy benchmarks, carbon registries, shipping, logistics, and customs data."
+# Help, catalog, and tested same-origin static paths ignore unsigned byte ranges; disable optional cover.
+cover_traffic_enabled = false
 name = "SiteCheck Trade & Energy"
 spec = "https://api.tradeenergy-api.workers.dev/openapi.json"
 base_url = "https://api.tradeenergy-api.workers.dev"

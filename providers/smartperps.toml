@@ -1,4 +1,6 @@
 description = "Read-only Hyperliquid perpetual-futures cohort positioning, long/short bias, notional flows, market scans and public wallet positions."
+# Help, catalog, and tested same-origin static paths ignore unsigned byte ranges; disable optional cover.
+cover_traffic_enabled = false
 spec = "https://smartperps.agentgate.workers.dev/openapi.json"
 name = "SmartPerps by AgentGate"
 base_url = "https://smartperps.agentgate.workers.dev"

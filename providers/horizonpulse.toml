@@ -7,14 +7,23 @@ base_url = "https://horizonpulse.dev"
 prefix = "horizonpulse"
 include = ["/api", ""]
 # Free feedback stores a message without the x402 execution gate used for unsigned retries.
-# Lockfile triage lacks a requestBody schema and requires a body-bound nonce unsupported by the payer.
-exclude_operations = ["POST /api/feedback", "POST /api/vuln/lockfile"]
+# Lockfile triage requires a body-bound lockfileBindingNonce unsupported by the payer.
+# POST /api/audit/security and POST /api/package/check omit input schemas and would shadow
+# their typed GET twins under prefer_post. GET /api/listing-review is a manual 24-hour
+# service order whose polling schema requires url while forbidding url alongside job.
+exclude_operations = [
+  "POST /api/feedback",
+  "POST /api/vuln/lockfile",
+  "POST /api/audit/security",
+  "POST /api/package/check",
+  "GET /api/listing-review",
+]
 # x-payment-info.amount is atomic, not a display-unit tariff; retain vendor price prose.
 help_url = "https://horizonpulse.dev/llms.txt"
 instructions_text = "Use http for raw status, headers, and text or base64 body; fetch returns cleaned page text. Check truncation indicators in responses."
 
-# The full vendor schema remains unmodified. These descriptions preserve useful
-# published arguments and tariffs where new routes omit OpenAPI query parameters.
+# The full vendor schema remains unmodified. These descriptions preserve concise
+# published arguments and tariffs alongside the OpenAPI parameters.
 [overrides.horizonpulse_sec_filings]
 description = "List a company's latest SEC EDGAR filings: form, filing date, accession number, primary document URL and 8-K items. Pass ticker; form and limit (1-20) are optional."
 pricing_description = "Cost: ~$0.02/call [spec]. Invalid input and unknown tickers are not charged."

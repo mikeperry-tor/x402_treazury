@@ -1,4 +1,6 @@
 description = "Residential HTTP fetch and relay with custom methods, headers and bodies, plus proxy traffic packs."
+# Help, catalog, and tested same-origin static paths ignore unsigned byte ranges; disable optional cover.
+cover_traffic_enabled = false
 # Complete pinned vendor schema; provenance/update policy in providers/CAVEATS.md.
 spec = "agproxy-openapi.json"
 relay_format = "agproxy"

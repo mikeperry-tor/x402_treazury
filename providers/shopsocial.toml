@@ -1,4 +1,6 @@
 description = "Public social profiles, posts, captions and engagement; shopping, product prices, reviews and recalls from SiteCheck."
+# Help, catalog, and tested same-origin static paths ignore unsigned byte ranges; disable optional cover.
+cover_traffic_enabled = false
 spec = "https://api.shopsocial-api.workers.dev/openapi.json"
 name = "SiteCheck Shop & Social"
 base_url = "https://api.shopsocial-api.workers.dev"

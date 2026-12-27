@@ -7,3 +7,6 @@ name = "Orthogonal Crustdata"
 base_url = "https://www.orthogonal.com/pay/crustdata"
 prefix = "orthogonal_crustdata"
 help_url = "https://www.orthogonal.com/discover/crustdata/skill.md"
+
+[overrides.orthogonal_crustdata_social_post_search]
+pricing_description = "Cost: ~$0.15625/call at limit=1; billed per post returned."

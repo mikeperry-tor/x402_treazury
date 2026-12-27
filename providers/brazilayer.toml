@@ -1,4 +1,6 @@
 description = "Brazilian CNPJ company registries, public procurement, sanctions and economic data."
+# Help, catalog, and tested same-origin static paths ignore unsigned byte ranges; disable optional cover.
+cover_traffic_enabled = false
 # Reusable Rust provider settings. Paths are relative to this file.
 spec = "https://api.brazilayer.com/openapi.json"
 name = "Brazilayer — Brazilian Company Data (CNPJ)"

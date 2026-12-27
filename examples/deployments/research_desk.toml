@@ -380,8 +380,19 @@ send_tools = [
 allow_catalog_failure = true
 extends = "../../providers/degenscan.toml"
 send_tools = [
-  # Supply yields and Deribit IV/DVOL observations; no forward risk/max-LTV model.
-  { to = "finance", tools = ["defi_yields_best", "options_volatility"] },
+  # Supply yields, Deribit IV/DVOL, Hyperliquid liquidation clusters, funding alerts,
+  # carry snapshots, smart-money positioning, and stablecoin supply flows.
+  # whales and whale_transfers stay excluded: Blockscout returned HTTP 403 across all chains.
+  { to = "finance", tools = [
+    "defi_yields_best",
+    "options_volatility",
+    "hl_liquidations",
+    "hl_liquidations_coin",
+    "funding_alerts",
+    "carry_now_coin",
+    "hl_smart_money_coin",
+    "stablecoins",
+  ] },
   { to = "exclude" },
 ]
 
@@ -718,6 +729,9 @@ send_tools = [
   { to = "property", tools = ["realtime_zillow_data_*", "real_time_redfin_data_*"] },
   # Job search, salary estimates and employer reviews/salary data.
   { to = "business", tools = ["jsearch_*", "realtime_glassdoor_data_*"] },
+  # Crunchbase companies, funding rounds, investors, acquisitions, and people ($0.003/call).
+  # Replaces Claw402 crypto_rootdata_* on business while RootData returns upstream auth errors.
+  { to = "business", tools = ["realtime_crunchbase_data_*"] },
   # Domain-scoped Trustpilot company details and reviews; company-name search stays unselected.
   { to = "business", tools = [
     "trustpilot_company_and_reviews_company_details",
@@ -774,44 +788,37 @@ send_tools = [
   { to = "exclude" },
 ]
 
-# Market families and project trend feeds are available on the finance endpoint.
-# Entity, funding and ecosystem/category research is available on business.
+# NOFX and Vergex market-flow feeds stay on finance. CoinAnk and RootData families
+# are excluded while Claw402's upstream provider credentials are broken.
 [sources.claw402]
 allow_catalog_failure = true
 extends = "../../providers/claw402.toml"
-# Comparison guidance from one live sample; retain complementary coverage.
-# For funding rates, prefer otto_funding_rates for compact per-symbol funding/OI summaries.
-# Other CoinAnk tools retain broader exchange and market coverage.
-# NOFX adds ranking screens; Vergex adds detailed order-flow rankings.
+# NOFX adds ranking screens; Vergex adds detailed order-flow and whale-flash feeds.
 # kronos_funding_arb_asset adds normalized, fee-adjusted funding spreads;
-# degenscan supplies Hyperliquid perp funding, OI, and mark history.
+# degenscan supplies Hyperliquid liquidations, funding alerts, carry, and stablecoin flows.
 send_tools = [
   { to = "exclude", tools = [
-    # Prefer otto_funding_rates for compact per-symbol summaries. The sampled
-    # CoinAnk response was ~1.3 MB and contained stale/conflicting funding fields.
-    "coinank_funding_rate_current",
+    # CoinAnk routes returned paid HTTP 401 Unauthorized (verified on
+    # liquidation_heat_map_symbols and indicator_fear_greed). Replaced on finance by
+    # degenscan Hyperliquid liquidation, funding, and carry tools alongside kronos,
+    # lonestar, apexfaucet, smartperps, and Claw402's nofx_* and vergex_* feeds.
+    # Restore specific CoinAnk routes if Claw402 restores upstream CoinAnk auth.
+    "coinank_*",
     "ai_*",                       # Model workflows are outside this research deployment.
-    # Incremental synchronization is omitted; use fresh search/profile calls for ad hoc research.
-    "crypto_rootdata_changes",
-    "crypto_rootdata_credits",     # Provider credit diagnostic, not research data.
-    "crypto_rootdata_id_map",      # Search supplies IDs for targeted lookups; omit the bulk map.
-    "crypto_rootdata_twitter_map", # Use project/org/people for individual entities; omit bulk X export.
+    # RootData routes returned paid HTTP 200 {"message":"Authentication Failed","result":110}
+    # (verified on ecosystem_map and hot). Replaced on business by openwebninja
+    # realtime_crunchbase_data_* ($0.003/call) for funding rounds, investors, companies,
+    # acquisitions, and people.
+    # Restore if Claw402 restores upstream RootData auth and crypto-specific VC coverage is needed.
+    "crypto_rootdata_*",
   ] },
-  # Route business research families before the primary fallback.
-  { to = "business", tools = [
-    "crypto_rootdata_ecosystem_map",
-    "crypto_rootdata_funding",
-    "crypto_rootdata_investors",
-    "crypto_rootdata_job_changes",
-    "crypto_rootdata_org",
-    "crypto_rootdata_people",
-    "crypto_rootdata_project",
-    "crypto_rootdata_projects_*",
-    "crypto_rootdata_search",
-    "crypto_rootdata_tag_map",
-  ] },
-  # Share guidance or research across the relevant endpoints.
-  { to = ["business", "finance"], tools = ["help"] },
+  # Displaced business routes while RootData auth is broken:
+  # { to = "business", tools = [
+  #   "crypto_rootdata_ecosystem_map", "crypto_rootdata_funding", "crypto_rootdata_investors",
+  #   "crypto_rootdata_job_changes", "crypto_rootdata_org", "crypto_rootdata_people",
+  #   "crypto_rootdata_project", "crypto_rootdata_projects_*", "crypto_rootdata_search",
+  #   "crypto_rootdata_tag_map",
+  # ] },
   { to = "finance" },
 ]
 
@@ -901,11 +908,11 @@ send_tools = [
     # Domain bundles/acquisition/watch tools add overlapping summaries or separate monitoring workflows.
     # DNS and RDAP stay enabled; AgOSINT supplies domain/company enrichment.
     "domain_*",
-    "ip_geo_locate", # Prefer IPIntel's $0.003 enrichment with PTR and proxy/mobile/hosting flags over $0.002 geo alone.
-    "asn_lookup_analyze", # IPIntel covers basic ASN; AgOSINT adds prefixes/RPKI for $0.015 versus $0.03 here.
+    # ip_geo_locate stays enabled ($0.002): replaces broken ipintel_ip_lookup alongside HALOWERK IP tools.
+    "asn_lookup_analyze", # HALOWERK and NetIntel cover basic ASN; AgOSINT adds prefixes and RPKI for $0.015 versus $0.03 here.
     "ssl_cert", # Prefer richer ssl_analyze ($0.007); AgOSINT domain also includes basic TLS facts.
     "url_safety_full", # $0.15 bundle overlaps enabled targeted URL, TLS and header checks.
-    "ip_risk_score", # Overlaps retained full IP report; narrower IPIntel/reputation/blacklist checks also available.
+    "ip_risk_score", # Overlaps retained full IP report; narrower geolocation, HALOWERK VPN and reputation, and blacklist checks stay available.
     # Email bundles overlap the retained DNS SPF/DMARC fields and social's validation tools.
     "email_*",
     # General web/search tools are outside this security selection. StableEnrich Firecrawl renders pages.
@@ -963,21 +970,14 @@ send_tools = [
 allow_catalog_failure = true
 extends = "../../providers/ipintel.toml"
 send_tools = [
-  { to = "exclude", tools = [
-    "base64_*", # Prefer local encoding/decoding over paid remote computation.
-    "domain_*", # Health overlaps NetIntel DNS; availability deliberately omitted from this deployment.
-    "dns_lookup", # NetIntel supplies CNAME, parsed SPF/DMARC and resolver consistency; omit the duplicate.
-    "email_validate", # Social already exposes email validation; this is DNS-level, not mailbox confirmation.
-    "help", # Inline schemas cover the selected IP and satellite tools.
-    "http_latency", # Cloudflare-edge HTTP timing, not caller latency; lower-priority diagnostic.
-    "json_schema_validator", # Prefer local validation over paid remote computation.
-    "jwt_decode", # Prefer local decoding; remote decoding exposes token contents and does not verify signatures.
-    "reverse_dns", # PTR is already included in ipintel_ip_lookup.
-    "whois_lookup", # NetIntel supplies core registration fields; redaction/server fields are lower priority.
-  ] },
-  # Geographic scene observations belong with physical-world conditions.
+  # Geographic scene observations belong with physical-world conditions (verified Sentinel-2 L2A).
   { to = "world", tools = ["satellite"] },
-  { to = "security" },
+  # Displaced security route: ip_lookup returned paid HTTP 200 {"ok": false, "error": "invalid/expired key"}
+  # from upstream ip-api.com. Replaced on security by netintel_ip_geo_locate ($0.002) and
+  # HALOWERK ip_reputation, ip_vpn_check, and ip_attack_seen ($0.001 each). Restore if IPIntel renews its key.
+  # { to = "security", tools = ["ip_lookup"] },
+  # Other utility, DNS, WHOIS, email, and HTTP-latency routes stay excluded in favor of NetIntel and local tooling.
+  { to = "exclude" },
 ]
 
 [sources.locus]
@@ -1110,7 +1110,7 @@ send_tools = [
   { to = "exclude", tools = [
     "security_password_exposure", # Prefer local HIBP prefix checking over uploading passwords or full hashes.
     "security_http_headers",      # NetIntel already supplies structured header checks.
-    "security_ip_*",              # IPIntel supplies IP enrichment; NetIntel supplies reputation and blacklist checks.
+    "security_ip_*",              # NetIntel and HALOWERK supply IP geolocation, VPN, reputation, and blacklist checks.
     "law_sanctions_check",        # AgOSINT covers OFAC, EU and UK lists; this lookup covers OFAC only.
     # CompanyRecords provides court records with snippets. The reusable 2s
     # provider retains this route as an alternative.
@@ -1154,7 +1154,8 @@ send_tools = [
 extends = "../../providers/strale.toml"
 send_tools = [
   { to = "web", tools = ["c2pa_inspect"] },
-  { to = "world", tools = ["country_trade_data", "customs_duty_lookup", "hs_code_lookup", "dangerous_goods_classify"] },
+  # Upstream retired GET /x402/v2/country-trade-data; 2s trade_* covers bilateral trade data on world.
+  { to = "world", tools = ["customs_duty_lookup", "hs_code_lookup", "dangerous_goods_classify"] },
   { to = "business", tools = [
     "austrian_company_data", "belgian_company_data", "croatian_company_data",
     "estonian_company_data", "greek_company_data", "irish_company_data",
@@ -1220,16 +1221,18 @@ send_tools = [
   { to = "exclude" },
 ]
 
-# Geocoding/routes and customs references add focused structured data.
+# Geocoding, routes, customs references, and IP reputation and VPN checks add focused structured data.
 [sources.halowerk]
 allow_catalog_failure = true
 extends = "../../providers/halowerk.toml"
 send_tools = [
-  { to = "security", tools = ["injection_scan"] },
+  # IP reputation, VPN, proxy, Tor, and datacenter detection, and sensor attack history
+  # ($0.001 each) replace ipintel_ip_lookup's proxy, hosting, and PTR fields alongside netintel_ip_geo_locate.
+  { to = "security", tools = ["injection_scan", "ip_reputation", "ip_vpn_check", "ip_attack_seen"] },
   { to = ["world", "travel"], tools = ["geocode"] },
   { to = "travel", tools = ["route_matrix"] },
   { to = "business", tools = ["hs_classify"] },
-  # NetIntel/AgOSINT cover DNS/domain/mail posture; IPIntel/NetIntel cover IP and network checks.
+  # NetIntel and AgOSINT cover DNS, domain, mail posture, and IP geolocation and blacklist checks.
   # Social already has email validation; AgOSINT covers VAT/sanctions; LoneStar covers ensemble weather.
   # Web retains page capture; qualified readers/extractors cover pages and Exa covers source discovery.
   # Prefer local text/secret/PII parsing and statistical calculations over additional remote utilities.
@@ -1587,7 +1590,7 @@ bearer_token_env = "X402_TREAZURY_MCP_TOKEN"
 wallet = "financial"
 discover_on_demand = true
 instructions_text = "Companies, registries, filings, patents, funding, jobs, grants, and legal records. Resolve entity identity before enrichment."
-discovery_search_tool_instructions_text = "Business endpoint keywords: SEC company facts, EDGAR XBRL, EDGAR full-text search, US-GAAP, annual financial facts, quarterly financial facts, reporting periods, segmented financials, product segments, as-reported financials, stock screener, financial ratios, valuation ratios, enterprise value, market cap, ticker search, peer tickers, DEF 14A, executive compensation, proxy statement, 10-K risk factors, risk factors diff, filing sections, Item 1A, Canadian federal corporations, Swiss Zefix, Slovak RPO, EU regulation search, open government datasets, Canada open data, Australia data.gov.au, Germany GovData, UK data.gov.uk, US Data.gov, NY company records, Swedish registry snapshots, Polish KRS lookup, CourtListener opinions, NIH RePORTER project and company funding, Biomedical Grants, Trustpilot reviews and ratings, Google Play app charts, app installs, app ratings, mobile app reviews, app adoption, app store ranking, GLEIF, LEI, accounting-consolidation parent companies, company profiles, firmographics, employee count, Legal Entities, state company registrations, Secretary of State, NY, CO, CT, UK charities, Charity Commission, FCC ECFS proceedings and filings, patent keyword search, patent litigation, patent claims, Google Patents, EPO, USPTO, patents, registry, CNPJ, VAT, sanctions, funding, investors, financial statements, earnings calendar, analyst ratings, insider trades, institutional holdings, jobs, job listings, LinkedIn public job listings, JSearch, Glassdoor, employer reviews, salary, interview, personnel changes, job change, employment, decision maker, roles, seniority, grants, SEC, EDGAR, patent, beneficial ownership, ecosystem, category, citations, Federal Register, rulemaking, regulations, ProPublica, nonprofit, IRS 990, officer compensation, hiring signals, Google Maps, places, business locations, litigation, court cases, dockets, CourtListener, advertising, ad intelligence, procurement, government contracts, contract awards, Form D, private offerings, private placements, crypto regulation, MiCA, CASP, ESMA authorized providers, non-compliant register, crypto ecosystem, crypto project investors, congressional stock trades, activist filings, material events, occupations, education, licensing, international company registries, SEC press releases, SEC statements, SEC speeches, CFTC, White House, presidential actions, pharma catalysts, acquisitions, product recalls, structured data repair, tabular conversion, insolvency, BODACC, PEP, PSC, directors, legislation, law, legal research, statutes, case law, legal citations, EUR-Lex, eCFR, CFR, US Code, Congress, congressional bills, committees, hearings, roll-call votes, FEC, campaign finance, elections, FARA, lobbying, OSHA, MSHA, Census, demographics, HS code, customs classification, Gartner Peer Insights, B2B software reviews, headcount growth, web traffic, buying intent, acquisition signals, M&A signals, funding signals, hiring trends, ATS job postings."
+discovery_search_tool_instructions_text = "Business endpoint keywords: SEC company facts, EDGAR XBRL, EDGAR full-text search, US-GAAP, annual financial facts, quarterly financial facts, reporting periods, segmented financials, product segments, as-reported financials, stock screener, financial ratios, valuation ratios, enterprise value, market cap, ticker search, peer tickers, DEF 14A, executive compensation, proxy statement, 10-K risk factors, risk factors diff, filing sections, Item 1A, Canadian federal corporations, Swiss Zefix, Slovak RPO, EU regulation search, open government datasets, Canada open data, Australia data.gov.au, Germany GovData, UK data.gov.uk, US Data.gov, NY company records, Swedish registry snapshots, Polish KRS lookup, CourtListener opinions, NIH RePORTER project and company funding, Biomedical Grants, Trustpilot reviews and ratings, Google Play app charts, app installs, app ratings, mobile app reviews, app adoption, app store ranking, GLEIF, LEI, accounting-consolidation parent companies, company profiles, firmographics, employee count, Legal Entities, state company registrations, Secretary of State, NY, CO, CT, UK charities, Charity Commission, FCC ECFS proceedings and filings, patent keyword search, patent litigation, patent claims, Google Patents, EPO, USPTO, patents, registry, CNPJ, VAT, sanctions, funding, startup funding rounds, venture capital, investor search, company funding history, investors, financial statements, earnings calendar, analyst ratings, insider trades, institutional holdings, jobs, job listings, LinkedIn public job listings, JSearch, Glassdoor, employer reviews, salary, interview, personnel changes, job change, employment, decision maker, roles, seniority, grants, SEC, EDGAR, patent, beneficial ownership, citations, Federal Register, rulemaking, regulations, ProPublica, nonprofit, IRS 990, officer compensation, hiring signals, Google Maps, places, business locations, litigation, court cases, dockets, CourtListener, advertising, ad intelligence, procurement, government contracts, contract awards, Form D, private offerings, private placements, crypto regulation, MiCA, CASP, ESMA authorized providers, non-compliant register, congressional stock trades, activist filings, material events, occupations, education, licensing, international company registries, SEC press releases, SEC statements, SEC speeches, CFTC, White House, presidential actions, pharma catalysts, acquisitions, product recalls, structured data repair, tabular conversion, insolvency, BODACC, PEP, PSC, directors, legislation, law, legal research, statutes, case law, legal citations, EUR-Lex, eCFR, CFR, US Code, Congress, congressional bills, committees, hearings, roll-call votes, FEC, campaign finance, elections, FARA, lobbying, OSHA, MSHA, Census, demographics, HS code, customs classification, Gartner Peer Insights, B2B software reviews, headcount growth, web traffic, buying intent, acquisition signals, M&A signals, funding signals, hiring trends, ATS job postings."
 
 [servers.finance]
 listen = "127.0.0.1:3020"
@@ -1596,7 +1599,7 @@ bearer_token_env = "X402_TREAZURY_MCP_TOKEN"
 wallet = "financial"
 discover_on_demand = true
 instructions_text = "Equities, macro, rates, commodities, crypto, and derivatives research."
-discovery_search_tool_instructions_text = "Finance endpoint keywords: SOFR, EFFR, NY Fed money-market reference rates, protocol supply and borrow APY, lending utilization, Deribit DVOL, implied volatility, monthly retail and food-services sales, headline retail sales including autos, advance retail sales excluding autos, FRED series, RSFSXMV, seasonally adjusted monthly sales, multichain native and ERC-20 balances, priced wallet holdings, excluded dust and unpriced tokens, funding rates, funding intervals, hourly normalized funding, cross-venue funding, stablecoin peg, executable quote, EURC, tokenized stocks, prediction odds, prediction market movers, X1 movers, X1 token search, SEC company facts, EDGAR XBRL, US-GAAP, annual financial facts, quarterly financial facts, reporting periods, bank advertising, Reg DD, Reg Z, APY disclosures, banking copy checks, EVM wallet snapshot, transaction status, transaction decode, saved wallet report, Hyperliquid public cohort positioning, long short bias, notional flows, liquidation bands, FIGI, ISIN, CUSIP, SEDOL, LEI, security identifiers, issuer resolution, ticker, equity, real-time price quote, price snapshot, historical stock prices, OHLCV, candlestick bars, previous close, dividends, stock splits, peer tickers, valuation ratios, enterprise value, option, options contracts, futures contracts, futures bars, forex, commodity, energy, rates, central bank policy rates, ECB, BOJ, inflation, CPI inflation, inflation expectations, Cleveland Fed, GDP, treasury, yield curve, FOMC, US economic calendar, scheduled macro releases, nonfarm payrolls, JOLTS, market trading hours, market holidays, holidays and early closes, COT, Brazil, B3, fund, ETF holdings, index fund holdings, housing, mortgage rates, home prices, wallet, token, DeFi, TVL, yield, perp, funding, open interest, liquidation, candles, order book, order flow, capital flow, ETF, positioning, holders, trending, token launch, crypto news, crypto headlines, market recap, airdrops, DeFi trends, KOL, whale, forecast, Polymarket, Solana, stablecoin, prediction markets, SOFR, lending, loans, economic release calendar, backtesting, short interest, FINRA short interest, daily short volume, squeeze, FTD, fails to deliver, settlement fails, technical indicators, EMA, SMA, RSI, MACD, FDIC, BLS, Bureau of Labor Statistics, BEA, Federal Reserve, FRED, government statistics, economic releases, World Bank, tax reference, international economic indicators."
+discovery_search_tool_instructions_text = "Finance endpoint keywords: SOFR, EFFR, NY Fed money-market reference rates, protocol supply and borrow APY, lending utilization, Deribit DVOL, implied volatility, monthly retail and food-services sales, headline retail sales including autos, advance retail sales excluding autos, FRED series, RSFSXMV, seasonally adjusted monthly sales, multichain native and ERC-20 balances, priced wallet holdings, excluded dust and unpriced tokens, funding rates, funding intervals, hourly normalized funding, cross-venue funding, stablecoin peg, executable quote, EURC, tokenized stocks, prediction odds, prediction market movers, X1 movers, X1 token search, SEC company facts, EDGAR XBRL, US-GAAP, annual financial facts, quarterly financial facts, reporting periods, bank advertising, Reg DD, Reg Z, APY disclosures, banking copy checks, EVM wallet snapshot, transaction status, transaction decode, saved wallet report, Hyperliquid public cohort positioning, long short bias, notional flows, liquidation bands, Hyperliquid liquidation clusters, funding alerts, perp carry, smart-money positioning, stablecoin supply flows, FIGI, ISIN, CUSIP, SEDOL, LEI, security identifiers, issuer resolution, ticker, equity, real-time price quote, price snapshot, historical stock prices, OHLCV, candlestick bars, previous close, dividends, stock splits, peer tickers, valuation ratios, enterprise value, option, options contracts, futures contracts, futures bars, forex, commodity, energy, rates, central bank policy rates, ECB, BOJ, inflation, CPI inflation, inflation expectations, Cleveland Fed, GDP, treasury, yield curve, FOMC, US economic calendar, scheduled macro releases, nonfarm payrolls, JOLTS, market trading hours, market holidays, holidays and early closes, COT, Brazil, B3, fund, ETF holdings, index fund holdings, housing, mortgage rates, home prices, wallet, token, DeFi, TVL, yield, perp, funding, open interest, liquidation, candles, order book, order flow, capital flow, ETF, positioning, holders, trending, token launch, crypto news, crypto headlines, market recap, airdrops, DeFi trends, KOL, whale, forecast, Polymarket, Solana, stablecoin, prediction markets, SOFR, lending, loans, economic release calendar, backtesting, short interest, FINRA short interest, daily short volume, squeeze, FTD, fails to deliver, settlement fails, technical indicators, EMA, SMA, RSI, MACD, FDIC, BLS, Bureau of Labor Statistics, BEA, Federal Reserve, FRED, government statistics, economic releases, World Bank, tax reference, international economic indicators."
 
 [servers.security]
 listen = "127.0.0.1:3021"
@@ -1605,7 +1608,7 @@ bearer_token_env = "X402_TREAZURY_MCP_TOKEN"
 wallet = "financial"
 discover_on_demand = true
 instructions_text = "Threat, breach, network, compliance, and public-wallet risk intelligence."
-discovery_search_tool_instructions_text = "Security endpoint keywords: wallet audit, EVM wallet flows, wallet counterparties, token exposure, breach, infostealer, ransomware, SIM swap, wallet risk, CVE, tech stack, IP reputation, ASN, AS number, autonomous system, network owner, announced prefixes, RPKI, abuse contact, phone, WHOIS, sanctions, OFAC SDN, OFAC address screening, crypto address sanctions, wallet sanctions, KYA, IOC, malware, phishing lookalikes, typosquatting, homoglyphs, stolen session cookies, AiTM, OAuth, connected apps, credential exposure, LLM API keys, OpenAI, Anthropic, NHI, non-human identities, service accounts, CI/CD, agent bait, repository instructions, MCP server, registry risk, publisher, DNSBL, IP blacklist, certificate transparency, subdomains, TLS, SSL, certificate chain, weak keys, security headers, CSP, HSTS, URLhaus, malware URL, DNSSEC, DNS propagation, resolver consistency, secret scanning, public artifact exposure, supply chain, vendor risk, cloud, CDN, WAF, hosting, NVD, CISA KEV, EPSS, CWE, CAPEC, MITRE ATT&CK, OSV, OpenSSF, deps.dev, package vulnerabilities, exploit availability, ICS advisories, prompt injection, static code audit, AI skill safety, phone validation, carrier, line type, prepaid, phone activity score, contactability, identity consistency, lead verification, name phone email address match, signup fraud, email fraud risk, IP trust."
+discovery_search_tool_instructions_text = "Security endpoint keywords: wallet audit, EVM wallet flows, wallet counterparties, token exposure, breach, infostealer, ransomware, SIM swap, wallet risk, CVE, tech stack, IP reputation, IP geolocation, VPN detection, proxy detection, Tor exit, datacenter IP, hosting IP, reverse DNS, IP attack history, ASN, AS number, autonomous system, network owner, announced prefixes, RPKI, abuse contact, phone, WHOIS, sanctions, OFAC SDN, OFAC address screening, crypto address sanctions, wallet sanctions, KYA, IOC, malware, phishing lookalikes, typosquatting, homoglyphs, stolen session cookies, AiTM, OAuth, connected apps, credential exposure, LLM API keys, OpenAI, Anthropic, NHI, non-human identities, service accounts, CI/CD, agent bait, repository instructions, MCP server, registry risk, publisher, DNSBL, IP blacklist, certificate transparency, subdomains, TLS, SSL, certificate chain, weak keys, security headers, CSP, HSTS, URLhaus, malware URL, DNSSEC, DNS propagation, resolver consistency, secret scanning, public artifact exposure, supply chain, vendor risk, cloud, CDN, WAF, hosting, NVD, CISA KEV, EPSS, CWE, CAPEC, MITRE ATT&CK, OSV, OpenSSF, deps.dev, package vulnerabilities, exploit availability, ICS advisories, prompt injection, static code audit, AI skill safety, phone validation, carrier, line type, prepaid, phone activity score, contactability, identity consistency, lead verification, name phone email address match, signup fraud, email fraud risk, IP trust."
 
 # Optional treasury tools: enable each direction deliberately, then restart.
 # [servers.toolbox.swap_control]
