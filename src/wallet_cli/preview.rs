@@ -289,7 +289,11 @@ impl Report {
             writeln!(text, "Startup conflict: {conflict}").unwrap();
         }
         text.push_str("\nOmitted groups retain holdings and history; preview transfers or deletes nothing.\nSaved inventory and pending work:\n");
-        text.push_str(&super::output::status(&self.saved, None));
+        text.push_str(&super::output::status(
+            &self.saved,
+            None,
+            super::output::StatusView::All,
+        ));
         text
     }
 }

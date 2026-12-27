@@ -179,7 +179,7 @@ pub(super) async fn run(
             observed.usdc.completed,
             observed.usdc.failed,
             details,
-            output::status(&state, balances.as_ref()),
+            output::status(&state, balances.as_ref(), output::StatusView::CompactNoFlag),
             addresses
                 .get(0)
                 .and_then(|address| address["encoded_address"].as_str())

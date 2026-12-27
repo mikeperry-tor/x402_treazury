@@ -95,12 +95,15 @@ x402_treazury wallet addresses --config deployment.toml
 `wallet status` reads local state without network calls, works while `serve`
 runs, and leaves stopped wallet files untouched during inspection (see
 [wallet status](../wallet-cli.md#wallet-status)).
-Human-readable output opens the wallet key to report the shielded receive
-address, shielded ZEC balances (confirmed, pending, and spendable), managed
-wallet groups, and any funding errors. `wallet status --json` reads metadata
-only without opening the key; use human output or `wallet addresses` to verify
-encrypted snapshot readability. Displayed balances reflect the latest recorded
-sync rather than a live RPC query.
+Human-readable output opens the wallet key to report sync status and lag,
+shielded ZEC balances (spendable, confirmed, and pending), active or uncredited
+swaps, pending ZEC transactions, enabled wallet pools (and any disabled pools
+with remaining balances or errors), and the shielded receive address. Pass
+`--all` to expand completed history and empty disabled pools (cannot be
+combined with `--json`). `wallet status --json` reads metadata only without
+opening the key; use human output or `wallet addresses` to verify encrypted
+snapshot readability. Displayed balances reflect the latest recorded sync
+rather than a live RPC query.
 
 `wallet addresses` prints known receive addresses as JSON. `wallet address`
 derives a new receive address and requires stopping `serve` first.

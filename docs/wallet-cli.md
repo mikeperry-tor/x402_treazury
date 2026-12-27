@@ -130,14 +130,20 @@ x402_treazury wallet init --state-dir /private/state/treasury \
 
 ### `wallet status`
 
-`wallet status` prints a human-readable summary by default (`--json` emits
-versioned JSON) without network calls. Both formats verify any expected
-treasury ID in the same transaction that reads the report. Normal status
-reads require no exclusive lock.
+`wallet status` prints a compact human-readable summary by default (`--all`
+expands completed swaps, settled ZEC transactions, and empty disabled pools in
+human output; `--json` emits full versioned JSON and cannot be combined with
+`--all`) without network calls. Both formats verify any expected treasury ID in
+the same transaction that reads the report. Normal status reads require no
+exclusive lock.
 
-- Shows the primary shielded receive address, confirmed, pending, and spendable
-  Ironwood ZEC balances (from the last synced snapshot), managed wallet groups
-  with non-retired wallet balances, funding jobs, and `treasury_operations`.
+- Shows sync state and block lag, confirmed, pending, and spendable Ironwood
+  ZEC balances (from the last synced snapshot), active or uncredited swaps,
+  pending ZEC transactions, enabled wallet pools (plus disabled pools that
+  still hold non-retired balances or errors) with non-retired wallet balances,
+  and the primary shielded receive address. Completed history and empty
+  disabled pools are summarized in a count line unless `--all` or `--json` is
+  passed.
 - In JSON, `confirmed_pool_balances_zatoshis` includes `ironwood` when the
   balance is known. Older observations can also contain unused `orchard` and
   `sapling` fields. Readers accept these fields and omit them from output.

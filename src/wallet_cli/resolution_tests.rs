@@ -546,7 +546,7 @@ async fn status_rechecks_identity_after_state_replacement() {
     drop(crate::rotation::store::Store::create(&state, &key, 1, b"replacement").unwrap());
     for json in [true, false] {
         assert!(
-            show_status(state.clone(), key.clone(), Some(id.clone()), json)
+            show_status(state.clone(), key.clone(), Some(id.clone()), json, false)
                 .await
                 .is_err()
         );
@@ -964,21 +964,21 @@ async fn only_missing_keys_allow_metadata_fallback() {
     let state = dir.path().join("state");
     let key = dir.path().join("key");
     drop(crate::rotation::store::Store::create(&state, &key, 1, b"invalid SDK snapshot").unwrap());
-    show_status(state.clone(), dir.path().join("absent"), None, false)
+    show_status(state.clone(), dir.path().join("absent"), None, false, false)
         .await
         .unwrap();
     assert!(
-        show_status(state.clone(), key.clone(), None, false)
+        show_status(state.clone(), key.clone(), None, false, false)
             .await
             .is_err()
     );
     std::fs::write(&key, [42; 32]).unwrap();
     assert!(
-        show_status(state.clone(), key.clone(), None, false)
+        show_status(state.clone(), key.clone(), None, false, false)
             .await
             .is_err()
     );
-    show_status(state, key, None, true).await.unwrap();
+    show_status(state, key, None, true, false).await.unwrap();
 }
 
 #[tokio::test]
@@ -1074,4 +1074,22 @@ fn only_retry_authority_needs_valid_funding_and_wallet_definitions() {
             false,
         );
     }
+}
+
+#[test]
+fn status_all_flag_parses_and_conflicts_with_json() {
+    let parsed = WalletArgs::try_parse_from(["wallet", "status", "--all"]).unwrap();
+    assert!(matches!(
+        parsed.command,
+        Action::Status {
+            json: false,
+            all: true
+        }
+    ));
+    let conflict = WalletArgs::try_parse_from(["wallet", "status", "--all", "--json"]);
+    assert!(conflict.is_err());
+    assert_eq!(
+        conflict.err().unwrap().kind(),
+        clap::error::ErrorKind::ArgumentConflict
+    );
 }

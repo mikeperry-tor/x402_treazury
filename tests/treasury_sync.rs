@@ -657,16 +657,14 @@ spec="nonexistent.json"
     assert!(human.contains(
         "Wallet synchronization: ZEC completed; managed USDC inapplicable (0 attempted, 0 completed, 0 failed)."
     ));
-    assert!(human.contains("Scanned height: 2000000"));
-    assert!(human.contains("Saved spendable shielded balance: 0.00000000 ZEC"));
+    assert!(human.contains("height 2,000,000"));
     assert!(
         human.contains(
-            "Saved confirmed shielded balance (excluding reserved inputs): 0.00000000 ZEC"
+            "0.00000000 ZEC spendable | 0.00000000 ZEC confirmed | 0.00000000 ZEC pending"
         )
     );
-    assert!(human.contains("Saved pending shielded incoming/change: 0.00000000 ZEC"));
     assert!(!human.contains("transparent balance"));
-    assert!(human.contains("Only Ironwood funds are supported."));
+    assert!(human.contains("Ironwood shielded"));
     assert!(human.contains("Primary ZEC address:"));
     assert!(
         output.status.success(),

@@ -57,8 +57,8 @@ spec="https://unreachable.invalid/openapi.json"
     assert!(text_status.status.success());
     let text_status = String::from_utf8(text_status.stdout).unwrap();
     assert!(text_status.contains("Zcash wallet status"));
-    assert!(text_status.contains("Shielded balances: unknown"));
-    assert!(text_status.contains("Managed wallet pools: 0"));
+    assert!(text_status.contains("Balance:  unknown (no completed sync)"));
+    assert!(text_status.contains("Wallet pools: none"));
     let before = success(wallet(&config, &["status", "--json"]));
     assert!(before["pools"].as_array().unwrap().is_empty());
     let addresses = success(wallet(&config, &["addresses"]));

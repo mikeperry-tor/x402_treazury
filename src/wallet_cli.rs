@@ -76,6 +76,9 @@ enum Action {
         /// Print machine-readable JSON.
         #[arg(long)]
         json: bool,
+        /// Include completed swaps, settled ZEC transactions, and disabled pools.
+        #[arg(long, conflicts_with = "json")]
+        all: bool,
     },
     /// Make an offline backup, including the encryption key.
     Backup {
@@ -492,12 +495,13 @@ async fn run_args(
     let json = match &args.command {
         Action::Init { json, .. }
         | Action::Sync { json, .. }
-        | Action::Status { json }
+        | Action::Status { json, .. }
         | Action::Rename { json, .. }
         | Action::Preview { json }
         | Action::Bootstrap { json } => *json,
         _ => true,
     };
+    let show_all = matches!(args.command, Action::Status { all: true, .. });
     let policy = network_override(&args)?;
     let command = resolve_args_with_network(args, policy.as_ref())?;
     if let Command::Preview { meta_config } = command {
@@ -576,7 +580,7 @@ async fn run_args(
         treasury_id,
     } = command
     {
-        return show_status(state_dir, key_file, treasury_id, json).await;
+        return show_status(state_dir, key_file, treasury_id, json, show_all).await;
     }
     if let Command::Notes {
         state_dir,
@@ -670,6 +674,7 @@ async fn show_status(
     key_file: PathBuf,
     treasury_id: Option<String>,
     json: bool,
+    show_all: bool,
 ) -> Result<()> {
     let metadata = |state_dir: PathBuf, treasury_id: Option<String>| {
         tokio::task::spawn_blocking(move || {
@@ -692,7 +697,12 @@ async fn show_status(
             None,
         ),
     };
-    print!("{}", output::status(&status, balances.as_ref()));
+    let view = if show_all {
+        output::StatusView::All
+    } else {
+        output::StatusView::Compact
+    };
+    print!("{}", output::status(&status, balances.as_ref(), view));
     if let Some(address) = addresses[0]["encoded_address"].as_str() {
         println!("\nPrimary shielded ZEC receive address:\n{address}");
     } else {
