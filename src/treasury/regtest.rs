@@ -10,20 +10,17 @@ const ZAINO: &str = "docker.io/zingodevops/zaino:0.6.0-rc.1-no-tls@sha256:e48b13
 const SEED: &str =
     "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 
-pub(super) fn heights() -> zingolib::ActivationHeights {
-    zingolib::ActivationHeights::builder()
-        .set_overwinter(Some(1))
-        .set_sapling(Some(1))
-        .set_blossom(Some(1))
-        .set_heartwood(Some(1))
-        .set_canopy(Some(1))
-        .set_nu5(Some(2))
-        .set_nu6(Some(2))
-        .set_nu6_1(Some(5))
-        .set_nu6_2(Some(5))
-        .set_nu6_3(Some(5))
-        .set_nu7(None)
-        .build()
+pub(super) fn heights() -> zcash_protocol::local_consensus::LocalNetwork {
+    use zcash_protocol::consensus::{BlockHeight, NetworkUpgrade};
+    zcash_protocol::local_consensus::LocalNetwork::new(&[
+        (NetworkUpgrade::Canopy, BlockHeight::from_u32(1)),
+        (NetworkUpgrade::Nu5, BlockHeight::from_u32(2)),
+        (NetworkUpgrade::Nu6, BlockHeight::from_u32(2)),
+        (NetworkUpgrade::Nu6_1, BlockHeight::from_u32(5)),
+        (NetworkUpgrade::Nu6_2, BlockHeight::from_u32(5)),
+        (NetworkUpgrade::Nu6_3, BlockHeight::from_u32(5)),
+    ])
+    .expect("valid regtest activation schedule")
 }
 fn docker(args: &[&str]) -> Result<String> {
     let out = Command::new("docker").args(args).output()?;
@@ -307,10 +304,12 @@ database.path = "/tmp/indexer"
         Ok(())
     }
     async fn indexer_ready(&self, height: u64) -> Result<()> {
-        use zingo_netutils::{GrpcIndexer, Indexer, lightwallet_protocol::BlockId};
+        use zl_netutils::lightwallet_protocol::BlockId;
         tokio::time::timeout(Duration::from_secs(90), async {
             loop {
-                if let Ok(mut client) = GrpcIndexer::new(self.endpoint.parse().unwrap()).await
+                if let Ok(mut client) = crate::network::global()
+                    .grpc(&crate::network::IsolationId::bootstrap(), &self.endpoint)
+                    .await
                     && let Ok(info) = client.get_lightd_info(Duration::from_secs(2)).await
                     && info.block_height == height
                     && let Ok(tip) = client.get_latest_block(Duration::from_secs(2)).await
@@ -638,10 +637,12 @@ async fn expiry_run(cli: bool) -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Docker; qualify indexer non-inclusion response"]
 async fn indexer_non_inclusion_response() -> Result<()> {
-    use zingo_netutils::{GrpcIndexer, Indexer, lightwallet_protocol::TxFilter};
+    use zl_netutils::lightwallet_protocol::TxFilter;
     let mut chain = Chain::launch("t2RnBRiqrN1nW4ecZs1Fj3WWjNdnSs4kiX8").await?;
     chain.indexer_ready(1).await?;
-    let mut client = GrpcIndexer::new(chain.endpoint.parse()?).await?;
+    let mut client = crate::network::global()
+        .grpc(&crate::network::IsolationId::bootstrap(), &chain.endpoint)
+        .await?;
     client.get_lightd_info(Duration::from_secs(15)).await?;
     let result = client
         .get_transaction(

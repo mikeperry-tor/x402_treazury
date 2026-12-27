@@ -18,7 +18,7 @@ const TIP: u32 = 3_500_000;
 
 fn inject_ironwood_note(wallet: &mut zingolib::wallet::LightWallet) {
     use incrementalmerkletree::{Position, Retention};
-    use pepper_sync::wallet::{IronwoodNote, OutputId, WalletTransaction};
+    use pepper_sync::wallet::{IronwoodNote, OutputId, TransactionRecord};
     use shardtree::store::{Checkpoint, ShardStore};
     use zcash_protocol::{TxId, consensus::BlockHeight, memo::Memo};
     let viewing: orchard::keys::FullViewingKey = wallet
@@ -52,11 +52,9 @@ fn inject_ironwood_note(wallet: &mut zingolib::wallet::LightWallet) {
     .with_nullifier_for_test(nullifier);
     wallet.wallet_transactions.insert(
         txid,
-        WalletTransaction::new_for_test_with_ironwood_notes(
+        TransactionRecord::new_for_test_with_ironwood_notes(
             txid,
-            zingo_status::confirmation_status::ConfirmationStatus::Confirmed(
-                BlockHeight::from_u32(2),
-            ),
+            zl_common::status::ConfirmationStatus::Confirmed(BlockHeight::from_u32(2)),
             vec![note],
             vec![],
         ),
@@ -455,7 +453,17 @@ async fn synthetic_deposit_client(
     legacy: Option<crate::rotation::store::preparation::InputPool>,
 ) -> (tempfile::TempDir, zingolib::lightclient::LightClient) {
     let dir = tempfile::tempdir().unwrap();
-    let heights = zingolib::testutils::mock_activation_heights_with(|era| era.set_nu7(Some(nu7)));
+    let heights = zcash_protocol::local_consensus::LocalNetwork::new(&[
+        (
+            zcash_protocol::consensus::NetworkUpgrade::Nu6_3,
+            BlockHeight::from_u32(1),
+        ),
+        (
+            zcash_protocol::consensus::NetworkUpgrade::Nu7,
+            BlockHeight::from_u32(nu7),
+        ),
+    ])
+    .expect("valid test activation schedule");
     let builder = SyntheticWalletBuilder::new(SEED)
         .tip(tip)
         .activation_heights(heights);
@@ -487,15 +495,13 @@ async fn synthetic_deposit_client(
 }
 
 async fn deposit_proposal(client: &mut zingolib::lightclient::LightClient) -> DepositProposal {
-    let recipient = client
-        .wallet()
-        .read()
-        .await
-        .transparent_addresses()
-        .values()
-        .next()
-        .unwrap()
-        .clone();
+    let chain = client.wallet().read().await.chain_type();
+    let recipient = Address::decode(
+        &zingolib::config::ChainType::Mainnet,
+        "t1Hsc1LR8yKnbbe3twRp88p6vFfC5t7DLbs",
+    )
+    .unwrap()
+    .encode(&chain);
     let payment = zcash_client_backend::zip321::Payment::new(
         recipient.parse().unwrap(),
         Some(Zatoshis::from_u64(50_000).unwrap()),
@@ -519,7 +525,17 @@ async fn backend_deposit_expiry_before_at_nu7_and_upgrade_boundary() {
     use zingolib::wallet::expiry::{tx_expiry_delta, tx_expiry_height};
 
     let chain = zingolib::config::ChainType::Regtest(
-        zingolib::testutils::mock_activation_heights_with(|era| era.set_nu7(Some(100))),
+        zcash_protocol::local_consensus::LocalNetwork::new(&[
+            (
+                zcash_protocol::consensus::NetworkUpgrade::Nu6_3,
+                BlockHeight::from_u32(1),
+            ),
+            (
+                zcash_protocol::consensus::NetworkUpgrade::Nu7,
+                BlockHeight::from_u32(100),
+            ),
+        ])
+        .expect("valid test activation schedule"),
     );
     // Additional rule positions need no wallet setup or transaction proof.
     for (target, delta) in [(81, 40), (99, 40), (100, 120), (101, 120)] {
@@ -556,8 +572,10 @@ async fn backend_deposit_expiry_before_at_nu7_and_upgrade_boundary() {
             selected,
             super::super::inputs::selected_inputs(&proposal).unwrap()
         );
-        assert!(tx.transparent_bundle().unwrap().vin.is_empty());
-        assert_eq!(tx.transparent_bundle().unwrap().vout.len(), 1);
+        assert!(tx.transparent_bundle().unwrap().vin().is_empty());
+        assert!(tx.transparent_bundle().unwrap().pq_inputs().is_empty());
+        assert!(tx.transparent_bundle().unwrap().pq_outputs().is_empty());
+        assert_eq!(tx.transparent_bundle().unwrap().vout().len(), 1);
     }
 }
 
@@ -585,9 +603,11 @@ async fn ironwood_source_selection_rejects_legacy_only_capital_and_preserves_pub
         );
         assert!(matches!(
             result,
-            Err(zingolib::wallet::error::ProposeSendError::Proposal(
-                zcash_client_backend::data_api::error::Error::InsufficientFunds { .. }
-            ))
+            Err(zingolib::wallet::error::ProposeSendError::Proposal(ref error))
+                if matches!(
+                    error.as_ref(),
+                    zcash_client_backend::data_api::error::Error::InsufficientFunds { .. }
+                )
         ));
     }
     let (_dir, mut client) = synthetic_deposit_client(80, 100, None).await;

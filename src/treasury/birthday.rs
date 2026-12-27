@@ -1,7 +1,6 @@
 //! Read-only discovery before creating a new seed or any persistent state.
 use anyhow::{Context, Result, ensure};
 use std::time::Duration;
-use zingo_netutils::Indexer;
 
 /// Public mainnet endpoint used by the reference Zodl wallets.
 pub const DEFAULT_INDEXER: &str = crate::rotation::config::DEFAULT_ZCASH_INDEXER;

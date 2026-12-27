@@ -9,7 +9,7 @@ wallets, external indexers, or live funds.
 Docker must be running. Pull these pinned images first (the test uses
 `--pull never`; Zaino requires amd64 emulation on ARM hosts). Note that these
 NU6.3 digests were qualified with Zingolib v6.0.0 and have not yet been
-requalified against the current v8 SDK:
+requalified against the current v9 SDK:
 
 ```sh
 docker pull docker.io/zfnd/zebra:6.0.0@sha256:78a10b7f24b83a86e6223d97e857094a353454e3268f84a87bd987e7140a33bb

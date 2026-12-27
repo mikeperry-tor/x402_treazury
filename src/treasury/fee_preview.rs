@@ -144,17 +144,16 @@ fn proposal_error(error: ProposeSendError) -> FeePreviewUnavailable {
     use zcash_client_backend::data_api::error::Error;
     use zingolib::wallet::error::WalletError;
     match error {
-        ProposeSendError::Proposal(Error::InsufficientFunds { .. }) => {
-            FeePreviewUnavailable::InsufficientFunds
-        }
-        ProposeSendError::Proposal(
+        ProposeSendError::Proposal(error) => match error.as_ref() {
+            Error::InsufficientFunds { .. } => FeePreviewUnavailable::InsufficientFunds,
             Error::ScanRequired
             | Error::DataSource(
                 WalletError::NoSyncData
                 | WalletError::SyncIncomplete
                 | WalletError::CheckpointNotFound { .. },
-            ),
-        ) => FeePreviewUnavailable::ScanRequired,
+            ) => FeePreviewUnavailable::ScanRequired,
+            _ => FeePreviewUnavailable::Unavailable,
+        },
         _ => FeePreviewUnavailable::Unavailable,
     }
 }

@@ -278,10 +278,12 @@ x402_treazury wallet backup --config deployment.toml --destination secrets/backu
 ### Database schema and upgrade compatibility
 
 The wallet store requires **database schema 23**, and operations that decode
-the SDK wallet require **Zingolib v8 wallet format 45**; neither format is
-converted automatically. Metadata inspection (`wallet status --json`) and
-recovery commands that need no SDK wallet can run without decoding the
-snapshot.
+the SDK wallet require **Zingolib v9 wallet format 45**; neither format is
+converted automatically. Existing Zingolib v8 format-45 snapshots open directly
+in v9, but v9 writes embedded transparent-output version 2 records and supports
+NU8 V7 transactions, so snapshots saved by v9 cannot be downgraded back to v8.
+Metadata inspection (`wallet status --json`) and recovery commands that need no
+SDK wallet can run without decoding the snapshot.
 
 - **Stopped-state preflight and interrupted writes:** Clean stopped databases
   are read in place. When a stopped database has a nonempty WAL or rollback

@@ -85,7 +85,7 @@ async fn ironwood_inputs(
     let tx = submission::decode(prepared.bytes()).unwrap();
     assert!(
         tx.transparent_bundle()
-            .is_none_or(|bundle| bundle.vin.is_empty() && bundle.vout.is_empty())
+            .is_none_or(|bundle| bundle.is_empty())
     );
     assert!(tx.sapling_bundle().is_none() && tx.orchard_bundle().is_none());
     assert!(tx.ironwood_bundle().is_some());

@@ -2280,3 +2280,322 @@ async fn sync_cli_keeps_exclusive_treasury_ownership() {
     assert!(!treasury.status().await.unwrap().outgoing_pending);
     treasury.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn nu8_v7_mempool_and_confirmed_transactions_sync_cleanly() {
+    use std::sync::atomic::AtomicUsize;
+    use zcash_protocol::consensus::{BlockHeight, MAIN_NETWORK};
+    use zingolib::{
+        config::{ChainType, WalletConfig},
+        wallet::{LightWallet, WalletSettings},
+    };
+
+    const NU8_BIRTHDAY: u64 = 3_685_001;
+    const NU8_TIP: u64 = 3_685_005;
+    const V7_PQ_FUND_HEX: &str =
+        include_str!("../vendor/pepper-sync/src/client/test_data/v7_pq_fund.hex");
+    const V7_UNKNOWN_BUNDLE_HEX: &str =
+        include_str!("../vendor/pepper-sync/src/client/test_data/v7_unknown_bundle.hex");
+
+    fn decode_hex(s: &str) -> Vec<u8> {
+        let s = s.trim();
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    let v7_pq_fund = decode_hex(V7_PQ_FUND_HEX);
+    let v7_unknown_bundle = decode_hex(V7_UNKNOWN_BUNDLE_HEX);
+    let mut v7_truncated = v7_pq_fund.clone();
+    v7_truncated.pop();
+    let v7_txid = zcash_primitives::transaction::Transaction::read(
+        v7_pq_fund.as_slice(),
+        zcash_protocol::consensus::BranchId::Nu8,
+    )
+    .unwrap()
+    .txid();
+
+    #[derive(Clone)]
+    struct V7Server {
+        tip: Arc<std::sync::atomic::AtomicU64>,
+        mempool_payloads: Arc<Mutex<Vec<Vec<u8>>>>,
+        mempool_calls: Arc<AtomicUsize>,
+        mempool_drained: Arc<tokio::sync::Notify>,
+        tx_payload: Arc<Mutex<Vec<u8>>>,
+        tx_calls: Arc<AtomicUsize>,
+    }
+
+    async fn v7_rpc(State(state): State<V7Server>, uri: Uri, body: Bytes) -> impl IntoResponse {
+        let method = uri.path().rsplit('/').next().unwrap();
+        let request = if body.len() >= 5 { &body[5..] } else { &[] };
+        let tip = state.tip.load(Ordering::SeqCst);
+        let messages = match method {
+            "GetLightdInfo" => vec![
+                [
+                    bytes(4, b"main"),
+                    bytes(18, b"0.5.0"),
+                    number(5, 419_200),
+                    number(7, tip),
+                ]
+                .concat(),
+            ],
+            "GetLatestBlock" => vec![[number(1, tip), bytes(2, &hash(tip))].concat()],
+            "GetBlock" => vec![block(height(request))],
+            "GetBlockRange" => {
+                // Wait until mempool_monitor has drained the first mempool batch and
+                // re-entered GetMempoolStream so sync_with_client processes the V7 frames.
+                if !state.mempool_payloads.lock().unwrap().is_empty() {
+                    let notified = state.mempool_drained.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if state.mempool_calls.load(Ordering::SeqCst) < 2 {
+                        let _ =
+                            tokio::time::timeout(std::time::Duration::from_secs(5), notified).await;
+                    }
+                }
+                let ids = fields(request);
+                let start = height(&ids[0].1);
+                let end = height(&ids[1].1);
+                (start..=end).map(block).collect()
+            }
+            "GetTreeState" => {
+                let h = height(request);
+                let h_hex: String = hash(h).iter().rev().map(|b| format!("{b:02x}")).collect();
+                vec![
+                    [
+                        bytes(1, b"main"),
+                        number(2, h),
+                        bytes(3, h_hex.as_bytes()),
+                        bytes(5, b"000000"),
+                        bytes(6, b"000000"),
+                        bytes(7, b"000000"),
+                    ]
+                    .concat(),
+                ]
+            }
+            "GetSubtreeRoots" => vec![],
+            "GetMempoolStream" => {
+                let call = state.mempool_calls.fetch_add(1, Ordering::SeqCst);
+                let payloads = state.mempool_payloads.lock().unwrap().clone();
+                if call == 0 && !payloads.is_empty() {
+                    payloads
+                        .into_iter()
+                        .map(|raw| [bytes(1, &raw), number(2, 0)].concat())
+                        .collect()
+                } else {
+                    if call >= 1 {
+                        state.mempool_drained.notify_waiters();
+                    }
+                    std::future::pending::<()>().await;
+                    vec![]
+                }
+            }
+            "GetTransaction" => {
+                state.tx_calls.fetch_add(1, Ordering::SeqCst);
+                let raw = state.tx_payload.lock().unwrap().clone();
+                vec![[bytes(1, &raw), number(2, NU8_BIRTHDAY + 1)].concat()]
+            }
+            _ => {
+                let mut headers = HeaderMap::new();
+                headers.insert("content-type", "application/grpc".parse().unwrap());
+                headers.insert("grpc-status", "12".parse().unwrap());
+                return (headers, vec![]);
+            }
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert("content-type", "application/grpc".parse().unwrap());
+        headers.insert("grpc-status", "0".parse().unwrap());
+        (
+            headers,
+            messages.into_iter().flat_map(framed).collect::<Vec<u8>>(),
+        )
+    }
+
+    let state = V7Server {
+        tip: Arc::new(std::sync::atomic::AtomicU64::new(NU8_TIP)),
+        mempool_payloads: Arc::new(Mutex::new(vec![
+            v7_pq_fund.clone(),
+            v7_unknown_bundle.clone(),
+        ])),
+        mempool_calls: Arc::new(AtomicUsize::new(0)),
+        mempool_drained: Arc::new(tokio::sync::Notify::new()),
+        tx_payload: Arc::new(Mutex::new(v7_pq_fund.clone())),
+        tx_calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let app = axum::Router::new().fallback(v7_rpc).with_state(state);
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // Part 1: Real Treasury::sync_once on Mainnet NU8 processes recognized V7 and skips
+    // unrecognized ZIP-248 mempool bundles cleanly.
+    let dir = tempfile::tempdir().unwrap();
+    let mut treasury = Treasury::create(
+        dir.path().join("state"),
+        dir.path().join("key"),
+        NU8_BIRTHDAY as u32,
+        Some(zeroize::Zeroizing::new(SEED.into())),
+    )
+    .await
+    .unwrap();
+    treasury.configure_sync(SyncSettings::new(endpoint.clone(), 2).unwrap());
+    treasury.sync_once(&CancellationToken::new()).await.unwrap();
+    let sync = treasury.status().await.unwrap().sync.unwrap();
+    assert_eq!(sync.phase, SyncPhase::Ready);
+    assert_eq!(sync.height, Some(NU8_TIP));
+    treasury.close().await.unwrap();
+
+    // Part 2: Negative control -- a truncated V7 mempool transaction fails sync as invalid,
+    // confirming Treasury::sync_once decoded the mempool stream rather than skipping it.
+    let neg_state = V7Server {
+        tip: Arc::new(std::sync::atomic::AtomicU64::new(NU8_TIP)),
+        mempool_payloads: Arc::new(Mutex::new(vec![v7_truncated])),
+        mempool_calls: Arc::new(AtomicUsize::new(0)),
+        mempool_drained: Arc::new(tokio::sync::Notify::new()),
+        tx_payload: Arc::new(Mutex::new(Vec::new())),
+        tx_calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let neg_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let neg_endpoint = format!("http://{}", neg_listener.local_addr().unwrap());
+    let neg_server = tokio::spawn(async move {
+        let app = axum::Router::new().fallback(v7_rpc).with_state(neg_state);
+        axum::serve(neg_listener, app).await.unwrap();
+    });
+    let neg_dir = tempfile::tempdir().unwrap();
+    let mut neg_treasury = Treasury::create(
+        neg_dir.path().join("state"),
+        neg_dir.path().join("key"),
+        NU8_BIRTHDAY as u32,
+        Some(zeroize::Zeroizing::new(SEED.into())),
+    )
+    .await
+    .unwrap();
+    neg_treasury.configure_sync(SyncSettings::new(neg_endpoint, 2).unwrap());
+    let err = neg_treasury
+        .sync_once(&CancellationToken::new())
+        .await
+        .expect_err("truncated V7 mempool transaction must fail sync");
+    assert!(
+        format!("{err:#}").contains("indexer_invalid_transaction"),
+        "{err:#}"
+    );
+    neg_treasury.close().await.unwrap();
+    neg_server.abort();
+
+    // Part 3: Confirmed V7 transaction processing over the application GrpcIndexer and
+    // pepper_sync::sync_with_client on Mainnet NU8 -- recognized V7 succeeds, while an
+    // unrecognized confirmed ZIP-248 bundle aborts with UnrecognizedBundles.
+    let tx_payload = Arc::new(Mutex::new(v7_pq_fund));
+    let tx_calls = Arc::new(AtomicUsize::new(0));
+    let confirmed_state = V7Server {
+        tip: Arc::new(std::sync::atomic::AtomicU64::new(NU8_TIP)),
+        mempool_payloads: Arc::new(Mutex::new(Vec::new())),
+        mempool_calls: Arc::new(AtomicUsize::new(0)),
+        mempool_drained: Arc::new(tokio::sync::Notify::new()),
+        tx_payload: tx_payload.clone(),
+        tx_calls: tx_calls.clone(),
+    };
+    let confirmed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let confirmed_endpoint = format!("http://{}", confirmed_listener.local_addr().unwrap());
+    let confirmed_server = tokio::spawn(async move {
+        let app = axum::Router::new()
+            .fallback(v7_rpc)
+            .with_state(confirmed_state);
+        axum::serve(confirmed_listener, app).await.unwrap();
+    });
+
+    let ctx = Arc::new(x402_treazury::network::NetworkContext::new(Default::default()).unwrap());
+    #[allow(deprecated)]
+    let shielded_ufvk =
+        zcash_keys::keys::UnifiedFullViewingKey::from_sapling_extended_full_viewing_key(
+            sapling_crypto::zip32::ExtendedSpendingKey::master(&[1; 32])
+                .unwrap()
+                .to_extended_full_viewing_key(),
+        )
+        .unwrap()
+        .encode(&MAIN_NETWORK)
+        .unwrap();
+    let run_confirmed = |payload: Vec<u8>| {
+        let ctx = ctx.clone();
+        let confirmed_endpoint = confirmed_endpoint.clone();
+        let tx_payload = tx_payload.clone();
+        let shielded_ufvk = shielded_ufvk.clone();
+        async move {
+            *tx_payload.lock().unwrap() = payload;
+            let mut wallet = LightWallet::new(
+                ChainType::Mainnet,
+                WalletConfig::Ufvk {
+                    ufvk: shielded_ufvk,
+                    birthday: NU8_BIRTHDAY as u32,
+                    wallet_settings: WalletSettings::default(),
+                },
+            )
+            .unwrap();
+            pepper_sync::add_scan_targets(
+                &mut wallet.sync_state,
+                &[pepper_sync::wallet::ScanTarget::new(
+                    BlockHeight::from_u32((NU8_BIRTHDAY + 1) as u32),
+                    Some(v7_txid),
+                )],
+            );
+            let wallet = Arc::new(tokio::sync::RwLock::new(wallet));
+            let client = ctx
+                .grpc(
+                    &x402_treazury::network::IsolationId::treasury("nu8-v7-confirmed"),
+                    &confirmed_endpoint,
+                )
+                .await
+                .unwrap();
+            let mode = Arc::new(std::sync::atomic::AtomicU8::new(
+                pepper_sync::wallet::SyncMode::NotRunning as u8,
+            ));
+            let (progress, _progress_rx) = tokio::sync::watch::channel(None);
+            let config = pepper_sync::config::SyncConfig {
+                transparent_address_discovery: pepper_sync::config::TransparentAddressDiscovery {
+                    scopes: pepper_sync::config::TransparentAddressDiscoveryScopes {
+                        external: false,
+                        internal: true,
+                        refund: false,
+                    },
+                    gap_limit: 0,
+                },
+                performance_level: pepper_sync::config::PerformanceLevel::High,
+                shutdown_on_completion: true,
+            };
+            pepper_sync::sync::sync_with_client(
+                client,
+                &MAIN_NETWORK,
+                wallet,
+                mode,
+                progress,
+                config,
+            )
+            .await
+        }
+    };
+
+    run_confirmed(decode_hex(V7_PQ_FUND_HEX))
+        .await
+        .expect("confirmed NU8 V7 transaction must sync cleanly");
+    assert_eq!(tx_calls.load(Ordering::SeqCst), 1);
+
+    let confirmed_err = run_confirmed(v7_unknown_bundle)
+        .await
+        .expect_err("confirmed V7 transaction with unknown bundle must abort");
+    assert!(
+        matches!(
+            confirmed_err,
+            pepper_sync::error::SyncError::ScanError(pepper_sync::error::ScanError::ServerError(
+                pepper_sync::error::ServerError::UnrecognizedBundles { .. }
+            ))
+        ),
+        "{confirmed_err:?}"
+    );
+    assert_eq!(tx_calls.load(Ordering::SeqCst), 2);
+
+    confirmed_server.abort();
+    server.abort();
+}

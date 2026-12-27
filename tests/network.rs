@@ -269,10 +269,7 @@ async fn unix_socks_endpoint_resolves_remote_dns_and_connects() {
 #[cfg(unix)]
 #[tokio::test]
 async fn unix_socks_endpoint_routes_grpc_without_direct_fallback() {
-    use zingo_netutils::{
-        Indexer,
-        lightwallet_protocol::{BlockId, BlockRange},
-    };
+    use zl_netutils::lightwallet_protocol::{BlockId, BlockRange};
     let (addr, server) = two_block_server().await;
     let dir = tempfile::Builder::new()
         .prefix("x402socks")
@@ -483,10 +480,7 @@ async fn legacy_credentials_eviction_and_runtime_recreation_preserve_inflight_id
 
 #[tokio::test]
 async fn grpc_remote_dns_authenticated_streaming_and_channel_isolation() {
-    use zingo_netutils::{
-        Indexer,
-        lightwallet_protocol::{BlockId, BlockRange},
-    };
+    use zl_netutils::lightwallet_protocol::{BlockId, BlockRange};
     let (addr, server) = two_block_server().await;
     let proxy = Socks::start(BTreeMap::from([("grpc.invalid".into(), addr)]), Fault::None).await;
     let ctx = NetworkContext::new(policy(&proxy)).unwrap();
@@ -842,10 +836,7 @@ async fn tor_read_inactivity_covers_headers_and_body() {
 #[tokio::test]
 async fn grpc_progress_is_per_response_and_ignores_legacy_total_deadlines() {
     use axum::body::Bytes;
-    use zingo_netutils::{
-        Indexer,
-        lightwallet_protocol::{BlockId, TxFilter},
-    };
+    use zl_netutils::lightwallet_protocol::{BlockId, TxFilter};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -941,7 +932,6 @@ async fn grpc_reconnect_uses_connection_budget_before_response_inactivity() {
     };
     use tokio::net::{TcpListener, TcpStream};
     use tokio_util::sync::CancellationToken;
-    use zingo_netutils::Indexer;
     let silent = Arc::new(AtomicBool::new(false));
     let silent_server = silent.clone();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1046,7 +1036,6 @@ async fn grpc_reconnect_uses_connection_budget_before_response_inactivity() {
 
 #[tokio::test]
 async fn grpc_stream_capacity_stall_is_bounded_before_dispatch() {
-    use zingo_netutils::Indexer;
     for tor in [false, true] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1121,7 +1110,7 @@ async fn grpc_queued_timeout_and_cancellation_do_not_dispatch_when_capacity_retu
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
-    use zingo_netutils::{Indexer, lightwallet_protocol::BlockRange};
+    use zl_netutils::lightwallet_protocol::BlockRange;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let release = Arc::new(tokio::sync::Notify::new());
@@ -1259,4 +1248,128 @@ async fn two_block_server() -> (std::net::SocketAddr, tokio::task::JoinHandle<()
         axum::serve(listener, app).await.unwrap();
     });
     (addr, server)
+}
+
+#[tokio::test]
+async fn grpc_truncated_streams_without_status_classify_as_retryable_lost() {
+    use axum::body::Bytes;
+    use pepper_sync::{
+        SyncClient,
+        error::{ServerError, SyncRecoveryObservables},
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use zl_netutils::lightwallet_protocol::BlockRange;
+
+    let attempt = Arc::new(AtomicUsize::new(0));
+    let server_attempt = attempt.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let server_attempt = server_attempt.clone();
+            tokio::spawn(async move {
+                let mut connection = h2::server::handshake(socket).await.unwrap();
+                while let Some(Ok((_request, mut respond))) = connection.accept().await {
+                    let case = server_attempt.fetch_add(1, Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        let response = axum::http::Response::builder()
+                            .header("content-type", "application/grpc")
+                            .body(())
+                            .unwrap();
+                        let mut send = respond.send_response(response, false).unwrap();
+                        match case {
+                            // Case 0: one complete CompactBlock protobuf message followed by
+                            // clean HTTP/2 END_STREAM without a grpc-status trailer.
+                            0 => {
+                                send.send_data(Bytes::from_static(&[0, 0, 0, 0, 2, 16, 1]), true)
+                                    .unwrap();
+                            }
+                            // Case 1: partial protobuf frame followed by clean HTTP/2 END_STREAM
+                            // without a grpc-status trailer.
+                            1 => {
+                                send.send_data(Bytes::from_static(&[0, 0, 0, 0, 12, 16, 1]), true)
+                                    .unwrap();
+                            }
+                            // Case 2: complete message followed by a statusless trailers frame
+                            // (omitting grpc-status).
+                            _ => {
+                                send.send_data(Bytes::from_static(&[0, 0, 0, 0, 2, 16, 1]), false)
+                                    .unwrap();
+                                let mut trailers = axum::http::HeaderMap::new();
+                                trailers.insert("x-proxy-note", "cut".parse().unwrap());
+                                send.send_trailers(trailers).unwrap();
+                            }
+                        }
+                    });
+                }
+            });
+        }
+    });
+
+    let context = NetworkContext::new(NetworkPolicy {
+        read_timeout_seconds: Some(5),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut client = context
+        .grpc(
+            &IsolationId::treasury("stream-cut"),
+            &format!("http://{address}"),
+        )
+        .await
+        .unwrap();
+
+    // Case 0: first complete block arrives, then stream ends without grpc-status -> Lost.
+    let mut stream =
+        SyncClient::get_block_range(&mut client, BlockRange::default(), Duration::from_secs(5))
+            .await
+            .unwrap();
+    let first = stream.next().await.unwrap().expect("first block");
+    assert_eq!(first.height, 1);
+    let err = stream
+        .next()
+        .await
+        .expect_err("missing grpc-status trailer must fail as StreamCut");
+    assert!(matches!(err, zl_netutils::IndexerError::Lost(_)), "{err:?}");
+    assert_eq!(
+        ServerError::RequestFailed(err).recovery_recommendation(),
+        SyncRecoveryObservables::MaybeRecoverableServer
+    );
+
+    // Case 1: partial protobuf frame followed by EOF without trailers -> Lost.
+    let mut stream =
+        SyncClient::get_block_range(&mut client, BlockRange::default(), Duration::from_secs(5))
+            .await
+            .unwrap();
+    let err = stream
+        .next()
+        .await
+        .expect_err("partial protobuf frame followed by EOF must fail as StreamCut");
+    assert!(matches!(err, zl_netutils::IndexerError::Lost(_)), "{err:?}");
+    assert_eq!(
+        ServerError::RequestFailed(err).recovery_recommendation(),
+        SyncRecoveryObservables::MaybeRecoverableServer
+    );
+
+    // Case 2: complete message followed by a statusless trailers frame -> Lost.
+    let mut stream =
+        SyncClient::get_block_range(&mut client, BlockRange::default(), Duration::from_secs(5))
+            .await
+            .unwrap();
+    let first = stream.next().await.unwrap().expect("first block");
+    assert_eq!(first.height, 1);
+    let err = stream
+        .next()
+        .await
+        .expect_err("statusless trailers frame must fail as StreamCut");
+    assert!(matches!(err, zl_netutils::IndexerError::Lost(_)), "{err:?}");
+    assert_eq!(
+        ServerError::RequestFailed(err).recovery_recommendation(),
+        SyncRecoveryObservables::MaybeRecoverableServer
+    );
+
+    server.abort();
 }

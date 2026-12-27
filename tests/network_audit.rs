@@ -689,6 +689,18 @@ fn check_egress(audit: &AstAudit) -> Vec<String> {
             &["reqwest", "get"][..],
             &["GrpcIndexer", "new"][..],
             &["GrpcIndexer", "new_lazy"][..],
+            &["GrpcIndexer", "over_channel"][..],
+            &["indexer_channel"][..],
+            &["indexer_channel_over"][..],
+            &["NetworkAccess", "start"][..],
+            &["NymClient", "connect"][..],
+            &["NymClient", "start"][..],
+            &["NymClient", "new"][..],
+            &["NymClient", "builder"][..],
+            &["Transmitter", "new"][..],
+            &["dns", "lookup"][..],
+            &["dns", "lookup_through"][..],
+            &["dns", "hyper_resolver"][..],
             &["CompactTxStreamerClient", "new"][..],
             &["CompactTxStreamerClient", "connect"][..],
             &["CompactTxStreamerClient", "with_origin"][..],
@@ -731,7 +743,17 @@ fn check_egress(audit: &AstAudit) -> Vec<String> {
         }
     }
     for method in &audit.methods {
-        if matches!(method.as_str(), "set_indexer_uri" | "to_socket_addrs") {
+        if matches!(
+            method.as_str(),
+            "set_indexer_uri"
+                | "set_indexer_uri_lazy"
+                | "set_indexer_choice"
+                | "set_nym"
+                | "choose_indexer"
+                | "go_online"
+                | "go_online_over"
+                | "to_socket_addrs"
+        ) {
             violations.push(format!(".{method}()"));
         }
     }

@@ -1,38 +1,42 @@
+diff --git a/pepper-sync/src/client/fetch.rs b/pepper-sync/src/client/fetch.rs
+index b71e237a..9676725a 100644
 --- a/pepper-sync/src/client/fetch.rs
 +++ b/pepper-sync/src/client/fetch.rs
-@@ -166,7 +166,7 @@
+@@ -208,7 +208,7 @@ async fn fetch_from_server<C>(
      }
  }
- 
+
 -#[instrument(skip(client), name = "fetch::get_lightd_info", err, level = "info")]
 +#[instrument(skip(client), name = "fetch::get_lightd_info", level = "debug")]
- pub(super) async fn get_lightd_info<C>(client: &mut C) -> Result<LightdInfo, tonic::Status>
- where
-     C: Indexer,
-@@ -174,7 +174,7 @@
+ pub(super) async fn get_lightd_info<C>(
+     client: &mut C,
+ ) -> Result<protocol::LightdInfo, protocol::IndexerError>
+@@ -218,7 +218,7 @@ where
      client.get_lightd_info(UNARY_RPC_TIMEOUT).await
  }
- 
+
 -#[instrument(skip(client), name = "fetch::get_latest_block", err, level = "info")]
 +#[instrument(skip(client), name = "fetch::get_latest_block", level = "debug")]
- async fn get_latest_block<C>(client: &mut C) -> Result<BlockId, tonic::Status>
+ async fn get_latest_block<C>(client: &mut C) -> Result<protocol::BlockId, protocol::IndexerError>
  where
-     C: Clone + Indexer + TransparentIndexer + Sync + Send + 'static,
-@@ -288,7 +288,7 @@
-         .await
+     C: protocol::SyncClient,
+@@ -226,7 +226,7 @@ where
+     client.get_latest_block(UNARY_RPC_TIMEOUT).await
  }
- 
+
 -#[instrument(skip(client), name = "fetch::get_tree_state", err, level = "info")]
 +#[instrument(skip(client), name = "fetch::get_tree_state", level = "debug")]
  async fn get_tree_state<C>(
      client: &mut C,
      block_height: BlockHeight,
+diff --git a/pepper-sync/src/error.rs b/pepper-sync/src/error.rs
+index 3c13c641..509c8dae 100644
 --- a/pepper-sync/src/error.rs
 +++ b/pepper-sync/src/error.rs
-@@ -9,19 +9,15 @@
- 
+@@ -14,19 +14,15 @@ use crate::protocol::{self, IndexerError};
  use crate::wallet::OutputId;
- 
+ use zl_common::address_book::BookError;
+
 -/// The separator between two layers of a rendered cause chain.
 -pub(crate) const CAUSE_CHAIN_SEPARATOR: &str = ": ";
 -
@@ -56,9 +60,9 @@
 +    /// Rewind an earlier pool during pool-history recovery.
 +    PoolRecoveryRollback,
  }
- 
+
  /// Top level error enumerating any error that may occur during sync
-@@ -56,6 +52,17 @@
+@@ -61,6 +57,17 @@ where
      /// Shard tree error.
      #[error("shard tree error")]
      ShardTreeError(#[from] ShardTreeError<Infallible>),
@@ -76,25 +80,19 @@
      /// Critical non-recoverable truncation error due to missing shard tree checkpoints.
      #[error(
          "critical non-recoverable truncation error at height {0} due to missing {1} shard tree checkpoints. wallet data cleared. rescan required."
-@@ -113,6 +120,7 @@
+@@ -154,6 +161,7 @@ impl<E: std::fmt::Debug + std::fmt::Display> SyncError<E> {
              | SyncError::ChainError(..)
              | SyncError::BirthdayBelowSapling(..)
              | SyncError::ShardTreeError(_)
 +            | SyncError::ShardTreeContext { .. }
              | SyncError::TruncationError(..)
-             | SyncError::TransparentAddressDerivationError(_)
+             | SyncError::TransparentAddressBookError(_)
              | SyncError::WalletError(_)
-@@ -254,6 +262,7 @@
-             | SyncError::ChainError(..)
-             | SyncError::BirthdayBelowSapling(..)
-             | SyncError::ShardTreeError(_)
-+            | SyncError::ShardTreeContext { .. }
-             | SyncError::TruncationError(..)
-             | SyncError::TransparentAddressDerivationError(_)
-             | SyncError::WalletError(_)
+diff --git a/pepper-sync/src/sync.rs b/pepper-sync/src/sync.rs
+index 374fc572..a42fd753 100644
 --- a/pepper-sync/src/sync.rs
 +++ b/pepper-sync/src/sync.rs
-@@ -2000,13 +2000,28 @@
+@@ -1778,13 +1778,28 @@ where
          if pool < target_pool {
              match pool {
                  ShieldedPool::Sapling => {
@@ -126,16 +124,19 @@
                  }
              }
          }
-@@ -3007,7 +3022,7 @@
+@@ -2787,7 +2802,10 @@ where
                                          }
                                  }
                                  Err(e) => {
 -                                    tracing::warn!("Mempool error: {e}");
-+                                    tracing::warn!(grpc_code = e.code() as i32, "Mempool stream message failed");
++                                    tracing::debug!(
++                                        grpc_code = e.status().code() as i32,
++                                        "Mempool stream message failed"
++                                    );
                                      continue 'main;
                                  }
                              }
-@@ -3023,11 +3038,8 @@
+@@ -2803,11 +2821,8 @@ where
                  }
              }
              Err(e @ MempoolError::ShutdownWithoutStream) => return Err(e),
@@ -145,31 +146,33 @@
 -                    crate::error::cause_chain_text(&e)
 -                );
 +            Err(MempoolError::ServerError(_)) => {
-+                tracing::warn!("Mempool stream request failed");
++                tracing::debug!("Mempool stream request failed");
                  tokio::time::sleep(Duration::from_secs(3)).await;
              }
          }
+diff --git a/pepper-sync/src/wallet/traits.rs b/pepper-sync/src/wallet/traits.rs
+index 7a26d332..b9c21fba 100644
 --- a/pepper-sync/src/wallet/traits.rs
 +++ b/pepper-sync/src/wallet/traits.rs
-@@ -17,7 +17,7 @@
+@@ -17,7 +17,7 @@ use zcash_protocol::consensus::{self, BlockHeight};
  use zcash_protocol::{PoolType, ShieldedPool};
  use zip32::AccountId;
- 
+
 -use crate::error::{ServerError, SyncError};
 +use crate::error::{ServerError, ShardTreeOperation, SyncError};
- use crate::keys::transparent::TransparentAddressId;
  use crate::reset_spends;
  use crate::shardtree_ext::{RollbackOutcome, ShardTreeExt};
-@@ -27,7 +27,7 @@
-     Ironwood, NullifierMap, Orchard, OutputId, Sapling, ShardTrees, SyncState, WalletBlock,
-     WalletTransaction, empty_shard_tree,
+ use crate::sync::truncate::{PoolTruncation, plan_pool_truncation, tree_facts};
+@@ -26,7 +26,7 @@ use crate::wallet::{
+     Ironwood, NullifierMap, Orchard, OutputId, Sapling, ShardTrees, SyncState, TransactionRecord,
+     WalletBlock, empty_shard_tree,
  };
 -use crate::witness::LocatedTreeData;
 +pub use crate::witness::LocatedTreeData;
  use crate::{SyncDomain, client, sync::set_transactions_failed_unchecked};
- 
- use super::{FetchRequest, ScanTarget, witness};
-@@ -398,17 +398,32 @@
+ use zl_common::address_book::TransparentAddressBook;
+
+@@ -394,17 +394,32 @@ pub trait SyncShardTrees: SyncWallet {
              for tree in sapling_located_trees {
                  shard_trees
                      .sapling
@@ -203,9 +206,9 @@
 +                        error,
 +                    })?;
              }
- 
+
              Ok(())
-@@ -473,7 +488,13 @@
+@@ -469,7 +484,13 @@ where
      match plan_pool_truncation(tree_facts(tree, truncate_height), truncate_height) {
          PoolTruncation::Untouched => Ok(()),
          PoolTruncation::ToCheckpoint { checkpoint } => {
@@ -220,14 +223,14 @@
                  RollbackOutcome::RolledBack => Ok(()),
                  RollbackOutcome::NoSuchCheckpoint => {
                      tracing::error!(
+diff --git a/pepper-sync/src/witness.rs b/pepper-sync/src/witness.rs
+index b75d6835..52fc956e 100644
 --- a/pepper-sync/src/witness.rs
 +++ b/pepper-sync/src/witness.rs
-@@ -61,6 +61,17 @@
-     pub(crate) subtree: LocatedPrunableTree<H>,
-     /// Checkpoints
+@@ -66,6 +66,20 @@ pub struct LocatedTreeData<H> {
      pub(crate) checkpoints: BTreeMap<BlockHeight, Position>,
-+}
-+
+ }
+
 +impl<H> LocatedTreeData<H> {
 +    /// Constructs the subtree and checkpoints to merge through `SyncShardTrees`.
 +    #[must_use]
@@ -235,8 +238,13 @@
 +        subtree: LocatedPrunableTree<H>,
 +        checkpoints: BTreeMap<BlockHeight, Position>,
 +    ) -> Self {
-+        Self { subtree, checkpoints }
++        Self {
++            subtree,
++            checkpoints,
++        }
 +    }
- }
- 
++}
++
  pub(crate) fn build_located_trees<H>(
+     initial_position: Position,
+     leaves_and_retentions: Vec<(H, Retention<BlockHeight>)>,

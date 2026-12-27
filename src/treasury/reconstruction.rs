@@ -29,7 +29,7 @@ impl Treasury {
         .await
         .map_err(|_| SnapshotUnavailable)?;
         ensure!(
-            client.indexer_uri().is_none(),
+            !client.is_online() && client.connected_indexer_uri().is_none(),
             "reconstructed SDK must be offline"
         );
         enforce_ironwood_wallet(&mut *client.wallet().write().await)?;

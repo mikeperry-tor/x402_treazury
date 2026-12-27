@@ -2,7 +2,6 @@
 use super::*;
 use serde_json::json;
 use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
-use zingo_netutils::Indexer;
 const ORIGIN: &str = "https://zec.rocks/";
 fn context(timeout: u64) -> NetworkContext {
     NetworkContext::new(NetworkPolicy {
@@ -78,7 +77,7 @@ pub async fn smoke() {
         assert!(info.block_height > 3_428_143);
         let tree = indexer
             .get_tree_state(
-                zingo_netutils::lightwallet_protocol::BlockId {
+                zl_netutils::lightwallet_protocol::BlockId {
                     height: info.block_height,
                     hash: vec![],
                 },

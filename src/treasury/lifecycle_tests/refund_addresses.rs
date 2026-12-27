@@ -478,8 +478,11 @@ async fn reopened_wallet_does_not_fetch_an_ambiguous_saved_transaction_hint() {
     };
     let client = owner.client.as_ref().unwrap();
     {
+        use zl_common::engine::{ScanTargetOps as _, SyncStateOps as _};
         let mut wallet = client.wallet().write().await;
-        // Simulate a snapshot produced before the treasury set a runtime policy.
+        // Simulate a snapshot produced before the treasury set a runtime policy,
+        // carrying both an external txid hint and an internal target (such as one
+        // left behind by an interrupted transparent address discovery pass).
         wallet.sync_state = pepper_sync::wallet::SyncState::new();
         pepper_sync::add_scan_targets(
             &mut wallet.sync_state,
@@ -488,6 +491,12 @@ async fn reopened_wallet_does_not_fetch_an_ambiguous_saved_transaction_hint() {
                 Some(zcash_protocol::TxId::from_bytes([9; 32])),
             )],
         );
+        wallet
+            .sync_state
+            .insert_scan_target(pepper_sync::wallet::ScanTarget::internal(
+                height.into(),
+                zcash_protocol::TxId::from_bytes([10; 32]),
+            ));
     }
     let bytes = snapshot(client).await.unwrap();
     let previous = owner.revision;

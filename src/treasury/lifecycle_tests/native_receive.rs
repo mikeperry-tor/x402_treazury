@@ -1,8 +1,8 @@
 //! Native invoices use actual shielded SDK receivers without a bridge or spend.
 use super::*;
-use pepper_sync::wallet::{OutputInterface, WalletTransaction};
+use pepper_sync::wallet::{OutputInterface, TransactionRecord};
 use serde_json::json;
-use zingo_status::confirmation_status::ConfirmationStatus;
+use zl_common::status::ConfirmationStatus;
 
 fn instructions_without_clock(
     reply: &serde_json::Value,
@@ -259,7 +259,7 @@ async fn native_receipts_survive_reopen_and_status_refreshes_spent_and_reconstru
         }
         wallet.wallet_transactions.insert(
             spent,
-            WalletTransaction::new_for_test(spent, ConfirmationStatus::Confirmed(25.into())),
+            TransactionRecord::new_for_test(spent, ConfirmationStatus::Confirmed(25.into())),
         );
     }
     persist_sdk_facts(&mut reopened).await;

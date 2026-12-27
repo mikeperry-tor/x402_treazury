@@ -1,126 +1,634 @@
-diff --git a/pepper-sync/src/scan.rs b/pepper-sync/src/scan.rs
-index 36e74eaf..e1ab6c8d 100644
---- a/pepper-sync/src/scan.rs
-+++ b/pepper-sync/src/scan.rs
-@@ -267 +267,2 @@ where
--        transparent_inuse_addresses,
-+        (transparent_scan_floor != BlockHeight::from_u32(u32::MAX))
-+            .then_some(transparent_inuse_addresses),
+diff --git a/pepper-sync/src/scan/task.rs b/pepper-sync/src/scan/task.rs
+index 51f5c86f..4ea7e502 100644
+--- a/pepper-sync/src/scan/task.rs
++++ b/pepper-sync/src/scan/task.rs
+@@ -133,6 +133,7 @@ pub(crate) struct Scanner<P> {
+     fetch_request_sender: mpsc::UnboundedSender<FetchRequest>,
+     consensus_parameters: P,
+     ufvks: HashMap<AccountId, UnifiedFullViewingKey>,
++    track_transparent: bool,
+ }
+
+ impl<P> Scanner<P>
+@@ -144,6 +145,7 @@ where
+         scan_results_sender: mpsc::UnboundedSender<(ScanLoad, Result<ScanResults, ScanError>)>,
+         fetch_request_sender: mpsc::UnboundedSender<FetchRequest>,
+         ufvks: HashMap<AccountId, UnifiedFullViewingKey>,
++        track_transparent: bool,
+     ) -> Self {
+         let workers: Vec<ScanWorker<P>> = Vec::with_capacity(MAX_WORKER_POOLSIZE);
+
+@@ -159,6 +161,7 @@ where
+             fetch_request_sender,
+             consensus_parameters,
+             ufvks,
++            track_transparent,
+         }
+     }
+
+@@ -387,6 +390,7 @@ where
+                     wallet,
+                     nullifier_map_limit_exceeded,
+                     self.next_task_id,
++                    self.track_transparent,
+                 )? {
+                     self.in_flight_tasks
+                         .insert(scan_task.task_id, scan_task.scan_range.clone());
 diff --git a/pepper-sync/src/scan/transactions.rs b/pepper-sync/src/scan/transactions.rs
-index e02fcdda..01500b2e 100644
+index 83d34a89..6e9f30de 100644
 --- a/pepper-sync/src/scan/transactions.rs
 +++ b/pepper-sync/src/scan/transactions.rs
-@@ -101 +101 @@ pub(crate) async fn scan_transactions(
--    transparent_inuse_addresses: HashMap<String, TransparentAddressId>,
-+    transparent_inuse_addresses: Option<HashMap<String, TransparentAddressId>>,
-@@ -177 +177 @@ pub(crate) async fn scan_transactions(
+@@ -130,7 +130,7 @@ pub(crate) async fn scan_transactions(
+     decrypted_note_data: DecryptedNoteData,
+     wallet_blocks: &BTreeMap<BlockHeight, WalletBlock>,
+     outpoint_map: &mut BTreeMap<OutputId, ScanTarget>,
+-    transparent_inuse_addresses: HashMap<TransparentAddress, TransparentAddressId>,
++    transparent_inuse_addresses: Option<HashMap<TransparentAddress, TransparentAddressId>>,
+ ) -> Result<ScannedTransactions, ScanError> {
+     let mut transactions = HashMap::with_capacity(scan_targets.len());
+     let mut dropped_targets = BTreeSet::new();
+@@ -239,7 +239,7 @@ pub(crate) async fn scan_transactions(
+             Some(&decrypted_note_data),
+             &mut NullifierMap::new(),
+             outpoint_map,
 -            &transparent_inuse_addresses,
 +            transparent_inuse_addresses.as_ref(),
-@@ -209 +209 @@ pub(crate) fn scan_transaction(
--    transparent_inuse_addresses: &HashMap<String, TransparentAddressId>,
-+    transparent_inuse_addresses: Option<&HashMap<String, TransparentAddressId>>,
-@@ -287 +287,3 @@ pub(crate) fn scan_transaction(
+             datetime,
+         )?;
+         transactions.insert(txid, wallet_transaction);
+@@ -271,7 +271,7 @@ pub(crate) fn scan_transaction(
+     decrypted_note_data: Option<&DecryptedNoteData>,
+     nullifier_map: &mut NullifierMap,
+     outpoint_map: &mut BTreeMap<OutputId, ScanTarget>,
+-    transparent_inuse_addresses: &HashMap<TransparentAddress, TransparentAddressId>,
++    transparent_inuse_addresses: Option<&HashMap<TransparentAddress, TransparentAddressId>>,
+     datetime: u32,
+ ) -> Result<TransactionRecord, ScanError> {
+     let block_height = status.get_height();
+@@ -349,12 +349,14 @@ pub(crate) fn scan_transaction(
+         }
+     }
+
 -    if let Some(bundle) = transaction.transparent_bundle() {
 +    if let (Some(addresses), Some(bundle)) =
 +        (transparent_inuse_addresses, transaction.transparent_bundle())
 +    {
-@@ -293 +295 @@ pub(crate) fn scan_transaction(
+         // `vout()` = legacy outputs (`pq_outputs()` pay keys this wallet never derives)
+         scan_incoming_transparent_outputs(
+             &mut transparent_outputs,
+             txid,
 -            transparent_inuse_addresses,
 +            addresses,
-@@ -751 +753 @@ mod tests {
+             bundle.vout(),
+         );
+
+@@ -789,7 +791,7 @@ mod tests {
+             DecryptedNoteData::new(),
+             wallet_blocks,
+             &mut BTreeMap::new(),
 -            HashMap::new(),
 +            Some(HashMap::new()),
-diff --git a/pepper-sync/src/sync.rs b/pepper-sync/src/sync.rs
-index 8600a7c6..ac295cc2 100644
---- a/pepper-sync/src/sync.rs
-+++ b/pepper-sync/src/sync.rs
-@@ -1369,6 +1369,7 @@ where
--    let transparent_addresses: HashMap<String, TransparentAddressId> = wallet
--        .get_transparent_addresses()
--        .map_err(SyncError::WalletError)?
--        .iter()
--        .map(|(id, address)| (address.clone(), *id))
--        .collect();
-+    let track_transparent = wallet.get_sync_state().map_err(SyncError::WalletError)?.track_transparent;
-+    let transparent_addresses: HashMap<String, TransparentAddressId> = if track_transparent {
-+        wallet.get_transparent_addresses().map_err(SyncError::WalletError)?
-+            .iter().map(|(id, address)| (address.clone(), *id)).collect()
-+    } else {
-+        HashMap::new()
-+    };
-@@ -1384 +1385 @@ where
--        &transparent_addresses,
-+        track_transparent.then_some(&transparent_addresses),
-@@ -1391,4 +1392,6 @@ where
--    let transparent_output_ids =
--        spend::collect_transparent_output_ids(wallet_transactions.values());
--    let transparent_spend_scan_targets =
--        spend::detect_spends(&pending_transaction_outpoints, &transparent_output_ids);
-+    let transparent_spend_scan_targets = if track_transparent {
-+        let transparent_output_ids = spend::collect_transparent_output_ids(wallet_transactions.values());
-+        spend::detect_spends(&pending_transaction_outpoints, &transparent_output_ids)
-+    } else {
-+        BTreeMap::new()
-+    };
+         )
+         .await
+     }
+diff --git a/pepper-sync/src/scan.rs b/pepper-sync/src/scan.rs
+index 2d75c0eb..ca5c7d75 100644
+--- a/pepper-sync/src/scan.rs
++++ b/pepper-sync/src/scan.rs
+@@ -269,7 +269,8 @@ where
+         decrypted_note_data,
+         &wallet_blocks,
+         &mut outpoints,
+-        transparent_watched_addresses,
++        (transparent_scan_floor != BlockHeight::from_u32(u32::MAX))
++            .then_some(transparent_watched_addresses),
+     )
+     .await?;
+     // below the transparent scan floor = no compact pass, so uses come from the transactions scanned
 diff --git a/pepper-sync/src/sync/spend.rs b/pepper-sync/src/sync/spend.rs
-index 41759a29..e2f9084a 100644
+index e45f836d..223e6338 100644
 --- a/pepper-sync/src/sync/spend.rs
 +++ b/pepper-sync/src/sync/spend.rs
-@@ -240 +240 @@ where
+@@ -228,7 +228,7 @@ where
+         DecryptedNoteData::new(),
+         &wallet_blocks,
+         &mut outpoint_map,
 -        HashMap::new(), // no need to scan transparent bundles as all relevant txs will not be evaded during scanning
 +        None, // Spend targets are already known, and this pass uses a dummy outpoint map.
-@@ -433,0 +434,3 @@ where
-+    if !wallet.get_sync_state().map_err(SyncError::WalletError)?.track_transparent {
-+        return Ok(BTreeMap::new());
-+    }
-@@ -511,0 +515,4 @@ pub(super) fn update_spent_coins(
+     )
+     .await?;
+
+@@ -403,6 +403,7 @@ fn remove_spent_note_marks<S, const DEPTH: u8, const SHARD_HEIGHT: u8>(
+ pub(super) fn collect_transaction_spends(
+     transaction: &TransactionRecord,
+     wallet_transactions: &HashMap<TxId, TransactionRecord>,
++    track_transparent: bool,
+ ) -> Vec<(OutputId, TxId)> {
+     let txid = transaction.txid();
+     let transaction = transaction.transaction();
+@@ -426,7 +427,7 @@ pub(super) fn collect_transaction_spends(
+             ironwood_nullifiers.insert(*action.nullifier());
+         }
+     }
+-    if let Some(bundle) = transaction.transparent_bundle() {
++    if track_transparent && let Some(bundle) = transaction.transparent_bundle() {
+         outpoints.extend(bundle.prevouts().map(OutputId::from));
+     }
+
+@@ -444,9 +445,10 @@ pub(super) fn collect_transaction_spends(
+                     &ironwood_nullifiers,
+                 ))
+                 .chain(
+-                    wallet_transaction
+-                        .transparent_outputs()
+-                        .iter()
++                    track_transparent
++                        .then(|| wallet_transaction.transparent_outputs())
++                        .into_iter()
++                        .flatten()
+                         .filter(|transparent_output| {
+                             outpoints.contains(&transparent_output.output_id())
+                         })
+@@ -472,14 +474,38 @@ fn matched_note_ids<N: NoteInterface>(
+         .collect()
+ }
+
+-/// The wallet's outputs its pending transactions spend, with the spending txid.
++/// The wallet's Ironwood notes its pending transactions spend, with the spending txid.
++///
++/// Matches only Ironwood nullifiers against Ironwood notes because `OutputId` carries
++/// no pool identity; matching transparent or legacy-pool spends here would collide
++/// with Ironwood outputs sharing the same `(txid, output_index)` in SDK balance and
++/// note selection.
+ pub fn pending_spends(
+     wallet_transactions: &HashMap<TxId, TransactionRecord>,
+ ) -> HashMap<OutputId, TxId> {
+     let mut spends = HashMap::new();
+     for transaction in wallet_transactions.values() {
+-        if transaction.status().is_pending() {
+-            spends.extend(collect_transaction_spends(transaction, wallet_transactions));
++        if !transaction.status().is_pending() {
++            continue;
++        }
++        let Some(bundle) = transaction.transaction().ironwood_bundle() else {
++            continue;
++        };
++        let ironwood_nullifiers: BTreeSet<_> = bundle
++            .actions()
++            .iter()
++            .map(|action| *action.nullifier())
++            .collect();
++        if ironwood_nullifiers.is_empty() {
++            continue;
++        }
++        let txid = transaction.txid();
++        for wallet_transaction in wallet_transactions.values() {
++            for output_id in
++                matched_note_ids(wallet_transaction.ironwood_notes(), &ironwood_nullifiers)
++            {
++                spends.insert(output_id, txid);
++            }
+         }
+     }
+     spends
+@@ -585,6 +611,10 @@ pub(super) fn update_spent_transparent_outputs(
+     wallet_transactions: &mut HashMap<TxId, TransactionRecord>,
+     transparent_spend_scan_targets: BTreeMap<OutputId, ScanTarget>,
+ ) {
 +    if transparent_spend_scan_targets.is_empty() {
 +        return;
 +    }
 +
+     wallet_transactions
+         .values_mut()
+         .flat_map(|tx| tx.transparent_outputs_mut())
+@@ -670,21 +700,24 @@ mod tests {
+             outgoing_ironwood_notes: Vec::new(),
+         });
+
+-        let mut wallet_transactions =
++        let wallet_transactions =
+             HashMap::from([(funding_txid, funding), (pending_txid, pending_record)]);
+-        let spends = pending_spends(&wallet_transactions);
+-        assert_eq!(
+-            spends.get(&OutputId::new(funding_txid, 0)),
+-            Some(&pending_txid)
++        let tracked = collect_transaction_spends(
++            &wallet_transactions[&pending_txid],
++            &wallet_transactions,
++            true,
+         );
+-
+-        // Only pending records reserve their inputs: the same transaction
+-        // confirmed reports nothing, because a confirmed transaction's spends
+-        // are recorded on the outputs by the scan that found its block.
+-        wallet_transactions
+-            .get_mut(&pending_txid)
+-            .unwrap()
+-            .update_status(ConfirmationStatus::Confirmed(12.into()), 0, false);
++        assert_eq!(tracked, vec![(OutputId::new(funding_txid, 0), pending_txid)]);
++        assert!(
++            collect_transaction_spends(
++                &wallet_transactions[&pending_txid],
++                &wallet_transactions,
++                false,
++            )
++            .is_empty()
++        );
++        // Public pending_spends stays Ironwood-only so transparent inputs never
++        // collide with Ironwood notes sharing the same (txid, output_index).
+         assert!(pending_spends(&wallet_transactions).is_empty());
+     }
+ }
 diff --git a/pepper-sync/src/sync/state.rs b/pepper-sync/src/sync/state.rs
-index 0c7e41b1..563b1341 100644
+index 8d5c385f..e1d9e28c 100644
 --- a/pepper-sync/src/sync/state.rs
 +++ b/pepper-sync/src/sync/state.rs
-@@ -202,0 +203 @@ pub(super) fn truncate_scan_ranges(
-+        let track_transparent = sync_state.track_transparent;
-@@ -203,0 +205 @@ pub(super) fn truncate_scan_ranges(
-+        sync_state.track_transparent = track_transparent;
-@@ -925,4 +927,6 @@ where
+@@ -150,6 +150,7 @@ pub(crate) fn create_scan_task<W>(
+     wallet: &mut W,
+     nullifier_map_limit_exceeded: bool,
+     task_id: TaskId,
++    track_transparent: bool,
+ ) -> Result<Option<ScanTask>, W::Error>
+ where
+     W: SyncWallet + SyncBlocks + SyncNullifiers,
+@@ -166,10 +167,17 @@ where
+             return Ok(None);
+         }
+
 -        let transparent_scan_floor = wallet
 -            .get_sync_state()?
--            .transparent_scan_floor
+-            .transparent_scan_floor()
 -            .expect("transparent scan floor should be set before scanning");
-+        let state = wallet.get_sync_state()?;
-+        let transparent_scan_floor = if state.track_transparent {
-+            state.transparent_scan_floor.expect("transparent scan floor should be set before scanning")
++        let transparent_book = Arc::new(wallet.get_transparent_address_book()?.clone());
++        let track_transparent =
++            track_transparent && crate::sync::tracks_transparent(transparent_book.discovery());
++        let transparent_scan_floor = if track_transparent {
++            wallet
++                .get_sync_state()?
++                .transparent_scan_floor()
++                .expect("transparent scan floor should be set before scanning")
 +        } else {
 +            BlockHeight::from_u32(u32::MAX)
 +        };
-diff --git a/pepper-sync/src/wallet.rs b/pepper-sync/src/wallet.rs
-index ad443308..a23402f1 100644
---- a/pepper-sync/src/wallet.rs
-+++ b/pepper-sync/src/wallet.rs
-@@ -290,0 +291,2 @@ pub struct SyncState {
-+    // Runtime policy. The serialized SDK wallet format is unchanged.
-+    pub(crate) track_transparent: bool,
-@@ -304,0 +307 @@ impl SyncState {
-+            track_transparent: true,
-@@ -307,0 +311,7 @@ impl SyncState {
-+    /// Disable transparent tracking for this wallet owner. Ambiguous txid hints
-+    /// are rebuilt by compact shielded discovery, not fetched by txid.
-+    pub fn disable_transparent_tracking(&mut self) {
-+        self.track_transparent = false;
-+        self.scan_targets.retain(|target| target.txid.is_none() || !target.pools.is_empty());
-+    }
+         let highest_scanned_height = wallet
+             .get_sync_state()?
+             .highest_scanned_height()
+@@ -178,7 +186,6 @@ where
+             .get_sync_state()?
+             .last_known_chain_height()
+             .expect("the chain height is known before a range is selected");
+-        let transparent_book = Arc::new(wallet.get_transparent_address_book()?.clone());
+         if selected_range.priority() == ScanPriority::ScannedWithoutMapping {
+             // all continuity checks and scanning is already complete, the scan worker will only re-fetch the nullifiers
+             // for final spend detection.
+@@ -220,9 +227,17 @@ where
+                 .get_wallet_block(selected_range.block_range().end)
+                 .ok();
+
+-            let scan_targets = wallet
+-                .get_sync_state()?
+-                .find_scan_targets(selected_range.block_range());
++            // When transparent tracking is disabled, keep saved scan targets in
++            // `sync_state` for range and shard prioritization, but do not pass
++            // unverified txids into scan tasks; shielded trial decryption on
++            // compact blocks discovers eligible transactions independently.
++            let scan_targets = if track_transparent {
++                wallet
++                    .get_sync_state()?
++                    .find_scan_targets(selected_range.block_range())
++            } else {
++                BTreeSet::new()
++            };
+
+             Ok(Some(ScanTask::from_parts(
+                 task_id,
+@@ -634,6 +649,7 @@ mod tests {
+                 &mut wallet,
+                 NULLIFIER_MAP_LIMIT_EXCEEDED,
+                 TaskId::first(),
++                true,
+             );
+
+             assert!(
+@@ -651,6 +667,44 @@ mod tests {
+                 "a range that holds no block was left unscanned"
+             );
+         }
 +
-@@ -392,0 +403,3 @@ impl SyncState {
-+        if !self.track_transparent && scan_target.txid.is_some() && scan_target.pools.is_empty() {
-+            return;
++        #[test]
++        fn disabled_transparent_tracking_withholds_saved_txids_from_scan_tasks() {
++            use crate::wallet::ScanTarget;
++            use zcash_primitives::transaction::TxId;
++
++            let target = ScanTarget::internal(BlockHeight::from_u32(10), TxId::from_bytes([7; 32]));
++            let mut sync_state = SyncState::new_for_test(vec![ScanRange::from_parts(
++                BlockHeight::from_u32(10)..BlockHeight::from_u32(20),
++                ScanPriority::FoundNote,
++            )]);
++            sync_state.insert_scan_target(target);
++            let mut wallet = mocks::MockWalletBuilder::new()
++                .sync_state(sync_state)
++                .create_mock_wallet();
++
++            let scan_task = create_scan_task(
++                &MAIN_NETWORK,
++                &mut wallet,
++                NULLIFIER_MAP_LIMIT_EXCEEDED,
++                TaskId::first(),
++                false,
++            )
++            .unwrap()
++            .expect("non-empty range yields a scan task");
++
++            assert!(scan_task.scan_targets.is_empty());
++            assert_eq!(
++                wallet
++                    .get_sync_state()
++                    .unwrap()
++                    .scan_targets()
++                    .iter()
++                    .copied()
++                    .collect::<Vec<_>>(),
++                vec![target]
++            );
 +        }
-diff --git a/pepper-sync/src/wallet/serialization.rs b/pepper-sync/src/wallet/serialization.rs
-index 528cfb2e..87f33e36 100644
---- a/pepper-sync/src/wallet/serialization.rs
-+++ b/pepper-sync/src/wallet/serialization.rs
-@@ -259,0 +260 @@ impl SyncState {
-+            track_transparent: true,
+     }
+
+     /// Where a load's scan results stand once they return, decided from the wallet's scan ranges, the tasks selected
+diff --git a/pepper-sync/src/sync.rs b/pepper-sync/src/sync.rs
+index eb27b281..a24b560a 100644
+--- a/pepper-sync/src/sync.rs
++++ b/pepper-sync/src/sync.rs
+@@ -275,6 +275,10 @@ where
+     .await
+ }
+
++pub(crate) fn tracks_transparent(discovery: &crate::config::TransparentAddressDiscovery) -> bool {
++    discovery.scopes.external || discovery.scopes.internal || discovery.scopes.refund
++}
++
+ /// Sync entrypoint accepting a custom [`protocol::SyncClient`] transport.
+ pub async fn sync_with_client<C, P, W>(
+     client: C,
+@@ -338,6 +342,7 @@ where
+         .await
+     });
+
++    let track_transparent = tracks_transparent(&config.transparent_address_discovery);
+     let ufvks = wallet
+         .read()
+         .await
+@@ -349,6 +354,7 @@ where
+         scan_results_sender,
+         fetch_request_sender.clone(),
+         ufvks.clone(),
++        track_transparent,
+     );
+     scanner.launch(config.performance_level);
+
+@@ -530,7 +536,7 @@ where
+             scanner.state.verified();
+         }
+
+-        if !first_verification_complete {
++        if !first_verification_complete && track_transparent {
+             // only perform transparent address discovery on the first continuous sync loop.
+             // transparent data in newly mined blocks during the sync session will be scanned in compact blocks.
+             // address discovery is still necessary as scanning compact blocks non-linearly may lead to missing funds
+@@ -650,6 +656,7 @@ where
+                             last_known_chain_height,
+                             config.performance_level,
+                             &mut nullifier_map_limit_exceeded,
++                            track_transparent,
+                         )
+                         .await?;
+                         scanner.retire_finished_tasks(
+@@ -679,6 +686,7 @@ where
+                                 &ufvks,
+                                 &mut *wallet_guard,
+                                 raw_transaction,
++                                track_transparent,
+                             )
+                             .await?;
+                             unprocessed_mempool_transactions_count.fetch_sub(1, atomic::Ordering::Release);
+@@ -1230,6 +1238,35 @@ pub fn scan_pending_transaction<W>(
+     status: ConfirmationStatus,
+     datetime: u32,
+ ) -> Result<(), SyncError<W::Error>>
++where
++    W: SyncWallet + SyncBlocks + SyncTransactions + SyncNullifiers + SyncOutPoints + SyncShardTrees,
++{
++    let track_transparent = tracks_transparent(
++        wallet
++            .get_transparent_address_book()
++            .map_err(SyncError::WalletError)?
++            .discovery(),
++    );
++    scan_pending_transaction_inner(
++        consensus_parameters,
++        ufvks,
++        wallet,
++        transaction,
++        status,
++        datetime,
++        track_transparent,
++    )
++}
++
++fn scan_pending_transaction_inner<W>(
++    consensus_parameters: &impl consensus::Parameters,
++    ufvks: &HashMap<AccountId, UnifiedFullViewingKey>,
++    wallet: &mut W,
++    transaction: Transaction,
++    status: ConfirmationStatus,
++    datetime: u32,
++    track_transparent: bool,
++) -> Result<(), SyncError<W::Error>>
+ where
+     W: SyncWallet + SyncBlocks + SyncTransactions + SyncNullifiers + SyncOutPoints + SyncShardTrees,
+ {
+@@ -1237,13 +1274,19 @@ where
+         panic!("this fn is for unconfirmed transactions only");
+     }
+
+-    // reserved receivers only (unconfirmed payment = no use, so no window receiver gets an output)
+-    let transparent_addresses: HashMap<TransparentAddress, TransparentAddressId> = wallet
++    let book = wallet
+         .get_transparent_address_book()
+-        .map_err(SyncError::WalletError)?
+-        .reserved()
+-        .filter_map(|(address_id, receiver)| Some((*receiver.legacy()?, address_id)))
+-        .collect();
++        .map_err(SyncError::WalletError)?;
++    let track_transparent = track_transparent && tracks_transparent(book.discovery());
++    // reserved receivers only (unconfirmed payment = no use, so no window receiver gets an output)
++    let transparent_addresses: HashMap<TransparentAddress, TransparentAddressId> =
++        if track_transparent {
++            book.reserved()
++                .filter_map(|(address_id, receiver)| Some((*receiver.legacy()?, address_id)))
++                .collect()
++        } else {
++            HashMap::new()
++        };
+     let mut pending_transaction_nullifiers = NullifierMap::new();
+     let mut pending_transaction_outpoints = BTreeMap::new();
+     let pending_transaction = scan_transaction(
+@@ -1255,7 +1298,7 @@ where
+         None,
+         &mut pending_transaction_nullifiers,
+         &mut pending_transaction_outpoints,
+-        &transparent_addresses,
++        track_transparent.then_some(&transparent_addresses),
+         datetime,
+     )?;
+
+@@ -1264,8 +1307,12 @@ where
+         .map_err(SyncError::WalletError)?;
+
+     // return if transaction is not relevant to the wallet
+-    let spends_wallet_outputs =
+-        !spend::collect_transaction_spends(&pending_transaction, wallet_transactions).is_empty();
++    let spends_wallet_outputs = !spend::collect_transaction_spends(
++        &pending_transaction,
++        wallet_transactions,
++        track_transparent,
++    )
++    .is_empty();
+     if pending_transaction.transparent_outputs().is_empty()
+         && pending_transaction.sapling_notes().is_empty()
+         && pending_transaction.orchard_notes().is_empty()
+@@ -1440,6 +1487,7 @@ async fn process_scan_results<W>(
+     previous_chain_height: BlockHeight,
+     performance_level: PerformanceLevel,
+     nullifier_map_limit_exceeded: &mut bool,
++    track_transparent: bool,
+ ) -> Result<ProcessedScanResults, SyncError<W::Error>>
+ where
+     W: SyncWallet
+@@ -1653,16 +1701,20 @@ where
+                 // failed request leaves the wallet as it was before the scan results were processed. the spends are
+                 // located with the wallet only read and the scanned data passed in beside it, and the spending
+                 // transactions that are fetched join the scanned transactions.
+-                let transparent_spend_scan_targets = spend::locate_transparent_spends(
+-                    consensus_parameters,
+-                    &*wallet,
+-                    fetch_request_sender.clone(),
+-                    ufvks,
+-                    &scanned_blocks,
+-                    &mut wallet_transactions,
+-                    &outpoints,
+-                )
+-                .await?;
++                let transparent_spend_scan_targets = if track_transparent {
++                    spend::locate_transparent_spends(
++                        consensus_parameters,
++                        &*wallet,
++                        fetch_request_sender.clone(),
++                        ufvks,
++                        &scanned_blocks,
++                        &mut wallet_transactions,
++                        &outpoints,
++                    )
++                    .await?
++                } else {
++                    BTreeMap::new()
++                };
+                 let shielded_spend_scan_targets = spend::locate_shielded_spends(
+                     consensus_parameters,
+                     &*wallet,
+@@ -2136,6 +2188,7 @@ async fn process_mempool_transaction<W>(
+     ufvks: &HashMap<AccountId, UnifiedFullViewingKey>,
+     wallet: &mut W,
+     raw_transaction: protocol::RawTransaction,
++    track_transparent: bool,
+ ) -> Result<(), SyncError<W::Error>>
+ where
+     W: SyncWallet + SyncBlocks + SyncTransactions + SyncNullifiers + SyncOutPoints + SyncShardTrees,
+@@ -2191,7 +2244,7 @@ where
+         }
+     }
+
+-    scan_pending_transaction(
++    scan_pending_transaction_inner(
+         consensus_parameters,
+         ufvks,
+         wallet,
+@@ -2201,6 +2254,7 @@ where
+             .duration_since(SystemTime::UNIX_EPOCH)
+             .expect("infalliable for such long time periods")
+             .as_secs() as u32,
++        track_transparent,
+     )?;
+
+     Ok(())
+@@ -2312,17 +2366,27 @@ where
+     let floor = consensus_parameters
+         .activation_height(consensus::NetworkUpgrade::Sapling)
+         .expect("sapling activation height should always return Some");
+-    let scan_targets = wallet
+-        .get_wallet_transactions()
+-        .map_err(SyncError::WalletError)?
+-        .values()
+-        .filter_map(|transaction| {
+-            transaction
+-                .status()
+-                .get_confirmed_height()
+-                .map(|height| ScanTarget::new(height, Some(transaction.txid())))
+-        })
+-        .collect::<Vec<_>>();
++    let track_transparent = tracks_transparent(
++        wallet
++            .get_transparent_address_book()
++            .map_err(SyncError::WalletError)?
++            .discovery(),
++    );
++    let scan_targets = if track_transparent {
++        wallet
++            .get_wallet_transactions()
++            .map_err(SyncError::WalletError)?
++            .values()
++            .filter_map(|transaction| {
++                transaction
++                    .status()
++                    .get_confirmed_height()
++                    .map(|height| ScanTarget::new(height, Some(transaction.txid())))
++            })
++            .collect::<Vec<_>>()
++    } else {
++        Vec::new()
++    };
+     // An explicit full clear does not need the truncation planner's scanned
+     // range prerequisites (fresh or interrupted Historic-only wallets have none).
+     truncate_stores(wallet, consensus::H0, false)?;
+@@ -5063,6 +5127,7 @@ mod test {
+                 previous_chain_height,
+                 PerformanceLevel::High,
+                 &mut false,
++                true,
+             )
+             .await
+             .expect("stale scan results are discarded")
+@@ -5701,6 +5766,7 @@ mod test {
+                 block_height,
+                 PerformanceLevel::High,
+                 &mut false,
++                true,
+             )
+             .await
+         }
+@@ -6051,6 +6117,7 @@ mod test {
+                 previous_chain_height,
+                 PerformanceLevel::High,
+                 &mut false,
++                true,
+             )
+             .await
+         }
+@@ -6629,6 +6696,7 @@ mod test {
+                 &HashMap::new(),
+                 &mut wallet,
+                 raw_transaction,
++                true,
+             )
+             .await;

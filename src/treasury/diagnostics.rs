@@ -120,20 +120,27 @@ pub(crate) fn client_failure(error: LightClientError) -> anyhow::Error {
             }
             SyncError::TruncationError(..) => "truncation_checkpoint_missing",
             SyncError::PoolHistoryReopened { .. } => "pool_history_reopened",
-            SyncError::TransparentAddressDerivationError(_) => "transparent_address_derivation",
+            SyncError::TransparentAddressBookError(_) => "transparent_address_book",
             SyncError::WalletError(e) => wallet_reason(e, &mut diagnostic),
         },
         LightClientError::SyncLaunchError => "sync_launch",
         LightClientError::SyncNotRunning => "sync_not_running",
         LightClientError::SyncModeError(e) => mode_reason(e),
-        LightClientError::IndexerError(status) => {
+        LightClientError::IndexerError(err) => {
+            let status = err.status();
             diagnostic.grpc_code = Some(status.code());
             request_reason(status)
         }
         LightClientError::ClientError(e) => match e {
-            zingo_netutils::GetClientError::InvalidScheme => "indexer_invalid_scheme",
-            zingo_netutils::GetClientError::InvalidAuthority => "indexer_invalid_authority",
-            zingo_netutils::GetClientError::Transport(_) => "indexer_transport",
+            zl_netutils::GetClientError::InvalidScheme => "indexer_invalid_scheme",
+            zl_netutils::GetClientError::InvalidAuthority => "indexer_invalid_authority",
+            zl_netutils::GetClientError::NoIndexerUri => "indexer_not_configured",
+            zl_netutils::GetClientError::Transport(_) => "indexer_transport",
+            zl_netutils::GetClientError::ProbeFailed(err) => {
+                let status = err.status();
+                diagnostic.grpc_code = Some(status.code());
+                request_reason(status)
+            }
         },
         LightClientError::WalletError(e) => wallet_reason(e, &mut diagnostic),
         LightClientError::FileError(_) => "wallet_file_error",
@@ -141,18 +148,24 @@ pub(crate) fn client_failure(error: LightClientError) -> anyhow::Error {
         LightClientError::SendError(_) => "send_error",
         LightClientError::Offline => "indexer_not_configured",
         LightClientError::SyncPanicked(_) => "sync_panicked",
+        LightClientError::HttpError(_) => "sdk_http_error",
+        LightClientError::JsonCallError(_) => "sdk_json_call_error",
+        LightClientError::PriceError(_) => "sdk_price_error",
     };
     diagnostic.into()
 }
 
 fn server_reason(error: &ServerError, diagnostic: &mut SyncDiagnostic) -> &'static str {
     match error {
-        ServerError::RequestFailed(status) => {
+        ServerError::RequestFailed(err) => {
+            let status = err.status();
             diagnostic.grpc_code = Some(status.code());
             request_reason(status)
         }
+        ServerError::StreamStalled { .. } => "indexer_stream_stalled",
         ServerError::InvalidFrontier(_) => "indexer_invalid_frontier",
         ServerError::InvalidTransaction(_) => "indexer_invalid_transaction",
+        ServerError::UnrecognizedBundles { .. } => "indexer_unrecognized_bundles",
         ServerError::InvalidSubtreeRoot => "indexer_invalid_subtree_root",
         ServerError::ChainVerificationError => "chain_verification_failed",
         ServerError::UnverifiedChainRegression => "indexer_tip_regressed_without_divergence",
@@ -200,8 +213,7 @@ fn scan_reason(error: &ScanError, diagnostic: &mut SyncDiagnostic) -> &'static s
         ScanError::InvalidMemoBytes(_) => "memo_bytes_invalid",
         ScanError::AddressParseError(_) => "address_parse_failed",
         ScanError::TransparentOutputInvalidValue(_) => "transparent_output_invalid_value",
-        ScanError::AllAddressesInUse => "transparent_addresses_in_use",
-        ScanError::TransparentAddressDerivationError(_) => "transparent_address_derivation",
+        ScanError::TransparentAddressBookError(_) => "transparent_address_book",
     }
 }
 
@@ -526,7 +538,9 @@ mod tests {
             assert_eq!(remaining.as_secs(), seconds);
             for retry_after in [Some(remaining), None] {
                 let error = client_failure(LightClientError::IndexerError(
-                    tonic::Status::deadline_exceeded("grpc_headers_inactivity"),
+                    zl_netutils::IndexerError::Deadline(tonic::Status::deadline_exceeded(
+                        "grpc_headers_inactivity",
+                    )),
                 ))
                 .context("https://private-token@example.invalid/private-path");
                 let log = tempfile::NamedTempFile::new().unwrap();
@@ -608,9 +622,11 @@ mod tests {
                 "conflicting_transaction_or_input_evidence",
             ),
             (
-                client_failure(LightClientError::IndexerError(tonic::Status::unavailable(
-                    "private upstream response",
-                ))),
+                client_failure(LightClientError::IndexerError(
+                    zl_netutils::IndexerError::Answered(tonic::Status::unavailable(
+                        "private upstream response",
+                    )),
+                )),
                 "DEBUG",
                 "indexer_request_failed",
             ),
@@ -769,7 +785,6 @@ mod tests {
                     operation,
                     error: ShardTreeError::Insert(InsertionError::CheckpointOutOfOrder),
                 };
-                assert!(!cause.recommend_same_server());
                 assert_eq!(
                     cause.recovery_recommendation(),
                     SyncRecoveryObservables::Abort
@@ -851,16 +866,17 @@ mod tests {
             status
                 .metadata_mut()
                 .insert("authorization", "secret-token".parse().unwrap());
+            let indexer_err = zl_netutils::IndexerError::Answered(status);
             let error = match wrap {
-                0 => LightClientError::IndexerError(status),
+                0 => LightClientError::IndexerError(indexer_err),
                 1 => LightClientError::SyncError(SyncError::ServerError(
-                    ServerError::RequestFailed(status),
+                    ServerError::RequestFailed(indexer_err),
                 )),
                 2 => LightClientError::SyncError(SyncError::ScanError(ScanError::ServerError(
-                    ServerError::RequestFailed(status),
+                    ServerError::RequestFailed(indexer_err),
                 ))),
                 _ => LightClientError::SyncError(SyncError::MempoolError(
-                    MempoolError::ServerError(ServerError::RequestFailed(status)),
+                    MempoolError::ServerError(ServerError::RequestFailed(indexer_err)),
                 )),
             };
             let error = client_failure(error);
@@ -974,8 +990,21 @@ mod tests {
                 "transparent_output_invalid_value",
             ),
             (
-                LightClientError::SyncError(SyncError::ScanError(ScanError::AllAddressesInUse)),
-                "transparent_addresses_in_use",
+                LightClientError::SyncError(SyncError::ScanError(
+                    ScanError::TransparentAddressBookError(
+                        zl_common::address_book::BookError::IndexSpaceExhausted,
+                    ),
+                )),
+                "transparent_address_book",
+            ),
+            (
+                LightClientError::SyncError(SyncError::ServerError(
+                    ServerError::UnrecognizedBundles {
+                        block_height: private_height,
+                        bundles: vec![],
+                    },
+                )),
+                "indexer_unrecognized_bundles",
             ),
             (
                 LightClientError::SyncPanicked("private upstream panic payload".into()),
@@ -1011,7 +1040,7 @@ mod tests {
                 .insert("authorization", "private-token".parse().unwrap());
             assert_private_sdk_failure(
                 LightClientError::SyncError(SyncError::ServerError(ServerError::RequestFailed(
-                    status,
+                    zl_netutils::IndexerError::Answered(status),
                 ))),
                 "indexer_request_failed",
                 Some(code),
@@ -1112,7 +1141,9 @@ mod tests {
             assert!(!format!("{error:?}").contains("private"));
         }
         let error = client_failure(LightClientError::IndexerError(
-            tonic::Status::deadline_exceeded("private timeout"),
+            zl_netutils::IndexerError::Deadline(tonic::Status::deadline_exceeded(
+                "private timeout",
+            )),
         ));
         assert!(
             error
@@ -1143,6 +1174,11 @@ mod coverage_diagnostic_tests {
 
     #[test]
     fn sync_unavailable_omits_duplicate_detail_when_identical_to_reason() {
+        if crate::test_log_capture::run_in_child(
+            "treasury::diagnostics::coverage_diagnostic_tests::sync_unavailable_omits_duplicate_detail_when_identical_to_reason",
+        ) {
+            return;
+        }
         let log = tempfile::NamedTempFile::new().unwrap();
         let subscriber = tracing_subscriber::fmt()
             .without_time()

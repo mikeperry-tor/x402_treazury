@@ -1066,7 +1066,10 @@ impl Store {
             return Ok(());
         };
         ensure!(
-            bundle.vin.is_empty() && bundle.vout.len() == 1,
+            bundle.vin().is_empty()
+                && bundle.pq_inputs().is_empty()
+                && bundle.pq_outputs().is_empty()
+                && bundle.vout().len() == 1,
             "source contains unsupported transparent inputs or outputs"
         );
         let (recipient, principal) = if let Some(binding) = self.direct_send_binding(operation)? {
@@ -1092,7 +1095,7 @@ impl Store {
         else {
             anyhow::bail!("saved swap deposit is not a transparent address on this network");
         };
-        let output = &bundle.vout[0];
+        let output = &bundle.vout()[0];
         ensure!(
             output.value().into_u64() == principal
                 && *output.script_pubkey() == receiver.script().into(),

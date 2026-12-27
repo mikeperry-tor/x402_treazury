@@ -38,17 +38,17 @@ path = "src/main.rs"
 
 [features]
 # Explicit opt-in for synthetic-note proving tests; never needed by serving.
-zcash-testutils = ["zingolib/testutils", "dep:orchard", "dep:zingo-status"]
+zcash-testutils = ["zingolib/experimental", "dep:orchard"]
 zcash-regtest = ["zcash-testutils", "dep:zcash_local_net"]
 
 [dependencies]
 async-trait = "0.1"
 rand = "0.10"
-sapling-crypto = "0.9.0"
+sapling-crypto = "0.10.0"
 jubjub = "0.11.1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 zcash_local_net = { git = "https://github.com/zingolabs/infrastructure.git", rev = "89cf104a2416144d1bbbae30aca02bec062d1492", optional = true }
-orchard = { version = "0.16.0", default-features = false, features = ["circuit"], optional = true }
+orchard = { version = "0.17.0", default-features = false, features = ["circuit"], optional = true }
 rusqlite = { version = "0.41.1", features = ["bundled"] }
 chacha20poly1305 = "0.11"
 zeroize = "1"
@@ -56,16 +56,16 @@ uuid = { version = "1", features = ["v4"] }
 fs2 = "0.4"
 httpdate = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-zingolib = { git = "https://github.com/zingolabs/zingolib", rev = "81d799775f11e882896e8710e8af12d6d4d29a41", default-features = false }
+zingolib = { git = "https://github.com/zingolabs/zingolib", rev = "4f38ffdbd2fd127bb693582b0df5ca66e5b6e74c", default-features = false, features = ["runtime-sapling-params"] }
 zip32 = { version = "0.3.0" }
-zcash_client_backend = { version = "=0.25.0", default-features = false }
-zcash_primitives = { version = "=0.31.0", default-features = false }
-zcash_protocol = { version = "=0.11.0" }
-zcash_keys = { version = "=0.17.0", default-features = false }
-zingo-netutils = { git = "https://github.com/zingolabs/zingolib", rev = "81d799775f11e882896e8710e8af12d6d4d29a41", default-features = false }
-zingo-status = { git = "https://github.com/zingolabs/zingolib", rev = "81d799775f11e882896e8710e8af12d6d4d29a41", optional = true }
-pepper-sync = { git = "https://github.com/zingolabs/zingolib", rev = "81d799775f11e882896e8710e8af12d6d4d29a41" }
-shardtree = { version = "0.8.0", default-features = false }
+zcash_client_backend = { version = "=0.26.0", default-features = false }
+zcash_primitives = { version = "=0.32.1", default-features = false }
+zcash_protocol = { version = "=0.12.1" }
+zcash_keys = { version = "=0.18.1", default-features = false }
+zl-netutils = { git = "https://github.com/zingolabs/zingolib", rev = "4f38ffdbd2fd127bb693582b0df5ca66e5b6e74c", default-features = false, features = ["globally-public-transparent"] }
+zl-common = { git = "https://github.com/zingolabs/zingolib", rev = "4f38ffdbd2fd127bb693582b0df5ca66e5b6e74c", default-features = false }
+pepper-sync = { git = "https://github.com/zingolabs/zingolib", rev = "4f38ffdbd2fd127bb693582b0df5ca66e5b6e74c" }
+shardtree = { version = "0.8.2", default-features = false }
 tonic = { version = "0.14", default-features = false }
 tower = { version = "0.5", features = ["util"] }
 alloy-primitives = { version = "1.5", features = ["secp256k1"] }
@@ -103,7 +103,7 @@ x402-types = "=2.0.2"
 quote = "1"
 syn = { version = "3", features = ["full", "parsing", "visit"] }
 incrementalmerkletree = "0.9"
-orchard = { version = "0.16.0", default-features = false }
+orchard = { version = "0.17.0", default-features = false }
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
 h2 = "0.4"

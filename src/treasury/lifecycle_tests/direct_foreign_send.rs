@@ -157,7 +157,7 @@ async fn foreign_preview_acceptance_and_native_only_source_recovery_preserve_bou
     denied["request_id"] = json!("too-small");
     let denied_config = Config {
         send: true,
-        max_send_zec: Some("0.00059999".into()),
+        max_send_zec: Some("0.00051999".into()),
         ..Default::default()
     };
     assert!(

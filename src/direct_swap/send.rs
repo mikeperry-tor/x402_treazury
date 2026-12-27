@@ -5,7 +5,8 @@ use crate::rotation::store::direct_swap::{
 };
 use crate::treasury::{FeePreview, FeePreviewUnavailable, FeeTarget};
 use alloy_primitives::U256;
-use zcash_primitives::transaction::fees::zip317::MINIMUM_FEE;
+use zcash_primitives::transaction::fees::zip317;
+use zcash_protocol::consensus::{BlockHeight, MAIN_NETWORK};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,17 +26,21 @@ pub(super) struct Send {
     request_id: String,
 }
 
+fn minimum_conventional_fee() -> u64 {
+    // Lower bound across post-ZIP-2009 heights (1,000 zat/action * GRACE_ACTIONS).
+    zip317::minimum_fee(&MAIN_NETWORK, BlockHeight::from_u32(u32::MAX)).into_u64()
+}
+
 fn minimum_debit(principal: u64) -> u64 {
-    principal.saturating_add(MINIMUM_FEE.into_u64())
+    principal.saturating_add(minimum_conventional_fee())
 }
 
 fn validate_known_send_cap(maximum: Option<u64>, principal: U256) -> Result<()> {
     ensure!(maximum != Some(0), "direct send total-debit limit is zero");
     ensure!(
-        maximum.is_none_or(
-            |limit| principal.saturating_add(U256::from(MINIMUM_FEE.into_u64()))
-                <= U256::from(limit)
-        ),
+        maximum.is_none_or(|limit| principal
+            .saturating_add(U256::from(minimum_conventional_fee()))
+            <= U256::from(limit)),
         "direct send total-debit limit is below the minimum principal and network fee"
     );
     Ok(())
@@ -424,7 +429,7 @@ mod preview_tests {
         );
         assert!(missing["fits"].is_null());
         assert_eq!(missing["unavailable_reason"], "scan_required");
-        for (cap, fits) in [(109_999, json!(false)), (110_000, Value::Null)] {
+        for (cap, fits) in [(101_999, json!(false)), (102_000, Value::Null)] {
             let result = advisory_fee(
                 observation(None, Err(FeePreviewUnavailable::ScanRequired)),
                 100_000,

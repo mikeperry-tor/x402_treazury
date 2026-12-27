@@ -125,7 +125,13 @@ async fn assert_relocated_ironwood_note_closes_expired_original(competing_spend:
             old_nullifier,
             "Ironwood nullifier follows the note independently of commitment position"
         );
-        assert!(wallet.output_spend_status(note).is_unspent());
+        let pending = pepper_sync::pending_spends(&wallet.wallet_transactions);
+        assert!(note.spending_transaction().is_none());
+        assert_eq!(
+            pending.get(&old_id).map(ToString::to_string).as_deref(),
+            Some(prepared.facts().unwrap().txid.as_str()),
+            "unexpired calculated original stays linked to the relocated note by nullifier"
+        );
         note.nullifier().unwrap()
     };
     let premature = owner
@@ -213,9 +219,10 @@ async fn assert_relocated_ironwood_note_closes_expired_original(competing_spend:
             .find(|note| note.output_id() == old_id)
             .unwrap();
         assert_eq!(note.nullifier(), Some(current_nullifier));
+        let pending = pepper_sync::pending_spends(&wallet.wallet_transactions);
         if let Some(spender) = competing_id {
             assert_eq!(note.spending_transaction(), Some(spender));
-            assert!(!wallet.output_spend_status(note).is_unspent());
+            assert!(!wallet.output_spend_status(note, &pending).is_unspent());
             assert!(
                 wallet
                     .wallet_transactions
@@ -226,7 +233,7 @@ async fn assert_relocated_ironwood_note_closes_expired_original(competing_spend:
                     .is_some()
             );
         } else {
-            assert!(wallet.output_spend_status(note).is_unspent());
+            assert!(wallet.output_spend_status(note, &pending).is_unspent());
         }
     }
     let operation = job.operation_id;

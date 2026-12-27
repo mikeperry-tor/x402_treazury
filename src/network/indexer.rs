@@ -1,17 +1,21 @@
 //! RPC adaptation over the application-owned progress transport.
 //
-// Adapted from Zingolabs zingolib/zingo-netutils revision
-// bfb0a2156819ea7f75a9b09b1724abfd06c8925e (v7.0.0).
+// Adapted from Zingolabs zingolib/zl-netutils revision
+// 4f38ffdbd2fd127bb693582b0df5ca66e5b6e74c (v9.0.0).
 // Copyright (c) 2022-present Zingolabs. MIT license: vendor/ZINGO-LICENSE-MIT.
 use std::time::Duration;
 use tonic::{Request, codegen::http};
-use zingo_netutils::lightwallet_protocol::{
-    Address, AddressList, Balance, BlockId, BlockRange, ChainSpec, CompactBlock, CompactTx,
-    CompactTxStreamerClient, Empty, GetAddressUtxosArg, GetAddressUtxosReply,
-    GetAddressUtxosReplyList, GetMempoolTxRequest, GetSubtreeRootsArg, LightdInfo, RawTransaction,
-    SubtreeRoot, TransparentAddressBlockFilter, TreeState, TxFilter,
+use zl_common::blockchain::TreeStateReply;
+use zl_netutils::{
+    IndexerError,
+    lightwallet_protocol::{
+        Address, AddressList, Balance, BlockId, BlockRange, ChainSpec, CompactBlock, CompactTx,
+        CompactTxStreamerClient, Empty, GetAddressUtxosArg, GetAddressUtxosReply,
+        GetAddressUtxosReplyList, GetMempoolTxRequest, GetSubtreeRootsArg, LightdInfo,
+        RawTransaction, SubtreeRoot, TransparentAddressBlockFilter, TreeState, TxFilter,
+    },
+    wire::Vocabulary as _,
 };
-use zingo_netutils::{Indexer, TransparentIndexer};
 
 pub(super) type IndexerTransport = tower::util::BoxCloneSyncService<
     http::Request<tonic::body::Body>,
@@ -53,10 +57,57 @@ fn parse_send_response(error_code: i32, message: String) -> Result<String, tonic
     }
 }
 
-// The traits retain legacy total-timeout arguments. ProgressChannel owns response
-// inactivity and strips total deadlines; these wrappers do not create them.
-impl Indexer for GrpcIndexer {
-    async fn get_lightd_info(&mut self, _timeout: Duration) -> Result<LightdInfo, tonic::Status> {
+// Required by the SDK trait bound; address-indexed wallet discovery is forbidden.
+fn transparent_queries_disabled() -> tonic::Status {
+    tonic::Status::unimplemented(
+        "Transparent address RPC queries are disabled by the Ironwood-only wallet policy",
+    )
+}
+
+/// Classifies raw tonic statuses using typed transport causes (including hyper
+/// mid-stream disconnects) and local inactivity markers so transient drops
+/// remain retryable via `pepper_sync::SyncClient`.
+fn classify_status(status: tonic::Status) -> IndexerError {
+    if status.code() == tonic::Code::DeadlineExceeded
+        && matches!(
+            status.message(),
+            "grpc_headers_inactivity" | "grpc_dispatch_inactivity" | "grpc_body_inactivity"
+        )
+    {
+        return IndexerError::Deadline(status);
+    }
+    let mut source = std::error::Error::source(&status);
+    while let Some(cause) = source {
+        if cause.is::<tonic::ConnectError>() {
+            return IndexerError::Unreached(status);
+        }
+        if let Some(hyper_err) = cause.downcast_ref::<hyper::Error>() {
+            if hyper_err.is_canceled() {
+                return IndexerError::Unreached(status);
+            }
+            return IndexerError::Lost(status);
+        }
+        if cause.is::<tonic::TimeoutExpired>() {
+            return IndexerError::Deadline(status);
+        }
+        if cause.is::<super::grpc::StreamCut>()
+            || cause.is::<tonic::transport::Error>()
+            || cause.is::<std::io::Error>()
+        {
+            return IndexerError::Lost(status);
+        }
+        source = cause.source();
+    }
+    IndexerError::Answered(status)
+}
+
+// Legacy total-timeout arguments are ignored; ProgressChannel owns response
+// inactivity and strips total deadlines so valid streams are never cut short.
+impl GrpcIndexer {
+    pub async fn get_lightd_info(
+        &mut self,
+        _timeout: Duration,
+    ) -> Result<LightdInfo, tonic::Status> {
         let request = Request::new(Empty {});
         Ok(self
             .clear_net_client
@@ -66,7 +117,7 @@ impl Indexer for GrpcIndexer {
             .into_inner())
     }
 
-    async fn get_latest_block(&mut self, _timeout: Duration) -> Result<BlockId, tonic::Status> {
+    pub async fn get_latest_block(&mut self, _timeout: Duration) -> Result<BlockId, tonic::Status> {
         let request = Request::new(ChainSpec {});
         Ok(self
             .clear_net_client
@@ -76,7 +127,7 @@ impl Indexer for GrpcIndexer {
             .into_inner())
     }
 
-    async fn send_transaction(
+    pub async fn send_transaction(
         &mut self,
         tx: RawTransaction,
         _timeout: Duration,
@@ -91,7 +142,7 @@ impl Indexer for GrpcIndexer {
         parse_send_response(sendresponse.error_code, sendresponse.error_message)
     }
 
-    async fn get_tree_state(
+    pub async fn get_tree_state(
         &mut self,
         block_id: BlockId,
         _timeout: Duration,
@@ -105,7 +156,7 @@ impl Indexer for GrpcIndexer {
             .into_inner())
     }
 
-    async fn get_block(
+    pub async fn get_block(
         &mut self,
         block_id: BlockId,
         _timeout: Duration,
@@ -120,7 +171,7 @@ impl Indexer for GrpcIndexer {
     }
 
     #[allow(deprecated)]
-    async fn get_block_nullifiers(
+    pub async fn get_block_nullifiers(
         &mut self,
         block_id: BlockId,
         _timeout: Duration,
@@ -134,7 +185,7 @@ impl Indexer for GrpcIndexer {
             .into_inner())
     }
 
-    async fn get_block_range(
+    pub async fn get_block_range(
         &mut self,
         range: BlockRange,
         _timeout: Duration,
@@ -149,7 +200,7 @@ impl Indexer for GrpcIndexer {
     }
 
     #[allow(deprecated)]
-    async fn get_block_range_nullifiers(
+    pub async fn get_block_range_nullifiers(
         &mut self,
         range: BlockRange,
         _timeout: Duration,
@@ -163,7 +214,7 @@ impl Indexer for GrpcIndexer {
             .into_inner())
     }
 
-    async fn get_transaction(
+    pub async fn get_transaction(
         &mut self,
         filter: TxFilter,
         _timeout: Duration,
@@ -177,7 +228,7 @@ impl Indexer for GrpcIndexer {
             .into_inner())
     }
 
-    async fn get_mempool_tx(
+    pub async fn get_mempool_tx(
         &mut self,
         request: GetMempoolTxRequest,
         _timeout: Duration,
@@ -191,7 +242,7 @@ impl Indexer for GrpcIndexer {
             .into_inner())
     }
 
-    async fn get_mempool_stream(
+    pub async fn get_mempool_stream(
         &mut self,
     ) -> Result<tonic::Streaming<RawTransaction>, tonic::Status> {
         let request = Request::new(Empty {});
@@ -203,7 +254,7 @@ impl Indexer for GrpcIndexer {
             .into_inner())
     }
 
-    async fn get_latest_tree_state(
+    pub async fn get_latest_tree_state(
         &mut self,
         _timeout: Duration,
     ) -> Result<TreeState, tonic::Status> {
@@ -216,7 +267,7 @@ impl Indexer for GrpcIndexer {
             .into_inner())
     }
 
-    async fn get_subtree_roots(
+    pub async fn get_subtree_roots(
         &mut self,
         arg: GetSubtreeRootsArg,
         _timeout: Duration,
@@ -229,56 +280,178 @@ impl Indexer for GrpcIndexer {
             .inspect_err(warn_resource_status)?
             .into_inner())
     }
-}
 
-// Required by the SDK trait bound; address-indexed wallet discovery is forbidden.
-fn transparent_queries_disabled() -> tonic::Status {
-    tonic::Status::unimplemented(
-        "Transparent address RPC queries are disabled by the Ironwood-only wallet policy",
-    )
-}
-impl TransparentIndexer for GrpcIndexer {
     #[allow(deprecated)]
-    async fn get_taddress_txids(
+    pub async fn get_taddress_txids(
         &mut self,
         _filter: TransparentAddressBlockFilter,
         _timeout: Duration,
     ) -> Result<tonic::Streaming<RawTransaction>, tonic::Status> {
         Err(transparent_queries_disabled())
     }
-    async fn get_taddress_transactions(
+
+    pub async fn get_taddress_transactions(
         &mut self,
         _filter: TransparentAddressBlockFilter,
         _timeout: Duration,
     ) -> Result<tonic::Streaming<RawTransaction>, tonic::Status> {
         Err(transparent_queries_disabled())
     }
-    async fn get_taddress_balance(
+
+    pub async fn get_taddress_balance(
         &mut self,
         _addresses: AddressList,
         _timeout: Duration,
     ) -> Result<Balance, tonic::Status> {
         Err(transparent_queries_disabled())
     }
-    async fn get_taddress_balance_stream(
+
+    pub async fn get_taddress_balance_stream(
         &mut self,
         _addresses: Vec<Address>,
     ) -> Result<Balance, tonic::Status> {
         Err(transparent_queries_disabled())
     }
-    async fn get_address_utxos(
+
+    pub async fn get_address_utxos(
         &mut self,
         _arg: GetAddressUtxosArg,
         _timeout: Duration,
     ) -> Result<GetAddressUtxosReplyList, tonic::Status> {
         Err(transparent_queries_disabled())
     }
-    async fn get_address_utxos_stream(
+
+    pub async fn get_address_utxos_stream(
         &mut self,
         _arg: GetAddressUtxosArg,
         _timeout: Duration,
     ) -> Result<tonic::Streaming<GetAddressUtxosReply>, tonic::Status> {
         Err(transparent_queries_disabled())
+    }
+}
+
+impl pepper_sync::SyncClient for GrpcIndexer {
+    async fn get_lightd_info(&mut self, timeout: Duration) -> Result<LightdInfo, IndexerError> {
+        GrpcIndexer::get_lightd_info(self, timeout)
+            .await
+            .map_err(classify_status)
+    }
+
+    async fn get_latest_block(&mut self, timeout: Duration) -> Result<BlockId, IndexerError> {
+        GrpcIndexer::get_latest_block(self, timeout)
+            .await
+            .map_err(classify_status)
+    }
+
+    async fn get_tree_state(
+        &mut self,
+        block_id: BlockId,
+        timeout: Duration,
+    ) -> Result<TreeStateReply, IndexerError> {
+        GrpcIndexer::get_tree_state(self, block_id, timeout)
+            .await
+            .map(pepper_sync::vocabulary::Zcash::tree_state)
+            .map_err(classify_status)
+    }
+
+    async fn get_block(
+        &mut self,
+        block_id: BlockId,
+        timeout: Duration,
+    ) -> Result<CompactBlock, IndexerError> {
+        GrpcIndexer::get_block(self, block_id, timeout)
+            .await
+            .map_err(classify_status)
+    }
+
+    async fn get_block_range(
+        &mut self,
+        range: BlockRange,
+        timeout: Duration,
+    ) -> Result<pepper_sync::SyncStream<CompactBlock>, IndexerError> {
+        GrpcIndexer::get_block_range(self, range, timeout)
+            .await
+            .map(|stream| pepper_sync::SyncStream::Tonic {
+                stream,
+                classify: classify_status,
+            })
+            .map_err(classify_status)
+    }
+
+    async fn get_block_range_nullifiers(
+        &mut self,
+        range: BlockRange,
+        timeout: Duration,
+    ) -> Result<pepper_sync::SyncStream<CompactBlock>, IndexerError> {
+        #[allow(deprecated)]
+        GrpcIndexer::get_block_range_nullifiers(self, range, timeout)
+            .await
+            .map(|stream| pepper_sync::SyncStream::Tonic {
+                stream,
+                classify: classify_status,
+            })
+            .map_err(classify_status)
+    }
+
+    async fn get_transaction(
+        &mut self,
+        filter: TxFilter,
+        timeout: Duration,
+    ) -> Result<RawTransaction, IndexerError> {
+        GrpcIndexer::get_transaction(self, filter, timeout)
+            .await
+            .map_err(classify_status)
+    }
+
+    async fn get_mempool_stream(
+        &mut self,
+    ) -> Result<pepper_sync::SyncStream<RawTransaction>, IndexerError> {
+        GrpcIndexer::get_mempool_stream(self)
+            .await
+            .map(|stream| pepper_sync::SyncStream::Tonic {
+                stream,
+                classify: classify_status,
+            })
+            .map_err(classify_status)
+    }
+
+    async fn get_subtree_roots(
+        &mut self,
+        arg: GetSubtreeRootsArg,
+        timeout: Duration,
+    ) -> Result<pepper_sync::SyncStream<SubtreeRoot>, IndexerError> {
+        GrpcIndexer::get_subtree_roots(self, arg, timeout)
+            .await
+            .map(|stream| pepper_sync::SyncStream::Tonic {
+                stream,
+                classify: classify_status,
+            })
+            .map_err(classify_status)
+    }
+
+    async fn get_address_utxos(
+        &mut self,
+        arg: GetAddressUtxosArg,
+        timeout: Duration,
+    ) -> Result<GetAddressUtxosReplyList, IndexerError> {
+        GrpcIndexer::get_address_utxos(self, arg, timeout)
+            .await
+            .map_err(classify_status)
+    }
+
+    async fn get_taddress_txids(
+        &mut self,
+        filter: TransparentAddressBlockFilter,
+        timeout: Duration,
+    ) -> Result<pepper_sync::SyncStream<RawTransaction>, IndexerError> {
+        #[allow(deprecated)]
+        GrpcIndexer::get_taddress_txids(self, filter, timeout)
+            .await
+            .map(|stream| pepper_sync::SyncStream::Tonic {
+                stream,
+                classify: classify_status,
+            })
+            .map_err(classify_status)
     }
 }
 
@@ -345,5 +518,48 @@ mod tests {
             assert_eq!(error.code(), tonic::Code::Unknown);
             assert_eq!(error.message(), "failed to validate");
         }
+    }
+
+    #[test]
+    fn transport_drops_and_inactivity_remain_retryable_while_refusals_do_not() {
+        use pepper_sync::error::{ServerError, SyncRecoveryObservables};
+        let io_drop = tonic::Status::from_error(Box::new(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "mid-stream reset",
+        )));
+        let classified = super::classify_status(io_drop);
+        assert!(matches!(classified, zl_netutils::IndexerError::Lost(_)));
+        assert_eq!(
+            ServerError::RequestFailed(classified).recovery_recommendation(),
+            SyncRecoveryObservables::MaybeRecoverableServer
+        );
+
+        for stage in [
+            "grpc_headers_inactivity",
+            "grpc_dispatch_inactivity",
+            "grpc_body_inactivity",
+        ] {
+            let classified = super::classify_status(tonic::Status::deadline_exceeded(stage));
+            assert!(matches!(classified, zl_netutils::IndexerError::Deadline(_)));
+            assert_eq!(
+                ServerError::RequestFailed(classified).recovery_recommendation(),
+                SyncRecoveryObservables::MaybeRecoverableServer
+            );
+        }
+
+        let stream_cut = tonic::Status::from_error(Box::new(super::super::grpc::StreamCut));
+        let classified = super::classify_status(stream_cut);
+        assert!(matches!(classified, zl_netutils::IndexerError::Lost(_)));
+        assert_eq!(
+            ServerError::RequestFailed(classified).recovery_recommendation(),
+            SyncRecoveryObservables::MaybeRecoverableServer
+        );
+
+        let refusal = super::classify_status(tonic::Status::not_found("missing"));
+        assert!(matches!(refusal, zl_netutils::IndexerError::Answered(_)));
+        assert_eq!(
+            ServerError::RequestFailed(refusal).recovery_recommendation(),
+            SyncRecoveryObservables::ServerUnavailable
+        );
     }
 }

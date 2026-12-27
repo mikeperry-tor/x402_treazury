@@ -172,10 +172,7 @@ async fn http_and_grpc_keep_tls_verification_through_socks() {
         .is_success()
     );
     {
-        use zingo_netutils::{
-            Indexer,
-            lightwallet_protocol::{BlockId, BlockRange},
-        };
+        use zl_netutils::lightwallet_protocol::{BlockId, BlockRange};
         let mut client = ctx
             .grpc(&identity, "https://grpc.example.com")
             .await
@@ -261,10 +258,7 @@ async fn http_and_grpc_keep_tls_over_unix_socks() {
         .is_success()
     );
     {
-        use zingo_netutils::{
-            Indexer,
-            lightwallet_protocol::{BlockId, BlockRange},
-        };
+        use zl_netutils::lightwallet_protocol::{BlockId, BlockRange};
         let mut client = ctx
             .grpc(&identity, "https://grpc.example.com")
             .await
@@ -413,10 +407,7 @@ async fn interrupted_http_body_is_not_retried() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn grpc_eviction_release_and_runtime_recreation_keep_live_channels_usable() {
-    use zingo_netutils::{
-        Indexer,
-        lightwallet_protocol::{BlockId, BlockRange},
-    };
+    use zl_netutils::lightwallet_protocol::{BlockId, BlockRange};
     async fn read(mut client: crate::network::GrpcIndexer) {
         let mut stream = client
             .get_block_range(
@@ -535,7 +526,6 @@ async fn grpc_eviction_release_and_runtime_recreation_keep_live_channels_usable(
 #[tokio::test]
 async fn oversized_protobuf_unary_warns_with_safe_status_code() {
     use tracing::instrument::WithSubscriber;
-    use zingo_netutils::Indexer;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!(
         "http://{}/PRIVATE_PATH?key=PRIVATE_KEY",

@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use pepper_sync::{
     keys::KeyId,
-    wallet::{NoteInterface, OutputInterface, WalletTransaction},
+    wallet::{NoteInterface, OutputInterface, TransactionRecord},
 };
 use serde::Serialize;
 use std::{collections::BTreeSet, io::Cursor, path::Path};
@@ -235,6 +235,7 @@ fn evidence_for_receiver(
         "saved wallet has no account zero"
     );
     let selected = selection(wallet);
+    let pending_spends = pepper_sync::pending_spends(&wallet.wallet_transactions);
     let chain = wallet.chain_type();
     let mut notes = Vec::new();
     for transaction in wallet.wallet_transactions.values() {
@@ -261,6 +262,7 @@ fn evidence_for_receiver(
                     "ironwood",
                     receiver,
                     &selected,
+                    &pending_spends,
                 ));
             }
         }
@@ -297,14 +299,25 @@ fn included(note: &impl OutputInterface<KeyId = KeyId>, filter: Option<&str>) ->
 
 fn note_evidence<N: NoteInterface<KeyId = KeyId>>(
     wallet: &LightWallet,
-    transaction: &WalletTransaction,
+    transaction: &TransactionRecord,
     note: &N,
     pool: &'static str,
     receiver: String,
     selected: &Selection,
+    pending_spends: &std::collections::HashMap<pepper_sync::wallet::OutputId, zcash_protocol::TxId>,
 ) -> NoteEvidence {
-    let spending = note.spending_transaction();
-    let spender = spending.and_then(|txid| wallet.wallet_transactions.get(&txid));
+    let direct_spending = note.spending_transaction();
+    let direct_spender = direct_spending.and_then(|txid| wallet.wallet_transactions.get(&txid));
+    let (spending, spender) = match direct_spender {
+        Some(tx) if !tx.status().is_failed() => (direct_spending, Some(tx)),
+        _ => match pending_spends.get(&note.output_id()).copied() {
+            Some(pending_txid) => (
+                Some(pending_txid),
+                wallet.wallet_transactions.get(&pending_txid),
+            ),
+            None => (direct_spending, direct_spender),
+        },
+    };
     let spend_status = match spender {
         Some(tx) if tx.status().is_confirmed() => "spent",
         Some(tx) if tx.status().is_pending() => "pending_spend",
@@ -337,7 +350,7 @@ fn note_evidence<N: NoteInterface<KeyId = KeyId>>(
 
 fn transaction_evidence(
     wallet: &LightWallet,
-    transaction: &WalletTransaction,
+    transaction: &TransactionRecord,
 ) -> TransactionEvidence {
     let status = transaction.status();
     let confirmed = status.get_confirmed_height();
@@ -552,8 +565,8 @@ mod tests {
         use super::*;
         use pepper_sync::wallet::{IronwoodNote, OutputId};
         use zcash_protocol::{TxId, memo::Memo};
-        use zingo_status::confirmation_status::ConfirmationStatus;
         use zingolib::testutils::synthetic_wallet::SyntheticWalletBuilder;
+        use zl_common::status::ConfirmationStatus;
 
         fn funded() -> LightWallet {
             SyntheticWalletBuilder::new(SEED)
@@ -682,7 +695,7 @@ mod tests {
             }
             wallet.wallet_transactions.insert(
                 spent,
-                WalletTransaction::new_for_test(spent, ConfirmationStatus::Confirmed(25.into())),
+                TransactionRecord::new_for_test(spent, ConfirmationStatus::Confirmed(25.into())),
             );
             let historical = native_receipt(&wallet, &address, 5).unwrap();
             assert_eq!(historical.received_zatoshis, 70_000);
@@ -737,11 +750,11 @@ mod tests {
             }
             wallet.wallet_transactions.insert(
                 spent,
-                WalletTransaction::new_for_test(spent, ConfirmationStatus::Confirmed(25.into())),
+                TransactionRecord::new_for_test(spent, ConfirmationStatus::Confirmed(25.into())),
             );
             wallet.wallet_transactions.insert(
                 pending,
-                WalletTransaction::new_for_test(pending, ConfirmationStatus::Mempool(31.into())),
+                TransactionRecord::new_for_test(pending, ConfirmationStatus::Mempool(31.into())),
             );
             let source = wallet
                 .wallet_transactions
@@ -770,7 +783,7 @@ mod tests {
             .with_nullifier_for_test(source.nullifier().unwrap());
             wallet.wallet_transactions.insert(
                 incomplete_id,
-                WalletTransaction::new_for_test_with_ironwood_notes(
+                TransactionRecord::new_for_test_with_ironwood_notes(
                     incomplete_id,
                     ConfirmationStatus::Confirmed(26.into()),
                     vec![incomplete],
@@ -779,7 +792,7 @@ mod tests {
             );
             wallet.wallet_transactions.insert(
                 unconfirmed_id,
-                WalletTransaction::new_for_test_with_ironwood_notes(
+                TransactionRecord::new_for_test_with_ironwood_notes(
                     unconfirmed_id,
                     ConfirmationStatus::Mempool(31.into()),
                     vec![unconfirmed],
@@ -836,6 +849,166 @@ mod tests {
                     .all(|n| n.sdk_spendable_at_snapshot.is_none())
             );
             assert_eq!(unavailable.notes.len(), 4);
+        }
+
+        #[test]
+        fn pending_spend_from_transaction_map_overrides_absent_or_failed_spend_link() {
+            let mut wallet = funded();
+            let pending_note_id = wallet
+                .wallet_transactions
+                .values()
+                .flat_map(|tx| tx.ironwood_notes())
+                .find(|note| note.value() == 70_000)
+                .unwrap()
+                .output_id();
+            let failed_txid = TxId::from_bytes([85; 32]);
+            let pending_txid = TxId::from_bytes([86; 32]);
+            wallet.wallet_transactions.insert(
+                failed_txid,
+                TransactionRecord::new_for_test(failed_txid, ConfirmationStatus::Failed(28.into())),
+            );
+            wallet.wallet_transactions.insert(
+                pending_txid,
+                TransactionRecord::new_for_test(
+                    pending_txid,
+                    ConfirmationStatus::Calculated(31.into()),
+                ),
+            );
+            let pending_spends = std::collections::HashMap::from([(pending_note_id, pending_txid)]);
+            let selected = selection(&wallet);
+            for direct_link in [None, Some(failed_txid)] {
+                for tx in wallet.wallet_transactions.values_mut() {
+                    for note in tx.ironwood_notes_mut() {
+                        if note.output_id() == pending_note_id {
+                            note.set_spending_transaction(direct_link);
+                        }
+                    }
+                }
+                let (tx, note) = wallet
+                    .wallet_transactions
+                    .values()
+                    .find_map(|tx| {
+                        tx.ironwood_notes()
+                            .iter()
+                            .find(|note| note.output_id() == pending_note_id)
+                            .map(|note| (tx, note))
+                    })
+                    .unwrap();
+                let item = note_evidence(
+                    &wallet,
+                    tx,
+                    note,
+                    "ironwood",
+                    receiver(&wallet),
+                    &selected,
+                    &pending_spends,
+                );
+                assert_eq!(item.spend_status, "pending_spend");
+                assert_eq!(item.spending_txid, Some(pending_txid.to_string()));
+                assert_eq!(item.spending_transaction.unwrap().status, "pending");
+            }
+        }
+
+        #[test]
+        fn pending_transparent_spend_does_not_mark_ironwood_note_spent() {
+            let mut wallet = funded();
+            let (funding_txid, ironwood_note) = wallet
+                .wallet_transactions
+                .values()
+                .find_map(|tx| {
+                    tx.ironwood_notes()
+                        .iter()
+                        .find(|note| note.value() == 70_000)
+                        .map(|note| (tx.txid(), note.clone()))
+                })
+                .unwrap();
+            assert_eq!(ironwood_note.output_id().output_index(), 0);
+
+            // Build a transparent output at the same (txid, 0) as the Ironwood note.
+            let mut transparent_bytes = Vec::new();
+            transparent_bytes.push(2u8); // TransparentOutput v2
+            transparent_bytes.extend_from_slice(funding_txid.as_ref());
+            transparent_bytes.extend_from_slice(&0u32.to_le_bytes()); // output_index 0
+            transparent_bytes.extend_from_slice(&0u32.to_le_bytes()); // account 0
+            transparent_bytes.push(0u8); // external scope
+            transparent_bytes.extend_from_slice(&0u32.to_le_bytes()); // address_index 0
+            transparent_bytes.push(0u8); // empty script length
+            transparent_bytes.extend_from_slice(&10_000u64.to_le_bytes()); // value
+            transparent_bytes.push(0u8); // no spending tx
+            let transparent_output =
+                pepper_sync::wallet::TransparentOutput::read(transparent_bytes.as_slice()).unwrap();
+
+            let mixed = TransactionRecord::new_for_test_with_ironwood_notes(
+                funding_txid,
+                ConfirmationStatus::Confirmed(20.into()),
+                vec![ironwood_note.clone()],
+                vec![],
+            )
+            .with_transparent_outputs_for_test(vec![transparent_output]);
+            wallet.wallet_transactions.insert(funding_txid, mixed);
+
+            // Build a pending V4 transaction spending transparent outpoint (funding_txid, 0).
+            let mut raw_tx = Vec::new();
+            raw_tx.extend_from_slice(&0x8000_0004u32.to_le_bytes()); // overwintered V4
+            raw_tx.extend_from_slice(&0x892f_2085u32.to_le_bytes()); // Sapling version group
+            raw_tx.push(1u8); // 1 transparent input
+            raw_tx.extend_from_slice(funding_txid.as_ref());
+            raw_tx.extend_from_slice(&0u32.to_le_bytes()); // prevout index 0
+            raw_tx.push(0u8); // empty scriptSig
+            raw_tx.extend_from_slice(&u32::MAX.to_le_bytes()); // sequence
+            raw_tx.push(0u8); // 0 transparent outputs
+            raw_tx.extend_from_slice(&0u32.to_le_bytes()); // lock_time
+            raw_tx.extend_from_slice(&31u32.to_le_bytes()); // expiry_height
+            raw_tx.extend_from_slice(&0i64.to_le_bytes()); // valueBalanceSapling
+            raw_tx.push(0u8); // vShieldedSpend
+            raw_tx.push(0u8); // vShieldedOutput
+            raw_tx.push(0u8); // vJoinSplit
+            let pending_tx = zcash_primitives::transaction::Transaction::read(
+                raw_tx.as_slice(),
+                zcash_protocol::consensus::BranchId::Sapling,
+            )
+            .unwrap();
+            let pending_txid = pending_tx.txid();
+            let pending_record = zl_common::engine::TransactionRecordOps::from_parts(
+                zl_common::engine::TransactionRecordParts {
+                    txid: pending_txid,
+                    status: ConfirmationStatus::Calculated(31.into()),
+                    transaction: pending_tx,
+                    datetime: 0,
+                    transparent_outputs: Vec::new(),
+                    sapling_notes: Vec::new(),
+                    orchard_notes: Vec::new(),
+                    ironwood_notes: Vec::new(),
+                    outgoing_sapling_notes: Vec::new(),
+                    outgoing_orchard_notes: Vec::new(),
+                    outgoing_ironwood_notes: Vec::new(),
+                },
+            );
+            wallet
+                .wallet_transactions
+                .insert(pending_txid, pending_record);
+
+            // Shared SDK pending_spends must ignore transparent inputs so
+            // balances, note selection, funding assessment, and note evidence
+            // all keep the Ironwood note at (funding_txid, 0) unspent and spendable.
+            assert!(pepper_sync::pending_spends(&wallet.wallet_transactions).is_empty());
+            let balances = crate::treasury::balances::SnapshotBalances::read(&wallet);
+            assert_eq!(balances.confirmed_shielded, Some(75_000));
+            assert_eq!(balances.spendable_shielded, Some(70_000));
+            assert_eq!(
+                crate::treasury::balances::funding_assessment(
+                    &wallet,
+                    true,
+                    75_000,
+                    &Default::default(),
+                ),
+                crate::rotation::error::TreasuryFunds::Waiting
+            );
+            let result = evidence(&wallet, Some(&funding_txid.to_string())).unwrap();
+            assert_eq!(result.notes.len(), 1);
+            assert_eq!(result.notes[0].spend_status, "unspent");
+            assert_eq!(result.notes[0].spending_txid, None);
+            assert_eq!(result.notes[0].sdk_spendable_at_snapshot, Some(true));
         }
     }
 }

@@ -276,9 +276,9 @@ changes require a new versioned domain separator.
   it never opens SDK-owned RPC connections.
 - **Zingo and Pepper:** `LightClient` stays offline; `network::GrpcIndexer`
   wraps the generated gRPC client over `src/network.rs` with no SDK online
-  constructors, URI setters, or nym and price workers. Build-time Sapling
-  parameter downloads remain an upstream `zingolib` build-script exception
-  outside runtime Tor routing; see
+  constructors, URI setters, or nym and price workers. Enabling `zingolib`'s
+  `runtime-sapling-params` feature removes build-time Sapling parameter
+  downloads and embedded parameter bytes; see
   [Ironwood-only policy](zingo-integration.md#ironwood-only-policy).
 - **reqwest and tonic:** Use `no_proxy`, explicit `socks5h` in Tor mode (no
   unauthenticated SOCKS downgrade), no redirects, and normal TLS and SNI

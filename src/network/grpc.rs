@@ -165,11 +165,17 @@ impl Service<http::Request<Body>> for ProgressChannel {
                 _ = readiness.stalled(inactivity) => return Err(inactivity_failure("grpc_dispatch_inactivity", inactivity)),
             }.map_err(|e| tonic::Status::from_error(Box::new(e)))?;
             cancel_on_drop.disarm();
+            // A non-200 HTTP response or trailers-only gRPC reply carries its
+            // own HTTP/gRPC status in the response headers; only a normal 200
+            // body requires a terminal `grpc-status` trailer frame.
+            let answered = response.status() != http::StatusCode::OK
+                || response.headers().contains_key(GRPC_STATUS);
             Ok(response.map(|inner| {
                 Body::new(ProgressBody {
                     inner,
                     inactivity,
                     timer: Box::pin(tokio::time::sleep(inactivity)),
+                    answered,
                     finished: false,
                 })
             }))
@@ -227,10 +233,27 @@ impl HttpBody for DispatchBody {
     }
 }
 
+const GRPC_STATUS: &str = "grpc-status";
+
+/// Terminal marker for an HTTP 200 gRPC response stream that reached EOF
+/// without a `grpc-status` header or trailer (for example, a clean HTTP/2
+/// stream cut or truncated body).
+#[derive(Debug)]
+pub(crate) struct StreamCut;
+
+impl std::fmt::Display for StreamCut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("gRPC response stream ended without grpc-status")
+    }
+}
+
+impl std::error::Error for StreamCut {}
+
 struct ProgressBody {
     inner: Body,
     inactivity: Duration,
     timer: Pin<Box<tokio::time::Sleep>>,
+    answered: bool,
     finished: bool,
 }
 
@@ -250,6 +273,16 @@ impl HttpBody for ProgressBody {
         // renews its timer, never pings or progress on a sibling stream.
         match Pin::new(&mut self.inner).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
+                if let Some(trailers) = frame.trailers_ref() {
+                    if trailers.contains_key(GRPC_STATUS) {
+                        self.answered = true;
+                    } else if !self.answered {
+                        self.finished = true;
+                        return Poll::Ready(Some(Err(tonic::Status::from_error(Box::new(
+                            StreamCut,
+                        )))));
+                    }
+                }
                 if frame.data_ref().is_some_and(|data| !data.is_empty()) {
                     let deadline = tokio::time::Instant::now() + self.inactivity;
                     self.timer.as_mut().reset(deadline);
@@ -262,9 +295,16 @@ impl HttpBody for ProgressBody {
                 }
                 return Poll::Ready(Some(Ok(frame)));
             }
-            Poll::Ready(result) => {
+            Poll::Ready(Some(Err(error))) => {
                 self.finished = true;
-                return Poll::Ready(result);
+                return Poll::Ready(Some(Err(error)));
+            }
+            Poll::Ready(None) => {
+                self.finished = true;
+                if self.answered {
+                    return Poll::Ready(None);
+                }
+                return Poll::Ready(Some(Err(tonic::Status::from_error(Box::new(StreamCut)))));
             }
             Poll::Pending => {}
         }
@@ -279,7 +319,7 @@ impl HttpBody for ProgressBody {
     }
 
     fn is_end_stream(&self) -> bool {
-        self.finished || self.inner.is_end_stream()
+        self.finished || (self.answered && self.inner.is_end_stream())
     }
     fn size_hint(&self) -> SizeHint {
         self.inner.size_hint()
@@ -383,6 +423,7 @@ async fn stalled_response_body_reports_debug_without_warning() {
         inner: Body::new(inner),
         inactivity,
         timer: Box::pin(tokio::time::sleep(inactivity)),
+        answered: false,
         finished: false,
     };
     async {

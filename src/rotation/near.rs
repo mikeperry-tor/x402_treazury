@@ -1738,7 +1738,10 @@ mod tests {
             let Address::Unified(decoded) = Address::decode(&MainNetwork, mixed).unwrap() else {
                 panic!("mixed unified fixture")
             };
-            assert_eq!(decoded.transparent(), Some(&t));
+            assert_eq!(
+                decoded.transparent(),
+                Some(&zcash_keys::address::TransparentReceiver::Legacy(t))
+            );
         }
         for refund in [orchard_only.as_str(), shielded] {
             let (mut request, mut response, limits) = fixture(false);

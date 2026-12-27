@@ -462,8 +462,8 @@ matches and five unmaintained notices. Known accepted registry exposure:
 | Package and advisory | Exposure and acceptance boundary |
 | --- | --- |
 | `crypto-bigint` 0.5.5 (`RUSTSEC-2026-0387`) | Pulled in by upstream Alloy features; production EVM secret arithmetic stays in native `libsecp256k1` (`EvmSigner`). |
-| `rustls` 0.21.12 (`RUSTSEC-2026-0346`, `RUSTSEC-2026-0349`) | Used only by `zcash_proofs`'s build-time `minreq` Sapling parameter downloader on uncached builds (public parameters, no runtime traffic or secrets). Accepting this accepts build-time TLS exposure on uncached builds. |
-| `rustls-webpki` 0.101.7 (`RUSTSEC-2026-0104`, `RUSTSEC-2026-0098`, `RUSTSEC-2026-0099`, `RUSTSEC-2026-0382`); `webpki-roots` 0.25.4 (`RUSTSEC-2026-0381`) | Same build-time parameter downloader. Fixed BLAKE2b-512 digests and file sizes protect accepted file integrity (not TLS confidentiality or verification), and release qualification runs network-denied against prefetched parameters. |
+| `rustls` 0.21.12 (`RUSTSEC-2026-0346`, `RUSTSEC-2026-0349`) | Present only in `Cargo.lock` via `zingolib`'s `[build-dependencies]` (`zcash_proofs` `download-params` / `minreq`). Enabling `zingolib`'s `runtime-sapling-params` feature skips invoking the build-time parameter downloader, so no build or runtime TLS traffic uses `rustls` 0.21. |
+| `rustls-webpki` 0.101.7 (`RUSTSEC-2026-0104`, `RUSTSEC-2026-0098`, `RUSTSEC-2026-0099`, `RUSTSEC-2026-0382`); `webpki-roots` 0.25.4 (`RUSTSEC-2026-0381`) | Same uninvoked `zcash_proofs` build-dependency graph; no runtime or build-time parameter download executes under `runtime-sapling-params`, and release qualification runs network-denied. |
 
 Accepted unmaintained notices (do not vendor replacements solely to silence
 them): `derivative` (`RUSTSEC-2024-0388`, via `ark-ff`), `fxhash`
@@ -488,11 +488,9 @@ For alert #4, the [GitHub advisory](https://github.com/advisories/GHSA-h2v8-394m
 flags `rustls` versions below 0.23.46. [RustSec](https://rustsec.org/advisories/RUSTSEC-2026-0348.html)
 lists versions before 0.23.9 as unaffected, including the downloader's
 locked 0.21.12. The application locks 0.23.46, which includes the fix.
-Zingolib's parameter downloader retains `rustls` 0.21 through `zcash_proofs`
-and `minreq` 2.14.1. Neither `brotli` nor `brotli-decompressor` appears in the
-root lockfile. Vendored Reqwest's standalone lockfile includes Brotli for its
-own tests, and the application leaves Reqwest's optional Brotli HTTP response
-decompression disabled.
+Zingolib's uninvoked parameter downloader retains `rustls` 0.21 in
+`Cargo.lock` through `zcash_proofs` and `minreq` 2.14.1. The application
+leaves Reqwest's optional Brotli HTTP response decompression disabled.
 
 ### TLS security updates
 
@@ -517,7 +515,8 @@ Alloy    -> sha3 0.11.0  -> digest 0.11.3
 Zingolib -> bip32 0.6.0  -> hmac 0.13.0 -> digest 0.11.3
 ```
 
-- `lightwallet-protocol` 0.4.0 supplies Ironwood fields without a Git override.
+- `zl-netutils` generates its `lightwallet_protocol` bindings at build time from
+  its bundled proto definitions (including Ironwood and NU8 fields).
 - `x402-chain-eip155` requires both `client` and `telemetry` features enabled
   because its `upto` code references `tracing`.
 - Run source verification and the combined compatibility suite:

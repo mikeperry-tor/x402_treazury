@@ -178,7 +178,7 @@ async fn canonical_funding_transaction(net: &MockNet, address: &str, amount: u64
 }
 
 async fn canonical_funding_transaction_on(
-    activation: zingolib::ActivationHeights,
+    activation: zcash_protocol::local_consensus::LocalNetwork,
     min_height: u32,
     address: &str,
     amount: u64,
@@ -1079,8 +1079,8 @@ async fn assert_sdk_reorg_rescan_preserves_original_signed_work(
     use crate::rotation::store::preparation::{InputPool, OwnedInput};
     use pepper_sync::wallet::{IronwoodNote, OutputInterface};
     use shardtree::store::ShardStore as _;
-    use zingo_netutils::lightwallet_protocol::{BlockId, CompactTxStreamer as _};
     use zingolib::testutils::mock_indexer::MockIndexerService;
+    use zl_netutils::lightwallet_protocol::{BlockId, CompactTxStreamer as _};
     fn canonical_input<T: OutputInterface>(
         wallet: &zingolib::wallet::LightWallet,
         input: &OwnedInput,
@@ -1103,7 +1103,11 @@ async fn assert_sdk_reorg_rescan_preserves_original_signed_work(
             Some(21),
             "the original funding transaction must remain canonically confirmed"
         );
-        (output.value(), output.spending_transaction())
+        let pending = pepper_sync::pending_spends(&wallet.wallet_transactions);
+        let reservation = output
+            .spending_transaction()
+            .or_else(|| pending.get(&output.output_id()).copied());
+        (output.value(), reservation)
     }
     let (dir, net, mut owner, _endpoint) = funded_fixture(1).await;
     net.chain.write().await.mine_empty_blocks(rollback);

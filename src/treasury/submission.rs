@@ -11,10 +11,7 @@ use anyhow::{Context, Result, ensure};
 use std::{io::Cursor, time::Duration};
 use zcash_primitives::transaction::{Transaction, TxVersion};
 use zcash_protocol::consensus::BranchId;
-use zingo_netutils::{
-    Indexer,
-    lightwallet_protocol::{BlockId, RawTransaction, TxFilter},
-};
+use zl_netutils::lightwallet_protocol::{BlockId, RawTransaction, TxFilter};
 fn request_timeout() -> Duration {
     Duration::from_secs(15)
 }

@@ -281,14 +281,14 @@ async fn known_send_caps_leave_new_request_ids_available_and_preserve_saved_work
             .await
             .is_err()
     );
-    config.max_send_zec = Some("0.0001".into());
+    config.max_send_zec = Some("0.00002".into());
     assert!(
         service
             .invoke("owner", &config, SEND, foreign.clone())
             .await
             .is_err()
     );
-    config.max_send_zec = Some("0.000101".into());
+    config.max_send_zec = Some("0.000021".into());
     assert!(
         service
             .invoke("owner", &config, SEND, native.clone())
@@ -339,9 +339,9 @@ async fn known_send_caps_leave_new_request_ids_available_and_preserve_saved_work
         .unwrap();
     assert_eq!(
         accepted["operation"]["authority"]["max_debit_zatoshis"],
-        10_100
+        2_100
     );
-    config.max_send_zec = Some("0.000102".into());
+    config.max_send_zec = Some("0.000022".into());
     let recovered = service
         .invoke("owner", &config, SEND, previously_reserved)
         .await
@@ -349,7 +349,7 @@ async fn known_send_caps_leave_new_request_ids_available_and_preserve_saved_work
     assert_eq!(recovered["operation"]["request_id"], "previous-native");
     assert_eq!(
         recovered["operation"]["authority"]["max_debit_zatoshis"],
-        10_200
+        2_200
     );
     foreign["request_id"] = json!("previous-foreign");
     let terms = foreign.clone();

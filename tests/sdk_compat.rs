@@ -2,10 +2,6 @@ use pepper_sync::wallet::traits::SyncWallet;
 use std::num::NonZeroU32;
 #[path = "support/sdk_merge.rs"]
 mod sdk_merge;
-// Compile the maintained private primitive itself: dependency unit tests are
-// excluded from ordinary workspace selection, and no public SDK shim is needed.
-#[path = "../vendor/pepper-sync/src/scan/task_publication.rs"]
-mod task_publication;
 use x402_treazury::payment::{Payer, SpendPolicy};
 use zingolib::{
     config::{ClientConfig, WalletConfig},
@@ -30,7 +26,7 @@ async fn offline_wallet_restore_and_payment_signer_coexist() {
         .build()
         .unwrap();
     let mut client = LightClient::new(cfg.clone(), false).await.unwrap();
-    assert!(client.indexer_uri().is_none());
+    assert!(!client.is_online() && client.connected_indexer_uri().is_none());
     assert_eq!(client.mnemonic_phrase().as_deref(), Some(MNEMONIC));
     client
         .generate_unified_address(ReceiverSelection::all_shielded(), zip32::AccountId::ZERO)
@@ -57,7 +53,7 @@ async fn offline_wallet_restore_and_payment_signer_coexist() {
     };
     assert_eq!(u64::from_le_bytes(bytes[..8].try_into().unwrap()), 45);
     let mut restored = LightClient::from_bytes(bytes, cfg).await.unwrap();
-    assert!(restored.indexer_uri().is_none());
+    assert!(!restored.is_online() && restored.connected_indexer_uri().is_none());
     {
         let wallet = restored.wallet();
         let mut wallet = wallet.write().await;
@@ -119,4 +115,78 @@ fn mainnet_nu7_schedule_branch_and_expiry_match_sdk_cohort() {
         assert_eq!(expiry::tx_expiry_height(&chain, height), height + delta);
     }
     assert_eq!(u32::from(BranchId::Nu7), 0x7719_0ad9);
+}
+
+#[test]
+fn mainnet_nu8_schedule_branch_and_expiry_match_sdk_cohort() {
+    use zcash_protocol::consensus::{
+        BlockHeight, BranchId, MAIN_NETWORK, NetworkUpgrade, Parameters,
+    };
+    use zingolib::{config::ChainType, wallet::expiry};
+
+    let activation = BlockHeight::from_u32(3_685_000);
+    let chain = ChainType::Mainnet;
+    assert_eq!(
+        MAIN_NETWORK.activation_height(NetworkUpgrade::Nu8),
+        Some(activation)
+    );
+    assert_eq!(
+        chain.activation_height(NetworkUpgrade::Nu8),
+        Some(activation)
+    );
+    for (height, branch, delta) in [
+        (activation - 1, BranchId::Nu7, 120),
+        (activation, BranchId::Nu8, 120),
+        (activation + 1, BranchId::Nu8, 120),
+    ] {
+        assert_eq!(BranchId::for_height(&MAIN_NETWORK, height), branch);
+        assert_eq!(BranchId::for_height(&chain, height), branch);
+        assert_eq!(expiry::tx_expiry_delta(&chain, height), delta);
+        assert_eq!(expiry::tx_expiry_height(&chain, height), height + delta);
+    }
+    assert_eq!(u32::from(BranchId::Nu8), 0x42e1_3092);
+}
+
+#[test]
+fn v8_transparent_output_v1_record_reads_and_upgrades_to_v2() {
+    use pepper_sync::wallet::TransparentOutput;
+    use zcash_protocol::TxId;
+
+    // Zingolib v8 wrote TransparentOutput version 1 with a legacy encoded address string
+    // before the script bytes. Zingolib v9 reads v1 records and writes v2 (omitting the
+    // encoded address string) while keeping the outer wallet header at version 45.
+    let txid = TxId::from_bytes([0x42; 32]);
+    let legacy_address = b"t1ExampleLegacyAddress";
+    let mut v1_bytes = Vec::new();
+    v1_bytes.push(1u8); // v8 TransparentOutput version 1
+    v1_bytes.extend_from_slice(txid.as_ref());
+    v1_bytes.extend_from_slice(&3u32.to_le_bytes()); // output_index
+    v1_bytes.extend_from_slice(&0u32.to_le_bytes()); // account_id
+    v1_bytes.push(0u8); // external scope
+    v1_bytes.extend_from_slice(&5u32.to_le_bytes()); // address_index
+    v1_bytes.extend_from_slice(&(legacy_address.len() as u64).to_le_bytes());
+    v1_bytes.extend_from_slice(legacy_address);
+    v1_bytes.push(0u8); // empty script
+    v1_bytes.extend_from_slice(&50_000u64.to_le_bytes()); // value
+    v1_bytes.push(0u8); // no spending tx
+
+    let mut reader = v1_bytes.as_slice();
+    let decoded = TransparentOutput::read(&mut reader).unwrap();
+    assert!(reader.is_empty());
+
+    let mut v2_bytes = Vec::new();
+    decoded.write(&mut v2_bytes).unwrap();
+    assert_eq!(v2_bytes[0], 2u8, "v9 writes TransparentOutput version 2");
+    assert!(
+        !v2_bytes
+            .windows(legacy_address.len())
+            .any(|w| w == legacy_address),
+        "v2 omits the legacy encoded address string"
+    );
+    let mut v2_reader = v2_bytes.as_slice();
+    let round_tripped = TransparentOutput::read(&mut v2_reader).unwrap();
+    assert!(v2_reader.is_empty());
+    let mut round_tripped_bytes = Vec::new();
+    round_tripped.write(&mut round_tripped_bytes).unwrap();
+    assert_eq!(round_tripped_bytes, v2_bytes);
 }

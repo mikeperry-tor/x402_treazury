@@ -108,10 +108,10 @@ pub(super) fn funding_assessment(
 #[cfg(all(test, feature = "zcash-testutils"))]
 mod tests {
     use super::*;
-    use pepper_sync::wallet::WalletTransaction;
+    use pepper_sync::wallet::TransactionRecord;
     use zcash_protocol::TxId;
-    use zingo_status::confirmation_status::ConfirmationStatus;
     use zingolib::testutils::synthetic_wallet::SyntheticWalletBuilder;
+    use zl_common::status::ConfirmationStatus;
 
     const SEED: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 
@@ -185,7 +185,7 @@ mod tests {
         ] {
             wallet
                 .wallet_transactions
-                .insert(spender, WalletTransaction::new_for_test(spender, status));
+                .insert(spender, TransactionRecord::new_for_test(spender, status));
             assert_eq!(
                 funding_assessment(&wallet, true, 50_000, &InputExclusions::default()),
                 TreasuryFunds::Shortfall,
@@ -193,7 +193,7 @@ mod tests {
             );
         }
         let wallet = SyntheticWalletBuilder::new(SEED)
-            .transparent_coin(100_000)
+            .transparent_output(100_000)
             .build();
         assert_eq!(
             funding_assessment(&wallet, true, 50_000, &InputExclusions::default()),
@@ -218,7 +218,7 @@ mod tests {
             .ironwood_note(20_000)
             .sapling_note(80_000)
             .orchard_note(100_000)
-            .transparent_coin(100_000)
+            .transparent_output(100_000)
             .build();
         let balances = SnapshotBalances::read(&wallet);
         assert_eq!(balances.confirmed_shielded, Some(20_000));
@@ -232,7 +232,7 @@ mod tests {
             .values_mut()
             .find(|tx| !tx.orchard_notes().is_empty())
             .unwrap();
-        *unsupported = WalletTransaction::new_for_test_with_orchard_notes(
+        *unsupported = TransactionRecord::new_for_test_with_orchard_notes(
             unsupported.txid(),
             ConfirmationStatus::Mempool(31.into()),
             unsupported.orchard_notes().to_vec(),
@@ -253,7 +253,7 @@ mod tests {
             .ironwood_note(70_000)
             .build();
         let transaction = wallet.wallet_transactions.values_mut().next().unwrap();
-        *transaction = WalletTransaction::new_for_test_with_ironwood_notes(
+        *transaction = TransactionRecord::new_for_test_with_ironwood_notes(
             transaction.txid(),
             ConfirmationStatus::Mempool(31.into()),
             transaction.ironwood_notes().to_vec(),

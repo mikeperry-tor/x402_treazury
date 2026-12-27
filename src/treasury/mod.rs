@@ -57,7 +57,6 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
-use zingo_netutils::Indexer;
 use zingolib::{
     config::{ClientConfig, WalletConfig},
     lightclient::LightClient,
@@ -160,9 +159,14 @@ fn disable_transparent_discovery(settings: &mut WalletSettings) {
 fn enforce_ironwood_wallet(wallet: &mut zingolib::wallet::LightWallet) -> Result<()> {
     use pepper_sync::wallet::traits::SyncWallet;
     disable_transparent_discovery(&mut wallet.wallet_settings);
-    // Disabling discovery alone leaves Pepper's legacy tracking active.
-    wallet.get_transparent_addresses_mut()?.clear();
-    wallet.sync_state.disable_transparent_tracking();
+    let keys = wallet.get_unified_full_viewing_keys()?;
+    *wallet.get_transparent_address_book_mut()? =
+        zl_common::address_book::TransparentAddressBook::new(
+            keys,
+            pepper_sync::config::TransparentAddressDiscovery::disabled(),
+            [],
+        )
+        .map_err(|_| anyhow::anyhow!("transparent address book reset failed"))?;
     Ok(())
 }
 
@@ -211,7 +215,7 @@ impl Treasury {
             .await
             .map_err(|_| anyhow::anyhow!("offline treasury initialization failed"))?;
         ensure!(
-            client.indexer_uri().is_none(),
+            !client.is_online() && client.connected_indexer_uri().is_none(),
             "offline treasury must not connect to an indexer"
         );
         enforce_ironwood_wallet(&mut *client.wallet().write().await)?;
@@ -311,7 +315,7 @@ impl Treasury {
             Err(_) => return Ok(OpenedTreasury::SnapshotUnavailable(Box::new(store))),
         };
         ensure!(
-            client.indexer_uri().is_none(),
+            !client.is_online() && client.connected_indexer_uri().is_none(),
             "offline treasury must not connect to an indexer"
         );
         enforce_ironwood_wallet(&mut *client.wallet().write().await)?;
@@ -398,7 +402,7 @@ impl Treasury {
         .await
         .map_err(|_| anyhow::anyhow!("corrupt or incompatible treasury snapshot"))?;
         ensure!(
-            client.indexer_uri().is_none(),
+            !client.is_online() && client.connected_indexer_uri().is_none(),
             "offline treasury must not connect to an indexer"
         );
         let balances = SnapshotBalances::read(&*client.wallet().read().await);
@@ -908,7 +912,7 @@ impl SyncSession {
         let (progress_sender, progress) = tokio::sync::watch::channel(None);
         let engine_indexer = indexer.clone();
         let mut engine = tokio::spawn(async move {
-            pepper_sync::sync(
+            pepper_sync::sync_with_client(
                 engine_indexer,
                 &chain,
                 wallet,

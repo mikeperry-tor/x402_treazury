@@ -1,16 +1,19 @@
 # Zingo integration and Pepper patches
 
-The application and its SDK integration tests depend on upstream `zingolib` and
-`zingo-netutils` at Git revision `81d799775f11e882896e8710e8af12d6d4d29a41`
-(v8.0.0) with no local checkout or override. `pepper-sync` (0.7.0) from the
-same cohort remains patched in `vendor/pepper-sync/` via a workspace path
-override.
+The application and its SDK integration tests depend on upstream `zingolib`,
+`zl-netutils`, and `zl-common` at Git revision
+`4f38ffdbd2fd127bb693582b0df5ca66e5b6e74c` (v9.0.0) with no local checkout or
+override. `pepper-sync` (0.8.0) from the same cohort remains patched in
+`vendor/pepper-sync/` via a workspace path override.
 
-- **Pinned Zcash cohort:** `zcash_client_backend` 0.25.0, `zcash_primitives`
-  and `zcash_proofs` 0.31.0, `zcash_protocol` 0.11.0, `zcash_keys` 0.17.0,
-  `pepper-sync` 0.7.0, and `zingo-netutils` 7.0.0.
-- **Mainnet NU7 schedule:** Activates at height 3,543,405 with branch ID
-  `0x77190ad9` (verified on both sides of activation by `tests/sdk_compat.rs`).
+- **Pinned Zcash cohort:** `zcash_client_backend` 0.26.0, `zcash_primitives`
+  0.32.1, `zcash_proofs` 0.32.0, `zcash_protocol` 0.12.1, `zcash_keys` 0.18.1,
+  `zcash_transparent` 0.13.1, `orchard` 0.17.0, `sapling-crypto` 0.10.1,
+  `shardtree` 0.8.2, `pepper-sync` 0.8.0, `zl-netutils` 8.0.0, and `zl-common`
+  0.1.0.
+- **Mainnet NU7 and NU8 schedule:** NU7 activates at height 3,543,405 with
+  branch ID `0x77190ad9`, and NU8 activates at height 3,685,000 with branch ID
+  `0x42e13092` (verified on both sides of activation by `tests/sdk_compat.rs`).
 - **Patch verification:** `vendor/pepper-sync-sources.json` pins the upstream
   archive hash, retained files, ordered patches, and license notice. Run
   `python3 vendor/verify_pepper.py` to reverse all patches into a temporary
@@ -21,22 +24,23 @@ override.
 
 | Patch | Files covered | Purpose |
 | --- | --- | --- |
-| `pepper-sync-progress.patch` | `client.rs`, `scan.rs`, `scan/task.rs`, `scan/task_publication.rs` | Removes complete-message timers, preserves worker drain on shutdown, and publishes busy state before enqueueing. |
-| `pepper-sync-diagnostics.patch` | `client/fetch.rs`, `error.rs`, `sync.rs`, `wallet/traits.rs`, `witness.rs` | Retains typed pool and operation context on merge and rollback failures and keeps fetch spans at `DEBUG`. |
-| `pepper-sync-reorg.patch` | Reorg, checkpoint, and scan-floor handling | Keeps upstream's 1,000-block rolling horizon while repairing derived chain state when rollback boundaries are missing or chains diverge beyond the horizon. |
 | `pepper-sync-manifest.patch` | `Cargo.toml` | Minimal manifest adjustments for the workspace path dependency. |
+| `pepper-sync-progress.patch` | `client.rs`, `client/fetch.rs`, `lib.rs`, `protocol.rs`, `scan/task.rs`, `sync.rs` | Adds the stream-agnostic `SyncClient` / `SyncStream` entrypoint (`sync_with_client`), removes complete-message stream timers, preserves worker drain on shutdown, and logs redacted resource-status warnings. |
+| `pepper-sync-diagnostics.patch` | `client/fetch.rs`, `error.rs`, `sync.rs`, `wallet/traits.rs`, `witness.rs` | Retains typed pool and operation context on merge and rollback failures, exposes `LocatedTreeData::from_parts`, and keeps fetch spans and mempool errors redacted at `DEBUG`. |
+| `pepper-sync-reorg.patch` | `error.rs`, `scan/transactions.rs`, `sync.rs`, `sync/state.rs`, `wallet/traits.rs` | Keeps upstream's 1,000-block rolling horizon while repairing derived chain state when rollback boundaries are missing or chains diverge beyond the horizon. |
+| `pepper-sync-ironwood-privacy.patch` | `scan.rs`, `scan/task.rs`, `scan/transactions.rs`, `sync.rs`, `sync/spend.rs`, `sync/state.rs` | Suppresses compact transparent scanning, transparent spend tracking, and saved txid hints on scan tasks when transparent address discovery is disabled, and scopes `pending_spends` to Ironwood nullifiers. |
 
 ## Adapted application code and attribution
 
-`src/network/indexer.rs` retains a local adapter derived from `zingo-netutils`
-v7 revision `bfb0a2156819ea7f75a9b09b1724abfd06c8925e`, verified against the
-current v8 cohort:
+`src/network/indexer.rs` retains a local adapter derived from `zl-netutils`
+v8.0.0 at Zingolib v9 revision `4f38ffdbd2fd127bb693582b0df5ca66e5b6e74c`:
 
-- **Origin:** `GrpcIndexer` and `Indexer` (`zingo-netutils/src/lib.rs`) plus
-  `TransparentIndexer` (`zingo-netutils/src/globally_public.rs`).
-- **Behavior:** Delegates the 13 shielded `Indexer` RPC methods through
-  `src/network.rs`'s identity-bound SOCKS and progress transport, and fails
-  all 6 `TransparentIndexer` methods locally without opening a connection.
+- **Origin:** `GrpcIndexer` and `Indexer` (`crates/netutils/src/lib.rs`) plus
+  `TransparentIndexer` (`crates/netutils/src/globally_public.rs`).
+- **Behavior:** Delegates shielded RPC methods through `src/network.rs`'s
+  identity-bound SOCKS and progress transport, implements `pepper_sync::SyncClient`
+  for `sync_with_client`, and fails all six transparent query methods locally
+  without opening a connection.
 - **Attribution:** `src/network/indexer.rs` carries the upstream copyright and
   revision header, and [`vendor/ZINGO-LICENSE-MIT`](../vendor/ZINGO-LICENSE-MIT)
   retains the upstream MIT notice independently of `vendor/pepper-sync/`.
@@ -67,18 +71,16 @@ swaps, and wallet administration.
   and skips address and outpoint tracking in full transactions. The SDK
   ignores saved transparent spend matches, retains shielded
   targets and rediscovers ambiguous transaction targets from compact blocks.
-- **No runtime Sapling prover:** Backend transaction APIs require Sapling
-  prover trait types, so a parameter-free adapter supplies those types and
-  fails closed if ever called. The application has no runtime Sapling parameter
-  parser, cache, or downloader.
+- **No Sapling prover or embedded parameters:** Backend transaction APIs require
+  Sapling prover trait types, so a parameter-free adapter supplies those types
+  and fails closed if ever called. Enabling `zingolib`'s
+  `runtime-sapling-params` feature skips upstream `build.rs` parameter
+  downloads and omits embedded Sapling parameter bytes from the binary. The
+  application has no runtime Sapling parameter parser, cache, or downloader.
 - **SDK decoding boundary:** The pinned SDK still derives unused keys and can
   decode older wallet formats or unsupported outputs while scanning. Raw
   snapshots and accepted journals stay intact, while application balance
   summaries and `wallet notes` project Ironwood only.
-- **Build-time exception:** Upstream `zingolib` `81d7997` unconditionally
-  invokes `get_zcash_params` in `build.rs` and embeds Sapling parameter bytes
-  in `lib.rs` with no Cargo feature to disable it. See
-  [build-time parameter downloads](#build-time-parameter-downloads).
 
 ## Application SDK boundaries
 
@@ -90,9 +92,11 @@ sync launchers, migration transmitters, price fetchers, or nym workers.
 
 - `src/network.rs` is the sole constructor of `network::GrpcIndexer`. Clones
   share the identity-bound channel.
-- The 13 `Indexer` methods keep generated request defaults, streaming types,
-  and deprecated aliases called by Pepper; the 6 `TransparentIndexer` methods
-  return a fixed local error without network I/O.
+- Shielded RPC methods keep generated request defaults, streaming types, and
+  deprecated aliases called by Pepper, and `impl pepper_sync::SyncClient`
+  adapts raw `tonic::Streaming` responses for `pepper_sync::sync_with_client`.
+  All six transparent query methods return a fixed local error without network
+  I/O.
 - Nonzero submission codes map to `Status::Unknown` with the original message;
   successful txids strip surrounding quotes safely and validate against the
   journaled transaction.
@@ -133,16 +137,14 @@ sync launchers, migration transmitters, price fetchers, or nym workers.
 
 ### Progress, worker drain, and diagnostics
 
-- **Publication order:** Both dispatch paths publish busy before enqueueing so
-  a fast worker cannot have its idle state overwritten (matching upstream fix
-  [`3bc86bec`](https://github.com/zingolabs/zingolib/commit/3bc86bec73db704e5fba242dc6221497da73e429);
-  upstream's broader scanner protocol
-  [`4f411a57`](https://github.com/zingolabs/zingolib/commit/4f411a573c792925aa4a58ad9fca166e72e7a379)
-  is a future upgrade candidate).
+- **Task publication:** Upstream `pepper-sync` 0.8.0 adopted `ScanTaskRunner`
+  and `LoadKey` tracking in `scan/task.rs`, retiring our former
+  `task_publication.rs` shim.
 - **Drain and resource codes:** Loader and scan workers drain on shutdown with
   periodic stage diagnostics rather than aborting on a timeout. `OutOfRange`
   and `ResourceExhausted` log `WARN` with fixed stage and numeric status codes
-  before recovery can replace the error.
+  on initial RPC responses and finite streams before recovery can replace the
+  error (mid-stream mempool errors are an accepted exception noted below).
 - **Typed failure context:** Merge and rollback errors keep pool (`sapling`,
   `orchard`, `ironwood`) and operation (`scan_merge`, `reorg_rollback`,
   `pool_recovery_rollback`) labels without exposing tree positions, hashes, or
@@ -187,25 +189,61 @@ sync launchers, migration transmitters, price fetchers, or nym workers.
 - **Wallet and database formats:** Application storage requires database schema
   23 and SDK wallet format 45 (independent of JSON output versions; see
   [versioned output](wallet-cli.md#versioned-capacity-output)). Server
-  lightwallet protocol >= 0.5.0 is independent of the Rust
-  `lightwallet-protocol` crate version.
+  lightwallet protocol >= 0.5.0 is independent of the Rust crate version.
+
+### Accepted known upstream `pepper-sync` issues
+
+The following pre-existing behaviors in pinned upstream `pepper-sync` revision
+`4f38ffdbd2fd127bb693582b0df5ca66e5b6e74c` are accepted without local patches
+to avoid expanding our vendor patch stack:
+
+- **Nullifier-only refetch intermediate block continuity (`scan.rs`):** When
+  scanning a `ScannedWithoutMapping` range, `scan()` verifies the first and
+  last block heights of the fetched batch but does not verify contiguous
+  intermediate block heights. A misbehaving indexer that omits an intermediate
+  block could cause a spend in that block to be missed while marking the range
+  scanned.
+- **Mempool shutdown channel backpressure (`sync.rs`):** The mempool monitor
+  sends received transactions and `NewBlockMined` signals over a bounded
+  channel. If the consumer stops draining (for example, after observing zero
+  outstanding transactions during shutdown) while the producer fills the
+  channel -- including via repeated empty mempool streams emitting
+  `NewBlockMined` notifications that are not counted by the transaction counter
+  -- waiting for the producer task to exit can stall shutdown.
+- **Three-second mempool subscription reconnect poll (`client.rs`):** The
+  mempool monitor polls for shutdown every 3 seconds by cancelling and
+  recreating an in-flight `GetMempoolStream` subscription attempt, which can
+  prevent stream establishment over transports whose handshake exceeds 3
+  seconds.
+- **Mid-stream mempool resource-status warning boundary (`sync.rs`):** Upstream
+  `mempool_monitor` reads `mempool_stream.next()` directly rather than through
+  `client::next_stream_item`, and `pepper-sync-diagnostics.patch` logs mempool
+  loop errors at `DEBUG` to avoid unredacted prose. Consequently, local
+  structured resource-status `WARN` logging covers initial RPC responses and
+  finite streams, not mid-stream `OutOfRange` or `ResourceExhausted` errors on
+  the mempool subscription.
+- **`GetTransaction` height validation and sentinel handling (`scan/transactions.rs`, `client.rs`):**
+  Upstream `scan_transactions()` checks the returned transaction ID but records
+  `ConfirmationStatus::Confirmed` using the height reported by `GetTransaction`
+  without checking it against the compact-block height, and
+  `parse_raw_transaction()` converts `raw_transaction.height` with an unchecked
+  `u32::try_from(...).expect(...)` that panics the scan task on lightwalletd's
+  `u64::MAX` unmined/forked sentinel (caught by the sync supervisor as a scan
+  failure).
 
 ## Build-time parameter downloads
 
-Upstream `zingolib`'s `build.rs` obtains and embeds `SAPLING_SPEND_PARAMS` and
-`SAPLING_OUTPUT_PARAMS` via `zcash_proofs` 0.31.0 (`download-params`, which
-uses `minreq` 2 and legacy `rustls` 0.21).
+The root `Cargo.toml` enables `zingolib`'s `runtime-sapling-params` feature so
+upstream `build.rs` neither downloads nor embeds `SAPLING_SPEND_PARAMS` or
+`SAPLING_OUTPUT_PARAMS`.
 
-- Pre-populate the standard parameter cache for offline builds. Build-time
-  downloads run outside runtime Tor routing and carry no runtime client
-  secrets. Legacy `vendor/zingolib/zcash-params/*.params` files remain ignored
-  and unused.
-- The downloader verifies BLAKE2b-512 digests and fixed file sizes; the known
-  `rustls` build-time advisory is tracked and accepted in
-  [dependency disposition](development.md#locked-graph-advisory-disposition)
-  rather than maintaining a downloader fork. The
-  [release runner](reproducible-builds.md#prepare-inputs) prefetches parameters
-  and blocks network access during qualification builds.
+- `zcash_proofs` 0.32.0 (`download-params`) remains in `zingolib`'s upstream
+  `[build-dependencies]` table in `Cargo.lock` even though `build.rs` skips
+  invoking it under `runtime-sapling-params`; its build-time advisory
+  disposition is tracked in
+  [dependency disposition](development.md#locked-graph-advisory-disposition).
+- Legacy `vendor/zingolib/zcash-params/*.params` files remain ignored and
+  unused.
 
 ## Refund receivers and seed recovery
 

@@ -38,17 +38,10 @@ Preparation may use the network. From the repository root:
 make toolchain
 cargo fetch --locked --target aarch64-apple-darwin
 cargo fetch --locked --manifest-path tools/protoc/Cargo.toml
-make build
 ```
 
-- `make build` populates Zingolib's public Sapling parameter cache
-  (`$XDG_DATA_HOME/ZcashParams` when `XDG_DATA_HOME` is absolute, otherwise
-  `$HOME/.local/share/ZcashParams`).
-- The release runner verifies parameter file sizes and BLAKE2b-512 digests
-  against the locked SDK constants, copies them into each build's isolated
-  `HOME/.local/share/ZcashParams`, and re-verifies before compiling. Missing or
-  corrupt parameters fail before compilation. Legacy copies under
-  `vendor/zingolib/zcash-params` are unused.
+- Zingolib builds with `runtime-sapling-params`, so no Sapling parameter files
+  are fetched, verified, or staged during release builds.
 - `--frozen` enforces locked offline Cargo resolution, while macOS
   `sandbox-exec` with `deny network*` blocks arbitrary build-script network
   calls (verified up front with a failing loopback probe; fails closed if the

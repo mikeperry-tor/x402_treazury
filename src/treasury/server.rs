@@ -1,11 +1,12 @@
 //! Reject indexers that omit the activated Ironwood commitment tree.
+use crate::network::GrpcIndexer;
 use anyhow::{Result, ensure};
 use std::time::Duration;
 use zcash_protocol::consensus::{NetworkUpgrade, Parameters};
-use zingo_netutils::{Indexer, lightwallet_protocol::BlockId};
+use zl_netutils::lightwallet_protocol::BlockId;
 
 pub(crate) async fn check(
-    client: &mut impl Indexer,
+    client: &mut GrpcIndexer,
     chain: &impl Parameters,
     height: u64,
 ) -> Result<()> {

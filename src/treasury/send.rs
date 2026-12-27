@@ -11,7 +11,7 @@ use crate::rotation::{
     },
 };
 use anyhow::{Context, Result, ensure};
-use pepper_sync::wallet::{OutgoingNoteInterface, WalletTransaction};
+use pepper_sync::wallet::{OutgoingNoteInterface, TransactionRecord};
 use zcash_client_backend::{
     data_api::{
         AccountMeta, ChangeReceivers, InputSource, NoteFilter, ReceivedNotes, TargetValue,
@@ -28,7 +28,6 @@ use zcash_client_backend::{
 use zcash_keys::address::Address;
 use zcash_protocol::value::Zatoshis;
 use zcash_protocol::{ShieldedPool, TxId, consensus::BlockHeight};
-use zingo_netutils::Indexer;
 use zingolib::wallet::{
     LightWallet,
     error::{ProposeSendError, WalletError},
@@ -55,7 +54,7 @@ pub(crate) fn native_recipient(
 }
 
 fn validate_native_outputs(
-    record: &WalletTransaction,
+    record: &TransactionRecord,
     recipient: &Address,
     amount: u64,
 ) -> Result<()> {
@@ -93,7 +92,7 @@ fn validate_native_outputs(
 }
 
 fn validate_calculated_payment(
-    record: &WalletTransaction,
+    record: &TransactionRecord,
     recipient: &Address,
     amount: Zatoshis,
     fee: u64,
@@ -109,10 +108,13 @@ fn validate_calculated_payment(
                 .transparent_bundle()
                 .context("deposit output missing")?;
             ensure!(
-                transparent.vin.is_empty() && transparent.vout.len() == 1,
+                transparent.vin().is_empty()
+                    && transparent.pq_inputs().is_empty()
+                    && transparent.pq_outputs().is_empty()
+                    && transparent.vout().len() == 1,
                 "unexpected transparent inputs or outputs"
             );
-            let output = &transparent.vout[0];
+            let output = &transparent.vout()[0];
             ensure!(
                 output.value() == amount && *output.script_pubkey() == receiver.script().into(),
                 "calculated recipient or amount mismatch"
@@ -123,7 +125,7 @@ fn validate_calculated_payment(
             ensure!(
                 transaction
                     .transparent_bundle()
-                    .is_none_or(|bundle| bundle.vin.is_empty() && bundle.vout.is_empty()),
+                    .is_none_or(|bundle| bundle.is_empty()),
                 "native send contains transparent inputs or outputs"
             );
             validate_native_outputs(record, recipient, amount.into_u64())?;
@@ -254,13 +256,14 @@ pub(super) fn source_proposal(
     use zcash_client_backend::{
         data_api::error::Error,
         fees::{DustAction, DustOutputPolicy},
+        proposal::MaxTransactionSize,
     };
     let chain = wallet.chain_type();
     let confirmations = source_confirmations(wallet);
     let (target, anchor) = wallet
         .get_target_and_anchor_heights(confirmations.trusted())
-        .map_err(|error| ProposeSendError::Proposal(Error::DataSource(error)))?
-        .ok_or(ProposeSendError::Proposal(Error::ScanRequired))?;
+        .map_err(|error| ProposeSendError::Proposal(Box::new(Error::DataSource(error))))?
+        .ok_or_else(|| ProposeSendError::Proposal(Box::new(Error::ScanRequired)))?;
     let migration = wallet.pool_migration_params(&chain);
     let inputs = ExcludingInputSource { wallet, exclusions };
     let strategy = zcash_client_backend::fees::zip317::SingleOutputChangeStrategy::new(
@@ -284,11 +287,12 @@ pub(super) fn source_proposal(
             &strategy,
             &SpendPolicy::shielded_pools([ShieldedPool::Ironwood]),
             None,
+            MaxTransactionSize::ZIP_273_DEFAULT,
         )
-        .map_err(|error| ProposeSendError::Proposal(error.into()))?;
+        .map_err(|error| ProposeSendError::Proposal(Box::new(error.into())))?;
     proposal
-        .check_transaction_size()
-        .map_err(|error| ProposeSendError::Proposal(error.into()))?;
+        .check_transaction_size(&chain, MaxTransactionSize::ZIP_273_DEFAULT)
+        .map_err(|error| ProposeSendError::Proposal(Box::new(error.into())))?;
     Ok(proposal.with_proposed_version(None))
 }
 
@@ -609,11 +613,19 @@ impl Treasury {
         );
         let proposal = match proposal {
             Ok(proposal) => proposal,
-            Err(zingolib::wallet::error::ProposeSendError::Proposal(
-                zcash_client_backend::data_api::error::Error::InsufficientFunds {
-                    required, ..
-                },
-            )) => {
+            Err(zingolib::wallet::error::ProposeSendError::Proposal(error))
+                if matches!(
+                    error.as_ref(),
+                    zcash_client_backend::data_api::error::Error::InsufficientFunds { .. }
+                ) =>
+            {
+                let zcash_client_backend::data_api::error::Error::InsufficientFunds {
+                    required,
+                    ..
+                } = error.as_ref()
+                else {
+                    unreachable!()
+                };
                 let assessment = super::balances::funding_assessment(
                     &*client.wallet().read().await,
                     self.reusable_sync_revision == Some(self.revision),

@@ -1070,7 +1070,7 @@ impl NetworkContext {
         if let Some(client) = self.grpc.lock().await.get_mut(&key) {
             return Ok(client.touch().clone());
         }
-        zingo_netutils::ensure_default_crypto_provider();
+        zl_netutils::ensure_default_crypto_provider();
         let uri: tonic::codegen::http::Uri = url
             .parse()
             .map_err(|_| anyhow::anyhow!("invalid indexer URI"))?;
@@ -1162,7 +1162,7 @@ impl NetworkContext {
         };
         readiness.established();
         let client = GrpcIndexer {
-            clear_net_client: zingo_netutils::lightwallet_protocol::CompactTxStreamerClient::new(
+            clear_net_client: zl_netutils::lightwallet_protocol::CompactTxStreamerClient::new(
                 indexer::IndexerTransport::new(grpc::ProgressChannel::new(
                     channel,
                     self.read_timeout(None),
@@ -2164,7 +2164,7 @@ mod transparent_address_tests {
         };
         use std::time::Duration;
         use tonic::codegen::http;
-        use zingo_netutils::{TransparentIndexer, lightwallet_protocol::CompactTxStreamerClient};
+        use zl_netutils::lightwallet_protocol::CompactTxStreamerClient;
         let calls = Arc::new(AtomicUsize::new(0));
         let observed = calls.clone();
         let transport = tower::service_fn(move |_: http::Request<tonic::body::Body>| {

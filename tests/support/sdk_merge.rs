@@ -2,8 +2,8 @@
 use incrementalmerkletree::Hashable;
 use incrementalmerkletree::{Address, Level};
 use pepper_sync::{
-    error::{ShardTreeOperation, SyncError},
-    keys::transparent::TransparentAddressId,
+    config::TransparentAddressDiscovery,
+    error::{ShardTreeOperation, SyncError, SyncRecoveryObservables},
     sync::{ScanPriority, ScanRange},
     wallet::{
         ShardTrees, SyncState,
@@ -20,11 +20,12 @@ use tokio::sync::mpsc;
 use zcash_keys::keys::UnifiedFullViewingKey;
 use zcash_protocol::{PoolType, consensus::BlockHeight};
 use zip32::{AccountId, DiversifierIndex};
+use zl_common::address_book::TransparentAddressBook;
 
 struct TreeWallet {
     trees: ShardTrees,
     sync: SyncState,
-    addresses: BTreeMap<TransparentAddressId, String>,
+    transparent_book: TransparentAddressBook,
 }
 impl SyncWallet for TreeWallet {
     type Error = std::convert::Infallible;
@@ -58,15 +59,13 @@ impl SyncWallet for TreeWallet {
     ) -> Result<(), Self::Error> {
         unreachable!("merge fixture does not derive addresses")
     }
-    fn get_transparent_addresses(
-        &self,
-    ) -> Result<&BTreeMap<TransparentAddressId, String>, Self::Error> {
-        Ok(&self.addresses)
+    fn get_transparent_address_book(&self) -> Result<&TransparentAddressBook, Self::Error> {
+        Ok(&self.transparent_book)
     }
-    fn get_transparent_addresses_mut(
+    fn get_transparent_address_book_mut(
         &mut self,
-    ) -> Result<&mut BTreeMap<TransparentAddressId, String>, Self::Error> {
-        Ok(&mut self.addresses)
+    ) -> Result<&mut TransparentAddressBook, Self::Error> {
+        Ok(&mut self.transparent_book)
     }
 }
 impl SyncShardTrees for TreeWallet {
@@ -104,7 +103,12 @@ async fn scan_merge_conflict_preserves_pool_context() {
         let mut wallet = TreeWallet {
             trees: ShardTrees::new(),
             sync: SyncState::new(),
-            addresses: BTreeMap::new(),
+            transparent_book: TransparentAddressBook::new(
+                [],
+                TransparentAddressDiscovery::disabled(),
+                [],
+            )
+            .unwrap(),
         };
         let mut sapling = vec![];
         let mut orchard = vec![];
@@ -167,7 +171,10 @@ async fn scan_merge_conflict_preserves_pool_context() {
             operation: ShardTreeOperation::ScanMerge,
             error: ShardTreeError::Insert(InsertionError::Conflict(_)),
         } if actual == pool));
-        assert!(!error.recommend_same_server());
+        assert_eq!(
+            error.recovery_recommendation(),
+            SyncRecoveryObservables::Abort
+        );
         assert!(receiver.try_recv().is_err());
     }
 }

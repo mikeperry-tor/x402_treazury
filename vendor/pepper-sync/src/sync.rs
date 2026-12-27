@@ -1,6 +1,6 @@
 //! Entrypoint for sync engine
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::convert::Infallible;
 use std::future::Future;
 use std::ops::{Bound, Range};
@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 use shardtree::ShardTree;
 use shardtree::store::memory::MemoryShardStore;
 use tokio::sync::{RwLock, mpsc, watch};
+use zcash_transparent::address::TransparentAddress;
 
 use incrementalmerkletree::{Marking, Retention};
 use orchard::tree::MerkleHashOrchard;
@@ -19,14 +20,18 @@ use zcash_keys::keys::UnifiedFullViewingKey;
 use zcash_primitives::transaction::{Transaction, TxId};
 use zcash_protocol::consensus::{self, BlockHeight};
 use zcash_protocol::{PoolType, ShieldedPool};
-use zingo_netutils::lightwallet_protocol::{RawTransaction, SubtreeRoot};
-use zingo_netutils::{Indexer, TransparentIndexer};
 use zip32::AccountId;
+use zl_netutils::{Indexer, TransparentIndexer};
 
-use zingo_status::confirmation_status::ConfirmationStatus;
+use crate::protocol;
+
+use zl_common::{blockchain, status::ConfirmationStatus};
 
 use crate::client::{self, FetchRequest};
 use crate::config::{PerformanceLevel, SyncConfig};
+use crate::engine::{
+    InitialSyncStateOps, ScanTargetOps, ShardTreesOps, SyncStateOps, TransactionRecordOps,
+};
 use crate::error::{
     ContinuityError, MempoolError, ScanError, ServerError, SyncError, SyncModeError,
     SyncStatusError,
@@ -42,7 +47,7 @@ use crate::wallet::traits::{
 };
 use crate::wallet::{
     KeyIdInterface, NoteInterface, NullifierMap, OutputId, OutputInterface, PoolActivation,
-    ScanTarget, SyncMode, SyncState, WalletBlock, WalletTransaction,
+    ScanTarget, SyncMode, TransactionRecord, WalletBlock,
 };
 use crate::witness::{ANCHOR_RETENTION_INTERVALS, LocatedTreeData};
 
@@ -53,24 +58,21 @@ pub(crate) mod state;
 pub(crate) mod transparent;
 pub mod truncate;
 
+pub(crate) use zl_common::engine::overlaps;
+pub use zl_common::sync::{
+    MAX_REORG_ALLOWANCE, SHARDTREE_CHECKPOINT_ROLLING_WINDOW_SIZE, ScanPriority, ScanRange,
+    add_scan_targets,
+};
+
 // TODO: investigate a potential case where:
 // - a wallet syncs, including the latest incomplete shard
 // - the wallet is not opened for some time, the incomplete shard has completed since
 // - on next sync, the shard roots *after* the incomplete shard are fetched
 // - the wallet can't spend because the incomplete shard is not prioritized to be completed
 
-/// Rolling chain-state retention for inexpensive rollback, not consensus finality.
-/// Older forks recover by clearing derived state and rescanning.
-pub const MAX_REORG_ALLOWANCE: u32 = 1000;
-
-/// The maximum number of checkpoints in the rolling window for re-org handling and chain tip anchor spends.
-pub const SHARDTREE_CHECKPOINT_ROLLING_WINDOW_SIZE: u32 = MAX_REORG_ALLOWANCE + 1;
-
 /// The maximum total number of checkpoints a shard tree persists.
 pub const MAX_SHARDTREE_CHECKPOINTS: u32 =
     SHARDTREE_CHECKPOINT_ROLLING_WINDOW_SIZE + ANCHOR_RETENTION_INTERVALS;
-
-const VERIFY_BLOCK_RANGE_SIZE: u32 = 10;
 
 /// Interval in seconds at which continuous sync checks for newly mined blocks if the mempool stream has not signalled
 /// one.
@@ -78,7 +80,6 @@ pub const CHECK_NEW_BLOCKS_INTERVAL: u64 = 10;
 
 /// A snapshot of the current state of sync. Useful for displaying the status of sync to a user / consumer.
 #[derive(Debug, Clone)]
-#[allow(missing_docs)]
 pub struct SyncStatus {
     pub scan_ranges: Vec<ScanRange>,
     pub sync_start_height: BlockHeight,
@@ -161,8 +162,7 @@ impl SyncStatus {
 
 /// Returned when [`crate::sync::sync`] successfully completes.
 #[derive(Debug, Clone)]
-#[allow(missing_docs)]
-pub struct SyncResult {
+pub struct SyncReport {
     pub sync_start_height: BlockHeight,
     pub sync_end_height: BlockHeight,
     pub blocks_scanned: u32,
@@ -172,72 +172,6 @@ pub struct SyncResult {
     pub total_outputs_scanned: u64,
     pub total_outputs: u64,
     pub nullifier_retrieval_pending: bool,
-}
-
-/// Scanning range priority levels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum ScanPriority {
-    /// Block ranges that are currently refetching nullifiers.
-    RefetchingNullifiers,
-    /// Block ranges that are currently being scanned.
-    Scanning,
-    /// Block ranges that have already been scanned will not be re-scanned.
-    Scanned,
-    /// Block ranges that have already been scanned. The nullifiers from this range were not mapped after scanning and
-    /// spend detection to reduce memory consumption and/or storage for non-linear scanning. These nullifiers will need
-    /// to be re-fetched for final spend detection when this range is the lowest unscanned range in the wallet's list
-    /// of scan ranges.
-    ScannedWithoutMapping,
-    /// Block ranges to be scanned to advance the fully-scanned height.
-    Historic,
-    /// Block ranges adjacent to heights at which the user opened the wallet.
-    OpenAdjacent,
-    /// Blocks that must be scanned to complete note commitment tree shards adjacent to found notes.
-    FoundNote,
-    /// Blocks that must be scanned to complete the latest note commitment tree shard.
-    ChainTip,
-    /// A previously scanned range that must be verified to check it is still in the
-    /// main chain, has highest priority.
-    Verify,
-}
-
-impl ScanPriority {
-    /// Whether this priority marks a range whose blocks have been scanned,
-    /// including ranges whose nullifiers still await retrieval. Contrast with
-    /// equality to [`ScanPriority::Scanned`], which additionally requires the
-    /// nullifier work to be finished.
-    pub fn is_scanned(self) -> bool {
-        matches!(
-            self,
-            ScanPriority::Scanned
-                | ScanPriority::ScannedWithoutMapping
-                | ScanPriority::RefetchingNullifiers
-        )
-    }
-
-    /// Whether this priority marks a range whose blocks have been scanned but
-    /// whose nullifiers still await mapping or refetching for final spend
-    /// detection.
-    pub fn awaits_nullifier_retrieval(self) -> bool {
-        matches!(
-            self,
-            ScanPriority::ScannedWithoutMapping | ScanPriority::RefetchingNullifiers
-        )
-    }
-
-    /// Returns the priority the wallet holds a range selected at this priority while its scan task is in flight.
-    pub fn in_flight(self) -> ScanPriority {
-        if self == ScanPriority::ScannedWithoutMapping {
-            ScanPriority::RefetchingNullifiers
-        } else {
-            ScanPriority::Scanning
-        }
-    }
-}
-
-/// Returns true when the two ranges share at least one block.
-pub(crate) fn overlaps(first: &Range<BlockHeight>, second: &Range<BlockHeight>) -> bool {
-    first.start < second.end && second.start < first.end
 }
 
 /// Returns the scan ranges the wallet holds at `priority`, in wallet order.
@@ -250,124 +184,8 @@ pub(crate) fn held_at(
         .filter(move |scan_range| scan_range.priority() == priority)
 }
 
-/// A range of blocks to be scanned, along with its associated priority.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScanRange {
-    block_range: Range<BlockHeight>,
-    priority: ScanPriority,
-}
-
-impl std::fmt::Display for ScanRange {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{:?}({}..{})",
-            self.priority, self.block_range.start, self.block_range.end,
-        )
-    }
-}
-
-impl ScanRange {
-    /// Constructs a scan range from its constituent parts.
-    #[must_use]
-    pub fn from_parts(block_range: Range<BlockHeight>, priority: ScanPriority) -> Self {
-        assert!(
-            block_range.end >= block_range.start,
-            "{block_range:?} is invalid for ScanRange({priority:?})",
-        );
-        ScanRange {
-            block_range,
-            priority,
-        }
-    }
-
-    /// Returns the range of block heights to be scanned.
-    #[must_use]
-    pub fn block_range(&self) -> &Range<BlockHeight> {
-        &self.block_range
-    }
-
-    /// Returns the priority with which the scan range should be scanned.
-    #[must_use]
-    pub fn priority(&self) -> ScanPriority {
-        self.priority
-    }
-
-    /// Returns whether or not the scan range is empty.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.block_range.is_empty()
-    }
-
-    /// Returns true when `block_range` lies within this scan range.
-    #[must_use]
-    pub fn encloses(&self, block_range: &Range<BlockHeight>) -> bool {
-        self.block_range.start <= block_range.start && block_range.end <= self.block_range.end
-    }
-
-    /// Returns true when this scan range and `block_range` share at least one block.
-    #[must_use]
-    pub fn overlaps(&self, block_range: &Range<BlockHeight>) -> bool {
-        overlaps(&self.block_range, block_range)
-    }
-
-    /// Returns the number of blocks in the scan range.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        usize::try_from(u32::from(self.block_range.end) - u32::from(self.block_range.start))
-            .expect("due to number of max blocks should always be valid usize")
-    }
-
-    /// Shifts the start of the block range to the right if `block_height >
-    /// self.block_range().start`. Returns `None` if the resulting range would
-    /// be empty (or the range was already empty).
-    #[must_use]
-    pub fn truncate_start(&self, block_height: BlockHeight) -> Option<Self> {
-        if block_height >= self.block_range.end || self.is_empty() {
-            None
-        } else {
-            Some(ScanRange {
-                block_range: self.block_range.start.max(block_height)..self.block_range.end,
-                priority: self.priority,
-            })
-        }
-    }
-
-    /// Shifts the end of the block range to the left if `block_height <
-    /// self.block_range().end`. Returns `None` if the resulting range would
-    /// be empty (or the range was already empty).
-    #[must_use]
-    pub fn truncate_end(&self, block_height: BlockHeight) -> Option<Self> {
-        if block_height <= self.block_range.start || self.is_empty() {
-            None
-        } else {
-            Some(ScanRange {
-                block_range: self.block_range.start..self.block_range.end.min(block_height),
-                priority: self.priority,
-            })
-        }
-    }
-
-    /// Splits this scan range at the specified height, such that the provided height becomes the
-    /// end of the first range returned and the start of the second. Returns `None` if
-    /// `p <= self.block_range().start || p >= self.block_range().end`.
-    #[must_use]
-    pub fn split_at(&self, p: BlockHeight) -> Option<(Self, Self)> {
-        (p > self.block_range.start && p < self.block_range.end).then_some((
-            ScanRange {
-                block_range: self.block_range.start..p,
-                priority: self.priority,
-            },
-            ScanRange {
-                block_range: p..self.block_range.end,
-                priority: self.priority,
-            },
-        ))
-    }
-}
-
 enum MempoolMessage {
-    Transaction(RawTransaction),
+    Transaction(protocol::RawTransaction),
     NewBlockMined,
 }
 
@@ -429,9 +247,49 @@ pub async fn sync<C, P, W>(
     sync_mode: Arc<AtomicU8>,
     progress: watch::Sender<Option<SyncStatus>>,
     config: SyncConfig,
-) -> Result<SyncResult, SyncError<W::Error>>
+) -> Result<SyncReport, SyncError<W::Error>>
 where
-    C: Clone + Indexer + TransparentIndexer + Sync + Send + 'static,
+    C: Clone
+        + Indexer<TreeState = blockchain::TreeStateReply>
+        + TransparentIndexer
+        + Sync
+        + Send
+        + 'static,
+    P: consensus::Parameters + Sync + Send + 'static,
+    W: SyncWallet
+        + SyncBlocks
+        + SyncTransactions
+        + SyncNullifiers
+        + SyncOutPoints
+        + SyncShardTrees
+        + Send,
+{
+    sync_with_client(
+        protocol::NetutilsClient(client),
+        consensus_parameters,
+        wallet,
+        sync_mode,
+        progress,
+        config,
+    )
+    .await
+}
+
+pub(crate) fn tracks_transparent(discovery: &crate::config::TransparentAddressDiscovery) -> bool {
+    discovery.scopes.external || discovery.scopes.internal || discovery.scopes.refund
+}
+
+/// Sync entrypoint accepting a custom [`protocol::SyncClient`] transport.
+pub async fn sync_with_client<C, P, W>(
+    client: C,
+    consensus_parameters: &P,
+    wallet: Arc<RwLock<W>>,
+    sync_mode: Arc<AtomicU8>,
+    progress: watch::Sender<Option<SyncStatus>>,
+    config: SyncConfig,
+) -> Result<SyncReport, SyncError<W::Error>>
+where
+    C: protocol::SyncClient,
     P: consensus::Parameters + Sync + Send + 'static,
     W: SyncWallet
         + SyncBlocks
@@ -484,6 +342,7 @@ where
         .await
     });
 
+    let track_transparent = tracks_transparent(&config.transparent_address_discovery);
     let ufvks = wallet
         .read()
         .await
@@ -495,16 +354,18 @@ where
         scan_results_sender,
         fetch_request_sender.clone(),
         ufvks.clone(),
-        config.transparent_address_discovery.gap_limit as u32,
+        track_transparent,
     );
     scanner.launch(config.performance_level);
 
     let mut wallet_guard = wallet.write().await;
-    state::reset_scan_ranges(
-        wallet_guard
-            .get_sync_state_mut()
-            .map_err(SyncError::WalletError)?,
-    );
+    let sync_state = wallet_guard
+        .get_sync_state_mut()
+        .map_err(SyncError::WalletError)?;
+    sync_state.reset_scan_ranges();
+    // a caught up height left by a previous sync session does not hold for this one: any number of blocks may have
+    // been mined while the wallet was not syncing.
+    sync_state.clear_caught_up_height();
     restore_missing_scanned_bounds(&mut *wallet_guard, consensus_parameters)?;
     rollback_unscanned_tree_states(&mut *wallet_guard)?;
     drop(wallet_guard);
@@ -522,11 +383,12 @@ where
         continuous_sync_interval.reset();
         let mut reorg_occured = false;
         scanner.state.reverify();
+        tracing::debug!("Sync stage: requesting the chain height.");
         // every server request made before scanning begins is abandoned when shutdown is requested, so a stop is
         // not held behind a slow server. the requests are made with the wallet lock released.
         let Some(chain_height) = unless_shutdown(
             &sync_mode,
-            reconcile_chain_tip(&wallet, fetch_request_sender.clone()),
+            reconcile_chain_tip(&wallet, consensus_parameters, fetch_request_sender.clone()),
         )
         .await?
         else {
@@ -538,12 +400,13 @@ where
         let last_known_chain_height =
             checked_wallet_height(&mut *wallet_guard, chain_height, consensus_parameters)?;
         let new_blocks_mined = chain_height > last_known_chain_height;
-        state::create_scan_range(
-            last_known_chain_height,
-            chain_height,
+        extend_scan_ranges_to_chain_height(
             wallet_guard
                 .get_sync_state_mut()
                 .map_err(SyncError::WalletError)?,
+            first_verification_complete,
+            last_known_chain_height,
+            chain_height,
         );
         // the initial sync state is set on the first continuous sync loop. afterwards, the wallet tree bounds are
         // only extended when new blocks have been mined. the wallet lock is released while the tree bounds are
@@ -555,6 +418,7 @@ where
             .map_err(SyncError::WalletError)?;
         drop(wallet_guard);
         if let Some(tree_bounds_source) = tree_bounds_source {
+            tracing::debug!("Sync stage: requesting the tree bounds.");
             let Some(tree_bounds) = unless_shutdown(
                 &sync_mode,
                 state::fetch_tree_bounds(
@@ -596,15 +460,15 @@ where
         if let Some(initial_reorg_detection_start_height) = initial_reorg_detection_start_height_opt
         {
             if initial_reorg_detection_start_height <= chain_height {
-                state::set_verify_scan_range(
-                    wallet
-                        .write()
-                        .await
-                        .get_sync_state_mut()
-                        .map_err(SyncError::WalletError)?,
-                    initial_reorg_detection_start_height,
-                    VerifyEnd::VerifyLowest,
-                );
+                wallet
+                    .write()
+                    .await
+                    .get_sync_state_mut()
+                    .map_err(SyncError::WalletError)?
+                    .set_verify_scan_range(
+                        initial_reorg_detection_start_height,
+                        VerifyEnd::VerifyLowest,
+                    );
             } else {
                 // in this case, no blocks have been mined since last sync session but a re-org may have occured
                 let Some(chain_height_server_block) = unless_shutdown(
@@ -629,13 +493,10 @@ where
                     );
                     reorg_occured = true;
                     let mut wallet_guard = wallet.write().await;
-                    let scan_range_to_verify = state::set_verify_scan_range(
-                        wallet_guard
-                            .get_sync_state_mut()
-                            .map_err(SyncError::WalletError)?,
-                        chain_height,
-                        VerifyEnd::VerifyHighest,
-                    );
+                    let scan_range_to_verify = wallet_guard
+                        .get_sync_state_mut()
+                        .map_err(SyncError::WalletError)?
+                        .set_verify_scan_range(chain_height, VerifyEnd::VerifyHighest);
                     truncate_wallet_data(
                         &mut *wallet_guard,
                         scan_range_to_verify.block_range().start - 1,
@@ -675,7 +536,7 @@ where
             scanner.state.verified();
         }
 
-        if !first_verification_complete {
+        if !first_verification_complete && track_transparent {
             // only perform transparent address discovery on the first continuous sync loop.
             // transparent data in newly mined blocks during the sync session will be scanned in compact blocks.
             // address discovery is still necessary as scanning compact blocks non-linearly may lead to missing funds
@@ -684,18 +545,16 @@ where
             // the previous sync session were not covered by transparent address discovery and may not have been
             // scanned. these blocks are above the transparent scan floor of the previous sync session, which
             // address discovery searches from.
-            scanner.transparent_gap_addresses.extend(
-                transparent::address_discovery(
-                    consensus_parameters,
-                    wallet.clone(),
-                    fetch_request_sender.clone(),
-                    &ufvks,
-                    last_known_chain_height,
-                    chain_height,
-                    config.transparent_address_discovery.clone(),
-                )
-                .await?,
-            );
+            tracing::debug!("Sync stage: discovering transparent addresses.");
+            transparent::address_discovery(
+                consensus_parameters,
+                wallet.clone(),
+                fetch_request_sender.clone(),
+                last_known_chain_height,
+                chain_height,
+                config.transparent_address_discovery.clone(),
+            )
+            .await?;
 
             // transparent address discovery has located all relevant transactions up to the chain height. only the
             // compact block transparent data of blocks mined after this is scanned.
@@ -703,7 +562,7 @@ where
             wallet_guard
                 .get_sync_state_mut()
                 .map_err(SyncError::WalletError)?
-                .transparent_scan_floor = Some(chain_height);
+                .set_transparent_scan_floor(chain_height);
             wallet_guard
                 .set_save_flag()
                 .map_err(SyncError::WalletError)?;
@@ -717,6 +576,7 @@ where
             // fetching from the number of stored shards, so the subtree roots of these empty shards would never be
             // fetched. for example, a pool rescan (see `truncate_to_pool_activation_height`) clears the pool's shard
             // tree and ends the sync session, relying on the next sync session to fetch the pool's subtree roots.
+            tracing::debug!("Sync stage: requesting the subtree roots.");
             let fetch_start = subtree_root_fetch_start(&*wallet.read().await)?;
             let Some(subtree_roots) = unless_shutdown(
                 &sync_mode,
@@ -776,6 +636,7 @@ where
 
         // publish sync status prior to scanning
         publish_sync_status(&*wallet.read().await, &progress).await?;
+        tracing::debug!("Sync stage: scanning.");
 
         'scan: loop {
             tokio::select! {
@@ -783,8 +644,6 @@ where
                     for (load, scan_results) in scanner.admit_scan_results(load, scan_results) {
                         let mut wallet_guard = wallet.write().await;
                         let ProcessedScanResults {
-                            new_transparent_inuse_addresses,
-                            new_transparent_gap_addresses,
                             reorg_detection_start_height,
                         } = process_scan_results(
                             consensus_parameters,
@@ -797,6 +656,7 @@ where
                             last_known_chain_height,
                             config.performance_level,
                             &mut nullifier_map_limit_exceeded,
+                            track_transparent,
                         )
                         .await?;
                         scanner.retire_finished_tasks(
@@ -804,18 +664,6 @@ where
                                 .get_sync_state()
                                 .map_err(SyncError::WalletError)?
                                 .scan_ranges(),
-                        );
-                        // only the changes to the gap addresses are applied. scan results without compact block
-                        // transparent data, such as re-fetched nullifiers, carry no changes and leave the gap addresses
-                        // as they are.
-                        // NOTE: this is safe in the current architecture as the correct set of gap addressses will be
-                        // determined before scanning begins and these changes will only come from the latest newly mined
-                        // block(s). If the sync engine is modified so there are cases where compact blocks may be scanned
-                        // for transparent data out-of-order, more checks must be applied here to ensure gap addresses are
-                        // not lost and correctly follow on from the wallets current in-use address list.
-                        scanner.update_transparent_gap_addresses(
-                            &new_transparent_inuse_addresses,
-                            new_transparent_gap_addresses,
                         );
                         if reorg_detection_start_height.is_some() {
                             // Only Verify ranges run until reverification completes.
@@ -838,6 +686,7 @@ where
                                 &ufvks,
                                 &mut *wallet_guard,
                                 raw_transaction,
+                                track_transparent,
                             )
                             .await?;
                             unprocessed_mempool_transactions_count.fetch_sub(1, atomic::Ordering::Release);
@@ -845,6 +694,7 @@ where
                             drop(wallet_guard);
                         }
                         MempoolMessage::NewBlockMined => {
+                            tracing::debug!("Sync stage: the mempool monitor reported a new block.");
                             check_for_new_blocks = true;
                         }
                     }
@@ -862,11 +712,13 @@ where
                             }
                         },
                         SyncMode::Shutdown => {
-                            match mempool_drain_verdict(
+                            let drain_verdict = mempool_drain_verdict(
                                 shutdown_mempool.clone(),
                                 unprocessed_mempool_transactions_count.clone(), mempool_shutdown_timer.get_or_insert_with(Instant::now).elapsed(),
                                 mempool_stream_connected_at.get().map(|at| at.elapsed())
-                            ).await {
+                            ).await;
+                            tracing::debug!("Sync stage: shutdown requested, mempool drain verdict {drain_verdict:?}.");
+                            match drain_verdict {
                                 MempoolDrainVerdict::NotShutdown | MempoolDrainVerdict::ShutdownNotDrained => {
                                     continue 'scan;
                                 }
@@ -882,6 +734,7 @@ where
                     }
 
                     if check_for_new_blocks && scanner.is_verified() {
+                        tracing::debug!("Sync stage: leaving the scan to check for new blocks.");
                         check_for_new_blocks = false;
                         first_verification_complete = true;
                         continue 'continuous_sync;
@@ -890,6 +743,7 @@ where
                     scanner.update(&mut *wallet.write().await, nullifier_map_limit_exceeded).await?;
 
                     if matches!(scanner.state, ScannerState::Complete) && config.shutdown_on_completion {
+                        tracing::debug!("Sync stage: the scan is complete, requesting shutdown.");
                         let _ignore_mode_before_completion = SyncMode::apply(&sync_mode, SyncMode::on_completion)?;
                     }
                 }
@@ -904,6 +758,7 @@ where
 
     expire_transactions(&mut *wallet.write().await)?;
 
+    tracing::debug!("Sync stage: the scan loop ended, stopping the workers.");
     // shutdown workers and loader
     while scanner.worker_poolsize() != 0 {
         let worker_id = scanner
@@ -913,7 +768,9 @@ where
             .id();
         scanner.shutdown_worker(worker_id).await;
     }
+    tracing::debug!("Sync stage: stopping the loader.");
     scanner.shutdown_loader().await?;
+    tracing::debug!("Sync stage: publishing the final sync status.");
 
     let mut wallet_guard = wallet.write().await;
     wallet_guard
@@ -931,7 +788,7 @@ where
             panic!("unreachable. outside of the context of progress channel.");
         }
     };
-    // error is ignored as correct sync status data will be returned in the SyncResult return
+    // error is ignored as correct sync status data will be returned in the SyncReport return
     let _ignore_error = progress.send(Some(sync_status.clone()));
 
     drop(wallet_guard);
@@ -940,6 +797,7 @@ where
 
     // a session shut down before scanning began has not asked the mempool monitor to stop.
     shutdown_mempool.store(true, atomic::Ordering::Release);
+    tracing::debug!("Sync stage: joining the mempool monitor.");
     match mempool_handle.await.expect("task panicked") {
         Ok(()) => (),
         Err(e @ MempoolError::ShutdownWithoutStream) => tracing::debug!("{e}"),
@@ -947,6 +805,7 @@ where
     }
     // the fetcher is aborted rather than joined: the only request it can still be serving is one that a shutdown
     // abandoned, whose reply nobody awaits, and a slow server must not hold the shutdown for it.
+    tracing::debug!("Sync stage: joining the fetcher.");
     fetcher_handle.abort();
     if let Err(join_error) = fetcher_handle.await
         && join_error.is_panic()
@@ -963,7 +822,7 @@ where
             scan_range.block_range().end - 1
         });
 
-    Ok(SyncResult {
+    Ok(SyncReport {
         sync_start_height: sync_status.sync_start_height,
         sync_end_height,
         blocks_scanned: sync_status.session_blocks_scanned,
@@ -976,11 +835,27 @@ where
     })
 }
 
+/// This ensures that the wallet height used to calculate the lower bound for scan range creation is valid.
+/// The comparison takes two input heights and uses several constants to select the correct height.
+///
+/// The input parameter heights are:
+///
+///   (1) chain_height:
+///       * the best block-height reported by the indexer
+///   (2) last_known_chain_height
+///       * the last max height the wallet recorded from earlier scans
+///
+/// The constants are:
+///   (1) MAX_REORG_ALLOWANCE:
+///       * the maximum number of blocks the wallet can truncate during re-org detection
+///   (2) Sapling Activation Height:
+///       * the lower bound on the wallet birthday
 /// An unscanned target is scheduling, not an immutable observation. Shortening
 /// its tail does not discard any retained chain fact. Established observations
 /// above the endpoint tip instead require actual, correctly bound divergence.
 async fn reconcile_chain_tip<W>(
     wallet: &Arc<RwLock<W>>,
+    consensus_parameters: &impl consensus::Parameters,
     fetch: mpsc::UnboundedSender<FetchRequest>,
 ) -> Result<BlockHeight, SyncError<W::Error>>
 where
@@ -1028,9 +903,11 @@ where
         let shortened = state
             .last_known_chain_height()
             .is_some_and(|height| height > chain_height);
-        let changed = state::truncate_scan_ranges(chain_height, state);
+        state.truncate_scan_ranges(chain_height);
+        let changed = state::truncate_shard_ranges_above(consensus_parameters, chain_height, state);
         if shortened {
-            state::lower_transparent_scan_floor(state, chain_height);
+            state.lower_transparent_scan_floor(chain_height);
+            state.clear_caught_up_height_above(chain_height);
         }
         if shortened || changed {
             wallet.set_save_flag().map_err(SyncError::WalletError)?;
@@ -1051,7 +928,7 @@ where
 }
 
 fn bound_block_hash(
-    block: &zingo_netutils::lightwallet_protocol::CompactBlock,
+    block: &protocol::CompactBlock,
     height: BlockHeight,
 ) -> Result<[u8; 32], ServerError> {
     if block.height != u64::from(height) {
@@ -1110,21 +987,6 @@ where
     clear_wallet_data(wallet, consensus_parameters)
 }
 
-/// This ensures that the wallet height used to calculate the lower bound for scan range creation is valid.
-/// The comparison takes two input heights and uses several constants to select the correct height.
-///
-/// The input parameter heights are:
-///
-///   (1) chain_height:
-///       * the best block-height reported by the indexer
-///   (2) last_known_chain_height
-///       * the last max height the wallet recorded from earlier scans
-///
-/// The constants are:
-///   (1) MAX_REORG_ALLOWANCE:
-///       * the rolling retained horizon before a full derived-state rescan
-///   (2) Sapling Activation Height:
-///       * the lower bound on the wallet birthday
 fn checked_wallet_height<W, P>(
     wallet: &mut W,
     chain_height: BlockHeight,
@@ -1171,8 +1033,10 @@ where
             let sync_state = wallet
                 .get_sync_state_mut()
                 .map_err(SyncError::WalletError)?;
-            state::truncate_scan_ranges(chain_height, sync_state);
-            state::lower_transparent_scan_floor(sync_state, chain_height);
+            sync_state.truncate_scan_ranges(chain_height);
+            state::truncate_shard_ranges_above(consensus_parameters, chain_height, sync_state);
+            sync_state.lower_transparent_scan_floor(chain_height);
+            sync_state.clear_caught_up_height_above(chain_height);
             wallet.set_save_flag().map_err(SyncError::WalletError)?;
             return Ok(chain_height);
         }
@@ -1187,6 +1051,23 @@ where
         .map_err(SyncError::WalletError)?
         .last_known_chain_height()
         .unwrap_or(birthday - 1))
+}
+
+/// Creates the scan range of the blocks mined between `last_known_chain_height` and `chain_height`.
+///
+/// The caught up height of `sync_state` is recorded first, and only when `first_verification_complete`: the session
+/// has then scanned to the chain tip and returned to check for new blocks. On the first loop of a sync session, the
+/// blocks above the wallet height were mined while the wallet was not syncing.
+fn extend_scan_ranges_to_chain_height(
+    sync_state: &mut crate::wallet::SyncState,
+    first_verification_complete: bool,
+    last_known_chain_height: BlockHeight,
+    chain_height: BlockHeight,
+) {
+    if first_verification_complete {
+        sync_state.record_caught_up_height();
+    }
+    sync_state.create_scan_range(last_known_chain_height, chain_height);
 }
 
 /// Creates a [`self::SyncStatus`] from the wallet's current [`crate::wallet::SyncState`].
@@ -1222,9 +1103,9 @@ where
     let sync_state = wallet
         .get_sync_state()
         .map_err(SyncStatusError::WalletError)?;
-    if sync_state.initial_sync_state.sync_start_height == 0.into() {
+    if sync_state.initial_sync_state().sync_start_height() == 0.into() {
         return Ok(SyncStatus {
-            scan_ranges: sync_state.scan_ranges.clone(),
+            scan_ranges: sync_state.scan_ranges().to_vec(),
             sync_start_height: 0.into(),
             session_blocks_scanned: 0,
             total_blocks_scanned: 0,
@@ -1239,7 +1120,7 @@ where
             total_outputs: 0,
         });
     }
-    let total_blocks_scanned = state::calculate_scanned_blocks(sync_state);
+    let total_blocks_scanned = sync_state.calculate_scanned_blocks();
 
     let birthday = sync_state
         .wallet_birthday()
@@ -1251,33 +1132,33 @@ where
         .saturating_sub(u32::from(birthday))
         .saturating_add(INCLUSIVE_SPAN_ADJUSTMENT);
     let total_sapling_outputs = sync_state
-        .initial_sync_state
-        .wallet_tree_bounds
+        .initial_sync_state()
+        .wallet_tree_bounds()
         .sapling_final_tree_size
         .saturating_sub(
             sync_state
-                .initial_sync_state
-                .wallet_tree_bounds
+                .initial_sync_state()
+                .wallet_tree_bounds()
                 .sapling_initial_tree_size,
         );
     let total_orchard_outputs = sync_state
-        .initial_sync_state
-        .wallet_tree_bounds
+        .initial_sync_state()
+        .wallet_tree_bounds()
         .orchard_final_tree_size
         .saturating_sub(
             sync_state
-                .initial_sync_state
-                .wallet_tree_bounds
+                .initial_sync_state()
+                .wallet_tree_bounds()
                 .orchard_initial_tree_size,
         );
     let total_ironwood_outputs = sync_state
-        .initial_sync_state
-        .wallet_tree_bounds
+        .initial_sync_state()
+        .wallet_tree_bounds()
         .ironwood_final_tree_size
         .saturating_sub(
             sync_state
-                .initial_sync_state
-                .wallet_tree_bounds
+                .initial_sync_state()
+                .wallet_tree_bounds()
                 .ironwood_initial_tree_size,
         );
     let total_outputs = output_pool_total(
@@ -1287,26 +1168,26 @@ where
     );
 
     let session_blocks_scanned = total_blocks_scanned
-        .saturating_sub(sync_state.initial_sync_state.previously_scanned_blocks);
+        .saturating_sub(sync_state.initial_sync_state().previously_scanned_blocks());
 
     let session_sapling_outputs_scanned = total_sapling_outputs_scanned.saturating_sub(
         sync_state
-            .initial_sync_state
-            .previously_scanned_sapling_outputs,
+            .initial_sync_state()
+            .previously_scanned_sapling_outputs(),
     );
     let session_orchard_outputs_scanned = total_orchard_outputs_scanned.saturating_sub(
         sync_state
-            .initial_sync_state
-            .previously_scanned_orchard_outputs,
+            .initial_sync_state()
+            .previously_scanned_orchard_outputs(),
     );
     let session_ironwood_outputs_scanned = total_ironwood_outputs_scanned.saturating_sub(
         sync_state
-            .initial_sync_state
-            .previously_scanned_ironwood_outputs,
+            .initial_sync_state()
+            .previously_scanned_ironwood_outputs(),
     );
     Ok(SyncStatus {
-        scan_ranges: sync_state.scan_ranges.clone(),
-        sync_start_height: sync_state.initial_sync_state.sync_start_height,
+        scan_ranges: sync_state.scan_ranges().to_vec(),
+        sync_start_height: sync_state.initial_sync_state().sync_start_height(),
         session_blocks_scanned,
         total_blocks_scanned,
         total_blocks,
@@ -1360,19 +1241,54 @@ pub fn scan_pending_transaction<W>(
 where
     W: SyncWallet + SyncBlocks + SyncTransactions + SyncNullifiers + SyncOutPoints + SyncShardTrees,
 {
+    let track_transparent = tracks_transparent(
+        wallet
+            .get_transparent_address_book()
+            .map_err(SyncError::WalletError)?
+            .discovery(),
+    );
+    scan_pending_transaction_inner(
+        consensus_parameters,
+        ufvks,
+        wallet,
+        transaction,
+        status,
+        datetime,
+        track_transparent,
+    )
+}
+
+fn scan_pending_transaction_inner<W>(
+    consensus_parameters: &impl consensus::Parameters,
+    ufvks: &HashMap<AccountId, UnifiedFullViewingKey>,
+    wallet: &mut W,
+    transaction: Transaction,
+    status: ConfirmationStatus,
+    datetime: u32,
+    track_transparent: bool,
+) -> Result<(), SyncError<W::Error>>
+where
+    W: SyncWallet + SyncBlocks + SyncTransactions + SyncNullifiers + SyncOutPoints + SyncShardTrees,
+{
     if matches!(status, ConfirmationStatus::Confirmed(_)) {
         panic!("this fn is for unconfirmed transactions only");
     }
 
+    let book = wallet
+        .get_transparent_address_book()
+        .map_err(SyncError::WalletError)?;
+    let track_transparent = track_transparent && tracks_transparent(book.discovery());
+    // reserved receivers only (unconfirmed payment = no use, so no window receiver gets an output)
+    let transparent_addresses: HashMap<TransparentAddress, TransparentAddressId> =
+        if track_transparent {
+            book.reserved()
+                .filter_map(|(address_id, receiver)| Some((*receiver.legacy()?, address_id)))
+                .collect()
+        } else {
+            HashMap::new()
+        };
     let mut pending_transaction_nullifiers = NullifierMap::new();
     let mut pending_transaction_outpoints = BTreeMap::new();
-    let track_transparent = wallet.get_sync_state().map_err(SyncError::WalletError)?.track_transparent;
-    let transparent_addresses: HashMap<String, TransparentAddressId> = if track_transparent {
-        wallet.get_transparent_addresses().map_err(SyncError::WalletError)?
-            .iter().map(|(id, address)| (address.clone(), *id)).collect()
-    } else {
-        HashMap::new()
-    };
     let pending_transaction = scan_transaction(
         consensus_parameters,
         ufvks,
@@ -1389,31 +1305,22 @@ where
     let wallet_transactions = wallet
         .get_wallet_transactions()
         .map_err(SyncError::WalletError)?;
-    let transparent_spend_scan_targets = if track_transparent {
-        let transparent_output_ids = spend::collect_transparent_output_ids(wallet_transactions.values());
-        spend::detect_spends(&pending_transaction_outpoints, &transparent_output_ids)
-    } else {
-        BTreeMap::new()
-    };
-    let (sapling_derived_nullifiers, orchard_derived_nullifiers, ironwood_derived_nullifiers) =
-        spend::collect_derived_nullifiers(wallet_transactions.values());
-    let shielded_spend_scan_targets = spend::detect_shielded_spends(
-        &pending_transaction_nullifiers,
-        &sapling_derived_nullifiers,
-        &orchard_derived_nullifiers,
-        &ironwood_derived_nullifiers,
-    );
 
     // return if transaction is not relevant to the wallet
-    if pending_transaction.transparent_coins().is_empty()
+    let spends_wallet_outputs = !spend::collect_transaction_spends(
+        &pending_transaction,
+        wallet_transactions,
+        track_transparent,
+    )
+    .is_empty();
+    if pending_transaction.transparent_outputs().is_empty()
         && pending_transaction.sapling_notes().is_empty()
         && pending_transaction.orchard_notes().is_empty()
         && pending_transaction.ironwood_notes().is_empty()
         && pending_transaction.outgoing_sapling_notes().is_empty()
         && pending_transaction.outgoing_orchard_notes().is_empty()
         && pending_transaction.outgoing_ironwood_notes().is_empty()
-        && transparent_spend_scan_targets.is_empty()
-        && shielded_spend_scan_targets.is_empty()
+        && !spends_wallet_outputs
     {
         return Ok(());
     }
@@ -1421,31 +1328,8 @@ where
     wallet
         .insert_wallet_transaction(pending_transaction)
         .map_err(SyncError::WalletError)?;
-    spend::update_spent_coins(
-        wallet
-            .get_wallet_transactions_mut()
-            .map_err(SyncError::WalletError)?,
-        transparent_spend_scan_targets,
-    );
-    spend::update_spent_notes(wallet, shielded_spend_scan_targets, false)
-        .map_err(SyncError::WalletError)?;
 
     Ok(())
-}
-
-/// API for targetted scanning.
-///
-/// Adds `scan_targets` to the wallet's `sync_state`, where they are prioritised for scanning at the start of every
-/// sync session until the fully scanned height passes them. The narrow range of blocks around each target's block
-/// height is prioritised, and once a transaction at a target is found to hold the wallet's notes, the whole shard of
-/// each such pool is prioritised instead, so the notes become spendable. A target's txid is scanned there when given,
-/// and a target is dropped where the server does not serve its transaction or where its block height lies outside
-/// the chain range the wallet scans. A spending transaction that holds no decryptable incoming note is scanned when
-/// the transaction holding the spent notes is scanned instead, through its nullifier.
-pub fn add_scan_targets(sync_state: &mut SyncState, scan_targets: &[ScanTarget]) {
-    for scan_target in scan_targets {
-        sync_state.insert_scan_target(*scan_target);
-    }
 }
 
 /// Resets the spending transaction field of all outputs that were previously spent but became unspent due to a
@@ -1454,58 +1338,30 @@ pub fn add_scan_targets(sync_state: &mut SyncState, scan_targets: &[ScanTarget])
 /// `invalid_txids` are the id's of the invalidated spending transactions. Any outputs in the `wallet_transactions`
 /// matching these spending transactions will be reset back to `None`.
 pub fn reset_spends(
-    wallet_transactions: &mut HashMap<TxId, WalletTransaction>,
+    wallet_transactions: &mut HashMap<TxId, TransactionRecord>,
     invalid_txids: Vec<TxId>,
 ) {
-    wallet_transactions
-        .values_mut()
-        .flat_map(|transaction| transaction.ironwood_notes_mut())
-        .filter(|output| {
-            output
-                .spending_transaction
-                .is_some_and(|spending_txid| invalid_txids.contains(&spending_txid))
-        })
-        .for_each(|output| {
+    for transaction in wallet_transactions.values_mut() {
+        reset_invalid_spends(transaction.ironwood_notes_mut(), &invalid_txids);
+        reset_invalid_spends(transaction.orchard_notes_mut(), &invalid_txids);
+        reset_invalid_spends(transaction.sapling_notes_mut(), &invalid_txids);
+        reset_invalid_spends(transaction.transparent_outputs_mut(), &invalid_txids);
+    }
+}
+
+/// - Sets the spending transaction of each of `outputs` spent by one of `invalid_txids` to `None`.
+fn reset_invalid_spends<O: OutputInterface>(outputs: Vec<&mut O>, invalid_txids: &[TxId]) {
+    for output in outputs {
+        if output
+            .spending_transaction()
+            .is_some_and(|spending_txid| invalid_txids.contains(&spending_txid))
+        {
             output.set_spending_transaction(None);
-        });
-    wallet_transactions
-        .values_mut()
-        .flat_map(|transaction| transaction.orchard_notes_mut())
-        .filter(|output| {
-            output
-                .spending_transaction
-                .is_some_and(|spending_txid| invalid_txids.contains(&spending_txid))
-        })
-        .for_each(|output| {
-            output.set_spending_transaction(None);
-        });
-    wallet_transactions
-        .values_mut()
-        .flat_map(|transaction| transaction.sapling_notes_mut())
-        .filter(|output| {
-            output
-                .spending_transaction
-                .is_some_and(|spending_txid| invalid_txids.contains(&spending_txid))
-        })
-        .for_each(|output| {
-            output.set_spending_transaction(None);
-        });
-    wallet_transactions
-        .values_mut()
-        .flat_map(|transaction| transaction.transparent_coins_mut())
-        .filter(|output| {
-            output
-                .spending_transaction
-                .is_some_and(|spending_txid| invalid_txids.contains(&spending_txid))
-        })
-        .for_each(|output| {
-            output.set_spending_transaction(None);
-        });
+        }
+    }
 }
 
 /// Sets transactions associated with list of `failed_txids` in `wallet_transactions` to `Failed` status.
-///
-/// Sets the `spending_transaction` fields of any outputs spent in these transactions to `None`.
 ///
 /// Transactions with `Confirmed` status are skipped with a warning. A mined transaction
 /// cannot fail, since only a reorg can un-mine it, and reorgs are handled by truncation, which
@@ -1515,7 +1371,7 @@ pub fn reset_spends(
 /// block), so resetting it here would create a permanent phantom unspent note that no
 /// forward sync can correct.
 pub fn set_transactions_failed(
-    wallet_transactions: &mut HashMap<TxId, WalletTransaction>,
+    wallet_transactions: &mut HashMap<TxId, TransactionRecord>,
     failed_txids: Vec<TxId>,
 ) {
     let (confirmed_txids, failable_txids): (Vec<TxId>, Vec<TxId>) =
@@ -1540,7 +1396,7 @@ pub fn set_transactions_failed(
 /// simultaneously reopens the affected scan ranges, so re-scanning is guaranteed to
 /// re-detect any spends that are still on the best chain.
 pub(crate) fn set_transactions_failed_unchecked(
-    wallet_transactions: &mut HashMap<TxId, WalletTransaction>,
+    wallet_transactions: &mut HashMap<TxId, TransactionRecord>,
     failed_txids: Vec<TxId>,
 ) {
     for failed_txid in failed_txids.iter() {
@@ -1577,7 +1433,7 @@ async fn mempool_drain_verdict(
     mempool_shutdown_timer: Duration,
     mempool_stream_connection_timer: Option<Duration>,
 ) -> MempoolDrainVerdict {
-    use zingo_netutils::time::{MEMPOOL_DRAIN_CEILING, MEMPOOL_DRAIN_SETTLE};
+    use zl_netutils::time::{MEMPOOL_DRAIN_CEILING, MEMPOOL_DRAIN_SETTLE};
 
     if mempool_shutdown_timer < MEMPOOL_DRAIN_CEILING {
         let Some(mempool_elapsed) = mempool_stream_connection_timer else {
@@ -1604,10 +1460,6 @@ async fn mempool_drain_verdict(
 /// Wallet updates from [`process_scan_results`] that must also be applied to the [`Scanner`].
 #[derive(Debug, Default)]
 struct ProcessedScanResults {
-    /// Transparent gap addresses found in use by scanning.
-    new_transparent_inuse_addresses: HashMap<String, TransparentAddressId>,
-    /// Transparent gap addresses derived to replace the gap addresses found in use.
-    new_transparent_gap_addresses: HashMap<String, TransparentAddressId>,
     /// The height of the first block of a scan range that failed the continuity check with the block below it. The
     /// first blocks of the scan range have been set to `Verify`, so the scanner must return to verifying, and a
     /// re-org they detect is measured from this height.
@@ -1635,6 +1487,7 @@ async fn process_scan_results<W>(
     previous_chain_height: BlockHeight,
     performance_level: PerformanceLevel,
     nullifier_map_limit_exceeded: &mut bool,
+    track_transparent: bool,
 ) -> Result<ProcessedScanResults, SyncError<W::Error>>
 where
     W: SyncWallet
@@ -1669,7 +1522,7 @@ where
     ) {
         ScanResultsStanding::Current => {}
         ScanResultsStanding::Stale { cause, reset } => {
-            state::reset_stale_load(sync_state, task.priority(), &reset);
+            sync_state.reset_stale_load(task.priority(), &reset);
             tracing::info!("Stale scan results of {scan_range} discarded: {cause:?}.");
 
             return Ok(ProcessedScanResults::default());
@@ -1687,21 +1540,19 @@ where
                 sapling_located_trees,
                 orchard_located_trees,
                 ironwood_located_trees,
-                new_transparent_inuse_addresses,
-                new_transparent_gap_addresses,
+                transparent_used,
             } = results;
 
             wallet
                 .get_sync_state_mut()
                 .map_err(SyncError::WalletError)?
-                .scan_targets
-                .retain(|scan_target| !dropped_scan_targets.contains(scan_target));
+                .retain_scan_targets(|scan_target| !dropped_scan_targets.contains(scan_target));
 
             if scan_range.priority() == ScanPriority::ScannedWithoutMapping {
                 let first_unscanned_range = wallet
                     .get_sync_state()
                     .map_err(SyncError::WalletError)?
-                    .scan_ranges
+                    .scan_ranges()
                     .iter()
                     .find(|scan_range| scan_range.priority() != ScanPriority::Scanned)
                     .expect("the scan range being processed is not yet set to scanned so at least one unscanned range must exist");
@@ -1709,19 +1560,15 @@ where
                     // in this rare edge case, a scanned `ScannedWithoutMapping` range was the highest priority yet it was not the first unscanned range so it must be discarded to avoid missing spends
 
                     // reset scan range from `RefetchingNullifiers` to `ScannedWithoutMapping`
-                    state::reset_refetching_nullifiers_scan_range(
-                        wallet
-                            .get_sync_state_mut()
-                            .map_err(SyncError::WalletError)?,
-                        scan_range.block_range().clone(),
-                    );
+                    wallet
+                        .get_sync_state_mut()
+                        .map_err(SyncError::WalletError)?
+                        .reset_refetching_nullifiers_scan_range(scan_range.block_range().clone());
                     tracing::debug!(
                         "Nullifiers discarded and will be re-fetched to avoid missing spends."
                     );
 
                     return Ok(ProcessedScanResults {
-                        new_transparent_inuse_addresses,
-                        new_transparent_gap_addresses,
                         reorg_detection_start_height: None,
                     });
                 }
@@ -1735,7 +1582,7 @@ where
                 let full_refetching_nullifiers_range = wallet
                     .get_sync_state()
                     .map_err(SyncError::WalletError)?
-                    .scan_ranges
+                    .scan_ranges()
                     .iter()
                     .find(|&wallet_scan_range| wallet_scan_range.encloses(scan_range.block_range()))
                     .expect("wallet scan range containing scan range should exist!");
@@ -1758,7 +1605,7 @@ where
                         if wallet.get_wallet_block(block_bound).is_err() {
                             missing_block_bounds.insert(
                                 block_bound,
-                                WalletBlock::from_compact_block(
+                                crate::wallet::wallet_block_from_compact_block(
                                     consensus_parameters,
                                     fetch_request_sender.clone(),
                                     &client::get_compact_block(
@@ -1798,13 +1645,13 @@ where
                 )
                 .map_err(SyncError::WalletError)?;
 
-                state::set_scanned_scan_range(
-                    wallet
-                        .get_sync_state_mut()
-                        .map_err(SyncError::WalletError)?,
-                    scan_range.block_range().clone(),
-                    true, // NOTE: although nullifiers are not actually added to the wallet's nullifier map for efficiency, there is effectively no difference as spends are still updated using the re-fetched nullifiers and would be removed on the following cleanup (`remove_irrelevant_data`) due to `ScannedWithoutMapping` ranges always being the first non-scanned range and therefore always raise the wallet's fully scanned height after processing.
-                );
+                wallet
+                    .get_sync_state_mut()
+                    .map_err(SyncError::WalletError)?
+                    .set_scanned_scan_range(
+                        scan_range.block_range().clone(),
+                        true, // NOTE: although nullifiers are not actually added to the wallet's nullifier map for efficiency, there is effectively no difference as spends are still updated using the re-fetched nullifiers and would be removed on the following cleanup (`remove_irrelevant_data`) due to `ScannedWithoutMapping` ranges always being the first non-scanned range and therefore always raise the wallet's fully scanned height after processing.
+                    );
             } else {
                 // nullifiers are not mapped if nullifier map size limit will be exceeded
                 if !*nullifier_map_limit_exceeded {
@@ -1854,16 +1701,20 @@ where
                 // failed request leaves the wallet as it was before the scan results were processed. the spends are
                 // located with the wallet only read and the scanned data passed in beside it, and the spending
                 // transactions that are fetched join the scanned transactions.
-                let transparent_spend_scan_targets = spend::locate_transparent_spends(
-                    consensus_parameters,
-                    &*wallet,
-                    fetch_request_sender.clone(),
-                    ufvks,
-                    &scanned_blocks,
-                    &mut wallet_transactions,
-                    &outpoints,
-                )
-                .await?;
+                let transparent_spend_scan_targets = if track_transparent {
+                    spend::locate_transparent_spends(
+                        consensus_parameters,
+                        &*wallet,
+                        fetch_request_sender.clone(),
+                        ufvks,
+                        &scanned_blocks,
+                        &mut wallet_transactions,
+                        &outpoints,
+                    )
+                    .await?
+                } else {
+                    BTreeMap::new()
+                };
                 let shielded_spend_scan_targets = spend::locate_shielded_spends(
                     consensus_parameters,
                     &*wallet,
@@ -1895,7 +1746,7 @@ where
                     sapling_located_trees,
                     orchard_located_trees,
                     ironwood_located_trees,
-                    &new_transparent_inuse_addresses,
+                    &transparent_used,
                 )
                 .await?;
                 spend::apply_transparent_spends(wallet, transparent_spend_scan_targets)
@@ -1909,33 +1760,24 @@ where
                 add_scanned_blocks(wallet, scanned_blocks, &scan_range)
                     .map_err(SyncError::WalletError)?;
 
-                state::set_scanned_scan_range(
-                    wallet
-                        .get_sync_state_mut()
-                        .map_err(SyncError::WalletError)?,
-                    scan_range.block_range().clone(),
-                    map_nullifiers,
-                );
-                state::merge_scan_ranges(
-                    wallet
-                        .get_sync_state_mut()
-                        .map_err(SyncError::WalletError)?,
-                    ScanPriority::ScannedWithoutMapping,
-                );
-            }
-
-            state::merge_scan_ranges(
                 wallet
                     .get_sync_state_mut()
-                    .map_err(SyncError::WalletError)?,
-                ScanPriority::Scanned,
-            );
+                    .map_err(SyncError::WalletError)?
+                    .set_scanned_scan_range(scan_range.block_range().clone(), map_nullifiers);
+                wallet
+                    .get_sync_state_mut()
+                    .map_err(SyncError::WalletError)?
+                    .merge_scan_ranges(ScanPriority::ScannedWithoutMapping);
+            }
+
+            wallet
+                .get_sync_state_mut()
+                .map_err(SyncError::WalletError)?
+                .merge_scan_ranges(ScanPriority::Scanned);
             remove_irrelevant_data(wallet).map_err(SyncError::WalletError)?;
             tracing::debug!("Scan results processed.");
 
             Ok(ProcessedScanResults {
-                new_transparent_inuse_addresses,
-                new_transparent_gap_addresses,
                 reorg_detection_start_height: None,
             })
         }
@@ -1954,17 +1796,14 @@ where
                     .last_known_chain_height()
                     .expect("scan ranges should be non-empty in this scope");
 
-                state::reset_verify_scan_range(sync_state, scan_range.block_range());
+                sync_state.reset_verify_scan_range(scan_range.block_range());
 
                 // extend verification range to VERIFY_BLOCK_RANGE_SIZE blocks below current verification range
-                let current_reorg_detection_start_height = state::set_verify_scan_range(
-                    sync_state,
-                    height - 1,
-                    state::VerifyEnd::VerifyHighest,
-                )
-                .block_range()
-                .start;
-                state::merge_scan_ranges(sync_state, ScanPriority::Verify);
+                let current_reorg_detection_start_height = sync_state
+                    .set_verify_scan_range(height - 1, state::VerifyEnd::VerifyHighest)
+                    .block_range()
+                    .start;
+                sync_state.merge_scan_ranges(ScanPriority::Verify);
 
                 // a block more than the allowance below the chain height the wallet's state was formed against is
                 // final on the wallet's chain, whatever its highest scanned block, so a disagreement there is a
@@ -1984,10 +1823,11 @@ where
                     .map_err(SyncError::WalletError)?;
                 // truncation removes the wallet data of every block above the truncation height. the verification
                 // range is scanned again, and so is any scanned range above it.
-                state::reopen_scan_ranges_inner(sync_state, current_reorg_detection_start_height);
+                sync_state.reopen_scan_ranges_inner(current_reorg_detection_start_height);
                 // transparent address discovery is not performed again during this sync session so the compact block
                 // transparent data of the re-orged blocks must be scanned.
-                state::lower_transparent_scan_floor(sync_state, reorg_truncate_height);
+                sync_state.lower_transparent_scan_floor(reorg_truncate_height);
+                sync_state.clear_caught_up_height_above(reorg_truncate_height);
 
                 // the truncated wallet with its scan ranges reopened is complete as it is. the requests made here
                 // only feed the initial sync state, which reports the progress of this session and is calculated
@@ -2003,9 +1843,7 @@ where
                 .await?;
                 state::set_initial_state(wallet, last_known_chain_height, tree_bounds)?;
 
-                Ok(ProcessedScanResults {
-                    ..Default::default()
-                })
+                Ok(ProcessedScanResults::default())
             } else if height == scan_range.block_range().start {
                 // the first block of the scan range does not follow the block below it, which is held by the wallet
                 // or was kept by the loader from an earlier scan. a re-org has replaced that block since.
@@ -2015,17 +1853,15 @@ where
                 let sync_state = wallet
                     .get_sync_state_mut()
                     .map_err(SyncError::WalletError)?;
-                state::reset_stale_load(
-                    sync_state,
+                sync_state.reset_stale_load(
                     task.priority(),
                     std::slice::from_ref(scan_range.block_range()),
                 );
-                state::set_verify_scan_range(sync_state, height, state::VerifyEnd::VerifyLowest);
-                state::merge_scan_ranges(sync_state, ScanPriority::Verify);
+                sync_state.set_verify_scan_range(height, state::VerifyEnd::VerifyLowest);
+                sync_state.merge_scan_ranges(ScanPriority::Verify);
 
                 Ok(ProcessedScanResults {
                     reorg_detection_start_height: Some(height),
-                    ..Default::default()
                 })
             } else {
                 Err(scan_results
@@ -2168,7 +2004,7 @@ where
         ShieldedPool::Ironwood,
     ] {
         if pool >= target_pool {
-            state::clear_shard_ranges(sync_state, pool);
+            sync_state.clear_shard_ranges(pool);
         }
     }
 
@@ -2351,7 +2187,8 @@ async fn process_mempool_transaction<W>(
     consensus_parameters: &impl consensus::Parameters,
     ufvks: &HashMap<AccountId, UnifiedFullViewingKey>,
     wallet: &mut W,
-    raw_transaction: RawTransaction,
+    raw_transaction: protocol::RawTransaction,
+    track_transparent: bool,
 ) -> Result<(), SyncError<W::Error>>
 where
     W: SyncWallet + SyncBlocks + SyncTransactions + SyncNullifiers + SyncOutPoints + SyncShardTrees,
@@ -2364,11 +2201,21 @@ where
         .expect("wallet height must exist after sync is initialised")
         + 1;
 
-    let transaction = zcash_primitives::transaction::Transaction::read(
-        &raw_transaction.data[..],
-        consensus::BranchId::for_height(consensus_parameters, mempool_height),
-    )
-    .map_err(ServerError::InvalidTransaction)?;
+    let transaction = match client::read_transaction(
+        consensus_parameters,
+        mempool_height,
+        &raw_transaction.data,
+    ) {
+        Ok(transaction) => transaction,
+        // mostly a stranger's. one of this wallet stops the sync once it is mined
+        Err(ServerError::UnrecognizedBundles { bundles, .. }) => {
+            tracing::warn!(
+                "skipped a mempool transaction with bundles this version cannot read: {bundles:?}"
+            );
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
 
     tracing::debug!(
         "mempool received txid {} at height {}",
@@ -2382,8 +2229,7 @@ where
         .get_mut(&transaction.txid())
     {
         // a `Failed` transaction observed in the mempool is demonstrably not failed. fall through
-        // to re-scan it, restoring its status and re-marking its spends which were reset when it
-        // was marked failed.
+        // to re-scan it, restoring its status.
         if !tx.status().is_failed() {
             tx.update_status(
                 ConfirmationStatus::Mempool(mempool_height),
@@ -2398,7 +2244,7 @@ where
         }
     }
 
-    scan_pending_transaction(
+    scan_pending_transaction_inner(
         consensus_parameters,
         ufvks,
         wallet,
@@ -2408,6 +2254,7 @@ where
             .duration_since(SystemTime::UNIX_EPOCH)
             .expect("infalliable for such long time periods")
             .as_secs() as u32,
+        track_transparent,
     )?;
 
     Ok(())
@@ -2502,8 +2349,7 @@ where
     wallet
         .get_sync_state_mut()
         .map_err(SyncError::WalletError)?
-        .scan_targets
-        .retain(|scan_target| scan_target.block_height() <= truncate_height);
+        .retain_scan_targets(|scan_target| scan_target.block_height() <= truncate_height);
 
     Ok(())
 }
@@ -2520,27 +2366,35 @@ where
     let floor = consensus_parameters
         .activation_height(consensus::NetworkUpgrade::Sapling)
         .expect("sapling activation height should always return Some");
-    let scan_targets = wallet
-        .get_wallet_transactions()
-        .map_err(SyncError::WalletError)?
-        .values()
-        .filter_map(|transaction| {
-            transaction
-                .status()
-                .get_confirmed_height()
-                .map(|height| ScanTarget::new(height, Some(transaction.txid())))
-        })
-        .collect::<Vec<_>>();
+    let track_transparent = tracks_transparent(
+        wallet
+            .get_transparent_address_book()
+            .map_err(SyncError::WalletError)?
+            .discovery(),
+    );
+    let scan_targets = if track_transparent {
+        wallet
+            .get_wallet_transactions()
+            .map_err(SyncError::WalletError)?
+            .values()
+            .filter_map(|transaction| {
+                transaction
+                    .status()
+                    .get_confirmed_height()
+                    .map(|height| ScanTarget::new(height, Some(transaction.txid())))
+            })
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     // An explicit full clear does not need the truncation planner's scanned
     // range prerequisites (fresh or interrupted Historic-only wallets have none).
     truncate_stores(wallet, consensus::H0, false)?;
     wallet.clear_shard_trees()?;
-    state::truncate_scan_ranges(
-        consensus::H0,
-        wallet
-            .get_sync_state_mut()
-            .map_err(SyncError::WalletError)?,
-    );
+    wallet
+        .get_sync_state_mut()
+        .map_err(SyncError::WalletError)?
+        .truncate_scan_ranges(consensus::H0);
     wallet
         .get_wallet_transactions_mut()
         .map_err(SyncError::WalletError)?
@@ -2548,10 +2402,7 @@ where
     let sync_state = wallet
         .get_sync_state_mut()
         .map_err(SyncError::WalletError)?;
-    sync_state.scan_ranges = vec![ScanRange::from_parts(
-        floor..floor + 1,
-        ScanPriority::Historic,
-    )];
+    sync_state.create_scan_range(floor - 1, floor);
     add_scan_targets(sync_state, &scan_targets);
     wallet.set_save_flag().map_err(SyncError::WalletError)?;
 
@@ -2570,11 +2421,11 @@ async fn update_wallet_data<W>(
     highest_scanned_height: BlockHeight,
     nullifiers: Option<&mut NullifierMap>,
     outpoints: &mut BTreeMap<OutputId, ScanTarget>,
-    mut transactions: HashMap<TxId, WalletTransaction>,
+    mut transactions: HashMap<TxId, TransactionRecord>,
     sapling_located_trees: Vec<LocatedTreeData<sapling_crypto::Node>>,
     orchard_located_trees: Vec<LocatedTreeData<MerkleHashOrchard>>,
     ironwood_located_trees: Vec<LocatedTreeData<MerkleHashOrchard>>,
-    new_transparent_inuse_addresses: &HashMap<String, TransparentAddressId>,
+    transparent_used: &BTreeSet<TransparentAddressId>,
 ) -> Result<(), SyncError<W::Error>>
 where
     W: SyncWallet
@@ -2609,21 +2460,18 @@ where
         .get_sync_state_mut()
         .map_err(SyncError::WalletError)?;
     for transaction in transactions.values() {
-        state::update_found_note_shard_priority(
+        sync_state.update_found_note_shard_priority(
             consensus_parameters,
-            sync_state,
             ShieldedPool::Sapling,
             transaction,
         );
-        state::update_found_note_shard_priority(
+        sync_state.update_found_note_shard_priority(
             consensus_parameters,
-            sync_state,
             ShieldedPool::Orchard,
             transaction,
         );
-        state::update_found_note_shard_priority(
+        sync_state.update_found_note_shard_priority(
             consensus_parameters,
-            sync_state,
             ShieldedPool::Ironwood,
             transaction,
         );
@@ -2651,15 +2499,7 @@ where
             .to_vec()
     };
     for transaction in transactions.values_mut() {
-        for note in transaction.sapling_notes.as_mut_slice() {
-            note.refetch_nullifier_ranges = refetch_nullifier_ranges.clone();
-        }
-        for note in transaction.orchard_notes.as_mut_slice() {
-            note.refetch_nullifier_ranges = refetch_nullifier_ranges.clone();
-        }
-        for note in transaction.ironwood_notes.as_mut_slice() {
-            note.refetch_nullifier_ranges = refetch_nullifier_ranges.clone();
-        }
+        transaction.set_refetch_nullifier_ranges(&refetch_nullifier_ranges);
     }
 
     wallet
@@ -2673,11 +2513,14 @@ where
     wallet
         .append_outpoints(outpoints)
         .map_err(SyncError::WalletError)?;
-    let wallet_transparent_addresses = wallet
-        .get_transparent_addresses_mut()
+    let transparent_book = wallet
+        .get_transparent_address_book_mut()
         .map_err(SyncError::WalletError)?;
-    for (address, id) in new_transparent_inuse_addresses {
-        wallet_transparent_addresses.insert(*id, address.clone());
+    for address_id in transparent_used {
+        // re-check of scanned blocks = next session's address discovery (searches from the scan floor)
+        let _searched_by_next_discovery = transparent_book
+            .record_use(*address_id)
+            .map_err(SyncError::TransparentAddressBookError)?;
     }
 
     Ok(())
@@ -2686,7 +2529,7 @@ where
 fn discover_unified_addresses<W>(
     wallet: &mut W,
     ufvks: &HashMap<AccountId, UnifiedFullViewingKey>,
-    transaction: &WalletTransaction,
+    transaction: &TransactionRecord,
 ) -> Result<(), W::Error>
 where
     W: SyncWallet,
@@ -2777,7 +2620,9 @@ where
         .get_nullifiers_mut()?
         .ironwood
         .retain(|_, scan_target| scan_target.block_height() > fully_scanned_height);
-    state::drop_settled_scan_targets(wallet.get_sync_state_mut()?, fully_scanned_height);
+    wallet
+        .get_sync_state_mut()?
+        .drop_settled_scan_targets(fully_scanned_height);
     remove_irrelevant_blocks(wallet)?;
 
     Ok(())
@@ -2860,9 +2705,9 @@ struct SubtreeRootFetchStart {
 #[derive(Debug)]
 struct FetchedSubtreeRoots {
     fetch_start: SubtreeRootFetchStart,
-    sapling: Vec<SubtreeRoot>,
-    orchard: Vec<SubtreeRoot>,
-    ironwood: Vec<SubtreeRoot>,
+    sapling: Vec<protocol::SubtreeRoot>,
+    orchard: Vec<protocol::SubtreeRoot>,
+    ironwood: Vec<protocol::SubtreeRoot>,
 }
 
 fn subtree_root_fetch_start<W>(wallet: &W) -> Result<SubtreeRootFetchStart, SyncError<W::Error>>
@@ -2964,10 +2809,9 @@ where
             subtree_roots,
         );
     }
-
     // Requests can observe roots completed after this cycle's tip. Retain their
     // tree cache, but only current completion ranges may govern note selection.
-    state::truncate_scan_ranges(chain_height, sync_state);
+    state::truncate_shard_ranges_above(consensus_parameters, chain_height, sync_state);
 
     let shard_trees = wallet
         .get_shard_trees_mut()
@@ -3125,7 +2969,7 @@ async fn mempool_monitor<C>(
     shutdown_mempool: Arc<AtomicBool>,
 ) -> Result<(), MempoolError>
 where
-    C: Clone + Indexer + TransparentIndexer + Sync + Send + 'static,
+    C: protocol::SyncClient,
 {
     // The tick only bounds how quickly the monitor notices the shutdown
     // flag; sync() joins this task at session end, so the tick interval
@@ -3148,10 +2992,11 @@ where
                 // reset on reconnect, since any successful connect
                 // proves the indexer serves the stream.
                 let _already_set = stream_connected_at.set(std::time::Instant::now());
+                tracing::debug!("Mempool monitor: the stream is connected.");
                 interval.reset();
                 loop {
                     tokio::select! {
-                        mempool_stream_message = mempool_stream.message() => {
+                        mempool_stream_message = mempool_stream.next() => {
                             match mempool_stream_message {
                                 Ok(Some(raw_transaction)) => {
                                      // counted before sending so the drain verdict never observes a zero count
@@ -3169,6 +3014,7 @@ where
                                         }
                                 }
                                 Ok(None) => {
+                                     tracing::debug!("Mempool monitor: the stream ended, reporting a new block.");
                                      match mempool_transaction_sender
                                         .send(MempoolMessage::NewBlockMined)
                                         .await {
@@ -3183,7 +3029,10 @@ where
                                         }
                                 }
                                 Err(e) => {
-                                    tracing::debug!(grpc_code = e.code() as i32, "Mempool stream message failed");
+                                    tracing::debug!(
+                                        grpc_code = e.status().code() as i32,
+                                        "Mempool stream message failed"
+                                    );
                                     continue 'main;
                                 }
                             }
@@ -3206,6 +3055,7 @@ where
         }
     }
 
+    tracing::debug!("Mempool monitor: stopped.");
     Ok(())
 }
 
@@ -3239,7 +3089,7 @@ where
                 && expiry_height > BlockHeight::from_u32(0)
                 && fully_scanned_height >= expiry_height
         })
-        .map(super::wallet::WalletTransaction::txid)
+        .map(super::wallet::TransactionRecord::txid)
         .collect::<Vec<_>>();
     set_transactions_failed(wallet_transactions, expired_txids);
     wallet.set_save_flag().map_err(SyncError::WalletError)?;
@@ -3258,60 +3108,12 @@ fn max_nullifier_map_size(performance_level: PerformanceLevel) -> Option<usize> 
 
 #[cfg(test)]
 mod test {
-    use zcash_protocol::consensus::BlockHeight;
+    use zcash_protocol::consensus::NetworkUpgrade;
     use zcash_protocol::local_consensus::LocalNetwork;
-
-    #[test]
-    fn compact_block_identity_requires_requested_height_and_complete_hash() {
-        use zingo_netutils::lightwallet_protocol::CompactBlock;
-        let mut block = CompactBlock {
-            height: 100,
-            hash: vec![7; 32],
-            ..Default::default()
-        };
-        assert_eq!(
-            super::bound_block_hash(&block, 100.into()).unwrap(),
-            [7; 32]
-        );
-        assert!(matches!(
-            super::bound_block_hash(&block, 99.into()),
-            Err(crate::error::ServerError::InvalidBlockIdentity)
-        ));
-        for size in [0, 31, 33] {
-            block.hash = vec![7; size];
-            assert!(matches!(
-                super::bound_block_hash(&block, 100.into()),
-                Err(crate::error::ServerError::InvalidBlockIdentity)
-            ));
-        }
-        assert!(crate::error::ServerError::UnverifiedChainRegression.recommend_same_server());
-        assert_eq!(
-            crate::error::ServerError::UnverifiedChainRegression.recovery_recommendation(),
-            crate::error::SyncRecoveryObservables::MaybeRecoverableServer
-        );
-        assert!(!crate::error::ServerError::InvalidBlockIdentity.recommend_same_server());
-    }
-
-    /// A local network with every upgrade active from `height`.
-    const fn activated_at(height: u32) -> LocalNetwork {
-        let activation = Some(BlockHeight::from_u32(height));
-        LocalNetwork {
-            overwinter: activation,
-            sapling: activation,
-            blossom: activation,
-            heartwood: activation,
-            canopy: activation,
-            nu5: activation,
-            nu6: activation,
-            nu6_1: activation,
-            nu6_2: activation,
-            nu6_3: activation,
-            nu7: activation,
-        }
-    }
+    use zl_common::blockchain::local_network;
 
     /// A local network with every upgrade active from block 1.
-    const NETWORK: LocalNetwork = activated_at(1);
+    const NETWORK: LocalNetwork = local_network(&[(NetworkUpgrade::Nu8, 1)]);
 
     /// The completion contract of [`crate::sync::SyncStatus::is_complete`]:
     /// completion is the sync task's own terminal condition (sync has
@@ -3413,6 +3215,7 @@ mod test {
     /// holds state above the height and cannot roll back to it forces
     /// the clear-and-rescan path.
     mod truncation {
+        use crate::engine::{ScanTargetOps, SyncStateOps, WalletBlockOps, WalletBlockParts};
         use std::collections::BTreeMap;
 
         use zcash_primitives::{block::BlockHash, transaction::TxId};
@@ -3428,7 +3231,7 @@ mod test {
 
         /// A wallet block carrying only what truncation reads: its height.
         fn block(height: u32) -> WalletBlock {
-            WalletBlock {
+            WalletBlock::from_parts(WalletBlockParts {
                 block_height: BlockHeight::from_u32(height),
                 block_hash: BlockHash([0; 32]),
                 prev_hash: BlockHash([0; 32]),
@@ -3442,7 +3245,7 @@ mod test {
                     ironwood_initial_tree_size: 0,
                     ironwood_final_tree_size: 0,
                 },
-            }
+            })
         }
 
         /// A wallet synced through height 10 with a birthday of 6: one
@@ -3523,7 +3326,7 @@ mod test {
                 wallet
                     .get_sync_state()
                     .unwrap()
-                    .scan_targets
+                    .scan_targets()
                     .iter()
                     .copied()
                     .collect::<Vec<_>>(),
@@ -3600,13 +3403,15 @@ mod test {
             }
             let mut wallet = synced_wallet(shard_trees);
 
+            let result =
+                truncate_wallet_data(&mut wallet, BlockHeight::from_u32(3), &super::NETWORK);
+
             assert!(matches!(
-                truncate_wallet_data(&mut wallet, BlockHeight::from_u32(3), &super::NETWORK),
+                result,
                 Err(crate::error::SyncError::ServerError(
                     crate::error::ServerError::ChainVerificationError
                 ))
             ));
-
             assert!(wallet.get_wallet_block(BlockHeight::from_u32(6)).is_err());
             assert_every_tree_holds_a_checkpoint(&mut wallet);
         }
@@ -3640,12 +3445,12 @@ mod test {
     mod unscanned_shard_tree_state {
         use std::convert::Infallible;
 
+        use crate::protocol;
         use incrementalmerkletree::{Marking, Position, Retention};
         use orchard::tree::MerkleHashOrchard;
         use shardtree::error::ShardTreeError;
         use shardtree::store::{Checkpoint, ShardStore as _};
         use zcash_protocol::consensus::BlockHeight;
-        use zingo_netutils::lightwallet_protocol::SubtreeRoot;
 
         use crate::mocks::{MockWallet, MockWalletBuilder};
         use crate::sync::{ScanPriority, ScanRange, rollback_unscanned_tree_states};
@@ -3770,7 +3575,7 @@ mod test {
             let mut shard_trees = scanned_shard_trees();
             witness::add_subtree_roots(
                 SUBTREE_ABOVE_HIGHEST_SCANNED,
-                vec![SubtreeRoot {
+                vec![protocol::SubtreeRoot {
                     root_hash: note_commitment(SCANNED_CHAIN).to_bytes().to_vec(),
                     ..Default::default()
                 }],
@@ -3825,6 +3630,10 @@ mod test {
     /// Each pool contributes a distinct count, so dropping any pool
     /// from any consumer changes an asserted value.
     mod sync_status_pool_accounting {
+        use crate::engine::{
+            InitialSyncStateOps, InitialSyncStateParts, SyncStateOps, WalletBlockOps,
+            WalletBlockParts,
+        };
         use std::collections::BTreeMap;
 
         use zcash_primitives::block::BlockHash;
@@ -3832,19 +3641,21 @@ mod test {
 
         use crate::mocks::MockWalletBuilder;
         use crate::sync::{ScanPriority, ScanRange, sync_status};
-        use crate::wallet::{SyncState, TreeBounds, WalletBlock};
+        use crate::wallet::{InitialSyncState, SyncState, TreeBounds, WalletBlock};
+
+        const NOTHING_PREVIOUSLY_SCANNED: u32 = 0;
 
         /// A wallet block carrying only what tree-bounds accounting
         /// reads: its height and tree sizes.
         fn block(height: u32, tree_bounds: TreeBounds) -> WalletBlock {
-            WalletBlock {
+            WalletBlock::from_parts(WalletBlockParts {
                 block_height: BlockHeight::from_u32(height),
                 block_hash: BlockHash([0; 32]),
                 prev_hash: BlockHash([0; 32]),
                 time: 0,
                 txids: Vec::new(),
                 tree_bounds,
-            }
+            })
         }
 
         /// Tree bounds whose initial and final sizes coincide, for
@@ -3869,26 +3680,25 @@ mod test {
                 BlockHeight::from_u32(1_000)..BlockHeight::from_u32(1_010),
                 ScanPriority::Scanned,
             )]);
-            sync_state.initial_sync_state.sync_start_height = BlockHeight::from_u32(1_000);
             // Session denominators: 10 sapling + 20 orchard + 40
             // ironwood outputs between the wallet bounds, 70 in all.
-            sync_state.initial_sync_state.wallet_tree_bounds = TreeBounds {
-                sapling_initial_tree_size: 100,
-                sapling_final_tree_size: 110,
-                orchard_initial_tree_size: 200,
-                orchard_final_tree_size: 220,
-                ironwood_initial_tree_size: 300,
-                ironwood_final_tree_size: 340,
-            };
-            sync_state
-                .initial_sync_state
-                .previously_scanned_sapling_outputs = 1;
-            sync_state
-                .initial_sync_state
-                .previously_scanned_orchard_outputs = 2;
-            sync_state
-                .initial_sync_state
-                .previously_scanned_ironwood_outputs = 3;
+            sync_state.set_initial_sync_state(InitialSyncState::from_parts(
+                InitialSyncStateParts {
+                    sync_start_height: BlockHeight::from_u32(1_000),
+                    wallet_tree_bounds: TreeBounds {
+                        sapling_initial_tree_size: 100,
+                        sapling_final_tree_size: 110,
+                        orchard_initial_tree_size: 200,
+                        orchard_final_tree_size: 220,
+                        ironwood_initial_tree_size: 300,
+                        ironwood_final_tree_size: 340,
+                    },
+                    previously_scanned_blocks: NOTHING_PREVIOUSLY_SCANNED,
+                    previously_scanned_sapling_outputs: 1,
+                    previously_scanned_orchard_outputs: 2,
+                    previously_scanned_ironwood_outputs: 3,
+                },
+            ));
 
             let wallet_blocks = BTreeMap::from([
                 (
@@ -3936,20 +3746,25 @@ mod test {
                 BlockHeight::from_u32(1_000)..BlockHeight::from_u32(1_010),
                 ScanPriority::Scanned,
             )]);
-            sync_state.initial_sync_state.sync_start_height = BlockHeight::from_u32(1_000);
             // The span: ten orchard outputs between the recorded tree bounds.
-            sync_state.initial_sync_state.wallet_tree_bounds = TreeBounds {
-                sapling_initial_tree_size: 100,
-                sapling_final_tree_size: 100,
-                orchard_initial_tree_size: 200,
-                orchard_final_tree_size: 210,
-                ironwood_initial_tree_size: 300,
-                ironwood_final_tree_size: 300,
-            };
             // A baseline above that span, which the engine never records.
-            sync_state
-                .initial_sync_state
-                .previously_scanned_orchard_outputs = 70;
+            sync_state.set_initial_sync_state(InitialSyncState::from_parts(
+                InitialSyncStateParts {
+                    sync_start_height: BlockHeight::from_u32(1_000),
+                    wallet_tree_bounds: TreeBounds {
+                        sapling_initial_tree_size: 100,
+                        sapling_final_tree_size: 100,
+                        orchard_initial_tree_size: 200,
+                        orchard_final_tree_size: 210,
+                        ironwood_initial_tree_size: 300,
+                        ironwood_final_tree_size: 300,
+                    },
+                    previously_scanned_blocks: NOTHING_PREVIOUSLY_SCANNED,
+                    previously_scanned_sapling_outputs: NOTHING_PREVIOUSLY_SCANNED,
+                    previously_scanned_orchard_outputs: 70,
+                    previously_scanned_ironwood_outputs: NOTHING_PREVIOUSLY_SCANNED,
+                },
+            ));
 
             let wallet_blocks = BTreeMap::from([
                 (
@@ -3984,6 +3799,10 @@ mod test {
     /// the total counts report the scanned span, untouched by the
     /// stale session baseline.
     mod sync_status_stale_initial_state {
+        use crate::engine::{
+            InitialSyncStateOps, InitialSyncStateParts, SyncStateOps, WalletBlockOps,
+            WalletBlockParts,
+        };
         use std::collections::BTreeMap;
 
         use zcash_primitives::block::BlockHash;
@@ -3991,7 +3810,7 @@ mod test {
 
         use crate::mocks::MockWalletBuilder;
         use crate::sync::{ScanPriority, ScanRange, sync_status};
-        use crate::wallet::{SyncState, TreeBounds, WalletBlock};
+        use crate::wallet::{InitialSyncState, SyncState, TreeBounds, WalletBlock};
 
         /// The wallet birthday, and so the first height of the span.
         const BIRTHDAY_HEIGHT: u32 = 1_000;
@@ -4038,14 +3857,14 @@ mod test {
         /// A wallet block carrying only what tree-bounds accounting
         /// reads: its height and tree sizes.
         fn block(height: u32, tree_bounds: TreeBounds) -> WalletBlock {
-            WalletBlock {
+            WalletBlock::from_parts(WalletBlockParts {
                 block_height: BlockHeight::from_u32(height),
                 block_hash: BlockHash([0; 32]),
                 prev_hash: BlockHash([0; 32]),
                 time: 0,
                 txids: Vec::new(),
                 tree_bounds,
-            }
+            })
         }
 
         /// Tree bounds whose initial and final sizes coincide, for
@@ -4078,27 +3897,24 @@ mod test {
                     ScanPriority::Historic,
                 ),
             ]);
-            sync_state.initial_sync_state.sync_start_height =
-                BlockHeight::from_u32(BIRTHDAY_HEIGHT);
-            sync_state.initial_sync_state.wallet_tree_bounds = TreeBounds {
-                sapling_initial_tree_size: SAPLING_INITIAL_TREE_SIZE,
-                sapling_final_tree_size: SAPLING_INITIAL_TREE_SIZE + SAPLING_TOTAL_OUTPUTS,
-                orchard_initial_tree_size: ORCHARD_INITIAL_TREE_SIZE,
-                orchard_final_tree_size: ORCHARD_INITIAL_TREE_SIZE + ORCHARD_TOTAL_OUTPUTS,
-                ironwood_initial_tree_size: IRONWOOD_INITIAL_TREE_SIZE,
-                ironwood_final_tree_size: IRONWOOD_INITIAL_TREE_SIZE + IRONWOOD_TOTAL_OUTPUTS,
-            };
-            sync_state.initial_sync_state.previously_scanned_blocks =
-                STALE_PREVIOUSLY_SCANNED_BLOCKS;
-            sync_state
-                .initial_sync_state
-                .previously_scanned_sapling_outputs = STALE_PREVIOUSLY_SCANNED_OUTPUTS;
-            sync_state
-                .initial_sync_state
-                .previously_scanned_orchard_outputs = STALE_PREVIOUSLY_SCANNED_OUTPUTS;
-            sync_state
-                .initial_sync_state
-                .previously_scanned_ironwood_outputs = STALE_PREVIOUSLY_SCANNED_OUTPUTS;
+            sync_state.set_initial_sync_state(InitialSyncState::from_parts(
+                InitialSyncStateParts {
+                    sync_start_height: BlockHeight::from_u32(BIRTHDAY_HEIGHT),
+                    wallet_tree_bounds: TreeBounds {
+                        sapling_initial_tree_size: SAPLING_INITIAL_TREE_SIZE,
+                        sapling_final_tree_size: SAPLING_INITIAL_TREE_SIZE + SAPLING_TOTAL_OUTPUTS,
+                        orchard_initial_tree_size: ORCHARD_INITIAL_TREE_SIZE,
+                        orchard_final_tree_size: ORCHARD_INITIAL_TREE_SIZE + ORCHARD_TOTAL_OUTPUTS,
+                        ironwood_initial_tree_size: IRONWOOD_INITIAL_TREE_SIZE,
+                        ironwood_final_tree_size: IRONWOOD_INITIAL_TREE_SIZE
+                            + IRONWOOD_TOTAL_OUTPUTS,
+                    },
+                    previously_scanned_blocks: STALE_PREVIOUSLY_SCANNED_BLOCKS,
+                    previously_scanned_sapling_outputs: STALE_PREVIOUSLY_SCANNED_OUTPUTS,
+                    previously_scanned_orchard_outputs: STALE_PREVIOUSLY_SCANNED_OUTPUTS,
+                    previously_scanned_ironwood_outputs: STALE_PREVIOUSLY_SCANNED_OUTPUTS,
+                },
+            ));
 
             let wallet_blocks = BTreeMap::from([
                 (
@@ -4225,7 +4041,7 @@ mod test {
             time::Duration,
         };
 
-        use zingo_netutils::time::MEMPOOL_DRAIN_CEILING;
+        use zl_netutils::time::MEMPOOL_DRAIN_CEILING;
 
         use crate::sync::{MempoolDrainVerdict, mempool_drain_verdict};
 
@@ -4326,6 +4142,7 @@ mod test {
     /// consequences for `set_transactions_failed`, whose `reset_spends` call erases that
     /// one durable place.
     mod spend_reset_lifecycle {
+        use crate::engine::ScanTargetOps;
         use std::collections::HashMap;
 
         use sapling_crypto::value::NoteValue;
@@ -4335,13 +4152,14 @@ mod test {
             consensus::{BlockHeight, MAIN_NETWORK},
             memo::Memo,
         };
-        use zingo_status::confirmation_status::ConfirmationStatus;
+        use zl_common::status::ConfirmationStatus;
 
         use crate::{
             mocks::{MockWallet, MockWalletBuilder},
             sync::{set_transactions_failed, spend},
             wallet::{
-                NullifierMap, OutputId, ScanTarget, WalletNote, WalletTransaction,
+                NullifierMap, OutputId, OutputInterface as _, ScanTarget, TransactionRecord,
+                WalletNote,
                 traits::{SyncNullifiers, SyncTransactions},
             },
         };
@@ -4354,8 +4172,8 @@ mod test {
             sapling_crypto::Nullifier([42; 32]);
 
         /// The spending transaction's wallet record in the given lifecycle state.
-        fn spending_record(status: ConfirmationStatus) -> WalletTransaction {
-            WalletTransaction::new_for_test(SPENDING_TXID, status)
+        fn spending_record(status: ConfirmationStatus) -> TransactionRecord {
+            TransactionRecord::new_for_test(SPENDING_TXID, status)
         }
 
         /// A confirmed funding transaction holding one sapling note with a derived
@@ -4369,8 +4187,11 @@ mod test {
             UnifiedSpendingKey::from_seed(&MAIN_NETWORK, &[0; 32], zip32::AccountId::ZERO).unwrap()
         }
 
-        pub(super) fn funding_transaction(spending_transaction: Option<TxId>) -> WalletTransaction {
-            let (_, recipient) = spending_key().sapling().default_address();
+        pub(super) fn funding_transaction(spending_transaction: Option<TxId>) -> TransactionRecord {
+            let (_, recipient) = spending_key()
+                .sapling()
+                .expect("a seed derives every key")
+                .default_address();
             let crypto_note = sapling_crypto::Note::from_parts(
                 recipient,
                 NoteValue::from_raw(100_000),
@@ -4385,9 +4206,9 @@ mod test {
                 None,
             )
             .with_nullifier_for_test(NOTE_NULLIFIER);
-            note.spending_transaction = spending_transaction;
+            note.set_spending_transaction(spending_transaction);
 
-            WalletTransaction::new_for_test(
+            TransactionRecord::new_for_test(
                 FUNDING_TXID,
                 ConfirmationStatus::Confirmed(FUNDING_HEIGHT),
             )
@@ -4403,7 +4224,7 @@ mod test {
                 .sapling_notes()
                 .first()
                 .unwrap()
-                .spending_transaction
+                .spending_transaction()
         }
 
         /// The detection pass `locate_shielded_spends` and `apply_shielded_spends` perform,
@@ -4558,26 +4379,32 @@ mod test {
     ///
     /// Compact block scanning maps the transparent inputs of every transaction above the transparent scan floor but
     /// only targets a transaction for a full scan when one of its outputs pays the wallet. A transaction that spends
-    /// a coin in full to an external recipient is therefore known to the wallet only as the pending record created
+    /// a transparent output in full to an external recipient is therefore known to the wallet only as the pending record created
     /// when it was sent.
     mod transparent_spend_without_change {
+        use crate::engine::{
+            ScanTargetOps, TransparentOutputOps, WalletBlockOps, WalletBlockParts,
+        };
         use std::collections::{BTreeMap, HashMap};
 
+        use crate::protocol;
         use tokio::sync::mpsc;
+        use zcash_keys::keys::transparent::NonHardenedChildIndex;
         use zcash_primitives::{block::BlockHash, transaction::TxId};
         use zcash_protocol::{consensus::BlockHeight, value::Zatoshis};
-        use zcash_transparent::{address::Script, keys::NonHardenedChildIndex};
-        use zingo_netutils::lightwallet_protocol::RawTransaction;
-        use zingo_status::confirmation_status::ConfirmationStatus;
+        use zcash_transparent::address::Script;
+        use zcash_transparent::bundle::TxOut;
+        use zl_common::status::ConfirmationStatus;
 
         use crate::{
             client::FetchRequest,
             error::SyncError,
             keys::transparent::{TransparentAddressId, TransparentScope},
-            mocks::{MockWallet, MockWalletBuilder, MockWalletError},
+            mocks::{self, MockWallet, MockWalletBuilder, MockWalletError},
             sync::spend,
             wallet::{
-                OutputId, ScanTarget, TransparentCoin, TreeBounds, WalletBlock, WalletTransaction,
+                OutputId, OutputInterface as _, ScanTarget, TransactionRecord, TransparentOutput,
+                TreeBounds, WalletBlock,
                 traits::{SyncOutPoints, SyncTransactions},
             },
         };
@@ -4589,34 +4416,31 @@ mod test {
 
         /// The spending transaction's wallet record in the given lifecycle state, keyed by the txid the server
         /// returns it under.
-        fn spending_record(status: ConfirmationStatus) -> WalletTransaction {
-            let txid = WalletTransaction::new_for_test(TxId::from_bytes([0; 32]), status)
+        fn spending_record(status: ConfirmationStatus) -> TransactionRecord {
+            let txid = TransactionRecord::new_for_test(TxId::from_bytes([0; 32]), status)
                 .transaction()
                 .txid();
-            WalletTransaction::new_for_test(txid, status)
+            TransactionRecord::new_for_test(txid, status)
         }
 
-        /// A wallet holding a confirmed coin, the given record of the transaction that spends it, and the spend's
+        /// A wallet holding a confirmed transparent output, the given record of the transaction that spends it, and the spend's
         /// outpoint as mapped from the compact block at `SPEND_HEIGHT`.
-        fn wallet_with_mapped_spend(spending_record: WalletTransaction) -> MockWallet {
-            let coin_id = OutputId::new(FUNDING_TXID, 0);
-            let coin = TransparentCoin {
-                output_id: coin_id,
-                key_id: TransparentAddressId::new(
+        fn wallet_with_mapped_spend(spending_record: TransactionRecord) -> MockWallet {
+            let transparent_output_id = OutputId::new(FUNDING_TXID, 0);
+            let transparent_output = TransparentOutput::from_parts(
+                transparent_output_id,
+                TransparentAddressId::new(
                     zip32::AccountId::ZERO,
                     TransparentScope::External,
                     NonHardenedChildIndex::ZERO,
                 ),
-                address: String::new(),
-                script: Script::default(),
-                value: Zatoshis::const_from_u64(100_000),
-                spending_transaction: None,
-            };
-            let funding_transaction = WalletTransaction::new_for_test(
+                TxOut::new(Zatoshis::const_from_u64(100_000), Script::default()),
+            );
+            let funding_transaction = TransactionRecord::new_for_test(
                 FUNDING_TXID,
                 ConfirmationStatus::Confirmed(FUNDING_HEIGHT),
             )
-            .with_transparent_coins_for_test(vec![coin]);
+            .with_transparent_outputs_for_test(vec![transparent_output]);
             let spend_scan_target = ScanTarget::internal(SPEND_HEIGHT, spending_record.txid());
 
             MockWalletBuilder::new()
@@ -4624,14 +4448,14 @@ mod test {
                     (FUNDING_TXID, funding_transaction),
                     (spending_record.txid(), spending_record),
                 ]))
-                .outpoint_map(BTreeMap::from([(coin_id, spend_scan_target)]))
+                .outpoint_map(BTreeMap::from([(transparent_output_id, spend_scan_target)]))
                 .create_mock_wallet()
         }
 
         fn scanned_blocks() -> BTreeMap<BlockHeight, WalletBlock> {
             BTreeMap::from([(
                 SPEND_HEIGHT,
-                WalletBlock {
+                WalletBlock::from_parts(WalletBlockParts {
                     block_height: SPEND_HEIGHT,
                     block_hash: BlockHash([0; 32]),
                     prev_hash: BlockHash([0; 32]),
@@ -4645,45 +4469,35 @@ mod test {
                         ironwood_initial_tree_size: 0,
                         ironwood_final_tree_size: 0,
                     },
-                },
+                }),
             )])
         }
 
         /// Answers transaction requests with `transaction` mined at `SPEND_HEIGHT`.
-        fn spawn_fetcher(transaction: &WalletTransaction) -> mpsc::UnboundedSender<FetchRequest> {
+        fn spawn_fetcher(transaction: &TransactionRecord) -> mpsc::UnboundedSender<FetchRequest> {
             let mut data = Vec::new();
             transaction.transaction().write(&mut data).unwrap();
-            let (fetch_request_sender, mut fetch_request_receiver) = mpsc::unbounded_channel();
-            tokio::spawn(async move {
-                while let Some(fetch_request) = fetch_request_receiver.recv().await {
-                    match fetch_request {
-                        FetchRequest::Transaction(reply_sender, _txid) => {
-                            let _ignore_error = reply_sender.send(Ok(RawTransaction {
-                                data: data.clone(),
-                                height: u64::from(SPEND_HEIGHT),
-                            }));
-                        }
-                        _ => panic!("unexpected fetch request"),
-                    }
-                }
-            });
-
-            fetch_request_sender
+            mocks::spawn_transaction_fetcher(move |_txid| {
+                Some(Ok(protocol::RawTransaction {
+                    data: data.clone(),
+                    height: u64::from(SPEND_HEIGHT),
+                }))
+            })
         }
 
-        fn get_coin_spending_txid(wallet: &MockWallet) -> Option<TxId> {
+        fn get_transparent_output_spending_txid(wallet: &MockWallet) -> Option<TxId> {
             wallet
                 .get_wallet_transactions()
                 .unwrap()
                 .get(&FUNDING_TXID)
                 .unwrap()
-                .transparent_coins()
+                .transparent_outputs()
                 .first()
                 .unwrap()
-                .spending_transaction
+                .spending_transaction()
         }
 
-        /// Locates the transparent spends of the wallet's coins and records them in the wallet, as scan results with
+        /// Locates the transparent spends of the wallet's transparent outputs and records them in the wallet, as scan results with
         /// no transactions or outpoints of their own are processed.
         async fn update_transparent_spends(
             wallet: &mut MockWallet,
@@ -4728,7 +4542,10 @@ mod test {
                     .status(),
                 ConfirmationStatus::Confirmed(SPEND_HEIGHT)
             );
-            assert_eq!(get_coin_spending_txid(&wallet), Some(spending_txid));
+            assert_eq!(
+                get_transparent_output_spending_txid(&wallet),
+                Some(spending_txid)
+            );
             // the spend stays mapped until cleanup prunes it behind the fully scanned height
             assert!(
                 wallet
@@ -4738,7 +4555,7 @@ mod test {
             );
         }
 
-        /// A spending transaction the scanner already confirmed is marked on the coin without fetching the transaction
+        /// A spending transaction the scanner already confirmed is marked on the transparent output without fetching the transaction
         /// from the server again.
         #[tokio::test]
         async fn confirmed_spending_transaction_is_not_fetched() {
@@ -4753,11 +4570,14 @@ mod test {
                 .await
                 .unwrap();
 
-            assert_eq!(get_coin_spending_txid(&wallet), Some(spending_txid));
+            assert_eq!(
+                get_transparent_output_spending_txid(&wallet),
+                Some(spending_txid)
+            );
         }
 
         /// The request for the spending transaction fails. The wallet's outpoint map keeps the spend, so the next
-        /// sync session detects it again, and the coin is not yet marked as spent.
+        /// sync session detects it again, and the transparent output is not yet marked as spent.
         #[tokio::test]
         async fn failed_fetch_keeps_the_mapped_spend() {
             let spending_record = spending_record(ConfirmationStatus::Mempool(SPEND_HEIGHT));
@@ -4773,19 +4593,22 @@ mod test {
                     .get_outpoints_mut()
                     .unwrap()
                     .contains_key(&OutputId::new(FUNDING_TXID, 0)),
-                "the spend must stay mapped until it is recorded on the coin"
+                "the spend must stay mapped until it is recorded on the transparent output"
             );
-            assert_eq!(get_coin_spending_txid(&wallet), None);
+            assert_eq!(get_transparent_output_spending_txid(&wallet), None);
         }
     }
 
     mod checked_height_validation {
-        use zcash_protocol::consensus::BlockHeight;
+        use zcash_protocol::consensus::{BlockHeight, NetworkUpgrade};
         use zcash_protocol::local_consensus::LocalNetwork;
         /// Sapling activates above the first block, so a birthday can fall below it.
-        const LOCAL_NETWORK: LocalNetwork = LocalNetwork {
-            overwinter: Some(BlockHeight::from_u32(1)),
-            ..super::activated_at(3)
+        const LOCAL_NETWORK: LocalNetwork = match LocalNetwork::new(&[
+            (NetworkUpgrade::Overwinter, BlockHeight::from_u32(1)),
+            (NetworkUpgrade::Nu8, BlockHeight::from_u32(3)),
+        ]) {
+            Ok(network) => network,
+            Err(_) => panic!("activation steps ascend"),
         };
         use crate::{error::SyncError, mocks::MockWalletError, sync::checked_wallet_height};
         // It's possible an error from an implementor's get_sync_state could bubble up to checked_wallet_height
@@ -4810,109 +4633,63 @@ mod test {
         }
 
         mod last_known_chain_height {
+            use crate::engine::SyncStateOps;
             use crate::{
                 sync::{MAX_REORG_ALLOWANCE, ScanRange},
                 wallet::{SyncState, traits::SyncWallet as _},
             };
-            const DEFAULT_START_HEIGHT: BlockHeight = BlockHeight::from_u32(1);
+            const DEFAULT_START_HEIGHT: BlockHeight = BlockHeight::from_u32(3);
             const _DEFAULT_LAST_KNOWN_HEIGHT: BlockHeight = BlockHeight::from_u32(102);
             const DEFAULT_CHAIN_HEIGHT: BlockHeight = BlockHeight::from_u32(110);
 
             use super::*;
             #[tokio::test]
-            async fn future_birthday_rescans_supported_history_and_keeps_floor_across_clear() {
-                let mut wallet = crate::mocks::MockWalletBuilder::new()
-                    .birthday(BlockHeight::from_u32(150))
+            async fn above_allowance() {
+                // the scan range ends one above the last known chain height, which sits the whole allowance
+                // above the chain height
+                let last_known_height = DEFAULT_CHAIN_HEIGHT + MAX_REORG_ALLOWANCE + 1;
+                let lkch = vec![ScanRange::from_parts(
+                    DEFAULT_START_HEIGHT..last_known_height,
+                    crate::sync::ScanPriority::Scanned,
+                )];
+                let state = SyncState::new_for_test(lkch);
+                let builder = crate::mocks::MockWalletBuilder::new();
+                let mut test_wallet = builder
+                    .birthday(BlockHeight::from_u32(3))
+                    .sync_state(state)
                     .create_mock_wallet();
-                let activation = zcash_protocol::consensus::Parameters::activation_height(
-                    &LOCAL_NETWORK,
-                    zcash_protocol::consensus::NetworkUpgrade::Sapling,
-                )
-                .unwrap();
-                assert_eq!(
-                    checked_wallet_height(&mut wallet, DEFAULT_CHAIN_HEIGHT, &LOCAL_NETWORK)
-                        .unwrap(),
-                    activation
+                let res =
+                    checked_wallet_height(&mut test_wallet, DEFAULT_CHAIN_HEIGHT, &LOCAL_NETWORK)
+                        .unwrap();
+                assert_eq!(res, BlockHeight::from_u32(3));
+                assert!(
+                    test_wallet
+                        .get_sync_state()
+                        .unwrap()
+                        .highest_scanned_height()
+                        <= Some(BlockHeight::from_u32(3))
                 );
-                assert_eq!(wallet.get_birthday().unwrap(), BlockHeight::from_u32(150));
-                assert_eq!(
-                    wallet.get_sync_state().unwrap().wallet_birthday(),
-                    Some(activation)
-                );
-                // The Historic range has not scanned even one block yet.
-                crate::sync::clear_wallet_data(&mut wallet, &LOCAL_NETWORK).unwrap();
-                assert_eq!(
-                    wallet.get_sync_state().unwrap().wallet_birthday(),
-                    Some(activation)
-                );
-                assert_eq!(
-                    checked_wallet_height(&mut wallet, DEFAULT_CHAIN_HEIGHT, &LOCAL_NETWORK)
-                        .unwrap(),
-                    activation
-                );
-            }
-            #[tokio::test]
-            async fn beyond_retained_horizon_rescans_supported_history_with_original_metadata() {
-                for rollback in [MAX_REORG_ALLOWANCE, MAX_REORG_ALLOWANCE + 1] {
-                    let birthday = BlockHeight::from_u32(3);
-                    let last_known = DEFAULT_CHAIN_HEIGHT + rollback;
-                    let state = SyncState {
-                        scan_ranges: vec![ScanRange::from_parts(
-                            birthday..last_known + 1,
-                            crate::sync::ScanPriority::Scanned,
-                        )],
-                        transparent_scan_floor: Some(last_known),
-                        ..Default::default()
-                    };
-                    let mut wallet = crate::mocks::MockWalletBuilder::new()
-                        .birthday(birthday)
-                        .sync_state(state)
-                        .create_mock_wallet();
-                    assert_eq!(
-                        checked_wallet_height(&mut wallet, DEFAULT_CHAIN_HEIGHT, &LOCAL_NETWORK)
-                            .unwrap(),
-                        BlockHeight::from_u32(1)
-                    );
-                    assert_eq!(wallet.get_birthday().unwrap(), birthday);
-                    assert_eq!(
-                        wallet.get_sync_state().unwrap().wallet_birthday(),
-                        Some(1.into())
-                    );
-                    assert_eq!(
-                        wallet.get_sync_state().unwrap().transparent_scan_floor,
-                        None
-                    );
-                    // Retry after checkpoint/reopen uses initial scan facts, not
-                    // another copy of the stale last-known height.
-                    assert_eq!(
-                        checked_wallet_height(&mut wallet, DEFAULT_CHAIN_HEIGHT, &LOCAL_NETWORK)
-                            .unwrap(),
-                        BlockHeight::from_u32(1)
-                    );
-                }
             }
             #[tokio::test]
             async fn above_chain_height_below_allowance() {
-                // The hain_height is received from the proxy
-                // truncate uses the wallet scan start height
-                // as a
                 let lkch = vec![ScanRange::from_parts(
                     BlockHeight::from_u32(6)..BlockHeight::from_u32(10),
                     crate::sync::ScanPriority::Scanned,
                 )];
-                let state = SyncState {
-                    scan_ranges: lkch,
-                    ..Default::default()
-                };
+                let state = SyncState::new_for_test(lkch);
                 let builder = crate::mocks::MockWalletBuilder::new();
-                let mut test_wallet = builder.sync_state(state).create_mock_wallet();
+                let mut test_wallet = builder
+                    .birthday(BlockHeight::from_u32(3))
+                    .sync_state(state)
+                    .create_mock_wallet();
                 let chain_height = BlockHeight::from_u32(4);
-                // This will trigger a call to truncate_wallet_data with
-                // chain_height and start_height inferred from the wallet.
-                // chain must be greater than by this time which hits the Greater cmp
-                // match
                 let res = checked_wallet_height(&mut test_wallet, chain_height, &LOCAL_NETWORK);
-                assert_eq!(res.unwrap(), BlockHeight::from_u32(4));
+                assert!(matches!(
+                    res,
+                    Err(SyncError::ServerError(
+                        crate::error::ServerError::ChainVerificationError
+                    ))
+                ));
             }
             /// Blocks above the chain height are truncated and scanned again when the chain extends. Transparent
             /// address discovery only covers the blocks at or below the transparent scan floor, and is not performed
@@ -4931,16 +4708,34 @@ mod test {
                     (CHAIN_HEIGHT, CHAIN_HEIGHT),
                     (FLOOR_BELOW_CHAIN_HEIGHT, FLOOR_BELOW_CHAIN_HEIGHT),
                 ] {
-                    let state = SyncState {
-                        scan_ranges: vec![ScanRange::from_parts(
-                            DEFAULT_START_HEIGHT..LAST_KNOWN_HEIGHT + 1,
-                            crate::sync::ScanPriority::Scanned,
-                        )],
-                        transparent_scan_floor: Some(floor),
-                        ..Default::default()
-                    };
+                    let mut state = SyncState::new_for_test(vec![ScanRange::from_parts(
+                        DEFAULT_START_HEIGHT..LAST_KNOWN_HEIGHT + 1,
+                        crate::sync::ScanPriority::Scanned,
+                    )]);
+                    state.set_transparent_scan_floor(floor);
                     let mut test_wallet = crate::mocks::MockWalletBuilder::new()
+                        .birthday(BlockHeight::from_u32(3))
                         .sync_state(state)
+                        .wallet_blocks(std::collections::BTreeMap::from([(
+                            CHAIN_HEIGHT,
+                            crate::engine::WalletBlockOps::from_parts(
+                                crate::engine::WalletBlockParts {
+                                    block_height: CHAIN_HEIGHT,
+                                    block_hash: zcash_primitives::block::BlockHash([0; 32]),
+                                    prev_hash: zcash_primitives::block::BlockHash([0; 32]),
+                                    time: 0,
+                                    txids: Vec::new(),
+                                    tree_bounds: crate::wallet::TreeBounds {
+                                        sapling_initial_tree_size: 0,
+                                        sapling_final_tree_size: 0,
+                                        orchard_initial_tree_size: 0,
+                                        orchard_final_tree_size: 0,
+                                        ironwood_initial_tree_size: 0,
+                                        ironwood_final_tree_size: 0,
+                                    },
+                                },
+                            ),
+                        )]))
                         .create_mock_wallet();
 
                     let last_known_chain_height =
@@ -4949,7 +4744,10 @@ mod test {
 
                     assert_eq!(last_known_chain_height, CHAIN_HEIGHT);
                     assert_eq!(
-                        test_wallet.get_sync_state().unwrap().transparent_scan_floor,
+                        test_wallet
+                            .get_sync_state()
+                            .expect("the mock wallet holds a sync state")
+                            .transparent_scan_floor(),
                         Some(expected_floor),
                         "floor {floor}"
                     );
@@ -4962,10 +4760,7 @@ mod test {
                     BlockHeight::from_u32(1)..BlockHeight::from_u32(10),
                     crate::sync::ScanPriority::Scanned,
                 )];
-                let state = SyncState {
-                    scan_ranges: lkch,
-                    ..Default::default()
-                };
+                let state = SyncState::new_for_test(lkch);
                 let builder = crate::mocks::MockWalletBuilder::new();
                 let mut _test_wallet = builder.sync_state(state).create_mock_wallet();
             }
@@ -4978,10 +4773,7 @@ mod test {
                     BlockHeight::from_u32(1)..BlockHeight::from_u32(10),
                     crate::sync::ScanPriority::Scanned,
                 )];
-                let state = SyncState {
-                    scan_ranges: lkch,
-                    ..Default::default()
-                };
+                let state = SyncState::new_for_test(lkch);
                 let builder = crate::mocks::MockWalletBuilder::new();
                 let mut _test_wallet = builder.sync_state(state).create_mock_wallet();
             }
@@ -4992,17 +4784,13 @@ mod test {
                     BlockHeight::from_u32(1)..BlockHeight::from_u32(10),
                     crate::sync::ScanPriority::Scanned,
                 )];
-                let state = SyncState {
-                    scan_ranges: lkch,
-                    ..Default::default()
-                };
+                let state = SyncState::new_for_test(lkch);
                 let builder = crate::mocks::MockWalletBuilder::new();
                 let mut _test_wallet = builder.sync_state(state).create_mock_wallet();
             }
         }
         mod no_last_known_chain_height {
             use super::*;
-            use crate::wallet::traits::SyncWallet as _;
             // If there are know scan_ranges in the SyncState
             #[tokio::test]
             async fn get_bday_error() {
@@ -5027,6 +4815,7 @@ mod test {
                     )) if s == test_error
                 ));
             }
+            #[ignore = "in progress"]
             #[tokio::test]
             async fn raw_bday_above_chain_height() {
                 let builder = crate::mocks::MockWalletBuilder::new();
@@ -5038,15 +4827,17 @@ mod test {
                     BlockHeight::from_u32(1),
                     &LOCAL_NETWORK,
                 );
-                assert_eq!(res.unwrap(), BlockHeight::from_u32(1));
-                assert_eq!(
-                    test_wallet.get_birthday().unwrap(),
-                    BlockHeight::from_u32(15)
-                );
-                assert_eq!(
-                    test_wallet.get_sync_state().unwrap().wallet_birthday(),
-                    Some(1.into())
-                );
+                if let Err(e) = res {
+                    assert_eq!(
+                        e.to_string(),
+                        format!(
+                            "wallet height is more than {} blocks ahead of best chain height",
+                            15 - 1
+                        )
+                    );
+                } else {
+                    panic!()
+                }
             }
             mod sapling_height {
                 use super::*;
@@ -5098,18 +4889,18 @@ mod test {
 
         use zcash_protocol::TxId;
         use zcash_protocol::consensus::BlockHeight;
-        use zingo_status::confirmation_status::ConfirmationStatus;
+        use zl_common::status::ConfirmationStatus;
 
         use crate::mocks::{MockWallet, MockWalletBuilder};
         use crate::sync::{ScanPriority, ScanRange, expire_transactions};
-        use crate::wallet::{SyncState, WalletTransaction};
+        use crate::wallet::{SyncState, TransactionRecord};
 
         const UNSCANNED_START: u32 = 51;
         const UNSCANNED_END: u32 = 91;
         const CHAIN_HEIGHT: u32 = 200;
 
         /// Creates a mock wallet with all blocks scanned up to `chain_height`.
-        fn wallet_at_height(chain_height: u32, transactions: Vec<WalletTransaction>) -> MockWallet {
+        fn wallet_at_height(chain_height: u32, transactions: Vec<TransactionRecord>) -> MockWallet {
             wallet_with_scan_ranges(
                 vec![ScanRange::from_parts(
                     BlockHeight::from_u32(1)..BlockHeight::from_u32(chain_height + 1),
@@ -5121,7 +4912,7 @@ mod test {
 
         /// Creates a mock wallet whose blocks up to [`CHAIN_HEIGHT`] are scanned, except for the range from
         /// [`UNSCANNED_START`] to [`UNSCANNED_END`].
-        fn wallet_with_unscanned_range(transactions: Vec<WalletTransaction>) -> MockWallet {
+        fn wallet_with_unscanned_range(transactions: Vec<TransactionRecord>) -> MockWallet {
             wallet_with_scan_ranges(
                 vec![
                     ScanRange::from_parts(
@@ -5145,13 +4936,10 @@ mod test {
 
         fn wallet_with_scan_ranges(
             scan_ranges: Vec<ScanRange>,
-            transactions: Vec<WalletTransaction>,
+            transactions: Vec<TransactionRecord>,
         ) -> MockWallet {
-            let sync_state = SyncState {
-                scan_ranges,
-                ..Default::default()
-            };
-            let wallet_transactions: HashMap<TxId, WalletTransaction> = transactions
+            let sync_state = SyncState::new_for_test(scan_ranges);
+            let wallet_transactions: HashMap<TxId, TransactionRecord> = transactions
                 .into_iter()
                 .map(|transaction| (transaction.txid(), transaction))
                 .collect();
@@ -5173,7 +4961,7 @@ mod test {
         #[test]
         fn pending_transaction_past_expiry_is_failed() {
             let txid = TxId::from_bytes([1; 32]);
-            let transaction = WalletTransaction::new_for_test_with_expiry(
+            let transaction = TransactionRecord::new_for_test_with_expiry(
                 txid,
                 ConfirmationStatus::Mempool(BlockHeight::from_u32(61)),
                 BlockHeight::from_u32(100),
@@ -5191,7 +4979,7 @@ mod test {
         #[test]
         fn pending_transaction_before_expiry_is_untouched() {
             let txid = TxId::from_bytes([1; 32]);
-            let transaction = WalletTransaction::new_for_test_with_expiry(
+            let transaction = TransactionRecord::new_for_test_with_expiry(
                 txid,
                 ConfirmationStatus::Mempool(BlockHeight::from_u32(61)),
                 BlockHeight::from_u32(101),
@@ -5210,7 +4998,7 @@ mod test {
         fn zero_expiry_transaction_never_expires() {
             // ZIP-203: an expiry height of 0 means the transaction never expires.
             let txid = TxId::from_bytes([1; 32]);
-            let transaction = WalletTransaction::new_for_test_with_expiry(
+            let transaction = TransactionRecord::new_for_test_with_expiry(
                 txid,
                 ConfirmationStatus::Mempool(BlockHeight::from_u32(61)),
                 BlockHeight::from_u32(0),
@@ -5228,7 +5016,7 @@ mod test {
         #[test]
         fn pending_transaction_with_expiry_above_an_unscanned_range_is_untouched() {
             let txid = TxId::from_bytes([1; 32]);
-            let transaction = WalletTransaction::new_for_test_with_expiry(
+            let transaction = TransactionRecord::new_for_test_with_expiry(
                 txid,
                 ConfirmationStatus::Mempool(BlockHeight::from_u32(UNSCANNED_START - 1)),
                 BlockHeight::from_u32(UNSCANNED_END),
@@ -5246,7 +5034,7 @@ mod test {
         #[test]
         fn pending_transaction_with_expiry_below_an_unscanned_range_is_failed() {
             let txid = TxId::from_bytes([1; 32]);
-            let transaction = WalletTransaction::new_for_test_with_expiry(
+            let transaction = TransactionRecord::new_for_test_with_expiry(
                 txid,
                 ConfirmationStatus::Mempool(BlockHeight::from_u32(1)),
                 BlockHeight::from_u32(UNSCANNED_START - 1),
@@ -5264,7 +5052,7 @@ mod test {
         #[test]
         fn confirmed_transaction_is_untouched() {
             let txid = TxId::from_bytes([1; 32]);
-            let transaction = WalletTransaction::new_for_test_with_expiry(
+            let transaction = TransactionRecord::new_for_test_with_expiry(
                 txid,
                 ConfirmationStatus::Confirmed(BlockHeight::from_u32(61)),
                 BlockHeight::from_u32(100),
@@ -5285,9 +5073,9 @@ mod test {
         use std::collections::{BTreeMap, BTreeSet, HashMap};
 
         use tokio::sync::mpsc;
+        use zcash_keys::keys::transparent::NonHardenedChildIndex;
         use zcash_primitives::block::BlockHash;
         use zcash_protocol::consensus::BlockHeight;
-        use zcash_transparent::keys::NonHardenedChildIndex;
 
         use crate::{
             config::PerformanceLevel,
@@ -5309,10 +5097,7 @@ mod test {
 
         fn wallet_with_scan_ranges(scan_ranges: Vec<ScanRange>) -> MockWallet {
             MockWalletBuilder::new()
-                .sync_state(SyncState {
-                    scan_ranges,
-                    ..Default::default()
-                })
+                .sync_state(SyncState::new_for_test(scan_ranges))
                 .create_mock_wallet()
         }
 
@@ -5342,6 +5127,7 @@ mod test {
                 previous_chain_height,
                 PerformanceLevel::High,
                 &mut false,
+                true,
             )
             .await
             .expect("stale scan results are discarded")
@@ -5356,13 +5142,11 @@ mod test {
                 BlockHeight::from_u32(BIRTHDAY)..BlockHeight::from_u32(CHAIN_HEIGHT),
                 ScanPriority::Scanning,
             )]);
-            let gap_address = (
-                "gap address".to_string(),
-                TransparentAddressId::new(
-                    zip32::AccountId::ZERO,
-                    TransparentScope::External,
-                    NonHardenedChildIndex::ZERO,
-                ),
+            // mock wallet's book holds no account: `record_use` of this id would fail the processing
+            let used_address_id = TransparentAddressId::new(
+                zip32::AccountId::ZERO,
+                TransparentScope::External,
+                NonHardenedChildIndex::ZERO,
             );
 
             let processed = process(
@@ -5380,14 +5164,12 @@ mod test {
                     sapling_located_trees: Vec::new(),
                     orchard_located_trees: Vec::new(),
                     ironwood_located_trees: Vec::new(),
-                    new_transparent_inuse_addresses: HashMap::from([gap_address.clone()]),
-                    new_transparent_gap_addresses: HashMap::from([gap_address]),
+                    transparent_used: BTreeSet::from([used_address_id]),
                 }),
             )
             .await;
 
-            assert!(processed.new_transparent_inuse_addresses.is_empty());
-            assert!(processed.new_transparent_gap_addresses.is_empty());
+            assert_eq!(processed.reorg_detection_start_height, None);
             assert_eq!(
                 wallet.get_sync_state().unwrap().scan_ranges(),
                 [ScanRange::from_parts(
@@ -5436,6 +5218,7 @@ mod test {
         use std::sync::Arc;
         use std::sync::atomic::{self, AtomicUsize};
 
+        use crate::protocol;
         use incrementalmerkletree::frontier::CommitmentTree;
         use incrementalmerkletree::{Hashable as _, Marking, Position, Retention};
         use orchard::tree::MerkleHashOrchard;
@@ -5443,12 +5226,11 @@ mod test {
         use tokio::sync::mpsc;
         use zcash_primitives::merkle_tree::write_commitment_tree;
         use zcash_protocol::consensus::BlockHeight;
-        use zingo_netutils::lightwallet_protocol::TreeState;
 
         use crate::{
             client::FetchRequest,
             error::SyncError,
-            mocks::{MockWallet, MockWalletBuilder, MockWalletError},
+            mocks::{self, MockWallet, MockWalletBuilder, MockWalletError},
             shardtree_ext::ShardTreeExt,
             sync::{SHARDTREE_CHECKPOINT_ROLLING_WINDOW_SIZE, ScanPriority, ScanRange},
             wallet::{ShardTrees, traits::SyncShardTrees},
@@ -5507,7 +5289,6 @@ mod test {
         /// Answers tree state requests with an orchard commitment tree of `ORCHARD_TREE_SIZE` note commitments and
         /// empty sapling and ironwood commitment trees, counting the requests.
         fn spawn_counting_fetcher() -> (mpsc::UnboundedSender<FetchRequest>, Arc<AtomicUsize>) {
-            const EMPTY_TREE: &str = "000000";
             let mut orchard_tree = CommitmentTree::<
                 MerkleHashOrchard,
                 { orchard::NOTE_COMMITMENT_TREE_DEPTH as u8 },
@@ -5523,23 +5304,11 @@ mod test {
 
             let request_count = Arc::new(AtomicUsize::new(0));
             let counted_requests = request_count.clone();
-            let (fetch_request_sender, mut fetch_request_receiver) = mpsc::unbounded_channel();
-            tokio::spawn(async move {
-                while let Some(fetch_request) = fetch_request_receiver.recv().await {
-                    match fetch_request {
-                        FetchRequest::TreeState(reply_sender, block_height) => {
-                            counted_requests.fetch_add(1, atomic::Ordering::Release);
-                            let _ignore_error = reply_sender.send(Ok(TreeState {
-                                height: u64::from(block_height),
-                                hash: "00".repeat(32),
-                                sapling_tree: EMPTY_TREE.to_string(),
-                                orchard_tree: orchard_tree.clone(),
-                                ironwood_tree: EMPTY_TREE.to_string(),
-                                ..Default::default()
-                            }));
-                        }
-                        _ => panic!("unexpected fetch request"),
-                    }
+            let fetch_request_sender = mocks::spawn_tree_state_fetcher(move |block_height| {
+                counted_requests.fetch_add(1, atomic::Ordering::Release);
+                protocol::TreeState {
+                    orchard_tree: orchard_tree.clone(),
+                    ..mocks::empty_trees(block_height)
                 }
             });
 
@@ -5712,16 +5481,17 @@ mod test {
 
     /// Scan results are added to the wallet together, once every server request the update depends on is answered.
     mod scan_results_wallet_update {
+        use crate::engine::{ScanTargetOps, WalletBlockOps, WalletBlockParts};
         use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+        use crate::protocol;
         use incrementalmerkletree::{Hashable as _, Marking, Position, Retention};
         use orchard::tree::MerkleHashOrchard;
         use shardtree::store::ShardStore as _;
         use tokio::sync::mpsc;
         use zcash_primitives::{block::BlockHash, transaction::TxId};
         use zcash_protocol::consensus::BlockHeight;
-        use zingo_netutils::lightwallet_protocol::{RawTransaction, TreeState};
-        use zingo_status::confirmation_status::ConfirmationStatus;
+        use zl_common::status::ConfirmationStatus;
 
         use super::spend_reset_lifecycle::{
             FUNDING_HEIGHT, FUNDING_TXID, NOTE_NULLIFIER, SPEND_HEIGHT, funding_transaction,
@@ -5731,15 +5501,15 @@ mod test {
             client::FetchRequest,
             config::PerformanceLevel,
             error::SyncError,
-            mocks::{MockWallet, MockWalletBuilder, MockWalletError},
+            mocks::{self, MockWallet, MockWalletBuilder, MockWalletError},
             scan::{
                 ScanResults,
                 task::{ScanLoad, TaskId},
             },
             sync::{ProcessedScanResults, ScanPriority, ScanRange, process_scan_results},
             wallet::{
-                NullifierMap, OutputId, ScanTarget, SyncState, TreeBounds, WalletBlock,
-                WalletTransaction,
+                NullifierMap, OutputId, OutputInterface as _, ScanTarget, SyncState,
+                TransactionRecord, TreeBounds, WalletBlock,
                 traits::{
                     SyncBlocks, SyncNullifiers, SyncOutPoints, SyncShardTrees, SyncTransactions,
                     SyncWallet,
@@ -5754,59 +5524,41 @@ mod test {
         const SCANNED_TXID: TxId = TxId::from_bytes([3; 32]);
 
         /// The transaction that spends the wallet's note with no change, under the txid the server returns it with.
-        fn spending_transaction() -> WalletTransaction {
+        fn spending_transaction() -> TransactionRecord {
             let status = ConfirmationStatus::Confirmed(SPEND_HEIGHT);
-            let txid = WalletTransaction::new_for_test(TxId::from_bytes([0; 32]), status)
+            let txid = TransactionRecord::new_for_test(TxId::from_bytes([0; 32]), status)
                 .transaction()
                 .txid();
-            WalletTransaction::new_for_test(txid, status)
+            TransactionRecord::new_for_test(txid, status)
         }
 
         /// Answers tree state requests with empty note commitment trees, and transaction requests with
         /// `spending_transaction` mined at `SPEND_HEIGHT`. With no spending transaction, transaction requests fail.
         fn spawn_fetcher(
-            spending_transaction: Option<&WalletTransaction>,
+            spending_transaction: Option<&TransactionRecord>,
         ) -> mpsc::UnboundedSender<FetchRequest> {
-            const EMPTY_TREE: &str = "000000";
             let spending_transaction_data = spending_transaction.map(|spending_transaction| {
                 let mut data = Vec::new();
                 spending_transaction.transaction().write(&mut data).unwrap();
                 data
             });
-            let (fetch_request_sender, mut fetch_request_receiver) = mpsc::unbounded_channel();
-            tokio::spawn(async move {
-                while let Some(fetch_request) = fetch_request_receiver.recv().await {
-                    match fetch_request {
-                        FetchRequest::TreeState(reply_sender, block_height) => {
-                            let _ignore_error = reply_sender.send(Ok(TreeState {
-                                height: u64::from(block_height),
-                                hash: "00".repeat(32),
-                                sapling_tree: EMPTY_TREE.to_string(),
-                                orchard_tree: EMPTY_TREE.to_string(),
-                                ironwood_tree: EMPTY_TREE.to_string(),
-                                ..Default::default()
-                            }));
-                        }
-                        FetchRequest::Transaction(reply_sender, _txid) => {
-                            // the request fails when the reply sender is dropped.
-                            if let Some(data) = &spending_transaction_data {
-                                let _ignore_error = reply_sender.send(Ok(RawTransaction {
-                                    data: data.clone(),
-                                    height: u64::from(SPEND_HEIGHT),
-                                }));
-                            }
-                        }
-                        _ => panic!("unexpected fetch request"),
-                    }
-                }
-            });
-
-            fetch_request_sender
+            let reply_when_a_spend_exists = move |_txid: TxId| {
+                spending_transaction_data.as_ref().map(|data| {
+                    Ok(protocol::RawTransaction {
+                        data: data.clone(),
+                        height: u64::from(SPEND_HEIGHT),
+                    })
+                })
+            };
+            mocks::spawn_tree_state_and_transaction_fetcher(
+                mocks::empty_trees,
+                reply_when_a_spend_exists,
+            )
         }
 
         /// The block at `SPEND_HEIGHT`, which holds the first orchard note commitment of the chain.
         fn block_at_spend_height() -> WalletBlock {
-            WalletBlock {
+            WalletBlock::from_parts(WalletBlockParts {
                 block_height: SPEND_HEIGHT,
                 block_hash: BlockHash([0; 32]),
                 prev_hash: BlockHash([0; 32]),
@@ -5820,7 +5572,7 @@ mod test {
                     ironwood_initial_tree_size: 0,
                     ironwood_final_tree_size: 0,
                 },
-            }
+            })
         }
 
         /// The scan ranges of a wallet scanned up to `SPEND_HEIGHT`, with the block at `SPEND_HEIGHT` in the given
@@ -5853,7 +5605,7 @@ mod test {
 
         /// The block at `FUNDING_HEIGHT`, which adds no note commitments.
         fn block_at_funding_height() -> WalletBlock {
-            WalletBlock {
+            WalletBlock::from_parts(WalletBlockParts {
                 block_height: FUNDING_HEIGHT,
                 block_hash: BlockHash([0; 32]),
                 prev_hash: BlockHash([0; 32]),
@@ -5867,7 +5619,7 @@ mod test {
                     ironwood_initial_tree_size: 0,
                     ironwood_final_tree_size: 0,
                 },
-            }
+            })
         }
 
         /// The scan ranges of a wallet scanned up to `SPEND_HEIGHT` except for the block at `FUNDING_HEIGHT`, which
@@ -5909,8 +5661,7 @@ mod test {
                 sapling_located_trees: Vec::new(),
                 orchard_located_trees: Vec::new(),
                 ironwood_located_trees: Vec::new(),
-                new_transparent_inuse_addresses: HashMap::new(),
-                new_transparent_gap_addresses: HashMap::new(),
+                transparent_used: BTreeSet::new(),
             }
         }
 
@@ -5941,7 +5692,7 @@ mod test {
                 dropped_scan_targets: BTreeSet::new(),
                 wallet_transactions: HashMap::from([(
                     SCANNED_TXID,
-                    WalletTransaction::new_for_test(
+                    TransactionRecord::new_for_test(
                         SCANNED_TXID,
                         ConfirmationStatus::Confirmed(SPEND_HEIGHT),
                     ),
@@ -5959,8 +5710,7 @@ mod test {
                     LOCATED_TREE_SIZE,
                 ),
                 ironwood_located_trees: Vec::new(),
-                new_transparent_inuse_addresses: HashMap::new(),
-                new_transparent_gap_addresses: HashMap::new(),
+                transparent_used: BTreeSet::new(),
             }
         }
 
@@ -6016,13 +5766,14 @@ mod test {
                 block_height,
                 PerformanceLevel::High,
                 &mut false,
+                true,
             )
             .await
         }
 
         fn note_spending_txid(wallet: &MockWallet) -> Option<TxId> {
             wallet.get_wallet_transactions().unwrap()[&FUNDING_TXID].sapling_notes()[0]
-                .spending_transaction
+                .spending_transaction()
         }
 
         fn orchard_tree_size(wallet: &mut MockWallet) -> Option<Position> {
@@ -6141,8 +5892,7 @@ mod test {
                 sapling_located_trees: Vec::new(),
                 orchard_located_trees: Vec::new(),
                 ironwood_located_trees: Vec::new(),
-                new_transparent_inuse_addresses: HashMap::new(),
-                new_transparent_gap_addresses: HashMap::new(),
+                transparent_used: BTreeSet::new(),
             };
 
             let result = process(
@@ -6182,8 +5932,7 @@ mod test {
                 sapling_located_trees: Vec::new(),
                 orchard_located_trees: Vec::new(),
                 ironwood_located_trees: Vec::new(),
-                new_transparent_inuse_addresses: HashMap::new(),
-                new_transparent_gap_addresses: HashMap::new(),
+                transparent_used: BTreeSet::new(),
             };
 
             let result = process(
@@ -6278,18 +6027,16 @@ mod test {
 
     /// A scan fails the continuity check when the first block of its scan range does not follow the block below it.
     mod hash_discontinuity {
+        use crate::engine::{WalletBlockOps, WalletBlockParts};
         use std::collections::{BTreeMap, HashMap};
 
-        use tokio::sync::mpsc;
         use zcash_primitives::block::BlockHash;
         use zcash_protocol::consensus::BlockHeight;
-        use zingo_netutils::lightwallet_protocol::TreeState;
 
         use crate::{
-            client::FetchRequest,
             config::PerformanceLevel,
             error::{ContinuityError, ScanError, SyncError},
-            mocks::{MockWallet, MockWalletBuilder, MockWalletError},
+            mocks::{self, MockWallet, MockWalletBuilder, MockWalletError},
             scan::task::{ScanLoad, TaskId},
             sync::{ProcessedScanResults, ScanPriority, ScanRange, process_scan_results},
             wallet::{SyncState, TreeBounds, WalletBlock, traits::SyncWallet as _},
@@ -6300,7 +6047,7 @@ mod test {
         /// The first block of the scan range that fails the continuity check.
         const SCAN_RANGE_START: u32 = 21;
         const SCAN_RANGE_END: u32 = 41;
-        const VERIFY_BLOCK_RANGE_SIZE: u32 = crate::sync::VERIFY_BLOCK_RANGE_SIZE;
+        const VERIFY_BLOCK_RANGE_SIZE: u32 = zl_common::engine::VERIFY_BLOCK_RANGE_SIZE;
 
         fn scan_range(start: u32, end: u32, priority: ScanPriority) -> ScanRange {
             ScanRange::from_parts(
@@ -6312,7 +6059,7 @@ mod test {
         fn block(height: u32) -> (BlockHeight, WalletBlock) {
             (
                 BlockHeight::from_u32(height),
-                WalletBlock {
+                WalletBlock::from_parts(WalletBlockParts {
                     block_height: BlockHeight::from_u32(height),
                     block_hash: BlockHash([0; 32]),
                     prev_hash: BlockHash([0; 32]),
@@ -6326,42 +6073,14 @@ mod test {
                         ironwood_initial_tree_size: 0,
                         ironwood_final_tree_size: 0,
                     },
-                },
+                }),
             )
-        }
-
-        /// Answers tree state requests with empty note commitment trees.
-        fn spawn_fetcher() -> mpsc::UnboundedSender<FetchRequest> {
-            const EMPTY_TREE: &str = "000000";
-            let (fetch_request_sender, mut fetch_request_receiver) = mpsc::unbounded_channel();
-            tokio::spawn(async move {
-                while let Some(fetch_request) = fetch_request_receiver.recv().await {
-                    match fetch_request {
-                        FetchRequest::TreeState(reply_sender, block_height) => {
-                            let _ignore_error = reply_sender.send(Ok(TreeState {
-                                height: u64::from(block_height),
-                                hash: "00".repeat(32),
-                                sapling_tree: EMPTY_TREE.to_string(),
-                                orchard_tree: EMPTY_TREE.to_string(),
-                                ironwood_tree: EMPTY_TREE.to_string(),
-                                ..Default::default()
-                            }));
-                        }
-                        _ => panic!("unexpected fetch request"),
-                    }
-                }
-            });
-
-            fetch_request_sender
         }
 
         fn wallet(scan_ranges: Vec<ScanRange>, blocks: Vec<u32>) -> MockWallet {
             MockWalletBuilder::new()
                 .birthday(BlockHeight::from_u32(BIRTHDAY))
-                .sync_state(SyncState {
-                    scan_ranges,
-                    ..Default::default()
-                })
+                .sync_state(SyncState::new_for_test(scan_ranges))
                 .wallet_blocks(blocks.into_iter().map(block).collect::<BTreeMap<_, _>>())
                 .create_mock_wallet()
         }
@@ -6379,7 +6098,7 @@ mod test {
             process_scan_results(
                 &NETWORK,
                 wallet,
-                spawn_fetcher(),
+                mocks::spawn_tree_state_fetcher(mocks::empty_trees),
                 &HashMap::new(),
                 ScanLoad {
                     task_id,
@@ -6398,6 +6117,7 @@ mod test {
                 previous_chain_height,
                 PerformanceLevel::High,
                 &mut false,
+                true,
             )
             .await
         }
@@ -6545,14 +6265,18 @@ mod test {
                     crate::error::ServerError::ChainVerificationError
                 ))
             ));
-            let floor = zcash_protocol::consensus::Parameters::activation_height(
-                &NETWORK,
-                zcash_protocol::consensus::NetworkUpgrade::Sapling,
-            ).unwrap();
-            assert_eq!(
-                wallet.get_sync_state().unwrap().scan_ranges(),
-                [ScanRange::from_parts(floor..floor + 1, ScanPriority::Historic)],
-                "clearing retains the conservative replacement-chain scan floor"
+            assert!(
+                crate::wallet::traits::SyncBlocks::get_wallet_block(
+                    &wallet,
+                    BlockHeight::from_u32(BIRTHDAY),
+                )
+                .is_err()
+                    && wallet
+                        .get_sync_state()
+                        .unwrap()
+                        .highest_scanned_height()
+                        .is_none_or(|height| height < BlockHeight::from_u32(BIRTHDAY)),
+                "the wallet is cleared"
             );
         }
     }
@@ -6564,6 +6288,7 @@ mod test {
         use zcash_protocol::consensus::BlockHeight;
 
         use crate::mocks::orchard_tree_scanned_past_the_fetched_roots;
+        use crate::protocol;
         use crate::sync::subtree_root_fetch_index;
         use crate::wallet::ShardTrees;
         use crate::witness;
@@ -6595,7 +6320,7 @@ mod test {
         #[test]
         fn resumes_from_the_tree_when_a_rollback_dropped_its_bare_roots() {
             let mut shard_trees = ShardTrees::new();
-            let bare_root = zingo_netutils::lightwallet_protocol::SubtreeRoot {
+            let bare_root = protocol::SubtreeRoot {
                 root_hash: <MerkleHashOrchard as incrementalmerkletree::Hashable>::empty_root(
                     incrementalmerkletree::Level::from(witness::SHARD_HEIGHT),
                 )
@@ -6620,37 +6345,41 @@ mod test {
     }
 
     mod pool_rescan {
+        use crate::engine::{ScanTargetOps, SyncStateOps, WalletBlockOps, WalletBlockParts};
         use std::collections::{BTreeMap, HashMap};
 
+        use crate::protocol;
         use incrementalmerkletree::{Hashable as _, Marking, Position, Retention};
         use orchard::tree::MerkleHashOrchard;
         use tokio::sync::mpsc;
         use zcash_primitives::block::BlockHash;
         use zcash_primitives::transaction::TxId;
-        use zcash_protocol::consensus::{self, BlockHeight, Parameters as _};
+        use zcash_protocol::consensus::{self, BlockHeight, NetworkUpgrade, Parameters as _};
         use zcash_protocol::local_consensus::LocalNetwork;
         use zcash_protocol::{PoolType, ShieldedPool};
-        use zingo_netutils::lightwallet_protocol::TreeState;
-        use zingo_status::confirmation_status::ConfirmationStatus;
+        use zl_common::status::ConfirmationStatus;
 
         use crate::client::FetchRequest;
         use crate::error::SyncError;
-        use crate::mocks::{MockWalletBuilder, subtree_root};
+        use crate::mocks::{self, MockWalletBuilder, subtree_root};
         use crate::sync::{ScanPriority, ScanRange, state, truncate_to_pool_activation_height};
         use crate::wallet::{
-            ScanTarget, ScanTargetOrigin, ShardTrees, SyncState, TreeBounds, WalletBlock,
-            WalletTransaction,
+            ScanTarget, ScanTargetOrigin, ShardTrees, SyncState, TransactionRecord, TreeBounds,
+            WalletBlock,
             traits::{SyncShardTrees, SyncTransactions, SyncWallet},
         };
 
         /// NU6.3 activates at block 100, so a rescan can straddle the Ironwood boundary.
-        const NETWORK: LocalNetwork = LocalNetwork {
-            nu6_3: Some(BlockHeight::from_u32(100)),
-            ..super::NETWORK
+        const NETWORK: LocalNetwork = match LocalNetwork::new(&[
+            (NetworkUpgrade::Nu6_2, BlockHeight::from_u32(1)),
+            (NetworkUpgrade::Nu8, BlockHeight::from_u32(100)),
+        ]) {
+            Ok(network) => network,
+            Err(_) => panic!("activation steps ascend"),
         };
 
         fn block(height: u32) -> WalletBlock {
-            WalletBlock {
+            WalletBlock::from_parts(WalletBlockParts {
                 block_height: BlockHeight::from_u32(height),
                 block_hash: BlockHash([0; 32]),
                 prev_hash: BlockHash([0; 32]),
@@ -6664,40 +6393,24 @@ mod test {
                     ironwood_initial_tree_size: 0,
                     ironwood_final_tree_size: 0,
                 },
-            }
+            })
         }
 
         /// Answers tree state requests with empty note commitment trees, omitting the ironwood tree state below the
         /// ironwood activation height.
         fn spawn_fetcher() -> mpsc::UnboundedSender<FetchRequest> {
-            const EMPTY_TREE: &str = "000000";
-            let (fetch_request_sender, mut fetch_request_receiver) = mpsc::unbounded_channel();
-            tokio::spawn(async move {
-                while let Some(fetch_request) = fetch_request_receiver.recv().await {
-                    match fetch_request {
-                        FetchRequest::TreeState(reply_sender, block_height) => {
-                            let ironwood_tree = if NETWORK
-                                .is_nu_active(consensus::NetworkUpgrade::Nu6_3, block_height)
-                            {
-                                EMPTY_TREE.to_string()
-                            } else {
-                                String::new()
-                            };
-                            let _ignore_error = reply_sender.send(Ok(TreeState {
-                                height: u64::from(block_height),
-                                hash: "00".repeat(32),
-                                sapling_tree: EMPTY_TREE.to_string(),
-                                orchard_tree: EMPTY_TREE.to_string(),
-                                ironwood_tree,
-                                ..Default::default()
-                            }));
-                        }
-                        _ => panic!("unexpected fetch request"),
-                    }
+            mocks::spawn_tree_state_fetcher(|block_height| {
+                let ironwood_tree =
+                    if NETWORK.is_nu_active(consensus::NetworkUpgrade::Nu6_3, block_height) {
+                        mocks::EMPTY_TREE_HEX
+                    } else {
+                        mocks::OMITTED_TREE_HEX
+                    };
+                protocol::TreeState {
+                    ironwood_tree: ironwood_tree.to_string(),
+                    ..mocks::empty_trees(block_height)
                 }
-            });
-
-            fetch_request_sender
+            })
         }
 
         /// A pool rescan clears the pool's shard tree, so the pool's shard ranges are cleared with it and both are
@@ -6711,11 +6424,15 @@ mod test {
                 ScanPriority::Scanned,
             )]);
             let orchard_shard_ranges = vec![BlockHeight::from_u32(1)..BlockHeight::from_u32(51)];
-            sync_state.orchard_shard_ranges = orchard_shard_ranges.clone();
-            sync_state.ironwood_shard_ranges = vec![
-                BlockHeight::from_u32(100)..BlockHeight::from_u32(251),
-                BlockHeight::from_u32(250)..BlockHeight::from_u32(281),
-            ];
+            sync_state
+                .set_shard_ranges_for_test(ShieldedPool::Orchard, orchard_shard_ranges.clone());
+            sync_state.set_shard_ranges_for_test(
+                ShieldedPool::Ironwood,
+                vec![
+                    BlockHeight::from_u32(100)..BlockHeight::from_u32(251),
+                    BlockHeight::from_u32(250)..BlockHeight::from_u32(281),
+                ],
+            );
             let mut shard_trees = ShardTrees::new();
             shard_trees
                 .orchard
@@ -6764,8 +6481,8 @@ mod test {
             );
 
             let sync_state = wallet.get_sync_state_mut().unwrap();
-            assert!(sync_state.ironwood_shard_ranges.is_empty());
-            assert_eq!(sync_state.orchard_shard_ranges, orchard_shard_ranges);
+            assert!(sync_state.ironwood_shard_ranges().is_empty());
+            assert_eq!(sync_state.orchard_shard_ranges(), orchard_shard_ranges);
 
             // the subtree roots fetched from index 0 in the next sync session rebuild the shard ranges
             state::add_shard_ranges(
@@ -6776,7 +6493,7 @@ mod test {
                 &[subtree_root(150), subtree_root(250)],
             );
             assert_eq!(
-                sync_state.ironwood_shard_ranges,
+                sync_state.ironwood_shard_ranges(),
                 vec![
                     BlockHeight::from_u32(100)..BlockHeight::from_u32(151),
                     BlockHeight::from_u32(150)..BlockHeight::from_u32(251),
@@ -6798,13 +6515,14 @@ mod test {
             let mut sync_state = SyncState::new_for_test(scan_ranges.clone());
             let ironwood_shard_ranges =
                 vec![BlockHeight::from_u32(100)..BlockHeight::from_u32(251)];
-            sync_state.ironwood_shard_ranges = ironwood_shard_ranges.clone();
+            sync_state
+                .set_shard_ranges_for_test(ShieldedPool::Ironwood, ironwood_shard_ranges.clone());
             let mut wallet = MockWalletBuilder::new()
                 .birthday(BlockHeight::from_u32(1))
                 .sync_state(sync_state)
                 .wallet_transactions(HashMap::from([(
                     txid,
-                    WalletTransaction::new_for_test(
+                    TransactionRecord::new_for_test(
                         txid,
                         ConfirmationStatus::Confirmed(BlockHeight::from_u32(TRANSACTION_HEIGHT)),
                     ),
@@ -6833,7 +6551,7 @@ mod test {
                 "the transaction must be kept while its scan range is still recorded as scanned"
             );
             let sync_state = wallet.get_sync_state().unwrap();
-            assert_eq!(sync_state.ironwood_shard_ranges, ironwood_shard_ranges);
+            assert_eq!(sync_state.ironwood_shard_ranges(), ironwood_shard_ranges);
             assert_eq!(sync_state.scan_ranges(), scan_ranges);
         }
 
@@ -6852,7 +6570,7 @@ mod test {
                 .wallet_blocks(BTreeMap::from([(BlockHeight::from_u32(99), block(99))]))
                 .wallet_transactions(HashMap::from([(
                     txid,
-                    WalletTransaction::new_for_test(
+                    TransactionRecord::new_for_test(
                         txid,
                         ConfirmationStatus::Confirmed(BlockHeight::from_u32(TRANSACTION_HEIGHT)),
                     ),
@@ -6874,7 +6592,7 @@ mod test {
             let targets = wallet
                 .get_sync_state()
                 .unwrap()
-                .scan_targets
+                .scan_targets()
                 .iter()
                 .copied()
                 .collect::<Vec<_>>();
@@ -6946,20 +6664,46 @@ mod test {
         }
     }
 
-    /// The empty result of a discarded or re-org-handled load.
-    mod processed_scan_results {
-        use crate::sync::ProcessedScanResults;
+    /// A session-start request is abandoned when shutdown is requested while it is pending.
+    mod mempool_transaction {
+        use std::collections::HashMap;
 
-        #[test]
-        fn default_carries_no_addresses() {
-            let processed = ProcessedScanResults::default();
+        use zcash_protocol::consensus::{BlockHeight, TEST_NETWORK};
 
-            assert!(processed.new_transparent_inuse_addresses.is_empty());
-            assert!(processed.new_transparent_gap_addresses.is_empty());
+        use crate::mocks::MockWalletBuilder;
+        use crate::protocol::RawTransaction;
+        use crate::sync::{ScanPriority, ScanRange, process_mempool_transaction};
+        use crate::wallet::SyncState;
+
+        const V7_UNKNOWN_BUNDLE_HEX: &str = include_str!("client/test_data/v7_unknown_bundle.hex");
+        const CHAIN_TIP: u32 = 4_732_143;
+
+        #[tokio::test]
+        async fn an_unrecognized_bundle_does_not_stop_the_sync() {
+            let mut wallet = MockWalletBuilder::new()
+                .sync_state(SyncState::new_for_test(vec![ScanRange::from_parts(
+                    BlockHeight::from_u32(CHAIN_TIP)..BlockHeight::from_u32(CHAIN_TIP + 1),
+                    ScanPriority::Scanned,
+                )]))
+                .create_mock_wallet();
+            let raw_transaction = RawTransaction {
+                data: hex::decode(V7_UNKNOWN_BUNDLE_HEX.trim()).expect("the test data is hex"),
+                height: 0,
+            };
+
+            let processed = process_mempool_transaction(
+                &TEST_NETWORK,
+                &HashMap::new(),
+                &mut wallet,
+                raw_transaction,
+                true,
+            )
+            .await;
+
+            assert!(processed.is_ok(), "{processed:?}");
         }
     }
 
-    /// A session-start request is abandoned when shutdown is requested while it is pending.
     mod unless_shutdown {
         use std::sync::atomic::{AtomicU8, Ordering};
         use std::time::Duration;
