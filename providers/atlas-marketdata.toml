@@ -1,0 +1,16 @@
+description = "Consolidated market OHLC bars, options contracts, futures, FINRA short interest, dividends, splits, and US macro series."
+# Catalog, help, and root ignore unsigned HTTP/2 byte ranges (return 200).
+cover_traffic_enabled = false
+# Reusable Rust provider settings. Paths are relative to this file.
+spec = "https://marketdata.use.x402atlas.com/openapi.json"
+name = "Atlas Market Data (x402 Atlas)"
+base_url = "https://marketdata.use.x402atlas.com"
+prefix = "atlas_marketdata"
+help_url = "https://marketdata.use.x402atlas.com/llms.txt"
+instructions_text = "Pass US stock tickers directly (e.g. AAPL), crypto with X: prefix (X:BTCUSD), forex with C: prefix (C:EURUSD), and option tickers with O: prefix (from options_contracts). Aggregates return consolidated tape bars with VWAP and trade counts."
+
+[pricing]
+source = "catalog"
+format = "payment-info"
+unit = "call"
+usd_as_usdc = true

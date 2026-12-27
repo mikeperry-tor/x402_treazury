@@ -52,6 +52,33 @@ fn research_desk_separates_health_and_preserves_registry_and_court_workflows() {
         ("glim", "reddit_search", None),
         ("glim", "reddit_get", Some("social")),
         ("shopsocial", "social_truthsocial", Some("social")),
+        ("atlas_marketdata", "aggregates", Some("finance")),
+        ("atlas_marketdata", "options_contracts", Some("finance")),
+        ("atlas_marketdata", "insider_trades", Some("business")),
+        ("stablefinance", "prices_snapshot", Some("finance")),
+        ("stablefinance", "index_funds", Some("finance")),
+        (
+            "stablefinance",
+            "macro_interest_rates_snapshot",
+            Some("finance"),
+        ),
+        ("stablefinance", "filings_items", Some("business")),
+        ("stablefinance", "financials_segments", Some("business")),
+        ("siftingio", "fnd_economic_calendar", Some("finance")),
+        ("siftingio", "fnd_markets_market_calendar", Some("finance")),
+        (
+            "siftingio",
+            "fnd_stocks_ticker_compensation",
+            Some("business"),
+        ),
+        (
+            "siftingio",
+            "fnd_stocks_ticker_risk_factors_diff",
+            Some("business"),
+        ),
+        ("siftingio", "last_quote_venue_symbol", None),
+        ("siftingio", "hist_venue_symbol_signals", None),
+        ("agentfund", "edgar_full_text_search", Some("business")),
         ("findmydirectdoctor", "doctors_search", Some("health")),
         ("findmydirectdoctor", "help", Some("health")),
         (
@@ -132,6 +159,24 @@ fn research_desk_separates_health_and_preserves_registry_and_court_workflows() {
         compiled.decision("stableenrich_google_search").targets,
         ["business"]
     );
+    for (source, suffix, expected) in [
+        ("apidirect", "twitter_trends", ["web", "social"]),
+        ("atlas_marketdata", "ticker", ["business", "finance"]),
+        ("atlas_marketdata", "related", ["business", "finance"]),
+        (
+            "stablefinance",
+            "financial_metrics_snapshot",
+            ["business", "finance"],
+        ),
+    ] {
+        let rules = config.sources[source].send_tools.as_ref().unwrap();
+        let compiled = CompiledRules::new(rules, "test").unwrap();
+        assert_eq!(
+            compiled.decision(&format!("test_{suffix}")).targets,
+            expected,
+            "{source}/{suffix}"
+        );
+    }
     assert!(compiled.decision("stableenrich_help").excluded);
     assert!(compiled.decision("stableenrich_serper_images").excluded);
     assert!(compiled.decision("stableenrich_serper_lens").excluded);

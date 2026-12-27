@@ -444,17 +444,24 @@ behavior:
   `providers_search_remote_tool_instructions_text` (appended to
   `x402_treazury_providers_search`'s description).
 - Neither `*_tool_instructions_text` setting enables discovery or provider
-  management on its own. Review endpoint summaries and search keywords
-  whenever routed sources or capabilities change.
+  management on its own.
+- **Keep discovery hints synchronized with routing:** Whenever sources or tools
+  are added, removed, replaced, or re-routed on an on-demand endpoint, update
+  its `discovery_search_tool_instructions_text` (and `instructions_text`
+  summary if domain scope changed) in the same change. Add concise topical
+  phrases for newly exposed capabilities and prune phrases whose backing tools
+  were removed so agents do not chase unavailable tools.
 
 Choose short query phrases for capabilities that existing hints do not cover,
-using task or data-source terms such as `Suez Canal` or `day-ahead spot prices`
-rather than API vendor names. Prefer phrases found verbatim in the intended
-tool's name or canonical description for literal priority, or distinctive
-tokens from the name, description, or top-level parameter names for BM25. Hint
-text helps clients formulate queries without altering ranked fields, so test
-each phrase with `x402_treazury_tools_search` against the destination inventory
-and inspect the top results for competing matches.
+using topical, task-oriented, or data-source terms such as `Suez Canal`,
+`FINRA short interest`, or `day-ahead spot prices` rather than API vendor or
+provider names. Prefer phrases found verbatim in the intended tool's name or
+canonical description for literal priority, or distinctive tokens from the
+name, description, or top-level parameter names for BM25. Hint text helps
+clients formulate queries without altering ranked fields, so verify new or
+changed phrases with `x402_treazury_tools_search` (or offline search tests)
+against the destination inventory and inspect the top results for competing
+matches.
 
 ## Tool documentation
 

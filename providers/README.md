@@ -65,6 +65,7 @@ replace their inherited map. [Edit inherited tool metadata](../docs/configuratio
 | API Direct | `apidirect.toml` | Public social, web, places, news, Amazon, and Trustpilot reads |
 | APEX Faucet | `apexfaucet.toml` | Authored full catalog with query-input repairs; persistent identity and owned purchases excluded |
 | Arkham | `arkham.toml` | Vendor OpenAPI |
+| Atlas Market Data (x402 Atlas) | `atlas-marketdata.toml` | Consolidated OHLC bars, options contracts, futures, FINRA short interest, dividends, splits, and US macro series |
 | AX1 Verdict | `ax1/provider.toml` | External request projection; token Verdict submission and free public receipt |
 | Banking Compliance | `banking-compliance/provider.toml` | Authored POST checks, rule lookup, and drafts; campaign omitted pending request contract |
 | Biomedical Grants (x402 Atlas) | `biomedical-grants.toml` | Full NIH RePORTER search, project, publication, and funding-aggregate catalog |
@@ -126,6 +127,7 @@ replace their inherited map. [Edit inherited tool metadata](../docs/configuratio
 | RelayShield | `relayshield.toml` | Vendor OpenAPI; optional authored `relayshield/phone-reputation.toml` companion |
 | RelayShield phone | `relayshield/phone-reputation.toml` | Authored vendor-omitted request contract |
 | ScraplingData | `scraplingdata.toml` | US county property records, federal contracts, SEC filings, crypto risk and market data, and webpage extraction; webhooks, passes, card checkout, credit top-ups, SSE, and ZIP downloads excluded |
+| SiftingIO Market Data | `siftingio.toml` | US economic and FOMC calendar, market hours and holidays, ticker search, DEF 14A compensation, and 10-K risk-factor diffs; eight routes declaring the reserved `Accept-Encoding` header excluded |
 | SiteCheck Company Records | `companyrecords.toml` | Full public company, government, B2B, and healthcare-directory catalog |
 | SiteCheck Health & Travel | `healthtravel.toml` | Full public health, travel, transport, and vehicle catalog |
 | SiteCheck Shop & Social | `shopsocial.toml` | Full public social and shopping catalog |
@@ -134,6 +136,7 @@ replace their inherited map. [Edit inherited tool metadata](../docs/configuratio
 | SmartPerps (AgentGate) | `smartperps.toml` | Read-only Hyperliquid cohort analytics and public wallet data; POST twins |
 | SocialFetch | `socialfetch.toml` | Vendor tagged OpenAPI |
 | StableEnrich | `stableenrich.toml` | Synchronous JSON and image catalog; lifecycle paths excluded |
+| StableFinance | `stablefinance.toml` | Equity price snapshots, historical OHLCV, SEC filing item extraction, segmented financials, ETF holdings, fundamental screener, and central bank policy rates; `GET /api/filings` excluded |
 | StableNinja | `stableninja.toml` | Vendor OpenAPI backup; marketplace, Yelp, Waze, and Google Play reads with `/api` naming anchor |
 | StableTravel | `stabletravel/provider.toml` | Full flight-data catalog with authored path-parameter repairs; cash fares, cached awards, and operational reads |
 | Strale | `strale.toml` | Authored complex-input POST repairs; wallet-paid v2 capabilities and public discovery |

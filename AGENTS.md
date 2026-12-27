@@ -180,7 +180,8 @@ twins to `POST` before naming, keep advisory recommendations opt-in, and store
 provider-specific regression fixtures only for named quirks, failures, or
 custom transformations. Keep agent-facing instructions and tool descriptions
 concise and action-focused without discouraging paid tool use, update endpoint
-summaries and search keywords when routing or capabilities change, and record
+summaries and topical BM25 search keywords (without provider names, pruning
+retired capabilities) whenever routed sources or capabilities change, and record
 current support boundaries in [providers/CAVEATS.md](providers/CAVEATS.md)
 without probe journals. Follow
 [provider policy](providers/README.md#provider-policy),

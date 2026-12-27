@@ -1,0 +1,32 @@
+description = "US economic and FOMC release calendar, market hours and holidays, ticker search, DEF 14A executive compensation, 10-K risk-factor diffs, and SEC filing sections."
+# Catalog, help, and root ignore unsigned HTTP/2 byte ranges (return 200).
+cover_traffic_enabled = false
+# Reusable Rust provider settings. Paths are relative to this file.
+spec = "https://x402.sifting.io/openapi.json"
+name = "SiftingIO Market Data"
+base_url = "https://x402.sifting.io"
+prefix = "siftingio"
+include = ["/v1", ""]
+# These eight operations declare an optional `Accept-Encoding` header parameter
+# (rejected as a reserved transport header by the catalog compiler). In addition,
+# `/v1/hist/stocks/{ticker}/bars` serves single-exchange IEX-only prices and
+# volume (~6% of consolidated tape), so consolidated equity bars belong to
+# Atlas Market Data and StableFinance instead.
+exclude_operations = [
+  "GET /v1/hist/stocks/{ticker}/bars",
+  "GET /v1/hist/commodities/{symbol}/bars",
+  "GET /v1/hist/crypto/{symbol}/bars",
+  "GET /v1/hist/forex/{pair}/bars",
+  "GET /v1/snapshot/{venue}",
+  "GET /v1/fnd/stocks/screener/{concept}/{period}",
+  "GET /v1/fnd/stocks/{ticker}/financials",
+  "GET /v1/fnd/stocks/{ticker}/financials/{concept}",
+]
+help_url = "https://x402.sifting.io/llms.txt"
+instructions_text = "Filter fnd_economic_calendar by agency (Fed, BLS, BEA, Census, DOL, EIA) and impact (low, medium, high). Stock last-quote and trade endpoints reflect single-exchange IEX data rather than consolidated US market tape."
+
+[pricing]
+source = "catalog"
+format = "payment-info"
+unit = "call"
+usd_as_usdc = true

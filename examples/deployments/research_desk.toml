@@ -132,7 +132,7 @@ max_api_payment_usdc = "0.25"
 
 # Business, finance and security research share this payer pool. These
 # requests carry money interests and crypto identities. Arkham lookups and
-# x402stock research can exceed $0.50.
+# deep equity/filing research can exceed $0.50.
 [wallets.financial]
 mode = "zcash_rotation"
 max_api_payment_usdc = "1.00"
@@ -261,14 +261,64 @@ send_tools = [
 ]
 
 # x402stock is omitted while https://x402stock.xyz is unavailable upstream
-# (Vercel HTTP 402 DEPLOYMENT_DISABLED). Restore once the upstream host returns.
+# (Vercel HTTP 402 DEPLOYMENT_DISABLED). Consolidated equity bars, options
+# contracts, short interest, fundamentals, and FOMC/economic calendars are
+# supplied by atlas_marketdata, stablefinance, and siftingio below.
+
+# Consolidated SIP-tape equity, options, forex, and futures OHLC bars,
+# options contract index, FINRA short interest/volume, dividends, splits,
+# and US macro indicators.
+[sources.atlas_marketdata]
+allow_catalog_failure = true
+extends = "../../providers/atlas-marketdata.toml"
+send_tools = [
+  { to = "exclude", tools = ["help"] },
+  { to = "business", tools = ["insider_trades"] },
+  { to = ["business", "finance"], tools = ["ticker", "related"] },
+  { to = "finance" },
+]
+
+# Real-time consolidated equity snapshots, historical OHLCV, extracted SEC
+# filing items (e.g. 10-K Item 1A), segmented financials, fundamental
+# screener, ETF/index-fund holdings, and global central bank policy rates.
+[sources.stablefinance]
+allow_catalog_failure = true
+extends = "../../providers/stablefinance.toml"
+send_tools = [
+  { to = "exclude", tools = ["help"] },
+  { to = "business", tools = [
+    "company_facts*", "earnings*", "filings_*", "financials*",
+    "insider_trades", "institutional_holdings*",
+  ] },
+  { to = ["business", "finance"], tools = ["financial_metrics*"] },
+  { to = "finance" },
+]
+
+# US FOMC and macro economic calendar ($0.005), market trading hours and
+# holiday calendars, ticker search, DEF 14A executive compensation, 10-K
+# year-over-year risk-factor diffs, and SEC filing sections.
+# SiftingIO's historical bars (/v1/hist/.../bars), snapshot, screener, and
+# XBRL financials are excluded in providers/siftingio.toml because they
+# declare the reserved Accept-Encoding transport header and /hist/stocks/bars
+# serves single-exchange IEX-only prices and volume (~6% of consolidated
+# tape). Exclude last_* and hist_*_signals here for the same IEX-only reason
+# (atlas_marketdata and stablefinance supply consolidated US equity tape).
+[sources.siftingio]
+allow_catalog_failure = true
+extends = "../../providers/siftingio.toml"
+send_tools = [
+  { to = "exclude", tools = ["help", "convert_from_to", "last_*", "hist_*"] },
+  { to = "finance", tools = ["fnd_economic_calendar", "fnd_markets*", "fnd_symbols*"] },
+  { to = "business", tools = ["fnd_stocks_*", "fnd_filers_*"] },
+  { to = "exclude" },
+]
 
 # Select only the unique or cheaper gaps. Other Vextorium tools were more
 # expensive or lower quality than their 2s equivalents, or duplicated existing
 # coverage: Federal Register $0.02 vs 2s $0.0025-$0.006; federal contracts
 # omitted sub-agency vs 2s $0.006; most macro/company reads duplicate 2s. Form D
-# is otherwise uncovered; latest-half-month fails-to-deliver is $0.004 vs
-# x402stock $0.02; address-only OFAC is $0.002 vs AgOSINT $0.015.
+# is otherwise uncovered; latest-half-month fails-to-deliver is $0.004;
+# address-only OFAC is $0.002 vs AgOSINT $0.015.
 [sources.vextorium]
 allow_catalog_failure = true
 extends = "../../providers/vextorium.toml"
@@ -509,9 +559,8 @@ send_tools = [
   # limit>=13 for MoM/YoY. Values are monthly SA millions and can be revised.
   # AgentFund's additional monthly summary needs body={}; its ex-autos label
   # is unreliable. Prefer the FRED series for verified ex-autos observations.
-  # Superseded by x402stock filing_search: sampled matches preserve forms, filing URLs and reporting periods.
-  { to = "exclude", tools = ["edgar_full_text_search"] },
-  # Route business research families before the primary fallback.
+  # Route business research families before the primary fallback (including
+  # edgar_full_text_search while x402stock is unavailable).
   { to = "business", tools = ["edgar_*", "structured_json_repair", "tabular_to_json"] },
   { to = "finance" },
 ]
@@ -572,7 +621,7 @@ send_tools = [
     "serper_news",         # Upstream credit failure; use Exa's news category and date filters.
     "serper_shopping",     # $0.04 shopping search replaced by OpenWeb Ninja marketplace search at $0.003.
     "pdl_people_enrich",   # Use PDL directly instead
-    "reddit_*",            # Replaced by cheaper glim Reddit search/get.
+    "reddit_*",            # Replaced by botsmith Reddit search/subreddit/post and glim reddit_get.
     # Prefer solar_building_insights for directly usable structured results.
     # These imagery layers require extra asset retrieval and processing or viewing.
     "google_maps_solar_data_layers",
@@ -602,8 +651,8 @@ send_tools = [
 ]
 
 # Replaces Agent402's repository-only github_repo with cheaper GitHub search and
-# ref reads, and supplies the Reddit and X reads removed above. Amazon and Serper
-# shopping tools are excluded in favor of OpenWeb Ninja's shopping catalog.
+# ref reads, and supplies the X reads and Reddit profile/comment lookups removed above.
+# Amazon and Serper shopping tools are excluded in favor of OpenWeb Ninja's shopping catalog.
 [sources.glim]
 allow_catalog_failure = true
 extends = "../../providers/glim.toml"
@@ -735,7 +784,7 @@ extends = "../../providers/claw402.toml"
 # Other CoinAnk tools retain broader exchange and market coverage.
 # NOFX adds ranking screens; Vergex adds detailed order-flow rankings.
 # kronos_funding_arb_asset adds normalized, fee-adjusted funding spreads;
-# x402stock_perps_coin provides detailed Hyperliquid market state.
+# degenscan supplies Hyperliquid perp funding, OI, and mark history.
 send_tools = [
   { to = "exclude", tools = [
     # Prefer otto_funding_rates for compact per-symbol summaries. The sampled
@@ -1163,7 +1212,7 @@ send_tools = [
   # Preserve fetchedAt; not_cached queues retrieval but is not an empty search.
   { to = "business", tools = ["uspto_patent"] },
   # Atlas Google Patents and 2s remain separately callable patent alternatives.
-  # x402stock/AgentFund/Otto cover SEC, macro and markets; 2s also covers court search.
+  # AgentFund, Otto, StableFinance, Atlas Market Data, and SiftingIO cover SEC, macro, and markets; 2s also covers court search.
   # AgOSINT supplies broader sanctions lists; NetIntel supplies RDAP and Otto combined forecasts.
   # 2s supplies direct CVE/package evidence; existing recall tools cover the omitted FDA recall searches.
   # Bulk ski prices and trip bundles repeat selected component data; model calls/test purchases stay omitted.
@@ -1502,7 +1551,7 @@ bearer_token_env = "X402_TREAZURY_MCP_TOKEN"
 wallet = "personal"
 discover_on_demand = true
 instructions_text = "Social platforms, GitHub, and person or contact enrichment. Use these tools directly for structured platform reads rather than scraping."
-discovery_search_tool_instructions_text = "Social endpoint keywords: Reddit search and comments, GitHub repository search, code search, issues, pull requests, discussions and metadata, Hacker News, social research search, stories, comments, feeds and users, Instagram posts, TikTok videos, Bluesky posts, Substack publication, Truth Social posts, YouTube video search, YouTube Shorts search, YouTube channel videos, Facebook page details, Twitter, X, posts and profiles, lists, followers, mentions, curated social summaries, person, profile, enrichment, employer, title, seniority, work email, email validation, deliverability, catch-all, contact phone, company phone, public LinkedIn profile, LinkedIn company enrichment, Threads profiles and posts, Pinterest pins, Telegram public channels, YouTube transcripts and comments, professional social posts, post engagement, post reactors, post commenters."
+discovery_search_tool_instructions_text = "Social endpoint keywords: Reddit search and comments, subreddit front page, Reddit post discussion, post comments and replies, GitHub repository search, code search, issues, pull requests, discussions and metadata, Hacker News, social research search, stories, comments, feeds and users, Instagram posts, TikTok videos, Bluesky posts, Substack publication, Truth Social posts, YouTube video search, YouTube Shorts search, YouTube channel videos, Facebook page details, Twitter, X, posts and profiles, X trends, trending topics, lists, followers, mentions, curated social summaries, person, profile, enrichment, employer, title, seniority, work email, email validation, deliverability, catch-all, contact phone, company phone, public LinkedIn profile, LinkedIn company enrichment, Threads profiles and posts, Pinterest pins, Telegram public channels, YouTube transcripts and comments, professional social posts, post engagement, post reactors, post commenters."
 
 [servers.property]
 listen = "127.0.0.1:3016"
@@ -1538,7 +1587,7 @@ bearer_token_env = "X402_TREAZURY_MCP_TOKEN"
 wallet = "financial"
 discover_on_demand = true
 instructions_text = "Companies, registries, filings, patents, funding, jobs, grants, and legal records. Resolve entity identity before enrichment."
-discovery_search_tool_instructions_text = "Business endpoint keywords: SEC company facts, EDGAR XBRL, US-GAAP, annual financial facts, quarterly financial facts, reporting periods, Canadian federal corporations, Swiss Zefix, Slovak RPO, EU regulation search, open government datasets, Canada open data, Australia data.gov.au, Germany GovData, UK data.gov.uk, US Data.gov, NY company records, Swedish registry snapshots, Polish KRS lookup, CourtListener opinions, NIH RePORTER project and company funding, Biomedical Grants, Trustpilot reviews and ratings, Google Play app charts, app installs, app ratings, mobile app reviews, app adoption, app store ranking, GLEIF, LEI, accounting-consolidation parent companies, company profiles, firmographics, employee count, Legal Entities, state company registrations, Secretary of State, NY, CO, CT, UK charities, Charity Commission, FCC ECFS proceedings and filings, patent keyword search, patent litigation, patent claims, Google Patents, EPO, USPTO, patents, registry, CNPJ, VAT, sanctions, funding, investors, financial statements, earnings calendar, analyst ratings, insider trades, institutional holdings, jobs, job listings, LinkedIn public job listings, JSearch, Glassdoor, employer reviews, salary, interview, personnel changes, job change, employment, decision maker, roles, seniority, grants, SEC, EDGAR, patent, beneficial ownership, ecosystem, category, citations, Federal Register, rulemaking, regulations, ProPublica, nonprofit, IRS 990, officer compensation, hiring signals, Google Maps, places, business locations, litigation, court cases, dockets, CourtListener, advertising, ad intelligence, procurement, government contracts, contract awards, Form D, private offerings, private placements, crypto regulation, MiCA, CASP, ESMA authorized providers, non-compliant register, crypto ecosystem, crypto project investors, congressional stock trades, activist filings, material events, occupations, education, licensing, international company registries, SEC press releases, SEC statements, SEC speeches, CFTC, White House, presidential actions, pharma catalysts, acquisitions, product recalls, structured data repair, tabular conversion, insolvency, BODACC, PEP, PSC, directors, legislation, law, legal research, statutes, case law, legal citations, EUR-Lex, eCFR, CFR, US Code, Congress, congressional bills, committees, hearings, roll-call votes, FEC, campaign finance, elections, FARA, lobbying, OSHA, MSHA, Census, demographics, HS code, customs classification, Gartner Peer Insights, B2B software reviews, headcount growth, web traffic, buying intent, acquisition signals, M&A signals, funding signals, hiring trends, ATS job postings."
+discovery_search_tool_instructions_text = "Business endpoint keywords: SEC company facts, EDGAR XBRL, EDGAR full-text search, US-GAAP, annual financial facts, quarterly financial facts, reporting periods, segmented financials, product segments, as-reported financials, stock screener, financial ratios, valuation ratios, enterprise value, market cap, ticker search, peer tickers, DEF 14A, executive compensation, proxy statement, 10-K risk factors, risk factors diff, filing sections, Item 1A, Canadian federal corporations, Swiss Zefix, Slovak RPO, EU regulation search, open government datasets, Canada open data, Australia data.gov.au, Germany GovData, UK data.gov.uk, US Data.gov, NY company records, Swedish registry snapshots, Polish KRS lookup, CourtListener opinions, NIH RePORTER project and company funding, Biomedical Grants, Trustpilot reviews and ratings, Google Play app charts, app installs, app ratings, mobile app reviews, app adoption, app store ranking, GLEIF, LEI, accounting-consolidation parent companies, company profiles, firmographics, employee count, Legal Entities, state company registrations, Secretary of State, NY, CO, CT, UK charities, Charity Commission, FCC ECFS proceedings and filings, patent keyword search, patent litigation, patent claims, Google Patents, EPO, USPTO, patents, registry, CNPJ, VAT, sanctions, funding, investors, financial statements, earnings calendar, analyst ratings, insider trades, institutional holdings, jobs, job listings, LinkedIn public job listings, JSearch, Glassdoor, employer reviews, salary, interview, personnel changes, job change, employment, decision maker, roles, seniority, grants, SEC, EDGAR, patent, beneficial ownership, ecosystem, category, citations, Federal Register, rulemaking, regulations, ProPublica, nonprofit, IRS 990, officer compensation, hiring signals, Google Maps, places, business locations, litigation, court cases, dockets, CourtListener, advertising, ad intelligence, procurement, government contracts, contract awards, Form D, private offerings, private placements, crypto regulation, MiCA, CASP, ESMA authorized providers, non-compliant register, crypto ecosystem, crypto project investors, congressional stock trades, activist filings, material events, occupations, education, licensing, international company registries, SEC press releases, SEC statements, SEC speeches, CFTC, White House, presidential actions, pharma catalysts, acquisitions, product recalls, structured data repair, tabular conversion, insolvency, BODACC, PEP, PSC, directors, legislation, law, legal research, statutes, case law, legal citations, EUR-Lex, eCFR, CFR, US Code, Congress, congressional bills, committees, hearings, roll-call votes, FEC, campaign finance, elections, FARA, lobbying, OSHA, MSHA, Census, demographics, HS code, customs classification, Gartner Peer Insights, B2B software reviews, headcount growth, web traffic, buying intent, acquisition signals, M&A signals, funding signals, hiring trends, ATS job postings."
 
 [servers.finance]
 listen = "127.0.0.1:3020"
@@ -1547,7 +1596,7 @@ bearer_token_env = "X402_TREAZURY_MCP_TOKEN"
 wallet = "financial"
 discover_on_demand = true
 instructions_text = "Equities, macro, rates, commodities, crypto, and derivatives research. Banking copy checks and rule summaries are advisory."
-discovery_search_tool_instructions_text = "Finance endpoint keywords: SOFR, EFFR, NY Fed money-market reference rates, protocol supply and borrow APY, lending utilization, Deribit DVOL, implied volatility, monthly retail and food-services sales, headline retail sales including autos, advance retail sales excluding autos, FRED series, RSFSXMV, seasonally adjusted monthly sales, multichain native and ERC-20 balances, priced wallet holdings, excluded dust and unpriced tokens, funding rates, funding intervals, hourly normalized funding, cross-venue funding, stablecoin peg, executable quote, EURC, tokenized stocks, prediction odds, prediction market movers, X1 movers, X1 token search, SEC company facts, EDGAR XBRL, US-GAAP, annual financial facts, quarterly financial facts, reporting periods, bank advertising, Reg DD, Reg Z, APY disclosures, banking copy checks, EVM wallet snapshot, transaction status, transaction decode, saved wallet report, Hyperliquid public cohort positioning, long short bias, notional flows, liquidation bands, FIGI, ISIN, CUSIP, SEDOL, LEI, security identifiers, issuer resolution, ticker, equity, option, forex, commodity, energy, rates, inflation, GDP, treasury, yield curve, FOMC, COT, Brazil, B3, fund, housing, mortgage rates, home prices, wallet, token, DeFi, TVL, yield, perp, funding, open interest, liquidation, candles, order book, order flow, capital flow, ETF, positioning, holders, trending, token launch, crypto news, crypto headlines, market recap, airdrops, DeFi trends, KOL, whale, forecast, Polymarket, Solana, stablecoin, prediction markets, SOFR, lending, loans, economic release calendar, backtesting, short interest, squeeze, FTD, fails to deliver, settlement fails, technical indicators, FDIC, BLS, Bureau of Labor Statistics, BEA, Federal Reserve, FRED, government statistics, economic releases, World Bank, tax reference, international economic indicators."
+discovery_search_tool_instructions_text = "Finance endpoint keywords: SOFR, EFFR, NY Fed money-market reference rates, protocol supply and borrow APY, lending utilization, Deribit DVOL, implied volatility, monthly retail and food-services sales, headline retail sales including autos, advance retail sales excluding autos, FRED series, RSFSXMV, seasonally adjusted monthly sales, multichain native and ERC-20 balances, priced wallet holdings, excluded dust and unpriced tokens, funding rates, funding intervals, hourly normalized funding, cross-venue funding, stablecoin peg, executable quote, EURC, tokenized stocks, prediction odds, prediction market movers, X1 movers, X1 token search, SEC company facts, EDGAR XBRL, US-GAAP, annual financial facts, quarterly financial facts, reporting periods, bank advertising, Reg DD, Reg Z, APY disclosures, banking copy checks, EVM wallet snapshot, transaction status, transaction decode, saved wallet report, Hyperliquid public cohort positioning, long short bias, notional flows, liquidation bands, FIGI, ISIN, CUSIP, SEDOL, LEI, security identifiers, issuer resolution, ticker, equity, real-time price quote, price snapshot, historical stock prices, OHLCV, candlestick bars, previous close, dividends, stock splits, peer tickers, valuation ratios, enterprise value, option, options contracts, futures contracts, futures bars, forex, commodity, energy, rates, central bank policy rates, ECB, BOJ, inflation, CPI inflation, inflation expectations, Cleveland Fed, GDP, treasury, yield curve, FOMC, US economic calendar, scheduled macro releases, nonfarm payrolls, JOLTS, market trading hours, market holidays, holidays and early closes, COT, Brazil, B3, fund, ETF holdings, index fund holdings, housing, mortgage rates, home prices, wallet, token, DeFi, TVL, yield, perp, funding, open interest, liquidation, candles, order book, order flow, capital flow, ETF, positioning, holders, trending, token launch, crypto news, crypto headlines, market recap, airdrops, DeFi trends, KOL, whale, forecast, Polymarket, Solana, stablecoin, prediction markets, SOFR, lending, loans, economic release calendar, backtesting, short interest, FINRA short interest, daily short volume, squeeze, FTD, fails to deliver, settlement fails, technical indicators, EMA, SMA, RSI, MACD, FDIC, BLS, Bureau of Labor Statistics, BEA, Federal Reserve, FRED, government statistics, economic releases, World Bank, tax reference, international economic indicators."
 
 [servers.security]
 listen = "127.0.0.1:3021"

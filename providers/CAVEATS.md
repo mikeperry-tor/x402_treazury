@@ -29,19 +29,20 @@ primary resources verified for 1,024-byte `206` reads:
 | --- | --- | --- |
 | PDL | `https://stablepeopledata.dev/` | None |
 | StableEnrich | `https://stableenrich.dev/` | None |
+| StableFinance | `https://stablefinance.dev/` | None |
 | Otto (automatic) | `https://x402.ottoai.services/llms-full.txt` | Catalog (ignores ranges) |
 | Vaaya (automatic) | `https://vaaya.ai/llms.txt` | Catalog (ignores ranges) |
-| x402stock (automatic) | Help | Catalog (both honor ranges) |
+| x402stock (automatic; currently offline `402 DEPLOYMENT_DISABLED`) | Help | Catalog (both honor ranges when online) |
 | 2s | `https://2s.io/2sio-avatar.png` | None (help and catalog ignore ranges) |
 
 Providers opting out of cover (`cover_traffic_enabled = false`) because their
 checked static resources return `200`, redirect, are missing, are shorter than
 1,024 bytes, or use HTTP/1.1: AgOSINT, AgentFund, AgentUtility, APEX Faucet,
-Arkham, Atlas Google Patents, Banking Compliance, BotSmith, Claw402,
+Arkham, Atlas Google Patents, Atlas Market Data, Banking Compliance, BotSmith, Claw402,
 CompanyRecords, Curl, Duo Leads, Exa, ForgeMesh, Glim, Global Legal
 Entities, IPIntel, Kronos, Locus, LoneStarOracle, Maxwell, NetIntel,
-Onchaincheck, RelayShield (and phone companion), SocialFetch, Strale, and
-Vextorium.
+Onchaincheck, RelayShield (and phone companion), SiftingIO, SocialFetch,
+Strale, and Vextorium.
 Deployments may re-enable cover by supplying a verified same-origin range
 resource (for HTTP/2 providers).
 
@@ -155,6 +156,7 @@ API changes.
 | AgentUtility | Local OpenAPI and registry tag and alias join; excludes persistent watch-page. |
 | AgOSINT | Excludes `/mpp` rail; `/x402` anchors names; root `base_url` fixes `/v1`. |
 | Arkham | Excludes three SIWX discovery routes. |
+| Atlas Market Data | Full catalog; consolidated OHLC bars, options contract index, futures, FINRA short interest, and US macro series. |
 | BlockRun | Excludes async and hybrid media jobs, wallet lifecycles, `/api/v1/rpc`, and trade submission; keeps literal fixed-symbol paths. |
 | botsmith, Google Trends | Structured price metadata is advisory. |
 | Claw402 | Keeps open JSON passthrough for sparse RootData POST bodies. |
@@ -174,8 +176,10 @@ API changes.
 | Otto | Excludes `Execution` tag and `/full-auto` router. |
 | RegimeShift | Relative spec server pinned to `https://regimeshift.xyz/api`; long-poll `/match` needs `--read-timeout-seconds 320`. |
 | RelayShield | Excludes metered and account routes, TAP intent and settle, and file-scan polling; optional authored phone companion. |
+| SiftingIO | Excludes eight routes declaring reserved `Accept-Encoding` transport headers (bars, snapshot, screener, XBRL financials); stock bars and last-quote routes are single-exchange IEX-only rather than consolidated tape. |
 | SocialFetch | Excludes account, monitor ownership, and webhooks; preserves public `GET /v1/monitors/sources`. |
 | StableEnrich | Excludes Hunter verifier jobs, Cloudflare crawl jobs, and Aerial View video jobs. |
+| StableFinance | Excludes `GET /api/filings` (mixed string-or-array `anyOf` query parameter); remaining `/api` catalog covers consolidated price snapshots, OHLCV, SEC filing items, segmented financials, ETF holdings, screener, and central bank policy rates. |
 | Straits | Local authored union of 10 premium OpenAPI GETs and 38 documented free GETs. |
 | Vaaya | Excludes MPP-only video, upload and async jobs, accounts, messaging, and payment forwarding. |
 | x402-list | Exposes public reads, `/assess`, `/suggestions`, and `/submit`; excludes owner-token routes. |
@@ -269,9 +273,9 @@ keeping numeric tariffs in `pricing_description`.
 
 ## botsmith.toml | x402.botsmith.dev
 
-Same-path `GET`/`POST` routes (defaulting to `POST`) covering X, Reddit
+Same-path `GET` and `POST` routes (defaulting to `POST`) covering X, Reddit
 (search, subreddit listings, and threaded post discussions with cursors), and
-Polymarket using `format = "x402"` dollar strings ($0.01-$0.05 observed).
+Polymarket using `format = "x402"` dollar strings ($0.005-$0.05 observed).
 
 - X search can return a continuation cursor longer than the schema's declared
   input limit (do not truncate it or treat page 1 as complete).
@@ -1236,3 +1240,61 @@ aggregate catalog for three reasons:
   an unauthenticated, free status poll keyed by a returned lookup ID.
 - `orthogonal-trestle.toml` data is not a consumer report and must not be used
   for FCRA-regulated decisions.
+
+## atlas-marketdata.toml | Atlas Market Data (marketdata.use.x402atlas.com)
+
+Full 23-operation catalog with `x-payment-info` pricing ($0.015/call) and lazy
+`llms.txt` help. Covers consolidated US stock, crypto (`X:` prefix), forex
+(`C:` prefix), and options (`O:` prefix) OHLC bars with VWAP and trade counts,
+options contract metadata, futures products, contracts, and bars, FINRA short
+interest and daily short volume, dividends, splits, ticker overview, Treasury
+yields, inflation and Cleveland Fed expectations, labor market, and technical
+indicators.
+
+- Optional cover is disabled (`cover_traffic_enabled = false`) because
+  `/openapi.json`, `/llms.txt`, and `/` return HTTP/2 `200` and ignore byte
+  ranges.
+- `/options-contracts` returns contract metadata (option ticker, strike,
+  expiration, exchange), not live bid, ask, and IV chains; individual option
+  bars are read via `/aggregates`.
+
+## stablefinance.toml | StableFinance (stablefinance.dev)
+
+Catalog under the `/api` naming anchor (`x-payment-info` at $0.02/call) with
+lazy `llms.txt` help covering real-time consolidated equity snapshots,
+historical OHLCV bars, extracted SEC filing item text (such as 10-K Item 1A),
+normalized, as-reported, and segmented financials, fundamental screener, ETF
+and index-fund holdings, insider and 13F data, and global central bank policy
+rates.
+
+- Excludes `GET /api/filings` because its `filing_type` query parameter
+  declares a mixed string-or-array `anyOf` schema without a single
+  query-serialization contract.
+- `[cover_traffic]` targets `https://stablefinance.dev/`, which serves HTTP/2
+  `206` identity-encoded byte ranges at offsets `0` and `1024`.
+
+## siftingio.toml | SiftingIO Market Data (x402.sifting.io)
+
+Catalog under the `/v1` naming anchor (`x-payment-info` at $0.002-$0.02/call)
+with lazy `llms.txt` help covering US FOMC and agency economic calendars
+(`Fed`, `BLS`, `BEA`, `Census`, `DOL`, `EIA`), market status, trading hours,
+and holiday calendars, ticker search, DEF 14A executive compensation,
+year-over-year 10-K risk-factor diffs, and SEC filing sections.
+
+- Excludes eight operations via `exclude_operations` (`GET /v1/hist/stocks/{ticker}/bars`,
+  `GET /v1/hist/commodities/{symbol}/bars`, `GET /v1/hist/crypto/{symbol}/bars`,
+  `GET /v1/hist/forex/{pair}/bars`, `GET /v1/snapshot/{venue}`,
+  `GET /v1/fnd/stocks/screener/{concept}/{period}`,
+  `GET /v1/fnd/stocks/{ticker}/financials`, and
+  `GET /v1/fnd/stocks/{ticker}/financials/{concept}`) because they declare an
+  optional `Accept-Encoding` header parameter, which the catalog compiler
+  rejects as a reserved transport header.
+- **Do not re-enable SiftingIO equity bars or last-quote routes for consolidated
+  US equity analysis:** `/v1/hist/stocks/{ticker}/bars` and
+  `/v1/last/quote/stocks/{ticker}` serve single-exchange IEX-only volume (~6%
+  of consolidated tape) and sub-penny single-venue prints. Use
+  `atlas-marketdata` and `stablefinance` for consolidated US equity prices and
+  OHLCV bars.
+- Optional cover is disabled (`cover_traffic_enabled = false`) because
+  `/openapi.json`, `/llms.txt`, and `/` return HTTP/2 `200` and ignore byte
+  ranges.
