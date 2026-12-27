@@ -10,7 +10,7 @@ exclude = ["/api/memory", "/api/my-usage", "/api/receipts", "/api/attest", "/api
 include = ["/api", "/v1", ""]
 read_timeout_seconds = 90
 help_url = "https://agent402.tools/llms.txt"
-instructions_text = "Preserve partial/truncated and per-step failure markers. Binary PNG/JPEG/WebP becomes MCP images; other encoded media and hosted links remain JSON unless explicitly mapped. onramp_link returns a human checkout link and quote, not wallet funding. Do not request async responses or assume job polling."
+instructions_text = "Binary PNG, JPEG, and WebP responses become MCP images; other encoded media and hosted links remain JSON unless mapped. onramp_link returns a human checkout link and quote rather than wallet funding. Do not request async responses."
 
 [pricing]
 source = "catalog"

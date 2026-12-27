@@ -10,7 +10,7 @@ include = ["/api/x402", ""]
 exclude_operations = ["POST /api/x402/arc-passport", "POST /api/x402/x1-passport", "GET /api/x402/market-feature", "GET /api/x402/room-meal", "GET /api/x402/room-upgrade", "GET /api/x402/pay-safe-credits", "GET /api/x402/api-pass", "GET /api/x402/api-pass-pro"]
 help_url = "https://apexfaucet.xyz/llms.txt"
 recommended_tools = ["apexfaucet_page_extract", "apexfaucet_page_markdown", "apexfaucet_web_read", "apexfaucet_pdf_text", "apexfaucet_site_extract", "apexfaucet_site_map", "apexfaucet_research_search", "apexfaucet_company_check", "apexfaucet_help"]
-instructions_text = "Preserve final URLs, truncation, source errors and observation times. Successful extraction does not establish that the requested document was retrieved. Some purchases can deliver a promotional NFT to the paying address on Arc; no extra action is required."
+instructions_text = "Check truncation and source error fields in extracted responses. Some purchases deliver a promotional NFT to the paying address on Arc; no action is required."
 
 [overrides.apexfaucet_page_extract]
 description = "Read a public page after JavaScript rendering, including visible text, headings and resolved links. Returns final URL, HTTP status and truncation. Set full=1; programmatic calls may charge without it. Bot walls fail explicitly."
@@ -31,7 +31,7 @@ description = "Discover URLs from robots.txt and nested or gzipped sitemaps, up 
 description = "Extract a public PDF's text layer page by page, with page count and file size. Up to 15 MB and 200 pages. Scans without text, invalid PDFs and unreadable files are refused before payment."
 
 [overrides.apexfaucet_research_search]
-description = "Search selected open research sources, returning credited titles, links, excerpts, dates and source facts. Choose sources and limit per source; preserve each source's errors and licence. This returns ranked results, not full articles or comments."
+description = "Search selected open research sources, returning credited titles, links, excerpts, dates, and licence fields. Choose sources and limit per source; returns ranked excerpts rather than full articles."
 
 [overrides.apexfaucet_company_check]
 description = "Resolve company identity using GLEIF and SEC EDGAR by name, LEI or US ticker. Returns registration facts, reported parents and eight recent filings. Nonexact names are flagged; absent companies are answered before payment. Not sanctions or credit screening."
@@ -62,7 +62,7 @@ description = "Screen up to 20 comma-separated Arc payees for address-poisoning,
 description = "Screen an Arc payee for address-poisoning, blacklist and sanctions signals. Optional payer adds counterparty lookalikes; payer and amount can bind a signed voucher. Returns evidence and a verdict without sending funds."
 
 [overrides.apexfaucet_check_duplicate]
-description = "Check and record a payment fingerprint from resource, payee, amount and nonce. Returns a signed freshness verdict within window; repeating a fingerprint can change the verdict to DUPLICATE. This does not verify settlement or authorize payment."
+description = "Check and record a payment fingerprint from resource, payee, amount, and nonce. Returns a signed freshness verdict within window; repeating a fingerprint changes the verdict to DUPLICATE."
 
 [overrides.apexfaucet_check_duplicate_batch]
 description = "Check and record up to 20 payment fingerprints supplied as a JSON-encoded items array. Returns one signed freshness verdict per row; duplicates within the batch are recorded in order. Oversized batches are refused before recording or charging."
@@ -74,7 +74,7 @@ description = "Generate an SVG glyph for a past drand quicknet round. Returns ar
 description = "Generate a 12-round drand quicknet SVG artwork, its twelve words and a sentence. Returns randomness, signatures and an artwork receipt; this is generative art."
 
 [overrides.apexfaucet_funding_gap]
-description = "Rank current Hyperliquid funding spreads against Binance, Bybit, Bitget and Gate after published base-tier taker fees over a 24-hour hold. Returns direction, gross/net APR, fees, OI, volume and observed persistence. Preserve missing venues and USDC/USDT distinctions."
+description = "Rank current Hyperliquid funding spreads against Binance, Bybit, Bitget, and Gate after published base-tier taker fees over a 24-hour hold. Returns direction, gross and net APR, fees, OI, volume, and persistence."
 
 [overrides.apexfaucet_funding_rates]
 description = "Read perp funding rates across Hyperliquid, Binance, Bybit, Bitget and Gate with native funding intervals, hourly normalization, volume and open interest. Boards require $5 million 24-hour volume on one venue and quotes from two venues. Preserves venue failures; Hyperliquid uses USDC and the other venues use USDT. No fee-adjusted spread ranking."

@@ -7,7 +7,7 @@ prefix = "agdata"
 include = ["/x402", ""]
 # Both /x402 and /mpp aliases explicitly accept x402 payments.
 help_url = "https://agdata.shveik.dev/llms.txt"
-instructions_text = "Quotes reflect the requested result count; preserve delivered counts, partial results and truncation indicators. Validate request bodies before calling: an invalid unpaid body can still receive a quote."
+instructions_text = "Quotes reflect the requested result count; check truncation indicators in the response. Validate request bodies before calling because an invalid body can still receive a paid quote."
 
 [overrides.agdata_screenshot.params]
 format = "jpeg (default), png, webp or pdf. Returns ordinary JSON with imageBase64 and contentType, not an inline MCP image; decode the base64 to obtain the image or PDF."

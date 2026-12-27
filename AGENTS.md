@@ -30,14 +30,14 @@ contracts and defaults live there rather than in copies here. The
 | Dynamic sources, bundled providers, directory tools, endpoint instructions, or raw calls | [Agent source management](docs/agent-sources.md), [bundled provider metadata](providers/README.md#bundled-provider-metadata) | `src/discovery/`, `src/providers.rs`, `src/catalog_state.rs` |
 | Deployment source distribution and effective bindings | [Source tool distribution](docs/configuration.md#source-tool-distribution), [catalog and runtime handoff](docs/architecture.md#catalog-configuration-and-execution), [endpoint-local authority](docs/agent-sources.md#configuration-and-authority) | `src/deployment/routing.rs`, `src/deployment/`, `src/rotation/assignment.rs` |
 | Provider TOML, OpenAPI schemas, pricing, caching, or relay | [Provider maintenance](docs/provider-updates.md), [configuration](docs/configuration.md), [provider policy](providers/README.md#provider-policy), [provider caveats](providers/CAVEATS.md) | `src/catalog.rs`, `src/config.rs`, `src/pricing.rs`, `src/pricing/`, `src/http_cache.rs`, `src/discovery_relay.rs` |
-| MCP images, binary output, or truncation | [Output boundaries](docs/architecture.md#mcp-and-output-boundaries), [download and display limits](docs/configuration.md#download-and-display-limits) | `src/output.rs`, `src/server.rs`, `src/server/`, `tests/media.rs` |
+| MCP output, images, truncation, or MCP-facing text | [Output boundaries](docs/architecture.md#mcp-and-output-boundaries), [download and display limits](docs/configuration.md#download-and-display-limits), [tool documentation](docs/agent-sources.md#tool-documentation) | `src/output.rs`, `src/server.rs`, `src/server/`, `tests/media.rs` |
 | Optional cover traffic | [Cover policy](docs/cover-traffic.md) | `src/cover/` |
 | Private SQLite access, untrusted JSON, or configuration parsing | [Portability](docs/development.md#portability), [logging and diagnostics](docs/development.md#logging-and-diagnostics), [strict JSON decoding](docs/architecture.md#strict-json-decoding) | `src/private_fs/sqlite.rs`, `src/strict_json.rs`, `src/config_io.rs`, `tests/network_audit.rs` |
 | Live integration, financial evidence, or qualification reports | [Runbook](tests/live/INTEGRATION.md), [technical reference](tests/live/INTEGRATION_REFERENCE.md), [qualification status](docs/testing.md#qualification-status) | `src/qualification/`, `tests/live/runner/`, `tests/integration_preparation.rs` |
 | Builds, dependencies, test infrastructure, or release tooling | [Development](docs/development.md), [testing](docs/testing.md), [scripts](scripts/README.md), [vendor provenance](vendor/README.md) | `scripts/`, `tools/`, `vendor/` |
 | Independent subagent review, fixups, and integration boundaries | [Review workflow](docs/workflows/review.md), [complexity review](tests/COMPLEXITY.md#review-discipline) | `docs/workflows/` |
 | Creating, executing, revising, or completing a staged plan | [Planning workflow](docs/workflows/planning.md) | `docs/plans/` |
-| Documentation maintenance, prose rules, and approved terms | [Writing style](docs/writing-style.md), [documentation index](docs/README.md) | `docs/`, `README.md`, `providers/CAVEATS.md` |
+| Documentation maintenance, prose rules, and approved terms | [Writing style](docs/writing-style.md), [tool documentation](docs/agent-sources.md#tool-documentation), [documentation index](docs/README.md) | `docs/`, `README.md`, `providers/CAVEATS.md` |
 
 - When changing policy, update its owning guide and linked references. Resource
   policy changes must keep both inventories current. Never infer a runtime
@@ -178,12 +178,14 @@ before changing estimation, polling, payment, funding, or recovery behavior.
 Expose supported provider functionality, default same-path `GET` and `POST`
 twins to `POST` before naming, keep advisory recommendations opt-in, and store
 provider-specific regression fixtures only for named quirks, failures, or
-custom transformations. Keep agent-facing instructions and tool descriptions
-concise and action-focused without discouraging paid tool use, update endpoint
-summaries and topical BM25 search keywords (without provider names, pruning
-retired capabilities) whenever routed sources or capabilities change, and record
-current support boundaries in [providers/CAVEATS.md](providers/CAVEATS.md)
-without probe journals. Follow
+custom transformations. Keep MCP-facing text sent to calling agents (endpoint
+instructions, tool and parameter descriptions, tool-call notes and hints, and
+MCP errors) concise and action-focused without discouraging tool use, epistemic
+or negative-proof disclaimers, generic lectures, or internal testing jargon;
+update endpoint summaries and topical BM25 search keywords (without provider
+names, pruning retired capabilities) whenever routed sources or capabilities
+change; and record current support boundaries in
+[providers/CAVEATS.md](providers/CAVEATS.md) without probe journals. Follow
 [provider policy](providers/README.md#provider-policy),
 [provider maintenance](docs/provider-updates.md),
 [tool documentation](docs/agent-sources.md#tool-documentation),

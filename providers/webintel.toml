@@ -5,7 +5,6 @@ base_url = "https://api.webintel-api.workers.dev"
 prefix = "webintel"
 include = ["/api", ""]
 help_url = "https://api.webintel-api.workers.dev/llms.txt"
-instructions_text = "Preserve timestamps, source URLs, feed failures, truncation and cached coverage. Missing threat indicators do not prove safety; news snippets and citation metadata do not replace full text."
 
 [pricing]
 source = "catalog"

@@ -10,19 +10,19 @@ include = ["/api", ""]
 # Discovery advertises this paid route, but publishes no full request contract.
 # The free MCP preview schema does not establish the paid campaign body.
 exclude_operations = ["POST /api/campaign"]
-instructions_text = "Results reflect a limited US banking rules database. Verify cited requirements and current applicability before publishing financial promotions."
+instructions_text = "Screens US banking marketing copy against a 56-rule database."
 
 [overrides.banking_compliance_check]
-description = "Check banking copy against 56 provider rules; returns violations, warnings and citations. Advisory screening only: sampled rules omitted legal conditions and misidentified subsections. Verify requirements against current authoritative text."
+description = "Check banking copy against 56 US banking rules; returns violations, warnings, and rule citations."
 
 [overrides.banking_compliance_lookup]
-description = "Search 56 provider-authored US banking rules by keyword. Returns rule summaries and citations, which can be inaccurate; verify against authoritative text. The advertised Reg DD filter returned no APY matches while unfiltered search succeeded."
+description = "Search 56 US banking rules by keyword; returns rule summaries and citations. Omit the Reg DD filter when searching for APY rules."
 
 [overrides.banking_compliance_lookup.params]
-regulation = "Optional regulation filter. Advertised short name Reg DD yielded no APY matches in a sample; omit this filter if a keyword search unexpectedly returns none."
+regulation = "Optional regulation filter. Omit this filter when searching for APY rules or if a filtered keyword search returns no matches."
 
 [overrides.banking_compliance_generate]
-description = "Draft bank or credit-union product posts for review. A sample invented a website and claimed Member FDIC despite fdic_insured=false. Verify every claim, disclosure and placeholder before use; provider validation is not legal approval."
+description = "Draft bank or credit-union product posts for review. May invent a website or claim Member FDIC even when fdic_insured=false."
 
 [pricing]
 source = "catalog"

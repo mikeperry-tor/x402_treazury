@@ -6,7 +6,7 @@ name = "Global Legal Entities (x402 Atlas)"
 base_url = "https://legal-entities.use.x402atlas.com"
 prefix = "legal_entities"
 help_url = "https://legal-entities.use.x402atlas.com/llms.txt"
-instructions_text = "Search company names to obtain LEIs for entity and parent lookups. Preserve entity status separately from LEI registration status; accounting-consolidation parents do not establish natural-person beneficial ownership."
+instructions_text = "Search company names to obtain LEIs for entity and parent lookups. Parent endpoints return accounting-consolidation parents rather than natural-person beneficial owners."
 
 [overrides.legal_entities_search]
 description = "Find company legal names, LEIs, jurisdictions and registration status using nonempty query and optional page. Returns up to ten matches per page. Omitted or empty query returns a fixed paid sample, not a live search."

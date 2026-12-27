@@ -7,7 +7,7 @@ base_url = "https://concordancehq.duckdns.org"
 prefix = "concordance"
 include = ["/tools", ""]
 additional_properties = false
-instructions_text = "Company briefs may contain partial sections; corroboration counts distinct sources, not independently verified truth."
+instructions_text = "Company briefs may omit unavailable sections; corroboration counts distinct reporting sources."
 help_url = "https://concordancehq.duckdns.org/llms.txt"
 
 [overrides]
@@ -34,7 +34,7 @@ company = "Ticker (AAPL) or company name (Apple). Coverage is a bounded vendor w
 description = "Aggregate cited search hits across source categories for a topic. Returns structured category groups, not a generated summary."
 
 [overrides.concordance_corroboration]
-description = "Find matches for a claim grouped by source. Source counts help trace coverage but do not establish independent verification or truth."
+description = "Find matches for a claim grouped by reporting source."
 
 [overrides.concordance_timeline]
 description = "Track topic coverage chronologically across aggregated sources, oldest first."

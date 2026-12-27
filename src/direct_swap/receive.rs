@@ -198,7 +198,7 @@ pub(super) fn instructions(operation: &DirectOperation, now: Option<u64>) -> Val
         "requested_refund_start_utc":refund,"seconds_until_requested_refund_start":until_refund,
         "deposit_address_expires_at_utc":expires,"seconds_until_deposit_address_expiry":until_expiry,
         "deposit_address_cold_at_utc":cold,"seconds_until_deposit_address_cold":until_cold,
-        "payer_instruction":format!("This request is for one deposit of exactly {} atomic units of {} on {} to recipient, with network fees paid separately so they do not reduce the deposit and deposit_memo included when present. Never reuse this swap receive address. Another payment requires a new request_id and fresh quote/address; an identical retry only retrieves this original request. A different deposited amount can fail or be refunded. Refund-start time does not guarantee refund completion.",
+        "payer_instruction":format!("This request is for one deposit of exactly {} atomic units of {} on {} to recipient, with network fees paid separately so they do not reduce the deposit and deposit_memo included when present. Never reuse this swap receive address. Another payment requires a new request_id and fresh quote and address; an identical retry only retrieves this original request. A different deposited amount can fail or be refunded.",
             operation.terms["amount"].as_str().unwrap_or("the stated amount"),
             operation.terms["asset_id"].as_str().unwrap_or("the source asset"),
             operation.terms["chain"].as_str().unwrap_or("the source chain"))

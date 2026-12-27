@@ -112,7 +112,7 @@ fn definitions_for(config: &Config, foreign: bool) -> Vec<rmcp::model::Tool> {
         vec![],
     )];
     if config.allows_tool(ASSETS) {
-        specs.push((ASSETS, if foreign { "Search native Ironwood Zcash (ZEC) and supported foreign assets by symbol, chain, asset ID or available names. Case-insensitive literal matches rank before BM25 keyword matches; token support does not guarantee liquidity." } else { "Search the native Ironwood Zcash (ZEC) asset by symbol, chain, asset ID, or name. This listener serves native ZEC." }, json!({"query":text("Symbol, chain, asset ID or available name keywords; separate words with spaces."),"offset":{"type":"integer","minimum":0,"description":"Result offset; keep the same query."},"limit":{"type":"integer","minimum":1,"default":25,"description":"Number of assets to return."}}), vec![]));
+        specs.push((ASSETS, if foreign { "Search native Ironwood Zcash (ZEC) and supported foreign assets by symbol, chain, asset ID, or available names. Case-insensitive literal matches rank before BM25 keyword matches." } else { "Search the native Ironwood Zcash (ZEC) asset by symbol, chain, asset ID, or name. This listener serves native ZEC." }, json!({"query":text("Symbol, chain, asset ID or available name keywords; separate words with spaces."),"offset":{"type":"integer","minimum":0,"description":"Result offset; keep the same query."},"limit":{"type":"integer","minimum":1,"default":25,"description":"Number of assets to return."}}), vec![]));
     }
     let asset_fields = || {
         if foreign {
@@ -138,7 +138,7 @@ fn definitions_for(config: &Config, foreign: bool) -> Vec<rmcp::model::Tool> {
             );
             properties["refund_after_seconds"] = json!({
                 "type":"integer","minimum":1,"default":7200,
-                "description":"Foreign only: request refund handling after this many seconds (default two hours, not a NEAR maximum or refund-completion guarantee). Status shows actual deposit-address expiry separately."
+                "description":"Foreign only: request refund handling after this many seconds (default 7200). Status shows deposit-address expiry separately."
             });
         }
         specs.push((

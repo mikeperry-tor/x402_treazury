@@ -6,7 +6,7 @@ name = "Google Patents Search & Data (x402 Atlas)"
 base_url = "https://google-patents.use.x402atlas.com"
 prefix = "google_patents"
 help_url = "https://google-patents.use.x402atlas.com/llms.txt"
-instructions_text = "Prefer precise quoted phrases joined with AND and assignee, office, date or verified classification restrictions; broad free text can rank noisily. Check a small result page before broadening. Pass a patent_id from search into details. Preserve source dates, family coverage and missing fields. Snippets do not replace original claims or establish legal status."
+instructions_text = "Prefer precise quoted phrases joined with AND plus assignee, office, date, or classification filters; broad free text ranks noisily. Pass patent_id from search into details."
 
 [response_mappings."GET /search"]
 omit = ["/results/*/figures"]
@@ -21,7 +21,7 @@ num = "Start at 10 and inspect relevance before requesting more. Range 10-100."
 sort = "Date order: new or old by filing date. Omit for relevance; changing date order does not narrow the query."
 
 [overrides.google_patents_patent]
-description = "Retrieve a patent by patent_id returned from search, including abstract, claims, inventors, assignees, dates, classifications, family applications and PDF link. Preserve missing fields and verify legal conclusions against original records."
+description = "Retrieve a patent by patent_id from search, including abstract, claims, inventors, assignees, dates, classifications, family applications, and PDF link."
 
 [overrides.google_patents_help]
 description = "Read this Atlas bridge's request and pricing guide."

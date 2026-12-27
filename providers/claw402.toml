@@ -10,7 +10,7 @@ recommended_tools = ["claw402_coinank_indicator_fear_greed", "claw402_coinank_in
 include = ["/api/v1", ""]
 read_timeout_seconds = 90
 help_url = "https://claw402.ai/llms.txt"
-instructions_text = "Market, company and model research. Omit stream or set false on model gateways. Hosted assets remain links; image-result completeness is unqualified."
+instructions_text = "Market, company, and model research. Omit stream or set false on model gateways; hosted media assets remain links."
 
 [overrides.claw402_help]
 description = "Read Claw402’s API parameters and pricing. Ignore the guide’s advice to automatically re-sign failed payments."

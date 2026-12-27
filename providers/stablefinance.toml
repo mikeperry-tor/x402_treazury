@@ -9,7 +9,7 @@ include = ["/api", ""]
 # (`filing_type`) which has no single query-serialization contract.
 exclude_operations = ["GET /api/filings"]
 help_url = "https://stablefinance.dev/llms.txt"
-instructions_text = "Use uppercase US equity tickers (e.g. AAPL) and central bank codes (FED, ECB, BOJ). Check supported ticker endpoints if an obscure symbol returns 400 or 404. Use filings_items for extracted SEC filing sections such as 10-K Item 1A Risk Factors."
+instructions_text = "Use uppercase US equity tickers (e.g. AAPL) and central bank codes (FED, ECB, BOJ). Use the supported-ticker endpoints to look up available symbols, and use filings_items for extracted SEC filing sections such as 10-K Item 1A Risk Factors."
 
 # Unsigned probes verified HTTP/2 identity-encoded byte ranges at offsets 0 and 1024.
 # Use the static resource instead of the range-ignoring catalog; keep default cover budgets.

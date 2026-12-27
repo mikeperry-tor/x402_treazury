@@ -10,7 +10,7 @@ exclude = ["/api/v1/credits/buy", "/api/v1/alerts/subscriptions", "/mcp"]
 # Decision GETs require unsupported CSV-array query serialization.
 exclude_operations = ["POST /api/v1/feedback", "GET /api/v1/decision", "GET /api/v1/decision/{symbol}"]
 help_url = "https://api.marketintelligenceapi.com/llms.txt"
-instructions_text = "Preserve timestamps, source attribution, module availability and measured track records. Several flow metrics share one underlying trade source; do not count them as independent evidence. Missing coverage is not a neutral market signal."
+instructions_text = "Several flow metrics derive from the same underlying trade feed."
 
 [pricing]
 source = "catalog"

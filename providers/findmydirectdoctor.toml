@@ -5,7 +5,7 @@ base_url = "https://api.findmydirectdoctor.com"
 prefix = "findmydirectdoctor"
 include = ["/v1", ""]
 help_url = "https://api.findmydirectdoctor.com/llms.txt"
-instructions_text = "Preserve source dates, coverage and evidence grades. Missing prices or practice statements do not mean free care or unavailable services. Confirm prices and availability with the practice; hospital facility prices, Medicare benchmarks and drug acquisition costs describe different costs."
+instructions_text = "Hospital facility prices, Medicare benchmarks, and drug acquisition costs represent separate cost datasets."
 
 [overrides.findmydirectdoctor_doctors_search]
 description = "Find US DPC, concierge and cash-pay doctors near a ZIP, coordinates or city and state. Filter by specialty, membership price, language, insurance stance or access needs. Returns clinicians, practices, contact details and published monthly fees. City lookup requires listed practices; use ZIP or coordinates otherwise. Page with next_cursor."

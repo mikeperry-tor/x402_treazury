@@ -5,7 +5,7 @@ base_url = "https://medical-codes.x402tookit.com"
 prefix = "medical_codes"
 include = [""]
 help_url = "https://medical-codes.x402tookit.com/llms.txt"
-instructions_text = "Reference data only: preserve code sets, source dates and the distinction between a code existing and a payer covering it. Missing codes may be newer or older than the served data. Prefer 2s for ICD-10 and RxNorm, which include descriptions, billable status and drug profiles at lower prices."
+instructions_text = "Prefer 2s for ICD-10 and RxNorm lookups, which include descriptions, billable status, and drug profiles at lower prices."
 
 [pricing]
 source = "catalog"
@@ -17,7 +17,7 @@ description = "Look up an ICD-10-CM diagnosis code and return its official descr
 pricing_description = "Cost: ~$0.03/call [spec]."
 
 [overrides.medical_codes_icd10_parse]
-description = "Parse an ICD-10-CM code into category, subcategory and extension, name its chapter and check the format offline. Parsing does not establish that the code is valid or billable."
+description = "Parse an ICD-10-CM code offline into category, subcategory, extension, and chapter, and validate syntax only."
 pricing_description = "Cost: ~$0.02/call [spec]."
 
 [overrides.medical_codes_icd10_search]

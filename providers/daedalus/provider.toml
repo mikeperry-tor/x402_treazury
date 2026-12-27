@@ -50,7 +50,7 @@ exclude_operations = [
   "POST /v1/site-audit/reviewed"
 ]
 help_url = "https://agents.daedalusdevelopmentgroup.com/llms.txt"
-instructions_text = "Supply your stable X-Agent-Id when requested; use the same identity for related calls. Signed DDG verdicts attest the vendor's checks, not completeness or independent certification. Preserve unknowns and evidence scope."
+instructions_text = "Supply a stable X-Agent-Id when requested and reuse the same identity across related calls."
 
 [pricing]
 source = "catalog"
@@ -58,5 +58,5 @@ format = "payment-info"
 key = "x-payment-info"
 
 [overrides.daedalus_security_audit_deep]
-description = "Audit supplied code or files for static security findings. Returns evidence, remediation and a vendor-signed certificate; preserve detector coverage and unknowns."
+description = "Audit supplied code or files for static security findings. Returns evidence, remediation, and a vendor-signed certificate."
 pricing_description = "Cost: ~$0.01/call [spec]."

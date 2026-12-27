@@ -425,7 +425,7 @@ impl ExchangeError {
 impl std::fmt::Display for ExchangeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.may_have_charged {
-            return f.write_str("A payment may already have settled. An authorization may still charge or execute. Please do not automatically repeat this logical call");
+            return f.write_str("A payment may already have settled or may still charge; do not automatically repeat this call");
         }
         if self.non_read.is_some() {
             return f.write_str("API execution failed");

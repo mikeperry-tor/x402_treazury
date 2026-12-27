@@ -5,7 +5,6 @@ base_url = "https://api.shopsocial-api.workers.dev"
 prefix = "shopsocial"
 include = ["/api", ""]
 help_url = "https://api.shopsocial-api.workers.dev/llms.txt"
-instructions_text = "Preserve source URLs, observation dates, public-view coverage, unavailable fields and per-item failures. Public feeds and page previews do not establish complete history, hidden contacts or private content."
 
 [overrides.shopsocial_help]
 description = "Read SiteCheck's social and shopping endpoint guide, prices and public-source coverage. Use exposed schemas for exact inputs."

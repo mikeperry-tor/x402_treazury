@@ -4,7 +4,7 @@ name = "US Biomedical Grants (NIH, x402 Atlas)"
 base_url = "https://biomedical-grants.use.x402atlas.com"
 prefix = "biomedical_grants"
 help_url = "https://biomedical-grants.use.x402atlas.com/llms.txt"
-instructions_text = "Use supported grant-style project numbers from search to retrieve funding history or linked publications. Preserve fiscal years, source dates, partial and completeness markers; one search record represents one project's fiscal year, not its lifetime funding."
+instructions_text = "Use grant project numbers from search to retrieve funding history or linked publications. Each search record represents one project's single fiscal year rather than lifetime funding."
 
 [overrides.biomedical_grants_investigator]
 description = "Summarize NIH funding for investigator name, optionally filtered by fiscal_year. Returns totals, yearly/institute/mechanism breakdowns and recent awards. Check investigators and profile IDs for merged names; totals cover at most 500 records and partial marks incomplete coverage."

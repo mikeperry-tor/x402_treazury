@@ -93,7 +93,7 @@ pub(crate) fn present(error: &anyhow::Error) -> Option<String> {
     let exchange = ExchangeError::capture(error);
     let mut text = describe(error, exchange)?;
     if exchange.may_have_charged {
-        text.push_str(" A payment authorization may still charge or execute.");
+        text.push_str(" Payment may still charge.");
     }
     if exchange.may_have_charged || exchange.non_read == Some(true) {
         text.push(' ');

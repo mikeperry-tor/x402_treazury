@@ -7,4 +7,4 @@ base_url = "https://dwelldata.io"
 prefix = "dwelldata"
 include = ["/api", ""]
 help_url = "https://dwelldata.io/llms.txt"
-instructions_text = "Coverage is 4+ unit multifamily listings across ~20 Midwest and Sun Belt metros, Ohio county tax-delinquency signals, and Summit and Mahoning County sheriff-sale auctions. Queries with no match return HTTP 404 without charge; a zero count can mean out-of-coverage rather than clean."
+instructions_text = "Coverage is 4+ unit multifamily listings across ~20 Midwest and Sun Belt metros, Ohio county tax-delinquency signals, and Summit and Mahoning County sheriff-sale auctions. Queries with no match return HTTP 404 without charge."

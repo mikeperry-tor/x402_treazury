@@ -217,14 +217,10 @@ async fn banking_compliance_projects_typed_post_bodies_and_excludes_unmodeled_ca
         body_schema(check)["properties"]["include_warnings"]["type"],
         "boolean"
     );
-    assert!(check.description.contains("misidentified subsections"));
+    assert!(check.description.contains("56 US banking rules"));
     let lookup = &tools.iter().find(|t| t.path == "/api/lookup").unwrap();
     assert_eq!(body_schema(lookup)["required"], json!(["query"]));
-    assert!(
-        lookup
-            .description
-            .contains("Reg DD filter returned no APY matches")
-    );
+    assert!(lookup.description.contains("Omit the Reg DD filter"));
     let generate = &tools.iter().find(|t| t.path == "/api/generate").unwrap();
     let mut required: Vec<_> = body_schema(generate)["required"]
         .as_array()
@@ -321,7 +317,7 @@ async fn blockchainmoneymap_keeps_namespace_names_public_fallback_and_usdc_price
         .find(|t| t.name == "bmm_wallet_snapshot")
         .unwrap();
     assert!(wallet.description.contains("$0.01/call [spec]"));
-    assert!(wallet.description.contains("partial response"));
+    assert!(wallet.description.contains("missing-source notes"));
     let diagnostic = tools
         .iter()
         .find(|t| t.name == "bmm_x402_failure_fact_classifier")
@@ -345,7 +341,7 @@ async fn blockchainmoneymap_keeps_namespace_names_public_fallback_and_usdc_price
     assert!(
         revocation
             .description
-            .contains("separately supplied authorization proof")
+            .contains("caller-supplied authorization proof")
     );
     assert_eq!(
         body_schema(revocation)["required"],
@@ -733,12 +729,9 @@ async fn ax1_projects_external_request_and_preserves_free_receipt_routing() {
     );
     let tools = catalog::build_tools(&cfg, &doc, "ax1").unwrap();
     let buy = tools.iter().find(|t| t.name == "ax1_resource").unwrap();
-    assert!(
-        buy.description
-            .contains("No account or Privy session is required")
-    );
-    assert!(buy.description.contains("requestKey is optional"));
-    assert!(buy.description.contains("new purchase"));
+    assert!(buy.description.contains("tokenAddress"));
+    assert!(buy.description.contains("operation_id"));
+    assert!(buy.description.contains("result.disclaimer"));
     assert!(!buy.description.contains("Console mode"));
     assert!(!buy.description.contains("Paid execution still requires"));
     assert_eq!(body_schema(buy)["required"], json!(["tokenAddress"]));
@@ -2433,7 +2426,11 @@ async fn vaaya_selects_synchronous_x402_research_and_routes_json_filters() {
         .iter()
         .find(|t| t.name == "vaaya_fundable_company")
         .unwrap();
-    assert!(fundable.description.contains("mismatched 1 of 10"));
+    assert!(
+        fundable
+            .description
+            .contains("total_raised can lag the latest round")
+    );
     assert_eq!(
         tools
             .iter()

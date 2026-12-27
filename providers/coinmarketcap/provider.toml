@@ -9,7 +9,7 @@ include = ["/x402", ""]
 # We intentionally do not advertise a product User-Agent at this stage, so the
 # help tool is unavailable. Re-enable only with an explicit User-Agent decision.
 # help_url = "https://coinmarketcap.com/api/documentation/pro-api-reference/keyless-public-api.md"
-instructions_text = "Prefer public-api counterparts when their coverage meets the request. Preserve status.error_code, source timestamps and pagination; HTTP success alone does not prove a successful data result. CoinMarketCap IDs disambiguate duplicate symbols. Comma-separated selectors are strings, not arrays."
+instructions_text = "Prefer public-api counterparts when their coverage fits. Check status.error_code even on HTTP 200 responses. Use CoinMarketCap IDs to disambiguate duplicate symbols, and pass comma-separated selectors as strings rather than arrays."
 
 [pricing]
 source = "catalog"

@@ -183,7 +183,11 @@ async fn vaaya_fundable_lookup_and_search_retain_their_distinct_tariffs() {
     assert!(lookup.description.contains("$0.10/call"));
     assert!(!lookup.description.contains("$0.01/call"));
     assert!(search.description.contains("$0.01/call"));
-    assert!(lookup.description.contains("Verify identity"));
+    assert!(
+        lookup
+            .description
+            .contains("total_raised can lag the latest round")
+    );
 }
 
 #[tokio::test]

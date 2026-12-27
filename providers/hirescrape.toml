@@ -24,11 +24,11 @@ sites = "Job boards to query (defaults to all 8 boards when omitted). Select onl
 
 [overrides.hirescrape_instagram.params]
 mode = "Use one of the schema enum values (profile, basic_profile, user_posts, post, transcript, search_reels, post_comments, user_reels, highlights, highlight_detail, song_reels, embed); ignore legacy mode names in vendor prose."
-limit = "Max records to collect (default 20). Keep well below 200 to reduce async handoffs; small requests do not guarantee inline results."
+limit = "Max records to collect (default 20). Keep well below 200 to reduce async handoffs."
 
 [overrides.hirescrape_linkedin.params]
 mode = "Use one of the schema enum values (profile, company, company_posts, post); ignore legacy person/job search mode names in vendor prose that are absent from the request schema."
-limit = "Max items to collect (default 20). Keep well below 200 to reduce async handoffs; small requests do not guarantee inline results."
+limit = "Max items to collect (default 20). Keep well below 200 to reduce async handoffs."
 
 [overrides.hirescrape_tiktok]
 description = "Read TikTok profiles, videos, comments and transcripts, or discover popular songs, creators, videos and hashtags with trend charts. Snapshot results cannot be retrieved through this integration."
@@ -36,11 +36,11 @@ pricing_description = "Cost: ~$0.00225 per record [vendor guide]; published call
 
 [overrides.hirescrape_tiktok.params]
 mode = "Use schema enum values, not legacy names from the guide. Some modes may return snapshots that cannot be retrieved here."
-limit = "Max records to collect (default 20). Keep well below 200 to reduce async handoffs; small requests do not guarantee inline results."
+limit = "Max records to collect (default 20). Keep well below 200 to reduce async handoffs."
 
 [overrides.hirescrape_tiktok_shop.params]
 mode = "Use one of the schema enum values (search, products, product, reviews, showcase); ignore legacy mode names in vendor prose."
-limit = "Max items to collect (default 20). Keep below 200 to reduce async handoffs; small requests do not guarantee inline results."
+limit = "Max items to collect (default 20). Keep below 200 to reduce async handoffs."
 
 [overrides.hirescrape_youtube.params]
 mode = "Use schema enum values. The guide marks videos_by_*, channels_by_keyword and comments as async; their snapshots require unsupported SIWX retrieval. Video/channel modes may also hand off, especially for large requests."

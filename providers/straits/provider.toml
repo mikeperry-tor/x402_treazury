@@ -56,7 +56,7 @@ description = "Marine war-risk high-risk areas from the Lloyd's Joint War Commit
 pricing_description = "Free — no payment required."
 
 [overrides.straits_markets]
-description = "Read Hormuz, Iran-conflict and oil-shock odds from Kalshi, Polymarket and Manifold. Returns up to 50 matching rows; preserve total/truncated, market dates and sources. Rows flag index exclusions and incomplete Kalshi ladders."
+description = "Read Hormuz, Iran-conflict, and oil-shock odds from Kalshi, Polymarket, and Manifold (up to 50 rows; check total and truncated). Rows flag index exclusions and incomplete Kalshi ladders."
 pricing_description = "Free — no payment required."
 
 [overrides.straits_oil]
@@ -104,7 +104,7 @@ description = "Hourly cross-tab of vessels in transit by type (tanker, cargo, mi
 pricing_description = "Free — no payment required."
 
 [overrides.straits_history_feed]
-description = "Read a historical series selected by feed. index-5min retains its wire name; current ticks are ten minutes apart and older pages can contain five-minute ticks; use days up to 7 and response nextBefore as before to page older ticks. Transit history is daily; stranded and AIS-gap series contain hourly buckets with gaps. Preserve response resolution and coverage."
+description = "Read a historical series selected by feed. index-5min retains its wire name; current ticks are ten minutes apart and older pages can contain five-minute ticks; use days up to 7 and response nextBefore as before to page older ticks. Transit history is daily; stranded and AIS-gap series use hourly buckets."
 pricing_description = "Invalid before values return 400 without charge."
 
 [overrides.straits_history_feed.params]
@@ -116,7 +116,7 @@ before = "Exclusive ISO date or timestamp ending an index-history page; omit for
 description = "Download selected historical feeds as JSON or multi-section CSV. stranded and ais-gaps retain up to a year; transits retains full history. Index ticks cover only the latest seven days, with older daily aggregates; use the history tool and before for older tick-level data."
 
 [overrides.straits_risk_premium]
-description = "Read a modeled war-risk transit insurance multiple with drivers, confidence and a separately labeled static insurance reference. Recomputed every ten minutes, but its weekly IMF throughput input can lag by more than a week. Preserve input dates and model/source distinctions."
+description = "Read a modeled war-risk transit insurance multiple with drivers, confidence, and a static insurance reference. Recomputed every ten minutes; its weekly IMF throughput input can lag by more than a week."
 
 [pricing]
 source = "catalog"

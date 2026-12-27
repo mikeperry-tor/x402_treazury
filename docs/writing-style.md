@@ -1,8 +1,12 @@
 # Documentation maintenance and writing style
 
-These rules govern all maintained documentation, plans, commit messages, PR and
-issue drafts, code comments, user-visible diagnostics, and handoff notes. Use
-this guide alongside [AGENTS.md](../AGENTS.md) and
+These rules govern maintained documentation, plans, commit messages, PR and
+issue drafts, code comments, operator diagnostics, handoff notes, and
+MCP-facing text sent to calling agents (endpoint instructions, tool and
+parameter descriptions, tool-call result notes and hints, and MCP errors).
+For MCP-facing conventions and inclusion criteria, follow
+[tool documentation](agent-sources.md#tool-documentation) alongside this
+guide, [AGENTS.md](../AGENTS.md), and
 [the independent review workflow](workflows/review.md).
 
 ## Maintain current documentation
@@ -18,8 +22,8 @@ this guide alongside [AGENTS.md](../AGENTS.md) and
   explain what an operator chooses, why it matters, and what to do next, and
   link to the owning reference guide for exact contracts and edge cases.
 - **Tool rules placement:** Keep tool requirements, usage rules, and recovery
-  directives in tool descriptions and agent-facing reference sections, because
-  agents read tool descriptions rather than human guides and manual operator
+  directives in MCP-facing instructions and tool descriptions rather than human
+  guides, because calling agents read MCP tool metadata and manual operator
   workarounds drift out of date. Human guides describe those rules rather than
   telling operators to work around routine tool requirements manually;
   point-of-action security warnings (such as prompt-injection risks on
@@ -111,13 +115,15 @@ this guide alongside [AGENTS.md](../AGENTS.md) and
   rather than repeating the same boilerplate caveat after every subsection or
   list item. Only add inline caveats that prevent a concrete misunderstanding
   or safety mistake.
-- Keep internal process terms (qualification runs, replay branches, cleanup
-  passes, or plan phases) out of user-facing docs, code comments, commit
-  messages, and upstream PR and issue drafts. Keep opaque audit or review
-  finding identifiers (for example, `F9`) out of permanent docs, user-facing
-  docs, code comments, commit messages, and upstream PR and issue drafts,
-  because they lose all meaning to operators and future maintainers once the
-  review thread or plan is gone.
+- Keep internal process and testing terms (such as `qualified`, `unqualified`,
+  `sampled`, `live-verified`, qualification runs, replay branches, cleanup
+  passes, or plan phases) out of MCP-facing text, user-facing docs, code
+  comments, commit messages, and upstream PR and issue drafts. Keep opaque
+  audit or review finding identifiers (for example, `F9`) out of permanent
+  docs, MCP-facing text, user-facing docs, code comments, commit messages, and
+  upstream PR and issue drafts, because they lose all meaning to calling
+  agents, operators, and future maintainers once the review thread or plan is
+  gone.
 - Omit filler qualifiers (`"ordinary"`, `"applicable"`, `"disposable"`,
   `"harmless"`, `"affected"`, `"actual"`, `"deliberate"`, `"relevant"`,
   `"truthful"`, `"honest"`, `"usable"`, `"real"`) that add ambiguity without

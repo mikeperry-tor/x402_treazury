@@ -19,7 +19,7 @@ exclude_tags = ["Auth"]
 # API-origin catalog/help ignored byte ranges in the 2026-10-16 probe; HTTP/2
 # cover requires 206 responses. Canonical docs use a different origin.
 cover_traffic_enabled = false
-instructions_text = "LinkedIn routes are available in v1 and v2. Preserve lookupStatus, partial results, and provenance."
+instructions_text = "LinkedIn routes are available in v1 and v2. Check lookupStatus for partial or unmatched results."
 
 help_url = "https://www.socialfetch.dev/llms.txt"
 

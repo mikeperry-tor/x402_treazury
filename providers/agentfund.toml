@@ -9,7 +9,7 @@ name = "AgentFund US Economic, SEC & On-Chain Data"
 prefix = "agentfund"
 include = ["/x402", ""]
 additional_properties = false
-instructions_text = "US economic indicators, SEC filings, on-chain data and text utilities. Preserve source publication lags and revision policies. Vendor claims failed upstream requests are not billed; a failed call does not prove nonpayment."
+instructions_text = "US economic indicators, SEC filings, on-chain data, and text utilities."
 
 [pricing]
 source = "catalog"
@@ -36,7 +36,7 @@ body = "Pass an empty object when no filters are needed to send a JSON request b
 body = "Pass an empty object when no filters are needed to send a JSON request body."
 
 [overrides.agentfund_macro_retail_sales]
-description = "Retrieve a U.S. monthly retail/food-services sales summary with salesMillions, month-over-month/year-over-year changes and source. Vendor labels it ex-autos, but figures can match the auto-inclusive headline; verify aggregation before use."
+description = "Retrieve a US monthly retail and food-services sales summary with salesMillions, month-over-month and year-over-year changes, and source. Labeled ex-autos, though returned figures can match the auto-inclusive headline."
 
 [overrides.agentfund_macro_retail_sales.params]
 body = "Pass an empty object when no filters are needed to send a JSON request body."

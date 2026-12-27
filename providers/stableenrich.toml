@@ -9,7 +9,7 @@ exclude = ["/api/cloudflare/crawl", "/api/cloudflare/jobs", "/api/hunter/email-v
 include = ["/api", ""]
 read_timeout_seconds = 90
 help_url = "https://stableenrich.dev/llms.txt"
-instructions_text = "Interpret actual HTTP bodies without assuming AgentCash’s success/data wrapper. Hosted assets remain links. Use small batches; do not repeat a paid submission to retrieve a pending result. FullEnrich requires filters and search_after pagination; verify company identity."
+instructions_text = "Read HTTP bodies directly without assuming a {success, data} wrapper. Hosted assets remain links. Use small batches; do not repeat a paid submission to retrieve a pending result. FullEnrich requires filters and search_after pagination."
 
 [overrides.stableenrich_exa_search.params]
 stream = "Omit or set false. Treazury returns completed tool responses, not incremental server-sent events."
@@ -27,7 +27,7 @@ description = "Search Google Maps places (partial). For pagination, repeat the f
 description = "Search Google Maps places (full). For pagination, repeat the full original body including textQuery with its pageToken; the token belongs to that search."
 
 [overrides.stableenrich_companyenrich_org_enrich]
-description = "Enrich a company by domain. Verify identity: openai.com has resolved to the wrong entity; x.com returns 404, so use twitter.com. Employees/revenue are ranges; total_funding can lag funding rounds and excludes M&A."
+description = "Enrich a company by domain (use twitter.com rather than x.com, which returns 404). Employees and revenue are ranges; total_funding can lag funding rounds and excludes M&A."
 
 # Unsigned Tor probes verified HTTP/2 identity-encoded byte ranges at offsets 0 and 1024.
 # Use the static resource instead of the range-ignoring catalog; keep default cover budgets.

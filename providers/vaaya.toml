@@ -8,7 +8,7 @@ recommended_tools = ["vaaya_onesearch", "vaaya_fundable_company_search", "vaaya_
 exclude = ["/api/run/agentfax/send", "/api/run/agentmail", "/api/run/mailbox/send", "/api/run/autoexchange/run", "/api/run/vaaya/fetch", "/api/run/codestorage", "/api/run/files", "/api/run/letta", "/api/run/mem0", "/api/run/zep", "/api/run/modal", "/api/run/colors/generate", "/api/run/gener8ion-yung-lean-storm/generate", "/api/run/crw/crawl", "/api/run/crw/crawl_status", "/api/run/crw/extract", "/api/run/crw/extract_status", "/api/run/cueframe/create_project", "/api/run/cueframe/put_composition", "/api/run/cueframe/render", "/api/run/cueframe/upload", "/api/run/fal/upload", "/api/run/icypeas/domain-scan", "/api/run/icypeas/email-search", "/api/run/icypeas/email-verification", "/api/run/icypeas/result", "/api/run/nyne/company-funders", "/api/run/nyne/person-interactions", "/api/run/openfunnel/tam-build", "/api/run/openrouter/decisions", "/api/run/martin-estate/purchase", "/api/run/sayer-and-stone/purchase", "/api/run/postalform/order", "/api/run/twocaptcha/solve", "/api/run/twocaptcha/result"]
 include = ["/api/run/vaaya", "/api/run", ""]
 help_url = "https://vaaya.ai/llms.txt"
-instructions_text = "Research uses ok/data/charged_cents; preserve source dates and partial results. Verify company identity and funding against source articles. TheirStack jobs needs a date or company condition. Resolve EDGAR CIKs; missing matches do not prove nonregistration. Firecrawl crawl/extract completeness is unqualified: no follow-up polling or paid replay. Hosted assets remain links."
+instructions_text = "Research responses use ok, data, and charged_cents. TheirStack jobs requires a date or company filter. Firecrawl crawl and extract have no follow-up polling. Hosted assets remain links."
 
 [pricing]
 source = "catalog"
@@ -16,23 +16,23 @@ format = "payment-info"
 key = "x-payment-info"
 
 [overrides.vaaya_fundable_company]
-description = "Retrieve a company and its latest funding round, investors and source articles. Supply one of id, domain, linkedin or crunchbase. Vendor sampling mismatched 1 of 10 entities; total_raised can lag the attached round. Verify identity and prefer dated deal evidence."
+description = "Retrieve a company and its latest funding round, investors, and source articles. Supply one of id, domain, linkedin, or crunchbase; total_raised can lag the latest round."
 pricing_description = "Cost: ~$0.10/call [spec]."
 
 [overrides.vaaya_fundable_company_search]
-description = "Resolve a company to its Fundable id. Supply one of name, domain, linkedin or crunchbase; use the returned id with company. Verify returned identity and relevance."
+description = "Resolve a company to its Fundable id. Supply one of name, domain, linkedin, or crunchbase, then pass the returned id to company."
 pricing_description = "Cost: ~$0.01/call [spec]."
 
 [overrides.vaaya_courtlistener_cases]
-description = "Search US court opinions. q is required even with party_name; optional court, judge, filed_after/filed_before, order_by and cursor. Preserve court, dates, citations and source links."
+description = "Search US court opinions. q is required even with party_name; optional court, judge, filed_after, filed_before, order_by, and cursor."
 pricing_description = "Cost: ~$0.01/call [spec]."
 
 [overrides.vaaya_courtlistener_dockets]
-description = "Search federal dockets in CourtListener RECAP. q is required even with party_name. Coverage is incomplete and state coverage varies; no hits do not prove no litigation."
+description = "Search federal dockets in CourtListener RECAP. q is required even with party_name."
 pricing_description = "Cost: ~$0.01/call [spec]."
 
 [overrides.vaaya_theirstack_technographics]
-description = "List technologies associated with a company, with confidence, job-mention counts and first/last dates. Supply one of company_domain (preferred), company_name or company_linkedin_url. Resolve case-sensitive technology slugs with tech_catalog. Mentions do not prove current deployment."
+description = "List technologies associated with a company, with confidence, job-mention counts, and first and last dates. Supply one of company_domain (preferred), company_name, or company_linkedin_url; resolve case-sensitive technology slugs with tech_catalog."
 pricing_description = "Cost: ~$0.25/call [spec]."
 
 [overrides.vaaya_tako_search]
@@ -48,11 +48,11 @@ description = "Retrieve a result url from Tako search/answer: cards return backi
 pricing_description = "Cost: ~$0.05/call [spec]."
 
 [overrides.vaaya_recallradar_search]
-description = "Search consumer-product safety notices from six public authorities. Pass q (product/brand) in the POST JSON body despite the sparse schema and vendor query-parameter prose. Preserve notice dates, jurisdiction and record IDs; no hits do not prove safety."
+description = "Search consumer-product safety notices from six public authorities. Pass q (product or brand) in the POST JSON body."
 pricing_description = "Cost: ~$0.12/call [spec]."
 
 [overrides.vaaya_recallradar_get]
-description = "Retrieve a safety notice by id from a prior search. Preserve the record’s sources, dates and jurisdiction."
+description = "Retrieve a safety notice by id from a prior search."
 pricing_description = "Cost: ~$0.03/call [spec]."
 
 [overrides.vaaya_openalex_works]
@@ -84,7 +84,7 @@ description = "Extract typed page fields from supplied html and its source url. 
 pricing_description = "Cost: ~$0.01/call [spec]."
 
 [overrides.vaaya_gdelt_timeline]
-description = "Retrieve news-coverage volume or average tone for query over time. Select mode and optional time bounds; preserve time windows and source coverage."
+description = "Retrieve news-coverage volume or average tone for query over time. Select mode and optional time bounds."
 pricing_description = "Cost: ~$0.01/call [spec]."
 
 [overrides.vaaya_serper_news]
@@ -92,7 +92,7 @@ description = "Search Google News with q and optional country, language, locatio
 pricing_description = "Cost: ~$0.01/call [spec]."
 
 [overrides.vaaya_firecrawl_scrape]
-description = "Scrape one url with Firecrawl and return clean Markdown/HTML. Use schema options for rendering and extraction; preserve partial-result markers."
+description = "Scrape one url with Firecrawl and return clean Markdown or HTML. Use schema options for rendering and extraction."
 pricing_description = "Cost: ~$0.01/call [spec]."
 
 [overrides.vaaya_firecrawl_search]
@@ -112,7 +112,7 @@ description = "Find US nonprofits by q, optional state and pagination in ProPubl
 pricing_description = "Cost: ~$0.01/call [spec]."
 
 [overrides.vaaya_propublica_nonprofit]
-description = "Retrieve IRS 990 history by ein through ProPublica: revenue, expenses, assets, officer compensation and filing links. Preserve filing years and coverage."
+description = "Retrieve IRS 990 history by ein through ProPublica: revenue, expenses, assets, officer compensation, and filing links."
 pricing_description = "Cost: ~$0.01/call [spec]."
 
 [overrides.vaaya_theirstack_buying_intents]
@@ -168,7 +168,7 @@ description = "Retrieve a Trustpilot profile by company_domain: ratings, review 
 pricing_description = "Cost: ~$0.01/call [spec]."
 
 [overrides.vaaya_openwebninja_trustpilot_reviews]
-description = "Read Trustpilot reviews by company_domain, with rating, date, reply and pagination filters. Returns review text, dates and owner replies; preserve reported-experience context."
+description = "Read Trustpilot reviews by company_domain, with rating, date, reply, and pagination filters. Returns review text, dates, and owner replies."
 pricing_description = "Cost: ~$0.01/call [spec]."
 
 [overrides.vaaya_openwebninja_trustpilot_search]

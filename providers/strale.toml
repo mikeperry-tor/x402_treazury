@@ -21,7 +21,6 @@ exclude_operations = [
   "POST /v1/transactions/{id}/dispute",
 ]
 help_url = "https://api.strale.io/llms-full.txt"
-instructions_text = "Registry fields and coverage vary by country and source. Preserve source dates and unavailable fields; ownership and screening results are scoped evidence."
 
 [overrides.strale_polish_company_data]
 description = "Look up a Polish company in KRS by its 10-digit registration number. Returns legal name, legal form, address and registration date where available. Company-name search is unavailable."

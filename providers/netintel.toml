@@ -11,7 +11,6 @@ prefix = "netintel"
 recommended_tools = ["netintel_dns_lookup", "netintel_whois_rdap_lookup", "netintel_ip_report_full", "netintel_domain_report_full", "netintel_web_search", "netintel_web_extract", "netintel_help"]
 read_timeout_seconds = 90
 help_url = "https://netintel.dev/llms.txt"
-instructions_text = "Network and infrastructure intelligence. Preserve section availability, source timestamps and partial results. Unavailable signals are not clean results."
 
 [overrides.netintel_help]
 description = "Read NetIntel’s endpoint index and usage guide. Use exposed schemas for exact inputs."
@@ -23,16 +22,16 @@ images = [{ pointer = "/image_url", encoding = "data_uri" }]
 description = "Validate and normalize phone to E.164, international and national formats. Supply country_hint when no dial code is present. Line-type classification covers NANP and UK; other countries return unknown. This is not subscriber identity, scam history or proof of reachability."
 
 [overrides.netintel_ip_report_full]
-description = "Retrieve geolocation, ASN, DNSBL status, threat reputation and aggregate risk for ip. Preserve per-section availability and timestamps; partial failures are not clean results. IPv6 skips IPv4-only blacklist checks."
+description = "Retrieve geolocation, ASN, DNSBL status, threat reputation, and aggregate risk for ip. IPv6 skips IPv4-only blacklist checks."
 
 [overrides.netintel_ip_reputation_analyze]
-description = "Screen ip against AbuseIPDB and AlienVault OTX, returning threat categories, source data and risk_score (higher means more danger). Preserve unavailable signals and timestamps."
+description = "Screen ip against AbuseIPDB and AlienVault OTX, returning threat categories, source data, and risk_score (higher indicates greater risk)."
 
 [overrides.netintel_ip_blacklist_check]
-description = "Check IPv4 ip against 15 DNS blacklists. Returns per-list findings and listing counts; unavailable checks do not establish a clean result."
+description = "Check IPv4 ip against 15 DNS blacklists and return per-list findings and listing counts."
 
 [overrides.netintel_cert_transparency_lookup]
-description = "Search crt.sh certificate-transparency records for domain, optionally including subdomains. Returns indexed certificates, discovered names, issuers and validity dates up to limit; coverage is not exhaustive."
+description = "Search crt.sh certificate-transparency records for domain, optionally including subdomains. Returns indexed certificates, discovered names, issuers, and validity dates up to limit."
 
 [overrides.netintel_ssl_analyze]
 description = "Inspect domain at optional port for TLS certificate-chain, protocol and weak-key issues. Returns certificate details, supported protocols, warnings and a grade."
@@ -41,16 +40,16 @@ description = "Inspect domain at optional port for TLS certificate-chain, protoc
 description = "Fetch target URL or domain and assess ten HTTP security headers, including CSP, HSTS and framing policy. Returns observed headers, issues and a grade."
 
 [overrides.netintel_url_safety_check]
-description = "Check url against URLhaus malware indicators and phishing heuristics. Returns threat classification, confidence and any known malware family; no findings do not prove safety."
+description = "Check url against URLhaus malware indicators and phishing heuristics; returns threat classification, confidence, and known malware family."
 
 [overrides.netintel_typosquat_scan]
-description = "Generate typo, homoglyph and alternate-TLD variants of domain and check registration, up to limit. Returns registered lookalikes; registration alone does not establish impersonation or malicious use."
+description = "Generate typo, homoglyph, and alternate-TLD variants of domain and check registration status, up to limit."
 
 [overrides.netintel_dnssec_validate]
 description = "Inspect domain DNSSEC records and validating-resolver evidence over DNS-over-HTTPS. Returns DS, DNSKEY, RRSIG and NSEC/NSEC3 findings, resolver validation and a chain assessment."
 
 [overrides.netintel_dns_propagation_check]
-description = "Compare domain record_type across ten public DNS resolvers. Returns per-resolver answers, failures and consistency; this sample does not prove global propagation."
+description = "Compare domain record_type across ten public DNS resolvers and return per-resolver answers, failures, and consistency."
 
 [pricing]
 source = "catalog"

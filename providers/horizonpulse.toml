@@ -11,7 +11,7 @@ include = ["/api", ""]
 exclude_operations = ["POST /api/feedback", "POST /api/vuln/lockfile"]
 # x-payment-info.amount is atomic, not a display-unit tariff; retain vendor price prose.
 help_url = "https://horizonpulse.dev/llms.txt"
-instructions_text = "Use http for raw status, headers and text/base64 body; fetch returns cleaned page text. Preserve source dates, coverage and units; check truncation indicators before treating content as complete. Marketplace and seller reports are evidence, not endorsements."
+instructions_text = "Use http for raw status, headers, and text or base64 body; fetch returns cleaned page text. Check truncation indicators in responses."
 
 # The full vendor schema remains unmodified. These descriptions preserve useful
 # published arguments and tariffs where new routes omit OpenAPI query parameters.

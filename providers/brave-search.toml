@@ -6,7 +6,7 @@ base_url = "https://search.agent.s.brave.app"
 prefix = "brave"
 include = ["/res/v1"]
 help_url = "https://search.agent.s.brave.app/llms.txt"
-instructions_text = "Paid Brave Search proxy: $0.005 per request in USDC on Base; this deployment sells the x402 v2 rail only. Query parameters forward to Brave. Use llm_context for search-grounded page passages, not an arbitrary URL fetch. Preserve source URLs and dates; no API key or account is used."
+instructions_text = "Brave Search proxy forwarding query parameters directly to Brave. Use llm_context for search-grounded page passages rather than fetching arbitrary URLs."
 
 [pricing]
 source = "catalog"

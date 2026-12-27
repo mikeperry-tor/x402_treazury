@@ -435,7 +435,14 @@ Place endpoint-specific search hints in the right field depending on client
 behavior:
 
 - Put high-level endpoint purpose and domain boundaries in
-  `[servers.NAME].instructions_text` (shown at MCP `initialize`).
+  `[servers.NAME].instructions_text` (shown at MCP `initialize`). Keep it to
+  1-2 sentences covering domain scope and cross-tool routing preferences; omit
+  domain disclaimers and per-tool caveats.
+- Reserve provider `instructions_text` for cross-tool input or output contracts
+  shared by multiple endpoints, and put single-tool notes in
+  `[overrides.<tool>]`. Reusable provider `instructions_text` may refer to
+  operations by short unprefixed names or conceptual roles, never
+  registration-dependent `dyn_<name>__*` IDs.
 - Put local search keyword hints for on-demand endpoints in
   `discovery_search_tool_instructions_text` (appended to
   `x402_treazury_tools_search`'s description, which clients re-read with tool
@@ -465,24 +472,56 @@ matches.
 
 ## Tool documentation
 
-Keep agent-facing endpoint instructions, tool descriptions, and parameter
-descriptions concise, direct, and actionable:
+Keep MCP-facing text sent to calling agents -- endpoint instructions, tool and
+parameter descriptions, tool-call result notes and hints, and MCP error
+messages -- concise, direct, and actionable:
 
+- **Caller-action inclusion test:** Include a limit, caveat, or warning only
+  when it (1) changes which tool or arguments the calling agent should choose,
+  (2) flags a non-obvious API-specific wire or data quirk (such as
+  single-exchange IEX data rather than consolidated tape, HTTP 200 carrying an
+  application error field, or a non-idempotent paid write), or (3) satisfies an
+  explicit vendor legal or attribution requirement (such as an FCRA restriction
+  or a required disclaimer field).
 - **Include:** What the tool does, required and meaningful optional inputs,
-  what the response contains, and constraints that affect the caller's next
-  step (such as exact-amount requirements, single-use deposit addresses,
-  partial-result semantics, or non-retry warnings).
-- **Omit:** Internal Rust module names, TOML configuration keys, maintainer
-  rationale, provider probe history, repetitive boilerplate, and tool IDs that
-  depend on the registration name.
-- **Do not discourage tool use:** Paid tools exist to be used from a pre-funded
-  treasury. Do not add defensive disclaimers, generic domain truisms,
-  operator-cap warnings, ominous status jargon, or pricing-uncertainty
-  handwringing (such as "unknown does not mean free", "not guaranteed quotes",
-  or blunt "do not retry" warnings on successful calls) in endpoint
-  instructions, tool descriptions, advisories, or error messages. State
-  concrete behavioral constraints (such as avoiding identical repeats of a
-  failed call) plainly and constructively without deterring normal use.
+  what the response contains, and concrete constraints that affect the calling
+  agent's next step (such as exact-amount requirements, single-use deposit
+  addresses, pagination or polling workflows, or non-retry boundaries).
+- **Omit:**
+  - *Epistemic and negative-proof truisms:* Do not state general domain truths
+    that a calling agent already knows (such as `"X does not prove Y"`,
+    `"missing records do not establish absence"`, `"a clean result does not
+    prove safety"`, `"sampled offers, not guarantees"`, `"reviews are
+    individual opinion"`, or `"not independently verified truth"`).
+  - *Generic synthesis lectures:* Do not repeat boilerplate instructions such
+    as `"Preserve timestamps, source URLs, coverage, and unknowns"`. Name a
+    response field only when it has non-obvious semantics that change how the
+    calling agent must interpret the result (such as `status.error_code` or
+    nested `isError` inside HTTP 200).
+  - *Internal jargon and implementation details:* Never put internal testing
+    terms (`"qualified"`, `"unqualified"`, `"sampled"`, `"live-verified"`),
+    Rust module names, TOML configuration keys, maintainer rationale, provider
+    probe history, or registration-dependent `dyn_<name>__*` IDs into
+    MCP-facing text.
+  - *Discouraging warnings:* Paid tools exist to be used from a pre-funded treasury.
+    Do not add defensive disclaimers, operator-cap warnings, ominous status
+    jargon, or pricing-uncertainty handwringing (such as `"unknown does not
+    mean free"`, `"not guaranteed quotes"`, or blunt `"do not retry"` warnings
+    on successful calls). State concrete behavioral constraints (such as
+    avoiding identical repeats of a failed call) plainly without deterring
+    normal use.
+- **Surface-specific standards:**
+  - *Parameter descriptions:* State accepted format, valid values, default, and
+    concrete request effect only; never add result-interpretation disclaimers
+    or domain caveats.
+  - *Tool-call result notes, hints, and advisories:* Report concrete structural
+    facts (omitted paths or counts, truncation limit, zero-match inventory
+    count, or next-step pointer) in one neutral sentence without lecturing or
+    appending generic uncertainty warnings.
+  - *MCP error messages:* State what failed and the concrete caller recovery
+    action (if any) without internal identifiers, upstream error prose, or
+    discouraging warnings. Separate pre-payment validation errors from uncertain
+    post-payment outcomes plainly.
 - **Field-specific edits:** Keep behavioral rules in `description` and
   supplemental billing terms in `pricing_description`, using parameter notes to
   edit named schema descriptions while leaving published tariffs and request
@@ -490,4 +529,4 @@ descriptions concise, direct, and actionable:
   [description overrides](configuration.md#observed-prices-and-description-overrides).
 - **Keep maintainer notes in docs:** Put compatibility rationale, probe limits,
   and upgrade caveats in `providers/CAVEATS.md` and the owning reference guide,
-  not in MCP tool text.
+  not in MCP-facing text.

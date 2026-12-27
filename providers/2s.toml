@@ -15,7 +15,7 @@ exclude_operations = [
   "GET /api/gov/osha-violations",
 ]
 help_url = "https://2s.io/llms.txt"
-instructions_text = "Preserve original sources, observation dates and per-feed availability. Trial responses are marked; missing records and unavailable feeds do not establish absence."
+instructions_text = "Trial responses are marked in the response payload."
 
 # Mirror the built-in range-only defaults; the homepage-linked PNG supports
 # unsigned ranges while this provider's help and catalog ignore Range.
@@ -59,7 +59,7 @@ min_ms = 1000
 max_ms = 3000
 
 [overrides.twos_finance_security_resolve]
-description = "Resolve exactly one ticker, ISIN or LEI across SEC, OpenFIGI and GLEIF. Preserve per-source status and name-match provenance. Returned ISINs belong to the resolved issuer and may include bonds; they are not an exact list of identifiers for the input security. Use finance_figi for a specific security mapping."
+description = "Resolve one ticker, ISIN, or LEI across SEC, OpenFIGI, and GLEIF. Returned ISINs cover the resolved issuer (including bonds); use finance_figi for a specific security mapping."
 
 [overrides.twos_finance_company_facts]
 description = "Retrieve SEC XBRL annual and interim financial metrics for ticker, with source form, filed date, fiscal period and each fact's start/end dates. Inspect those dates before comparing periods: interim flow values can be fiscal-year-to-date rather than standalone quarters; balance-sheet facts are point-in-time."

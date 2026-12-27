@@ -19,7 +19,6 @@ read_timeout_seconds = 90
 
 help_url = "https://api.relayshield.net/llms.txt"
 
-instructions_text = "Threat and exposure signals. Preserve timestamps, coverage and degraded/unknown markers; missing findings do not prove safety."
 
 [overrides.relayshield_help]
 description = "Read RelayShield’s request examples and pricing. The guide uses metered paths and includes unavailable account routes; use the exposed tools."
@@ -121,13 +120,13 @@ description = "Check up to 10 vendor domains for combined breach, infostealer, a
 description = "Check tech_stack product names against CISA KEV and high-EPSS CVEs. Supply the declared stack directly; domain requires an unavailable stored account profile. Vendor bills successful calls."
 
 [overrides.relayshield_wallet_risk]
-description = "Screen address for scam, exploit, drainer and sanctions associations. Preserve observed_at, valid_for_seconds, expires_at and degraded. Vendor freshness: flagged 24h, clean 1h, degraded 5m; missing signals do not prove safety. Vendor bills successful calls."
+description = "Screen address for scam, exploit, drainer, and sanctions associations. Cache TTLs: flagged 24h, clean 1h, degraded 5m."
 
 [overrides.relayshield_scamkit_fingerprint]
-description = "Fingerprint a phishing kit using url or html, or supply kind=\"malware\" with signals. URL fetching uses static HTML without JavaScript; supply rendered html for JS-heavy pages. observed_telemetry is caller-supplied; JA3/JA4 is not computed. Supplied html has no URL malware attribution. Preserve family_status (approved/suggested), confidence and evidence. Vendor bills successful calls."
+description = "Fingerprint a phishing kit using url or html, or supply kind=\"malware\" with signals. URL fetches read static HTML without JavaScript; pass rendered html for JS-heavy pages. observed_telemetry is caller-supplied (JA3/JA4 is not computed)."
 
 [overrides.relayshield_campaign_scan]
-description = "Scan up to 25 campaign indicators; supply at least one indicator array. Returns correlated findings, per-indicator results, citations and per-endpoint errors. Preserve degraded=true and truncated_subcalls when upstream results are incomplete. Vendor bills successful calls."
+description = "Scan up to 25 campaign indicators; supply at least one indicator array. Returns correlated findings, per-indicator results, citations, and per-endpoint errors; check degraded and truncated_subcalls for incomplete upstream runs."
 
 [pricing]
 source = "catalog"
