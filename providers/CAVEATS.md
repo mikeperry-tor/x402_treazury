@@ -38,7 +38,7 @@ Providers opting out of cover (`cover_traffic_enabled = false`) because their
 checked static resources return `200`, redirect, are missing, are shorter than
 1,024 bytes, or use HTTP/1.1: AgOSINT, AgentFund, AgentUtility, APEX Faucet,
 Arkham, Atlas Google Patents, Banking Compliance, BotSmith, Claw402,
-CompanyRecords, Curl, Duo Leads, Exa, ForgeMesh, Global Legal
+CompanyRecords, Curl, Duo Leads, Exa, ForgeMesh, Glim, Global Legal
 Entities, IPIntel, Kronos, Locus, LoneStarOracle, Maxwell, NetIntel,
 Onchaincheck, RelayShield (and phone companion), SocialFetch, Strale, and
 Vextorium.
@@ -269,8 +269,9 @@ keeping numeric tariffs in `pricing_description`.
 
 ## botsmith.toml | x402.botsmith.dev
 
-GET trading-signal routes (X, Polymarket, perp funding and OI, stablecoin pegs)
-using `format = "x402"` dollar strings ($0.015-$0.05 observed).
+Same-path `GET`/`POST` routes (defaulting to `POST`) covering X, Reddit
+(search, subreddit listings, and threaded post discussions with cursors), and
+Polymarket using `format = "x402"` dollar strings ($0.01-$0.05 observed).
 
 - X search can return a continuation cursor longer than the schema's declared
   input limit (do not truncate it or treat page 1 as complete).
@@ -282,6 +283,9 @@ Uses the `https://x402stock.xyz` Base USDC host (`agents.x402stock.xyz` is
 MPP on Tempo). `/api/v1` anchors names with `""` fallback; `recommended_tools`
 covers symbol discovery, company overview, FOMC calendar, and lazy `llms.txt`
 help. Instructions preserve `{ticker, data, source, as_of}` conventions.
+
+- Currently unavailable upstream: `https://x402stock.xyz` returns Vercel HTTP
+  `402 DEPLOYMENT_DISABLED` across `/`, `/openapi.json`, and `/llms.txt`.
 
 ## google-trends.toml | Google Trends SEO keyword data (x402 Atlas)
 

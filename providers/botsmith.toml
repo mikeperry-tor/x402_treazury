@@ -1,4 +1,4 @@
-description = "Market signals covering X/Twitter intelligence, Polymarket, perpetual funding, open interest and stablecoin pegs."
+description = "X/Twitter intelligence, Reddit search, subreddit feeds and post discussions, and Polymarket market data."
 # Catalog/help and tested same-origin static paths did not support unsigned byte ranges.
 # Disable optional cover; ordinary API requests retain their configured network policy.
 cover_traffic_enabled = false

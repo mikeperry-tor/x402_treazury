@@ -260,37 +260,8 @@ send_tools = [
   { to = "finance" },
 ]
 
-# filing_search and financials_ticker provide distinct filing-search and statement coverage.
-[sources.x402stock]
-allow_catalog_failure = true
-extends = "../../providers/x402stock.toml"
-send_tools = [
-  { to = "health", tools = ["clinical_trials", "fda", "fda_shortages"] },
-  # Route business research families before the primary fallback.
-  { to = "business", tools = [
-    "beneficial_ownership_ticker",
-    "concept_ticker",
-    "congress_trades",
-    "dossier_ticker",
-    "filing_*",
-    "financials_ticker",
-    "form_144",
-    "form_144_ticker",
-    "fund_*",
-    "gov_*",
-    "overview_ticker",
-    "patent_*",
-    "patents",
-    "private_stocks",
-    "regulatory",
-    "research_ticker",
-    "score_factors_ticker",
-    "tickers",
-  ] },
-  # Share guidance or research across the relevant endpoints.
-  { to = ["business", "finance"], tools = ["company_facts_ticker", "private_stocks_symbol"] },
-  { to = "finance" },
-]
+# x402stock is omitted while https://x402stock.xyz is unavailable upstream
+# (Vercel HTTP 402 DEPLOYMENT_DISABLED). Restore once the upstream host returns.
 
 # Select only the unique or cheaper gaps. Other Vextorium tools were more
 # expensive or lower quality than their 2s equivalents, or duplicated existing
@@ -308,20 +279,19 @@ send_tools = [
   { to = "exclude" },
 ]
 
-# x_dossier, x_watchlist and x_pulse add account analysis, polling state and
-# sentiment beyond the cheaper glim X reads selected below.
+# x_dossier adds account analysis beyond the cheaper glim X reads selected
+# below; reddit_* supplies full-body search, subreddit listings, and threaded
+# comment reads with pagination.
 [sources.botsmith]
 allow_catalog_failure = true
 extends = "../../providers/botsmith.toml"
 send_tools = [
   # Keep probabilistic model questions outside this research deployment; inline schemas replace help.
   { to = "exclude", tools = ["help", "jev"] },
-  # Core profile, post, timeline, mention, thread, trend and user-search reads are
-  # replaced by cheaper glim X tools. Retain the account dossier, watchlist polling,
-  # sentiment pulse and follower analysis, which add derived coverage glim lacks.
+  # Core profile, post, timeline, and thread reads are replaced by cheaper glim X
+  # tools. Retain x_dossier (derived account analysis glim lacks) and reddit_*.
   { to = "exclude", tools = [
-    "x_search", "x_tweet", "x_user", "x_mentions", "x_timeline",
-    "x_thread", "x_trends", "x_users_search",
+    "x_search", "x_tweet", "x_user", "x_timeline", "x_thread",
   ] },
   # Route financial research families before the primary fallback.
   { to = "finance", tools = ["polymarket_*"] },
@@ -392,7 +362,6 @@ send_tools = [
   { to = "exclude", tools = [               # These are expensive LLM calls/doc handling
     "content_repurpose",
     "doc_*",
-    "floyd_*",
     "copperhead_*",
     "cottonmouth_*",
     "rattler_*"
@@ -644,11 +613,11 @@ send_tools = [
   # Web search costs more than the selected Exa auto default; web fetch adds no
   # cheaper coverage than selected Exa contents; Telegram and YouTube are covered.
   { to = "exclude", tools = ["web_search", "web_fetch", "telegram_*", "youtube_*"] },
-  # The basic tweet search duplicates social's richer twitter_search at the same price.
-  { to = "exclude", tools = ["twitter_tweets_search"] },
-  # Trends are shared with web; post search, account and thread reads stay on social.
-  { to = ["web", "social"], tools = ["twitter_trends"] },
-  { to = "social", tools = ["twitter_*", "github_*", "reddit_*"] },
+  # The basic tweet search duplicates social's richer twitter_search at the same price;
+  # botsmith_reddit_search returns full post bodies and pagination at the same $0.01 price.
+  { to = "exclude", tools = ["twitter_tweets_search", "reddit_search"] },
+  # Retain reddit_get ($0.005) for user profiles (/u/name) and single-comment permalinks.
+  { to = "social", tools = ["twitter_*", "github_*", "reddit_get"] },
   # Amazon product reads moved to OpenWeb Ninja's cheaper multi-marketplace catalog.
   { to = "exclude" },
 ]
@@ -1267,8 +1236,10 @@ send_tools = [
 allow_catalog_failure = true
 extends = "../../providers/apidirect.toml"
 send_tools = [
+  # Trends are shared with web; platform post and profile reads stay on social.
+  { to = ["web", "social"], tools = ["twitter_trends"] },
   { to = "social", tools = [
-    "bluesky_posts", "substack_publication_posts", "truthsocial_user_posts", "linkedin_person",
+    "bluesky_posts", "substack_publication_posts", "linkedin_person",
   ] },
   { to = "exclude" },
 ]
@@ -1374,6 +1345,7 @@ send_tools = [
     "social_instagram_profile", "social_tiktok_profile", "social_youtube",
     "social_facebook_pages", "social_youtube_transcript", "social_youtube_comments",
     "social_threads_profile", "social_pinterest", "social_telegram_channel",
+    "social_truthsocial",
   ] },
   # The sampled hiking read uses OpenStreetMap, not AllTrails user content.
   { to = "travel", tools = ["social_alltrails", "ecommerce_flixbus", "ecommerce_grubhub", "ecommerce_rappi"] },

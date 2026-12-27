@@ -48,7 +48,10 @@ fn research_desk_separates_health_and_preserves_registry_and_court_workflows() {
         ("maxwell", "ski_prices", Some("travel")),
         ("maxwell", "gov_pl_companies", Some("business")),
         ("maxwell", "openfda_drug_label", Some("health")),
-        ("x402stock", "clinical_trials", Some("health")),
+        ("botsmith", "reddit_search", Some("social")),
+        ("glim", "reddit_search", None),
+        ("glim", "reddit_get", Some("social")),
+        ("shopsocial", "social_truthsocial", Some("social")),
         ("findmydirectdoctor", "doctors_search", Some("health")),
         ("findmydirectdoctor", "help", Some("health")),
         (

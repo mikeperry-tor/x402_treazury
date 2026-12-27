@@ -1,4 +1,6 @@
 description = "X/Twitter, Reddit, GitHub, Telegram, YouTube, Amazon and web search/retrieval from one paid gateway."
+# Catalog ignores unsigned HTTP/2 byte ranges (returns 200 full body).
+cover_traffic_enabled = false
 # Reusable Rust provider settings. Paths are relative to this file.
 spec = "https://glim.sh/openapi.json"
 name = "glim.sh"

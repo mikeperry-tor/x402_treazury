@@ -22,11 +22,5 @@ get_sentiment = "Include sentiment analysis. This can increase the quoted price.
 [overrides.apidirect_substack_publication_posts]
 description = "List or search a Substack publication's posts by slug, host, or URL. Returns titles, authors, links, dates, engagement, and paywall status. Request one page when using exact x402 payments."
 
-[overrides.apidirect_truthsocial_user_posts]
-description = "Read recent Truth Social posts by username. Returns post text, timestamps, links, media, and engagement counts. Request one page when using exact x402 payments."
-
-[overrides.apidirect_truthsocial_user_posts.params]
-get_sentiment = "Include sentiment analysis. This can increase the quoted price."
-
 [overrides.apidirect_linkedin_person]
 description = "Look up a public LinkedIn profile by URL, slug, or member URN. Returns headline, location, experience, education, and other public profile fields."

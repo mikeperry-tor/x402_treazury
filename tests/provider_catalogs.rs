@@ -3393,14 +3393,6 @@ async fn migrated_fastaf_and_api_direct_tariffs_survive_a_request_sample() {
             "Listed: ~$0.004–$0.081/call [spec, dynamic].",
             4000,
         ),
-        (
-            "apidirect",
-            "/v1/truthsocial/user/posts",
-            "get",
-            json!({"price":{"min":"0.007","max":"0.141","currency":"USD","mode":"dynamic"}}),
-            "Listed: ~$0.007–$0.141/call [spec, dynamic].",
-            7000,
-        ),
     ] {
         let cfg = config::load(&root.join("providers").join(format!("{id}.toml")))
             .await
