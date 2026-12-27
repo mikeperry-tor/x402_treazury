@@ -42,8 +42,8 @@ Providers opting out of cover (`cover_traffic_enabled = false`) because their
 checked static resources return `200`, redirect, are missing, are shorter than
 1,024 bytes, or use HTTP/1.1: AgOSINT, AGProxy, AgentFund, AgentUtility, APEX
 Faucet, API Direct, Arkham, Atlas Biomedical Grants, Atlas Google Patents,
-Atlas Market Data, Banking Compliance, BotSmith, Brazilayer, Claw402,
-CompanyRecords, Concordance, Curl, Degenscan, Duo Leads, Exa,
+Atlas Market Data, Banking Compliance, BotSmith, Brazilayer, ChainMarket,
+Claw402, CompanyRecords, Concordance, Curl, Degenscan, Duo Leads, Exa,
 FindMyDirectDoctor, ForgeMesh, Glim, Global Legal Entities, Google Trends,
 HALOWERK, HealthTravel, IPIntel, Kronos, Locus, LoneStarOracle, Market
 Intelligence, Maxwell, medRxiv Preprint Details, NetIntel, Onchaincheck,
@@ -1081,11 +1081,17 @@ Uses v2 `PAYMENT-REQUIRED` header (ignoring any legacy v1 body).
 
 ## SiteCheck public-data catalogs
 
-`shopsocial.toml`, `companyrecords.toml`, `healthtravel.toml`, and
-`webintel.toml` use `/api` anchors with `""` fallback, `x-payment-info`, and
-`/llms.txt`, sharing contact `hello@offerastudio.com` and one Base payment
-recipient (not independent operators).
+`shopsocial.toml`, `companyrecords.toml`, `healthtravel.toml`,
+`chainmarket.toml`, and `webintel.toml` use `/api` anchors with `""` fallback,
+`x-payment-info`, and `/llms.txt`, sharing contact `hello@offerastudio.com` and
+one Base payment recipient (not independent operators).
 
+- **ChainMarket:** Wraps public crypto and financial feeds (181 stateless `GET`
+  routes). `crypto_crypto_fundraising_rounds` reads DefiLlama Raises (amounts
+  can be null when undisclosed); `crypto_token_vesting_schedule` reads
+  DefiLlama emissions by protocol slug; `finance_pitchbook_investors` and
+  `finance_pitchbook_scraper_fund_data` take known PitchBook profile or fund
+  IDs (no PitchBook name search).
 - **ShopSocial:** Bounded public views; Facebook Page Plugin IDs can differ
   from AgData's; Instagram reels cover only videos among the 12 newest grid
   posts and IGTV (`views = null`); logged-out contact and category fields are

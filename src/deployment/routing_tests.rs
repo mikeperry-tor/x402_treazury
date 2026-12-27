@@ -116,6 +116,22 @@ fn research_desk_separates_health_and_preserves_registry_and_court_workflows() {
             Some("health"),
         ),
         ("companyrecords", "b2b_ada_find_a_dentist", Some("health")),
+        (
+            "chainmarket",
+            "crypto_token_vesting_schedule",
+            Some("finance"),
+        ),
+        (
+            "chainmarket",
+            "finance_pitchbook_investors",
+            Some("business"),
+        ),
+        (
+            "chainmarket",
+            "finance_pitchbook_scraper_fund_data",
+            Some("business"),
+        ),
+        ("chainmarket", "crypto_binance_orderbook_depth", None),
         ("banking_compliance", "check", None),
         ("banking_compliance", "lookup", Some("finance")),
         ("banking_compliance", "generate", None),
@@ -161,6 +177,11 @@ fn research_desk_separates_health_and_preserves_registry_and_court_workflows() {
     );
     for (source, suffix, expected) in [
         ("apidirect", "twitter_trends", ["web", "social"]),
+        (
+            "chainmarket",
+            "crypto_crypto_fundraising_rounds",
+            ["business", "finance"],
+        ),
         ("atlas_marketdata", "ticker", ["business", "finance"]),
         ("atlas_marketdata", "related", ["business", "finance"]),
         (

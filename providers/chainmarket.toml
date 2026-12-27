@@ -1,0 +1,18 @@
+description = "Crypto fundraising rounds, token vesting schedules, PitchBook investor and fund profiles, and public on-chain and financial feeds from SiteCheck."
+# Help, catalog, and tested same-origin static paths ignore unsigned byte ranges; disable optional cover.
+cover_traffic_enabled = false
+spec = "https://api.chainmarket-api.workers.dev/openapi.json"
+name = "SiteCheck Crypto & Finance"
+base_url = "https://api.chainmarket-api.workers.dev"
+prefix = "chainmarket"
+include = ["/api", ""]
+help_url = "https://api.chainmarket-api.workers.dev/llms.txt"
+
+[overrides.chainmarket_help]
+description = "Read SiteCheck's crypto and finance endpoint guide, prices, and public-source coverage. Use exposed schemas for exact inputs."
+
+[pricing]
+source = "catalog"
+format = "payment-info"
+unit = "call"
+usd_as_usdc = true

@@ -129,6 +129,7 @@ replace their inherited map. [Edit inherited tool metadata](../docs/configuratio
 | ScraplingData | `scraplingdata.toml` | US county property records, federal contracts, SEC filings, crypto risk and market data, and webpage extraction; webhooks, passes, card checkout, credit top-ups, SSE, and ZIP downloads excluded |
 | SiftingIO Market Data | `siftingio.toml` | US economic and FOMC calendar, market hours and holidays, ticker search, DEF 14A compensation, and 10-K risk-factor diffs; eight routes declaring the reserved `Accept-Encoding` header excluded |
 | SiteCheck Company Records | `companyrecords.toml` | Full public company, government, B2B, and healthcare-directory catalog |
+| SiteCheck Crypto & Finance | `chainmarket.toml` | Crypto fundraising rounds, token vesting schedules, PitchBook investor and fund profiles, and public on-chain and financial feeds |
 | SiteCheck Health & Travel | `healthtravel.toml` | Full public health, travel, transport, and vehicle catalog |
 | SiteCheck Shop & Social | `shopsocial.toml` | Full public social and shopping catalog |
 | SiteCheck Trade & Energy | `tradenergy.toml` | Electricity, commodity, carbon, logistics, and customs reads |
