@@ -7,7 +7,6 @@ base_url = "https://keywords.duoleads.com"
 prefix = "duoleads"
 include = ["/v1", ""]
 help_url = "https://keywords.duoleads.com/llms.txt"
-instructions_text = "Empty, missing-data, and cached responses, as well as site-audit and page-speed failures, too_large, and suppressed outcomes, are still billed."
 
 [overrides.duoleads_trend]
 description = "Read a keyword's dated Google Trends interest series for a country or worldwide. Returns granularity, observation time and partial-period flags. Values are relative interest, not search counts."

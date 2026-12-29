@@ -486,11 +486,11 @@ lazy `exa_help`. No API key is needed; both operations are untagged.
 - **Schema notes:** Recursive `JsonValue` union normalizes cleanly for static
   loading (dynamic remote import still rejects whole-document cycles). Contents
   preserves root `oneOf` (`ids` vs. `urls`).
-- **Caveats:** `contents.highlights.dynamic` and `verbosity` require
-  `Exa-Beta: dynamic-highlights-2026-08-28`, which generated tools do not
-  inject. Keep `stream` omitted or `false`. `maxAgeHours`: omitted = cache or
-  fetch, `-1` = cache only, `0` = fresh; `snapshotAsOf` reads stored history.
-  90-second read timeout.
+- **Caveats:** Dynamic Highlights are generally available and active by default
+  for `highlights: true` (no `Exa-Beta` header required); `highlights.dynamic`
+  and `highlights.verbosity` are deprecated. Keep `stream` omitted or `false`.
+  `maxAgeHours`: omitted = cache or fetch, `-1` = cache only, `0` = fresh;
+  `snapshotAsOf` reads stored history. 90-second read timeout.
 
 ## oneshot.toml | OneShot synchronous web search
 

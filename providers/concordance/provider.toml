@@ -16,11 +16,9 @@ help_url = "https://concordancehq.duckdns.org/llms.txt"
 
 [overrides.concordance_search]
 description = "Search aggregated news, filings, court opinions, papers, government records and developer discussions. Results include source, category, title, content, URL and publication time. Optional source/category/since filters; limit 1–100 (default 20)."
-pricing_description = "$0.01/call."
 
 [overrides.concordance_series]
 description = "Tabular time-series lookup by source and series_id: economic indicators (FRED, World Bank, UN Comtrade), crypto TVL (DefiLlama), weather (open_meteo), and stock quotes (finnhub, twelvedata, and polygon). Optional start and end date range; returns [{observed_at, value}] points."
-pricing_description = "$0.01 per call."
 
 [overrides.concordance_series.params]
 source = "Catalog source slug: arxiv, core, courtlistener, defillama, finnhub, gdelt, govinfo, hackernews, open_meteo, polygon, regulations_gov, sec_edgar, stackexchange, twelvedata, un_comtrade, wikipedia, world_bank, fred."
