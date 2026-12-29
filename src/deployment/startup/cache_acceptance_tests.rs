@@ -56,6 +56,7 @@ async fn ordinary_rejected_catalogs_recover_on_fresh_startup_and_preserve_previo
                         "api",
                         Arc::new(crate::network::DiscoveryCapacity::new(2)),
                         Default::default(),
+                        tokio_util::sync::CancellationToken::new(),
                     )
                     .await
                     .map(|(source, _)| source),

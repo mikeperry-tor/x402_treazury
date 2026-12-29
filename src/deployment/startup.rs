@@ -12,7 +12,8 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::OnceCell;
-use tracing::Instrument;
+use tokio_util::sync::CancellationToken;
+use tracing::{Instrument, instrument::WithSubscriber};
 
 type DownloadKey = (
     String,
@@ -33,6 +34,19 @@ struct DeferredLoad {
     config: catalog::Config,
     origin_phase: catalog::CatalogPhase,
     prepared: OnceCell<std::result::Result<PreparedDocument, SharedFailure>>,
+    prepare_state: Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
+    cancel: CancellationToken,
+}
+impl DeferredLoad {
+    fn new(config: catalog::Config) -> Self {
+        Self {
+            config,
+            origin_phase: catalog::CatalogPhase::new(),
+            prepared: OnceCell::new(),
+            prepare_state: Mutex::new(None),
+            cancel: CancellationToken::new(),
+        }
+    }
 }
 enum PreparedDocument {
     Ready(Document),
@@ -43,27 +57,9 @@ impl DeferredDocument {
         &self,
         gate: Arc<crate::network::DiscoveryCapacity>,
         readiness: crate::discovery_relay::CatalogReadiness,
+        stop: CancellationToken,
     ) -> Result<Document> {
-        let prepared = self
-            .0
-            .prepared
-            .get_or_init(|| async {
-                catalog::prepare_json_discovery_tracked(
-                    &self.0.config,
-                    crate::network::global(),
-                    Some(gate.clone()),
-                    Some(&self.0.origin_phase),
-                )
-                .await
-                .map(|prepared| match prepared {
-                    catalog::CatalogLoad::Ready(document) => {
-                        PreparedDocument::Ready(Arc::new(document))
-                    }
-                    catalog::CatalogLoad::RelayPending(pending) => PreparedDocument::Relay(pending),
-                })
-                .map_err(SharedFailure::capture)
-            })
-            .await;
+        let prepared = self.prepare(gate.clone(), stop).await?;
         match prepared {
             Ok(PreparedDocument::Ready(document)) => Ok(document.clone()),
             Ok(PreparedDocument::Relay(pending)) => {
@@ -71,6 +67,73 @@ impl DeferredDocument {
             }
             Err(error) => Err(anyhow::Error::new(error.clone())),
         }
+    }
+
+    async fn prepare(
+        &self,
+        gate: Arc<crate::network::DiscoveryCapacity>,
+        stop: CancellationToken,
+    ) -> Result<&std::result::Result<PreparedDocument, SharedFailure>> {
+        if let Some(prepared) = self.0.prepared.get() {
+            return Ok(prepared);
+        }
+        let mut done = {
+            let mut slot = self.0.prepare_state.lock().expect("deferred prepare lock");
+            if let Some(rx) = slot.as_ref() {
+                rx.clone()
+            } else {
+                let (tx, rx) = tokio::sync::watch::channel(false);
+                *slot = Some(rx.clone());
+                let load = self.0.clone();
+                let cancel = load.cancel.clone();
+                // Run the shared download under a runtime-owned task so
+                // cancelling one orphaned alias never aborts sibling waiters.
+                tokio::spawn(
+                    async move {
+                        let outcome = tokio::select! {
+                            biased;
+                            _ = stop.cancelled() => None,
+                            _ = cancel.cancelled() => None,
+                            result = catalog::prepare_json_discovery_tracked(
+                                &load.config,
+                                crate::network::global(),
+                                Some(gate),
+                                Some(&load.origin_phase),
+                            ) => Some(
+                                result
+                                    .map(|prepared| match prepared {
+                                        catalog::CatalogLoad::Ready(document) => {
+                                            PreparedDocument::Ready(Arc::new(document))
+                                        }
+                                        catalog::CatalogLoad::RelayPending(pending) => {
+                                            PreparedDocument::Relay(pending)
+                                        }
+                                    })
+                                    .map_err(SharedFailure::capture),
+                            ),
+                        };
+                        if let Some(outcome) = outcome {
+                            let _ = load.prepared.set(outcome);
+                        }
+                        let _ = tx.send(true);
+                    }
+                    .in_current_span()
+                    .with_current_subscriber(),
+                );
+                rx
+            }
+        };
+        if done.wait_for(|finished| *finished).await.is_err() {
+            anyhow::bail!("deferred catalog download task exited unexpectedly");
+        }
+        self.0
+            .prepared
+            .get()
+            .context("deferred catalog download cancelled")
+    }
+
+    fn cancel(&self) {
+        self.0.cancel.cancel();
     }
 }
 impl std::fmt::Debug for DeferredDocument {
@@ -108,17 +171,15 @@ impl PendingSource {
     pub(super) fn set_relay_stage_for_test(&self, stage: catalog::CatalogStage) {
         self.relay_phase.set(stage);
     }
-    #[cfg(test)]
     pub(super) fn shares_download(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.document.0, &other.document.0)
     }
+    pub(super) fn cancel_shared_download(&self) {
+        self.document.cancel();
+    }
     #[cfg(test)]
     pub(super) fn replace_config_for_test(&mut self, config: catalog::Config) {
-        self.document = DeferredDocument(Arc::new(DeferredLoad {
-            config: config.clone(),
-            origin_phase: catalog::CatalogPhase::new(),
-            prepared: OnceCell::new(),
-        }));
+        self.document = DeferredDocument(Arc::new(DeferredLoad::new(config.clone())));
         self.relay_phase = catalog::CatalogPhase::new();
         self.config = config;
     }
@@ -128,9 +189,10 @@ impl PendingSource {
         id: &str,
         gate: Arc<crate::network::DiscoveryCapacity>,
         mut readiness: crate::discovery_relay::CatalogReadiness,
+        stop: CancellationToken,
     ) -> Result<(Source, Option<tokio::sync::oneshot::Sender<()>>)> {
         readiness.phase = Some(self.relay_phase.clone());
-        let document = self.document.resume(gate.clone(), readiness).await?;
+        let document = self.document.resume(gate.clone(), readiness, stop).await?;
         let mut acquired = (*document).clone();
         let mut source = Source::from_document(id, self.config.clone(), document)?
             .with_send_tools(id, self.send_tools.clone())?;
@@ -369,11 +431,7 @@ impl Downloads {
                 if self.defer {
                     config.wait_for_startup_socks = true;
                     Ok(Download::Deferred(DeferredDocument(Arc::new(
-                        DeferredLoad {
-                            config,
-                            origin_phase: catalog::CatalogPhase::new(),
-                            prepared: OnceCell::new(),
-                        },
+                        DeferredLoad::new(config),
                     ))))
                 } else {
                     catalog::load_json_discovery_tracked(
@@ -1355,6 +1413,7 @@ mod deferred_tests {
                         status: Some(status),
                         ..Default::default()
                     },
+                    CancellationToken::new(),
                 )
                 .await
                 .expect("serving retains the unsupported operation for inspection")
@@ -1482,8 +1541,12 @@ mod deferred_tests {
         let task_gate = gate.clone();
         let mut resumes = tokio::spawn(async move {
             tokio::join!(
-                first.resume(task_gate.clone(), Default::default()),
-                second.resume(task_gate, Default::default())
+                first.resume(
+                    task_gate.clone(),
+                    Default::default(),
+                    CancellationToken::new()
+                ),
+                second.resume(task_gate, Default::default(), CancellationToken::new())
             )
         });
         tokio::select! {
@@ -1502,6 +1565,191 @@ mod deferred_tests {
         assert_eq!(gate.available_permits(), 1);
         assert_eq!(requests.load(Ordering::SeqCst), 1);
         stop.cancel();
+        origin.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelling_one_deferred_alias_preserves_shared_download_for_sibling() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let requests = Arc::new(AtomicUsize::new(0));
+        let entered = CancellationToken::new();
+        let release = CancellationToken::new();
+        let app = axum::Router::new().route(
+            "/spec.json",
+            axum::routing::get({
+                let requests = requests.clone();
+                let entered = entered.clone();
+                let release = release.clone();
+                move || {
+                    let requests = requests.clone();
+                    let entered = entered.clone();
+                    let release = release.clone();
+                    async move {
+                        requests.fetch_add(1, Ordering::SeqCst);
+                        entered.cancel();
+                        release.cancelled().await;
+                        axum::Json(serde_json::json!({
+                            "openapi": "3.0.3",
+                            "info": {"title": "alias", "version": "1"},
+                            "paths": {"/ok": {"get": {"operationId": "ok", "responses": {"200": {"description": "ok"}}}}}
+                        }))
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let listener = crate::test_tls::from_tcp(listener);
+        let server_stop = CancellationToken::new();
+        let stopped = server_stop.clone();
+        let origin = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(stopped.cancelled_owned())
+                .await
+                .unwrap();
+        });
+        let cfg = catalog::Config {
+            spec: format!("https://{address}/spec.json"),
+            base_url: Some(format!("https://{address}")),
+            http_cache_enabled: false,
+            ..Default::default()
+        };
+        let shared = DeferredDocument(Arc::new(DeferredLoad::new(cfg.clone())));
+        let first = shared.clone();
+        let second = shared.clone();
+        let gate = Arc::new(crate::network::DiscoveryCapacity::new(1));
+        let runtime_stop = CancellationToken::new();
+        let alias_cancel = CancellationToken::new();
+
+        let mut first_task = tokio::spawn({
+            let gate = gate.clone();
+            let runtime_stop = runtime_stop.clone();
+            let alias_cancel = alias_cancel.clone();
+            async move {
+                tokio::select! {
+                    biased;
+                    _ = alias_cancel.cancelled() => None,
+                    res = first.resume(gate, Default::default(), runtime_stop) => Some(res),
+                }
+            }
+        });
+        tokio::select! {
+            () = entered.cancelled() => {},
+            result = &mut first_task => panic!("catalog resumed without reaching the fixture: {result:?}"),
+        }
+        let second_task = tokio::spawn({
+            let gate = gate.clone();
+            let runtime_stop = runtime_stop.clone();
+            async move { second.resume(gate, Default::default(), runtime_stop).await }
+        });
+        tokio::task::yield_now().await;
+        // Cancelling the first alias must not abort or restart the in-flight download.
+        alias_cancel.cancel();
+        assert!(first_task.await.unwrap().is_none());
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        release.cancel();
+        let doc = second_task.await.unwrap().unwrap();
+        assert_eq!(doc.document["info"]["title"], "alias");
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            1,
+            "sibling alias must finish on the original in-flight download without restarting"
+        );
+
+        // Cancelling an in-flight orphaned download (via explicit cancel or
+        // Runtime::run drop_guard) aborts the spawned download promptly.
+        let orphan_entered = CancellationToken::new();
+        let orphan_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let orphan_addr = orphan_listener.local_addr().unwrap();
+        let orphan_app = axum::Router::new().route(
+            "/hang.json",
+            axum::routing::get({
+                let orphan_entered = orphan_entered.clone();
+                move || {
+                    let orphan_entered = orphan_entered.clone();
+                    async move {
+                        orphan_entered.cancel();
+                        std::future::pending::<axum::http::StatusCode>().await
+                    }
+                }
+            }),
+        );
+        let orphan_server = tokio::spawn(async move {
+            axum::serve(crate::test_tls::from_tcp(orphan_listener), orphan_app)
+                .await
+                .unwrap();
+        });
+        let orphan_cfg = catalog::Config {
+            spec: format!("https://{orphan_addr}/hang.json"),
+            base_url: Some(format!("https://{orphan_addr}")),
+            http_cache_enabled: false,
+            ..Default::default()
+        };
+        let orphan_doc = DeferredDocument(Arc::new(DeferredLoad::new(orphan_cfg.clone())));
+        let orphan_wait = tokio::spawn({
+            let orphan_doc = orphan_doc.clone();
+            let gate = gate.clone();
+            let runtime_stop = runtime_stop.clone();
+            async move {
+                orphan_doc
+                    .resume(gate, Default::default(), runtime_stop)
+                    .await
+            }
+        });
+        orphan_entered.cancelled().await;
+        orphan_doc.cancel();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), orphan_wait)
+                .await
+                .expect("in-flight orphaned download must abort promptly")
+                .unwrap()
+                .is_err()
+        );
+
+        let drop_guard_entered = CancellationToken::new();
+        let drop_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let drop_addr = drop_listener.local_addr().unwrap();
+        let drop_app = axum::Router::new().route(
+            "/hang.json",
+            axum::routing::get({
+                let drop_guard_entered = drop_guard_entered.clone();
+                move || {
+                    let drop_guard_entered = drop_guard_entered.clone();
+                    async move {
+                        drop_guard_entered.cancel();
+                        std::future::pending::<axum::http::StatusCode>().await
+                    }
+                }
+            }),
+        );
+        let drop_server = tokio::spawn(async move {
+            axum::serve(crate::test_tls::from_tcp(drop_listener), drop_app)
+                .await
+                .unwrap();
+        });
+        let run_stop = runtime_stop.child_token();
+        let guard = run_stop.clone().drop_guard();
+        let drop_doc = DeferredDocument(Arc::new(DeferredLoad::new(catalog::Config {
+            spec: format!("https://{drop_addr}/hang.json"),
+            base_url: Some(format!("https://{drop_addr}")),
+            http_cache_enabled: false,
+            ..Default::default()
+        })));
+        let drop_wait =
+            tokio::spawn(async move { drop_doc.resume(gate, Default::default(), run_stop).await });
+        drop_guard_entered.cancelled().await;
+        drop(guard);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), drop_wait)
+                .await
+                .expect("dropping Runtime::run drop_guard must abort in-flight downloads")
+                .unwrap()
+                .is_err()
+        );
+        orphan_server.abort();
+        drop_server.abort();
+        server_stop.cancel();
         origin.await.unwrap();
     }
 }

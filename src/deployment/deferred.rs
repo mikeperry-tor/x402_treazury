@@ -248,7 +248,15 @@ impl Runtime {
             if let Some(cancel) = pending_cancels.remove(&id) {
                 cancel.cancel();
             }
-            self.deployment.pending_sources.remove(&id);
+            if let Some(removed) = self.deployment.pending_sources.remove(&id)
+                && !self
+                    .deployment
+                    .pending_sources
+                    .values()
+                    .any(|other| other.shares_download(&removed))
+            {
+                removed.cancel_shared_download();
+            }
         }
     }
     pub(super) fn startup_readiness(
@@ -607,6 +615,8 @@ impl Runtime {
         #[cfg(not(test))]
         let failure = std::future::pending::<()>();
         tokio::pin!(failure);
+        let run_stop = stop.child_token();
+        let _cancel_downloads = run_stop.clone().drop_guard();
         let mut pending_cancels: BTreeMap<String, CancellationToken> = BTreeMap::new();
         self.cancel_orphaned_pending_sources(&mut pending_cancels);
         self.maybe_release_deferred_pricing();
@@ -617,7 +627,7 @@ impl Runtime {
             let id = id.clone();
             let pending = pending.clone();
             let gate = gate.clone();
-            let source_cancel = stop.child_token();
+            let source_cancel = run_stop.child_token();
             pending_cancels.insert(id.clone(), source_cancel.clone());
             let (status, changed) = tokio::sync::watch::channel(Default::default());
             let readiness = crate::discovery_relay::CatalogReadiness {
@@ -629,12 +639,13 @@ impl Runtime {
             };
             let status_id = id.clone();
             work.push(status_change(status_id, changed, source_cancel.clone()));
+            let runtime_stop = run_stop.clone();
             work.push(
                 async move {
                     tokio::select! {
                         biased;
                         _ = source_cancel.cancelled() => Event::Cancelled,
-                        result = pending.resume(&id, gate, readiness) => {
+                        result = pending.resume(&id, gate, readiness, runtime_stop) => {
                             Event::Catalog(
                                 id,
                                 result.map(|(source, pricing)| (Box::new(source), pricing)),
