@@ -1340,4 +1340,12 @@ mod tests {
             })
         );
     }
+
+    #[test]
+    fn cipher_and_hmac_primitives_implement_zeroize_on_drop() {
+        fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<chacha20poly1305::ChaCha20Poly1305>();
+        assert_zeroize_on_drop::<Sha256>();
+        assert_zeroize_on_drop::<hmac::digest::CtOutput<Hmac<Sha256>>>();
+    }
 }

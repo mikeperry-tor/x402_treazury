@@ -132,7 +132,7 @@ impl ListenerConfig {
         if !self.auth {
             return Ok(None);
         }
-        required_secret(env, &self.bearer_token_env).map(Some)
+        required_secret(env, &self.bearer_token_env).map(|s| Some(s.to_owned()))
     }
 }
 
@@ -1163,7 +1163,7 @@ impl Deployment {
             } = &self.wallet_resolution.wallets[&name]
             {
                 let payer = Payer::new(
-                    &required_secret(env, private_key_env)?,
+                    required_secret(env, private_key_env)?,
                     SpendPolicy::dollars(max_api_payment_usdc)?,
                 )
                 .with_context(|| format!("wallet {name}: invalid signing configuration"))?;
@@ -1227,8 +1227,7 @@ impl Deployment {
             .as_deref()
             .map(|name| required_secret(env, name))
             .transpose()?;
-        let client =
-            crate::rotation::near::NearClient::with_session(key.as_deref(), session.as_deref())?;
+        let client = crate::rotation::near::NearClient::with_session(key, session)?;
         Ok(NearSource {
             client,
             funding: f.clone(),
@@ -2208,7 +2207,7 @@ impl Deployment {
                 } = &self.wallet_resolution.wallets[&name]
             {
                 let payer = Payer::new(
-                    &secret(private_key_env)?,
+                    secret(private_key_env)?,
                     SpendPolicy::dollars(max_api_payment_usdc)?,
                 )
                 .with_context(|| format!("wallet {name}: invalid signing configuration"))?;
@@ -2625,10 +2624,10 @@ fn listener_tool_inventory(
     })
 }
 
-fn required_secret(env: &BTreeMap<String, String>, key: &str) -> Result<String> {
+fn required_secret<'a>(env: &'a BTreeMap<String, String>, key: &str) -> Result<&'a str> {
     env.get(key)
+        .map(String::as_str)
         .filter(|s| !s.trim().is_empty())
-        .cloned()
         .with_context(|| {
             let key = crate::config_io::diagnostic_env_name(key);
             format!("required environment variable {key} is missing or empty")
