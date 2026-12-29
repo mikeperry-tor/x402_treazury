@@ -1289,7 +1289,6 @@ async fn exa_curates_paid_operations_and_preserves_request_contracts() {
         json!([{"required":["ids"]},{"required":["urls"]}])
     );
     assert_eq!(body_schema(contents)["properties"]["urls"]["minItems"], 1);
-    assert!(contents.description.contains("exactly one"));
     let args = json!({"urls":["https://example.com/a?b=1"],"highlights":{"query":"context"},"maxAgeHours":0});
     let routed = contents
         .route(cfg.base_url.as_ref().unwrap(), args.as_object().unwrap())
@@ -1299,25 +1298,7 @@ async fn exa_curates_paid_operations_and_preserves_request_contracts() {
     assert_eq!(routed.body, Some(args));
     assert!(routed.query.is_empty());
     let search = &tools[1];
-    assert!(search.description.contains("$0.007"));
-    assert!(search.description.contains("$0.015"));
-    assert!(
-        search
-            .description
-            .contains("Lite and legacy instant start at $0.004 per request")
-    );
-    assert!(
-        search
-            .description
-            .contains("$0.001 per requested result, up to 10")
-    );
     assert_eq!(body_schema(search)["required"], json!(["query"]));
-    assert!(
-        body_schema(search)["properties"]["stream"]["description"]
-            .as_str()
-            .unwrap()
-            .contains("false")
-    );
     let args = json!({"query":"rust","numResults":3,"contents":{"highlights":true},"stream":false});
     assert_eq!(
         search

@@ -250,7 +250,7 @@ dev tooling only, keeping the runtime binary self-contained.
   [diagnostics](docs/testing.md#compiler-diagnostics-and-review),
   [sandbox](docs/testing.md#sandbox-permissions), and
   [boundaries](docs/testing.md#test-boundaries) (keep tests independent of
-  prose wording in logs, docs, and comments).
+  prose wording in logs, docs, comments, and provider descriptions).
 - **Sequential features and fixture limits:** Only `zcash-testutils` and
   `zcash-regtest` are opt-in test features; run feature configurations and
   external Cargo checks sequentially because CLI tests share

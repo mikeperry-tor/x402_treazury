@@ -228,12 +228,6 @@ async fn exa_mode_guidance_keeps_lite_advisory_and_preserves_explicit_request_ty
     }});
     let selected = tools(&cfg, &spec);
     let search = selected.iter().find(|t| t.path == "/search").unwrap();
-    assert!(
-        search.input_schema["properties"]["type"]["description"]
-            .as_str()
-            .unwrap()
-            .contains("without live fetching")
-    );
     assert_eq!(search.input_schema["properties"]["type"]["default"], "auto");
     for args in [
         json!({"query":"public source records","type":"lite"}),
