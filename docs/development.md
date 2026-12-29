@@ -221,18 +221,55 @@ make coverage
 
 All logs go to stderr; stdout carries the MCP wire or requested CLI JSON.
 `RUST_LOG` overrides the default `warn,x402_treazury=info` filter for every
-command. Never log credentials or unredacted upstream prose, and never persist
-credentials, upstream error prose, or upstream prose that may carry credentials
-in logs, caches, previews, or unencrypted state.
+command. Never expose or persist credentials, unredacted upstream prose, or
+upstream prose that may carry credentials across any leak surface: logs,
+wrapped errors formatted across logs or external boundaries, metrics, HTTP
+headers, URLs, caches, previews, or unencrypted state.
 
-Manual raw-call headers use sensitive HTTP values that are never logged,
-serialized into previews, cached, or persisted (validation errors are
-value-free). Application sanitization does not redact upstream response bodies,
-and unmodified `rmcp` can log raw MCP arguments, malformed frames, results, and
-transport error prose at verbose levels. Do not enable verbose SDK logging when
-handling secrets; see [manual raw headers](agent-sources.md#manual-raw-headers).
-The CLI separately sanitizes stdio initialization failures.
+### Threat model, sensitive classes, and secret handling
 
+These rules protect normal API, MCP, and treasury operation and expected error
+handling from accidental credential, financial, or payload disclosure. They do
+not attempt to defeat an adversarial client that deliberately places secrets
+into metadata fields (such as a tool name or selector) or a malicious upstream
+that embeds private data inside public schema keys.
+
+Treat three classes of runtime data as sensitive across every leak surface:
+
+- **Credentials and cryptographic keys:** EVM private keys, Zcash seeds and
+  keys, encrypted store master keys, listener bearer tokens, manual `raw_call`
+  headers (`Authorization`, API keys, and cookies), and rejected configuration
+  or `--env-file` values.
+- **Financial and Tor privacy data:** Signed x402 authorization bytes and
+  nonces, shielded Zcash notes, memos, and refund receivers, and data that
+  correlates distinct wallets or isolation scopes.
+- **Untrusted request and response payloads:** MCP tool arguments, upstream
+  API request and response bodies, upstream non-200 error prose, and raw URLs,
+  query strings, and fragments.
+
+Scope and secret-handling invariants:
+
+- **Unauthenticated public metadata paths:** Endpoints and caches carrying
+  neither credentials nor private user payloads (for example, unsigned public
+  OpenAPI schema keys or public Base tip heights) sit outside credential
+  redaction scope so diagnostic logs remain useful; they still require
+  sanitized formatting and any justified read bounds.
+- **Cryptographic primitives and zeroization:** Generate keys, bearer tokens,
+  and nonces with a CSPRNG, compare secrets in constant time, and zero
+  cryptographic keys, seeds, master keys, and transiently decrypted wallet,
+  store, and transaction secrets (`zeroize` on drop) across every exit path
+  (success, failure, cancellation, and retry) so freed memory and error returns
+  do not retain key material. Mark sensitive in-memory HTTP headers
+  (`set_sensitive(true)`) so debug formatting never emits them.
+- **Manual raw headers and SDK verbosity:** Manual raw-call headers use
+  sensitive HTTP values that are never logged, serialized into previews,
+  cached, or persisted (validation errors are value-free). Application
+  sanitization does not redact successful upstream API response bodies returned
+  to callers, and unmodified `rmcp` can log raw MCP arguments, malformed
+  frames, results, and transport error prose at verbose levels. Do not enable
+  verbose SDK logging when handling secrets; see
+  [manual raw headers](agent-sources.md#manual-raw-headers). The CLI
+  separately sanitizes stdio initialization failures.
 - **Configuration diagnostics:** Parse TOML, `--env-file` inputs, and
   configuration JSON through `config_io`, which discards raw parser causes so
   rejected values never leak into errors or logs. Diagnostics report only fixed
@@ -243,6 +280,57 @@ The CLI separately sanitizes stdio initialization failures.
   at untrusted JSON boundaries; see
   [strict JSON decoding](architecture.md#strict-json-decoding) for the
   decoding contract and `tests/network_audit.rs` enforcement.
+
+### Non-200 error handling and redaction order
+
+- **Status-only non-200 discovery, metadata, and RPC errors:** On discovery,
+  catalog, metadata, and RPC failure paths, check the HTTP status before
+  reading the error body and return only the HTTP status and a fixed safe
+  category so raw upstream error bodies are never wrapped into errors that
+  callers may log or forward. Narrow structured-protocol exceptions are limited
+  to bounded reads that inspect typed protocol payloads without retaining
+  prose: NEAR 1Click reads bounded HTTP `400` bodies (within its 2,000,000-byte
+  limit) through `strict_json::value` solely to extract a numeric
+  `BridgeMinimum` (falling back to `HttpStatus(400)` without prose), paid
+  discovery or relay paths parse bounded `402` challenges, and unfollowed `3xx`
+  static-catalog responses may read a bounded body (`max_spec_bytes`) without
+  retaining prose or populating the cache (see
+  [transport failure classification](network-egress.md#transport-failure-classification)).
+- **Internal error chains vs. external boundaries:** MCP errors emit fixed
+  failure categories without upstream error prose (see
+  [tool documentation](agent-sources.md#tool-documentation)), and successful
+  upstream API response bodies returned to callers are not redacted. Typed
+  internal error chains that retain unlogged upstream bodies or payment receipt
+  fields (`errorReason` and `errorMessage`) must never be formatted directly
+  (`Display` or `Debug`) into `tracing` logs, persisted caches, or unredacted
+  CLI or MCP output.
+- **Fail-closed redaction order:** `x402_treazury` defaults to fixed safe
+  categories across logs, CLI errors, and MCP errors rather than surfacing
+  upstream prose. Whenever an operator or diagnostic path surfaces sanitized
+  upstream text or receipt fields, enforce fail-closed order so encoding tricks
+  or truncation boundaries cannot leak a secret prefix:
+  1. Reject oversize bodies fail-closed when a body bound applies (see
+     [local resource limits](local-resource-limits.md#rejection-and-truncation)).
+  2. For JSON error responses, extract the decoded string error field first
+     (failing closed if the decoded string still contains JSON backslash escape
+     sequences when credentials were sent); for plain-text bodies when
+     credentials were sent, fail closed on undecoded JSON, embedded JSON
+     syntax, or escape sequences that could hide a secret from plain-text
+     matching.
+  3. Redact configured credentials before control-character stripping, after
+     control-character stripping, and across whitespace-normalized spans.
+  4. Apply any display length cap last.
+- **Bounded untrusted metadata in diagnostics:** Log untrusted HTTP methods,
+  media types, `Host` headers, upstream error codes, and header names only
+  after validation or allowlist normalization (never logging arbitrary header
+  values, raw malformed `Host` headers, or raw unparsed headers, paths, or
+  bodies where a parse failure could expose secrets or payloads as field-name
+  metadata). When per-request or repeated untrusted-input diagnostics emit
+  lists of untrusted identifiers or omitted schema fields, bound both item
+  length and item count and disclose truncation and omitted counts rather than
+  logging unbounded upstream strings (deduplicated operator configuration
+  warnings such as `ambiguous_tool_names` stay untruncated so operators see
+  every conflicting tool name).
 
 ### Log severity
 

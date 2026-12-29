@@ -34,6 +34,8 @@ CLI walkthroughs.
 
 | Guide | Subject |
 | --- | --- |
+| [Agent instructions](../AGENTS.md) | Root repository invariants, authority limits, and guide map (capped at 24,000 strict-ASCII characters by [test_agents_md.py](../scripts/tests/test_agents_md.py)) |
+| [Contributing](../CONTRIBUTING.md) | Contributor rights, licensing, CLA status, and merge request preparation |
 | [Provider updates](provider-updates.md) | Evidence and pricing capture, comparison, and provider maintenance |
 | [Provider policy and caveats](../providers/README.md) | Bundled provider policy and [support boundaries](../providers/CAVEATS.md) |
 | [Development](development.md) | Local checks, [portability](development.md#portability), logging, coverage, and complexity tooling |
@@ -43,7 +45,7 @@ CLI walkthroughs.
 | [Vendor checkout tracking](../vendor/README.md#checkout-retirement-tracking) | Vendored patch provenance and checkout retirement blockers |
 | [Review workflow](workflows/review.md) | Independent subagent review, fixups, integration boundaries, and review methods |
 | [Planning workflow](workflows/planning.md) | Active plans, handoffs, integration boundaries, and plan cleanup |
-| [Writing style](writing-style.md) | Documentation maintenance, prose rules, metaphors, and approved terms |
+| [Writing style](writing-style.md) | Documentation maintenance, prose rules, metaphors, and defined terms |
 
 ## Plans and documentation policy
 

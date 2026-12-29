@@ -37,12 +37,13 @@ contracts and defaults live there rather than in copies here. The
 | Builds, dependencies, test infrastructure, or release tooling | [Development](docs/development.md), [testing](docs/testing.md), [scripts](scripts/README.md), [vendor provenance](vendor/README.md) | `scripts/`, `tools/`, `vendor/` |
 | Independent subagent review, fixups, and integration boundaries | [Review workflow](docs/workflows/review.md), [complexity review](tests/COMPLEXITY.md#review-discipline) | `docs/workflows/` |
 | Creating, executing, revising, or completing a staged plan | [Planning workflow](docs/workflows/planning.md) | `docs/plans/` |
-| Documentation maintenance, prose rules, and approved terms | [Writing style](docs/writing-style.md), [tool documentation](docs/agent-sources.md#tool-documentation), [documentation index](docs/README.md) | `docs/`, `README.md`, `providers/CAVEATS.md` |
+| Documentation maintenance, prose rules, and defined terms | [Writing style](docs/writing-style.md), [tool documentation](docs/agent-sources.md#tool-documentation), [documentation index](docs/README.md) | `docs/`, `README.md`, `providers/CAVEATS.md` |
 
-- When changing policy, update its owning guide and linked references. Resource
-  policy changes must keep both inventories current. Never infer a runtime
-  deadline, external settlement contract, or live qualification from a fixture
-  timeout.
+- When changing policy, update its owning guide and links, bring code, tests,
+  and docs into compliance rather than leaving aspirational drift, and never
+  mask known defects behind workarounds. Resource policy changes must keep both
+  inventories current. Never infer a runtime deadline, external settlement
+  contract, or live qualification from a fixture timeout.
 - Read active or deferred plans under `docs/plans/` touching the area before
   editing a shared interface; plans describe intended work and neither
   implement nor authorize it.
@@ -134,20 +135,27 @@ before changing estimation, polling, payment, funding, or recovery behavior.
   independent of unrelated serving config errors; never invalidate valid
   persistent state without a demonstrated incompatibility; and keep
   initialization retry-safe with atomic writes saving authoritative inputs
-  first. Active security, financial, network, and policy parsers must reject
-  unknown or malformed fields (`#[serde(deny_unknown_fields)]`), and untrusted
-  JSON at financial, security, and routing boundaries must follow
+  first. Fail closed on security, financial, network, and config errors
+  (keeping documented best-effort boundaries). Active security, financial,
+  network, and policy parsers must reject unknown or malformed fields
+  (`#[serde(deny_unknown_fields)]`), and untrusted JSON at financial, security,
+  and routing boundaries must follow
   [strict JSON decoding](docs/architecture.md#strict-json-decoding).
+- **Crypto and zeroization:** Use CSPRNG keys, tokens, and nonces,
+  constant-time secret comparisons, and `zeroize` on drop for secret key
+  material across all exit paths
+  ([secret handling](docs/development.md#threat-model-sensitive-classes-and-secret-handling)).
 
 ### Simplicity, portability, and timeouts
 
 - **Simplicity and best-effort execution:** Remove responsibilities before
   adding counters, certificates, recovery ledgers, or workflow frameworks. Check
   component and upstream dependency guarantees before adding wrapper enforcement
-  or patches. Route each shared trust boundary through one owner returning a
-  typed value or handle rather than duplicating checks, passing untyped JSON
-  internally, or downcasting `anyhow::Error` markers across layers; consolidate
-  split boundaries when defects repeat (see
+  or patches. Prefer struct injection over mutable process globals, tag shared
+  updates with generation checks, and route each shared trust boundary through
+  one owner returning a typed value or handle rather than duplicating checks,
+  passing untyped JSON internally, or downcasting `anyhow::Error` markers
+  across layers; consolidate split boundaries when defects repeat (see
   [docs/workflows/review.md](docs/workflows/review.md)).
 - **Platform portability:** Avoid platform-specific code where possible. When
   OS-specific behavior is necessary, isolate it behind a small shared
@@ -195,19 +203,20 @@ and [provider regressions](docs/testing.md#provider-regressions).
 ### Logging, diagnostics, and output limits
 
 All logs go to stderr (stdout is reserved for the MCP wire or CLI JSON); never
-log credentials or unredacted upstream prose, and never persist credentials,
-upstream error prose, or upstream prose that may carry credentials in logs,
-caches, previews, or unencrypted state. Redact rejected config and environment
-values at the parse boundary.
+expose or persist credentials or unredacted upstream prose across logs,
+formatted external errors, metrics, HTTP headers, URLs, caches, previews, or
+unencrypted state. Redact rejected config and environment values at the parse
+boundary; follow
+[logging and diagnostics](docs/development.md#logging-and-diagnostics).
 
 Choose severity by the owning capability's outcome after recovery (never emit
 `WARN` or `ERROR` for intermediate failures with retry or fallback remaining,
 so alerts reflect unrecovered degradation), keep `INFO` and higher messages
 readable without source code, and fix logging-policy violations in touched
-code. Any limit that rejects or truncates content must stay visible so
-consumers do not mistake partial output for complete results, and visibility
-never justifies adding a limit. Follow the
-[logging contract](docs/development.md#logging-and-diagnostics) and
+code. Justified read bounds must fail closed and stay visible (never silently
+truncating via bare `take(max)`) so consumers do not mistake partial output for
+complete results; opt-in truncation must stay visible, and visibility never
+justifies adding arbitrary limits; see
 [resource-limit behavior](docs/local-resource-limits.md#rejection-and-truncation).
 
 ## Independent review and planning
@@ -244,6 +253,7 @@ dev tooling only, keeping the runtime binary self-contained.
 - **Selection, order, and sandbox permissions:** For documentation-only edits,
   verify local links, heading anchors, and `git diff --check` without running
   Cargo suites. Otherwise follow `docs/testing.md` on
+  [security rules](docs/testing.md#security-boundary-test-rules),
   [selection](docs/testing.md#selecting-validation-by-change),
   [efficiency](docs/testing.md#testing-efficiency),
   [order](docs/testing.md#validation-order-and-continuation),
@@ -259,11 +269,12 @@ dev tooling only, keeping the runtime binary self-contained.
   localhost fixtures (consensus tests require Docker and explicit `--ignored`
   runs); offline fixtures never qualify live settlement or Tor.
 - **Test rigor and contract integrity:** Verify changed financial tests execute
-  nonzero cases, assert forbidden side effects stay absent, and cover slow
-  progress vs. true stalls, cancellation and restart, and unrelated concurrent
-  progress when changing failure policy. Tests verify contracts, not vice
-  versa: never loosen contracts, change toolchain or profile pins, weaken the
-  reproducible-build sandbox, or trim docs to make tests pass. Patch
+  nonzero cases, assert forbidden side effects stay absent, cover slow progress
+  vs. true stalls, cancellation, restart, unrelated concurrent progress, and
+  concurrent interleavings when changing failure policy, and add no unreviewed
+  security-lint or `tests/network_audit.rs` exemptions. Tests verify contracts,
+  not vice versa: never loosen contracts, change toolchain or profile pins,
+  weaken the reproducible-build sandbox, or trim docs to make tests pass. Patch
   dependencies only in reviewed `vendor/` sources so edits keep provenance and
   survive rebuilds (never Cargo caches or reference checkouts).
 
@@ -294,7 +305,8 @@ dev tooling only, keeping the runtime binary self-contained.
   executables as well as build caches.
 - **Staging and commit format:** Commit coherent work locally (standing
   authorization for local commits), staging only named intended files (never
-  `git add .` or `git add -A`) and keeping history bisectable. Follow
+  `git add .` or `git add -A`), keeping history bisectable, and isolating
+  standalone bug fixes from unrelated refactors or features. Follow
   [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) wrapped
   to 80 columns (except long URLs, paths, or hashes), explaining the problem
   (past tense), rationale, fix (present tense), user-visible effect, and
@@ -307,8 +319,8 @@ dev tooling only, keeping the runtime binary self-contained.
 
 Follow [docs/writing-style.md](docs/writing-style.md) for maintained docs,
 plans, commit messages, PR and issue drafts, code comments, user-visible
-diagnostics, and handoff notes. Update each owning guide in place rather than
-duplicating rules across docs, keep operator guides human-facing, verify
-technical and financial claims against code and pinned dependencies before
-checking style, preserve private financial ledgers during cleanup, and use
-plain, exact ASCII English with approved terms.
+diagnostics, and handoff notes. Update each owning guide in place with inline
+intent rather than duplicating rules across docs, keep operator guides
+human-facing, verify technical and financial claims against code and pinned
+dependencies before checking style, preserve private financial ledgers during
+cleanup, and use plain, exact ASCII English with defined terms.

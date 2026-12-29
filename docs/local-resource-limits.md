@@ -15,6 +15,13 @@ Any limit that rejects or truncates content must stay visible to the consumer
 and operator. Never publish a partial document or silently slice completed API
 responses. Visibility never justifies adding a limit.
 
+- **Fail-closed enforcement of justified read bounds:** Where a read or body
+  limit is explicitly justified and configured (never add an arbitrary cap),
+  enforce it consistently fail-closed by checking for excess bytes (for
+  example, reading up to `max + 1` bytes and rejecting oversize input with a
+  visible error rather than silently truncating via a bare `take(max)`),
+  except for explicitly documented opt-in truncation limits such as
+  `max_description_chars`.
 - **Rejections:** Oversized API responses, help documents, remote OpenAPI
   specs, MCP HTTP bodies (HTTP `413`), images, Base and NEAR RPC bodies, and
   catalogs exceeding the structural work budget fail closed with a `WARN`

@@ -70,6 +70,40 @@ snapshot while duplicate registrations wait and finish without a second fetch
 (switching metadata, tools, instructions, omissions, and search cursors
 together).
 
+## Security-boundary test rules
+
+Tests and test helpers are part of the security boundary: a permissive harness
+or mock shortcut can hide production bypasses while reporting green runs.
+
+- **No bypass helpers or mock crypto shortcuts:** Forbid test helpers with
+  permissive or bypass defaults, mock signer or verifier shortcuts that skip
+  production cryptography, authentication, or network-isolation checks, and
+  test harnesses that diverge from production serving or CLI policy unless
+  that policy is itself under test.
+- **No saving and restoring process-global mutable state:** Inject per-test
+  dependencies through structs or parameters (or run isolated child processes
+  for process-wide network or tracing policy) so parallel tests never corrupt
+  each other's state.
+- **Allowed-path and forbidden-path evidence:** Security, financial, and
+  network changes must include both positive tests and negative failure tests
+  (upstream, verifier, signer, and network failures), explicitly asserting
+  that forbidden side effects (leaked bytes, unauthorized signatures,
+  unverified cache publication, send before persistence, cross-generation
+  overwrites, or bypasses of `src/network.rs`) stay absent.
+- **Regression test for every defect fix:** Include a regression test that
+  fails without the fix for every code or behavioral bug fix, review finding,
+  and audit finding so fixed failure classes cannot silently return.
+- **Concurrent interleaving coverage:** Concurrent tests on shared state must
+  exercise cancellation, generation replacement, admission checks, and
+  invalidation interleavings (using deterministic Tokio barriers or
+  notifications), not only concurrent happy paths, because concurrency races
+  and stale-generation overwrites surface at those interleaving windows.
+- **No unreviewed lint or audit exemptions:** Do not add `#[allow(...)]`
+  attributes that suppress security or correctness lints, or new allowlist
+  entries in `tests/network_audit.rs`, without narrow documented justification
+  and independent review, so suppressed warnings or broad exemptions cannot
+  hide security regressions or boundary bypasses.
+
 ## Testing efficiency
 
 - **Consistent local toolchain:** Use the same host-selected compiler across
@@ -89,11 +123,13 @@ together).
   external daemons when testing parsing or verification logic. During
   refactors, preserve existing regression tests rather than writing duplicate
   suites.
-- **Assert functionality and forbidden side effects:** Check results, exact
-  requests, persisted transitions, counts, and absent side effects (no
-  signature on refusal, no publication on denial, no send before persistence,
-  no bypass of `src/network.rs`). Put pure parser and policy checks in fast
-  unit tests and keep representative integration boundaries.
+- **Test placement and benchmark scope:** Check results, exact requests,
+  persisted transitions, counts, and absent forbidden side effects per
+  [security-boundary test rules](#security-boundary-test-rules). Put pure
+  parser and policy checks in fast unit tests and keep representative
+  integration boundaries. Focused correctness, race, and side-effect tests
+  suffice for straightforward improvements; reserve broader benchmarks for
+  resource tuning, complex scheduling, or quantitative performance claims.
 - **Deterministic synchronization:** Use paused Tokio time for owned timers and
   barriers or notifications at the exact boundary under test (inventory
   capture, client publication, or final owner drop). Avoid wall-clock sleeps
@@ -178,7 +214,9 @@ application targets only).
 - Inspect compiler diagnostics alongside exit status; resolve warnings in
   touched application and vendored code and disposition any remaining warnings.
   Vendoring a dependency into `vendor/` can remove Cargo lint suppression and
-  expose previously hidden upstream diagnostics.
+  expose previously hidden upstream diagnostics. Follow
+  [security-boundary test rules](#security-boundary-test-rules) for lint and
+  audit exemptions.
 - Large macOS debug test binaries can trigger the linker's
   `__eh_frame section too large` diagnostic (Apple `libunwind` falls back to
   full DWARF search). Keep unwind data, panic strategy, and toolchain pins
@@ -235,7 +273,14 @@ ad-hoc-signed copies are never used for hash-pinned live or release evidence.
 ### Verified TLS fixtures
 
 Local provider fixtures use verified TLS with the public test CA in
-`tests/fixtures/tls/ca.pem` (see [tls/README.md](../tests/fixtures/tls/README.md)):
+`tests/fixtures/tls/ca.pem` (see [tls/README.md](../tests/fixtures/tls/README.md)).
+Tests exercising TLS clients or `src/network.rs` TLS trust verification must
+use verified TLS fixtures (local loopback HTTP remains valid for local MCP
+listener tests, loopback RPC or JSON-parsing unit fixtures, and raw HTTP/1.1
+framing tests that do not exercise TLS trust), and production transports must
+never add `danger_accept_invalid_certs` or test-only certificate bypasses, so
+TLS certificate, hostname, and protocol checks stay exercised under realistic
+trust chains:
 
 - Independent MCP and payment clients must opt in to that CA; subprocess
   fixtures pass it via `[network].trusted_ca_files`. Negative controls use an
@@ -272,7 +317,7 @@ lifecycle coverage to avoid a permission prompt.
 | Network and Tor isolation | Authenticated fake SOCKS, wire-credential correlation, pre-I/O cache race isolation, TLS retry and post-header corruption (`network::tls_retry_tests`), `Retry-After` waits, HTTP and gRPC inactivity, zero-stream-capacity cancellation, relay fallback, and `tests/network_audit.rs` (`tests/network.rs`, `rotation::base::tor_*`). |
 | Output and resource limits | Exact byte bounds, visible rejections and logs, no partial cache writes, no paid retry on oversized bodies, inline image extraction (`tests/download_limits.rs`, `tests/media.rs`, `tests/media/confidential_errors.rs`). |
 | Live runner offline tests | Registry reservations, budget atomicity, lifecycle schema-2 projection, content assertions, report composition, Tor audit interpretation, and preset parity (`tests/integration_preparation.rs`, `tests/live/runner/`). |
-| Documentation, logs, comments, provider description strings, and advisory/error prose | Do not test exact wording. Assert behavior, status codes, redaction, and structured flags instead. |
+| Documentation, logs, comments, provider description strings, and advisory or error prose | Do not test exact wording. Assert behavior, status codes, redaction, and structured flags instead. |
 
 The outbound-network, storage, config, and decoder audits in
 `tests/network_audit.rs` inspect production Rust AST items via

@@ -30,8 +30,10 @@ A complete plan must:
 - State user intent, scope, current status, starting baseline SHA, preserved
   financial, network, and state-compatibility invariants, owning guides, and
   named deferrals, keeping observed facts separate from proposals and open
-  assumptions. Cite pinned `Cargo.lock` or `vendor/` revisions rather than
-  assuming a `reference_repos/` checkout matches.
+  assumptions. Write baseline facts in the present tense, planned work in the
+  future tense, and avoid commit-relative wording so plan text stays readable
+  across rebases and merges. Cite pinned `Cargo.lock` or `vendor/` revisions
+  rather than assuming a `reference_repos/` checkout matches.
 - Justify any new state transition, persistent record, configuration option,
   limit, or abstraction against a concrete requirement to avoid carrying unused
   complexity and state-compatibility burden; do not build a framework for
@@ -187,7 +189,9 @@ three steps:
 
 Execute phases in order using [review.md](review.md). Stage only named intended
 files, keep incomplete checkpoints marked `Pending`, `In progress`, or
-`Blocked`, and never report them as completed phases.
+`Blocked`, and never report them as completed phases; keep history bisectable
+by never committing failing intermediate work as a completed phase or adding
+code that preserves known wrong behavior.
 
 Include consumer updates, focused checks, and maintained guide edits alongside
 code changes rather than deferring them. Follow

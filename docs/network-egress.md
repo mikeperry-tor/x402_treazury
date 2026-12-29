@@ -22,7 +22,10 @@ bounds.
 - **Local listener DNS:** Listener bind hostnames resolve once via system DNS
   at bind time and never affect outbound routing or Tor remote DNS.
 - **No User-Agent and no redirects:** Runtime and evidence-capture clients send
-  no `User-Agent` header and disable HTTP redirects.
+  no `User-Agent` header. The `src/network.rs` client constructor disables HTTP
+  redirect following (including same-authority redirects), and callers reject
+  or handle `3xx` responses without forwarding or logging untrusted `Location`
+  headers, which could disclose internal targets or credentials.
 - **HTTP and gRPC transport caches (`HttpTransport` and `GrpcIndexer`):** Each
   `NetworkContext` keeps separate 256-entry LRU caches for outbound HTTP and
   gRPC clients. HTTP cache keys include selection policy (`Fixed` or
@@ -95,6 +98,19 @@ and unsigned API `GET`, `HEAD`, and eligible x402 `POST`:
 - **Other API methods and manual-header writes:** Recover only from TLS
   connection-establishment failures before dispatch; post-dispatch TLS failures
   never authorize replay.
+- **Expected success status on complete-document endpoints:** After handling
+  unsuccessful HTTP statuses (preserving `429` and `503` `Retry-After` delays
+  and preventing partial `400` responses from masquerading as generic `400`
+  sizing refusals), complete-body JSON consumers (catalogs, directory searches,
+  Base RPC, and NEAR 1Click quotes and status) must reject partial `206` or
+  `Content-Range` responses where partial bodies are disallowed so partial
+  responses are never accepted or cached as complete payloads, and must always
+  parse and validate the full expected response schema through `strict_json`
+  rather than treating empty or incomplete `2xx` responses as valid payloads
+  (preserving standard creation statuses such as `201`, conditional `304`, NEAR
+  1Click bounded `400` bridge-minimum responses, and unfollowed `3xx`
+  static-catalog responses that never populate the cache). User-invoked API
+  tool responses keep HTTP `206` range support and empty `HEAD` handling.
 
 ## Relay fallback
 
@@ -284,6 +300,11 @@ changes require a new versioned domain separator.
   unauthenticated SOCKS downgrade), no redirects, and normal TLS and SNI
   verification. `tests/network_audit.rs` rejects direct network constructors
   outside `src/network.rs` (the sole exception is the Docker regtest harness).
+- **Dependency-created clients:** Because workspace AST checks in
+  `tests/network_audit.rs` cannot inspect third-party crates, adding or
+  upgrading any dependency that can perform network I/O requires inspecting
+  its internal HTTP and gRPC client construction and either injecting a
+  `src/network.rs` client or verifying that its network I/O is disabled.
 - **Qualification scope observer:** Opt-in live qualification installs a
   private pre-SOCKS scope observer to audit circuit separation; normal serving
   installs no observer and retains no scope history.

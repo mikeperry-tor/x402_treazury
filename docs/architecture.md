@@ -119,6 +119,21 @@ and isolation policy, transport flags, timeouts, limits, and resource kind.
   publishes, old handles and cached price hints retire before the replacement's
   asynchronous pricing task starts, preventing retired tasks from overwriting
   new metadata.
+- **Per-call failure isolation:** Per-call upstream schema errors, malformed
+  or oversized response bodies, and client-argument-induced `4xx` responses
+  fail only that call; they never invalidate shared catalog generations,
+  shared price-hint caches, shared Tor transports, or healthy managed wallet
+  status for sibling callers or listeners, so one bad caller input or single
+  upstream error cannot degrade or poison shared state.
+- **Coalesced work cancellation and failure-backoff isolation:** Run shared or
+  coalesced fetches under a server-owned scope rather than a single caller's
+  cancellation context so one client disconnect does not abort work needed by
+  sibling waiters or invalidate shared state. Never install negative-cache or
+  failure-backoff entries on intermediate retryable failures, caller
+  cancellations, or pre-attempt local capacity or storage-contention errors
+  (without suppressing remote cooldowns after a completed network call), so
+  transient, caller-aborted, or local capacity failures do not block subsequent
+  callers; record terminal backoff only after bounded retries exhaust.
 
 ### Direct swap control and dynamic sources
 
@@ -145,12 +160,22 @@ keys, positional arrays for struct records, and numbers that would lose
 precision instead of last-key-wins `Value` decoding (while `config_io` also
 discards parser causes so rejected values never leak), while preserving
 documented best-effort handling of unsupported external OpenAPI operations and
-malformed optional history. `tests/network_audit.rs` enforces this boundary
-across operational sources via AST inspection, blocking direct `serde_json`,
-`toml`, and `rusqlite` entry points, restricting `strict_json::framed_decode`
-to preparation recovery, and denying direct `serde_json::from_value` outside a
-narrow allowlist of MCP argument, OpenAPI metadata, and x402 challenge
-decoders.
+malformed optional history.
+
+On financial-truth, settlement, storage, and configuration inputs (outside
+documented best-effort boundaries and multi-offer x402 `accepts[]` selection,
+where `src/payment/challenge.rs` picks one compatible offer and strictly
+validates it before signing), do not silently drop malformed elements, because
+silent filtering can alter balances, ownership, or policy. Low-level decoders
+in `src/strict_json.rs` return typed results without logging internally so
+callers own diagnostic policy (failing closed, warning once, or bounding
+emitted field-omission lists per
+[logging and diagnostics](development.md#non-200-error-handling-and-redaction-order)).
+`tests/network_audit.rs` enforces this boundary across operational sources via
+AST inspection, blocking direct `serde_json`, `toml`, and `rusqlite` entry
+points, restricting `strict_json::framed_decode` to preparation recovery, and
+denying direct `serde_json::from_value` outside a narrow allowlist of MCP
+argument, OpenAPI metadata, and x402 challenge decoders.
 
 ## MCP and output boundaries
 
@@ -221,10 +246,14 @@ warning, and reading continues at the next line.
   payment rejection.
 - **Error diagnostics and redaction:** For API relay fallback, the paid client
   attaches the no-retry warning once using the original request method and
-  payment evidence across all attempts. Internal error chains retain sanitized
-  upstream context and payment receipt error fields (`errorReason` and
-  `errorMessage`), while logs emit only fixed safe categories without upstream
-  prose.
+  payment evidence across all attempts. Typed internal error chains retain
+  unlogged upstream context and payment receipt error fields (`errorReason` and
+  `errorMessage`), while logs and MCP errors emit fixed safe categories without
+  upstream prose (see
+  [tool documentation](agent-sources.md#tool-documentation)). Follow the
+  internal error-chain isolation and fail-closed redaction order in
+  [non-200 error handling and redaction order](development.md#non-200-error-handling-and-redaction-order)
+  for any diagnostic path that sanitizes upstream or receipt text.
 
 ## Financial and network ownership
 
