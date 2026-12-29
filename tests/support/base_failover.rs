@@ -4,11 +4,9 @@ use std::sync::{Arc, Mutex};
 use x402_treazury::rotation::base::{ChainQuery, now};
 
 pub type Requests = Arc<Mutex<Vec<(String, Value)>>>;
-pub async fn fixture() -> (std::net::SocketAddr, Requests, tokio::task::JoinHandle<()>) {
+pub fn router() -> (Router, Requests) {
     let requests = Requests::default();
     let logs = requests.clone();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
     let block_time = now().unwrap();
     let app = Router::new().route("/{mode}", post(move |Path(mode): Path<String>, Json(v): Json<Value>| {
         let logs = logs.clone();
@@ -54,6 +52,13 @@ pub async fn fixture() -> (std::net::SocketAddr, Requests, tokio::task::JoinHand
             Json(json!({"jsonrpc":"2.0","id":1,"result":result})).into_response()
         }
     }));
+    (app, requests)
+}
+#[allow(dead_code)]
+pub async fn fixture() -> (std::net::SocketAddr, Requests, tokio::task::JoinHandle<()>) {
+    let (app, requests) = router();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });

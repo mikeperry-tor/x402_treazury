@@ -22,6 +22,8 @@ use x402_treazury::{
 };
 #[path = "support/capture.rs"]
 mod capture;
+#[path = "support/log_capture.rs"]
+mod log_capture;
 use capture::Capture;
 fn payer() -> PaidClient {
     PaidClient::new(Payer::new(&format!("{:064x}", 1), SpendPolicy::dollars("1").unwrap()).unwrap())
@@ -37,6 +39,11 @@ async fn call(http: &reqwest::Client, url: &str, name: &str) -> Value {
 }
 #[tokio::test]
 async fn bounds_are_explicit_in_errors_logs_and_agent_results_without_partial_success() {
+    if log_capture::run_in_child(
+        "bounds_are_explicit_in_errors_logs_and_agent_results_without_partial_success",
+    ) {
+        return;
+    }
     tls::install_trust();
     let logs = Capture(Arc::default());
     let sink = logs.clone();

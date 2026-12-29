@@ -38,16 +38,35 @@ use x402_treazury::{
 #[path = "support/signatures.rs"]
 mod signatures;
 fn install_network(policy: network::NetworkPolicy) {
-    static INSTALL: std::sync::Once = std::sync::Once::new();
-    INSTALL.call_once(|| {
-        network::install_context(
-            network::NetworkContext::new(policy)
-                .unwrap()
-                .with_trusted_roots([tls::CA])
-                .unwrap(),
-        )
-        .unwrap();
-    });
+    network::install_context(
+        network::NetworkContext::new(policy)
+            .unwrap()
+            .with_trusted_roots([tls::CA])
+            .unwrap(),
+    )
+    .unwrap();
+}
+
+fn ensure_default_network() {
+    let policy = match std::env::var("TOR_TEST_PROXY") {
+        Ok(proxy) => {
+            let addr: std::net::SocketAddr = proxy
+                .parse()
+                .expect("TOR_TEST_PROXY must be a loopback socket address");
+            assert!(
+                addr.ip().is_loopback(),
+                "TOR_TEST_PROXY must use a loopback address"
+            );
+            network::NetworkPolicy {
+                mode: network::Mode::Tor,
+                socks_endpoint: Some(addr.to_string().parse().unwrap()),
+                ..Default::default()
+            }
+        }
+        Err(std::env::VarError::NotPresent) => network::NetworkPolicy::default(),
+        Err(error) => panic!("invalid TOR_TEST_PROXY: {error}"),
+    };
+    install_network(policy);
 }
 struct UnsignedGate {
     barrier: Arc<tokio::sync::Barrier>,
@@ -427,7 +446,9 @@ impl Harness {
             0
         )
         .unwrap();
-        install_network(Default::default());
+        if records.is_none() {
+            ensure_default_network();
+        }
         let listener = tls::listener().await;
         let destination = axum::serve::Listener::local_addr(&listener).unwrap();
         let f = Fake {
@@ -653,7 +674,7 @@ fn make_client(store: StoreHandle, pool: String, base: &str) -> PaidClient {
 }
 #[tokio::test]
 async fn concurrent_calls_journal_unique_attempts_without_a_local_balance_ceiling() {
-    install_network(Default::default());
+    ensure_default_network();
     let h = Harness::new().await;
     let before = h.store.call(|s| s.status()).await.unwrap();
     let (a, b) = tokio::join!(h.client.execute(h.route()), h.client.execute(h.route()));
@@ -679,7 +700,7 @@ async fn concurrent_calls_journal_unique_attempts_without_a_local_balance_ceilin
 }
 #[tokio::test]
 async fn confirmed_depletion_consumes_ready_independently_of_failed_refill() {
-    install_network(Default::default());
+    ensure_default_network();
     let h = Harness::new().await;
     h.client.execute(h.route()).await.unwrap();
     let active = h.store.call(|s| s.status()).await.unwrap().pools[0].addresses[0]
@@ -745,7 +766,7 @@ impl std::io::Write for LogCapture {
 }
 #[tokio::test]
 async fn managed_extensions_are_stripped_logged_and_do_not_change_authorization() {
-    install_network(Default::default());
+    ensure_default_network();
     if log_capture::run_in_child(
         "managed_extensions_are_stripped_logged_and_do_not_change_authorization",
     ) {
@@ -832,7 +853,7 @@ async fn managed_extensions_are_stripped_logged_and_do_not_change_authorization(
 }
 #[tokio::test]
 async fn managed_failure_diagnostics_survive_cancellation_and_hide_upstream_prose() {
-    install_network(Default::default());
+    ensure_default_network();
     if log_capture::run_in_child(
         "managed_failure_diagnostics_survive_cancellation_and_hide_upstream_prose",
     ) {
@@ -948,7 +969,7 @@ async fn managed_failure_diagnostics_survive_cancellation_and_hide_upstream_pros
 
 #[tokio::test]
 async fn managed_failure_diagnostics_distinguish_refusal_and_rejection() {
-    install_network(Default::default());
+    ensure_default_network();
     if log_capture::run_in_child("managed_failure_diagnostics_distinguish_refusal_and_rejection") {
         return;
     }
@@ -1015,7 +1036,7 @@ async fn managed_failure_diagnostics_distinguish_refusal_and_rejection() {
 // separate from preserving opaque metadata inside payment offers.
 #[tokio::test]
 async fn provider_challenges_distinguish_extensions_from_payment_metadata() {
-    install_network(Default::default());
+    ensure_default_network();
     let fixtures: BTreeMap<String, Value> =
         serde_json::from_str(include_str!("fixtures/provider_payment_challenges.json")).unwrap();
     for (name, challenge) in fixtures {
@@ -1051,7 +1072,7 @@ async fn provider_challenges_distinguish_extensions_from_payment_metadata() {
 }
 #[tokio::test]
 async fn output_schema_metadata_is_preserved_without_interpretation() {
-    install_network(Default::default());
+    ensure_default_network();
     let h = Harness::new().await;
     for schema in [
         json!(null),
@@ -1078,7 +1099,7 @@ async fn output_schema_metadata_is_preserved_without_interpretation() {
 }
 #[tokio::test]
 async fn opaque_annotations_and_display_prices_preserve_atomic_payment_terms() {
-    install_network(Default::default());
+    ensure_default_network();
     let h = Harness::new().await;
     let mut c = challenge("1");
     c["accepts"][0]["maxTimeoutSeconds"] = json!(3600);
@@ -1130,7 +1151,7 @@ async fn opaque_annotations_and_display_prices_preserve_atomic_payment_terms() {
 }
 #[tokio::test]
 async fn v2_legacy_amount_metadata_preserves_signature_journal_cap_and_no_replay() {
-    install_network(Default::default());
+    ensure_default_network();
     let h = Harness::new().await;
     let mut c = challenge("1");
     c["accepts"][0]["maxAmountRequired"] = json!("5000001");
@@ -1177,7 +1198,7 @@ async fn v2_legacy_amount_metadata_preserves_signature_journal_cap_and_no_replay
 }
 #[tokio::test]
 async fn informational_metadata_cannot_override_payment_safety() {
-    install_network(Default::default());
+    ensure_default_network();
     let h = Harness::new().await;
     for (key, value) in [
         ("assetTransferMethod", json!("permit2")),
@@ -1203,7 +1224,7 @@ async fn informational_metadata_cannot_override_payment_safety() {
 }
 #[tokio::test]
 async fn managed_calls_bound_header_and_body_challenges_before_signing() {
-    install_network(Default::default());
+    ensure_default_network();
     for body_only in [false, true] {
         let h = Harness::new().await;
         let mut offer = challenge("1");
@@ -1234,7 +1255,7 @@ async fn managed_calls_bound_header_and_body_challenges_before_signing() {
 
 #[tokio::test]
 async fn unsupported_and_over_target_offers_have_no_admission_side_effects() {
-    install_network(Default::default());
+    ensure_default_network();
     let h = Harness::new().await;
     for kind in [
         "v3",
@@ -1307,7 +1328,7 @@ async fn unsupported_and_over_target_offers_have_no_admission_side_effects() {
 }
 #[tokio::test]
 async fn rejected_payment_stays_journaled_across_restart_without_automatic_replay() {
-    install_network(Default::default());
+    ensure_default_network();
     let h = Harness::new().await;
     h.f.reject.store(true, Ordering::SeqCst);
     h.f.challenge.lock().unwrap()["extensions"] = json!({"unknown": {"secret": "not logged"}});
@@ -1342,7 +1363,7 @@ async fn rejected_payment_stays_journaled_across_restart_without_automatic_repla
 }
 #[tokio::test]
 async fn foreground_signing_does_not_fetch_stale_wrong_chain_or_reorg_evidence() {
-    install_network(Default::default());
+    ensure_default_network();
     let h = restart(Harness::new().await).await;
     for flag in [&h.f.stale, &h.f.wrong_chain, &h.f.reorg] {
         flag.store(true, Ordering::SeqCst);
@@ -1362,7 +1383,7 @@ async fn foreground_signing_does_not_fetch_stale_wrong_chain_or_reorg_evidence()
 }
 #[tokio::test]
 async fn cancellation_after_submission_retains_liability() {
-    install_network(Default::default());
+    ensure_default_network();
     let h = Harness::new().await;
     h.f.hold.store(true, Ordering::SeqCst);
     let client = h.client.clone();
@@ -1382,7 +1403,7 @@ async fn cancellation_after_submission_retains_liability() {
 }
 #[tokio::test]
 async fn journal_failure_sends_no_signature_and_next_admission_recovers() {
-    install_network(Default::default());
+    ensure_default_network();
     let h = Harness::new().await;
     let db = rusqlite::Connection::open(&h.f.db).unwrap();
     db.execute_batch("CREATE TRIGGER fail_journal BEFORE INSERT ON payment_attempts WHEN NEW.state='POSSIBLY_SUBMITTED' BEGIN SELECT RAISE(ABORT,'injected journal failure'); END;").unwrap();
@@ -1440,7 +1461,7 @@ async fn journal_failure_sends_no_signature_and_next_admission_recovers() {
 
 #[tokio::test]
 async fn managed_deployment_shares_pools_keeps_static_profiles_and_releases_ownership() {
-    install_network(Default::default());
+    ensure_default_network();
     use x402_treazury::{deployment::Deployment, treasury::Treasury};
     let h = Harness::new().await;
     *h.f.challenge.lock().unwrap() = challenge("1");
@@ -1688,7 +1709,7 @@ sources=["api"]
 
 #[tokio::test]
 async fn free_calls_do_not_touch_admission_and_funded_active_serves_independently() {
-    install_network(Default::default());
+    ensure_default_network();
     let h = Harness::new().await;
     let before = h.f.rpc_calls.load(Ordering::SeqCst);
     h.f.free.store(true, Ordering::SeqCst);
@@ -1723,7 +1744,7 @@ async fn free_calls_do_not_touch_admission_and_funded_active_serves_independentl
 }
 #[tokio::test]
 async fn unused_expired_authorization_requires_explicit_canonical_resolution() {
-    install_network(Default::default());
+    ensure_default_network();
     let h = Harness::new().await;
     h.f.challenge.lock().unwrap()["accepts"][0]["maxTimeoutSeconds"] = json!(5);
     h.f.reject.store(true, Ordering::SeqCst);
@@ -1752,7 +1773,7 @@ async fn unused_expired_authorization_requires_explicit_canonical_resolution() {
 }
 #[tokio::test]
 async fn pending_exposure_does_not_block_independent_permitted_calls() {
-    install_network(Default::default());
+    ensure_default_network();
     let h = Harness::new().await;
     exhaust_ready(&h).await;
     let other_id = h
@@ -1802,7 +1823,7 @@ async fn pending_exposure_does_not_block_independent_permitted_calls() {
 }
 #[tokio::test]
 async fn configured_payment_cap_allows_attempts_above_estimated_funded_capacity() {
-    install_network(Default::default());
+    ensure_default_network();
     let h = Harness::new().await;
     h.client.execute(h.route()).await.unwrap();
     let active = h.store.call(|s| s.status()).await.unwrap().pools[0].addresses[0]
@@ -1845,7 +1866,7 @@ async fn configured_payment_cap_allows_attempts_above_estimated_funded_capacity(
 
 #[tokio::test]
 async fn ordinary_balance_refresh_preserves_unresolved_authorizations() {
-    install_network(Default::default());
+    ensure_default_network();
     let h = Harness::new().await;
     h.client.execute(h.route()).await.unwrap();
     let payer = signatures::recover_exact(&h.f.signed.lock().unwrap()[0]).to_string();
@@ -1879,7 +1900,7 @@ mod lifecycle;
 mod socks;
 #[tokio::test]
 async fn managed_payments_use_isolated_tor_connections() {
-    install_network(Default::default());
+    ensure_default_network();
     let proxy = socks::Socks::start(
         std::collections::BTreeMap::from([("loopback".into(), "127.0.0.1:1".parse().unwrap())]),
         socks::Fault::None,
@@ -1928,7 +1949,7 @@ fn tor_managed_child() {
 
 #[tokio::test]
 async fn post_without_price_skips_depleted_active_and_signs_ready_once() {
-    install_network(Default::default());
+    ensure_default_network();
     let h = Harness::new().await;
     h.client.execute(h.route()).await.unwrap();
     let active = h.store.call(|s| s.status()).await.unwrap().pools[0].addresses[0]
@@ -1968,7 +1989,7 @@ async fn post_without_price_skips_depleted_active_and_signs_ready_once() {
 }
 #[tokio::test]
 async fn promotion_keeps_rpc_and_payment_transport_bound_to_address() {
-    install_network(Default::default());
+    ensure_default_network();
     let output = tokio::process::Command::new(std::env::current_exe().unwrap())
         .env_clear()
         .envs(std::env::var("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
@@ -2079,7 +2100,7 @@ async fn promotion_identity_child() {
 
 #[tokio::test]
 async fn malformed_base_evidence_never_applies_a_partial_view() {
-    install_network(Default::default());
+    ensure_default_network();
     for fault in [
         "id",
         "version",
@@ -2129,7 +2150,7 @@ mod concurrency;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn slow_signed_response_does_not_block_shared_pool_or_reconciliation() {
-    install_network(Default::default());
+    ensure_default_network();
     let h = Harness::new().await;
     exhaust_ready(&h).await;
     let pool = make_pool(h.store.clone(), h.pool.clone(), &h.base);
@@ -2173,7 +2194,7 @@ async fn slow_signed_response_does_not_block_shared_pool_or_reconciliation() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn confirmed_payment_can_rotate_while_original_seller_response_is_pending() {
-    install_network(Default::default());
+    ensure_default_network();
     let h = Harness::new().await;
     h.f.hold.store(true, Ordering::SeqCst);
     let client = h.client.clone();
@@ -2220,7 +2241,7 @@ async fn confirmed_payment_can_rotate_while_original_seller_response_is_pending(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn slow_chain_reconciliation_allows_waiting_admission_without_blocking_other_pools() {
-    install_network(Default::default());
+    ensure_default_network();
     let h = Harness::new().await;
     let pool = make_pool(h.store.clone(), h.pool.clone(), &h.base);
     let client = PaidClient::managed(pool.clone());
@@ -2256,7 +2277,7 @@ async fn slow_chain_reconciliation_allows_waiting_admission_without_blocking_oth
 
 #[tokio::test]
 async fn qualification_guard_allows_existing_ready_consumption_but_denies_refill() {
-    install_network(Default::default());
+    ensure_default_network();
     let h = Harness::new().await;
     h.store
         .call(|s| {
@@ -2314,7 +2335,7 @@ async fn qualification_guard_allows_existing_ready_consumption_but_denies_refill
 
 #[tokio::test]
 async fn qualification_deployment_installs_guard_before_bootstrap_even_with_auto_fund() {
-    install_network(Default::default());
+    ensure_default_network();
     use x402_treazury::rotation::restriction::FundingRestriction;
     use x402_treazury::{deployment::Deployment, treasury::Treasury};
     for existing in [false, true] {
@@ -2410,7 +2431,7 @@ sources=["api"]
 
 #[tokio::test]
 async fn explicit_api_cap_independent_of_funding_target_uses_confirmed_capacity() {
-    install_network(Default::default());
+    ensure_default_network();
     let mut h = Harness::new().await;
     for balance in h.f.balances.lock().unwrap().values_mut() {
         *balance = 6_000_000;
@@ -2447,7 +2468,7 @@ async fn explicit_api_cap_independent_of_funding_target_uses_confirmed_capacity(
 
 #[tokio::test]
 async fn foreground_admission_does_not_start_historical_authorization_sweep() {
-    install_network(Default::default());
+    ensure_default_network();
     let mut h = Harness::new().await;
     *h.f.challenge.lock().unwrap() = challenge("1");
     assert_eq!(h.client.execute(h.route()).await.unwrap(), "paid");
@@ -2471,7 +2492,7 @@ async fn foreground_admission_does_not_start_historical_authorization_sweep() {
 
 #[tokio::test]
 async fn nonce_outages_retain_journals_without_vetoing_signing_across_restart() {
-    install_network(Default::default());
+    ensure_default_network();
     let h = Harness::new().await;
     *h.f.challenge.lock().unwrap() = challenge("1000000");
     h.client.execute(h.route()).await.unwrap();
@@ -2504,7 +2525,7 @@ async fn nonce_outages_retain_journals_without_vetoing_signing_across_restart() 
 
 #[tokio::test]
 async fn held_balance_refresh_does_not_gate_signing_or_resolve_history() {
-    install_network(Default::default());
+    ensure_default_network();
     let h = Harness::new().await;
     *h.f.challenge.lock().unwrap() = challenge("1");
     h.client.execute(h.route()).await.unwrap();
@@ -2535,7 +2556,7 @@ mod draining;
 
 #[tokio::test]
 async fn replacement_credit_survives_restart_without_releasing_old_authorizations() {
-    install_network(Default::default());
+    ensure_default_network();
     let h = Harness::new().await;
     let (a, b) = tokio::join!(h.client.execute(h.route()), h.client.execute(h.route()));
     a.unwrap();

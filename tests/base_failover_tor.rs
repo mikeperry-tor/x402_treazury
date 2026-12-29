@@ -2,30 +2,43 @@
 mod fixture;
 #[path = "support/socks.rs"]
 mod socks;
+#[path = "support/tls.rs"]
+mod tls;
+use axum::serve::Listener;
 use std::collections::BTreeMap;
 use x402_treazury::{
-    network::{self, IsolationId, Mode, NetworkPolicy},
+    network::{self, IsolationId, Mode, NetworkContext, NetworkPolicy},
     rotation::base::BaseRpc,
 };
 
 // Isolated test executable because the network policy is process-wide.
 #[tokio::test]
 async fn fallback_retains_payer_credentials_remote_dns_and_no_direct_egress() {
-    let (address, requests, server) = fixture::fixture().await;
+    let (app, requests) = fixture::router();
+    let listener = tls::listener().await;
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
     let proxy = socks::Socks::start(
-        BTreeMap::from([("localhost".into(), address)]),
+        BTreeMap::from([("api.example.com".into(), address)]),
         socks::Fault::None,
     )
     .await;
-    network::install(NetworkPolicy {
-        mode: Mode::Tor,
-        socks_endpoint: Some(proxy.address.into()),
-        ..Default::default()
-    })
+    network::install_context(
+        NetworkContext::new(NetworkPolicy {
+            mode: Mode::Tor,
+            socks_endpoint: Some(proxy.address.into()),
+            ..Default::default()
+        })
+        .unwrap()
+        .with_trusted_roots([tls::CA])
+        .unwrap(),
+    )
     .unwrap();
     let rpc = BaseRpc::with_fallbacks(&[
-        "http://localhost:1/403".into(),
-        "http://localhost:2/ok".into(),
+        "https://api.example.com:1/403".into(),
+        "https://api.example.com:2/ok".into(),
     ])
     .unwrap();
     // Neither origin port exists: success proves requests traversed the SOCKS fixture.
@@ -35,7 +48,7 @@ async fn fallback_retains_payer_credentials_remote_dns_and_no_direct_egress() {
         assert!(
             records
                 .iter()
-                .all(|r| r.address_type == 3 && r.host == "localhost")
+                .all(|r| r.address_type == 3 && r.host == "api.example.com")
         );
         // A failed wallet cancels its sibling: one wallet must exhaust its
         // three scopes, while the other may stop anywhere in that sequence.
@@ -58,7 +71,7 @@ async fn fallback_retains_payer_credentials_remote_dns_and_no_direct_egress() {
             let transport = network::global()
                 .http_participating(
                     &identity,
-                    "http://localhost:2/ok",
+                    "https://api.example.com:2/ok",
                     None,
                     false,
                     network::HttpPolicy {
@@ -102,8 +115,8 @@ async fn fallback_retains_payer_credentials_remote_dns_and_no_direct_egress() {
         assert_eq!(accounted, rejected.len());
     }
     let rpc = BaseRpc::with_fallbacks(&[
-        "http://localhost:3/limited".into(),
-        "http://localhost:4/ok".into(),
+        "https://api.example.com:3/limited".into(),
+        "https://api.example.com:4/ok".into(),
     ])
     .unwrap();
     rpc.view(fixture::query()).await.unwrap();
