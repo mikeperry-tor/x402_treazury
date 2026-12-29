@@ -3,7 +3,7 @@ use super::*;
 use crate::rotation::store::{history::PAGE_SIZE, inventory::read_result};
 use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     time::Duration,
 };
 use tokio::time::Instant;
@@ -122,6 +122,7 @@ impl ManagedPool {
         let socks = network.wait_for_startup_socks();
         tokio::pin!(socks);
         let mut active = BTreeSet::new();
+        let mut local_defer: BTreeMap<String, Instant> = BTreeMap::new();
         let mut reads = FuturesUnordered::<BoxFuture<'_, Completion>>::new();
         let mut qualification_due = Instant::now();
         let mut qualification_active = false;
@@ -137,7 +138,7 @@ impl ManagedPool {
             let changed = changes.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            let mut wake = Instant::now() + CADENCE;
+            let mut wake = next_local_wake(&mut local_defer, &mut pending_cursor, Instant::now());
             let mut capacity_deferred = false;
             // The finite pass is independent of recurring requested work. Its
             // failed reads report failure; only explicit requests retain retries.
@@ -229,12 +230,16 @@ impl ManagedPool {
                             continue;
                         }
                         let scalar_due = if work.scalar_requested {
-                            Some(self.store.balance_due(wallet).await)
+                            due_with_local(
+                                Some(self.store.balance_due(wallet).await),
+                                &local_defer,
+                                wallet,
+                            )
                         } else {
                             None
                         };
                         let proof_due = if startup_ready {
-                            work.retirement_due
+                            due_with_local(work.retirement_due, &local_defer, wallet)
                         } else {
                             None
                         };
@@ -313,6 +318,7 @@ impl ManagedPool {
                 }
                 _=&mut changed=>{},
                 Some(done)=reads.next(),if !reads.is_empty()=>{
+                    note_local_defer(&mut local_defer, &done);
                     if let Some(id)=&done.id { active.remove(id); }
                     else { qualification_active=false; qualification_due=Instant::now()+CADENCE; }
                     if let Err(error)=done.result {
@@ -505,3 +511,52 @@ impl ManagedPool {
 
 #[cfg(test)]
 mod tests;
+
+const LOCAL_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+fn next_local_wake(
+    local_defer: &mut BTreeMap<String, Instant>,
+    pending_cursor: &mut i64,
+    now: Instant,
+) -> Instant {
+    let before = local_defer.len();
+    local_defer.retain(|_, due| *due > now);
+    if local_defer.len() < before {
+        *pending_cursor = -1;
+    }
+    local_defer
+        .values()
+        .copied()
+        .fold(now + CADENCE, Instant::min)
+}
+
+fn due_with_local(
+    base: Option<Instant>,
+    local_defer: &BTreeMap<String, Instant>,
+    wallet: &str,
+) -> Option<Instant> {
+    let base = base?;
+    Some(
+        local_defer
+            .get(wallet)
+            .copied()
+            .map_or(base, |local| base.max(local)),
+    )
+}
+
+fn note_local_defer(local_defer: &mut BTreeMap<String, Instant>, done: &Completion) {
+    let Some(id) = done.id.as_deref() else {
+        return;
+    };
+    match &done.result {
+        Err(error)
+            if error.is::<super::super::base::LocalCapacityUnavailable>()
+                || crate::rotation::store::database_busy(error) =>
+        {
+            local_defer.insert(id.to_owned(), Instant::now() + LOCAL_RETRY_DELAY);
+        }
+        _ => {
+            local_defer.remove(id);
+        }
+    }
+}

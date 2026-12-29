@@ -348,3 +348,289 @@ async fn dropping_a_reserve_probe_releases_the_store_during_a_held_base_read() {
         .unwrap();
     server.abort();
 }
+
+#[tokio::test]
+async fn local_base_capacity_rejection_does_not_cache_observation_backoff() {
+    if crate::test_log_capture::run_in_child(
+        "rotation::store::observation::tests::local_base_capacity_rejection_does_not_cache_observation_backoff",
+    ) {
+        return;
+    }
+    let (_dir, store, worker, wallets) = fixture();
+    let wallet = wallets[0].clone();
+    let pool = store
+        .call(|s| Ok(s.funding_jobs()?.remove(0).pool_id))
+        .await
+        .unwrap();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = calls.clone();
+    let app = axum::Router::new().route(
+        "/",
+        axum::routing::post(move || {
+            let seen = seen.clone();
+            async move {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                axum::Json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": format!("0x{:064x}", 1234u64)
+                }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let base = crate::rotation::base::BaseRpc::new(&url).unwrap();
+
+    let held = crate::rotation::base::drain_query_permits_for_test();
+    let busy = store
+        .observe_managed_balance(
+            pool.clone(),
+            wallet.clone(),
+            base.clone(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        busy.result
+            .unwrap_err()
+            .is::<crate::rotation::base::LocalCapacityUnavailable>()
+    );
+    assert!(busy.next_due.is_none());
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    {
+        let owner = store.balance_owner(&wallet);
+        let state = owner.lock().await;
+        assert_eq!(state.failures, 0);
+        assert!(state.due.is_none());
+    }
+    let check_wallet = wallet.clone();
+    store
+        .call(move |s| {
+            let err: Option<String> = s.db.query_row(
+                "SELECT balance_refresh_error FROM wallets WHERE id=?1",
+                [&check_wallet],
+                |r| r.get(0),
+            )?;
+            assert!(err.is_none());
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    drop(held);
+    let ok = store
+        .observe_managed_balance(pool, wallet, base, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(ok.result.unwrap(), U256::from(1234u64));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    drop(store);
+    worker.await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn transient_sqlite_busy_does_not_cache_observation_backoff() {
+    let (dir, store, worker, wallets) = fixture();
+    let wallet = wallets[0].clone();
+    let pool = store
+        .call(|s| {
+            s.db.busy_timeout(Duration::ZERO)?;
+            Ok(s.funding_jobs()?.remove(0).pool_id)
+        })
+        .await
+        .unwrap();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let lock_on_rpc = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let lock_db_path = dir.path().join("state/state.sqlite");
+    let held_post_rpc = Arc::new(std::sync::Mutex::new(None::<rusqlite::Connection>));
+    let seen = calls.clone();
+    let trigger = lock_on_rpc.clone();
+    let post_holder = held_post_rpc.clone();
+    let app = axum::Router::new().route(
+        "/",
+        axum::routing::post(move || {
+            let seen = seen.clone();
+            let trigger = trigger.clone();
+            let post_holder = post_holder.clone();
+            let lock_db_path = lock_db_path.clone();
+            async move {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if trigger.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    let conn = rusqlite::Connection::open(&lock_db_path).unwrap();
+                    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+                    *post_holder.lock().unwrap() = Some(conn);
+                }
+                axum::Json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": format!("0x{:064x}", 5678u64)
+                }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let base = crate::rotation::base::BaseRpc::new(&url).unwrap();
+
+    let competing = rusqlite::Connection::open(dir.path().join("state/state.sqlite")).unwrap();
+    competing.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let busy = store
+        .observe_managed_balance(
+            pool.clone(),
+            wallet.clone(),
+            base.clone(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let err = busy.result.unwrap_err();
+    assert!(err.is::<BalanceStoreUnavailable>());
+    assert!(super::database_busy(&err));
+    assert!(busy.next_due.is_none());
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    {
+        let owner = store.balance_owner(&wallet);
+        let state = owner.lock().await;
+        assert_eq!(state.failures, 0);
+        assert!(state.due.is_none());
+    }
+
+    competing.execute_batch("ROLLBACK").unwrap();
+    let ok = store
+        .observe_managed_balance(
+            pool.clone(),
+            wallet,
+            base.clone(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.result.unwrap(), U256::from(5678u64));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Post-RPC finish_balance SQLITE_BUSY must preserve the 60s Base observation
+    // floor so subsequent callers do not repeat completed RPC calls immediately.
+    let second_wallet = wallets[1].clone();
+    lock_on_rpc.store(true, std::sync::atomic::Ordering::SeqCst);
+    let post_busy = store
+        .observe_managed_balance(
+            pool.clone(),
+            second_wallet.clone(),
+            base.clone(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let post_err = post_busy.result.unwrap_err();
+    assert!(post_err.is::<BalanceStoreUnavailable>());
+    assert!(super::database_busy(&post_err));
+    assert!(
+        post_busy.next_due.is_some(),
+        "post-RPC SQLite busy must preserve Base observation cooldown"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    if let Some(conn) = held_post_rpc.lock().unwrap().take() {
+        conn.execute_batch("ROLLBACK").unwrap();
+    }
+    let cooled = store
+        .observe_managed_balance(pool, second_wallet, base, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(cooled.result.unwrap_err().is::<BalanceStoreUnavailable>());
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "cached post-RPC cooldown must prevent immediate repeat RPC"
+    );
+
+    drop(store);
+    worker.await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn post_rpc_reserve_probe_sqlite_busy_preserves_observation_cooldown() {
+    let (dir, store, worker, wallets) = fixture();
+    let wallet = wallets[0].clone();
+    let id = wallet.clone();
+    let pool = store
+        .call(move |s| {
+            s.db.busy_timeout(Duration::ZERO)?;
+            let pool = s.funding_jobs()?.remove(0).pool_id;
+            s.finish_balance(&pool, &id, Some(U256::ONE))?;
+            s.reconcile_refill_with_recovery(
+                "pool",
+                1,
+                crate::rotation::store::ReserveRecoveryPolicy {
+                    timeout: 60,
+                    max_unresolved: 1,
+                },
+            )?;
+            assert!(s.reserve_probe_query(&pool, &id, true)?.is_some());
+            Ok(pool)
+        })
+        .await
+        .unwrap();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let lock_db_path = dir.path().join("state/state.sqlite");
+    let held_post_rpc = Arc::new(std::sync::Mutex::new(None::<rusqlite::Connection>));
+    let seen = calls.clone();
+    let post_holder = held_post_rpc.clone();
+    let app = axum::Router::new().route(
+        "/",
+        axum::routing::post(move || {
+            let seen = seen.clone();
+            let post_holder = post_holder.clone();
+            let lock_db_path = lock_db_path.clone();
+            async move {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut slot = post_holder.lock().unwrap();
+                if slot.is_none() {
+                    let conn = rusqlite::Connection::open(&lock_db_path).unwrap();
+                    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+                    *slot = Some(conn);
+                }
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let base = crate::rotation::base::BaseRpc::new(&url).unwrap();
+
+    let post_busy = store
+        .observe_reserve_balance(pool.clone(), wallet.clone(), base.clone(), true)
+        .await;
+    let err = post_busy.result.unwrap_err();
+    assert!(err.is::<BalanceStoreUnavailable>());
+    assert!(super::database_busy(&err));
+    assert!(
+        post_busy.next_due.is_some(),
+        "post-RPC reserve_probe SQLite busy inside acquire_balance must keep 60s cooldown"
+    );
+    let after_first = calls.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(after_first >= 1);
+    if let Some(conn) = held_post_rpc.lock().unwrap().take() {
+        conn.execute_batch("ROLLBACK").unwrap();
+    }
+    let cooled = store
+        .observe_reserve_balance(pool, wallet, base, true)
+        .await;
+    assert!(cooled.result.unwrap_err().is::<BalanceStoreUnavailable>());
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        after_first,
+        "cached post-RPC cooldown must prevent repeating reserve_probe RPC"
+    );
+
+    drop(store);
+    worker.await.unwrap();
+    server.abort();
+}

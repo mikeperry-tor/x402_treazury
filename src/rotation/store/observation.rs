@@ -254,8 +254,23 @@ impl StoreHandle {
                 result = self.acquire_balance(&base, &pool, &wallet, &address, query) => result,
             },
             Err(error) if error.is::<super::balances::AdvisoryIdentityUnavailable>() => Err(error),
+            Err(error) if super::database_busy(&error) => {
+                return Some(BalanceObservation {
+                    result: Err(error.context(BalanceStoreUnavailable)),
+                    next_due: None,
+                });
+            }
             Err(error) => Err(error.context(BalanceStoreUnavailable)),
         };
+        if result
+            .as_ref()
+            .is_err_and(|error| error.is::<super::super::base::LocalCapacityUnavailable>())
+        {
+            return Some(BalanceObservation {
+                result,
+                next_due: None,
+            });
+        }
         let value = result.as_ref().ok().copied();
         let published = if result
             .as_ref()
@@ -308,7 +323,12 @@ impl StoreHandle {
         let Some(query) = query else {
             return base.current_balance(address).await;
         };
-        let view = base.view(query).await;
+        let view = match base.view(query).await {
+            Err(error) if error.is::<super::super::base::LocalCapacityUnavailable>() => {
+                return Err(error);
+            }
+            other => other,
+        };
         let gate = self.group_gate(pool).context(BalanceStoreUnavailable)?;
         let (pool, wallet) = (pool.to_owned(), wallet.to_owned());
         let guard = Arc::new(gate.lock_owned().await);

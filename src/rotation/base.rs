@@ -20,6 +20,9 @@ mod tor_tests;
 mod transport;
 mod verification;
 pub use receipt::{TransferExpectation, TransferProof};
+pub(crate) use resources::LocalCapacityUnavailable;
+#[cfg(test)]
+pub(crate) use resources::drain_query_permits_for_test;
 pub(crate) use transport::RpcFailure;
 pub use verification::{BalanceCertificate, EvidenceCapture, ResolutionCertificate};
 pub(crate) use verification::{EndpointMismatch, EvidenceConflict};

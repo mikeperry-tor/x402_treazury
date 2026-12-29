@@ -997,3 +997,112 @@ async fn completed_success_keeps_polling_a_retired_recipient_without_a_funding_w
     running.await.unwrap().unwrap();
     f.close().await;
 }
+
+#[tokio::test]
+async fn maintenance_paces_local_base_capacity_rejections_without_spinning() {
+    if crate::test_log_capture::run_in_child(
+        "rotation::manager::maintenance::tests::maintenance_paces_local_base_capacity_rejections_without_spinning",
+    ) {
+        return;
+    }
+    let f = fixture(false, false).await;
+    let wallet = f.wallet.clone();
+    let pool_id = f.pool.pool.clone();
+    f.store
+        .call(move |s| s.low_balance(&pool_id, &wallet))
+        .await
+        .unwrap();
+    let db = rusqlite::Connection::open(f.dir.path().join("state/state.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE test_wallet_updates(n INTEGER);
+         CREATE TRIGGER count_wallet_updates AFTER UPDATE ON wallets
+         BEGIN INSERT INTO test_wallet_updates(n) VALUES (1); END;",
+    )
+    .unwrap();
+
+    // Drain Base query permits so maintenance hits LocalCapacityUnavailable.
+    let held = crate::rotation::base::drain_query_permits_for_test();
+    let stop = CancellationToken::new();
+    let running = tokio::spawn({
+        let pool = f.pool.clone();
+        let stop = stop.clone();
+        async move { pool.run_reconciliation(stop, None).await }
+    });
+
+    // Wait for the first local-capacity attempt, then verify it does NOT spin
+    // begin_balance writes or install 60s-300s observation backoff.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let writes: i64 = db
+                .query_row("SELECT count(*) FROM test_wallet_updates", [], |r| r.get(0))
+                .unwrap();
+            if writes >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("maintenance should attempt the first local-capacity check");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(f.rpc.calls.load(Ordering::SeqCst), 0);
+    assert!(
+        f.store.balance_due(&f.wallet).await <= tokio::time::Instant::now(),
+        "local capacity rejection must not install 60s-300s shared observation backoff"
+    );
+    let err: Option<String> = db
+        .query_row(
+            "SELECT balance_refresh_error FROM wallets WHERE id=?1",
+            [&f.wallet],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(err.is_none());
+    let writes: i64 = db
+        .query_row("SELECT count(*) FROM test_wallet_updates", [], |r| r.get(0))
+        .unwrap();
+    assert!(
+        (1..=2).contains(&writes),
+        "maintenance must pace local-capacity retries instead of spinning begin_balance writes (saw {writes})"
+    );
+
+    // Releasing Base permits lets the next local-paced tick succeed promptly.
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while f.rpc.calls.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("maintenance should recover promptly once Base permits return");
+
+    // Verify expired local_defer entries are pruned, rewind the cursor, and never spin,
+    // even if a sibling completion runs note_local_defer after another wallet expired.
+    let mut defer = BTreeMap::new();
+    let mut cursor = 42;
+    let base = Instant::now();
+    defer.insert("cleared".into(), base);
+    note_local_defer(
+        &mut defer,
+        &Completion {
+            id: Some("sibling".into()),
+            result: Ok(()),
+        },
+    );
+    assert!(defer.contains_key("cleared"));
+    let wake = next_local_wake(&mut defer, &mut cursor, base);
+    assert!(defer.is_empty());
+    assert_eq!(cursor, -1);
+    assert!(wake >= base + CADENCE);
+    let future = base + LOCAL_RETRY_DELAY;
+    defer.insert("pending".into(), future);
+    cursor = 42;
+    assert_eq!(next_local_wake(&mut defer, &mut cursor, base), future);
+    assert_eq!(cursor, 42);
+    assert_eq!(due_with_local(Some(base), &defer, "pending"), Some(future));
+    assert_eq!(due_with_local(None, &defer, "pending"), None);
+
+    stop.cancel();
+    running.await.unwrap().unwrap();
+    f.close().await;
+}
