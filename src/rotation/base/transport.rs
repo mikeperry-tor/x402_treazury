@@ -61,6 +61,7 @@ impl RpcFailure {
                     | "invalid envelope"
                     | "missing result"
                     | "malformed result"
+                    | "partial response"
                     | "response too large"
             )
             || matches!(self.http, Some(403 | 408 | 429 | 500 | 502 | 503 | 504))
@@ -209,6 +210,20 @@ async fn attempt(
             retry_after: crate::network::parse_retry_after(status, response.headers()),
         };
         // No error body supplies RPC evidence or retry authority, even at exhaustion.
+        drop(response);
+        return Err(failure);
+    }
+    if status == reqwest::StatusCode::PARTIAL_CONTENT
+        || response
+            .headers()
+            .contains_key(reqwest::header::CONTENT_RANGE)
+    {
+        let failure = AttemptFailure {
+            public: RpcFailure::new(method, "partial response", "headers", Some(status.as_u16())),
+            retryable: false,
+            isolated_retryable: false,
+            retry_after: None,
+        };
         drop(response);
         return Err(failure);
     }

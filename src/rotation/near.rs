@@ -405,6 +405,13 @@ impl NearClient {
             status.is_success() || status.as_u16() == 400,
             HttpStatus(status.as_u16())
         );
+        if status == reqwest::StatusCode::PARTIAL_CONTENT
+            || response
+                .headers()
+                .contains_key(reqwest::header::CONTENT_RANGE)
+        {
+            anyhow::bail!("near_partial_response: HTTP {}", status.as_u16());
+        }
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|error| {
             if error.is_timeout() {
@@ -2012,6 +2019,79 @@ mod tests {
             .unwrap();
         assert_eq!(error.downcast_ref::<BridgeMinimum>().unwrap().0, 6_000_000);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn partial_content_and_content_range_responses_are_rejected() {
+        let valid_tokens = json!([
+            {"assetId":"nep141:zec.omft.near","decimals":8,"blockchain":"zec","symbol":"ZEC"},
+            {"assetId":"nep141:base-0x833589fcd6edb6e08f4c7c32d4f71b54bda02913.omft.near","decimals":6,"blockchain":"base","symbol":"USDC","contractAddress":"0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"}
+        ]);
+        let app = axum::Router::new()
+            .route(
+                "/partial/v0/tokens",
+                axum::routing::get({
+                    let valid_tokens = valid_tokens.clone();
+                    move || {
+                        let valid_tokens = valid_tokens.clone();
+                        async move {
+                            (
+                                axum::http::StatusCode::PARTIAL_CONTENT,
+                                axum::Json(valid_tokens),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/range/v0/tokens",
+                axum::routing::get({
+                    let valid_tokens = valid_tokens.clone();
+                    move || {
+                        let valid_tokens = valid_tokens.clone();
+                        async move {
+                            (
+                                axum::http::StatusCode::OK,
+                                [(axum::http::header::CONTENT_RANGE, "bytes 0-10/20")],
+                                axum::Json(valid_tokens),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/range400/v0/tokens",
+                axum::routing::get(move || {
+                    let valid_tokens = valid_tokens.clone();
+                    async move {
+                        (
+                            axum::http::StatusCode::BAD_REQUEST,
+                            [(axum::http::header::CONTENT_RANGE, "bytes 0-10/20")],
+                            axum::Json(valid_tokens),
+                        )
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let recipient = format!("0x{:040x}", 1);
+        for (prefix, expected_status) in
+            [("partial", 206u16), ("range", 200u16), ("range400", 400u16)]
+        {
+            let client = NearClient::at(&format!("http://{addr}/{prefix}"), None, None).unwrap();
+            let err = client.assets(&recipient).await.err().unwrap();
+            assert!(
+                err.downcast_ref::<HttpStatus>().is_none(),
+                "partial responses must not downcast to HttpStatus (prevents 400 sizing fallback): {err}"
+            );
+            assert!(
+                err.to_string()
+                    .contains(&format!("near_partial_response: HTTP {expected_status}")),
+                "{err}"
+            );
+        }
         server.abort();
     }
     mod boundaries {

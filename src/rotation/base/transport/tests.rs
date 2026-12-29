@@ -475,3 +475,55 @@ async fn exact_byte_boundary_and_concurrent_healthy_rpc_remain_usable() {
         healthy_server.await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn partial_content_and_content_range_responses_are_rejected_without_retry() {
+    let valid_json = r#"{"jsonrpc":"2.0","id":1,"result":"0x01"}"#;
+    let partial_206 = format!(
+        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{valid_json}",
+        valid_json.len()
+    );
+    let content_range_200 = format!(
+        "HTTP/1.1 200 OK\r\nContent-Range: bytes 0-39/80\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{valid_json}",
+        valid_json.len()
+    );
+    for raw in [partial_206, content_range_200] {
+        let (url, captured, server) = fixture(vec![(Duration::ZERO, raw)]).await;
+        let error = rpc(&client(), &url, "eth_chainId", json!([]))
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+        assert_eq!(captured.lock().unwrap().len(), 1);
+        assert!(error.to_string().contains("partial response"), "{error}");
+        assert!(
+            error
+                .downcast_ref::<RpcFailure>()
+                .expect("typed RpcFailure")
+                .can_failover()
+        );
+    }
+
+    // Unsuccessful statuses carrying Content-Range must keep normal HTTP
+    // status handling rather than being reclassified as partial responses.
+    let status_503 = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nContent-Range: bytes */10\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string();
+    let (url, _, server) = fixture(vec![(Duration::ZERO, status_503)]).await;
+    let err_503 = attempt(&client().client, &url, "eth_chainId", &json!({}))
+        .await
+        .unwrap_err();
+    server.await.unwrap();
+    assert_eq!(err_503.public.category, "HTTP rejection");
+    assert_eq!(err_503.public.http, Some(503));
+    assert!(err_503.isolated_retryable);
+    assert!(err_503.retry_after.is_some());
+
+    let status_416 = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */10\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string();
+    let (url, _, server) = fixture(vec![(Duration::ZERO, status_416)]).await;
+    let err_416 = attempt(&client().client, &url, "eth_chainId", &json!({}))
+        .await
+        .unwrap_err();
+    server.await.unwrap();
+    assert_eq!(err_416.public.category, "HTTP rejection");
+    assert_eq!(err_416.public.http, Some(416));
+    assert!(!err_416.isolated_retryable);
+    assert!(!err_416.public.can_failover());
+}
