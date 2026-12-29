@@ -161,11 +161,11 @@ where
             Ok(value) => return Ok(Acquired { value, current }),
             Err(failure) if failure.retry && number < max => {
                 if !super::sleep_retry_after(failure.retry_after).await {
-                    return Err(Failure::local(
-                        failure
-                            .error
-                            .context("work owner is draining; retry cancelled"),
-                    ));
+                    return Err(Failure::local(failure.error.context(
+                        crate::server::work::WorkDraining(
+                            "work owner is draining; retry cancelled",
+                        ),
+                    )));
                 }
             }
             Err(failure) => return Err(failure),

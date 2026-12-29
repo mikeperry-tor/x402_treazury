@@ -321,6 +321,14 @@ struct Fetched {
     completed: Instant,
     result: std::result::Result<Arc<Document>, SharedFailure>,
 }
+
+fn should_cache_import_failure(failure: &SharedFailure) -> bool {
+    failure.possible_payment()
+        || !matches!(
+            failure.exchange.cause,
+            crate::payment::error::Cause::Authority | crate::payment::error::Cause::Draining
+        )
+}
 type FetchCell = Arc<OnceCell<Fetched>>;
 type AdditionOwners = BTreeMap<(String, RegistrationIdentity), Weak<tokio::sync::Mutex<()>>>;
 #[cfg(test)]
@@ -992,25 +1000,39 @@ impl Manager {
                 .or_insert_with(|| Arc::new(OnceCell::new()))
                 .clone()
         };
-        let done = cell
-            .get_or_init(|| async {
-                let result = self
-                    .fetch_document(url, provider, &client)
-                    .await
-                    .map(Arc::new)
-                    .map_err(|error| {
-                        SharedFailure::capture(&error, "source_fetch_failed_or_rejected")
-                    });
-                Fetched {
-                    completed: Instant::now(),
-                    result,
+        let result = cell
+            .get_or_try_init(|| async {
+                if crate::server::work::is_draining() {
+                    return Err(anyhow::Error::new(crate::server::work::WorkDraining(
+                        "work owner is draining; document import cancelled",
+                    )));
+                }
+                match self.fetch_document(url, provider, &client).await {
+                    Ok(document) => Ok(Fetched {
+                        completed: Instant::now(),
+                        result: Ok(Arc::new(document)),
+                    }),
+                    Err(error) => {
+                        let failure =
+                            SharedFailure::capture(&error, "source_fetch_failed_or_rejected");
+                        if should_cache_import_failure(&failure) {
+                            Ok(Fetched {
+                                completed: Instant::now(),
+                                result: Err(failure),
+                            })
+                        } else {
+                            Err(failure.error())
+                        }
+                    }
                 }
             })
-            .await;
+            .await
+            .and_then(|done| done.result.clone().map_err(|failure| failure.error()));
+        drop(cell);
         // Completed retention must not turn active coalescing into admission.
         // Trim after completion too, so a burst leaves no oversized idle cache.
         self.prune_fetches();
-        done.result.clone().map_err(|failure| failure.error())
+        result
     }
 
     async fn fetch_document(

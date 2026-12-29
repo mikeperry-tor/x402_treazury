@@ -3,6 +3,15 @@ use std::sync::{Arc, Mutex};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{Instrument, instrument::WithSubscriber};
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WorkDraining(pub(crate) &'static str);
+impl std::fmt::Display for WorkDraining {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for WorkDraining {}
+
 #[derive(Clone, Default)]
 pub struct Work {
     inner: Arc<Inner>,
@@ -17,6 +26,13 @@ struct Inner {
 
 tokio::task_local! {
     static OWNERS: Vec<Arc<Inner>>;
+}
+
+/// Reports whether any enclosing `Work` owner has started draining.
+pub(crate) fn is_draining() -> bool {
+    OWNERS
+        .try_with(|owners| owners.iter().any(|owner| owner.closing.is_cancelled()))
+        .unwrap_or(false)
 }
 
 /// Resolves once any enclosing `Work` owner begins draining; stays pending
@@ -52,14 +68,20 @@ impl Work {
             if nested {
                 let _tracked = {
                     let closed = self.inner.closed.lock().expect("work admission lock");
-                    anyhow::ensure!(!*closed, "work owner is draining; new calls are refused");
+                    if *closed {
+                        anyhow::bail!(WorkDraining(
+                            "work owner is draining; new calls are refused"
+                        ));
+                    }
                     self.inner.tasks.token()
                 };
                 return Ok(OWNERS.scope(owners, work).await);
             }
             let handle = {
                 let closed = self.inner.closed.lock().expect("work admission lock");
-                anyhow::ensure!(!*closed, "listener is draining; new calls are refused");
+                if *closed {
+                    anyhow::bail!(WorkDraining("listener is draining; new calls are refused"));
+                }
                 // Spawn and close are serialized. Dropping a response waiter does
                 // not drop the task's ownership or its durable qualification claim.
                 self.inner.tasks.spawn(

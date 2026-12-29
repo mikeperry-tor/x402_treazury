@@ -2252,6 +2252,129 @@ async fn import_aliases_share_active_fetches_and_failed_fetches_recover() {
 }
 
 #[tokio::test]
+async fn non_terminal_drain_and_authority_errors_skip_import_negative_cache() {
+    let work = crate::server::work::Work::default();
+    work.close();
+    let draining = work.run(async {}).await.unwrap_err();
+    assert!(draining.is::<crate::server::work::WorkDraining>());
+    // Verify WorkDraining survives ExchangeError -> TargetFailure -> SharedFailure
+    // across relay paths rather than degrading into Cause::Other.
+    let exchange = crate::payment::error::ExchangeError::capture(&draining);
+    assert!(matches!(
+        exchange.cause,
+        crate::payment::error::Cause::Draining
+    ));
+    let relay_wrapped = anyhow::Error::new(exchange);
+    let draining_failure =
+        SharedFailure::capture(&relay_wrapped, "source_fetch_failed_or_rejected");
+    assert!(!should_cache_import_failure(&draining_failure));
+
+    // A drained retry wrapping a retryable RelayFailure must classify as
+    // Cause::Draining rather than being masked by the inner RelayFailure::retained.
+    let drained_retry = anyhow::Error::new(crate::discovery_relay::RelayFailure::http_status(503))
+        .context(crate::server::work::WorkDraining(
+            "work owner is draining; retry cancelled",
+        ));
+    let drained_retry_exchange = crate::payment::error::ExchangeError::capture(&drained_retry);
+    assert!(matches!(
+        drained_retry_exchange.cause,
+        crate::payment::error::Cause::Draining
+    ));
+    let drained_retry_failure =
+        SharedFailure::capture(&drained_retry, "source_fetch_failed_or_rejected");
+    assert!(!should_cache_import_failure(&drained_retry_failure));
+
+    let authority = anyhow::Error::new(crate::qualification::RetryAuthorityDenied);
+    let authority_failure = SharedFailure::capture(&authority, "source_fetch_failed_or_rejected");
+    assert!(!should_cache_import_failure(&authority_failure));
+
+    // Once payment may have charged, retain the negative entry even if a later
+    // drain occurred so immediate retries cannot double-charge.
+    let paid_draining =
+        crate::payment::with_payment_context(true, Err::<(), _>(draining)).unwrap_err();
+    let paid_failure = SharedFailure::capture(&paid_draining, "source_fetch_failed_or_rejected");
+    assert!(should_cache_import_failure(&paid_failure));
+
+    // Exhausted remote HTTP status failures still use the 1-second negative cache.
+    let remote = anyhow::Error::new(crate::discovery_relay::document::DocumentStatus(503));
+    let remote_failure = SharedFailure::capture(&remote, "source_fetch_failed_or_rejected");
+    assert!(should_cache_import_failure(&remote_failure));
+
+    // When a shared import drains while a sibling inside a draining Work owner
+    // is waiting on the same OnceCell, Tokio wakes the sibling to initialize
+    // the cell; it must refuse without starting another fetch, while a healthy
+    // caller afterward recovers immediately without hitting a negative cache.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let m = manager(None).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = axum::Router::new().fallback({
+        let calls = calls.clone();
+        move || {
+            let calls = calls.clone();
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                (axum::http::StatusCode::OK, spec().to_string())
+            }
+        }
+    });
+    let (url, task) = listen(app).await;
+    *m.fixture_endpoint.lock().unwrap() = Some(url);
+    let target = "https://api.example.com/draining-shared";
+    let shared_cell = Arc::new(OnceCell::new());
+    m.fetches
+        .lock()
+        .unwrap()
+        .insert(fetch_key(&m, target), shared_cell.clone());
+    let shared_work = crate::server::work::Work::default();
+    let leader_ready = Arc::new(tokio::sync::Notify::new());
+    let leader = shared_work.run({
+        let cell = shared_cell.clone();
+        let ready = leader_ready.clone();
+        async move {
+            cell.get_or_try_init(|| async {
+                ready.notify_one();
+                crate::server::work::shutdown_cancelled().await;
+                Err::<Fetched, _>(anyhow::Error::new(crate::server::work::WorkDraining(
+                    "work owner is draining; retry cancelled",
+                )))
+            })
+            .await
+            .map(|_| ())
+        }
+    });
+    tokio::pin!(leader);
+    tokio::select! {
+        _ = leader_ready.notified() => {}
+        res = &mut leader => panic!("leader exited before drain: {res:?}"),
+    }
+    let sibling = shared_work.run({
+        let m = m.clone();
+        async move { m.document("writer", target).await }
+    });
+    tokio::pin!(sibling);
+    // Poll sibling once so it registers as a waiter on `shared_cell`.
+    tokio::select! {
+        biased;
+        res = &mut sibling => panic!("sibling exited before leader drained: {res:?}"),
+        _ = tokio::task::yield_now() => {}
+    }
+    shared_work.close();
+    let leader_err = leader.await.unwrap().unwrap_err();
+    assert!(leader_err.is::<crate::server::work::WorkDraining>());
+    let sibling_err = sibling.await.unwrap().unwrap_err();
+    assert!(sibling_err.is::<crate::server::work::WorkDraining>());
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "draining sibling must not launch a fresh import during shutdown"
+    );
+    // A healthy non-draining caller recovers immediately without negative caching.
+    assert!(m.document("writer", target).await.is_ok());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    task.abort();
+}
+
+#[tokio::test]
 async fn metadata_imports_share_bootstrap_authority_across_handoff_and_listeners() {
     use crate::rotation::{
         base::BaseRpc,

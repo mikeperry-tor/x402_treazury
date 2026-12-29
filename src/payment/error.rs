@@ -18,6 +18,7 @@ pub(crate) enum Cause {
     Signer(WalletSignerFailure),
     Private,
     Authority,
+    Draining,
     Relay(RelayReason),
     Other,
 }
@@ -67,6 +68,12 @@ fn category(error: &AdmissionError) -> AdmissionError {
 
 impl Cause {
     fn classify(error: &anyhow::Error) -> Self {
+        if error.is::<crate::server::work::WorkDraining>() {
+            return Self::Draining;
+        }
+        if error.is::<crate::qualification::RetryAuthorityDenied>() {
+            return Self::Authority;
+        }
         if let Some(partial) = error.downcast_ref::<IncompleteResponse>() {
             return Self::Incomplete(*partial);
         }
@@ -75,9 +82,6 @@ impl Cause {
         }
         if let Some(relay) = RelayFailure::retained(error) {
             return relay.cause();
-        }
-        if error.is::<crate::qualification::RetryAuthorityDenied>() {
-            return Self::Authority;
         }
         if let Some(pin) = error.downcast_ref::<PinError>() {
             return Self::Pin(*pin);
@@ -128,6 +132,7 @@ impl Cause {
             Self::Signer(_) => "damaged_payment_signer",
             Self::Private => "private_payer_handoff",
             Self::Authority => "qualification_authority",
+            Self::Draining => "work_draining",
             Self::Relay(reason) => reason.code(),
             Self::Other => "payment_or_response",
             Self::Admission(error, _) => match error {
@@ -173,6 +178,7 @@ impl Cause {
                 "The relay catalog exceeds structural safety bounds: depth 64, 500000 nodes or 67108864 traversal/copy bytes"
             }
             Self::Authority => "Wallet funding is paused",
+            Self::Draining => "The listener or work owner is shutting down",
             Self::Admission(error, _) => match error {
                 FundingRestricted | FundingPermitDenied => "Wallet funding is paused",
                 PayerChanged | WalletNotReady(_) => "Payment wallet temporarily busy",

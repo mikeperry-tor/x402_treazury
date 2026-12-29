@@ -568,9 +568,9 @@ impl Prepared {
             else {
                 return document::with_payment_context(
                     any_payment,
-                    Err(anyhow::anyhow!(
-                        "work owner is draining; relay retry cancelled"
-                    )),
+                    Err(anyhow::Error::new(crate::server::work::WorkDraining(
+                        "work owner is draining; relay retry cancelled",
+                    ))),
                 );
             };
             let outcome = match admission {
